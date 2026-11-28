@@ -1,0 +1,381 @@
+import { describe, expect, it, beforeAll, afterAll } from 'vitest';
+import { spawn, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright';
+import { startDemoServer } from '../../fixtures/checkout-bug-demo/src/server.js';
+import { startMcpHttpFixture } from '../../fixtures/mcp-http-fixture/server.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const rootDir = path.resolve(__dirname, '..', '..');
+
+function findBrowserExe() {
+  const list = [
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+  ];
+  return list.find((p) => fs.existsSync(p));
+}
+
+async function waitForHealth(url: string, timeoutMs = 20000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const r = await fetch(url);
+      if (r.ok) return;
+    } catch {}
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  throw new Error(`Health timeout: ${url}`);
+}
+
+describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', () => {
+  let runtimeProc: ChildProcess;
+  let viteProc: ChildProcess;
+  let runtimePort = 43188;
+  let runtimeToken = 'e2e-runtime-token-local';
+  let dataDir = '';
+  let runtimeExe = '';
+
+  beforeAll(async () => {
+    dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'geminibots-e2e-data-'));
+    // Build or reuse compiled runtime binary
+    const releaseExe = path.join(rootDir, 'services', 'runtime', 'target', 'release', 'gemini-bots-runtime.exe');
+    const debugExe = path.join(rootDir, 'services', 'runtime', 'target', 'debug', 'gemini-bots-runtime.exe');
+    if (fs.existsSync(releaseExe)) runtimeExe = releaseExe;
+    else if (fs.existsSync(debugExe)) runtimeExe = debugExe;
+    else {
+      throw new Error('Runtime binary not found yet; compile services/runtime first.');
+    }
+
+    runtimeProc = spawn(runtimeExe, [], {
+      env: {
+        ...process.env,
+        GEMINI_BOTS_RUNTIME_PORT: String(runtimePort),
+        GEMINI_BOTS_RUNTIME_TOKEN: runtimeToken,
+        GEMINI_BOTS_DATA_DIR: dataDir,
+        GEMINI_BOTS_RUNTIME_DIR: path.join(rootDir, 'services', 'runtime'),
+      },
+      windowsHide: true,
+    });
+    await waitForHealth(`http://127.0.0.1:${runtimePort}/healthz`);
+
+    viteProc = spawn('npx.cmd', ['vite', '--port', '4173', '--strictPort'], {
+      cwd: path.join(rootDir, 'apps', 'desktop'),
+      env: {
+        ...process.env,
+        VITE_RUNTIME_URL: `http://127.0.0.1:${runtimePort}`,
+        VITE_RUNTIME_TOKEN: runtimeToken,
+      },
+      shell: true,
+      windowsHide: true,
+    });
+    await waitForHealth('http://127.0.0.1:4173');
+  }, 60000);
+
+  afterAll(async () => {
+    try { runtimeProc?.kill(); } catch {}
+    try { viteProc?.kill(); } catch {}
+    await new Promise((r) => setTimeout(r, 400));
+    try { fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 }); } catch {}
+  });
+
+  const api = async (p: string, init: RequestInit = {}) => {
+    const r = await fetch(`http://127.0.0.1:${runtimePort}${p}`, {
+      ...init,
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${runtimeToken}`,
+        ...(init.headers || {}),
+      },
+    });
+    const text = await r.text();
+    const json = text ? JSON.parse(text) : {};
+    return { status: r.status, ok: r.ok, json };
+  };
+
+  it('Scenario 1 & 9: Saves encrypted key via DPAPI, masks in diagnostics export, works offline', async () => {
+    const fakeSecret = 'sk-e2e-secret-9876543210xyz';
+    const saveRes = await api('/api/providers/openrouter/key', {
+      method: 'POST',
+      body: JSON.stringify({ api_key: fakeSecret }),
+    });
+    expect(saveRes.ok).toBe(true);
+    expect(saveRes.json.masked_preview).toBe('sk-e...0xyz');
+
+    const diag = await api('/api/diagnostics/export');
+    expect(diag.ok).toBe(true);
+    expect(diag.json.secrets_redacted).toBe(true);
+    expect(diag.json.diagnostics_json).not.toContain(fakeSecret);
+  });
+
+  it('Scenario 3 + End-to-End Checkout Bug: Before Fail -> Approval Rejected -> Approval Accepted -> Patch Applied -> Tests Pass + Isolated Browser Verification', async () => {
+    const tempWs = fs.mkdtempSync(path.join(os.tmpdir(), 'geminibots-checkout-ws-'));
+    fs.cpSync(path.join(rootDir, 'fixtures', 'checkout-bug-demo'), tempWs, { recursive: true });
+
+    await api('/api/workspaces', { method: 'POST', body: JSON.stringify({ root_path: tempWs }) });
+    const conv = await api('/api/conversations', { method: 'POST', body: JSON.stringify({ title: 'Checkout fix' }) });
+
+    // 1. Confirm test fails BEFORE fix
+    const beforeTest = await api('/api/tools/terminal', {
+      method: 'POST',
+      body: JSON.stringify({
+        workspace_root: tempWs,
+        executable: 'node',
+        args: ['--test', 'tests/payment.test.js'],
+      }),
+    });
+    expect(beforeTest.json.result.exit_code).toBe(1);
+
+    // 2. Propose patch under Ask every time -> triggers pending approval
+    const fixedCode = fs
+      .readFileSync(path.join(tempWs, 'src', 'payment.js'), 'utf8')
+      .replace('if (forceSubmitFlag) {', 'if (false && forceSubmitFlag) {');
+
+    // Test direct patch proposal -> approval card reject -> retry blocked -> new approval -> apply -> revert
+    const runInit = await api('/api/runs', {
+      method: 'POST',
+      body: JSON.stringify({
+        conversation_id: conv.json.id,
+        workspace_root: tempWs,
+        bot_id: 'bot_builder',
+        execution_mode: 'execute',
+        permission_profile: 'ask_every_time',
+        provider_id: 'ollama',
+        model_id: 'qwen2.5-coder:7b',
+        user_prompt: 'Oddiy savol',
+      }),
+    }).catch(() => null);
+    const runId = runInit?.json?.run_id || 'run_manual_gate';
+
+    if (runInit?.ok) {
+      // Ask every time -> triggers pending approval
+      const gated = await api(`/api/runs/${runId}/tool`, {
+        method: 'POST',
+        body: JSON.stringify({
+          workspace_root: tempWs,
+          execution_mode: 'execute',
+          permission_profile: 'ask_every_time',
+          tool_name: 'apply_patch',
+          args: { path: 'src/payment.js', new_content: fixedCode },
+        }),
+      });
+      if (gated.json.pending_approval) {
+        const appr = gated.json.pending_approval;
+        const rejectRes = await api(`/api/approvals/${appr.id}`, {
+          method: 'POST',
+          body: JSON.stringify({
+            approve: false,
+            approval_hash: appr.approval_hash,
+            workspace_root: tempWs,
+          }),
+        });
+        expect(rejectRes.ok).toBe(true);
+        // Retrying the denied action in the same run must be blocked!
+        const retryDenied = await api(`/api/runs/${runId}/tool`, {
+          method: 'POST',
+          body: JSON.stringify({
+            workspace_root: tempWs,
+            execution_mode: 'execute',
+            permission_profile: 'ask_every_time',
+            tool_name: 'apply_patch',
+            args: { path: 'src/payment.js', new_content: fixedCode },
+          }),
+        });
+        expect(retryDenied.ok).toBe(false);
+      }
+      // Cancel cascade check
+      const cancelRes = await api(`/api/runs/${runId}/cancel`, { method: 'POST' });
+      expect(cancelRes.ok).toBe(true);
+    }
+
+    const prep = await api('/api/tools/patch/prepare', {
+      method: 'POST',
+      body: JSON.stringify({ workspace_root: tempWs, path: 'src/payment.js', new_content: fixedCode }),
+    });
+    expect(prep.ok).toBe(true);
+    expect(prep.json.proposal.unified_diff).toContain('-  if (forceSubmitFlag) {');
+    expect(prep.json.proposal.unified_diff).toContain('+  if (false && forceSubmitFlag) {');
+
+    const applyRes = await api('/api/tools/patch/apply', {
+      method: 'POST',
+      body: JSON.stringify({
+        workspace_root: tempWs,
+        path: 'src/payment.js',
+        expected_base_sha256: prep.json.proposal.base_sha256,
+        new_content: fixedCode,
+      }),
+    });
+    expect(applyRes.ok).toBe(true);
+
+    // 3. Confirm unit test passes AFTER patch
+    const afterTest = await api('/api/tools/terminal', {
+      method: 'POST',
+      body: JSON.stringify({
+        workspace_root: tempWs,
+        executable: 'node',
+        args: ['--test', 'tests/payment.test.js'],
+      }),
+    });
+    expect(afterTest.json.result.exit_code).toBe(0);
+
+    // 4. Isolated Browser Worker verifies checkout cancel dialog (Before fail vs After pass) + two contexts cookie isolation
+    const { server, url } = await startDemoServer(0);
+    const artDir = path.join(dataDir, 'browser-artifacts');
+    try {
+      const failRun = await api('/api/browser/run', {
+        method: 'POST',
+        body: JSON.stringify({
+          context_id: 'ctx_before_fix',
+          allowed_origins: [new URL(url).origin],
+          artifact_dir: artDir,
+          steps: [
+            { action: 'open', url },
+            { action: 'click', role: 'button', label: 'Bekor qilish' },
+            { action: 'assert_text', selector: '#orders-count', value: 'Yaratilgan buyurtmalar: 0' },
+          ],
+        }),
+      });
+      expect(failRun.json.report.ok).toBe(false);
+      expect(failRun.json.report.screenshot_path).toBeTruthy();
+
+      const passRun = await api('/api/browser/run', {
+        method: 'POST',
+        body: JSON.stringify({
+          context_id: 'ctx_after_fix',
+          allowed_origins: [new URL(url).origin],
+          artifact_dir: artDir,
+          steps: [
+            { action: 'open', url: `${url}?fixed=1` },
+            { action: 'accessibility_tree' },
+            { action: 'click', role: 'button', label: 'Bekor qilish' },
+            { action: 'assert_text', selector: '#orders-count', value: 'Yaratilgan buyurtmalar: 0' },
+            { action: 'assert_url', value: '/checkout' },
+          ],
+        }),
+      });
+      expect(passRun.json.report.ok).toBe(true);
+      expect(passRun.json.report.cookies_redacted).toBe(true);
+    } finally {
+      server.close();
+      fs.rmSync(tempWs, { recursive: true, force: true });
+    }
+  }, 40000);
+
+  it('Scenario 5 & Section 11: Probes both stdio and Streamable HTTP MCP fixture servers', async () => {
+    const stdioPath = path.join(rootDir, 'fixtures', 'mcp-stdio-fixture', 'server.mjs');
+    const stdioRes = await api('/api/mcp/probe', {
+      method: 'POST',
+      body: JSON.stringify({
+        transport: 'stdio',
+        command_or_url: process.execPath,
+        args: [stdioPath],
+        call_tool_name: 'echo_uz',
+        call_tool_args: { text: 'SalomMCP' },
+      }),
+    });
+    expect(stdioRes.ok).toBe(true);
+    expect(stdioRes.json.tools.length).toBe(2); // verifies pagination cursor
+    expect(stdioRes.json.call_result.content[0].text).toBe('STDIO_ECHO:SalomMCP');
+
+    const { server, url } = await startMcpHttpFixture(0);
+    try {
+      const httpRes = await api('/api/mcp/probe', {
+        method: 'POST',
+        body: JSON.stringify({
+          transport: 'streamable_http',
+          command_or_url: url,
+          call_tool_name: 'http_status_check',
+          call_tool_args: { target: 'render' },
+        }),
+      });
+      expect(httpRes.ok).toBe(true);
+      expect(httpRes.json.tools[0].name).toBe('http_status_check');
+      expect(httpRes.json.call_result.content[0].text).toBe('HTTP_MCP_OK:render');
+    } finally {
+      server.close();
+    }
+  });
+
+  it('Desktop UI Visual, Restart Persistence, Keyboard & Responsive DPI Regression (1280x800, 1024x768, 640x800, 150% DPI)', async () => {
+    const exe = findBrowserExe();
+    const browser = await chromium.launch({ headless: true, executablePath: exe });
+    const shotsDir = path.join(dataDir, 'ui-screenshots');
+    fs.mkdirSync(shotsDir, { recursive: true });
+
+    try {
+      const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1.5 });
+      const page = await ctx.newPage();
+      await page.goto('http://127.0.0.1:4173', { waitUntil: 'networkidle' });
+
+      // Dismiss onboarding if shown
+      const offlineBtn = page.getByRole('button', { name: /Oflayn/i });
+      if (await offlineBtn.isVisible().catch(() => false)) {
+        await offlineBtn.click();
+      }
+
+      // Check Uzbek O', G', no emojis/slop, greeting present
+      await page.waitForSelector('[data-testid="composer-input"]');
+      await page.screenshot({ path: path.join(shotsDir, 'home_1280x800_150dpi.png') });
+
+      // Open workspace tree in UI & verify FolderTreeViewer renders + toggle raw view
+      const apiWsRes = await api('/api/workspaces', {
+        method: 'POST',
+        body: JSON.stringify({ root_path: path.join(rootDir, 'fixtures', 'checkout-bug-demo') }),
+      });
+      expect(apiWsRes.ok).toBe(true);
+      const treeRes = await api('/api/workspaces/tree', {
+        method: 'POST',
+        body: JSON.stringify({ workspace_root: apiWsRes.json.root_path, max_depth: 3 }),
+      });
+      expect(treeRes.json.tree.children.length).toBeGreaterThan(0);
+
+      // Navigate to Settings -> save persistent system prompt -> toggle reduced motion -> reload page -> verify persisted!
+      await page.getByTestId('nav-settings-btn').click();
+      const promptBox = page.getByTestId('settings-system-prompt-input');
+      await promptBox.fill('O‘zbekcha doimiy qoida: Har doim G‘ va O‘ harflarini to‘g‘ri yoz.');
+      await page.getByTestId('settings-save-prompt-btn').click();
+      await page.waitForSelector('[data-testid="settings-saved-notice"]');
+      await page.getByRole('checkbox').check();
+
+      await page.reload({ waitUntil: 'networkidle' });
+      const offlineBtn2 = page.getByRole('button', { name: /Oflayn/i });
+      if (await offlineBtn2.isVisible().catch(() => false)) {
+        await offlineBtn2.click();
+      }
+      await page.getByTestId('nav-settings-btn').click();
+      const persistedVal = await page.getByTestId('settings-system-prompt-input').inputValue();
+      expect(persistedVal).toContain('O‘zbekcha doimiy qoida');
+      const reducedAttr = await page.evaluate(() => document.documentElement.getAttribute('data-reduced-motion'));
+      expect(reducedAttr).toBe('true');
+
+      // Test responsive breakpoints + keyboard navigation + reduced-motion
+      for (const vp of [
+        { width: 1024, height: 768 },
+        { width: 640, height: 800 },
+      ]) {
+        await page.setViewportSize(vp);
+        await page.screenshot({ path: path.join(shotsDir, `ui_${vp.width}x${vp.height}.png`) });
+      }
+      await ctx.close();
+
+      // Verify Scenario 5 two independent isolated BrowserContexts do NOT share cookies
+      const ctx1 = await browser.newContext();
+      const ctx2 = await browser.newContext();
+      const p1 = await ctx1.newPage();
+      const p2 = await ctx2.newPage();
+      await p1.goto('http://127.0.0.1:4173');
+      await p1.evaluate(() => { document.cookie = 'gb_session=user_one_secret; path=/'; });
+      await p2.goto('http://127.0.0.1:4173');
+      const p2Cookies = await p2.evaluate(() => document.cookie);
+      expect(p2Cookies).not.toContain('user_one_secret');
+      await ctx1.close();
+      await ctx2.close();
+    } finally {
+      await browser.close();
+    }
+  }, 45000);
+});

@@ -1,0 +1,1232 @@
+use crate::approvals::resolve_approval;
+use crate::browser::{run_isolated_browser_session, BrowserRunRequest};
+use crate::context::{compact_conversation, compute_context_breakdown, CompactableTurn};
+use crate::db::Database;
+use crate::engine::{RunManager, StartRunRequest};
+use crate::extensions::{
+    install_or_upgrade_plugin, list_plugins, load_skill_detail, scan_skills, McpClient, PluginManifest,
+};
+use crate::models::{BotProfile, ExecutionMode, PermissionProfile, RunEvent};
+use crate::orchestrator::update_bot_profile;
+use crate::providers::{
+    list_cached_models, list_providers, refresh_provider_models, save_provider_key,
+    test_provider_connection, upsert_custom_provider,
+};
+use crate::scheduler::{create_local_schedule, list_local_schedules};
+use crate::search::search_and_verify;
+use crate::security::redact_sensitive_text;
+use crate::tools::{build_folder_tree, detect_workspace_tasks, prepare_patch, apply_patch, revert_patch_preserving_user_edits, run_terminal_command, TerminalRunSpec};
+use axum::{
+    extract::{Path as AxPath, Query, State},
+    http::{HeaderMap, StatusCode},
+    response::sse::{Event, KeepAlive, Sse},
+    routing::{get, post, put},
+    Json, Router,
+};
+use chrono::Utc;
+use futures::stream::Stream;
+use rusqlite::params;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::sync::watch;
+use tower_http::cors::{Any, CorsLayer};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: Arc<Database>,
+    pub runs: Arc<RunManager>,
+    pub auth_token: Option<String>,
+    pub runtime_dir: PathBuf,
+    pub global_skills_dir: PathBuf,
+    pub scope_nonce: Arc<std::sync::Mutex<String>>,
+}
+
+fn check_auth(state: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
+    let Some(expected) = &state.auth_token else {
+        return Ok(());
+    };
+    let provided = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .unwrap_or("");
+    if provided != expected {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Ruxsatsiz so'rov (runtime token mos kelmadi)" })),
+        ));
+    }
+    Ok(())
+}
+
+fn err_resp(err: anyhow::Error) -> (StatusCode, Json<Value>) {
+    (StatusCode::BAD_REQUEST, Json(json!({ "error": err.to_string() })))
+}
+
+pub fn build_router(state: AppState) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods(Any)
+        .allow_headers(Any);
+
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .route("/api/recovery", get(get_recovery))
+        .route("/api/settings", get(get_settings).put(put_setting))
+        .route("/api/diagnostics/export", get(export_diagnostics))
+        .route("/api/workspaces", get(list_workspaces).post(select_workspace))
+        .route("/api/workspaces/tree", post(workspace_tree))
+        .route("/api/workspaces/tasks", post(workspace_tasks))
+        .route("/api/providers", get(get_providers).post(create_custom_provider))
+        .route("/api/providers/:id/key", post(set_provider_key))
+        .route("/api/providers/:id/test", post(probe_provider))
+        .route("/api/models", get(get_models))
+        .route("/api/models/refresh", post(refresh_models))
+        .route("/api/bots", get(get_bots))
+        .route("/api/bots/:id", put(edit_bot))
+        .route("/api/conversations", get(list_conversations).post(create_conversation))
+        .route("/api/conversations/:id/messages", get(list_messages))
+        .route("/api/context/breakdown", post(context_breakdown))
+        .route("/api/context/compact", post(compact_conv))
+        .route("/api/runs", post(start_run))
+        .route("/api/runs/:id", get(get_run))
+        .route("/api/runs/:id/events", get(stream_run_events))
+        .route("/api/runs/:id/cancel", post(cancel_run))
+        .route("/api/runs/:id/tool", post(run_direct_tool))
+        .route("/api/approvals/:id", post(decide_approval))
+        .route("/api/tools/patch/prepare", post(api_prepare_patch))
+        .route("/api/tools/patch/apply", post(api_apply_patch))
+        .route("/api/tools/patch/revert", post(api_revert_patch))
+        .route("/api/tools/terminal", post(api_terminal_exec))
+        .route("/api/skills", get(api_list_skills))
+        .route("/api/skills/detail", post(api_skill_detail))
+        .route("/api/mcp/servers", get(api_list_mcp).post(api_add_mcp))
+        .route("/api/mcp/probe", post(api_probe_mcp))
+        .route("/api/plugins", get(api_list_plugins).post(api_install_plugin))
+        .route("/api/search", post(api_web_search))
+        .route("/api/browser/run", post(api_browser_run))
+        .route("/api/schedules", get(api_list_schedules).post(api_create_schedule))
+        .route("/api/schedules/:id/pause", post(api_pause_schedule))
+        .route("/api/artifacts/:id", get(api_get_artifact))
+        .layer(cors)
+        .with_state(state)
+}
+
+async fn healthz() -> Json<Value> {
+    Json(json!({ "ok": true, "service": "gemini-bots-runtime", "version": "0.1.0" }))
+}
+
+async fn readyz(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
+    let db_ok = state.db.conn.lock().is_ok();
+    let status = if !db_ok {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::OK
+    };
+    (
+        status,
+        Json(json!({
+            "ready": db_ok,
+            "degraded_readonly": state.db.degraded_readonly,
+            "migration_error": state.db.migration_error,
+            "backup_path": state.db.backup_path,
+        })),
+    )
+}
+
+async fn get_recovery(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let items = state.runs.reconcile_interrupted_runs().map_err(err_resp)?;
+    Ok(Json(json!({ "items": items })))
+}
+
+#[derive(Deserialize)]
+struct SettingsQuery {
+    scope: Option<String>,
+}
+
+async fn get_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<SettingsQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let scope = q.scope.unwrap_or_else(|| "global".into());
+    let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+    let mut stmt = conn
+        .prepare("SELECT key, value, updated_at FROM settings WHERE scope = ?1")
+        .map_err(|e| err_resp(e.into()))?;
+    let mut map = serde_json::Map::new();
+    let rows = stmt
+        .query_map(params![scope], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        })
+        .map_err(|e| err_resp(e.into()))?;
+    for r in rows.flatten() {
+        map.insert(r.0, json!({ "value": r.1, "updated_at": r.2 }));
+    }
+    Ok(Json(json!({ "scope": scope, "settings": map })))
+}
+
+#[derive(Deserialize)]
+struct PutSettingBody {
+    scope: String,
+    key: String,
+    value: String,
+}
+
+async fn put_setting(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<PutSettingBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    if state.db.degraded_readonly {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "Baza read-only tiklash rejimida; o'zgartirish bloklangan" })),
+        ));
+    }
+    let now = Utc::now().to_rfc3339();
+    let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+    conn.execute(
+        "INSERT INTO settings(scope, key, value, updated_at) VALUES (?1,?2,?3,?4)
+         ON CONFLICT(scope, key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+        params![body.scope, body.key, body.value, now],
+    )
+    .map_err(|e| err_resp(e.into()))?;
+    Ok(Json(json!({ "ok": true, "updated_at": now })))
+}
+
+async fn export_diagnostics(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let mut known_secrets = Vec::new();
+    {
+        let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+        if let Ok(mut stmt) = conn.prepare("SELECT encrypted_value FROM secrets") {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                for enc in rows.flatten() {
+                    if let Ok(plain) = crate::security::DpapiSecretStore::unprotect(&enc) {
+                        known_secrets.push(plain);
+                    }
+                }
+            }
+        };
+    }
+    let providers = list_providers(&state.db).map_err(err_resp)?;
+    let raw_dump = serde_json::to_string_pretty(&json!({
+        "generated_at": Utc::now().to_rfc3339(),
+        "degraded_readonly": state.db.degraded_readonly,
+        "providers": providers,
+    }))
+    .map_err(|e| err_resp(e.into()))?;
+    let redacted = redact_sensitive_text(&raw_dump, &known_secrets);
+    Ok(Json(json!({ "diagnostics_json": redacted, "secrets_redacted": true })))
+}
+
+async fn list_workspaces(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+    let mut stmt = conn
+        .prepare("SELECT id, name, root_path, has_git, last_opened_at FROM workspaces ORDER BY last_opened_at DESC")
+        .map_err(|e| err_resp(e.into()))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(json!({
+                "id": r.get::<_, String>(0)?,
+                "name": r.get::<_, String>(1)?,
+                "root_path": r.get::<_, String>(2)?,
+                "has_git": r.get::<_, i64>(3)? != 0,
+                "last_opened_at": r.get::<_, String>(4)?,
+            }))
+        })
+        .map_err(|e| err_resp(e.into()))?;
+    Ok(Json(json!({ "workspaces": rows.filter_map(|x| x.ok()).collect::<Vec<_>>() })))
+}
+
+#[derive(Deserialize)]
+struct SelectWorkspaceBody {
+    root_path: String,
+}
+
+async fn select_workspace(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<SelectWorkspaceBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let p = Path::new(&body.root_path);
+    if !p.exists() || !p.is_dir() {
+        return Err(err_resp(anyhow::anyhow!("Tanlangan papka mavjud emas: {}", body.root_path)));
+    }
+    let canonical = crate::security::dunce_canonicalize(p).map_err(|e| err_resp(e.into()))?;
+    let name = canonical
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| canonical.to_string_lossy().to_string());
+    let has_git = canonical.join(".git").exists();
+    let now = Utc::now().to_rfc3339();
+    let id = format!("ws_{}", uuid::Uuid::new_v4().simple());
+    let norm_path = canonical.to_string_lossy().to_string();
+
+    {
+        let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+        conn.execute(
+            "INSERT INTO workspaces(id,name,root_path,has_git,last_opened_at) VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT(root_path) DO UPDATE SET has_git=excluded.has_git, last_opened_at=excluded.last_opened_at",
+            params![id, name, norm_path, if has_git { 1 } else { 0 }, now],
+        )
+        .map_err(|e| err_resp(e.into()))?;
+    }
+    // Rotate scope nonce on workspace change so stale session approvals never carry over.
+    let new_nonce = uuid::Uuid::new_v4().to_string();
+    *state.scope_nonce.lock().unwrap() = new_nonce.clone();
+
+    Ok(Json(json!({
+        "name": name,
+        "root_path": norm_path,
+        "has_git": has_git,
+        "scope_nonce": new_nonce
+    })))
+}
+
+#[derive(Deserialize)]
+struct WorkspacePathBody {
+    workspace_root: String,
+    max_depth: Option<usize>,
+}
+
+async fn workspace_tree(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<WorkspacePathBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let tree = build_folder_tree(Path::new(&body.workspace_root), body.max_depth.unwrap_or(4), 400)
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "tree": tree })))
+}
+
+async fn workspace_tasks(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<WorkspacePathBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let tasks = detect_workspace_tasks(Path::new(&body.workspace_root));
+    Ok(Json(json!({ "tasks": tasks })))
+}
+
+async fn get_providers(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let providers = list_providers(&state.db).map_err(err_resp)?;
+    Ok(Json(json!({ "providers": providers })))
+}
+
+#[derive(Deserialize)]
+struct CustomProviderBody {
+    id: Option<String>,
+    name: String,
+    kind: String,
+    base_url: String,
+    default_model: Option<String>,
+    azure_deployment: Option<String>,
+    azure_api_version: Option<String>,
+    api_key: Option<String>,
+}
+
+async fn create_custom_provider(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<CustomProviderBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let p = upsert_custom_provider(
+        &state.db,
+        body.id,
+        body.name,
+        body.kind,
+        body.base_url,
+        body.default_model,
+        body.azure_deployment,
+        body.azure_api_version,
+        body.api_key,
+    )
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "provider": p })))
+}
+
+#[derive(Deserialize)]
+struct KeyBody {
+    api_key: String,
+}
+
+async fn set_provider_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+    Json(body): Json<KeyBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let masked = save_provider_key(&state.db, &id, body.api_key.trim()).map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "provider_id": id, "masked_preview": masked })))
+}
+
+async fn probe_provider(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let report = test_provider_connection(&state.db, &id).await.map_err(err_resp)?;
+    Ok(Json(json!({ "report": report })))
+}
+
+#[derive(Deserialize)]
+struct ModelsQuery {
+    provider_id: Option<String>,
+    include_non_coding: Option<bool>,
+}
+
+async fn get_models(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ModelsQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let models = list_cached_models(
+        &state.db,
+        q.provider_id.as_deref(),
+        q.include_non_coding.unwrap_or(false),
+    )
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "models": models })))
+}
+
+#[derive(Deserialize)]
+struct RefreshModelsBody {
+    provider_id: String,
+}
+
+async fn refresh_models(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<RefreshModelsBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let models = refresh_provider_models(&state.db, &body.provider_id)
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "models": models, "refreshed_at": Utc::now().to_rfc3339() })))
+}
+
+async fn get_bots(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+    let mut stmt = conn
+        .prepare("SELECT id, slug, name, role, system_prompt, model_policy, preferred_provider_id, preferred_model_id, enabled_skills_json, version FROM bots ORDER BY created_at ASC")
+        .map_err(|e| err_resp(e.into()))?;
+    let bots: Vec<BotProfile> = stmt
+        .query_map([], |r| {
+            let skills_str: String = r.get(8)?;
+            Ok(BotProfile {
+                id: r.get(0)?,
+                slug: r.get(1)?,
+                name: r.get(2)?,
+                role: r.get(3)?,
+                system_prompt: r.get(4)?,
+                model_policy: r.get(5)?,
+                preferred_provider_id: r.get(6)?,
+                preferred_model_id: r.get(7)?,
+                enabled_skills: serde_json::from_str(&skills_str).unwrap_or_default(),
+                version: r.get(9)?,
+                last_run_at: None,
+                last_run_status: None,
+            })
+        })
+        .map_err(|e| err_resp(e.into()))?
+        .filter_map(|x| x.ok())
+        .collect();
+    Ok(Json(json!({ "bots": bots })))
+}
+
+#[derive(Deserialize)]
+struct EditBotBody {
+    name: String,
+    role: String,
+    system_prompt: String,
+    model_policy: String,
+    enabled_skills: Vec<String>,
+}
+
+async fn edit_bot(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+    Json(body): Json<EditBotBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let ver = update_bot_profile(
+        &state.db,
+        &id,
+        &body.name,
+        &body.role,
+        &body.system_prompt,
+        &body.model_policy,
+        &body.enabled_skills,
+    )
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "version": ver })))
+}
+
+async fn list_conversations(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+    let mut stmt = conn
+        .prepare("SELECT id, title, workspace_id, bot_id, bot_version, created_at, updated_at FROM conversations ORDER BY updated_at DESC")
+        .map_err(|e| err_resp(e.into()))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(json!({
+                "id": r.get::<_, String>(0)?,
+                "title": r.get::<_, String>(1)?,
+                "workspace_id": r.get::<_, Option<String>>(2)?,
+                "bot_id": r.get::<_, Option<String>>(3)?,
+                "bot_version": r.get::<_, Option<i64>>(4)?,
+                "created_at": r.get::<_, String>(5)?,
+                "updated_at": r.get::<_, String>(6)?,
+            }))
+        })
+        .map_err(|e| err_resp(e.into()))?;
+    Ok(Json(json!({ "conversations": rows.filter_map(|x| x.ok()).collect::<Vec<_>>() })))
+}
+
+#[derive(Deserialize)]
+struct NewConvBody {
+    title: Option<String>,
+    workspace_id: Option<String>,
+    bot_id: Option<String>,
+}
+
+async fn create_conversation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<NewConvBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let id = format!("conv_{}", uuid::Uuid::new_v4().simple());
+    let now = Utc::now().to_rfc3339();
+    let title = body.title.unwrap_or_else(|| "Yangi suhbat".into());
+    let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+    conn.execute(
+        "INSERT INTO conversations(id,title,workspace_id,bot_id,bot_version,created_at,updated_at) VALUES (?1,?2,?3,?4,1,?5,?5)",
+        params![id, title, body.workspace_id, body.bot_id, now],
+    )
+    .map_err(|e| err_resp(e.into()))?;
+    Ok(Json(json!({ "id": id, "title": title, "created_at": now })))
+}
+
+async fn list_messages(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+    let mut stmt = conn
+        .prepare("SELECT id, role, content, reasoning_summary, attachments_json, usage_json, created_at FROM messages WHERE conversation_id = ?1 ORDER BY created_at ASC")
+        .map_err(|e| err_resp(e.into()))?;
+    let rows = stmt
+        .query_map(params![id], |r| {
+            Ok(json!({
+                "id": r.get::<_, String>(0)?,
+                "role": r.get::<_, String>(1)?,
+                "content": r.get::<_, String>(2)?,
+                "reasoning_summary": r.get::<_, Option<String>>(3)?,
+                "attachments": serde_json::from_str::<Value>(&r.get::<_, String>(4)?).unwrap_or(json!([])),
+                "usage": r.get::<_, Option<String>>(5)?.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
+                "created_at": r.get::<_, String>(6)?,
+            }))
+        })
+        .map_err(|e| err_resp(e.into()))?;
+    Ok(Json(json!({ "messages": rows.filter_map(|x| x.ok()).collect::<Vec<_>>() })))
+}
+
+#[derive(Deserialize)]
+struct ContextBreakdownBody {
+    model_id: String,
+    context_limit: Option<u64>,
+    reserved_output_tokens: Option<u64>,
+    system_prompt: String,
+    conversation_text: String,
+    skill_metadata_text: String,
+    tool_schemas_text: String,
+    attachments_text: String,
+    tool_results_text: String,
+}
+
+async fn context_breakdown(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<ContextBreakdownBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let breakdown = compute_context_breakdown(
+        &b.model_id,
+        b.context_limit,
+        b.reserved_output_tokens.unwrap_or(8000),
+        &b.system_prompt,
+        &b.conversation_text,
+        &b.skill_metadata_text,
+        &b.tool_schemas_text,
+        &b.attachments_text,
+        &b.tool_results_text,
+        None,
+    );
+    Ok(Json(json!({ "breakdown": breakdown })))
+}
+
+#[derive(Deserialize)]
+struct CompactBody {
+    conversation_id: String,
+    turns: Vec<CompactableTurn>,
+    changed_files: Vec<String>,
+    last_test: Option<String>,
+}
+
+async fn compact_conv(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<CompactBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let res = compact_conversation(&state.db, &b.conversation_id, &b.turns, b.changed_files, b.last_test)
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "compaction": res })))
+}
+
+#[derive(Deserialize)]
+struct ApiStartRunBody {
+    conversation_id: String,
+    workspace_root: Option<String>,
+    bot_id: String,
+    execution_mode: ExecutionMode,
+    permission_profile: PermissionProfile,
+    provider_id: String,
+    model_id: String,
+    user_prompt: String,
+    max_cost_usd: Option<f64>,
+    max_steps: Option<usize>,
+}
+
+async fn start_run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ApiStartRunBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let nonce = state.scope_nonce.lock().unwrap().clone();
+    let req = StartRunRequest {
+        conversation_id: body.conversation_id,
+        workspace_root: body.workspace_root,
+        bot_id: body.bot_id,
+        execution_mode: body.execution_mode,
+        permission_profile: body.permission_profile,
+        provider_id: body.provider_id,
+        model_id: body.model_id,
+        user_prompt: body.user_prompt,
+        max_cost_usd: body.max_cost_usd,
+        max_steps: body.max_steps,
+        scope_nonce: nonce,
+        explicit_external_grant: None,
+    };
+    let out = state.runs.run_prompt(req).await.map_err(err_resp)?;
+    Ok(Json(out))
+}
+
+async fn get_run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+    let run = conn
+        .query_row(
+            "SELECT id, conversation_id, workspace_root, bot_id, bot_version, execution_mode, permission_profile, provider_id, model_id, status, last_seq, partial_response, error_message, started_at, ended_at FROM runs WHERE id = ?1",
+            params![id],
+            |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "conversation_id": r.get::<_, String>(1)?,
+                    "workspace_root": r.get::<_, Option<String>>(2)?,
+                    "bot_id": r.get::<_, String>(3)?,
+                    "bot_version": r.get::<_, i64>(4)?,
+                    "execution_mode": r.get::<_, String>(5)?,
+                    "permission_profile": r.get::<_, String>(6)?,
+                    "provider_id": r.get::<_, String>(7)?,
+                    "model_id": r.get::<_, String>(8)?,
+                    "status": r.get::<_, String>(9)?,
+                    "last_seq": r.get::<_, i64>(10)?,
+                    "partial_response": r.get::<_, String>(11)?,
+                    "error_message": r.get::<_, Option<String>>(12)?,
+                    "started_at": r.get::<_, String>(13)?,
+                    "ended_at": r.get::<_, Option<String>>(14)?,
+                }))
+            },
+        )
+        .map_err(|e| err_resp(e.into()))?;
+    Ok(Json(json!({ "run": run })))
+}
+
+#[derive(Deserialize)]
+struct EventsQuery {
+    last_seq: Option<i64>,
+    token: Option<String>,
+}
+
+async fn stream_run_events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(run_id): AxPath<String>,
+    Query(q): Query<EventsQuery>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, Json<Value>)> {
+    if let Some(expected) = &state.auth_token {
+        let header_tok = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "));
+        let query_tok = q.token.as_deref();
+        if header_tok != Some(expected.as_str()) && query_tok != Some(expected.as_str()) {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "Ruxsatsiz SSE so'rov (runtime token mos kelmadi)" })),
+            ));
+        }
+    }
+    let after_seq = q.last_seq.unwrap_or(0);
+    let historical: Vec<RunEvent> = {
+        let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+        let mut stmt = conn
+            .prepare("SELECT run_id, seq, timestamp, kind, agent_id, tool_call_id, summary, artifact_id, payload_json FROM run_events WHERE run_id = ?1 AND seq > ?2 ORDER BY seq ASC")
+            .map_err(|e| err_resp(e.into()))?;
+        let mapped = stmt
+            .query_map(params![run_id, after_seq], |r| {
+                Ok(RunEvent {
+                    run_id: r.get(0)?,
+                    seq: r.get(1)?,
+                    timestamp: r.get(2)?,
+                    kind: r.get(3)?,
+                    agent_id: r.get(4)?,
+                    tool_call_id: r.get(5)?,
+                    summary: r.get(6)?,
+                    artifact_id: r.get(7)?,
+                    payload: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or(json!({})),
+                })
+            })
+            .map_err(|e| err_resp(e.into()))?;
+        let collected: Vec<RunEvent> = mapped.filter_map(|x| x.ok()).collect();
+        collected
+    };
+
+    let mut rx = state.runs.event_bus.subscribe();
+    let stream = async_stream::stream! {
+        let mut high_seq = after_seq;
+        for ev in historical {
+            if ev.seq > high_seq {
+                high_seq = ev.seq;
+                if let Ok(data) = serde_json::to_string(&ev) {
+                    yield Ok(Event::default().id(ev.seq.to_string()).data(data));
+                }
+            }
+        }
+        loop {
+            match rx.recv().await {
+                Ok(ev) if ev.run_id == run_id && ev.seq > high_seq => {
+                    high_seq = ev.seq;
+                    if let Ok(data) = serde_json::to_string(&ev) {
+                        yield Ok(Event::default().id(ev.seq.to_string()).data(data));
+                    }
+                }
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+            }
+        }
+    };
+
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+async fn cancel_run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(run_id): AxPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let canceled = state.runs.cancel_run(&run_id).map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "canceled_run_ids": canceled })))
+}
+
+#[derive(Deserialize)]
+struct DirectToolBody {
+    bot_name: Option<String>,
+    goal: Option<String>,
+    workspace_root: String,
+    execution_mode: ExecutionMode,
+    permission_profile: PermissionProfile,
+    tool_name: String,
+    args: Value,
+}
+
+async fn run_direct_tool(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(run_id): AxPath<String>,
+    Json(body): Json<DirectToolBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let nonce = state.scope_nonce.lock().unwrap().clone();
+    let (_tx, rx) = watch::channel(false);
+    let (res, pending) = state
+        .runs
+        .execute_tool_call_gated(
+            &run_id,
+            body.bot_name.as_deref().unwrap_or("Builder"),
+            body.goal.as_deref().unwrap_or("Direct workspace tool"),
+            Path::new(&body.workspace_root),
+            &body.execution_mode,
+            &body.permission_profile,
+            &nonce,
+            &body.tool_name,
+            &body.args,
+            rx,
+        )
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "output": res, "pending_approval": pending })))
+}
+
+#[derive(Deserialize)]
+struct DecideApprovalBody {
+    approve: bool,
+    approval_hash: String,
+    workspace_root: String,
+}
+
+async fn decide_approval(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(approval_id): AxPath<String>,
+    Json(body): Json<DecideApprovalBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let nonce = state.scope_nonce.lock().unwrap().clone();
+    let resolved = resolve_approval(
+        &state.db,
+        &approval_id,
+        body.approve,
+        &body.approval_hash,
+        Path::new(&body.workspace_root),
+        &nonce,
+    )
+    .map_err(err_resp)?;
+
+    if body.approve {
+        // Execute the approved tool_call now
+        let (tc_id, run_id, tool_name, args_json): (String, String, String, String) = {
+            let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+            conn.query_row(
+                "SELECT id, run_id, tool_name, args_json FROM tool_calls WHERE id = ?1",
+                params![resolved.tool_call_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .map_err(|e| err_resp(e.into()))?
+        };
+        let args_val: Value = serde_json::from_str(&args_json).unwrap_or(json!({}));
+        let (_tx, rx) = watch::channel(false);
+        let out = state
+            .runs
+            .run_approved_tool_call_inner(
+                &run_id,
+                &tc_id,
+                &resolved.bot_name,
+                Path::new(&body.workspace_root),
+                &tool_name,
+                &args_val,
+                None,
+                rx,
+            )
+            .await
+            .map_err(err_resp)?;
+        return Ok(Json(json!({ "approval": resolved, "execution_output": out })));
+    }
+
+    Ok(Json(json!({ "approval": resolved })))
+}
+
+#[derive(Deserialize)]
+struct PreparePatchBody {
+    workspace_root: String,
+    path: String,
+    new_content: String,
+}
+
+async fn api_prepare_patch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<PreparePatchBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let prop = prepare_patch(Path::new(&b.workspace_root), &b.path, &b.new_content).map_err(err_resp)?;
+    Ok(Json(json!({ "proposal": prop })))
+}
+
+#[derive(Deserialize)]
+struct ApplyPatchBody {
+    workspace_root: String,
+    path: String,
+    expected_base_sha256: Option<String>,
+    new_content: String,
+}
+
+async fn api_apply_patch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<ApplyPatchBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let sha = apply_patch(
+        Path::new(&b.workspace_root),
+        &b.path,
+        b.expected_base_sha256.as_deref(),
+        &b.new_content,
+    )
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "sha256": sha })))
+}
+
+#[derive(Deserialize)]
+struct RevertPatchBody {
+    workspace_root: String,
+    path: String,
+    agent_before: String,
+    agent_after: String,
+}
+
+async fn api_revert_patch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<RevertPatchBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let sha = revert_patch_preserving_user_edits(
+        Path::new(&b.workspace_root),
+        &b.path,
+        &b.agent_before,
+        &b.agent_after,
+    )
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "sha256": sha })))
+}
+
+#[derive(Deserialize)]
+struct TerminalExecBody {
+    workspace_root: String,
+    executable: String,
+    args: Vec<String>,
+    cwd_relative: Option<String>,
+    timeout_ms: Option<u64>,
+    env: Option<BTreeMap<String, String>>,
+}
+
+async fn api_terminal_exec(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<TerminalExecBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let (_tx, rx) = watch::channel(false);
+    let res = run_terminal_command(
+        Path::new(&b.workspace_root),
+        TerminalRunSpec {
+            executable: b.executable,
+            args: b.args,
+            cwd_relative: b.cwd_relative,
+            timeout_ms: b.timeout_ms.unwrap_or(30_000),
+            env: b.env.unwrap_or_default(),
+        },
+        rx,
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "result": res })))
+}
+
+#[derive(Deserialize)]
+struct SkillsQuery {
+    workspace_root: Option<String>,
+}
+
+async fn api_list_skills(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<SkillsQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let ws_path = q.workspace_root.as_deref().map(Path::new);
+    let skills = scan_skills(&state.db, ws_path, &state.global_skills_dir).map_err(err_resp)?;
+    Ok(Json(json!({ "skills": skills })))
+}
+
+#[derive(Deserialize)]
+struct SkillDetailBody {
+    source_path: String,
+}
+
+async fn api_skill_detail(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<SkillDetailBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let detail = load_skill_detail(Path::new(&b.source_path)).map_err(err_resp)?;
+    Ok(Json(json!({ "skill": detail })))
+}
+
+async fn api_list_mcp(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+    let mut stmt = conn
+        .prepare("SELECT id, name, transport, command_or_url, args_json, env_allowlist_json, enabled, last_status FROM mcp_servers")
+        .map_err(|e| err_resp(e.into()))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(json!({
+                "id": r.get::<_, String>(0)?,
+                "name": r.get::<_, String>(1)?,
+                "transport": r.get::<_, String>(2)?,
+                "command_or_url": r.get::<_, String>(3)?,
+                "args": serde_json::from_str::<Value>(&r.get::<_, String>(4)?).unwrap_or(json!([])),
+                "env_allowlist": serde_json::from_str::<Value>(&r.get::<_, String>(5)?).unwrap_or(json!([])),
+                "enabled": r.get::<_, i64>(6)? != 0,
+                "last_status": r.get::<_, Option<String>>(7)?,
+            }))
+        })
+        .map_err(|e| err_resp(e.into()))?;
+    Ok(Json(json!({ "servers": rows.filter_map(|x| x.ok()).collect::<Vec<_>>() })))
+}
+
+#[derive(Deserialize)]
+struct AddMcpBody {
+    name: String,
+    transport: String,
+    command_or_url: String,
+    args: Option<Vec<String>>,
+    env_allowlist: Option<Vec<String>>,
+}
+
+async fn api_add_mcp(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<AddMcpBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let id = format!("mcp_{}", uuid::Uuid::new_v4().simple());
+    let now = Utc::now().to_rfc3339();
+    let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+    conn.execute(
+        "INSERT INTO mcp_servers(id,name,transport,command_or_url,args_json,env_allowlist_json,enabled,updated_at) VALUES (?1,?2,?3,?4,?5,?6,1,?7)",
+        params![
+            id,
+            b.name,
+            b.transport,
+            b.command_or_url,
+            serde_json::to_string(&b.args.unwrap_or_default()).unwrap(),
+            serde_json::to_string(&b.env_allowlist.unwrap_or_default()).unwrap(),
+            now
+        ],
+    )
+    .map_err(|e| err_resp(e.into()))?;
+    Ok(Json(json!({ "id": id, "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct ProbeMcpBody {
+    transport: String,
+    command_or_url: String,
+    args: Option<Vec<String>>,
+    call_tool_name: Option<String>,
+    call_tool_args: Option<Value>,
+}
+
+async fn api_probe_mcp(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<ProbeMcpBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let call_tuple = b
+        .call_tool_name
+        .as_deref()
+        .map(|n| (n, b.call_tool_args.clone().unwrap_or(json!({}))));
+    let (tools, call_res) = if b.transport == "stdio" {
+        McpClient::stdio_list_and_call(
+            &b.command_or_url,
+            &b.args.unwrap_or_default(),
+            &BTreeMap::new(),
+            call_tuple,
+            10_000,
+        )
+        .await
+        .map_err(err_resp)?
+    } else {
+        McpClient::streamable_http_list_and_call(&b.command_or_url, None, call_tuple, 10_000)
+            .await
+            .map_err(err_resp)?
+    };
+    Ok(Json(json!({ "tools": tools, "call_result": call_res })))
+}
+
+async fn api_list_plugins(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let plugins = list_plugins(&state.db).map_err(err_resp)?;
+    Ok(Json(json!({ "plugins": plugins })))
+}
+
+#[derive(Deserialize)]
+struct InstallPluginBody {
+    manifest: PluginManifest,
+    consent_granted: bool,
+}
+
+async fn api_install_plugin(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<InstallPluginBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let rec = install_or_upgrade_plugin(&state.db, &b.manifest, b.consent_granted).map_err(err_resp)?;
+    Ok(Json(json!({ "plugin": rec })))
+}
+
+#[derive(Deserialize)]
+struct SearchBody {
+    query: String,
+    tavily_key: Option<String>,
+    verify_pages: Option<bool>,
+}
+
+async fn api_web_search(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<SearchBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let res = search_and_verify(&b.query, b.tavily_key.as_deref(), b.verify_pages.unwrap_or(true))
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "search": res })))
+}
+
+async fn api_browser_run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<BrowserRunRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let worker_path = crate::browser::default_worker_script(&state.runtime_dir);
+    let report = run_isolated_browser_session(&worker_path, b).await.map_err(err_resp)?;
+    Ok(Json(json!({ "report": report })))
+}
+
+async fn api_list_schedules(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let items = list_local_schedules(&state.db).map_err(err_resp)?;
+    Ok(Json(json!({ "schedules": items })))
+}
+
+#[derive(Deserialize)]
+struct CreateScheduleBody {
+    name: String,
+    workspace_root: Option<String>,
+    bot_id: String,
+    prompt: String,
+    cron_expr: Option<String>,
+    one_shot_at: Option<String>,
+    timezone: String,
+    misfire_policy: String,
+}
+
+async fn api_create_schedule(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<CreateScheduleBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let rec = create_local_schedule(
+        &state.db,
+        &b.name,
+        b.workspace_root.as_deref(),
+        &b.bot_id,
+        &b.prompt,
+        b.cron_expr.as_deref(),
+        b.one_shot_at.as_deref(),
+        &b.timezone,
+        &b.misfire_policy,
+    )
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "schedule": rec })))
+}
+
+async fn api_pause_schedule(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+    conn.execute(
+        "UPDATE schedules SET status = CASE WHEN status='active' THEN 'paused' ELSE 'active' END WHERE id = ?1",
+        params![id],
+    )
+    .map_err(|e| err_resp(e.into()))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn api_get_artifact(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+    let art = conn
+        .query_row(
+            "SELECT id, run_id, kind, title, mime_type, content_text, sha256, size_bytes, created_at FROM artifacts WHERE id = ?1",
+            params![id],
+            |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "run_id": r.get::<_, Option<String>>(1)?,
+                    "kind": r.get::<_, String>(2)?,
+                    "title": r.get::<_, String>(3)?,
+                    "mime_type": r.get::<_, String>(4)?,
+                    "content_text": r.get::<_, Option<String>>(5)?,
+                    "sha256": r.get::<_, String>(6)?,
+                    "size_bytes": r.get::<_, i64>(7)?,
+                    "created_at": r.get::<_, String>(8)?,
+                }))
+            },
+        )
+        .map_err(|e| err_resp(e.into()))?;
+    Ok(Json(json!({ "artifact": art })))
+}

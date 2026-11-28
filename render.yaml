@@ -1,0 +1,54 @@
+services:
+  - type: web
+    name: gemini-bots-api
+    runtime: node
+    plan: free # Eslatma: free rejada 15 daqiqa harakatsizlikda uxlaydi; doimiy tezlik uchun 'starter' tanlang
+    rootDir: services/cloud
+    buildCommand: npm install && npm run build
+    startCommand: npm run start
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: gemini-bots-db
+          property: connectionString
+      - key: JWT_SECRET
+        generateValue: true
+      - key: STRIPE_SECRET_KEY
+        sync: false
+      - key: STRIPE_WEBHOOK_SECRET
+        sync: false
+      - key: STRIPE_PRICE_STUDIO_MONTHLY
+        sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: NVIDIA_NIM_API_KEY
+        sync: false
+
+  # Muhim: Render'da Background Worker bepul (free) rejada qo'llab-quvvatlanmaydi; Starter ($7/oy) talab qilinadi.
+  # Desktop yopiq paytida cloud schedule kafolati aynan shu worker'ga tayanadi.
+  - type: worker
+    name: gemini-bots-worker
+    runtime: node
+    plan: starter
+    rootDir: services/cloud
+    buildCommand: npm install && npm run build
+    startCommand: npm run worker
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: gemini-bots-db
+          property: connectionString
+      - key: STRIPE_SECRET_KEY
+        sync: false
+
+databases:
+  - name: gemini-bots-db
+    # Eslatma: Free Postgres 30 kunda muddati tugaydi; production uchun basic-256mb+ tanlang.
+    plan: free
+    databaseName: geminibots
+    user: geminibots

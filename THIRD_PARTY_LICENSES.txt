@@ -1,0 +1,14 @@
+# Gemini Bots — Uchinchi Tomon Litsenziyalari (Third-Party Licenses)
+
+1. Shriftlar (SIL Open Font License 1.1):
+   - Inter (`@fontsource/inter`) — Copyright The Inter Project Authors (OFL-1.1)
+   - JetBrains Mono (`@fontsource/jetbrains-mono`) — Copyright JetBrains s.r.o. (OFL-1.1)
+   - Source Serif 4 (`@fontsource/source-serif-4`) — Copyright Adobe (OFL-1.1)
+
+2. Desktop va Backend kutubxonalari:
+   - Tauri v2 (Apache-2.0 / MIT)
+   - React 19, Vite, markdown-it, DOMPurify, highlight.js, Lucide Icons (MIT / ISC / Apache-2.0)
+   - Rust Runtime: axum, tokio, reqwest, rusqlite (bundled SQLite Public Domain), serde, similar, windows-sys, cron, chrono, chrono-tz, sha2, walkdir, globset (MIT / Apache-2.0)
+   - Cloud & Sandbox: Fastify, pg, stripe, zod, vitest, playwright-core (MIT / Apache-2.0)
+
+Barcha to'liq litsenziya matnlari bog'liq paketlarning npm / Cargo manifestlarida ko'rsatilgan.

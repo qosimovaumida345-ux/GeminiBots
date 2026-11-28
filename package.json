@@ -1,0 +1,30 @@
+{
+  "name": "gemini-bots-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Gemini Bots — Windows uchun o'zbek tilidagi agentli dasturlash studiyasi",
+  "workspaces": [
+    "apps/desktop",
+    "services/cloud",
+    "services/sandbox",
+    "tools/eval-coding-models",
+    "fixtures/checkout-bug-demo",
+    "fixtures/mcp-stdio-fixture",
+    "fixtures/mcp-http-fixture",
+    "tests/e2e"
+  ],
+  "scripts": {
+    "dev:runtime": "cargo run --manifest-path services/runtime/Cargo.toml",
+    "dev:desktop": "npm --prefix apps/desktop run dev",
+    "dev:cloud": "npm --prefix services/cloud run dev",
+    "dev:worker": "npm --prefix services/cloud run worker",
+    "dev:sandbox": "npm --prefix services/sandbox run dev",
+    "test:runtime": "cargo test --manifest-path services/runtime/Cargo.toml",
+    "test:desktop": "npm --prefix apps/desktop run typecheck && npm --prefix apps/desktop run test && npm --prefix apps/desktop run build",
+    "test:cloud": "npm --prefix services/cloud run typecheck && npm --prefix services/cloud run test",
+    "test:sandbox": "npm --prefix services/sandbox run typecheck && npm --prefix services/sandbox run test",
+    "test:e2e": "npm --prefix tests/e2e run test",
+    "build:sidecar": "node tools/build-sidecar.mjs",
+    "build:installer": "npm run build:sidecar && npm --prefix apps/desktop run tauri:build"
+  }
+}

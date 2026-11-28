@@ -1,0 +1,40 @@
+# Node / JS / TS
+node_modules/
+dist/
+dist-ssr/
+.vite/
+*.tsbuildinfo
+
+# Rust / Tauri
+target/
+services/runtime/target/
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/
+apps/desktop/src-tauri/binaries/*.exe
+
+# Databases & backups
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.bak.*
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.pfx
+*.p12
+
+# Test outputs & local runtime artifacts
+playwright-report/
+test-results/
+.gemini-bots-data/
+*.log
+
+# Keep release checksums & licenses
+!SHA256SUMS.txt
+!THIRD_PARTY_LICENSES.txt

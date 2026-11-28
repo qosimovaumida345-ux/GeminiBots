@@ -1,0 +1,52 @@
+[package]
+name = "gemini-bots-runtime"
+version = "0.1.0"
+edition = "2021"
+description = "Gemini Bots local agent runtime sidecar for Windows"
+
+[dependencies]
+axum = { version = "0.7", features = ["macros"] }
+tokio = { version = "1.40", features = ["full"] }
+tokio-stream = "0.1"
+futures = "0.3"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml = "0.9"
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+reqwest = { version = "0.12", features = ["json", "stream", "rustls-tls"], default-features = false }
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+cron = "0.13"
+uuid = { version = "1.11", features = ["v4", "serde"] }
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+similar = "2.6"
+walkdir = "2.5"
+globset = "0.4"
+ignore = "0.4"
+regex = "1.11"
+url = "2.5"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+thiserror = "2.0"
+anyhow = "1.0"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+async-stream = "0.3"
+bytes = "1.8"
+encoding_rs = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_System_Memory",
+] }
+
+[dev-dependencies]
+tempfile = "3.13"
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"

@@ -1,0 +1,350 @@
+use crate::db::Database;
+use crate::models::{ModelMetadata, ProviderConfig};
+use anyhow::{anyhow, Result};
+use chrono::Utc;
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use tokio::sync::Semaphore;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerTaskSpec {
+    pub id: String,
+    pub bot_slug: String,
+    pub goal: String,
+    pub target_files: Vec<String>,
+    pub depends_on: Vec<String>,
+    pub retryable: bool,
+    pub evidence: Vec<String>,
+    pub deadline_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerTaskResult {
+    pub task_id: String,
+    pub status: String, // completed | failed | canceled | uncertain
+    pub findings: Vec<String>,
+    pub artifact_ids: Vec<String>,
+    pub verified: Vec<String>,
+    pub open_items: Vec<String>,
+}
+
+/// Dual load balancer #1: TaskScheduler (respects max 3 parallel workers, file write locks, dependencies, and leases).
+pub struct TaskScheduler {
+    pub max_parallel: usize,
+    pub sem: Arc<Semaphore>,
+    pub active_file_writers: Arc<Mutex<HashMap<String, String>>>,
+    pub leases: Arc<Mutex<HashMap<String, i64>>>,
+}
+
+impl TaskScheduler {
+    pub fn new(max_parallel: usize) -> Self {
+        Self {
+            max_parallel: max_parallel.clamp(1, 3),
+            sem: Arc::new(Semaphore::new(max_parallel.clamp(1, 3))),
+            active_file_writers: Arc::new(Mutex::new(HashMap::new())),
+            leases: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn try_acquire_file_writes(&self, task_id: &str, files: &[String]) -> bool {
+        let Ok(mut map) = self.active_file_writers.lock() else {
+            return false;
+        };
+        for f in files {
+            if let Some(owner) = map.get(f) {
+                if owner != task_id {
+                    return false;
+                }
+            }
+        }
+        for f in files {
+            map.insert(f.clone(), task_id.to_string());
+        }
+        true
+    }
+
+    pub fn release_file_writes(&self, task_id: &str) {
+        if let Ok(mut map) = self.active_file_writers.lock() {
+            map.retain(|_, owner| owner != task_id);
+        }
+    }
+
+    pub fn heartbeat(&self, task_id: &str) {
+        if let Ok(mut map) = self.leases.lock() {
+            map.insert(task_id.to_string(), Utc::now().timestamp_millis());
+        }
+    }
+
+    pub fn expired_leases(&self, ttl_ms: i64) -> Vec<String> {
+        let now = Utc::now().timestamp_millis();
+        let Ok(map) = self.leases.lock() else {
+            return Vec::new();
+        };
+        map.iter()
+            .filter_map(|(k, ts)| if now - *ts > ttl_ms { Some(k.clone()) } else { None })
+            .collect()
+    }
+
+    /// Computes waves of ready tasks respecting dependencies and serializing overlapping file writes.
+    pub fn schedule_ready_wave(
+        &self,
+        tasks: &[WorkerTaskSpec],
+        completed: &HashSet<String>,
+        running: &HashSet<String>,
+    ) -> Vec<WorkerTaskSpec> {
+        let mut wave = Vec::new();
+        let mut wave_write_files = HashSet::new();
+        let slots = self.max_parallel.saturating_sub(running.len());
+        for t in tasks {
+            if wave.len() >= slots {
+                break;
+            }
+            if completed.contains(&t.id) || running.contains(&t.id) {
+                continue;
+            }
+            if !t.depends_on.iter().all(|d| completed.contains(d)) {
+                continue;
+            }
+            if t.target_files.iter().any(|f| wave_write_files.contains(f)) {
+                // Serialize overlapping edits on the same file so reads stay parallel and writes stay safe.
+                continue;
+            }
+            for f in &t.target_files {
+                wave_write_files.insert(f.clone());
+            }
+            wave.push(t.clone());
+        }
+        wave
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EndpointHealth {
+    pub cooldown_until_ms: i64,
+    pub consecutive_failures: u32,
+    pub queue_depth: usize,
+    pub last_retry_after_secs: Option<u64>,
+}
+
+/// Dual load balancer #2: ModelRouter (capability, cost, context, privacy, health, 429 Retry-After + backoff + shared deadline).
+pub struct ModelRouter {
+    pub health: Arc<Mutex<HashMap<String, EndpointHealth>>>,
+    pub client_inflight: Arc<Mutex<HashMap<String, usize>>>,
+    pub max_inflight_per_client: usize,
+}
+
+impl ModelRouter {
+    pub fn new(max_inflight_per_client: usize) -> Self {
+        Self {
+            health: Arc::new(Mutex::new(HashMap::new())),
+            client_inflight: Arc::new(Mutex::new(HashMap::new())),
+            max_inflight_per_client: max_inflight_per_client.max(1),
+        }
+    }
+
+    pub fn try_enter_client(&self, client_key: &str) -> Result<()> {
+        let mut map = self.client_inflight.lock().map_err(|_| anyhow!("lock"))?;
+        let count = map.entry(client_key.to_string()).or_insert(0);
+        if *count >= self.max_inflight_per_client {
+            return Err(anyhow!("Mijoz navbati to'lgan (fairness chegarasi: {})", self.max_inflight_per_client));
+        }
+        *count += 1;
+        Ok(())
+    }
+
+    pub fn leave_client(&self, client_key: &str) {
+        if let Ok(mut map) = self.client_inflight.lock() {
+            if let Some(c) = map.get_mut(client_key) {
+                *c = c.saturating_sub(1);
+            }
+        }
+    }
+
+    pub fn record_rate_limit(&self, provider_id: &str, retry_after_secs: Option<u64>, budget_remaining_ms: u64) -> u64 {
+        let now_ms = Utc::now().timestamp_millis();
+        let mut map = self.health.lock().unwrap();
+        let entry = map.entry(provider_id.to_string()).or_insert(EndpointHealth {
+            cooldown_until_ms: 0,
+            consecutive_failures: 0,
+            queue_depth: 0,
+            last_retry_after_secs: None,
+        });
+        entry.consecutive_failures += 1;
+        entry.last_retry_after_secs = retry_after_secs;
+        let base_wait_ms = match retry_after_secs {
+            Some(sec) => sec * 1000,
+            None => (500u64 * (1u64 << entry.consecutive_failures.min(4))).min(8000),
+        };
+        let bounded_ms = base_wait_ms.min(budget_remaining_ms);
+        entry.cooldown_until_ms = now_ms + bounded_ms as i64;
+        bounded_ms
+    }
+
+    pub fn record_success(&self, provider_id: &str) {
+        if let Ok(mut map) = self.health.lock() {
+            map.insert(
+                provider_id.to_string(),
+                EndpointHealth {
+                    cooldown_until_ms: 0,
+                    consecutive_failures: 0,
+                    queue_depth: 0,
+                    last_retry_after_secs: None,
+                },
+            );
+        }
+    }
+
+    pub fn select_best<'a>(
+        &self,
+        providers: &'a [ProviderConfig],
+        models: &'a [ModelMetadata],
+        required_context: u64,
+        require_tools: bool,
+        local_only_privacy: bool,
+        prefer_low_cost: bool,
+    ) -> Option<(&'a ProviderConfig, &'a ModelMetadata)> {
+        let now_ms = Utc::now().timestamp_millis();
+        let health_map = self.health.lock().ok();
+        let mut candidates: Vec<(&ProviderConfig, &ModelMetadata, f64)> = Vec::new();
+
+        for m in models {
+            if m.historical_only || !m.is_coding_candidate {
+                continue;
+            }
+            if require_tools && m.supports_tools == Some(false) {
+                continue;
+            }
+            if let Some(ctx) = m.context_length {
+                if ctx < required_context {
+                    continue;
+                }
+            }
+            let Some(p) = providers.iter().find(|p| p.id == m.provider_id) else {
+                continue;
+            };
+            if p.requires_key && !p.has_key {
+                continue;
+            }
+            if local_only_privacy && !p.base_url.starts_with("http://127.0.0.1") && !p.base_url.starts_with("http://localhost") {
+                continue;
+            }
+            if let Some(hm) = &health_map {
+                if let Some(h) = hm.get(&p.id) {
+                    if h.cooldown_until_ms > now_ms {
+                        continue;
+                    }
+                }
+            }
+            let cost = m.prompt_price_per_m.unwrap_or(1.0) + m.completion_price_per_m.unwrap_or(2.0);
+            let score = if prefer_low_cost {
+                100.0 - cost.min(99.0)
+            } else {
+                m.coding_badge
+                    .as_ref()
+                    .map(|b| b.pass_rate * 100.0)
+                    .unwrap_or(60.0)
+                    - (cost * 0.5)
+            };
+            candidates.push((p, m, score));
+        }
+
+        candidates.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+        candidates.first().map(|(p, m, _)| (*p, *m))
+    }
+}
+
+pub fn update_bot_profile(
+    db: &Database,
+    id: &str,
+    name: &str,
+    role: &str,
+    system_prompt: &str,
+    model_policy: &str,
+    enabled_skills: &[String],
+) -> Result<i64> {
+    let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+    let prev_ver: i64 = conn
+        .query_row("SELECT version FROM bots WHERE id = ?1", params![id], |r| r.get(0))
+        .unwrap_or(0);
+    let new_ver = prev_ver + 1;
+    let now = Utc::now().to_rfc3339();
+    let skills_json = serde_json::to_string(enabled_skills)?;
+    conn.execute(
+        "UPDATE bots SET name=?2, role=?3, system_prompt=?4, model_policy=?5, enabled_skills_json=?6, version=?7, updated_at=?8 WHERE id=?1",
+        params![id, name, role, system_prompt, model_policy, skills_json, new_ver, now],
+    )?;
+    // Old bot_versions rows remain immutable so historical runs still reference their exact version instructions!
+    conn.execute(
+        "INSERT INTO bot_versions(bot_id, version, name, role, system_prompt, model_policy, enabled_skills_json, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![id, new_ver, name, role, system_prompt, model_policy, skills_json, now],
+    )?;
+    Ok(new_ver)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn task_scheduler_serializes_same_file_and_caps_parallel_workers() {
+        let sched = TaskScheduler::new(3);
+        let tasks = vec![
+            WorkerTaskSpec {
+                id: "t1".into(),
+                bot_slug: "builder".into(),
+                goal: "Edit payment.ts".into(),
+                target_files: vec!["src/payment.ts".into()],
+                depends_on: vec![],
+                retryable: true,
+                evidence: vec![],
+                deadline_ms: 5000,
+            },
+            WorkerTaskSpec {
+                id: "t2".into(),
+                bot_slug: "builder".into(),
+                goal: "Also edit payment.ts".into(),
+                target_files: vec!["src/payment.ts".into()],
+                depends_on: vec![],
+                retryable: true,
+                evidence: vec![],
+                deadline_ms: 5000,
+            },
+            WorkerTaskSpec {
+                id: "t3".into(),
+                bot_slug: "researcher".into(),
+                goal: "Check docs".into(),
+                target_files: vec!["README.md".into()],
+                depends_on: vec![],
+                retryable: true,
+                evidence: vec![],
+                deadline_ms: 5000,
+            },
+        ];
+        let wave = sched.schedule_ready_wave(&tasks, &HashSet::new(), &HashSet::new());
+        let ids: Vec<&str> = wave.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["t1", "t3"]);
+    }
+
+    #[test]
+    fn model_router_respects_429_retry_after_and_budget() {
+        let router = ModelRouter::new(2);
+        let wait = router.record_rate_limit("nvidia_nim", Some(120), 5000);
+        assert_eq!(wait, 5000);
+    }
+
+    #[test]
+    fn updating_bot_preserves_old_version_snapshot() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_with_migrations(&dir.path().join("studio.db")).unwrap();
+        let v2 = update_bot_profile(&db, "bot_builder", "Builder", "builder", "Yangi prompt v2", "fast", &[]).unwrap();
+        assert_eq!(v2, 2);
+        let conn = db.conn.lock().unwrap();
+        let v1_prompt: String = conn
+            .query_row("SELECT system_prompt FROM bot_versions WHERE bot_id='bot_builder' AND version=1", [], |r| r.get(0))
+            .unwrap();
+        assert!(v1_prompt.contains("Minimal, tushunarli patch"));
+    }
+}

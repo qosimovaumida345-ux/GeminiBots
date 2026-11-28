@@ -1,0 +1,923 @@
+use crate::db::Database;
+use crate::models::{CodingBadge, ModelMetadata, ProviderConfig, ProviderUsageRecord};
+use crate::security::DpapiSecretStore;
+use anyhow::{anyhow, Context, Result};
+use chrono::Utc;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCallSpec {
+    pub id: String,
+    pub name: String,
+    pub arguments_json: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessagePayload {
+    pub role: String,
+    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCallSpec>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompletionResult {
+    pub content: String,
+    pub reasoning_summary: Option<String>,
+    pub tool_calls: Vec<ToolCallSpec>,
+    pub usage: Option<ProviderUsageRecord>,
+    pub finish_reason: String,
+    pub latency_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderTestReport {
+    pub ok: bool,
+    pub provider_id: String,
+    pub endpoint: String,
+    pub model_checked: Option<String>,
+    pub status_code: Option<u16>,
+    pub latency_ms: u64,
+    pub discovered_models: usize,
+    pub message: String,
+}
+
+pub fn list_providers(db: &Database) -> Result<Vec<ProviderConfig>> {
+    let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+    let mut stmt = conn.prepare(
+        "SELECT p.id, p.name, p.kind, p.base_url, p.status, p.is_custom, p.requires_key,
+                p.default_model, p.azure_deployment, p.azure_api_version, p.privacy_note, p.last_checked_at,
+                EXISTS(SELECT 1 FROM secrets s WHERE s.provider_id = p.id) as has_key
+         FROM providers p ORDER BY p.is_custom ASC, p.name ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(ProviderConfig {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            kind: r.get(2)?,
+            base_url: r.get(3)?,
+            status: r.get(4)?,
+            is_custom: r.get::<_, i64>(5)? != 0,
+            requires_key: r.get::<_, i64>(6)? != 0,
+            default_model: r.get(7)?,
+            azure_deployment: r.get(8)?,
+            azure_api_version: r.get(9)?,
+            privacy_note: r.get(10)?,
+            last_checked_at: r.get(11)?,
+            has_key: r.get::<_, i64>(12)? != 0,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+pub fn upsert_custom_provider(
+    db: &Database,
+    id: Option<String>,
+    name: String,
+    kind: String,
+    base_url: String,
+    default_model: Option<String>,
+    azure_deployment: Option<String>,
+    azure_api_version: Option<String>,
+    api_key: Option<String>,
+) -> Result<ProviderConfig> {
+    let parsed = url::Url::parse(base_url.trim()).context("Noto'g'ri base URL formati")?;
+    if parsed.scheme() != "https" && parsed.scheme() != "http" {
+        return Err(anyhow!("Faqat http/https endpoint manzili qabul qilinadi"));
+    }
+    let pid = id.unwrap_or_else(|| format!("custom_{}", uuid::Uuid::new_v4().simple()));
+    let privacy = format!("Siz qo'shgan endpoint ({}) ga yuboriladi.", base_url.trim());
+    let requires_key = !matches!(kind.as_str(), "ollama_local" | "lmstudio_local")
+        && api_key.as_ref().map(|k| !k.trim().is_empty()).unwrap_or(true);
+    let status = if api_key.as_ref().map(|k| !k.trim().is_empty()).unwrap_or(false) || !requires_key {
+        "Mos endpoint sifatida sozlanadi".to_string()
+    } else {
+        "Kalit kerak".to_string()
+    };
+
+    {
+        let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+        conn.execute(
+            "INSERT INTO providers(id, name, kind, base_url, status, is_custom, requires_key, default_model, azure_deployment, azure_api_version, privacy_note)
+             VALUES (?1,?2,?3,?4,?5,1,?6,?7,?8,?9,?10)
+             ON CONFLICT(id) DO UPDATE SET name=excluded.name, kind=excluded.kind, base_url=excluded.base_url, status=excluded.status, default_model=excluded.default_model, azure_deployment=excluded.azure_deployment, azure_api_version=excluded.azure_api_version, privacy_note=excluded.privacy_note",
+            params![
+                pid,
+                name.trim(),
+                kind.trim(),
+                base_url.trim().trim_end_matches('/'),
+                status,
+                if requires_key { 1 } else { 0 },
+                default_model,
+                azure_deployment,
+                azure_api_version,
+                privacy
+            ],
+        )?;
+    }
+
+    if let Some(key) = api_key.filter(|k| !k.trim().is_empty()) {
+        save_provider_key(db, &pid, key.trim())?;
+    }
+
+    list_providers(db)?
+        .into_iter()
+        .find(|p| p.id == pid)
+        .ok_or_else(|| anyhow!("Provider saqlanmadi"))
+}
+
+pub fn save_provider_key(db: &Database, provider_id: &str, plaintext_key: &str) -> Result<String> {
+    let encrypted = DpapiSecretStore::protect(plaintext_key)?;
+    let masked = DpapiSecretStore::mask_secret(plaintext_key);
+    let now = Utc::now().to_rfc3339();
+    let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+    conn.execute("DELETE FROM secrets WHERE provider_id = ?1", params![provider_id])?;
+    conn.execute(
+        "INSERT INTO secrets(id, provider_id, encrypted_value, masked_preview, updated_at) VALUES (?1,?2,?3,?4,?5)",
+        params![uuid::Uuid::new_v4().to_string(), provider_id, encrypted, masked, now],
+    )?;
+    conn.execute(
+        "UPDATE providers SET status = 'Mos endpoint sifatida sozlanadi' WHERE id = ?1 AND status = 'Kalit kerak'",
+        params![provider_id],
+    )?;
+    Ok(masked)
+}
+
+pub fn load_provider_key(db: &Database, provider_id: &str) -> Result<Option<String>> {
+    let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+    let mut stmt = conn.prepare("SELECT encrypted_value FROM secrets WHERE provider_id = ?1 LIMIT 1")?;
+    let mut rows = stmt.query(params![provider_id])?;
+    if let Some(row) = rows.next()? {
+        let enc: String = row.get(0)?;
+        return Ok(Some(DpapiSecretStore::unprotect(&enc)?));
+    }
+    Ok(None)
+}
+
+pub fn get_provider(db: &Database, provider_id: &str) -> Result<ProviderConfig> {
+    list_providers(db)?
+        .into_iter()
+        .find(|p| p.id == provider_id)
+        .ok_or_else(|| anyhow!("Provider topilmadi: {provider_id}"))
+}
+
+pub fn list_cached_models(db: &Database, provider_id: Option<&str>, include_non_coding: bool) -> Result<Vec<ModelMetadata>> {
+    let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+    let sql = if provider_id.is_some() {
+        "SELECT metadata_json, is_coding_candidate, historical_only FROM model_catalog_cache WHERE provider_id = ?1 ORDER BY historical_only ASC, model_id ASC"
+    } else {
+        "SELECT metadata_json, is_coding_candidate, historical_only FROM model_catalog_cache ORDER BY historical_only ASC, provider_id ASC, model_id ASC"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let mut out = Vec::new();
+    let map_row = |json_str: String, is_coding: i64, hist: i64| -> Option<ModelMetadata> {
+        let mut m: ModelMetadata = serde_json::from_str(&json_str).ok()?;
+        m.is_coding_candidate = is_coding != 0;
+        m.historical_only = hist != 0;
+        Some(m)
+    };
+
+    if let Some(pid) = provider_id {
+        let rows = stmt.query_map(params![pid], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+        })?;
+        for r in rows {
+            let (j, c, h) = r?;
+            if let Some(m) = map_row(j, c, h) {
+                if include_non_coding || m.is_coding_candidate {
+                    out.push(m);
+                }
+            }
+        }
+    } else {
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+        })?;
+        for r in rows {
+            let (j, c, h) = r?;
+            if let Some(m) = map_row(j, c, h) {
+                if include_non_coding || m.is_coding_candidate {
+                    out.push(m);
+                }
+            }
+        }
+    }
+
+    // Attach measured coding badges when present.
+    for m in &mut out {
+        if let Ok(mut bstmt) = conn.prepare(
+            "SELECT tier, model_version, eval_date, sample_count, pass_rate, median_ms, cost_per_solved_usd, external_benchmark_note
+             FROM coding_benchmarks WHERE model_id = ?1 LIMIT 1",
+        ) {
+            if let Ok(badge) = bstmt.query_row(params![m.id], |r| {
+                Ok(CodingBadge {
+                    tier: r.get(0)?,
+                    model_version: r.get(1)?,
+                    eval_date: r.get(2)?,
+                    sample_count: r.get::<_, u32>(3)?,
+                    pass_rate: r.get(4)?,
+                    median_ms: r.get::<_, u64>(5)?,
+                    cost_per_solved_usd: r.get(6)?,
+                    external_benchmark_note: r.get(7)?,
+                })
+            }) {
+                m.coding_badge = Some(badge);
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+pub fn save_coding_benchmark(db: &Database, model_id: &str, badge: &CodingBadge) -> Result<()> {
+    let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+    conn.execute(
+        "INSERT OR REPLACE INTO coding_benchmarks(model_id, tier, model_version, eval_date, sample_count, pass_rate, median_ms, cost_per_solved_usd, external_benchmark_note)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![
+            model_id,
+            badge.tier,
+            badge.model_version,
+            badge.eval_date,
+            badge.sample_count,
+            badge.pass_rate,
+            badge.median_ms,
+            badge.cost_per_solved_usd,
+            badge.external_benchmark_note
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn is_coding_model(id: &str, output_modalities: &[String]) -> bool {
+    let lower = id.to_ascii_lowercase();
+    let excluded = [
+        "embed",
+        "embedding",
+        "rerank",
+        "bge-",
+        "moderation",
+        "llama-guard",
+        "shieldgemma",
+        "whisper",
+        "tts",
+        "flux",
+        "sdxl",
+        "dall-e",
+        "stable-diffusion",
+        "imagen",
+        "safety",
+    ];
+    if excluded.iter().any(|k| lower.contains(k)) {
+        return false;
+    }
+    if !output_modalities.is_empty() && !output_modalities.iter().any(|m| m == "text") {
+        return false;
+    }
+    true
+}
+
+pub async fn refresh_provider_models(db: &Database, provider_id: &str) -> Result<Vec<ModelMetadata>> {
+    let provider = get_provider(db, provider_id)?;
+    let key = load_provider_key(db, provider_id)?;
+    if provider.requires_key && key.is_none() {
+        return Err(anyhow!("{} uchun API kaliti kiritilmagan", provider.name));
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()?;
+    let now = Utc::now().to_rfc3339();
+    let mut fetched: Vec<ModelMetadata> = Vec::new();
+
+    match provider.kind.as_str() {
+        "anthropic" => {
+            let mut req = client
+                .get(format!("{}/v1/models", provider.base_url.trim_end_matches('/')))
+                .header("anthropic-version", "2023-06-01");
+            if let Some(k) = &key {
+                req = req.header("x-api-key", k);
+            }
+            let resp = req.send().await?;
+            if !resp.status().is_success() {
+                let st = resp.status();
+                let txt = resp.text().await.unwrap_or_default();
+                return Err(anyhow!("Anthropic katalog xatosi ({st}): {txt}"));
+            }
+            let body: Value = resp.json().await?;
+            if let Some(arr) = body.get("data").and_then(|v| v.as_array()) {
+                for item in arr {
+                    let id = item.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                    if id.is_empty() {
+                        continue;
+                    }
+                    let name = item
+                        .get("display_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&id)
+                        .to_string();
+                    let coding = is_coding_model(&id, &["text".to_string()]);
+                    fetched.push(ModelMetadata {
+                        id,
+                        provider_id: provider_id.to_string(),
+                        name,
+                        input_modalities: vec!["text".into(), "image".into()],
+                        output_modalities: vec!["text".into()],
+                        context_length: Some(200_000),
+                        max_output_tokens: Some(8_192),
+                        supports_tools: Some(true),
+                        supports_streaming: Some(true),
+                        supports_structured_output: Some(true),
+                        prompt_price_per_m: None,
+                        completion_price_per_m: None,
+                        source_note: "Anthropic /v1/models".to_string(),
+                        last_checked_at: now.clone(),
+                        is_coding_candidate: coding,
+                        historical_only: false,
+                        coding_badge: None,
+                    });
+                }
+            }
+        }
+        "gemini_native" => {
+            let k = key.as_deref().unwrap_or_default();
+            let url = format!("{}/models", provider.base_url.trim_end_matches('/'));
+            let resp = client.get(&url).header("x-goog-api-key", k).send().await?;
+            if !resp.status().is_success() {
+                let st = resp.status();
+                let txt = resp.text().await.unwrap_or_default();
+                return Err(anyhow!("Gemini native katalog xatosi ({st}): {txt}"));
+            }
+            let body: Value = resp.json().await?;
+            if let Some(arr) = body.get("models").and_then(|v| v.as_array()) {
+                for item in arr {
+                    let raw_name = item.get("name").and_then(|v| v.as_str()).unwrap_or_default();
+                    let id = raw_name.strip_prefix("models/").unwrap_or(raw_name).to_string();
+                    if id.is_empty() {
+                        continue;
+                    }
+                    let display = item
+                        .get("displayName")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&id)
+                        .to_string();
+                    let ctx = item.get("inputTokenLimit").and_then(|v| v.as_u64());
+                    let out_lim = item.get("outputTokenLimit").and_then(|v| v.as_u64());
+                    let methods: Vec<String> = item
+                        .get("supportedGenerationMethods")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                        .unwrap_or_default();
+                    let can_chat = methods.is_empty() || methods.iter().any(|m| m == "generateContent");
+                    let coding = can_chat && is_coding_model(&id, &["text".to_string()]);
+                    fetched.push(ModelMetadata {
+                        id,
+                        provider_id: provider_id.to_string(),
+                        name: display,
+                        input_modalities: vec!["text".into()],
+                        output_modalities: if can_chat { vec!["text".into()] } else { vec!["embedding".into()] },
+                        context_length: ctx,
+                        max_output_tokens: out_lim,
+                        supports_tools: Some(can_chat),
+                        supports_streaming: Some(can_chat),
+                        supports_structured_output: Some(can_chat),
+                        prompt_price_per_m: None,
+                        completion_price_per_m: None,
+                        source_note: "Google Generative Language API".to_string(),
+                        last_checked_at: now.clone(),
+                        is_coding_candidate: coding,
+                        historical_only: false,
+                        coding_badge: None,
+                    });
+                }
+            }
+        }
+        "azure_openai" => {
+            if let Some(dep) = &provider.azure_deployment {
+                fetched.push(ModelMetadata {
+                    id: dep.clone(),
+                    provider_id: provider_id.to_string(),
+                    name: format!("Azure deployment: {dep}"),
+                    input_modalities: vec!["text".into()],
+                    output_modalities: vec!["text".into()],
+                    context_length: None,
+                    max_output_tokens: None,
+                    supports_tools: None,
+                    supports_streaming: Some(true),
+                    supports_structured_output: None,
+                    prompt_price_per_m: None,
+                    completion_price_per_m: None,
+                    source_note: "Azure deployment konfiguratsiyasi".to_string(),
+                    last_checked_at: now.clone(),
+                    is_coding_candidate: true,
+                    historical_only: false,
+                    coding_badge: None,
+                });
+            }
+        }
+        _ => {
+            let url = format!("{}/models", provider.base_url.trim_end_matches('/'));
+            let mut req = client.get(&url);
+            if let Some(k) = &key {
+                req = req.header(AUTHORIZATION, format!("Bearer {k}"));
+            }
+            let resp = req.send().await?;
+            if !resp.status().is_success() {
+                let st = resp.status();
+                let txt = resp.text().await.unwrap_or_default();
+                return Err(anyhow!("{} katalog xatosi ({st}): {txt}", provider.name));
+            }
+            let body: Value = resp.json().await?;
+            if let Some(arr) = body.get("data").and_then(|v| v.as_array()) {
+                for item in arr {
+                    let id = item.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                    if id.is_empty() {
+                        continue;
+                    }
+                    let name = item.get("name").and_then(|v| v.as_str()).unwrap_or(&id).to_string();
+                    let ctx = item.get("context_length").and_then(|v| v.as_u64());
+                    let max_out = item
+                        .get("top_provider")
+                        .and_then(|t| t.get("max_completion_tokens"))
+                        .and_then(|v| v.as_u64());
+
+                    let supports_tools = item
+                        .get("supported_parameters")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| arr.iter().any(|p| p.as_str() == Some("tools")));
+
+                    let input_mod = item
+                        .get("architecture")
+                        .and_then(|a| a.get("input_modalities"))
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                        .unwrap_or_else(|| vec!["text".into()]);
+
+                    let output_mod: Vec<String> = item
+                        .get("architecture")
+                        .and_then(|a| a.get("output_modalities"))
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                        .unwrap_or_else(|| vec!["text".into()]);
+
+                    let parse_price = |field: &str| -> Option<f64> {
+                        item.get("pricing")
+                            .and_then(|p| p.get(field))
+                            .and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| v.as_f64()))
+                            .map(|per_tok| per_tok * 1_000_000.0)
+                    };
+
+                    let coding = is_coding_model(&id, &output_mod);
+                    fetched.push(ModelMetadata {
+                        id,
+                        provider_id: provider_id.to_string(),
+                        name,
+                        input_modalities: input_mod,
+                        output_modalities: output_mod,
+                        context_length: ctx,
+                        max_output_tokens: max_out,
+                        supports_tools,
+                        supports_streaming: Some(true),
+                        supports_structured_output: None,
+                        prompt_price_per_m: parse_price("prompt"),
+                        completion_price_per_m: parse_price("completion"),
+                        source_note: format!("{} /v1/models", provider.name),
+                        last_checked_at: now.clone(),
+                        is_coding_candidate: coding,
+                        historical_only: false,
+                        coding_badge: None,
+                    });
+                }
+            }
+        }
+    }
+
+    // Persist cache: mark missing previously-cached models as historical_only instead of deleting history!
+    {
+        let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+        conn.execute(
+            "UPDATE model_catalog_cache SET historical_only = 1 WHERE provider_id = ?1",
+            params![provider_id],
+        )?;
+        for m in &fetched {
+            let mjson = serde_json::to_string(m)?;
+            conn.execute(
+                "INSERT INTO model_catalog_cache(provider_id, model_id, metadata_json, is_coding_candidate, historical_only, fetched_at)
+                 VALUES (?1,?2,?3,?4,0,?5)
+                 ON CONFLICT(provider_id, model_id) DO UPDATE SET metadata_json=excluded.metadata_json, is_coding_candidate=excluded.is_coding_candidate, historical_only=0, fetched_at=excluded.fetched_at",
+                params![provider_id, m.id, mjson, if m.is_coding_candidate { 1 } else { 0 }, now],
+            )?;
+        }
+        conn.execute(
+            "UPDATE providers SET status = 'Sinovdan o‘tgan', last_checked_at = ?2 WHERE id = ?1",
+            params![provider_id, now],
+        )?;
+    }
+
+    list_cached_models(db, Some(provider_id), false)
+}
+
+pub async fn test_provider_connection(db: &Database, provider_id: &str) -> Result<ProviderTestReport> {
+    let start = Instant::now();
+    let provider = get_provider(db, provider_id)?;
+    match refresh_provider_models(db, provider_id).await {
+        Ok(models) => Ok(ProviderTestReport {
+            ok: true,
+            provider_id: provider.id,
+            endpoint: provider.base_url,
+            model_checked: models.first().map(|m| m.id.clone()),
+            status_code: Some(200),
+            latency_ms: start.elapsed().as_millis() as u64,
+            discovered_models: models.len(),
+            message: format!("Ulanish muvaffaqiyatli: {} ta coding model topildi", models.len()),
+        }),
+        Err(err) => Ok(ProviderTestReport {
+            ok: false,
+            provider_id: provider.id,
+            endpoint: provider.base_url,
+            model_checked: provider.default_model,
+            status_code: None,
+            latency_ms: start.elapsed().as_millis() as u64,
+            discovered_models: 0,
+            message: err.to_string(),
+        }),
+    }
+}
+
+pub async fn chat_completion(
+    db: &Database,
+    provider_id: &str,
+    model_id: &str,
+    messages: &[ChatMessagePayload],
+    tools: &[ToolDefinition],
+    max_tokens: u64,
+) -> Result<CompletionResult> {
+    let provider = get_provider(db, provider_id)?;
+    let key = load_provider_key(db, provider_id)?;
+    if provider.requires_key && key.is_none() {
+        return Err(anyhow!("{} uchun API kaliti topilmadi", provider.name));
+    }
+    let start = Instant::now();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(90))
+        .build()?;
+
+    match provider.kind.as_str() {
+        "anthropic" => {
+            let mut system_parts = Vec::new();
+            let mut anth_msgs = Vec::new();
+            for m in messages {
+                if m.role == "system" {
+                    system_parts.push(m.content.clone());
+                } else {
+                    anth_msgs.push(json!({
+                        "role": if m.role == "assistant" { "assistant" } else { "user" },
+                        "content": m.content
+                    }));
+                }
+            }
+            let anth_tools: Vec<Value> = tools
+                .iter()
+                .map(|t| {
+                    json!({
+                        "name": t.name,
+                        "description": t.description,
+                        "input_schema": t.parameters
+                    })
+                })
+                .collect();
+            let mut body = json!({
+                "model": model_id,
+                "max_tokens": max_tokens,
+                "messages": anth_msgs,
+            });
+            if !system_parts.is_empty() {
+                body["system"] = json!(system_parts.join("\n\n"));
+            }
+            if !anth_tools.is_empty() {
+                body["tools"] = json!(anth_tools);
+            }
+            let mut req = client
+                .post(format!("{}/v1/messages", provider.base_url.trim_end_matches('/')))
+                .header("anthropic-version", "2023-06-01")
+                .header(CONTENT_TYPE, "application/json");
+            if let Some(k) = &key {
+                req = req.header("x-api-key", k);
+            }
+            let resp = req.json(&body).send().await?;
+            let status = resp.status();
+            let v: Value = resp.json().await?;
+            if !status.is_success() {
+                return Err(anyhow!("Anthropic xato ({status}) model={model_id}: {v}"));
+            }
+            let mut text = String::new();
+            let mut reasoning = None;
+            let mut out_tools = Vec::new();
+            if let Some(blocks) = v.get("content").and_then(|c| c.as_array()) {
+                for b in blocks {
+                    match b.get("type").and_then(|x| x.as_str()) {
+                        Some("text") => {
+                            if let Some(t) = b.get("text").and_then(|x| x.as_str()) {
+                                text.push_str(t);
+                            }
+                        }
+                        Some("thinking") => {
+                            if let Some(t) = b.get("thinking").and_then(|x| x.as_str()) {
+                                reasoning = Some(t.to_string());
+                            }
+                        }
+                        Some("tool_use") => {
+                            let id = b.get("id").and_then(|x| x.as_str()).unwrap_or("call_1").to_string();
+                            let name = b.get("name").and_then(|x| x.as_str()).unwrap_or_default().to_string();
+                            let args = b.get("input").cloned().unwrap_or(json!({}));
+                            out_tools.push(ToolCallSpec {
+                                id,
+                                name,
+                                arguments_json: args.to_string(),
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let usage = v.get("usage").map(|u| {
+                let p = u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                let c = u.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                ProviderUsageRecord {
+                    prompt_tokens: p,
+                    completion_tokens: c,
+                    total_tokens: p + c,
+                    cost_usd: None,
+                    measured_at: Utc::now().to_rfc3339(),
+                }
+            });
+            Ok(CompletionResult {
+                content: text,
+                reasoning_summary: reasoning,
+                tool_calls: out_tools,
+                usage,
+                finish_reason: v.get("stop_reason").and_then(|x| x.as_str()).unwrap_or("stop").to_string(),
+                latency_ms: start.elapsed().as_millis() as u64,
+            })
+        }
+        "gemini_native" => {
+            let k = key.as_deref().unwrap_or_default();
+            let url = format!(
+                "{}/models/{}:generateContent",
+                provider.base_url.trim_end_matches('/'),
+                model_id
+            );
+            let mut system_text = String::new();
+            let mut contents = Vec::new();
+            for m in messages {
+                if m.role == "system" {
+                    system_text.push_str(&m.content);
+                    system_text.push('\n');
+                } else {
+                    contents.push(json!({
+                        "role": if m.role == "assistant" { "model" } else { "user" },
+                        "parts": [{ "text": m.content }]
+                    }));
+                }
+            }
+            let mut body = json!({
+                "contents": contents,
+                "generationConfig": { "maxOutputTokens": max_tokens }
+            });
+            if !system_text.trim().is_empty() {
+                body["systemInstruction"] = json!({ "parts": [{ "text": system_text.trim() }] });
+            }
+            if !tools.is_empty() {
+                let decls: Vec<Value> = tools
+                    .iter()
+                    .map(|t| {
+                        json!({
+                            "name": t.name,
+                            "description": t.description,
+                            "parameters": t.parameters
+                        })
+                    })
+                    .collect();
+                body["tools"] = json!([{ "functionDeclarations": decls }]);
+            }
+            let resp = client
+                .post(&url)
+                .header("x-goog-api-key", k)
+                .json(&body)
+                .send()
+                .await?;
+            let status = resp.status();
+            let v: Value = resp.json().await?;
+            if !status.is_success() {
+                return Err(anyhow!("Gemini Native xato ({status}) model={model_id}: {v}"));
+            }
+            let mut text = String::new();
+            let mut out_tools = Vec::new();
+            if let Some(parts) = v
+                .get("candidates")
+                .and_then(|c| c.get(0))
+                .and_then(|c| c.get("content"))
+                .and_then(|c| c.get("parts"))
+                .and_then(|p| p.as_array())
+            {
+                for (idx, p) in parts.iter().enumerate() {
+                    if let Some(t) = p.get("text").and_then(|x| x.as_str()) {
+                        text.push_str(t);
+                    }
+                    if let Some(fc) = p.get("functionCall") {
+                        let name = fc.get("name").and_then(|x| x.as_str()).unwrap_or_default().to_string();
+                        let args = fc.get("args").cloned().unwrap_or(json!({}));
+                        out_tools.push(ToolCallSpec {
+                            id: format!("gem_call_{idx}"),
+                            name,
+                            arguments_json: args.to_string(),
+                        });
+                    }
+                }
+            }
+            let usage = v.get("usageMetadata").map(|u| ProviderUsageRecord {
+                prompt_tokens: u.get("promptTokenCount").and_then(|x| x.as_u64()).unwrap_or(0),
+                completion_tokens: u.get("candidatesTokenCount").and_then(|x| x.as_u64()).unwrap_or(0),
+                total_tokens: u.get("totalTokenCount").and_then(|x| x.as_u64()).unwrap_or(0),
+                cost_usd: None,
+                measured_at: Utc::now().to_rfc3339(),
+            });
+            Ok(CompletionResult {
+                content: text,
+                reasoning_summary: None,
+                tool_calls: out_tools,
+                usage,
+                finish_reason: "stop".to_string(),
+                latency_ms: start.elapsed().as_millis() as u64,
+            })
+        }
+        _ => {
+            // OpenAI-compatible (OpenRouter, NVIDIA NIM, OpenAI, Groq, Mistral, Together, Fireworks, DeepSeek, xAI, Ollama, LM Studio, Azure)
+            let url = if provider.kind == "azure_openai" {
+                let dep = provider.azure_deployment.as_deref().unwrap_or(model_id);
+                let ver = provider.azure_api_version.as_deref().unwrap_or("2024-10-21");
+                format!(
+                    "{}/openai/deployments/{}/chat/completions?api-version={}",
+                    provider.base_url.trim_end_matches('/'),
+                    dep,
+                    ver
+                )
+            } else {
+                format!("{}/chat/completions", provider.base_url.trim_end_matches('/'))
+            };
+
+            let oai_msgs: Vec<Value> = messages
+                .iter()
+                .map(|m| {
+                    let mut obj = json!({ "role": m.role, "content": m.content });
+                    if let Some(tid) = &m.tool_call_id {
+                        obj["tool_call_id"] = json!(tid);
+                    }
+                    if let Some(tcs) = &m.tool_calls {
+                        obj["tool_calls"] = json!(tcs
+                            .iter()
+                            .map(|t| json!({
+                                "id": t.id,
+                                "type": "function",
+                                "function": { "name": t.name, "arguments": t.arguments_json }
+                            }))
+                            .collect::<Vec<_>>());
+                    }
+                    obj
+                })
+                .collect();
+
+            let mut body = json!({
+                "model": model_id,
+                "messages": oai_msgs,
+                "max_tokens": max_tokens,
+            });
+            if !tools.is_empty() {
+                body["tools"] = json!(tools
+                    .iter()
+                    .map(|t| json!({
+                        "type": "function",
+                        "function": {
+                            "name": t.name,
+                            "description": t.description,
+                            "parameters": t.parameters
+                        }
+                    }))
+                    .collect::<Vec<_>>());
+                body["tool_choice"] = json!("auto");
+            }
+
+            let mut headers = HeaderMap::new();
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            if provider.kind == "azure_openai" {
+                if let Some(k) = &key {
+                    headers.insert(HeaderName::from_static("api-key"), HeaderValue::from_str(k)?);
+                }
+            } else if let Some(k) = &key {
+                headers.insert(AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {k}"))?);
+            }
+            if provider.kind == "openrouter" {
+                headers.insert(
+                    HeaderName::from_static("x-title"),
+                    HeaderValue::from_static("Gemini Bots Studio"),
+                );
+            }
+
+            let resp = client.post(&url).headers(headers).json(&body).send().await?;
+            let status = resp.status();
+            let retry_after = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .map(String::from);
+            let v: Value = resp.json().await?;
+            if !status.is_success() {
+                return Err(anyhow!(
+                    "endpoint={url} model={model_id} status={} retry_after={:?} javob={v}",
+                    status.as_u16(),
+                    retry_after
+                ));
+            }
+            let choice = v
+                .get("choices")
+                .and_then(|c| c.get(0))
+                .ok_or_else(|| anyhow!("Javobda choices bo'sh"))?;
+            let msg = choice.get("message").unwrap_or(&Value::Null);
+            let content = msg.get("content").and_then(|c| c.as_str()).unwrap_or("").to_string();
+            let reasoning = msg
+                .get("reasoning_content")
+                .or_else(|| msg.get("reasoning"))
+                .and_then(|r| r.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(String::from);
+            let mut out_tools = Vec::new();
+            if let Some(tcs) = msg.get("tool_calls").and_then(|t| t.as_array()) {
+                for tc in tcs {
+                    let id = tc.get("id").and_then(|x| x.as_str()).unwrap_or("call_1").to_string();
+                    let func = tc.get("function").unwrap_or(&Value::Null);
+                    let name = func.get("name").and_then(|x| x.as_str()).unwrap_or_default().to_string();
+                    let args = func
+                        .get("arguments")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("{}")
+                        .to_string();
+                    out_tools.push(ToolCallSpec {
+                        id,
+                        name,
+                        arguments_json: args,
+                    });
+                }
+            }
+            let usage = v.get("usage").map(|u| ProviderUsageRecord {
+                prompt_tokens: u.get("prompt_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
+                completion_tokens: u.get("completion_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
+                total_tokens: u.get("total_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
+                cost_usd: u.get("cost").and_then(|x| x.as_f64()),
+                measured_at: Utc::now().to_rfc3339(),
+            });
+            Ok(CompletionResult {
+                content,
+                reasoning_summary: reasoning,
+                tool_calls: out_tools,
+                usage,
+                finish_reason: choice
+                    .get("finish_reason")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("stop")
+                    .to_string(),
+                latency_ms: start.elapsed().as_millis() as u64,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_non_coding_models_from_coding_catalog() {
+        assert!(is_coding_model("qwen/qwen2.5-coder-32b-instruct", &["text".into()]));
+        assert!(!is_coding_model("nvidia/nv-embedqa-e5-v5", &["text".into()]));
+        assert!(!is_coding_model("meta/llama-guard-3-8b", &["text".into()]));
+        assert!(!is_coding_model("nvidia/rerank-qa-mistral-4b", &["text".into()]));
+        assert!(!is_coding_model("black-forest-labs/flux.1-dev", &["image".into()]));
+    }
+}

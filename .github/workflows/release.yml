@@ -1,0 +1,75 @@
+name: Release Windows Installer
+
+on:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  release-windows:
+    permissions:
+      contents: write
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            services/runtime
+            apps/desktop/src-tauri
+
+      - name: Install dependencies and verify tests
+        run: |
+          npm install
+          npm run test:runtime
+          npm run test:desktop
+          npm run test:cloud
+          npm run test:sandbox
+
+      - name: Build sidecar and NSIS Windows installer
+        run: npm run build:installer
+
+      - name: Prepare SHA256SUMS and signing status
+        shell: pwsh
+        run: |
+          $nsisDir = "apps/desktop/src-tauri/target/release/bundle/nsis"
+          $exe = Get-ChildItem $nsisDir -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $exe) { throw "NSIS setup EXE topilmadi" }
+          New-Item -ItemType Directory -Force release-assets | Out-Null
+          Copy-Item $exe.FullName "release-assets/$($exe.Name)"
+          Copy-Item "THIRD_PARTY_LICENSES.txt" "release-assets/THIRD_PARTY_LICENSES.txt"
+          Copy-Item "CHANGELOG.md" "release-assets/CHANGELOG.md"
+          $hash = (Get-FileHash "release-assets/$($exe.Name)" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $($exe.Name)" | Out-File -Encoding ascii "release-assets/SHA256SUMS.txt"
+          Write-Output "Authenticode signing status: unsigned (signing kaliti RELEASE_CERT ulanmaguncha)"
+
+      - name: Create Draft GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          name: "Gemini Bots ${{ github.ref_name }}"
+          body_path: CHANGELOG.md
+          files: |
+            release-assets/*-setup.exe
+            release-assets/SHA256SUMS.txt
+            release-assets/THIRD_PARTY_LICENSES.txt
+
+      - name: Verify downloaded draft asset SHA-256 and publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          gh release download ${{ github.ref_name }} -p "*-setup.exe" -D verify-dl
+          $dl = Get-ChildItem verify-dl -Filter "*-setup.exe" | Select-Object -First 1
+          $expected = (Get-Content release-assets/SHA256SUMS.txt).Split(' ')[0]
+          $actual = (Get-FileHash $dl.FullName -Algorithm SHA256).Hash.ToLower()
+          if ($expected -ne $actual) { throw "SHA-256 mismatch: $expected != $actual" }
+          gh release edit ${{ github.ref_name }} --draft=false

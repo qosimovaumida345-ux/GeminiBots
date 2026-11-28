@@ -1,0 +1,669 @@
+use crate::models::FolderTreeNode;
+use crate::security::{resolve_within_workspace, scrub_child_env, sha256_bytes};
+use anyhow::{anyhow, Context, Result};
+use globset::Glob;
+use serde::{Deserialize, Serialize};
+use similar::TextDiff;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::watch;
+use walkdir::WalkDir;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PatchProposal {
+    pub relative_path: String,
+    pub base_sha256: Option<String>,
+    pub unified_diff: String,
+    pub original_content: String,
+    pub proposed_content: String,
+    pub added_lines: usize,
+    pub removed_lines: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalRunSpec {
+    pub executable: String,
+    pub args: Vec<String>,
+    pub cwd_relative: Option<String>,
+    pub timeout_ms: u64,
+    pub env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalRunResult {
+    pub exit_code: Option<i32>,
+    pub duration_ms: u64,
+    pub canceled: bool,
+    pub timed_out: bool,
+    pub stdout_preview: String,
+    pub stderr_preview: String,
+    pub full_log: String,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetectedTaskCommand {
+    pub id: String,
+    pub label: String,
+    pub kind: String, // test | lint | typecheck | build
+    pub executable: String,
+    pub args: Vec<String>,
+    pub source: String,
+}
+
+pub fn build_folder_tree(workspace_root: &Path, max_depth: usize, max_entries: usize) -> Result<FolderTreeNode> {
+    let root_name = workspace_root
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| workspace_root.to_string_lossy().to_string());
+    let mut counter = 0usize;
+    build_tree_rec(workspace_root, workspace_root, &root_name, 0, max_depth, &mut counter, max_entries)
+}
+
+fn build_tree_rec(
+    root: &Path,
+    dir: &Path,
+    name: &str,
+    depth: usize,
+    max_depth: usize,
+    counter: &mut usize,
+    max_entries: usize,
+) -> Result<FolderTreeNode> {
+    let rel = dir
+        .strip_prefix(root)
+        .unwrap_or(dir)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let rel_norm = if rel.is_empty() { ".".to_string() } else { rel };
+
+    let mut children = Vec::new();
+    if depth < max_depth && *counter < max_entries {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)?
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().to_string();
+                !matches!(n.as_str(), ".git" | "node_modules" | "target" | "dist" | ".next" | ".turbo")
+            })
+            .collect();
+        entries.sort_by_key(|e| (!e.path().is_dir(), e.file_name().to_string_lossy().to_lowercase()));
+
+        for entry in entries {
+            if *counter >= max_entries {
+                break;
+            }
+            *counter += 1;
+            let p = entry.path();
+            let child_name = entry.file_name().to_string_lossy().to_string();
+            if p.is_dir() {
+                children.push(build_tree_rec(root, &p, &child_name, depth + 1, max_depth, counter, max_entries)?);
+            } else {
+                let size = entry.metadata().map(|m| m.len()).ok();
+                let c_rel = p
+                    .strip_prefix(root)
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                children.push(FolderTreeNode {
+                    name: child_name,
+                    kind: "file".to_string(),
+                    relative_path: c_rel,
+                    size_bytes: size,
+                    children: Vec::new(),
+                });
+            }
+        }
+    }
+
+    Ok(FolderTreeNode {
+        name: name.to_string(),
+        kind: "dir".to_string(),
+        relative_path: rel_norm,
+        size_bytes: None,
+        children,
+    })
+}
+
+pub fn glob_files(workspace_root: &Path, pattern: &str, limit: usize) -> Result<Vec<String>> {
+    let matcher = Glob::new(pattern)?.compile_matcher();
+    let mut results = Vec::new();
+    for entry in WalkDir::new(workspace_root)
+        .into_iter()
+        .filter_entry(|e| {
+            let n = e.file_name().to_string_lossy();
+            n != ".git" && n != "node_modules" && n != "target"
+        })
+        .filter_map(|e| e.ok())
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if let Ok(rel) = entry.path().strip_prefix(workspace_root) {
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if matcher.is_match(&rel_str) {
+                results.push(rel_str);
+                if results.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(results)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrepMatch {
+    pub relative_path: String,
+    pub line: usize,
+    pub snippet: String,
+}
+
+pub fn grep_text(workspace_root: &Path, query: &str, max_matches: usize) -> Result<Vec<GrepMatch>> {
+    let needle = query.trim();
+    if needle.is_empty() {
+        return Ok(Vec::new());
+    }
+    let lower = needle.to_lowercase();
+    let mut out = Vec::new();
+    for entry in WalkDir::new(workspace_root)
+        .into_iter()
+        .filter_entry(|e| {
+            let n = e.file_name().to_string_lossy();
+            n != ".git" && n != "node_modules" && n != "target" && n != "dist"
+        })
+        .filter_map(|e| e.ok())
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let meta = match entry.metadata() {
+            Ok(m) if m.len() <= 2 * 1024 * 1024 => m,
+            _ => continue,
+        };
+        let _ = meta;
+        let bytes = match std::fs::read(entry.path()) {
+            Ok(b) => b,
+            Err(_) => continue,
+        };
+        if bytes.contains(&0) {
+            continue; // skip binary files
+        }
+        let text = decode_lossy_utf8_or_cp1251(&bytes);
+        let rel = entry
+            .path()
+            .strip_prefix(workspace_root)
+            .unwrap_or(entry.path())
+            .to_string_lossy()
+            .replace('\\', "/");
+        for (idx, line) in text.lines().enumerate() {
+            if line.to_lowercase().contains(&lower) {
+                out.push(GrepMatch {
+                    relative_path: rel.clone(),
+                    line: idx + 1,
+                    snippet: line.chars().take(240).collect(),
+                });
+                if out.len() >= max_matches {
+                    return Ok(out);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn read_file_range(
+    workspace_root: &Path,
+    requested_path: &str,
+    start_line: usize,
+    end_line: usize,
+) -> Result<(String, usize, bool)> {
+    let abs = resolve_within_workspace(workspace_root, requested_path)?;
+    let bytes = std::fs::read(&abs).with_context(|| format!("Fayl o'qilmadi: {}", abs.display()))?;
+    if bytes.contains(&0) {
+        return Err(anyhow!("Binar faylni matn sifatida o'qib bo'lmaydi"));
+    }
+    let decoded = decode_lossy_utf8_or_cp1251(&bytes);
+    let lines: Vec<&str> = decoded.lines().collect();
+    let total = lines.len();
+    let s = start_line.max(1);
+    let e = end_line.max(s).min(total.max(1));
+    let mut chunk = String::new();
+    for (i, line) in lines.iter().enumerate() {
+        let ln = i + 1;
+        if ln >= s && ln <= e {
+            chunk.push_str(&format!("{ln}: {line}\n"));
+        }
+    }
+    Ok((chunk, total, e < total))
+}
+
+fn decode_lossy_utf8_or_cp1251(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => {
+            let (cow, _, _) = encoding_rs::WINDOWS_1251.decode(bytes);
+            cow.into_owned()
+        }
+    }
+}
+
+pub fn prepare_patch(
+    workspace_root: &Path,
+    requested_path: &str,
+    new_content: &str,
+) -> Result<PatchProposal> {
+    let abs = resolve_within_workspace(workspace_root, requested_path)?;
+    let original = if abs.exists() {
+        let b = std::fs::read(&abs)?;
+        decode_lossy_utf8_or_cp1251(&b)
+    } else {
+        String::new()
+    };
+    let base_sha = if abs.exists() {
+        Some(sha256_bytes(original.as_bytes()))
+    } else {
+        None
+    };
+
+    let rel = abs
+        .strip_prefix(crate::security::dunce_canonicalize(workspace_root)?)
+        .unwrap_or(&abs)
+        .to_string_lossy()
+        .replace('\\', "/");
+
+    let diff = TextDiff::from_lines(original.as_str(), new_content);
+    let unified = diff
+        .unified_diff()
+        .context_radius(3)
+        .header(&format!("a/{rel}"), &format!("b/{rel}"))
+        .to_string();
+
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    for change in diff.iter_all_changes() {
+        match change.tag() {
+            similar::ChangeTag::Insert => added += 1,
+            similar::ChangeTag::Delete => removed += 1,
+            similar::ChangeTag::Equal => {}
+        }
+    }
+
+    Ok(PatchProposal {
+        relative_path: rel,
+        base_sha256: base_sha,
+        unified_diff: unified,
+        original_content: original,
+        proposed_content: new_content.to_string(),
+        added_lines: added,
+        removed_lines: removed,
+    })
+}
+
+pub fn apply_patch(
+    workspace_root: &Path,
+    requested_path: &str,
+    expected_base_sha256: Option<&str>,
+    new_content: &str,
+) -> Result<String> {
+    let abs = resolve_within_workspace(workspace_root, requested_path)?;
+    let current_sha = if abs.exists() {
+        Some(sha256_bytes(&std::fs::read(&abs)?))
+    } else {
+        None
+    };
+    if current_sha.as_deref() != expected_base_sha256 {
+        return Err(anyhow!(
+            "Fayl orada tashqaridan o'zgartirilgan (SHA mos kelmadi), eskirgan patch bekor qilindi"
+        ));
+    }
+    if let Some(parent) = abs.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = abs.with_extension("tmp.geminibots");
+    std::fs::write(&tmp, new_content.as_bytes())?;
+    std::fs::rename(&tmp, &abs)?;
+    Ok(sha256_bytes(new_content.as_bytes()))
+}
+
+/// Reverts only the exact hunks introduced by `agent_after`, preserving independent user edits made afterwards.
+pub fn revert_patch_preserving_user_edits(
+    workspace_root: &Path,
+    requested_path: &str,
+    agent_before: &str,
+    agent_after: &str,
+) -> Result<String> {
+    let abs = resolve_within_workspace(workspace_root, requested_path)?;
+    let current_disk = std::fs::read_to_string(&abs)?;
+    if current_disk == agent_after {
+        std::fs::write(&abs, agent_before.as_bytes())?;
+        return Ok(sha256_bytes(agent_before.as_bytes()));
+    }
+
+    // Line-based merge: apply inverse of (agent_before -> agent_after) on top of current_disk when lines don't collide.
+    let before_lines: Vec<&str> = agent_before.lines().collect();
+    let after_lines: Vec<&str> = agent_after.lines().collect();
+    let mut result_lines: Vec<String> = current_disk.lines().map(String::from).collect();
+
+    let diff = TextDiff::from_slices(&before_lines, &after_lines);
+    for op in diff.ops().iter().rev() {
+        match *op {
+            similar::DiffOp::Replace {
+                old_index,
+                old_len,
+                new_index,
+                new_len,
+            } => {
+                let inserted_block: Vec<&str> = after_lines[new_index..new_index + new_len].to_vec();
+                let original_block: Vec<String> = before_lines[old_index..old_index + old_len]
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect();
+                if let Some(pos) = find_subslice(&result_lines, &inserted_block) {
+                    result_lines.splice(pos..pos + new_len, original_block);
+                } else {
+                    return Err(anyhow!(
+                        "Foydalanuvchining keyingi tahriri aynan agent o'zgartirgan qatorga tegishli; qo'lda ko'rib chiqish kerak"
+                    ));
+                }
+            }
+            similar::DiffOp::Insert {
+                new_index, new_len, ..
+            } => {
+                let inserted_block: Vec<&str> = after_lines[new_index..new_index + new_len].to_vec();
+                if let Some(pos) = find_subslice(&result_lines, &inserted_block) {
+                    result_lines.drain(pos..pos + new_len);
+                }
+            }
+            similar::DiffOp::Delete {
+                old_index,
+                old_len,
+                new_index,
+            } => {
+                let restored: Vec<String> = before_lines[old_index..old_index + old_len]
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect();
+                let insert_at = new_index.min(result_lines.len());
+                result_lines.splice(insert_at..insert_at, restored);
+            }
+            similar::DiffOp::Equal { .. } => {}
+        }
+    }
+
+    let trailing_nl = if agent_before.ends_with('\n') || current_disk.ends_with('\n') {
+        "\n"
+    } else {
+        ""
+    };
+    let merged = format!("{}{}", result_lines.join("\n"), trailing_nl);
+    std::fs::write(&abs, merged.as_bytes())?;
+    Ok(sha256_bytes(merged.as_bytes()))
+}
+
+fn find_subslice(haystack: &[String], needle: &[&str]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack
+        .windows(needle.len())
+        .position(|w| w.iter().zip(needle.iter()).all(|(a, b)| a == b))
+}
+
+pub fn detect_workspace_tasks(workspace_root: &Path) -> Vec<DetectedTaskCommand> {
+    let mut tasks = Vec::new();
+    let pkg_path = workspace_root.join("package.json");
+    if pkg_path.exists() {
+        if let Ok(raw) = std::fs::read_to_string(&pkg_path) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(scripts) = v.get("scripts").and_then(|s| s.as_object()) {
+                    for name in ["test", "lint", "typecheck", "build"] {
+                        if scripts.contains_key(name) {
+                            tasks.push(DetectedTaskCommand {
+                                id: format!("npm_{name}"),
+                                label: format!("npm run {name}"),
+                                kind: name.to_string(),
+                                executable: if cfg!(windows) { "npm.cmd".into() } else { "npm".into() },
+                                args: vec!["run".into(), name.into()],
+                                source: "package.json".into(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if workspace_root.join("Cargo.toml").exists() {
+        tasks.push(DetectedTaskCommand {
+            id: "cargo_test".into(),
+            label: "cargo test".into(),
+            kind: "test".into(),
+            executable: "cargo".into(),
+            args: vec!["test".into()],
+            source: "Cargo.toml".into(),
+        });
+        tasks.push(DetectedTaskCommand {
+            id: "cargo_check".into(),
+            label: "cargo check".into(),
+            kind: "typecheck".into(),
+            executable: "cargo".into(),
+            args: vec!["check".into()],
+            source: "Cargo.toml".into(),
+        });
+    }
+    if workspace_root.join("pyproject.toml").exists() || workspace_root.join("pytest.ini").exists() {
+        tasks.push(DetectedTaskCommand {
+            id: "pytest".into(),
+            label: "python -m pytest".into(),
+            kind: "test".into(),
+            executable: "python".into(),
+            args: vec!["-m".into(), "pytest".into()],
+            source: "pyproject.toml".into(),
+        });
+    }
+    tasks
+}
+
+/// Runs a structured command inside a Windows Job Object (when on Windows) so canceling kills the entire child tree.
+pub async fn run_terminal_command(
+    workspace_root: &Path,
+    spec: TerminalRunSpec,
+    mut cancel_rx: watch::Receiver<bool>,
+) -> Result<TerminalRunResult> {
+    let cwd: PathBuf = match &spec.cwd_relative {
+        Some(rel) if !rel.trim().is_empty() && rel != "." => resolve_within_workspace(workspace_root, rel)?,
+        _ => crate::security::dunce_canonicalize(workspace_root)?,
+    };
+
+    let clean_env = scrub_child_env(&spec.env);
+    let mut cmd = Command::new(&spec.executable);
+    cmd.args(&spec.args)
+        .current_dir(&cwd)
+        .env_clear()
+        .envs(&clean_env)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    {
+        // CREATE_NO_WINDOW avoids flashing console windows in GUI mode
+        cmd.creation_flags(0x08000000);
+    }
+
+    let start = Instant::now();
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("Buyruq ishga tushmadi: {}", spec.executable))?;
+
+    #[cfg(windows)]
+    let _job_guard = child.id().and_then(attach_to_kill_on_close_job);
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let out_task = tokio::spawn(async move {
+        let mut buf = String::new();
+        if let Some(s) = stdout {
+            let mut lines = BufReader::new(s).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                buf.push_str(&line);
+                buf.push('\n');
+            }
+        }
+        buf
+    });
+    let err_task = tokio::spawn(async move {
+        let mut buf = String::new();
+        if let Some(s) = stderr {
+            let mut lines = BufReader::new(s).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                buf.push_str(&line);
+                buf.push('\n');
+            }
+        }
+        buf
+    });
+
+    let timeout = Duration::from_millis(spec.timeout_ms.max(1000));
+    let mut canceled = false;
+    let mut timed_out = false;
+
+    let status = tokio::select! {
+        res = child.wait() => Some(res?),
+        _ = tokio::time::sleep(timeout) => {
+            timed_out = true;
+            let _ = child.kill().await;
+            None
+        }
+        _ = cancel_rx.changed() => {
+            if *cancel_rx.borrow() {
+                canceled = true;
+                let _ = child.kill().await;
+            }
+            None
+        }
+    };
+
+    #[cfg(windows)]
+    drop(_job_guard); // Dropping Job handle terminates all descendants immediately on cancel/timeout.
+
+    let full_out = out_task.await.unwrap_or_default();
+    let full_err = err_task.await.unwrap_or_default();
+    let full_log = format!("=== STDOUT ===\n{full_out}\n=== STDERR ===\n{full_err}");
+    let limit = 4000usize;
+    let truncated = full_out.len() > limit || full_err.len() > limit;
+
+    Ok(TerminalRunResult {
+        exit_code: status.and_then(|s| s.code()),
+        duration_ms: start.elapsed().as_millis() as u64,
+        canceled,
+        timed_out,
+        stdout_preview: full_out.chars().take(limit).collect(),
+        stderr_preview: full_err.chars().take(limit).collect(),
+        full_log,
+        truncated,
+    })
+}
+
+#[cfg(windows)]
+struct JobGuard(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+unsafe impl Send for JobGuard {}
+
+#[cfg(windows)]
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0, 1);
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn attach_to_kill_on_close_job(pid: u32) -> Option<JobGuard> {
+    use std::mem::size_of;
+    use std::ptr;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_ALL_ACCESS};
+
+    unsafe {
+        let job = CreateJobObjectW(ptr::null(), ptr::null());
+        if job.is_null() {
+            return None;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok_set = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const _,
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if ok_set == 0 {
+            CloseHandle(job);
+            return None;
+        }
+        let proc_h = OpenProcess(PROCESS_ALL_ACCESS, 0, pid);
+        if proc_h.is_null() {
+            CloseHandle(job);
+            return None;
+        }
+        let ok_assign = AssignProcessToJobObject(job, proc_h);
+        CloseHandle(proc_h);
+        if ok_assign == 0 {
+            CloseHandle(job);
+            return None;
+        }
+        Some(JobGuard(job))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn revert_preserves_subsequent_user_edits() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path();
+        let before = "line1\nline2_buggy\nline3\nuser_tail\n";
+        let after = "line1\nline2_fixed\nline3\nuser_tail\n";
+        let with_user_edit = "line1\nline2_fixed\nline3\nuser_tail\nuser_added_later\n";
+        std::fs::write(ws.join("sample.ts"), with_user_edit).unwrap();
+
+        revert_patch_preserving_user_edits(ws, "sample.ts", before, after).unwrap();
+        let final_txt = std::fs::read_to_string(ws.join("sample.ts")).unwrap();
+        assert!(final_txt.contains("line2_buggy"));
+        assert!(final_txt.contains("user_added_later"));
+    }
+
+    #[tokio::test]
+    async fn terminal_cancel_kills_process_tree() {
+        let dir = tempdir().unwrap();
+        let (tx, rx) = watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            let _ = tx.send(true);
+        });
+        let spec = TerminalRunSpec {
+            executable: "cmd".into(),
+            args: vec!["/C".into(), "ping -n 15 127.0.0.1 >nul".into()],
+            cwd_relative: None,
+            timeout_ms: 10_000,
+            env: BTreeMap::new(),
+        };
+        let res = run_terminal_command(dir.path(), spec, rx).await.unwrap();
+        assert!(res.canceled);
+        assert!(res.duration_ms < 4000);
+    }
+}
