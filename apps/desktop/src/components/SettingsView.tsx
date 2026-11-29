@@ -1,6 +1,10 @@
-import React, { useState } from 'react';
-import { Save, Download, ShieldCheck, UserCheck, Moon } from 'lucide-react';
-import type { RuntimeApiClient } from '../lib/runtime';
+import React, { useEffect, useState } from 'react';
+import { Bot, Download, Moon, RotateCw, Save, ShieldCheck, UserCheck, Volume2 } from 'lucide-react';
+import {
+  RuntimeApiClient,
+  VoiceModelOption,
+  restartDesktopApp,
+} from '../lib/runtime';
 import type { GoogleAuthStatus } from './GoogleAuthModal';
 import { StudioSelect } from './StudioSelect';
 
@@ -13,6 +17,12 @@ interface Props {
   fontSize: string;
   reducedMotion: boolean;
   googleAuthStatus: GoogleAuthStatus | null;
+  voiceModel?: string;
+  voiceName?: string;
+  voiceAutoSpeak?: boolean;
+  petVisible?: boolean;
+  onTogglePet?: () => void;
+  onChangeVoice?: (model: string, voice: string, autoSpeak: boolean) => void;
   onOpenGoogleAuth: () => void;
   onSavePrompt: (scope: string, text: string) => Promise<void>;
   onChangeAppearance: (key: string, val: string) => Promise<void>;
@@ -27,6 +37,12 @@ export const SettingsView: React.FC<Props> = ({
   fontSize,
   reducedMotion,
   googleAuthStatus,
+  voiceModel = 'heygen/heygen-voice-1-turbo',
+  voiceName = 'nadine',
+  voiceAutoSpeak = false,
+  petVisible = false,
+  onTogglePet,
+  onChangeVoice,
   onOpenGoogleAuth,
   onSavePrompt,
   onChangeAppearance,
@@ -36,6 +52,14 @@ export const SettingsView: React.FC<Props> = ({
   const [wsText, setWsText] = useState(workspaceSystemPrompt);
   const [savedNotice, setSavedNotice] = useState('');
   const [diagExport, setDiagExport] = useState('');
+  const [voiceModels, setVoiceModels] = useState<VoiceModelOption[]>([]);
+
+  useEffect(() => {
+    client
+      .getVoiceModels()
+      .then((res) => setVoiceModels(res.models || []))
+      .catch(() => {});
+  }, [client]);
 
   const handleSave = async () => {
     const scope = scopeTab === 'global' ? 'global' : `workspace:${workspaceRoot}`;
@@ -186,6 +210,109 @@ export const SettingsView: React.FC<Props> = ({
           {diagExport && (
             <pre className="diff-view" data-testid="diagnostics-output">{diagExport}</pre>
           )}
+        </div>
+
+        <div className="panel-card" style={{ display: 'grid', gap: 12 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <Volume2 size={16} color="var(--text-muted)" />
+              <strong>Voice Mode (OpenRouter Free Speech &amp; STT)</strong>
+            </div>
+            <span className="badge ok">Free $0/M</span>
+          </div>
+          <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
+            Speak with Push-to-Talk microphone and listen to natural bot replies using free OpenRouter voice models.
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10 }}>
+            <label style={{ display: 'grid', gap: 6 }}>
+              <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>TTS Model</span>
+              <StudioSelect
+                ariaLabel="Voice TTS Model"
+                value={voiceModel}
+                onChange={(nextModel) => {
+                  const found = voiceModels.find((m) => m.id === nextModel);
+                  onChangeVoice?.(nextModel, found?.default_voice || 'default', voiceAutoSpeak);
+                }}
+                options={
+                  voiceModels.length > 0
+                    ? voiceModels.map((m) => ({ value: m.id, label: m.label }))
+                    : [
+                        { value: 'heygen/heygen-voice-1-turbo', label: 'HeyGen Voice Turbo (Free)' },
+                        { value: 'fish-audio/s2.1-pro', label: 'Fish Audio S2.1 Pro Free' },
+                      ]
+                }
+              />
+            </label>
+
+            <label style={{ display: 'grid', gap: 6 }}>
+              <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>Speaker Voice</span>
+              <StudioSelect
+                ariaLabel="Speaker Voice"
+                value={voiceName}
+                onChange={(nextVoice) => onChangeVoice?.(voiceModel, nextVoice, voiceAutoSpeak)}
+                options={(
+                  voiceModels.find((m) => m.id === voiceModel)?.voices || [
+                    'nadine',
+                    'tabitha',
+                    'bram',
+                    'gareth',
+                    'noelle',
+                    'meredith',
+                    'sabrina',
+                    'lucian',
+                    'weston',
+                    'vincent',
+                  ]
+                ).map((v) => ({ value: v, label: v }))}
+              />
+            </label>
+          </div>
+
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+            <span style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
+              Automatically speak completed assistant messages
+            </span>
+            <button
+              type="button"
+              className={`pill-btn ${voiceAutoSpeak ? 'primary' : ''}`}
+              onClick={() => onChangeVoice?.(voiceModel, voiceName, !voiceAutoSpeak)}
+            >
+              {voiceAutoSpeak ? 'Auto-Speak On' : 'Auto-Speak Off'}
+            </button>
+          </div>
+        </div>
+
+        <div className="panel-card" style={{ display: 'grid', gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <Bot size={16} color="var(--text-muted)" />
+              <strong>Desktop Pet Companion &amp; Studio Lifecycle</strong>
+            </div>
+          </div>
+          <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
+            Keep your selected bot docked outside the window as an interactive desktop companion, or restart Studio cleanly after installing MCP connectors and skills.
+          </div>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            {onTogglePet && (
+              <button
+                type="button"
+                className={`pill-btn ${petVisible ? 'primary' : ''}`}
+                data-testid="settings-toggle-pet-btn"
+                onClick={onTogglePet}
+              >
+                <Bot size={14} /> {petVisible ? 'Hide Desktop Pet' : 'Show Desktop Pet'}
+              </button>
+            )}
+            <button
+              type="button"
+              className="pill-btn"
+              data-testid="settings-restart-app-btn"
+              onClick={() => void restartDesktopApp()}
+            >
+              <RotateCw size={14} /> Restart App
+            </button>
+          </div>
         </div>
       </div>
     </div>

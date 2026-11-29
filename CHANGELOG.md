@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.6.0] - 2026-11-29
+### Flagship NIM Routing, Free Public APIs Catalog (1,151), OpenRouter Voice, Isolated Bot Computer & Floating Desktop Pet
+- **Verified NVIDIA NIM Flagship Coding Routes & Unlimited Wait**: Routed `Gemini 4 Ultra` (`moonshotai/kimi-k3.1-pro`), `Gemini 4 Carbon` (`mistralai/mistral-large-4-1t-a52b`), `Gemini 4 Neon` (`nvidia/nemotron-3-ultra-550b-a55b`), `Gemini 4 Argon` (`minimaxai/minimax-m3.1-flash`), and `Gemini 4 Hydrogen` (`nvidia/nemotron-3.5-super-vl-120b-a12b`) directly to live NIM endpoints with total request timeouts removed while preserving instant `Stop` cancellation.
+- **Keyless Free Public Service APIs Catalog (`1,151` Endpoints Across `49` Categories)**: Embedded `public-apis` HTTPS catalog (`free_api_search`, `free_api_request`), upgraded `web_search` (DuckDuckGo + Wikipedia + GitHub + crates.io), removed domain locks on public HTTPS `browser_run`, and unlocked project-optional `terminal_exec` scratch execution. Added a live `Free APIs (1151)` explorer with **Test GET** runner in `Skills, Connectors & Free APIs`.
+- **OpenRouter Free Voice Mode (Push-to-Talk STT + Free Speech TTS)**: Added 16kHz WAV microphone capture + `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free` transcription and `heygen/heygen-voice-1-turbo` / `fish-audio/s2.1-pro` reply playback & Auto-Speak controls.
+- **Isolated Bot Computer (`GeminiBotsDesktop` + Virtual Browser) & Watch/Hide Viewer**: Added non-intrusive virtual mouse/keyboard automation on an isolated Windows `CreateDesktopW` session or background Playwright viewport without hijacking the operator's physical cursor, with live interactive **Bot Computer** viewing and **Hide** mode.
+- **Codex Starter Skills, Connector Presets, In-App Restart & Chat Archive/Delete**: Added 1-click `SKILL.md` creation/removal, MCP connector presets, in-app `Restart App`, and persistent chat Archive/Unarchive (`Active | Archived` filter) & Delete confirmation modal.
+- **Floating Desktop Pet Companion & System Tray**: Added a transparent frameless always-on-top `"pet"` companion window (`?window=pet`) that shows completion replies above the animated character and reopens Studio on click.
+- **100% English Localization**: Translated remaining Google OAuth HTML callback pages and runtime/cloud error strings into English.
+
 ## [0.5.0] - 2026-11-29
 ### Complete English Studio Redesign, Fluid 2D Bot & Pure Gemini 4 Engine
 - **100% Clean English UI & Monochrome Antigravity Dark Aesthetic**: Removed all rainbow gradient headings, spinning rainbow composer borders, purple neon buttons, and mixed Uzbek chrome across the entire desktop app and runtime event stream.

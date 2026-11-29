@@ -34,7 +34,175 @@ pub struct SkillDetail {
     pub references: Vec<String>,
 }
 
-/// Scans workspace and global skill directories using Agent Skills YAML frontmatter progressive disclosure (Level 1).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectorPreset {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub transport: String,
+    pub command_or_url: String,
+    pub args: Vec<String>,
+    pub category: String,
+}
+
+pub fn list_connector_presets() -> Vec<ConnectorPreset> {
+    vec![
+        ConnectorPreset {
+            id: "playwright-mcp".into(),
+            name: "Playwright Browser MCP".into(),
+            description: "Official Playwright MCP browser automation connector.".into(),
+            transport: "stdio".into(),
+            command_or_url: if cfg!(windows) { "npx.cmd".into() } else { "npx".into() },
+            args: vec!["-y".into(), "@playwright/mcp@latest".into()],
+            category: "Browser & QA".into(),
+        },
+        ConnectorPreset {
+            id: "filesystem-mcp".into(),
+            name: "Filesystem MCP".into(),
+            description: "Standardized MCP workspace file & directory inspector.".into(),
+            transport: "stdio".into(),
+            command_or_url: if cfg!(windows) { "npx.cmd".into() } else { "npx".into() },
+            args: vec!["-y".into(), "@modelcontextprotocol/server-filesystem".into(), ".".into()],
+            category: "Workspace".into(),
+        },
+        ConnectorPreset {
+            id: "memory-mcp".into(),
+            name: "Knowledge Graph Memory MCP".into(),
+            description: "Persistent cross-session entity memory graph over stdio.".into(),
+            transport: "stdio".into(),
+            command_or_url: if cfg!(windows) { "npx.cmd".into() } else { "npx".into() },
+            args: vec!["-y".into(), "@modelcontextprotocol/server-memory".into()],
+            category: "Memory".into(),
+        },
+        ConnectorPreset {
+            id: "fetch-mcp".into(),
+            name: "Web Fetch MCP".into(),
+            description: "Read web docs and markdown cleanly via MCP.".into(),
+            transport: "stdio".into(),
+            command_or_url: if cfg!(windows) { "uvx".into() } else { "uvx".into() },
+            args: vec!["mcp-server-fetch".into()],
+            category: "Web".into(),
+        },
+        ConnectorPreset {
+            id: "context7-mcp".into(),
+            name: "Context7 Docs MCP".into(),
+            description: "Up-to-date framework and library documentation connector.".into(),
+            transport: "stdio".into(),
+            command_or_url: if cfg!(windows) { "npx.cmd".into() } else { "npx".into() },
+            args: vec!["-y".into(), "@upstash/context7-mcp".into()],
+            category: "Docs".into(),
+        },
+    ]
+}
+
+pub fn ensure_starter_skills(global_skills_dir: &Path) {
+    let starters = [
+        (
+            "computer-use-operator",
+            "Operate the isolated Bot Desktop with virtual cursor, GUI snapshots, and window automation without disturbing the user's physical mouse.",
+            "1.0.0",
+            "# Computer Use Operator\n\n- Always start by inspecting `computer_use(action=\"snapshot\")` or `open_url` / `launch_app`.\n- Use Playwright DOM selectors when available, falling back to virtual `[x, y]` click coordinates only from a fresh snapshot.\n- Never touch user credentials or bypass CAPTCHAs/payments.\n- Summarize state transitions with visual evidence.\n",
+        ),
+        (
+            "browser-web-researcher",
+            "Conduct multi-source live web search, Playwright page inspection, and source corroboration before answering current-state questions.",
+            "1.0.0",
+            "# Browser Web Researcher\n\n- Start with `web_search` (DuckDuckGo, Wikipedia, GitHub, crates.io, Tavily).\n- Use `browser_run` with `open`, `search`, `extract_text`, `extract_links`, and `accessibility_tree` for dynamic pages.\n- Verify claims directly from fetched content and cite exact URLs.\n",
+        ),
+        (
+            "free-api-connector",
+            "Discover and call 1,150+ keyless public REST endpoints from the embedded Public APIs catalog without managing API keys.",
+            "1.0.0",
+            "# Free Public API Connector\n\n- Call `free_api_search` with a topic (weather, finance, geocoding, dictionaries, github, science, security).\n- Inspect candidate HTTPS endpoints and invoke live GET/POST queries via `free_api_request`.\n- Never hallucinate response payloads; quote returned JSON fields directly.\n",
+        ),
+        (
+            "tdd-verifier",
+            "Follow write-test-first verification: read existing tests, write minimal patches, run test/build commands via terminal_exec, and confirm zero regressions.",
+            "1.0.0",
+            "# TDD & Build Verifier\n\n- Inspect tests and build manifests (`package.json`, `Cargo.toml`, `pyproject.toml`) before editing.\n- Apply minimal surgical edits (`edit_file_block` / `edit_file_lines`).\n- Run the relevant check command via `terminal_exec` after the final edit.\n",
+        ),
+        (
+            "code-reviewer",
+            "Review diffs strictly for correctness, edge cases, injection/SSRF boundaries, performance, and unused dead code.",
+            "1.0.0",
+            "# Senior Code Reviewer\n\n- Use `git_inspect(subcommand=\"diff_full\")` to read every changed line.\n- Check error propagation, bounds, SSRF/path guards, and missing tests.\n- Provide concise, file-linked actionable findings.\n",
+        ),
+    ];
+
+    for (slug, desc, ver, body) in starters {
+        let dir = global_skills_dir.join(slug);
+        let md_path = dir.join("SKILL.md");
+        if !md_path.exists() {
+            if std::fs::create_dir_all(&dir).is_ok() {
+                let raw = format!(
+                    "---\nname: {slug}\ndescription: {desc}\nmetadata:\n  version: \"{ver}\"\n---\n\n{body}"
+                );
+                let _ = std::fs::write(&md_path, raw);
+            }
+        }
+    }
+}
+
+pub fn install_skill_markdown(
+    global_skills_dir: &Path,
+    workspace_root: Option<&Path>,
+    scope: &str,
+    name: &str,
+    description: &str,
+    instructions: &str,
+) -> Result<SkillMetadata> {
+    let clean_name: String = name
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    let slug = clean_name.trim_matches('-').to_string();
+    if slug.is_empty() {
+        return Err(anyhow!("Skill name must contain letters or digits"));
+    }
+    let target_base = if scope == "workspace" {
+        let ws = workspace_root.ok_or_else(|| anyhow!("Select a project folder to install a workspace skill"))?;
+        ws.join(".gemini-bots").join("skills")
+    } else {
+        global_skills_dir.to_path_buf()
+    };
+    let dir = target_base.join(&slug);
+    std::fs::create_dir_all(&dir)?;
+    let skill_md = dir.join("SKILL.md");
+    let raw = format!(
+        "---\nname: {slug}\ndescription: {}\nmetadata:\n  version: \"1.0.0\"\n---\n\n{}\n",
+        description.trim().replace('\n', " "),
+        instructions.trim()
+    );
+    std::fs::write(&skill_md, raw)?;
+    Ok(SkillMetadata {
+        id: format!("{scope}:{slug}"),
+        name: slug,
+        description: description.trim().to_string(),
+        version: "1.0.0".into(),
+        source_scope: scope.to_string(),
+        source_path: skill_md.to_string_lossy().to_string(),
+        active_winner: true,
+        enabled_for_bots: vec!["koordinator".into(), "builder".into()],
+    })
+}
+
+pub fn delete_skill_file(skill_path: &Path) -> Result<()> {
+    if !skill_path.exists() {
+        return Err(anyhow!("Skill file not found"));
+    }
+    if skill_path.file_name().and_then(|n| n.to_str()) != Some("SKILL.md") {
+        return Err(anyhow!("Refusing to delete non-SKILL.md file"));
+    }
+    std::fs::remove_file(skill_path)?;
+    if let Some(parent) = skill_path.parent() {
+        let _ = std::fs::remove_dir(parent);
+    }
+    Ok(())
+}
+
+/// Scans workspace (`.gemini-bots`, `.agents`, `.codex`, `.gemini`) and global skill directories using YAML frontmatter progressive disclosure (Level 1).
 pub fn scan_skills(db: &Database, workspace_root: Option<&Path>, global_skills_dir: &Path) -> Result<Vec<SkillMetadata>> {
     let mut found: Vec<SkillMetadata> = Vec::new();
     let mut seen_names: HashSet<String> = HashSet::new();
@@ -43,6 +211,8 @@ pub fn scan_skills(db: &Database, workspace_root: Option<&Path>, global_skills_d
     if let Some(ws) = workspace_root {
         dirs_with_scope.push((ws.join(".gemini-bots").join("skills"), "workspace"));
         dirs_with_scope.push((ws.join(".agents").join("skills"), "workspace"));
+        dirs_with_scope.push((ws.join(".codex").join("skills"), "workspace"));
+        dirs_with_scope.push((ws.join(".gemini").join("skills"), "workspace"));
     }
     dirs_with_scope.push((global_skills_dir.to_path_buf(), "global"));
 
@@ -116,10 +286,10 @@ fn parse_skill_md(path: &Path) -> Result<(ParsedFrontmatter, String)> {
     let raw = std::fs::read_to_string(path)?;
     let trimmed = raw.trim_start();
     if !trimmed.starts_with("---") {
-        return Err(anyhow!("SKILL.md frontmatter topilmadi"));
+        return Err(anyhow!("Missing SKILL.md YAML frontmatter"));
     }
     let rest = &trimmed[3..];
-    let end = rest.find("\n---").ok_or_else(|| anyhow!("Yopilmagan frontmatter"))?;
+    let end = rest.find("\n---").ok_or_else(|| anyhow!("Unclosed SKILL.md YAML frontmatter"))?;
     let yaml_part = &rest[..end];
     let body = rest[end + 4..].trim().to_string();
     let parsed: SkillFrontmatterRaw = serde_yaml::from_str(yaml_part)?;
@@ -203,9 +373,9 @@ impl McpClient {
         #[cfg(windows)]
         cmd.creation_flags(0x08000000);
 
-        let mut child = cmd.spawn().with_context(|| format!("MCP stdio server ishga tushmadi: {command}"))?;
-        let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("stdin yo'q"))?;
-        let stdout = child.stdout.take().ok_or_else(|| anyhow!("stdout yo'q"))?;
+        let mut child = cmd.spawn().with_context(|| format!("Failed to start MCP stdio server: {command}"))?;
+        let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("Missing MCP stdin handle"))?;
+        let stdout = child.stdout.take().ok_or_else(|| anyhow!("Missing MCP stdout handle"))?;
         let mut reader = BufReader::new(stdout).lines();
 
         let dur = Duration::from_millis(timeout_ms.max(1000));
@@ -225,7 +395,7 @@ impl McpClient {
         stdin.write_all(format!("{init_msg}\n").as_bytes()).await?;
         let _init_resp = tokio::time::timeout(dur, reader.next_line())
             .await?
-            .map_err(|e| anyhow!("MCP read xato: {e}"))?;
+            .map_err(|e| anyhow!("MCP read error: {e}"))?;
 
         // notifications/initialized
         let notif = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
@@ -244,7 +414,7 @@ impl McpClient {
             stdin.write_all(format!("{list_msg}\n").as_bytes()).await?;
             let line = tokio::time::timeout(dur, reader.next_line())
                 .await?
-                .map_err(|e| anyhow!("MCP tools/list xato: {e}"))?
+                .map_err(|e| anyhow!("MCP tools/list error: {e}"))?
                 .ok_or_else(|| anyhow!("MCP server EOF"))?;
             let resp: Value = serde_json::from_str(&line)?;
             if let Some(arr) = resp.get("result").and_then(|r| r.get("tools")).and_then(|t| t.as_array()) {
@@ -279,12 +449,12 @@ impl McpClient {
             stdin.write_all(format!("{call_msg}\n").as_bytes()).await?;
             let line = tokio::time::timeout(dur, reader.next_line())
                 .await?
-                .map_err(|e| anyhow!("MCP tools/call xato: {e}"))?
+                .map_err(|e| anyhow!("MCP tools/call error: {e}"))?
                 .ok_or_else(|| anyhow!("MCP call EOF"))?;
             let resp: Value = serde_json::from_str(&line)?;
             if let Some(err) = resp.get("error") {
                 let _ = child.kill().await;
-                return Err(anyhow!("MCP xato: {err}"));
+                return Err(anyhow!("MCP error: {err}"));
             }
             call_res = resp.get("result").cloned();
         }
@@ -342,7 +512,7 @@ impl McpClient {
             .and_then(|v| v.to_str().ok())
             .map(String::from);
         if !init_resp.status().is_success() {
-            return Err(anyhow!("MCP HTTP initialize xato: {}", init_resp.status()));
+            return Err(anyhow!("MCP HTTP initialize error: {}", init_resp.status()));
         }
 
         let mut all_tools = Vec::new();
@@ -395,7 +565,7 @@ impl McpClient {
                 .await?;
             let v: Value = parse_http_or_sse_json(resp).await?;
             if let Some(err) = v.get("error") {
-                return Err(anyhow!("MCP HTTP tool xatosi: {err}"));
+                return Err(anyhow!("MCP HTTP tool error: {err}"));
             }
             call_res = v.get("result").cloned();
         }
@@ -420,7 +590,7 @@ async fn parse_http_or_sse_json(resp: reqwest::Response) -> Result<Value> {
                 }
             }
         }
-        return Err(anyhow!("SSE javobida JSON topilmadi"));
+        return Err(anyhow!("No JSON payload found in SSE response"));
     }
     Ok(serde_json::from_str(&txt)?)
 }
@@ -458,7 +628,7 @@ pub fn install_or_upgrade_plugin(
             .query_row("SELECT COUNT(*) FROM plugins WHERE id = ?1 AND enabled = 1", params![dep], |r| r.get(0))
             .unwrap_or(0);
         if ok == 0 {
-            return Err(anyhow!("Yetishmayotgan plagin bog'liqligi (dependency): '{dep}'"));
+            return Err(anyhow!("Missing required plugin dependency: '{dep}'"));
         }
     }
 
@@ -481,13 +651,13 @@ pub fn install_or_upgrade_plugin(
             .collect();
         if !new_perms.is_empty() && !consent_granted {
             return Err(anyhow!(
-                "Plagin yangilanishi yangi ruxsat so'ramoqda ({}); avvalgi rozilik uni qamrab olmaydi, qayta tasdiq zarur",
+                "Plugin update requests new permissions ({}); prior consent does not cover them",
                 new_perms.join(", ")
             ));
         }
     } else if !manifest.requested_permissions.is_empty() && !consent_granted {
         return Err(anyhow!(
-            "Plagin ruxsatlari tasdiqlanmadi: {}",
+            "Plugin permissions were not approved: {}",
             manifest.requested_permissions.join(", ")
         ));
     }

@@ -172,7 +172,7 @@ pub fn create_local_schedule(
         next_three_local: next_local_strs,
         last_run_utc: None,
         last_outcome: None,
-        background_note: "Lokal reja Studio yoki fon xizmati ochiq bo'lganda bajariladi. Yopiq holda ishlashi uchun Cloud jadvaldan foydalaning.".into(),
+        background_note: "Local schedules run while Studio or its background service is open. Use Cloud schedules for always-on execution.".into(),
     })
 }
 
@@ -214,7 +214,7 @@ pub fn list_local_schedules(db: &Database) -> Result<Vec<LocalScheduleRecord>> {
             next_three_local: next_three,
             last_run_utc: r.get(12)?,
             last_outcome: r.get(13)?,
-            background_note: "Lokal reja Studio yoki fon xizmati ochiq bo'lganda bajariladi.".into(),
+            background_note: "Local schedules run while Studio or its background service is open.".into(),
         })
     })?;
     Ok(rows.filter_map(|x| x.ok()).collect())

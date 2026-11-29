@@ -72,13 +72,13 @@ export async function exchangePkceCode(
     code_challenge: string;
     expires_at: string;
   }>('SELECT user_id, code_challenge, expires_at FROM pkce_codes WHERE code = $1', [code]);
-  if (res.rows.length === 0) throw new Error('PKCE kodi topilmadi');
+  if (res.rows.length === 0) throw new Error('PKCE code not found');
   const row = res.rows[0];
   if (new Date(row.expires_at).getTime() < Date.now()) {
-    throw new Error('PKCE kodi muddati tugagan');
+    throw new Error('PKCE code expired');
   }
   if (computePkceChallenge(codeVerifier) !== row.code_challenge) {
-    throw new Error('PKCE code_verifier mos kelmadi');
+    throw new Error('PKCE code_verifier mismatch');
   }
 
   await db.query('DELETE FROM pkce_codes WHERE code = $1', [code]);
@@ -109,7 +109,7 @@ export async function rotateRefreshToken(
     [hash],
   );
   if (res.rows.length === 0 || res.rows[0].revoked_at) {
-    throw new Error('Refresh token yaroqsiz yoki bekor qilingan');
+    throw new Error('Refresh token is invalid or revoked');
   }
   const dev = res.rows[0];
   const uRes = await db.query<{ email: string }>('SELECT email FROM users WHERE id = $1', [dev.user_id]);

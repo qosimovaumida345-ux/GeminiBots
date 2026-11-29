@@ -1,7 +1,11 @@
 import React, { useEffect, useState } from 'react';
-import { Copy, Minus, Square, X } from 'lucide-react';
+import { Bot, Copy, Minus, Square, X } from 'lucide-react';
 
-export const WindowTitleBar: React.FC<{ subtitle?: string }> = ({ subtitle }) => {
+export const WindowTitleBar: React.FC<{
+  subtitle?: string;
+  petVisible?: boolean;
+  onTogglePet?: () => void;
+}> = ({ subtitle, petVisible, onTogglePet }) => {
   const isTauri = typeof window !== 'undefined' && Boolean((window as any).__TAURI_INTERNALS__);
   const [maximized, setMaximized] = useState(false);
 
@@ -70,6 +74,18 @@ export const WindowTitleBar: React.FC<{ subtitle?: string }> = ({ subtitle }) =>
         )}
       </div>
       <div className="window-titlebar-controls">
+        {onTogglePet && (
+          <button
+            type="button"
+            className={`win-btn ${petVisible ? 'active' : ''}`}
+            aria-label="Toggle Desktop Pet Companion"
+            title="Pop out / hide animated Desktop Pet"
+            onClick={onTogglePet}
+            data-testid="titlebar-pet-btn"
+          >
+            <Bot size={13} />
+          </button>
+        )}
         <button type="button" className="win-btn" aria-label="Minimize" onClick={handleMin}>
           <Minus size={13} />
         </button>

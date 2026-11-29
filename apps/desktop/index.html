@@ -6,6 +6,11 @@
     <title>Gemini Bots</title>
     <link rel="icon" type="image/png" href="/brand/gemini-bots-logo.png" />
   </head>
+  <script>
+    if (new URLSearchParams(window.location.search).get('window') === 'pet') {
+      document.documentElement.classList.add('pet-window-mode');
+    }
+  </script>
   <body>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>

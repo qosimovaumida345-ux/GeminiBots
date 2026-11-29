@@ -225,15 +225,15 @@ pub fn resolve_approval(
     )?;
 
     if current_decision != "pending" {
-        return Err(anyhow!("Tasdiq allaqachon yakunlangan: {current_decision}"));
+        return Err(anyhow!("Approval has already finished: {current_decision}"));
     }
     if stored_nonce != current_scope_nonce {
         conn.execute("UPDATE approvals SET decision='stale' WHERE id=?1", params![approval_id])?;
-        return Err(anyhow!("Sessiya yoki workspace almashgani sababli eski tasdiq rad etildi"));
+        return Err(anyhow!("Stale approval rejected because the session or workspace changed"));
     }
     if stored_hash != expected_hash {
         conn.execute("UPDATE approvals SET decision='stale' WHERE id=?1", params![approval_id])?;
-        return Err(anyhow!("Tasdiq hash'i mos kelmadi (eskirgan yoki o'zgargan so'rov)"));
+        return Err(anyhow!("Approval hash mismatch (stale or modified request)"));
     }
 
     let mut payload: ApprovalRequestPayload = serde_json::from_str(&payload_json)?;
@@ -252,7 +252,7 @@ pub fn resolve_approval(
             payload.stale = true;
             payload.status = "stale".to_string();
             return Err(anyhow!(
-                "Tasdiq kutilayotganda fayl tashqaridan o'zgargan. Yangi diff tayyorlash kerak."
+                "Target file changed externally while waiting for approval. Prepare a fresh diff."
             ));
         }
     }

@@ -327,7 +327,7 @@ impl Database {
                     .and_then(|s| s.to_str())
                     .unwrap_or("studio.db")
             ));
-            std::fs::copy(db_path, &bak).context("Migratsiyadan oldin zaxira nusxa olishda xato")?;
+            std::fs::copy(db_path, &bak).context("Failed to create pre-migration database backup")?;
             backup_path = Some(bak);
         }
 
@@ -371,7 +371,7 @@ impl Database {
             let mapped = stmt.query_map([], |r| r.get::<_, String>(1))?;
             mapped.filter_map(|x| x.ok()).collect()
         };
-        for col in ["workspace_root", "provider_id", "model_id"] {
+        for col in ["workspace_root", "provider_id", "model_id", "archived_at"] {
             if !conv_cols.iter().any(|c| c == col) {
                 let sql = format!("ALTER TABLE conversations ADD COLUMN {col} TEXT");
                 conn.execute_batch(&sql)?;
@@ -387,7 +387,7 @@ impl Database {
             )?;
         }
         if simulate_failure {
-            return Err(anyhow!("Simulyatsiya qilingan migratsiya xatosi"));
+            return Err(anyhow!("Simulated migration failure"));
         }
         Ok(())
     }
@@ -640,6 +640,14 @@ impl Database {
         )?;
         conn.execute(
             "INSERT OR IGNORE INTO settings(scope, key, value, updated_at) VALUES ('global', 'font_mode', 'sans', ?1)",
+            params![now],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO settings(scope, key, value, updated_at) VALUES ('global', 'voice_model', 'heygen/heygen-voice-1-turbo', ?1)",
+            params![now],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO settings(scope, key, value, updated_at) VALUES ('global', 'voice_name', 'noelle', ?1)",
             params![now],
         )?;
 

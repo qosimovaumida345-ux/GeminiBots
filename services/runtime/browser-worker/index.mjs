@@ -1,6 +1,30 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { chromium } from 'playwright';
+import { createRequire } from 'node:module';
+import { join, dirname } from 'node:path';
+
+function loadPlaywright() {
+  const roots = [
+    import.meta.url,
+    join(process.cwd(), 'package.json'),
+    join(process.env.APPDATA || '', 'npm', 'package.json'),
+    join(process.env.LOCALAPPDATA || '', 'npm', 'package.json'),
+    join(dirname(process.execPath), 'package.json'),
+  ];
+  for (const base of roots) {
+    try {
+      const req = createRequire(base);
+      return req('playwright');
+    } catch {}
+    try {
+      const req = createRequire(base);
+      return req('playwright-core');
+    } catch {}
+  }
+  throw new Error('Playwright package not found in workspace or global npm node_modules');
+}
+
+const { chromium } = loadPlaywright();
 
 async function readStdin() {
   const chunks = [];
@@ -37,7 +61,6 @@ async function run() {
     args: ['--disable-gpu', '--no-first-run'],
   });
 
-  // Always create a clean isolated BrowserContext per run (separate cookies/storage & virtual pointer).
   const context = await browser.newContext({
     viewport: { width: 1280, height: 800 },
   });
@@ -50,63 +73,99 @@ async function run() {
   let failureReason = null;
   let screenshotPath = null;
   let accessibilitySnapshot = null;
+  let extractedText = null;
+  let extractedLinks = [];
 
   try {
     for (let i = 0; i < req.steps.length; i++) {
       const s = req.steps[i];
       try {
         if (s.action === 'open') {
-          await page.goto(s.url, { waitUntil: 'domcontentloaded', timeout: 15000 });
-          stepLogs.push(`Ochildi: ${s.url}`);
+          await page.goto(s.url, { waitUntil: 'domcontentloaded', timeout: 20000 });
+          stepLogs.push(`Opened: ${s.url}`);
+        } else if (s.action === 'search') {
+          const q = encodeURIComponent(String(s.value || ''));
+          await page.goto(`https://duckduckgo.com/?q=${q}`, { waitUntil: 'domcontentloaded', timeout: 20000 });
+          await page.waitForTimeout(1000);
+          extractedLinks = await page
+            .evaluate(() =>
+              Array.from(document.querySelectorAll('a[data-testid="result-title-a"], a.result__a'))
+                .slice(0, 8)
+                .map((a) => ({ title: a.textContent?.trim() || '', url: a.getAttribute('href') || '' })),
+            )
+            .catch(() => []);
+          extractedText = await page.locator('body').innerText().catch(() => '');
+          stepLogs.push(`Browser search completed for "${s.value || ''}"`);
         } else if (s.action === 'accessibility_tree') {
           accessibilitySnapshot = await page.locator('body').ariaSnapshot();
-          stepLogs.push('Accessibility daraxti olindi');
+          stepLogs.push('Captured accessibility tree');
+        } else if (s.action === 'extract_text') {
+          const loc = s.selector ? page.locator(s.selector).first() : page.locator('body');
+          extractedText = String(await loc.innerText({ timeout: 5000 })).slice(0, 12000);
+          stepLogs.push(`Extracted page text (${extractedText.length} chars)`);
+        } else if (s.action === 'extract_links') {
+          extractedLinks = await page
+            .evaluate(() =>
+              Array.from(document.querySelectorAll('a[href]'))
+                .map((a) => ({ title: (a.textContent || '').trim().slice(0, 120), url: a.href }))
+                .filter((x) => x.url.startsWith('http'))
+                .slice(0, 30),
+            )
+            .catch(() => []);
+          stepLogs.push(`Extracted ${extractedLinks.length} links`);
         } else if (s.action === 'click' || s.action === 'tap') {
           if (s.role && s.label) {
             await page.getByRole(s.role, { name: s.label }).first().click({ timeout: 5000 });
-            stepLogs.push(`Bosildi (role=${s.role}, label=${s.label})`);
+            stepLogs.push(`Clicked (role=${s.role}, label=${s.label})`);
           } else if (s.selector) {
             await page.locator(s.selector).first().click({ timeout: 5000 });
-            stepLogs.push(`Bosildi (${s.selector})`);
+            stepLogs.push(`Clicked (${s.selector})`);
           } else if (s.coords) {
             if (!s.screenshot_version) {
-              throw new Error('Koordinata bilan bosish screenshot_version ga boglanishi shart');
+              throw new Error('Coordinate clicks must include screenshot_version');
             }
             await page.mouse.click(s.coords[0], s.coords[1]);
-            stepLogs.push(`Virtual sichqoncha bosdi (${s.coords[0]}, ${s.coords[1]})`);
+            stepLogs.push(`Virtual cursor clicked (${s.coords[0]}, ${s.coords[1]})`);
           }
         } else if (s.action === 'type') {
           const target = s.label
             ? page.getByLabel(s.label).first()
             : page.locator(s.selector).first();
           await target.fill(s.value || '', { timeout: 5000 });
-          stepLogs.push(`Kiritildi (${s.label || s.selector})`);
+          stepLogs.push(`Typed into (${s.label || s.selector})`);
+        } else if (s.action === 'press_key') {
+          await page.keyboard.press(s.value || 'Enter');
+          stepLogs.push(`Pressed key (${s.value || 'Enter'})`);
+        } else if (s.action === 'scroll') {
+          const delta = Number(s.value || 480);
+          await page.mouse.wheel(0, delta);
+          stepLogs.push(`Scrolled (${delta}px)`);
         } else if (s.action === 'select') {
           const target = s.label
             ? page.getByLabel(s.label).first()
             : page.locator(s.selector).first();
           await target.selectOption(s.value || '', { timeout: 5000 });
-          stepLogs.push(`Tanlandi (${s.label || s.selector} = ${s.value})`);
+          stepLogs.push(`Selected (${s.label || s.selector} = ${s.value})`);
         } else if (s.action === 'upload') {
           await page.locator(s.selector || 'input[type="file"]').first().setInputFiles(s.value);
-          stepLogs.push(`Test fayl biriktirildi (${path.basename(s.value || '')})`);
+          stepLogs.push(`Uploaded file (${path.basename(s.value || '')})`);
         } else if (s.action === 'assert_text') {
           const loc = s.selector ? page.locator(s.selector).first() : page.locator('body');
           const txt = await loc.innerText({ timeout: 4000 });
           if (!txt.includes(s.value || '')) {
-            throw new Error(`Kutilgan matn topilmadi: "${s.value}" (asl matn: "${txt.slice(0, 120)}")`);
+            throw new Error(`Expected text not found: "${s.value}" (actual: "${txt.slice(0, 120)}")`);
           }
-          stepLogs.push(`Tekshirildi: "${s.value}" topildi`);
+          stepLogs.push(`Verified text: "${s.value}"`);
         } else if (s.action === 'assert_url') {
           const current = page.url();
           if (!current.includes(s.value || '')) {
-            throw new Error(`URL kutilganicha emas: kutilgan="${s.value}", joriy="${current}"`);
+            throw new Error(`Unexpected URL: expected="${s.value}", actual="${current}"`);
           }
-          stepLogs.push(`URL tekshirildi: ${current}`);
+          stepLogs.push(`Verified URL: ${current}`);
         } else if (s.action === 'screenshot') {
           screenshotPath = path.join(req.artifact_dir, `${req.context_id}_shot_${i}.png`);
           await page.screenshot({ path: screenshotPath, fullPage: true });
-          stepLogs.push(`Skrinshot saqlandi: ${screenshotPath}`);
+          stepLogs.push(`Saved screenshot: ${screenshotPath}`);
         }
       } catch (err) {
         failedStep = i;
@@ -152,6 +211,8 @@ async function run() {
         screenshot_path: screenshotPath,
         trace_path: rawTracePath,
         accessibility_snapshot: accessibilitySnapshot,
+        extracted_text: extractedText,
+        extracted_links: extractedLinks,
         cookies_redacted: true,
         step_logs: stepLogs,
       }),

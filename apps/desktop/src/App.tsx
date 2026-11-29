@@ -1,7 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Archive,
+  ArchiveRestore,
   ArrowDown,
   ArrowUp,
+  Bot,
   CalendarClock,
   ChevronDown,
   Code2,
@@ -11,6 +14,9 @@ import {
   Image as ImageIcon,
   Lock,
   MessageSquarePlus,
+  Mic,
+  MicOff,
+  Monitor,
   PanelLeftClose,
   PanelLeftOpen,
   Paperclip,
@@ -19,12 +25,19 @@ import {
   Settings,
   SlidersHorizontal,
   Square,
+  Trash2,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import {
   detectRuntimeConnection,
+  getPetWindowVisible,
+  isTauriEnvironment,
   RuntimeApiClient,
+  setPetWindowVisible,
   type ApprovalRequestPayload,
+  type BotComputerState,
   type BotProfile,
   type ChatMessage,
   type ContextBreakdown,
@@ -35,6 +48,13 @@ import {
   type ProviderConfig,
   type RunEvent,
 } from './lib/runtime';
+import {
+  playVoiceDataUrl,
+  startVoiceCapture,
+  stopActiveAudio,
+  type ActiveVoiceCapture,
+} from './lib/voiceRecorder';
+import { BotDesktopPanel } from './components/BotDesktopPanel';
 import { renderSafeMarkdown } from './lib/markdown';
 import { ApprovalCard } from './components/ApprovalCard';
 import { FolderTreeViewer } from './components/FolderTreeViewer';
@@ -134,11 +154,30 @@ export function App() {
   const [isComposingIme, setIsComposingIme] = useState(false);
   const [dragOverComposer, setDragOverComposer] = useState(false);
 
+  const [chatFilter, setChatFilter] = useState<'active' | 'archived'>('active');
+  const [confirmDeleteConv, setConfirmDeleteConv] = useState<{ id: string; title: string } | null>(null);
+  const [botComputerState, setBotComputerState] = useState<BotComputerState | null>(null);
+  const [computerDrawerOpen, setComputerDrawerOpen] = useState(false);
+  const [botDesktopBusy, setBotDesktopBusy] = useState(false);
+  const [petVisible, setPetVisible] = useState(false);
+
+  const [voiceModel, setVoiceModel] = useState('heygen/heygen-voice-1-turbo');
+  const [voiceName, setVoiceName] = useState('nadine');
+  const [voiceAutoSpeak, setVoiceAutoSpeak] = useState(false);
+  const [isRecordingVoice, setIsRecordingVoice] = useState(false);
+  const [voiceBusy, setVoiceBusy] = useState(false);
+  const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
+
   const unsubSseRef = useRef<(() => void) | null>(null);
+  const clientRef = useRef<RuntimeApiClient | null>(null);
   const happyTimerRef = useRef<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const messagesScrollRef = useRef<HTMLDivElement | null>(null);
+  const activeCaptureRef = useRef<ActiveVoiceCapture | null>(null);
+  const voiceAutoSpeakRef = useRef(false);
+  const voiceModelRef = useRef('heygen/heygen-voice-1-turbo');
+  const voiceNameRef = useRef('nadine');
 
   const currentDraft = draftByConv[activeConvId] ?? '';
   const setCurrentDraft = (val: string) =>
@@ -164,12 +203,13 @@ export function App() {
       await new Promise((r) => setTimeout(r, 150));
     }
     const api = new RuntimeApiClient(conn);
+    clientRef.current = api;
     setClient(api);
     await loadInitialData(api);
   };
 
   const loadInitialData = async (api: RuntimeApiClient) => {
-    const [provRes, modRes, botRes, convRes, setRes, authRes, wsRes] = await Promise.all([
+    const [provRes, modRes, botRes, convRes, setRes, authRes, wsRes, compRes] = await Promise.all([
       api.req<{ providers: ProviderConfig[] }>('/api/providers'),
       api.req<{ models: ModelMetadata[] }>('/api/models'),
       api.req<{ bots: BotProfile[] }>('/api/bots'),
@@ -177,6 +217,7 @@ export function App() {
       api.req<{ settings: Record<string, { value: string }> }>('/api/settings?scope=global'),
       api.req<{ auth: GoogleAuthStatus }>('/api/auth/google/status').catch(() => ({ auth: null })),
       api.req<{ workspaces: { id?: string; name?: string; root_path: string }[] }>('/api/workspaces').catch(() => ({ workspaces: [] })),
+      api.getComputerState().catch(() => ({ state: null })),
     ]);
 
     setProviders(provRes.providers);
@@ -184,6 +225,12 @@ export function App() {
     setBots(botRes.bots);
     setConversations(convRes.conversations);
     setRecentWorkspaces(wsRes.workspaces || []);
+    if (compRes?.state) {
+      setBotComputerState(compRes.state);
+      if (compRes.state.active) {
+        setComputerDrawerOpen(true);
+      }
+    }
     if (authRes?.auth) {
       setGoogleAuthStatus(authRes.auth);
       setSidebarAvatarFailed(false);
@@ -213,10 +260,19 @@ export function App() {
     const fm = (setRes.settings?.font_mode?.value as 'sans' | 'serif' | 'mono') || 'sans';
     const fs = setRes.settings?.font_size?.value || '14px';
     const rm = setRes.settings?.reduced_motion?.value === 'true';
+    const vm = setRes.settings?.voice_model?.value || 'heygen/heygen-voice-1-turbo';
+    const vn = setRes.settings?.voice_name?.value || 'nadine';
+    const vas = setRes.settings?.voice_auto_speak?.value === 'true';
     setGlobalSystemPrompt(gSys);
     setFontMode(fm);
     setFontSize(fs);
     setReducedMotion(rm);
+    setVoiceModel(vm);
+    setVoiceName(vn);
+    setVoiceAutoSpeak(vas);
+    voiceModelRef.current = vm;
+    voiceNameRef.current = vn;
+    voiceAutoSpeakRef.current = vas;
 
     const studioDefault =
       modRes.models.find((m) => m.provider_id === 'gemini_studio' && m.id === 'gemini-4-ultra') ||
@@ -258,8 +314,34 @@ export function App() {
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', 'dark');
     bootStudio().catch((e) => setRunStatusText(`Runtime connection error: ${e.message}`));
+    getPetWindowVisible().then(setPetVisible).catch(() => {});
+    let unlistenPet: (() => void) | null = null;
+    if (isTauriEnvironment()) {
+      import('@tauri-apps/api/event')
+        .then(({ listen }) =>
+          listen<string | null>('pet-open-conversation', async (ev) => {
+            setView('chat');
+            const convId = ev.payload;
+            if (!convId) return;
+            setActiveConvId(convId);
+            const api = clientRef.current;
+            if (api) {
+              try {
+                const r = await api.req<{ messages: ChatMessage[] }>(`/api/conversations/${convId}/messages`);
+                setMessages(r.messages);
+              } catch {}
+            }
+          })
+        )
+        .then((fn) => {
+          unlistenPet = fn;
+        })
+        .catch(() => {});
+    }
     return () => {
       unsubSseRef.current?.();
+      unlistenPet?.();
+      stopActiveAudio();
       if (happyTimerRef.current) window.clearTimeout(happyTimerRef.current);
     };
   }, []);
@@ -602,6 +684,9 @@ export function App() {
                 : s,
             ),
           );
+        } else if (ev.kind === 'computer_updated') {
+          setComputerDrawerOpen(true);
+          void client.getComputerState().then((r) => setBotComputerState(r.state)).catch(() => {});
         } else if (ev.kind === 'approval_required') {
           setPendingApproval(ev.payload as unknown as ApprovalRequestPayload);
           setRunStatusState('waiting');
@@ -627,6 +712,16 @@ export function App() {
           if (happyTimerRef.current) window.clearTimeout(happyTimerRef.current);
           happyTimerRef.current = window.setTimeout(() => setJustFinishedHappy(false), 3200);
           unsubSseRef.current?.();
+          if (voiceAutoSpeakRef.current && finalContent) {
+            void speakAssistantText(streamMsgId, finalContent);
+          }
+          if (typeof document !== 'undefined' && document.hidden && 'Notification' in window) {
+            if (Notification.permission === 'granted') {
+              new Notification('Gemini Bots', {
+                body: finalContent.slice(0, 140) || 'Task completed',
+              });
+            }
+          }
         } else if (ev.kind === 'run_failed' || ev.kind === 'run_canceled') {
           setMessages((prev) =>
             prev.map((m) => (m.id === streamMsgId ? { ...m, streaming: false } : m)),
@@ -727,6 +822,220 @@ export function App() {
     setView('chat');
   };
 
+  const handleSelectConversation = async (c: any) => {
+    setActiveConvId(c.id);
+    setView('chat');
+    setRunEvents([]);
+    setRunStatusText('');
+    setRunStatusState('idle');
+    const nextWs = c.workspace_root || null;
+    setWorkspaceRoot(nextWs);
+    setWorkspaceTree(null);
+    setChangedFiles({});
+    if (c.provider_id) setSelectedProviderId(c.provider_id);
+    if (c.model_id) setSelectedModelId(c.model_id);
+    if (c.bot_id) setSelectedBotId(c.bot_id);
+    if (client) {
+      const r = await client.req<{ messages: ChatMessage[] }>(`/api/conversations/${c.id}/messages`);
+      setMessages(r.messages);
+      if (nextWs) {
+        await refreshWorkspaceTree(client, nextWs);
+      }
+    }
+  };
+
+  const handleArchiveConversation = async (conv: any, archive: boolean) => {
+    if (!client) return;
+    await client.archiveConversation(conv.id, archive);
+    const nextStamp = archive ? new Date().toISOString() : null;
+    const updated = conversations.map((c) => (c.id === conv.id ? { ...c, archived_at: nextStamp } : c));
+    setConversations(updated);
+    if (archive && conv.id === activeConvId) {
+      const nextActive = updated.find((c) => !c.archived_at);
+      if (nextActive) {
+        await handleSelectConversation(nextActive);
+      } else {
+        await handleNewChat();
+      }
+    }
+  };
+
+  const handleConfirmDeleteConversation = async () => {
+    if (!client || !confirmDeleteConv) return;
+    const targetId = confirmDeleteConv.id;
+    setConfirmDeleteConv(null);
+    await client.deleteConversation(targetId);
+    const remaining = conversations.filter((c) => c.id !== targetId);
+    setConversations(remaining);
+    if (targetId === activeConvId) {
+      const nextConv = remaining.find((c) => !c.archived_at) || remaining[0];
+      if (nextConv) {
+        await handleSelectConversation(nextConv);
+      } else {
+        await handleNewChat();
+      }
+    }
+  };
+
+  const handleChangeVoice = (nextModel: string, nextVoice: string, nextAuto: boolean) => {
+    setVoiceModel(nextModel);
+    setVoiceName(nextVoice);
+    setVoiceAutoSpeak(nextAuto);
+    voiceModelRef.current = nextModel;
+    voiceNameRef.current = nextVoice;
+    voiceAutoSpeakRef.current = nextAuto;
+    if (client) {
+      void client.req('/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ scope: 'global', key: 'voice_model', value: nextModel }),
+      });
+      void client.req('/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ scope: 'global', key: 'voice_name', value: nextVoice }),
+      });
+      void client.req('/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ scope: 'global', key: 'voice_auto_speak', value: String(nextAuto) }),
+      });
+    }
+  };
+
+  const speakAssistantText = async (msgId: string, rawText: string) => {
+    if (!client) return;
+    if (speakingMessageId === msgId) {
+      stopActiveAudio();
+      setSpeakingMessageId(null);
+      return;
+    }
+    const clean = rawText
+      .replace(/```[\s\S]*?```/g, ' code snippet omitted ')
+      .replace(/[#>*_`]/g, ' ')
+      .trim()
+      .slice(0, 2200);
+    if (!clean) return;
+    setSpeakingMessageId(msgId);
+    try {
+      const res = await client.synthesizeVoice({
+        text: clean,
+        model: voiceModelRef.current,
+        voice: voiceNameRef.current,
+      });
+      await playVoiceDataUrl(res.tts.data_url, clean, () => {
+        setSpeakingMessageId((curr) => (curr === msgId ? null : curr));
+      });
+    } catch {
+      await playVoiceDataUrl('', clean, () => {
+        setSpeakingMessageId((curr) => (curr === msgId ? null : curr));
+      });
+    }
+  };
+
+  const handleToggleRecordingVoice = async () => {
+    if (isRecordingVoice) {
+      setIsRecordingVoice(false);
+      const capture = activeCaptureRef.current;
+      activeCaptureRef.current = null;
+      if (!capture) return;
+      setVoiceBusy(true);
+      setRunStatusText('Transcribing voice via OpenRouter...');
+      try {
+        const clip = await capture.stop();
+        if (client && clip.wavBase64) {
+          const res = await client.transcribeVoice({
+            audio_base64: clip.wavBase64,
+            format: 'wav',
+            hint_lang: 'en',
+          });
+          const transcript = (res.transcript?.text || clip.interimText || '').trim();
+          if (transcript) {
+            setDraftByConv((prev) => ({
+              ...prev,
+              [activeConvId]: prev[activeConvId]
+                ? `${prev[activeConvId].trimEnd()} ${transcript}`
+                : transcript,
+            }));
+          }
+          setRunStatusText(transcript ? 'Voice transcribed' : 'No speech detected');
+        } else if (clip.interimText) {
+          setDraftByConv((prev) => ({
+            ...prev,
+            [activeConvId]: prev[activeConvId]
+              ? `${prev[activeConvId].trimEnd()} ${clip.interimText}`
+              : clip.interimText,
+          }));
+          setRunStatusText('Voice transcribed');
+        }
+      } catch (err: any) {
+        setRunStatusText(`Voice error: ${err?.message || 'Microphone failed'}`);
+      } finally {
+        setVoiceBusy(false);
+      }
+      return;
+    }
+
+    try {
+      const capture = await startVoiceCapture((interim) => {
+        if (interim) setRunStatusText(`Listening: "${interim.slice(-60)}"`);
+      });
+      activeCaptureRef.current = capture;
+      setIsRecordingVoice(true);
+      setRunStatusText('Listening... Click Mic again to transcribe');
+    } catch (err: any) {
+      setRunStatusText(`Mic unavailable: ${err?.message || 'Permission denied'}`);
+    }
+  };
+
+  const handleComputerAction = async (payload: Parameters<RuntimeApiClient['computerAction']>[0]) => {
+    if (!client) return;
+    setBotDesktopBusy(true);
+    try {
+      const res = await client.computerAction(payload);
+      setBotComputerState(res.state);
+    } catch (err: any) {
+      setRunStatusText(`Bot Computer note: ${err?.message || 'Action failed'}`);
+    } finally {
+      setBotDesktopBusy(false);
+    }
+  };
+
+  const handleToggleBotComputer = async () => {
+    if (!client) return;
+    setView('chat');
+    if (!computerDrawerOpen) {
+      setComputerDrawerOpen(true);
+      const res = await client.setComputerVisibility(true);
+      setBotComputerState(res.state);
+      return;
+    }
+    if (botComputerState && !botComputerState.visible_in_ui) {
+      const res = await client.setComputerVisibility(true);
+      setBotComputerState(res.state);
+      return;
+    }
+    setComputerDrawerOpen(false);
+    const res = await client.setComputerVisibility(false);
+    setBotComputerState(res.state);
+  };
+
+  const handleCloseBotComputer = async () => {
+    if (!client) return;
+    setComputerDrawerOpen(false);
+    const res = await client.closeComputer();
+    setBotComputerState(res.state);
+  };
+
+  const handleTogglePet = async () => {
+    const next = await setPetWindowVisible(!petVisible);
+    setPetVisible(next);
+  };
+
+  const filteredConversations = useMemo(() => {
+    if (chatFilter === 'archived') {
+      return conversations.filter((c) => Boolean(c.archived_at));
+    }
+    return conversations.filter((c) => !c.archived_at);
+  }, [conversations, chatFilter]);
+
   const isHomeEmpty = view === 'chat' && messages.length === 0 && !pendingApproval;
   const changedCount = Object.keys(changedFiles).length;
   const isSignedIn = Boolean(googleAuthStatus?.signed_in);
@@ -734,6 +1043,8 @@ export function App() {
   return (
     <div className="studio-root">
       <WindowTitleBar
+        petVisible={petVisible}
+        onTogglePet={() => void handleTogglePet()}
         subtitle={
           view === 'chat'
             ? workspaceRoot
@@ -744,7 +1055,7 @@ export function App() {
               : view === 'models'
                 ? 'Models'
                 : view === 'extensions'
-                  ? 'Skills & MCP'
+                  ? 'Skills, Connectors & Free APIs'
                   : view === 'schedules'
                     ? 'Schedules'
                     : 'Settings'
@@ -843,36 +1154,64 @@ export function App() {
 
         {sidebarOpen && conversations.length > 0 && (
           <div style={{ flex: 1, minHeight: 60, overflowY: 'auto', marginTop: 4, borderTop: '1px solid var(--border)', paddingTop: 6 }}>
-            <div style={{ fontSize: 11, color: 'var(--text-subtle)', padding: '0 8px 4px' }}>Recent Chats</div>
-            {conversations.slice(0, 12).map((c) => (
-              <button
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 8px 6px' }}>
+              <div style={{ fontSize: 11, color: 'var(--text-subtle)' }}>Chats</div>
+              <div className="chat-filter-pills">
+                <button
+                  type="button"
+                  className={`chat-filter-pill ${chatFilter === 'active' ? 'active' : ''}`}
+                  data-testid="chats-filter-active"
+                  onClick={() => setChatFilter('active')}
+                >
+                  Active
+                </button>
+                <button
+                  type="button"
+                  className={`chat-filter-pill ${chatFilter === 'archived' ? 'active' : ''}`}
+                  data-testid="chats-filter-archived"
+                  onClick={() => setChatFilter('archived')}
+                >
+                  Archived
+                </button>
+              </div>
+            </div>
+            {filteredConversations.slice(0, 20).map((c) => (
+              <div
                 key={c.id}
-                type="button"
-                className={`nav-btn ${c.id === activeConvId ? 'active' : ''}`}
-                onClick={async () => {
-                  setActiveConvId(c.id);
-                  setView('chat');
-                  setRunEvents([]);
-                  setRunStatusText('');
-                  setRunStatusState('idle');
-                  const nextWs = c.workspace_root || null;
-                  setWorkspaceRoot(nextWs);
-                  setWorkspaceTree(null);
-                  setChangedFiles({});
-                  if (c.provider_id) setSelectedProviderId(c.provider_id);
-                  if (c.model_id) setSelectedModelId(c.model_id);
-                  if (c.bot_id) setSelectedBotId(c.bot_id);
-                  if (client) {
-                    const r = await client.req<{ messages: ChatMessage[] }>(`/api/conversations/${c.id}/messages`);
-                    setMessages(r.messages);
-                    if (nextWs) {
-                      await refreshWorkspaceTree(client, nextWs);
-                    }
-                  }
-                }}
+                className={`conv-row-wrap ${c.id === activeConvId ? 'active' : ''}`}
+                data-testid={`conv-row-${c.id}`}
               >
-                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.title}</span>
-              </button>
+                <button
+                  type="button"
+                  className={`nav-btn ${c.id === activeConvId ? 'active' : ''}`}
+                  style={{ flex: 1, minWidth: 0 }}
+                  onClick={() => void handleSelectConversation(c)}
+                >
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.title}</span>
+                </button>
+                <div className="conv-row-actions">
+                  <button
+                    type="button"
+                    className="conv-action-btn"
+                    title={c.archived_at ? 'Unarchive chat' : 'Archive chat'}
+                    aria-label={c.archived_at ? 'Unarchive chat' : 'Archive chat'}
+                    data-testid={`archive-conv-${c.id}`}
+                    onClick={() => void handleArchiveConversation(c, !c.archived_at)}
+                  >
+                    {c.archived_at ? <ArchiveRestore size={12} /> : <Archive size={12} />}
+                  </button>
+                  <button
+                    type="button"
+                    className="conv-action-btn danger"
+                    title="Delete chat permanently"
+                    aria-label="Delete chat permanently"
+                    data-testid={`delete-conv-${c.id}`}
+                    onClick={() => setConfirmDeleteConv({ id: c.id, title: c.title || 'Chat' })}
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                </div>
+              </div>
             ))}
           </div>
         )}
@@ -1025,6 +1364,29 @@ export function App() {
               <div className="topbar-group">
                 <button
                   type="button"
+                  className={`pill-btn ${computerDrawerOpen ? 'primary' : ''}`}
+                  data-testid="topbar-computer-btn"
+                  onClick={() => void handleToggleBotComputer()}
+                  title="Show / hide isolated Bot Computer (uses its own mouse & desktop)"
+                >
+                  <Monitor size={14} />
+                  <span>Bot Computer</span>
+                  {botComputerState?.active && <span className="bot-dot" />}
+                </button>
+
+                <button
+                  type="button"
+                  className={`pill-btn ${petVisible ? 'primary' : ''}`}
+                  data-testid="topbar-pet-btn"
+                  onClick={() => void handleTogglePet()}
+                  title="Pop out / hide animated Desktop Pet"
+                >
+                  <Bot size={14} />
+                  <span>Pet</span>
+                </button>
+
+                <button
+                  type="button"
                   className="pill-btn num-tabular"
                   data-testid="context-meter-btn"
                   onClick={() => setShowContextModal(true)}
@@ -1041,6 +1403,19 @@ export function App() {
 
             <div className="workspace-split">
               <div className="chat-column">
+                {botComputerState && (botComputerState.active || computerDrawerOpen) && (
+                  <BotDesktopPanel
+                    state={botComputerState}
+                    busy={botDesktopBusy}
+                    onAction={handleComputerAction}
+                    onToggleVisibility={async (vis) => {
+                      if (!client) return;
+                      const res = await client.setComputerVisibility(vis);
+                      setBotComputerState(res.state);
+                    }}
+                    onClose={handleCloseBotComputer}
+                  />
+                )}
                 <div className={`chat-stage ${isHomeEmpty ? 'empty-stage' : ''}`}>
                   <div className="reading-column">
                     {isHomeEmpty ? (
@@ -1118,6 +1493,26 @@ export function App() {
                                       setCodePanelOpen(true);
                                     }}
                                   />
+                                )}
+                                {m.content && !m.streaming && (
+                                  <div className="msg-assistant-tools">
+                                    <button
+                                      type="button"
+                                      className={`msg-speak-btn ${speakingMessageId === m.id ? 'speaking' : ''}`}
+                                      data-testid={`speak-msg-${m.id}`}
+                                      onClick={() => void speakAssistantText(m.id, m.content)}
+                                    >
+                                      {speakingMessageId === m.id ? (
+                                        <>
+                                          <VolumeX size={12} /> Stop Voice
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Volume2 size={12} /> Listen
+                                        </>
+                                      )}
+                                    </button>
+                                  </div>
                                 )}
                               </div>
                             ),
@@ -1314,7 +1709,30 @@ export function App() {
                           />
                         </div>
 
-                        <div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                          <button
+                            type="button"
+                            className="pill-btn"
+                            style={{ minHeight: 29, padding: '0 8px' }}
+                            data-testid="voice-autospeak-btn"
+                            title={voiceAutoSpeak ? 'Auto-speak replies: On' : 'Auto-speak replies: Off'}
+                            onClick={() => handleChangeVoice(voiceModel, voiceName, !voiceAutoSpeak)}
+                          >
+                            {voiceAutoSpeak ? <Volume2 size={13} /> : <VolumeX size={13} />}
+                          </button>
+
+                          <button
+                            type="button"
+                            className={`mic-btn ${isRecordingVoice ? 'recording' : ''}`}
+                            data-testid="voice-mic-btn"
+                            disabled={voiceBusy || Boolean(activeRunId)}
+                            title={isRecordingVoice ? 'Click to stop & transcribe voice' : 'Speak prompt (OpenRouter Voice STT)'}
+                            onClick={() => void handleToggleRecordingVoice()}
+                          >
+                            {isRecordingVoice ? <MicOff size={14} /> : <Mic size={14} />}
+                            {isRecordingVoice && <span>Stop</span>}
+                          </button>
+
                           {activeRunId ? (
                             <button type="button" className="pill-btn" data-testid="stop-run-btn" onClick={handleStop}>
                               <Square size={12} /> Stop
@@ -1432,6 +1850,12 @@ export function App() {
             fontSize={fontSize}
             reducedMotion={reducedMotion}
             googleAuthStatus={googleAuthStatus}
+            voiceModel={voiceModel}
+            voiceName={voiceName}
+            voiceAutoSpeak={voiceAutoSpeak}
+            petVisible={petVisible}
+            onTogglePet={() => void handleTogglePet()}
+            onChangeVoice={handleChangeVoice}
             onOpenGoogleAuth={() => setShowGoogleAuthModal(true)}
             onSavePrompt={async (scope, val) => {
               await client.req('/api/settings', {
@@ -1512,6 +1936,31 @@ export function App() {
                 }}
               >
                 Skip for offline view
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {confirmDeleteConv && (
+        <div className="modal-backdrop" role="dialog" aria-label="Delete Chat">
+          <div className="modal-dialog" style={{ maxWidth: 420 }}>
+            <h3 style={{ marginTop: 0 }}>Delete Chat</h3>
+            <p style={{ fontSize: 13, color: 'var(--text-muted)' }}>
+              Permanently delete <strong>{confirmDeleteConv.title}</strong> and its message history? This cannot be undone.
+            </p>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 16 }}>
+              <button type="button" className="pill-btn" onClick={() => setConfirmDeleteConv(null)}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="pill-btn primary"
+                style={{ background: '#dc2626', borderColor: '#dc2626' }}
+                data-testid="confirm-delete-conv-btn"
+                onClick={() => void handleConfirmDeleteConversation()}
+              >
+                Delete Permanently
               </button>
             </div>
           </div>

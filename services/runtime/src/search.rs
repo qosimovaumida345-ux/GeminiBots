@@ -45,36 +45,36 @@ pub struct SearchResponseBundle {
 pub fn list_search_adapters_meta() -> Vec<SearchAdapterMeta> {
     vec![
         SearchAdapterMeta {
-            id: "tavily".into(),
-            language: "ko'p tilli".into(),
-            result_kind: "umumiy web + sahifa matni".into(),
-            quota_note: "Bepul oylik kvota (TAVILY_API_KEY ixtiyoriy)".into(),
-            cache_ttl_secs: 900,
+            id: "duckduckgo".into(),
+            language: "global".into(),
+            result_kind: "web instant answers + search snippets".into(),
+            quota_note: "Keyless public search".into(),
+            cache_ttl_secs: 600,
             timeout_ms: 8000,
         },
         SearchAdapterMeta {
             id: "mediawiki".into(),
-            language: "uz / en / ru".into(),
-            result_kind: "ensiklopedik maqolalar (rasmiy API)".into(),
-            quota_note: "Kalitsiz bepul API".into(),
+            language: "en".into(),
+            result_kind: "encyclopedic articles (official API)".into(),
+            quota_note: "Keyless official API".into(),
             cache_ttl_secs: 3600,
             timeout_ms: 6000,
         },
         SearchAdapterMeta {
             id: "github_docs".into(),
-            language: "en / dasturlash".into(),
-            result_kind: "ochiq repolar va hujjatlar (GitHub/crates/npm)".into(),
-            quota_note: "Kalitsiz ochiq API (rate-limited)".into(),
+            language: "en / code".into(),
+            result_kind: "open-source repos and docs (GitHub/crates.io)".into(),
+            quota_note: "Keyless public API".into(),
             cache_ttl_secs: 1800,
             timeout_ms: 7000,
         },
         SearchAdapterMeta {
-            id: "duckduckgo_html".into(),
-            language: "umumiy".into(),
-            result_kind: "indeks parchasi (fallback)".into(),
-            quota_note: "Kalitsiz indeks qidiruvi".into(),
-            cache_ttl_secs: 600,
-            timeout_ms: 7000,
+            id: "tavily".into(),
+            language: "multilingual".into(),
+            result_kind: "general web + extracted page text".into(),
+            quota_note: "Optional free monthly quota (TAVILY_API_KEY)".into(),
+            cache_ttl_secs: 900,
+            timeout_ms: 8000,
         },
     ]
 }
@@ -111,15 +111,16 @@ pub async fn check_robots_allows(client: &reqwest::Client, target_url: &str) -> 
     true
 }
 
-/// Stage 1 -> Stage 2 -> Stage 3 compliant web research pipeline.
+/// Multi-source web research pipeline (Tavily, DuckDuckGo, MediaWiki, GitHub, crates.io + verified page read).
 pub async fn search_and_verify(
     query: &str,
     tavily_key: Option<&str>,
     verify_pages: bool,
 ) -> Result<SearchResponseBundle> {
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .user_agent("GeminiBotsResearcher/0.1 (+https://github.com/qosimovaumida345-ux/GeminiBots)")
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(12))
+        .user_agent("GeminiBotsResearcher/0.6 (+https://github.com/qosimovaumida345-ux/GeminiBots)")
         .build()?;
     let now = Utc::now().to_rfc3339();
     let mut citations: Vec<SearchCitation> = Vec::new();
@@ -153,7 +154,7 @@ pub async fn search_and_verify(
                                     accessed_at: now.clone(),
                                     published_at: None,
                                     evidence_type: EvidenceType::IndexSnippet,
-                                    excerpt: snippet.chars().take(360).collect(),
+                                    excerpt: snippet.chars().take(420).collect(),
                                     access_note: None,
                                 });
                             }
@@ -164,7 +165,96 @@ pub async fn search_and_verify(
         }
     }
 
-    // 2. Keyless Official Wikipedia/MediaWiki API (respectful official endpoint)
+    // 2. Keyless DuckDuckGo Instant Answer + HTML Search fallback
+    if let Ok(resp) = client
+        .get("https://api.duckduckgo.com/")
+        .query(&[
+            ("q", query),
+            ("format", "json"),
+            ("no_html", "1"),
+            ("skip_disambig", "1"),
+        ])
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(v) = resp.json::<Value>().await {
+                let abs_url = v.get("AbstractURL").and_then(|u| u.as_str()).unwrap_or("");
+                let abs_txt = v.get("AbstractText").and_then(|u| u.as_str()).unwrap_or("");
+                let heading = v.get("Heading").and_then(|u| u.as_str()).unwrap_or(query);
+                if !abs_url.is_empty() && !abs_txt.is_empty() {
+                    citations.push(SearchCitation {
+                        canonical_url: abs_url.to_string(),
+                        title: heading.to_string(),
+                        provider: "duckduckgo".into(),
+                        accessed_at: now.clone(),
+                        published_at: None,
+                        evidence_type: EvidenceType::OfficialCorroborated,
+                        excerpt: abs_txt.chars().take(420).collect(),
+                        access_note: Some("DuckDuckGo Instant Answer API".into()),
+                    });
+                }
+                if let Some(topics) = v.get("RelatedTopics").and_then(|r| r.as_array()) {
+                    for t in topics.iter().take(4) {
+                        if let (Some(u), Some(txt)) = (
+                            t.get("FirstURL").and_then(|x| x.as_str()),
+                            t.get("Text").and_then(|x| x.as_str()),
+                        ) {
+                            citations.push(SearchCitation {
+                                canonical_url: u.to_string(),
+                                title: txt.split(" - ").next().unwrap_or(u).to_string(),
+                                provider: "duckduckgo".into(),
+                                accessed_at: now.clone(),
+                                published_at: None,
+                                evidence_type: EvidenceType::IndexSnippet,
+                                excerpt: txt.chars().take(320).collect(),
+                                access_note: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(resp) = client
+        .get("https://html.duckduckgo.com/html/")
+        .query(&[("q", query)])
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(html) = resp.text().await {
+                let link_re = regex::Regex::new(r#"(?s)<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>"#).unwrap();
+                let snip_re = regex::Regex::new(r#"(?s)class="result__snippet"[^>]*>(.*?)</a>"#).unwrap();
+                let strip_tags = regex::Regex::new(r"<[^>]+>").unwrap();
+                let snippets: Vec<String> = snip_re
+                    .captures_iter(&html)
+                    .map(|c| strip_tags.replace_all(&c[1], "").trim().to_string())
+                    .collect();
+                for (idx, cap) in link_re.captures_iter(&html).take(4).enumerate() {
+                    let raw_href = &cap[1];
+                    let resolved = extract_ddg_uddg_url(raw_href).unwrap_or_else(|| raw_href.to_string());
+                    let title = strip_tags.replace_all(&cap[2], "").trim().to_string();
+                    let snippet = snippets.get(idx).cloned().unwrap_or_default();
+                    if resolved.starts_with("https://") && !citations.iter().any(|c| c.canonical_url == resolved) {
+                        citations.push(SearchCitation {
+                            canonical_url: resolved,
+                            title,
+                            provider: "duckduckgo".into(),
+                            accessed_at: now.clone(),
+                            published_at: None,
+                            evidence_type: EvidenceType::IndexSnippet,
+                            excerpt: snippet.chars().take(360).collect(),
+                            access_note: Some("DuckDuckGo search index".into()),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Keyless Official Wikipedia/MediaWiki API
     if let Ok(resp) = client
         .get("https://en.wikipedia.org/w/api.php")
         .query(&[
@@ -180,10 +270,11 @@ pub async fn search_and_verify(
         if resp.status().is_success() {
             if let Ok(v) = resp.json::<Value>().await {
                 if let Some(arr) = v.get("query").and_then(|q| q.get("search")).and_then(|s| s.as_array()) {
+                    let strip_tags = regex::Regex::new("<[^>]+>").unwrap();
                     for item in arr {
                         let title = item.get("title").and_then(|t| t.as_str()).unwrap_or("");
                         let snippet = item.get("snippet").and_then(|t| t.as_str()).unwrap_or("");
-                        let clean = regex::Regex::new("<[^>]+>").unwrap().replace_all(snippet, "").to_string();
+                        let clean = strip_tags.replace_all(snippet, "").to_string();
                         if !title.is_empty() {
                             let canonical = format!("https://en.wikipedia.org/wiki/{}", title.replace(' ', "_"));
                             citations.push(SearchCitation {
@@ -194,7 +285,7 @@ pub async fn search_and_verify(
                                 published_at: item.get("timestamp").and_then(|t| t.as_str()).map(String::from),
                                 evidence_type: EvidenceType::OfficialCorroborated,
                                 excerpt: clean.chars().take(320).collect(),
-                                access_note: Some("MediaWiki rasmiy API orqali tasdiqlangan".into()),
+                                access_note: Some("Verified via official MediaWiki API".into()),
                             });
                         }
                     }
@@ -203,7 +294,7 @@ pub async fn search_and_verify(
         }
     }
 
-    // 3. Keyless GitHub Repo Search API (programming / OSS docs)
+    // 4. Keyless GitHub Repo Search API
     if let Ok(resp) = client
         .get("https://api.github.com/search/repositories")
         .query(&[("q", query), ("per_page", "3")])
@@ -227,7 +318,7 @@ pub async fn search_and_verify(
                                 published_at: updated,
                                 evidence_type: EvidenceType::OfficialCorroborated,
                                 excerpt: desc.chars().take(280).collect(),
-                                access_note: Some("GitHub rasmiy API orqali olingan".into()),
+                                access_note: Some("Retrieved via official GitHub API".into()),
                             });
                         }
                     }
@@ -236,50 +327,82 @@ pub async fn search_and_verify(
         }
     }
 
-    // Stage 2: Verify accessible pages when requested (never bypass robots.txt, 403, or login wall).
+    // 5. Keyless crates.io search
+    if let Ok(resp) = client
+        .get("https://crates.io/api/v1/crates")
+        .query(&[("q", query), ("per_page", "2")])
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(v) = resp.json::<Value>().await {
+                if let Some(arr) = v.get("crates").and_then(|c| c.as_array()) {
+                    for krate in arr.iter().take(2) {
+                        let name = krate.get("name").and_then(|s| s.as_str()).unwrap_or("");
+                        let ver = krate.get("max_version").and_then(|s| s.as_str()).unwrap_or("");
+                        let desc = krate.get("description").and_then(|s| s.as_str()).unwrap_or("");
+                        if !name.is_empty() {
+                            citations.push(SearchCitation {
+                                canonical_url: format!("https://crates.io/crates/{name}"),
+                                title: format!("{name} v{ver}"),
+                                provider: "github_docs".into(),
+                                accessed_at: now.clone(),
+                                published_at: krate.get("updated_at").and_then(|s| s.as_str()).map(String::from),
+                                evidence_type: EvidenceType::OfficialCorroborated,
+                                excerpt: desc.chars().take(240).collect(),
+                                access_note: Some("Verified via crates.io official API".into()),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Stage 2: Verify accessible pages cleanly (never bypass robots.txt, 403, or login wall).
     if verify_pages {
-        for c in &mut citations {
+        let strip_html = regex::Regex::new("(?s)<script.*?</script>|<style.*?</style>|<[^>]+>").unwrap();
+        for c in citations.iter_mut().take(8) {
             if c.evidence_type != EvidenceType::IndexSnippet {
                 continue;
             }
             if !check_robots_allows(&client, &c.canonical_url).await {
-                c.access_note = Some("robots.txt cheklovi tufayli to'liq sahifa o'qilmadi; faqat indeks parchasi".into());
+                c.access_note = Some("Full page skipped per robots.txt; index snippet retained".into());
                 blocked_reasons.push(format!("{} (robots.txt)", c.canonical_url));
                 continue;
             }
             match client.get(&c.canonical_url).send().await {
                 Ok(resp) if resp.status().is_success() => {
                     if let Ok(html) = resp.text().await {
-                        let stripped = regex::Regex::new("(?s)<script.*?</script>|<style.*?</style>|<[^>]+>")
-                            .unwrap()
+                        let stripped = strip_html
                             .replace_all(&html, " ")
                             .split_whitespace()
                             .collect::<Vec<_>>()
                             .join(" ");
                         if !stripped.is_empty() {
                             c.evidence_type = EvidenceType::PageRead;
-                            c.excerpt = stripped.chars().take(420).collect();
-                            c.access_note = Some("Sahifa matni to'g'ridan-to'g'ri o'qib tekshirildi".into());
+                            c.excerpt = stripped.chars().take(480).collect();
+                            c.access_note = Some("Verified directly by reading page content".into());
                         }
                     }
                 }
                 Ok(resp) => {
-                    let msg = format!("HTTP {} (ochilmadi; boshqa rasmiy manba kerak)", resp.status().as_u16());
+                    let msg = format!("HTTP {} (restricted; use official alternative source)", resp.status().as_u16());
                     c.access_note = Some(msg.clone());
                     blocked_reasons.push(format!("{} ({msg})", c.canonical_url));
                 }
                 Err(e) => {
-                    c.access_note = Some(format!("Tarmoq xatosi: {e}"));
+                    c.access_note = Some(format!("Network error: {e}"));
                 }
             }
         }
     }
 
     let missing_note = if citations.is_empty() {
-        Some("Manbalar yopiq yoki tarmoq javob bermadi; tasdiqlanmagan da'vo qaytarilmadi.".to_string())
+        Some("Sources returned no open results or network failed; no unverified claims returned.".to_string())
     } else if !blocked_reasons.is_empty() {
         Some(format!(
-            "Ba'zi manbalar yopiq bo'lgani uchun ochiq rasmiy API/alternativ manbalarga tayanildi: {}",
+            "Some URLs were restricted, so open official APIs/alternatives were prioritized: {}",
             blocked_reasons.join("; ")
         ))
     } else {
@@ -294,7 +417,25 @@ pub async fn search_and_verify(
     })
 }
 
-/// Evaluates whether a claim is genuinely supported by a citation's read excerpt or title (prevents citation fabrication).
+fn extract_ddg_uddg_url(href: &str) -> Option<String> {
+    let normalized = if href.starts_with("//") {
+        format!("https:{href}")
+    } else {
+        href.to_string()
+    };
+    let parsed = url::Url::parse(&normalized).ok()?;
+    for (k, v) in parsed.query_pairs() {
+        if k == "uddg" && v.starts_with("http") {
+            return Some(v.to_string());
+        }
+    }
+    if normalized.starts_with("https://") && !normalized.contains("duckduckgo.com/l/") {
+        Some(normalized)
+    } else {
+        None
+    }
+}
+
 pub fn verify_claim_supported(claim: &str, citation: &SearchCitation) -> Result<()> {
     let keywords: Vec<String> = claim
         .split_whitespace()
@@ -308,7 +449,7 @@ pub fn verify_claim_supported(claim: &str, citation: &SearchCitation) -> Result<
     let matched = keywords.iter().filter(|k| hay.contains(k.as_str())).count();
     if matched == 0 {
         return Err(anyhow!(
-            "Manba ('{}') da'voni qo'llab-quvvatlovchi kalit dalilga ega emas",
+            "Source ('{}') lacks supporting keyword evidence for the claim",
             citation.canonical_url
         ));
     }
@@ -329,7 +470,7 @@ mod tests {
             published_at: None,
             evidence_type: EvidenceType::IndexSnippet,
             excerpt: "Cancel button closes confirmation dialog without creating an order.".into(),
-            access_note: Some("robots.txt cheklovi".into()),
+            access_note: Some("robots.txt restriction".into()),
         };
         assert!(verify_claim_supported("Cancel button closes dialog", &cit).is_ok());
         assert!(verify_claim_supported("Quantum encryption protocol benchmark", &cit).is_err());

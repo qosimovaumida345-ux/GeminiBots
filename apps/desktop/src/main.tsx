@@ -7,9 +7,14 @@ import '@fontsource/jetbrains-mono/400.css';
 import '@fontsource/source-serif-4/400.css';
 import './styles/studio.css';
 import { App } from './App';
+import { PetCompanion } from './components/PetCompanion';
+
+const isPetWindow =
+  typeof window !== 'undefined' &&
+  new URLSearchParams(window.location.search).get('window') === 'pet';
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    <App />
+    {isPetWindow ? <PetCompanion /> : <App />}
   </React.StrictMode>,
 );

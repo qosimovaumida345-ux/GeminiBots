@@ -1,1 +1,1 @@
-63f4afcd9de78be26fac12aed4fa464f4e629e03d2ce695036087ab9f78d2cb1  Gemini Bots_0.5.0_x64-setup.exe
+0eb8145219bee6544d636d80d06ecb2abbf87243766556f225847b420db833d3  Gemini Bots_0.6.0_x64-setup.exe

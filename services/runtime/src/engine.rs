@@ -3,11 +3,13 @@ use crate::approvals::{
     is_action_denied, GateDecision, ToolActionClass,
 };
 use crate::browser::{run_isolated_browser_session, BrowserRunRequest, BrowserStepAction};
+use crate::computer_use::BotDesktopManager;
 use crate::context::{
     compact_conversation, compute_context_breakdown, store_text_artifact, CompactableTurn,
 };
 use crate::db::Database;
-use crate::extensions::{load_skill_detail, scan_skills, McpClient};
+use crate::extensions::{ensure_starter_skills, load_skill_detail, scan_skills, McpClient};
+use crate::free_apis::{call_public_api, search_free_apis};
 use crate::models::{ApprovalRequestPayload, ExecutionMode, PermissionProfile, RunEvent, RunStatus};
 use crate::orchestrator::{TaskScheduler, WorkerTaskSpec};
 use crate::providers::{chat_completion_stream, ChatMessagePayload, StreamDelta, ToolDefinition};
@@ -78,6 +80,7 @@ pub struct RunManager {
     pub approval_waiters: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
     pub runtime_dir: PathBuf,
     pub global_skills_dir: PathBuf,
+    pub desktop: Arc<BotDesktopManager>,
 }
 
 impl RunManager {
@@ -90,7 +93,9 @@ impl RunManager {
     }
 
     pub fn with_dirs(db: Arc<Database>, runtime_dir: PathBuf, global_skills_dir: PathBuf) -> Self {
+        ensure_starter_skills(&global_skills_dir);
         let (tx, _) = broadcast::channel(1024);
+        let desktop = Arc::new(BotDesktopManager::new(runtime_dir.clone()));
         Self {
             db,
             event_bus: tx,
@@ -98,6 +103,7 @@ impl RunManager {
             approval_waiters: Arc::new(Mutex::new(HashMap::new())),
             runtime_dir,
             global_skills_dir,
+            desktop,
         }
     }
 
@@ -240,7 +246,7 @@ impl RunManager {
                                 let disk_sha = sha256_file(&abs).ok().flatten();
                                 if post_map.get(rel).and_then(|o| o.as_ref()) == disk_sha.as_ref() {
                                     conn.execute(
-                                        "UPDATE tool_calls SET side_effect_state = 'applied', result_summary = 'Disk holati tasdiqlandi (qayta qo''llanmadi)', updated_at = ?2 WHERE id = ?1",
+                                        "UPDATE tool_calls SET side_effect_state = 'applied', result_summary = 'Disk state verified (not re-applied)', updated_at = ?2 WHERE id = ?1",
                                         params![tc_id, now],
                                     )?;
                                     reconciled = true;
@@ -249,7 +255,7 @@ impl RunManager {
                                         tool_call_id: tc_id.clone(),
                                         tool_name: tool_name.clone(),
                                         state: "applied".into(),
-                                        message: "Diskdagi patch allaqachon yozilgani tasdiqlandi; ikki marta qo'llanmadi.".into(),
+                                        message: "Confirmed patch was already written to disk; skipped duplicate apply.".into(),
                                     });
                                 }
                             }
@@ -258,7 +264,7 @@ impl RunManager {
                 }
                 if !reconciled {
                     conn.execute(
-                        "UPDATE tool_calls SET side_effect_state = 'uncertain', result_summary = 'Uzilish tufayli natija noaniq', updated_at = ?2 WHERE id = ?1",
+                        "UPDATE tool_calls SET side_effect_state = 'uncertain', result_summary = 'Outcome uncertain due to interruption', updated_at = ?2 WHERE id = ?1",
                         params![tc_id, now],
                     )?;
                     items.push(CrashRecoveryItem {
@@ -266,12 +272,12 @@ impl RunManager {
                         tool_call_id: tc_id,
                         tool_name,
                         state: "uncertain".into(),
-                        message: "Jarayon uzilgani sababli side-effect noaniq; tiklash yoki bekor qilishni tanlang.".into(),
+                        message: "Side effect is uncertain after interruption; choose restore or dismiss.".into(),
                     });
                 }
             } else {
                 conn.execute(
-                    "UPDATE tool_calls SET side_effect_state = 'uncertain', result_summary = 'Tashqi/terminal amal uzilgan', updated_at = ?2 WHERE id = ?1",
+                    "UPDATE tool_calls SET side_effect_state = 'uncertain', result_summary = 'External/terminal action interrupted', updated_at = ?2 WHERE id = ?1",
                     params![tc_id, now],
                 )?;
                 items.push(CrashRecoveryItem {
@@ -279,7 +285,7 @@ impl RunManager {
                     tool_call_id: tc_id,
                     tool_name,
                     state: "uncertain".into(),
-                    message: "Tashqi yoki terminal amali uzildi; qayta tekshirish taklif etiladi.".into(),
+                    message: "External or terminal command was interrupted; re-verification recommended.".into(),
                 });
             }
         }
@@ -294,7 +300,7 @@ impl RunManager {
         let mut tools = vec![
             ToolDefinition {
                 name: "web_search".into(),
-                description: "Three-stage web search and page verification (Tavily, MediaWiki, GitHub Docs)".into(),
+                description: "Multi-source web search and page verification (DuckDuckGo, MediaWiki, GitHub Docs, crates.io, optional Tavily)".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -302,6 +308,94 @@ impl RunManager {
                         "verify_pages": { "type": "boolean", "default": true }
                     },
                     "required": ["query"]
+                }),
+            },
+            ToolDefinition {
+                name: "free_api_search".into(),
+                description: "Search the embedded catalog of 1,150+ keyless free HTTPS public service APIs (weather, finance, geocoding, dictionaries, github, science, security, etc.)".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string" },
+                        "category": { "type": "string" },
+                        "limit": { "type": "integer", "default": 12 }
+                    }
+                }),
+            },
+            ToolDefinition {
+                name: "free_api_request".into(),
+                description: "Send a safe HTTPS GET or POST request to a public keyless REST API endpoint and inspect the JSON/text response".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string" },
+                        "method": { "type": "string", "enum": ["GET", "POST"], "default": "GET" },
+                        "query_params": { "type": "object" },
+                        "headers": { "type": "object" },
+                        "json_body": { "type": "object" }
+                    },
+                    "required": ["url"]
+                }),
+            },
+            ToolDefinition {
+                name: "browser_run".into(),
+                description: "Run an isolated Playwright BrowserContext to search the web, open HTTPS pages, read DOM/accessibility trees, click, type, and take screenshots".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "allowed_origins": { "type": "array", "items": { "type": "string" } },
+                        "steps": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "action": { "type": "string" },
+                                    "url": { "type": "string" },
+                                    "value": { "type": "string" },
+                                    "selector": { "type": "string" },
+                                    "role": { "type": "string" },
+                                    "label": { "type": "string" }
+                                },
+                                "required": ["action"]
+                            }
+                        }
+                    },
+                    "required": ["steps"]
+                }),
+            },
+            ToolDefinition {
+                name: "computer_use".into(),
+                description: "Operate an isolated Bot Computer Desktop with its own virtual cursor (mode='browser' for isolated Chromium visual GUI or mode='win32_desktop' for Windows desktop apps inside GeminiBotsDesktop). Never hijacks the user's physical mouse.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "mode": { "type": "string", "enum": ["browser", "win32_desktop"] },
+                        "action": { "type": "string", "enum": ["open_url", "search_web", "launch_app", "snapshot", "move_cursor", "click", "double_click", "right_click", "type_text", "press_key", "scroll", "close"] },
+                        "url": { "type": "string" },
+                        "query": { "type": "string" },
+                        "app": { "type": "string" },
+                        "arg": { "type": "string" },
+                        "selector": { "type": "string" },
+                        "x": { "type": "integer" },
+                        "y": { "type": "integer" },
+                        "text": { "type": "string" },
+                        "key": { "type": "string" },
+                        "delta_y": { "type": "integer" }
+                    },
+                    "required": ["action"]
+                }),
+            },
+            ToolDefinition {
+                name: "terminal_exec".into(),
+                description: "Run a structured shell, CLI, test, lint, or build command (uses selected project workspace, or scratch dir if no project is selected)".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "executable": { "type": "string" },
+                        "args": { "type": "array", "items": { "type": "string" } },
+                        "timeout_ms": { "type": "integer", "default": 30000 }
+                    },
+                    "required": ["executable"]
                 }),
             },
             ToolDefinition {
@@ -505,31 +599,6 @@ impl RunManager {
                         "required": ["subcommand"]
                     }),
                 },
-                ToolDefinition {
-                    name: "terminal_exec".into(),
-                    description: "Run a structured test, lint, or build command in the workspace".into(),
-                    parameters: json!({
-                        "type": "object",
-                        "properties": {
-                            "executable": { "type": "string" },
-                            "args": { "type": "array", "items": { "type": "string" } },
-                            "timeout_ms": { "type": "integer", "default": 30000 }
-                        },
-                        "required": ["executable"]
-                    }),
-                },
-                ToolDefinition {
-                    name: "browser_run".into(),
-                    description: "Run an isolated Playwright BrowserContext UI test against a local web app".into(),
-                    parameters: json!({
-                        "type": "object",
-                        "properties": {
-                            "allowed_origins": { "type": "array", "items": { "type": "string" } },
-                            "steps": { "type": "array", "items": { "type": "object" } }
-                        },
-                        "required": ["steps"]
-                    }),
-                },
             ]);
         }
 
@@ -555,19 +624,21 @@ impl RunManager {
         let args_str = args.to_string();
         if is_action_denied(&self.db, run_id, tool_name, &args_str) {
             return Err(anyhow!(
-                "Bu amal ({tool_name}) avval rad etilgan; koordinator yoki worker uni takrorlay olmaydi"
+                "This action ({tool_name}) was rejected earlier; cannot repeat without new user approval"
             ));
         }
 
         let class = match tool_name {
             "folder_tree" | "glob_files" | "grep_text" | "read_file_range" | "git_inspect"
-            | "web_search" | "load_skill" | "update_plan" | "memory_read" | "memory_save"
-            | "delegate_subagents" => ToolActionClass::WorkspaceRead,
+            | "web_search" | "free_api_search" | "load_skill" | "update_plan" | "memory_read"
+            | "memory_save" | "delegate_subagents" => ToolActionClass::WorkspaceRead,
             "apply_patch" | "edit_file_block" | "edit_file_lines" | "revert_patch" | "delete_file" => {
                 ToolActionClass::WorkspacePatch
             }
             "terminal_exec" => ToolActionClass::TerminalTestOrBuild,
-            "browser_run" | "browser_step" => ToolActionClass::BrowserLocalTest,
+            "browser_run" | "browser_step" | "computer_use" | "free_api_request" => {
+                ToolActionClass::BrowserLocalTest
+            }
             "mcp_call" => ToolActionClass::ExternalPaidOrRelease,
             _ => ToolActionClass::ExternalPaidOrRelease,
         };
@@ -607,18 +678,18 @@ impl RunManager {
         let mut diff_preview: Option<String> = None;
         let mut expected_base_sha: Option<String> = None;
         if tool_name == "apply_patch" {
-            let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("path kerak"))?;
+            let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("path is required"))?;
             let new_c = args
                 .get("new_content")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow!("new_content kerak"))?;
+                .ok_or_else(|| anyhow!("new_content is required"))?;
             let prop = prepare_patch(workspace_root, path, new_c)?;
             diff_preview = Some(prop.unified_diff.clone());
             expected_base_sha = prop.base_sha256;
         } else if tool_name == "edit_file_block" {
-            let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("path kerak"))?;
-            let target = args.get("target").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("target kerak"))?;
-            let repl = args.get("replacement").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("replacement kerak"))?;
+            let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("path is required"))?;
+            let target = args.get("target").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("target is required"))?;
+            let repl = args.get("replacement").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("replacement is required"))?;
             let prop = prepare_block_edit(workspace_root, path, target, repl)?;
             diff_preview = Some(prop.unified_diff.clone());
             expected_base_sha = prop.base_sha256;
@@ -626,7 +697,7 @@ impl RunManager {
                 obj.insert("new_content".into(), json!(prop.proposed_content));
             }
         } else if tool_name == "edit_file_lines" {
-            let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("path kerak"))?;
+            let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("path is required"))?;
             let s = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
             let e = args.get("end_line").and_then(|v| v.as_u64()).unwrap_or(s as u64) as usize;
             let repl = args.get("replacement").and_then(|v| v.as_str()).unwrap_or("");
@@ -637,8 +708,8 @@ impl RunManager {
                 obj.insert("new_content".into(), json!(prop.proposed_content));
             }
         } else if tool_name == "delete_file" {
-            let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("path kerak"))?;
-            diff_preview = Some(format!("Fayl o'chiriladi: {path}"));
+            let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("path is required"))?;
+            diff_preview = Some(format!("Delete file: {path}"));
         }
 
         let cmd_preview = if tool_name == "terminal_exec" {
@@ -924,6 +995,61 @@ impl RunManager {
                     let tavily = std::env::var("TAVILY_API_KEY").ok();
                     let res = search_and_verify(q, tavily.as_deref(), verify).await?;
                     (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "free_api_search" => {
+                    let q = args.get("query").and_then(|v| v.as_str());
+                    let cat = args.get("category").and_then(|v| v.as_str());
+                    let lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(12) as usize;
+                    let (total, categories, items) = search_free_apis(q, cat, lim);
+                    (
+                        serde_json::to_string_pretty(&json!({
+                            "matched_total": total,
+                            "category_count": categories.len(),
+                            "results": items,
+                        }))?,
+                        None,
+                        None,
+                    )
+                }
+                "free_api_request" => {
+                    let url = args.get("url").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("url is required"))?;
+                    let method = args.get("method").and_then(|v| v.as_str());
+                    let qp: Option<BTreeMap<String, String>> = args
+                        .get("query_params")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok());
+                    let hs: Option<BTreeMap<String, String>> = args
+                        .get("headers")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok());
+                    let jb = args.get("json_body");
+                    let res = call_public_api(url, method, qp.as_ref(), hs.as_ref(), jb).await?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "computer_use" => {
+                    let st = self.desktop.execute_action(args).await?;
+                    let _ = self.emit_event(
+                        run_id,
+                        "computer_updated",
+                        Some(bot_name),
+                        Some(tc_id),
+                        &st.recent_actions.last().cloned().unwrap_or_else(|| "Bot desktop updated".into()),
+                        None,
+                        json!({
+                            "mode": st.mode,
+                            "active": st.active,
+                            "visible_in_ui": st.visible_in_ui,
+                            "window_title": st.active_window_title,
+                            "url": st.active_url,
+                            "cursor_x": st.cursor_x,
+                            "cursor_y": st.cursor_y,
+                        }),
+                    );
+                    let mut concise = serde_json::to_value(&st)?;
+                    if let Some(map) = concise.as_object_mut() {
+                        // Keep screenshot binary out of raw LLM text log; provide metadata + accessibility snapshot cleanly
+                        map.insert("has_screenshot".into(), json!(st.screenshot_data_url.is_some()));
+                        map.remove("screenshot_data_url");
+                    }
+                    (serde_json::to_string_pretty(&concise)?, None, None)
                 }
                 "browser_run" => {
                     let steps: Vec<BrowserStepAction> = serde_json::from_value(
@@ -1239,24 +1365,25 @@ impl RunManager {
             };
         }
 
-        // Inject compact repo map + Level 1 skills + project memory into system prompt
+        // Inject compact repo map + Level 1 skills (global + workspace) + project memory into system prompt
         let mut harness_context_parts = vec![global_sys, ws_sys, bot_prompt];
+        let ws_path_opt = req.workspace_root.as_deref().map(Path::new);
+        if let Ok(skills) = scan_skills(&self.db, ws_path_opt, &self.global_skills_dir) {
+            let l1: Vec<String> = skills
+                .into_iter()
+                .filter(|s| s.active_winner)
+                .map(|s| format!("- {}: {}", s.name, s.description))
+                .collect();
+            if !l1.is_empty() {
+                harness_context_parts.push(format!("Available Skills (Level 1 metadata — call load_skill before using):\n{}", l1.join("\n")));
+            }
+        }
         if let Some(ws) = &req.workspace_root {
             if let Ok(tree) = build_folder_tree(Path::new(ws), 2, 80) {
                 harness_context_parts.push(format!(
                     "Selected local project folder ({ws}) structure summary:\n{}",
                     serde_json::to_string(&tree).unwrap_or_default()
                 ));
-            }
-            if let Ok(skills) = scan_skills(&self.db, Some(Path::new(ws)), &self.global_skills_dir) {
-                let l1: Vec<String> = skills
-                    .into_iter()
-                    .filter(|s| s.active_winner)
-                    .map(|s| format!("- {}: {}", s.name, s.description))
-                    .collect();
-                if !l1.is_empty() {
-                    harness_context_parts.push(format!("Available Skills (Level 1 metadata):\n{}", l1.join("\n")));
-                }
             }
             if let Ok(conn) = self.db.conn.lock() {
                 let scope_key = format!("workspace:{ws}");
@@ -1273,8 +1400,9 @@ impl RunManager {
             }
         } else {
             harness_context_parts.push(
-                "Workspace status: You are running inside Gemini Bots Studio on the user's Windows desktop, and no local project folder has been attached to this chat yet. \
-                 Never claim you run on a remote sandbox or cannot access local files — if the user asks to inspect, create, or edit files, concisely ask them to click 'Select Project' in this chat's top bar to grant local workspace access."
+                "Workspace status: You are running inside Gemini Bots Studio on the user's Windows desktop with no project folder attached yet. \
+                 You STILL have full access to web_search, free_api_search (1,151+ keyless REST APIs), free_api_request, browser_run, computer_use (isolated Bot Desktop), terminal_exec, and skills. \
+                 Never claim you run on a remote sandbox or lack internet/tools — only ask the user to click 'Select Project' if they want you to read/edit files inside a specific local codebase."
                     .into(),
             );
         }
@@ -1547,7 +1675,8 @@ impl RunManager {
 
             let run_id_ref = run_id.clone();
             let bot_ref = bot_name.clone();
-            let mut comp = chat_completion_stream(
+            let mut cancel_watch = cancel_rx.clone();
+            let stream_fut = chat_completion_stream(
                 &self.db,
                 &req.provider_id,
                 &req.model_id,
@@ -1579,8 +1708,19 @@ impl RunManager {
                         );
                     }
                 },
-            )
-            .await;
+            );
+            let mut comp = tokio::select! {
+                _ = async {
+                    while !*cancel_watch.borrow() {
+                        if cancel_watch.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                } => {
+                    return Ok(json!({ "run_id": run_id, "status": RunStatus::Canceled.as_str() }));
+                }
+                res = stream_fut => res,
+            };
 
             // If native multimodal + tools failed on step 0, transparently fall back to visual bridge explanation
             if comp.is_err() && step == 0 && !image_atts.is_empty() {
@@ -1655,7 +1795,13 @@ impl RunManager {
                 tool_calls: Some(res.tool_calls.clone()),
             });
 
-            let ws_path = PathBuf::from(req.workspace_root.as_deref().unwrap_or("."));
+            let ws_path = if let Some(ws) = req.workspace_root.as_deref().filter(|s| !s.trim().is_empty()) {
+                PathBuf::from(ws)
+            } else {
+                let scratch_ws = std::env::temp_dir().join("geminibots-scratch");
+                let _ = std::fs::create_dir_all(&scratch_ws);
+                scratch_ws
+            };
             let mut canceled_mid_turn = false;
             for tc in res.tool_calls {
                 let sig = format!("{}:{}", tc.name, tc.arguments_json);

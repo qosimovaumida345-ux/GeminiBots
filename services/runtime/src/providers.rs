@@ -29,8 +29,9 @@ pub struct ChatMessagePayload {
 }
 
 pub fn model_supports_vision(model_id: &str) -> bool {
-    let lower = model_id.to_ascii_lowercase();
-    lower == "gemini-4-neon"
+    let lower = model_id.trim().to_ascii_lowercase();
+    lower == "gemini-4-hydrogen"
+        || lower == "google/gemini-4-hydrogen"
         || lower.contains("-vl-")
         || lower.contains("vision")
         || lower.contains("omni")
@@ -83,8 +84,8 @@ pub const GEMINI_4_ROUTES: &[StudioModelRoute] = &[
         display_name: "Gemini 4 Ultra",
         context_length: 1_048_576,
         max_output_tokens: 32_768,
-        nim_upstream_model: "nvidia/nemotron-3-ultra-550b-a55b",
-        openrouter_upstream_model: "google/gemini-4-carbon",
+        nim_upstream_model: "moonshotai/kimi-k3.1-pro",
+        openrouter_upstream_model: "moonshotai/kimi-k3.1-pro",
         tier_order: 0,
     },
     StudioModelRoute {
@@ -93,16 +94,16 @@ pub const GEMINI_4_ROUTES: &[StudioModelRoute] = &[
         context_length: 1_048_576,
         max_output_tokens: 32_768,
         nim_upstream_model: "mistralai/mistral-large-4-1t-a52b",
-        openrouter_upstream_model: "google/gemini-4-carbon",
+        openrouter_upstream_model: "mistralai/mistral-large-4-1t-a52b",
         tier_order: 1,
     },
     StudioModelRoute {
         display_id: "gemini-4-neon",
         display_name: "Gemini 4 Neon",
         context_length: 1_048_576,
-        max_output_tokens: 16_384,
-        nim_upstream_model: "nvidia/nemotron-3.5-super-vl-120b-a12b",
-        openrouter_upstream_model: "google/gemini-4-neon",
+        max_output_tokens: 32_768,
+        nim_upstream_model: "nvidia/nemotron-3-ultra-550b-a55b",
+        openrouter_upstream_model: "nvidia/nemotron-3-ultra-550b-a55b",
         tier_order: 2,
     },
     StudioModelRoute {
@@ -110,8 +111,8 @@ pub const GEMINI_4_ROUTES: &[StudioModelRoute] = &[
         display_name: "Gemini 4 Argon",
         context_length: 1_048_576,
         max_output_tokens: 16_384,
-        nim_upstream_model: "poolside/laguna-xs-2.1",
-        openrouter_upstream_model: "google/gemini-4-argon",
+        nim_upstream_model: "minimaxai/minimax-m3.1-flash",
+        openrouter_upstream_model: "minimaxai/minimax-m3.1-flash",
         tier_order: 3,
     },
     StudioModelRoute {
@@ -119,8 +120,8 @@ pub const GEMINI_4_ROUTES: &[StudioModelRoute] = &[
         display_name: "Gemini 4 Hydrogen",
         context_length: 1_048_576,
         max_output_tokens: 16_384,
-        nim_upstream_model: "nvidia/nemotron-3.5-lightning-30b-a3b",
-        openrouter_upstream_model: "google/gemini-4-hydrogen",
+        nim_upstream_model: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        openrouter_upstream_model: "nvidia/nemotron-3.5-super-vl-120b-a12b",
         tier_order: 4,
     },
 ];
@@ -132,6 +133,18 @@ pub fn builtin_studio_nim_key() -> Option<String> {
         .filter(|s| !s.is_empty())
         .or_else(|| {
             option_env!("GEMINI_BOTS_STUDIO_NIM_KEY")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+}
+
+pub fn builtin_studio_openrouter_key() -> Option<String> {
+    std::env::var("GEMINI_BOTS_STUDIO_OPENROUTER_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            option_env!("GEMINI_BOTS_STUDIO_OPENROUTER_KEY")
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
         })
@@ -206,11 +219,10 @@ pub fn list_providers(db: &Database) -> Result<Vec<ProviderConfig>> {
     };
 
     let has_nim = out.iter().any(|p| p.id == "nvidia_nim" && p.has_key);
-    let has_or = out.iter().any(|p| p.id == "openrouter" && p.has_key);
     let has_builtin = builtin_studio_nim_key().is_some();
     for p in &mut out {
         if p.id == "gemini_studio" {
-            p.has_key = p.has_key || has_builtin || has_nim || has_or;
+            p.has_key = p.has_key || has_builtin || has_nim;
         }
     }
     Ok(out)
@@ -304,7 +316,7 @@ pub fn get_provider(db: &Database, provider_id: &str) -> Result<ProviderConfig> 
     list_providers(db)?
         .into_iter()
         .find(|p| p.id == provider_id)
-        .ok_or_else(|| anyhow!("Provider topilmadi: {provider_id}"))
+        .ok_or_else(|| anyhow!("Provider not found: {provider_id}"))
 }
 
 fn model_tier_sort_key(m: &ModelMetadata) -> (u8, usize, u8, String, String) {
@@ -445,11 +457,11 @@ pub async fn refresh_provider_models(db: &Database, provider_id: &str) -> Result
     let provider = get_provider(db, provider_id)?;
     let key = load_provider_key(db, provider_id)?;
     if provider.kind != "gemini_studio" && provider.requires_key && key.is_none() {
-        return Err(anyhow!("{} uchun API kaliti kiritilmagan", provider.name));
+        return Err(anyhow!("API key is not configured for {}", provider.name));
     }
 
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(20))
         .build()?;
     let now = Utc::now().to_rfc3339();
     let mut fetched: Vec<ModelMetadata> = Vec::new();
@@ -469,24 +481,12 @@ pub async fn refresh_provider_models(db: &Database, provider_id: &str) -> Result
                 if !resp.status().is_success() {
                     let st = resp.status();
                     let txt = resp.text().await.unwrap_or_default();
-                    return Err(anyhow!("Gemini 4 Studio ulanish xatosi ({st}): {txt}"));
-                }
-                fetched = gemini_4_studio_catalog(&now);
-            } else if let Some(ok) = load_provider_key(db, "openrouter")? {
-                let resp = client
-                    .get("https://openrouter.ai/api/v1/models")
-                    .header(AUTHORIZATION, format!("Bearer {ok}"))
-                    .send()
-                    .await?;
-                if !resp.status().is_success() {
-                    let st = resp.status();
-                    let txt = resp.text().await.unwrap_or_default();
-                    return Err(anyhow!("Gemini 4 Studio ulanish xatosi ({st}): {txt}"));
+                    return Err(anyhow!("Gemini 4 Studio connection error ({st}): {txt}"));
                 }
                 fetched = gemini_4_studio_catalog(&now);
             } else {
                 return Err(anyhow!(
-                    "Gemini 4 Studio uchun faol API kaliti topilmadi. Modellar bo'limida kalit qo'shing."
+                    "Active NVIDIA NIM key not found for Gemini 4 Studio."
                 ));
             }
         }
@@ -501,7 +501,7 @@ pub async fn refresh_provider_models(db: &Database, provider_id: &str) -> Result
             if !resp.status().is_success() {
                 let st = resp.status();
                 let txt = resp.text().await.unwrap_or_default();
-                return Err(anyhow!("Anthropic katalog xatosi ({st}): {txt}"));
+                return Err(anyhow!("Anthropic catalog error ({st}): {txt}"));
             }
             let body: Value = resp.json().await?;
             if let Some(arr) = body.get("data").and_then(|v| v.as_array()) {
@@ -545,7 +545,7 @@ pub async fn refresh_provider_models(db: &Database, provider_id: &str) -> Result
             if !resp.status().is_success() {
                 let st = resp.status();
                 let txt = resp.text().await.unwrap_or_default();
-                return Err(anyhow!("Gemini native katalog xatosi ({st}): {txt}"));
+                return Err(anyhow!("Gemini native catalog error ({st}): {txt}"));
             }
             let body: Value = resp.json().await?;
             if let Some(arr) = body.get("models").and_then(|v| v.as_array()) {
@@ -624,7 +624,7 @@ pub async fn refresh_provider_models(db: &Database, provider_id: &str) -> Result
             if !resp.status().is_success() {
                 let st = resp.status();
                 let txt = resp.text().await.unwrap_or_default();
-                return Err(anyhow!("{} katalog xatosi ({st}): {txt}", provider.name));
+                return Err(anyhow!("{} catalog error ({st}): {txt}", provider.name));
             }
             let body: Value = resp.json().await?;
             if let Some(arr) = body.get("data").and_then(|v| v.as_array()) {
@@ -728,7 +728,7 @@ pub async fn test_provider_connection(db: &Database, provider_id: &str) -> Resul
             status_code: Some(200),
             latency_ms: start.elapsed().as_millis() as u64,
             discovered_models: models.len(),
-            message: format!("Ulanish muvaffaqiyatli: {} ta coding model topildi", models.len()),
+            message: format!("Connected: {} coding models verified", models.len()),
         }),
         Err(err) => Ok(ProviderTestReport {
             ok: false,
@@ -793,11 +793,11 @@ pub async fn explain_images_with_vision_model(
         tool_calls: None,
     }];
 
-    // Primary vision route: Gemini 4 Neon (NVIDIA NIM nvidia/nemotron-3.5-super-vl-120b-a12b or OpenRouter google/gemini-4-neon)
+    // Primary vision route: Gemini 4 Hydrogen (NVIDIA NIM nvidia/nemotron-3.5-super-vl-120b-a12b)
     let first_attempt = chat_completion_stream(
         db,
         "gemini_studio",
-        "gemini-4-neon",
+        "gemini-4-hydrogen",
         &vision_msgs,
         &[],
         2048,
@@ -830,7 +830,7 @@ pub async fn explain_images_with_vision_model(
         .ok_or_else(|| anyhow!("Vision model key is unavailable"))?;
 
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
+        .connect_timeout(Duration::from_secs(30))
         .build()?;
     let oai_parts = vision_msgs[0].content_parts.clone().unwrap_or_default();
     let resp = client
@@ -905,23 +905,14 @@ where
                 Some(nk),
                 route.nim_upstream_model.to_string(),
             )
-        } else if let Some(ok) = load_provider_key(db, "openrouter").ok().flatten() {
-            (
-                "openrouter".to_string(),
-                "https://openrouter.ai/api/v1".to_string(),
-                None,
-                None,
-                Some(ok),
-                route.openrouter_upstream_model.to_string(),
-            )
         } else {
             return Err(anyhow!(
-                "Gemini 4 Studio uchun faol API kaliti topilmadi. Modellar bo'limida kalit qo'shing."
+                "Active NVIDIA NIM API key not found for Gemini 4 Studio."
             ));
         }
     } else {
         if provider.requires_key && key.is_none() {
-            return Err(anyhow!("{} uchun API kaliti topilmadi", provider.name));
+            return Err(anyhow!("API key is missing for {}", provider.name));
         }
         (
             provider.kind.clone(),
@@ -934,8 +925,9 @@ where
     };
 
     let start = Instant::now();
+    // Connection timeout only: no artificial total request timeout so deep-thinking NIM models never get aborted mid-generation
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
+        .connect_timeout(Duration::from_secs(30))
         .build()?;
 
     match effective_kind.as_str() {
@@ -995,7 +987,7 @@ where
 
             if !status.is_success() {
                 let txt = resp.text().await.unwrap_or_default();
-                return Err(anyhow!("Anthropic xato ({status}) model={model_id}: {txt}"));
+                return Err(anyhow!("Anthropic error ({status}) model={model_id}: {txt}"));
             }
 
             if !ct.contains("text/event-stream") {
@@ -1205,7 +1197,7 @@ where
                 .to_string();
             if !status.is_success() {
                 let txt = resp.text().await.unwrap_or_default();
-                return Err(anyhow!("Gemini Native xato ({status}) model={model_id}: {txt}"));
+                return Err(anyhow!("Gemini Native error ({status}) model={model_id}: {txt}"));
             }
 
             let mut text = String::new();
@@ -1418,7 +1410,7 @@ where
             if !status.is_success() {
                 let txt = resp.text().await.unwrap_or_default();
                 return Err(anyhow!(
-                    "endpoint={url} model={effective_model_id} status={} retry_after={:?} javob={txt}",
+                    "endpoint={url} model={effective_model_id} status={} retry_after={:?} response={txt}",
                     status.as_u16(),
                     retry_after
                 ));
@@ -1430,7 +1422,7 @@ where
                 let choice = v
                     .get("choices")
                     .and_then(|c| c.get(0))
-                    .ok_or_else(|| anyhow!("Javobda choices bo'sh"))?;
+                    .ok_or_else(|| anyhow!("Empty choices in upstream response"))?;
                 let msg = choice.get("message").unwrap_or(&Value::Null);
                 let content = msg.get("content").and_then(|c| c.as_str()).unwrap_or("").to_string();
                 let reasoning = msg
@@ -1595,10 +1587,10 @@ mod tests {
             assert!(!route.nim_upstream_model.contains(":free"));
             assert!(!route.openrouter_upstream_model.contains(":free"));
         }
-        assert!(model_supports_vision("gemini-4-neon"));
+        assert!(model_supports_vision("gemini-4-hydrogen"));
         assert!(!model_supports_vision("gemini-4-ultra"));
         assert!(!model_supports_vision("gemini-4-carbon"));
+        assert!(!model_supports_vision("gemini-4-neon"));
         assert!(!model_supports_vision("gemini-4-argon"));
-        assert!(!model_supports_vision("gemini-4-hydrogen"));
     }
 }

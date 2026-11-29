@@ -42,12 +42,18 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
 
   beforeAll(async () => {
     dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'geminibots-e2e-data-'));
-    // Build or reuse compiled runtime binary
+    // Select freshest compiled runtime binary (release or debug)
     const releaseExe = path.join(rootDir, 'services', 'runtime', 'target', 'release', 'gemini-bots-runtime.exe');
     const debugExe = path.join(rootDir, 'services', 'runtime', 'target', 'debug', 'gemini-bots-runtime.exe');
-    if (fs.existsSync(releaseExe)) runtimeExe = releaseExe;
-    else if (fs.existsSync(debugExe)) runtimeExe = debugExe;
-    else {
+    const hasRelease = fs.existsSync(releaseExe);
+    const hasDebug = fs.existsSync(debugExe);
+    if (hasRelease && hasDebug) {
+      runtimeExe = fs.statSync(releaseExe).mtimeMs >= fs.statSync(debugExe).mtimeMs ? releaseExe : debugExe;
+    } else if (hasRelease) {
+      runtimeExe = releaseExe;
+    } else if (hasDebug) {
+      runtimeExe = debugExe;
+    } else {
       throw new Error('Runtime binary not found yet; compile services/runtime first.');
     }
 
@@ -448,6 +454,96 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
       expect(p2Cookies).not.toContain('user_one_secret');
       await ctx1.close();
       await ctx2.close();
+    } finally {
+      await browser.close();
+    }
+  }, 45000);
+
+  it('v0.6.0 Features: Free APIs (1,151), Voice Catalog, Skills CRUD, Connectors, Chat Archive/Delete, Bot Computer & Pet View', async () => {
+    const freeApis = await api('/api/free-apis?q=weather&limit=15');
+    expect(freeApis.ok).toBe(true);
+    expect(freeApis.json.total_catalog).toBeGreaterThanOrEqual(1000);
+    expect(freeApis.json.matched_total).toBeGreaterThan(0);
+
+    const voiceModels = await api('/api/voice/models');
+    expect(voiceModels.ok).toBe(true);
+    expect((voiceModels.json.models || []).some((m: any) => m.id === 'heygen/heygen-voice-1-turbo')).toBe(true);
+
+    const presetsRes = await api('/api/connectors/presets');
+    expect(presetsRes.ok).toBe(true);
+    expect((presetsRes.json.presets || []).length).toBeGreaterThanOrEqual(3);
+
+    const skillInstall = await api('/api/skills/install', {
+      method: 'POST',
+      body: JSON.stringify({
+        scope: 'global',
+        name: 'e2e-v060-temp-skill',
+        description: 'Temporary E2E validation skill',
+        instructions: '# E2E Skill\n\nVerify cleanly.',
+      }),
+    });
+    expect(skillInstall.ok).toBe(true);
+    const skillSourcePath = skillInstall.json.skill.source_path;
+    const skillDelete = await api('/api/skills/delete', {
+      method: 'POST',
+      body: JSON.stringify({ source_path: skillSourcePath }),
+    });
+    expect(skillDelete.ok).toBe(true);
+
+    const convCreated = await api('/api/conversations', {
+      method: 'POST',
+      body: JSON.stringify({ title: 'E2E Archive Chat' }),
+    });
+    expect(convCreated.ok).toBe(true);
+    const cid = convCreated.json.id;
+    expect((await api(`/api/conversations/${cid}`, { method: 'PATCH', body: JSON.stringify({ archived: true }) })).ok).toBe(true);
+    expect((await api(`/api/conversations/${cid}`, { method: 'PATCH', body: JSON.stringify({ archived: false }) })).ok).toBe(true);
+    expect((await api(`/api/conversations/${cid}`, { method: 'DELETE' })).ok).toBe(true);
+
+    const visHide = await api('/api/computer/visibility', {
+      method: 'POST',
+      body: JSON.stringify({ visible: false }),
+    });
+    expect(visHide.ok).toBe(true);
+    expect(visHide.json.state.visible_in_ui).toBe(false);
+
+    const visShow = await api('/api/computer/visibility', {
+      method: 'POST',
+      body: JSON.stringify({ visible: true }),
+    });
+    expect(visShow.ok).toBe(true);
+    expect(visShow.json.state.visible_in_ui).toBe(true);
+
+    const petStatus = await api('/api/pet/status');
+    expect(petStatus.ok).toBe(true);
+    expect(petStatus.json.bot_id).toBe('bot_koordinator');
+
+    const exe = findBrowserExe();
+    const browser = await chromium.launch({ headless: true, executablePath: exe });
+    try {
+      const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+      const page = await ctx.newPage();
+      await page.goto('http://127.0.0.1:4173', { waitUntil: 'networkidle' });
+      const skipBtn = page.getByRole('button', { name: /Skip/i });
+      if (await skipBtn.isVisible().catch(() => false)) await skipBtn.click();
+
+      // Open Bot Computer toggle & verify isolated monitor panel
+      await page.getByTestId('topbar-computer-btn').click();
+      await page.waitForSelector('[data-testid="bot-desktop-panel"]');
+      await page.getByTestId('bot-desktop-hide-btn').click();
+      await page.waitForSelector('[data-testid="bot-desktop-hidden-bar"]');
+
+      // Navigate to Skills, Connectors & Free APIs
+      await page.getByRole('button', { name: /Skills & MCP/i }).click();
+      await page.getByTestId('ext-tab-free-apis').click();
+      await page.waitForSelector('[data-testid="free-apis-search-input"]');
+
+      // Check Desktop Pet window view renders floating character cleanly
+      const petPage = await ctx.newPage();
+      await petPage.goto('http://127.0.0.1:4173/?window=pet', { waitUntil: 'networkidle' });
+      await petPage.waitForSelector('[data-testid="pet-companion-stage"]');
+      expect(await petPage.getByTestId('gemini-bot-3d').count()).toBeGreaterThan(0);
+      await ctx.close();
     } finally {
       await browser.close();
     }

@@ -132,9 +132,9 @@ pub fn compact_conversation(
         if t.has_pending_tool_call || t.tool_call_id.is_some() {
             // Preserve pending tool call + response pairing verbatim unless oversized.
             if t.tool_call_id.is_some() && t.content.len() > 1200 {
-                let art_id = store_text_artifact(db, None, "tool_log", "Tool natijasi", &t.content)?;
+                let art_id = store_text_artifact(db, None, "tool_log", "Tool output", &t.content)?;
                 offloaded_ids.push(art_id.clone());
-                condensed_turns.push(format!("[Tool javobi artefaktga ko'chirildi: artifact://{art_id}]"));
+                condensed_turns.push(format!("[Tool output offloaded to artifact://{art_id}]"));
             } else {
                 condensed_turns.push(t.content.clone());
             }
@@ -151,17 +151,17 @@ pub fn compact_conversation(
             if !seen_tool_hashes.insert(sig) {
                 continue; // deduplicate repeated identical tool logs
             }
-            let art_id = store_text_artifact(db, None, "tool_log", "Qisqartirilgan log", &t.content)?;
+            let art_id = store_text_artifact(db, None, "tool_log", "Condensed log", &t.content)?;
             offloaded_ids.push(art_id.clone());
             condensed_turns.push(format!("artifact://{art_id}"));
             continue;
         }
 
         let lower = t.content.to_lowercase();
-        if lower.contains("majburiy") || lower.contains("kerak") || lower.contains("shart") {
+        if lower.contains("majburiy") || lower.contains("kerak") || lower.contains("shart") || lower.contains("must") || lower.contains("required") {
             constraints.push(t.content.chars().take(240).collect::<String>());
         }
-        if lower.contains("qaror") || lower.contains("tanlandi") || lower.contains("patch") {
+        if lower.contains("qaror") || lower.contains("tanlandi") || lower.contains("patch") || lower.contains("decided") {
             decisions.push(t.content.chars().take(240).collect::<String>());
         }
         if t.content.contains('?') {
@@ -173,7 +173,7 @@ pub fn compact_conversation(
         constraints.push(first_user.chars().take(240).collect());
     }
     if decisions.is_empty() {
-        decisions.push("Asl xabarlar tarixi bazada to'liq saqlanmoqda".to_string());
+        decisions.push("Original message history is preserved in full in local storage".to_string());
     }
 
     let checkpoint = CompactionCheckpoint {
@@ -183,7 +183,7 @@ pub fn compact_conversation(
         open_questions: open_questions.into_iter().take(4).collect(),
         changed_files,
         last_test,
-        next_step: "Tasdiqlangan reja va oxirgi test natijasiga ko'ra davom etish".to_string(),
+        next_step: "Continue according to the approved plan and latest verification result".to_string(),
     };
 
     let cp_json = serde_json::to_string(&checkpoint)?;

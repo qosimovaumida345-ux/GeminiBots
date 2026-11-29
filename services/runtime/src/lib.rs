@@ -1,9 +1,11 @@
 pub mod approvals;
 pub mod browser;
+pub mod computer_use;
 pub mod context;
 pub mod db;
 pub mod engine;
 pub mod extensions;
+pub mod free_apis;
 pub mod google_auth;
 pub mod models;
 pub mod orchestrator;
@@ -13,3 +15,4 @@ pub mod search;
 pub mod security;
 pub mod server;
 pub mod tools;
+pub mod voice;

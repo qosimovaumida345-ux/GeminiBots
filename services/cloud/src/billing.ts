@@ -208,7 +208,7 @@ export async function reserveCreditsForRun(
     }
     // Note: run_id FK is NULL until caller creates the run or passed null when reserving atomically prior to run insert
     await tx.query(
-      `INSERT INTO usage_ledger(id, user_id, run_id, entry_type, amount_cents, note) VALUES ($1,$2,NULL,'reserve',$3,'Run boshlanish rezervi')`,
+      `INSERT INTO usage_ledger(id, user_id, run_id, entry_type, amount_cents, note) VALUES ($1,$2,NULL,'reserve',$3,'Run startup credit reserve')`,
       [`led_${crypto.randomUUID()}`, userId, maxReserveCents],
     );
     return true;
@@ -226,7 +226,7 @@ export async function settleCreditsForRun(
     const refund = Math.max(0, reservedCents - actualCostCents);
     if (refund > 0) {
       await tx.query(
-        `INSERT INTO usage_ledger(id, user_id, run_id, entry_type, amount_cents, note) VALUES ($1,$2,$3,'release',$4,'Ortiqcha rezerv qaytarildi')`,
+        `INSERT INTO usage_ledger(id, user_id, run_id, entry_type, amount_cents, note) VALUES ($1,$2,$3,'release',$4,'Unused reservation refunded')`,
         [`led_${crypto.randomUUID()}`, userId, run_id_safe(runId), refund],
       );
     }

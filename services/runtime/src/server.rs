@@ -4,14 +4,16 @@ use crate::context::{compact_conversation, compute_context_breakdown, Compactabl
 use crate::db::Database;
 use crate::engine::{AttachmentInput, RunManager, StartRunRequest};
 use crate::extensions::{
-    install_or_upgrade_plugin, list_plugins, load_skill_detail, scan_skills, McpClient, PluginManifest,
+    delete_skill_file, ensure_starter_skills, install_or_upgrade_plugin, install_skill_markdown,
+    list_connector_presets, list_plugins, load_skill_detail, scan_skills, McpClient, PluginManifest,
 };
+use crate::free_apis::{call_public_api, search_free_apis};
 use crate::google_auth::{GoogleAuthManager, StartLoopbackOptions};
 use crate::models::{BotProfile, ExecutionMode, PermissionProfile, RunEvent};
 use crate::orchestrator::{create_bot_profile, update_bot_profile};
 use crate::providers::{
-    list_cached_models, list_providers, refresh_provider_models, save_provider_key,
-    test_provider_connection, upsert_custom_provider,
+    builtin_studio_openrouter_key, list_cached_models, list_providers, refresh_provider_models,
+    save_provider_key, test_provider_connection, upsert_custom_provider,
 };
 use crate::scheduler::{create_local_schedule, list_local_schedules};
 use crate::search::search_and_verify;
@@ -21,11 +23,12 @@ use crate::tools::{
     read_workspace_file_full, revert_patch_preserving_user_edits, run_terminal_command,
     TerminalRunSpec,
 };
+use crate::voice::{list_voice_catalog, synthesize_speech, transcribe_audio};
 use axum::{
     extract::{Path as AxPath, Query, State},
     http::{HeaderMap, StatusCode},
     response::sse::{Event, KeepAlive, Sse},
-    routing::{get, post, put},
+    routing::{get, patch, post, put},
     Json, Router,
 };
 use chrono::Utc;
@@ -63,7 +66,7 @@ fn check_auth(state: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, 
     if provided != expected {
         return Err((
             StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "Ruxsatsiz so'rov (runtime token mos kelmadi)" })),
+            Json(json!({ "error": "Unauthorized request (runtime token mismatch)" })),
         ));
     }
     Ok(())
@@ -103,7 +106,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/bots", get(get_bots).post(create_bot))
         .route("/api/bots/:id", put(edit_bot))
         .route("/api/conversations", get(list_conversations).post(create_conversation))
-        .route("/api/conversations/:id", axum::routing::patch(update_conversation_meta))
+        .route("/api/conversations/:id", patch(update_conversation_meta).delete(delete_conversation))
         .route("/api/conversations/:id/messages", get(list_messages))
         .route("/api/context/breakdown", post(context_breakdown))
         .route("/api/context/compact", post(compact_conv))
@@ -119,9 +122,23 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/tools/terminal", post(api_terminal_exec))
         .route("/api/skills", get(api_list_skills))
         .route("/api/skills/detail", post(api_skill_detail))
+        .route("/api/skills/install", post(api_install_skill))
+        .route("/api/skills/delete", post(api_delete_skill))
+        .route("/api/connectors/presets", get(api_connector_presets))
         .route("/api/mcp/servers", get(api_list_mcp).post(api_add_mcp))
+        .route("/api/mcp/servers/:id", patch(api_toggle_mcp).delete(api_delete_mcp))
         .route("/api/mcp/probe", post(api_probe_mcp))
         .route("/api/plugins", get(api_list_plugins).post(api_install_plugin))
+        .route("/api/free-apis", get(api_list_free_apis))
+        .route("/api/free-apis/test", post(api_test_free_api))
+        .route("/api/voice/models", get(api_voice_models))
+        .route("/api/voice/tts", post(api_voice_tts))
+        .route("/api/voice/transcribe", post(api_voice_transcribe))
+        .route("/api/computer/state", get(api_computer_state))
+        .route("/api/computer/action", post(api_computer_action))
+        .route("/api/computer/visibility", post(api_computer_visibility))
+        .route("/api/computer/close", post(api_computer_close))
+        .route("/api/pet/status", get(api_pet_status))
         .route("/api/search", post(api_web_search))
         .route("/api/browser/run", post(api_browser_run))
         .route("/api/schedules", get(api_list_schedules).post(api_create_schedule))
@@ -132,7 +149,7 @@ pub fn build_router(state: AppState) -> Router {
 }
 
 async fn healthz() -> Json<Value> {
-    Json(json!({ "ok": true, "service": "gemini-bots-runtime", "version": "0.5.0" }))
+    Json(json!({ "ok": true, "service": "gemini-bots-runtime", "version": "0.6.0" }))
 }
 
 async fn readyz(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
@@ -203,7 +220,7 @@ async fn put_setting(
     if state.db.degraded_readonly {
         return Err((
             StatusCode::CONFLICT,
-            Json(json!({ "error": "Baza read-only tiklash rejimida; o'zgartirish bloklangan" })),
+            Json(json!({ "error": "Database is in read-only recovery mode; writes are disabled" })),
         ));
     }
     let now = Utc::now().to_rfc3339();
@@ -244,6 +261,9 @@ async fn export_diagnostics(
     }
     if let Some(studio_k) = crate::providers::builtin_studio_nim_key() {
         known_secrets.push(studio_k);
+    }
+    if let Some(or_k) = builtin_studio_openrouter_key() {
+        known_secrets.push(or_k);
     }
     let providers = list_providers(&state.db).map_err(err_resp)?;
     let raw_dump = serde_json::to_string_pretty(&json!({
@@ -289,7 +309,7 @@ async fn select_workspace(
     check_auth(&state, &headers)?;
     let p = Path::new(&body.root_path);
     if !p.exists() || !p.is_dir() {
-        return Err(err_resp(anyhow::anyhow!("Tanlangan papka mavjud emas: {}", body.root_path)));
+        return Err(err_resp(anyhow::anyhow!("Selected folder does not exist: {}", body.root_path)));
     }
     let canonical = crate::security::dunce_canonicalize(p).map_err(|e| err_resp(e.into()))?;
     let name = canonical
@@ -515,7 +535,7 @@ async fn list_conversations(State(state): State<AppState>, headers: HeaderMap) -
     check_auth(&state, &headers)?;
     let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
     let mut stmt = conn
-        .prepare("SELECT id, title, workspace_id, bot_id, bot_version, workspace_root, provider_id, model_id, created_at, updated_at FROM conversations ORDER BY updated_at DESC")
+        .prepare("SELECT id, title, workspace_id, bot_id, bot_version, workspace_root, provider_id, model_id, archived_at, created_at, updated_at FROM conversations ORDER BY updated_at DESC")
         .map_err(|e| err_resp(e.into()))?;
     let rows = stmt
         .query_map([], |r| {
@@ -528,8 +548,9 @@ async fn list_conversations(State(state): State<AppState>, headers: HeaderMap) -
                 "workspace_root": r.get::<_, Option<String>>(5)?,
                 "provider_id": r.get::<_, Option<String>>(6)?,
                 "model_id": r.get::<_, Option<String>>(7)?,
-                "created_at": r.get::<_, String>(8)?,
-                "updated_at": r.get::<_, String>(9)?,
+                "archived_at": r.get::<_, Option<String>>(8)?,
+                "created_at": r.get::<_, String>(9)?,
+                "updated_at": r.get::<_, String>(10)?,
             }))
         })
         .map_err(|e| err_resp(e.into()))?;
@@ -577,6 +598,8 @@ struct UpdateConvMetaBody {
     provider_id: Option<String>,
     model_id: Option<String>,
     bot_id: Option<String>,
+    title: Option<String>,
+    archived: Option<bool>,
 }
 
 async fn update_conversation_meta(
@@ -621,7 +644,36 @@ async fn update_conversation_meta(
         )
         .map_err(|e| err_resp(e.into()))?;
     }
+    if let Some(t) = body.title {
+        conn.execute(
+            "UPDATE conversations SET title = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, t.trim(), now],
+        )
+        .map_err(|e| err_resp(e.into()))?;
+    }
+    if let Some(archived) = body.archived {
+        let arch_val: Option<&str> = if archived { Some(&now) } else { None };
+        conn.execute(
+            "UPDATE conversations SET archived_at = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, arch_val, now],
+        )
+        .map_err(|e| err_resp(e.into()))?;
+    }
     Ok(Json(json!({ "ok": true })))
+}
+
+async fn delete_conversation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+    let _ = conn.execute("DELETE FROM runs WHERE conversation_id = ?1", params![id]);
+    let _ = conn.execute("DELETE FROM compaction_checkpoints WHERE conversation_id = ?1", params![id]);
+    conn.execute("DELETE FROM conversations WHERE id = ?1", params![id])
+        .map_err(|e| err_resp(e.into()))?;
+    Ok(Json(json!({ "ok": true, "deleted_id": id })))
 }
 
 async fn list_messages(
@@ -868,7 +920,7 @@ async fn stream_run_events(
         if header_tok != Some(expected.as_str()) && query_tok != Some(expected.as_str()) {
             return Err((
                 StatusCode::UNAUTHORIZED,
-                Json(json!({ "error": "Ruxsatsiz SSE so'rov (runtime token mos kelmadi)" })),
+                Json(json!({ "error": "Unauthorized SSE request (runtime token mismatch)" })),
             ));
         }
     }
@@ -1147,9 +1199,62 @@ async fn api_list_skills(
     Query(q): Query<SkillsQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
+    ensure_starter_skills(&state.global_skills_dir);
     let ws_path = q.workspace_root.as_deref().map(Path::new);
     let skills = scan_skills(&state.db, ws_path, &state.global_skills_dir).map_err(err_resp)?;
     Ok(Json(json!({ "skills": skills })))
+}
+
+#[derive(Deserialize)]
+struct InstallSkillBody {
+    scope: Option<String>,
+    workspace_root: Option<String>,
+    name: String,
+    description: String,
+    instructions: String,
+}
+
+async fn api_install_skill(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<InstallSkillBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let scope = b.scope.as_deref().unwrap_or("global");
+    let ws_path = b.workspace_root.as_deref().map(Path::new);
+    let skill = install_skill_markdown(
+        &state.global_skills_dir,
+        ws_path,
+        scope,
+        &b.name,
+        &b.description,
+        &b.instructions,
+    )
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "skill": skill, "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct DeleteSkillBody {
+    source_path: String,
+}
+
+async fn api_delete_skill(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<DeleteSkillBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    delete_skill_file(Path::new(&b.source_path)).map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn api_connector_presets(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    Ok(Json(json!({ "presets": list_connector_presets() })))
 }
 
 #[derive(Deserialize)]
@@ -1413,7 +1518,7 @@ async fn create_bot(
     check_auth(&state, &headers)?;
     let role = body.role.unwrap_or_else(|| "specialist".into());
     let prompt = body.system_prompt.unwrap_or_else(|| {
-        "Siz Gemini Bots studiyasining ixtisoslashgan yordamchi botisiz. Vazifani aniq va dalillar bilan bajaring.".into()
+        "You are a specialized assistant bot in Gemini Bots Studio. Complete tasks accurately with concrete verification.".into()
     });
     let policy = body.model_policy.unwrap_or_else(|| "balanced".into());
     let skills = body.enabled_skills.unwrap_or_default();
@@ -1540,4 +1645,273 @@ async fn api_workspace_file_delete(
     check_auth(&state, &headers)?;
     let rel = delete_workspace_file(Path::new(&body.workspace_root), &body.path).map_err(err_resp)?;
     Ok(Json(json!({ "ok": true, "path": rel })))
+}
+
+#[derive(Deserialize)]
+struct ToggleMcpBody {
+    enabled: bool,
+}
+
+async fn api_toggle_mcp(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+    Json(body): Json<ToggleMcpBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let now = Utc::now().to_rfc3339();
+    let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+    conn.execute(
+        "UPDATE mcp_servers SET enabled = ?2, updated_at = ?3 WHERE id = ?1",
+        params![id, if body.enabled { 1 } else { 0 }, now],
+    )
+    .map_err(|e| err_resp(e.into()))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn api_delete_mcp(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+    conn.execute("DELETE FROM mcp_servers WHERE id = ?1", params![id])
+        .map_err(|e| err_resp(e.into()))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct FreeApisQuery {
+    q: Option<String>,
+    category: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn api_list_free_apis(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<FreeApisQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let (matched_total, categories, apis) = search_free_apis(
+        q.q.as_deref(),
+        q.category.as_deref(),
+        q.limit.unwrap_or(60),
+    );
+    Ok(Json(json!({
+        "total_catalog": crate::free_apis::all_free_public_apis().len(),
+        "matched_total": matched_total,
+        "categories": categories.into_iter().map(|(name, count)| json!({ "name": name, "count": count })).collect::<Vec<_>>(),
+        "apis": apis,
+    })))
+}
+
+#[derive(Deserialize)]
+struct TestFreeApiBody {
+    url: String,
+    method: Option<String>,
+    query_params: Option<BTreeMap<String, String>>,
+    headers: Option<BTreeMap<String, String>>,
+    json_body: Option<Value>,
+}
+
+async fn api_test_free_api(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<TestFreeApiBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let res = call_public_api(
+        &body.url,
+        body.method.as_deref(),
+        body.query_params.as_ref(),
+        body.headers.as_ref(),
+        body.json_body.as_ref(),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "result": res })))
+}
+
+async fn api_voice_models(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    Ok(Json(json!({
+        "models": list_voice_catalog(),
+        "has_openrouter_key": builtin_studio_openrouter_key().is_some()
+            || crate::providers::load_provider_key(&state.db, "openrouter").ok().flatten().is_some(),
+        "stt_model": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
+    })))
+}
+
+#[derive(Deserialize)]
+struct VoiceTtsBody {
+    text: String,
+    model: Option<String>,
+    voice: Option<String>,
+    speed: Option<f32>,
+}
+
+async fn api_voice_tts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<VoiceTtsBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let res = synthesize_speech(
+        &state.db,
+        body.model.as_deref(),
+        body.voice.as_deref(),
+        &body.text,
+        body.speed,
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "tts": res })))
+}
+
+#[derive(Deserialize)]
+struct VoiceTranscribeBody {
+    audio_base64: String,
+    format: Option<String>,
+    hint_lang: Option<String>,
+}
+
+async fn api_voice_transcribe(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<VoiceTranscribeBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let res = transcribe_audio(
+        &state.db,
+        &body.audio_base64,
+        body.format.as_deref(),
+        body.hint_lang.as_deref(),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "transcript": res })))
+}
+
+async fn api_computer_state(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    Ok(Json(json!({ "state": state.runs.desktop.get_state() })))
+}
+
+async fn api_computer_action(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let st = state.runs.desktop.execute_action(&body).await.map_err(err_resp)?;
+    Ok(Json(json!({ "state": st })))
+}
+
+#[derive(Deserialize)]
+struct ComputerVisibilityBody {
+    visible: bool,
+}
+
+async fn api_computer_visibility(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ComputerVisibilityBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let st = state.runs.desktop.set_visibility(body.visible);
+    Ok(Json(json!({ "state": st })))
+}
+
+async fn api_computer_close(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let st = state.runs.desktop.close_session().await.map_err(err_resp)?;
+    Ok(Json(json!({ "state": st })))
+}
+
+async fn api_pet_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+
+    let latest_run: Option<(String, String, String, String, String, Option<String>)> = conn
+        .query_row(
+            "SELECT r.id, r.conversation_id, r.bot_id, r.status, r.goal, r.ended_at
+             FROM runs r ORDER BY r.started_at DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .ok();
+
+    let last_msg: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT m.conversation_id, m.content, m.created_at FROM messages m
+             WHERE m.role = 'assistant' ORDER BY m.created_at DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok();
+
+    let bot_id = latest_run
+        .as_ref()
+        .map(|r| r.2.clone())
+        .unwrap_or_else(|| "bot_koordinator".into());
+
+    let (bot_name, avatar_raw): (String, Option<String>) = {
+        let bname: String = conn
+            .query_row("SELECT name FROM bots WHERE id = ?1 LIMIT 1", params![bot_id], |r| r.get(0))
+            .unwrap_or_else(|_| "Gemini".into());
+        let av: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE scope = 'global' AND key = ?1 LIMIT 1",
+                params![format!("bot_avatar:{bot_id}")],
+                |r| r.get(0),
+            )
+            .ok();
+        (bname, av)
+    };
+
+    let run_status = latest_run.as_ref().map(|r| r.3.as_str()).unwrap_or("idle");
+    let mood = match run_status {
+        "running" => "working",
+        "waiting_approval" => "waiting",
+        "failed" => "error",
+        "completed" => "happy",
+        _ => "idle",
+    };
+
+    let desktop_st = state.runs.desktop.get_state();
+
+    Ok(Json(json!({
+        "bot_id": bot_id,
+        "bot_name": bot_name,
+        "avatar": avatar_raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
+        "mood": mood,
+        "run": latest_run.map(|r| json!({
+            "id": r.0,
+            "conversation_id": r.1,
+            "status": r.3,
+            "goal": r.4,
+            "ended_at": r.5,
+        })),
+        "latest_reply": last_msg.map(|m| json!({
+            "conversation_id": m.0,
+            "preview": m.1.chars().take(180).collect::<String>(),
+            "created_at": m.2,
+        })),
+        "computer_active": desktop_st.active,
+        "computer_visible": desktop_st.visible_in_ui,
+    })))
 }

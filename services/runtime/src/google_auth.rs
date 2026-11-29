@@ -119,7 +119,7 @@ impl GoogleAuthManager {
     ) -> Result<GoogleAuthStatus> {
         let trimmed_id = client_id.trim();
         if trimmed_id.is_empty() {
-            return Err(anyhow!("Google Client ID bo'sh bo'lishi mumkin emas"));
+            return Err(anyhow!("Google Client ID cannot be empty"));
         }
         write_global_setting(db, "google_oauth_client_id", trimmed_id)?;
         if let Some(sec) = client_secret {
@@ -143,7 +143,7 @@ impl GoogleAuthManager {
         let client_id = resolve_client_id(&db)?
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| {
-                anyhow!("Avval Google Client ID ni kiriting (Desktop app OAuth 2.0)")
+                anyhow!("Please enter a Google Client ID first (Desktop app OAuth 2.0)")
             })?;
         let client_secret = resolve_client_secret(&db)?;
 
@@ -153,7 +153,7 @@ impl GoogleAuthManager {
 
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
-            .context("Lokal OAuth callback portini ochib bo'lmadi")?;
+            .context("Failed to open local OAuth callback port")?;
         let port = listener.local_addr()?.port();
         let redirect_uri = format!("http://127.0.0.1:{port}/callback");
 
@@ -167,7 +167,7 @@ impl GoogleAuthManager {
             .userinfo_url
             .unwrap_or_else(|| DEFAULT_USERINFO_URL.to_string());
 
-        let mut url = Url::parse(&auth_base).context("Noto'g'ri Google auth URL")?;
+        let mut url = Url::parse(&auth_base).context("Invalid Google auth URL")?;
         url.query_pairs_mut()
             .append_pair("client_id", &client_id)
             .append_pair("redirect_uri", &redirect_uri)
@@ -188,7 +188,7 @@ impl GoogleAuthManager {
         if opts.open_browser {
             if let Err(err) = open_system_browser(&auth_url) {
                 if let Ok(mut st) = self.state.lock() {
-                    st.last_error = Some(format!("Brauzerni ochishda ogohlantirish: {err}"));
+                    st.last_error = Some(format!("Browser launch warning: {err}"));
                 }
             }
         }
@@ -271,8 +271,8 @@ async fn handle_loopback_callback(
         let accept_res = tokio::time::timeout_at(deadline, listener.accept()).await;
         let (mut socket, _) = match accept_res {
             Ok(Ok(conn)) => conn,
-            Ok(Err(e)) => return Err(anyhow!("Callback socket xatosi: {e}")),
-            Err(_) => return Err(anyhow!("Google kirish vaqti tugadi (300 soniya)")),
+            Ok(Err(e)) => return Err(anyhow!("Callback socket error: {e}")),
+            Err(_) => return Err(anyhow!("Google sign-in timed out (300 seconds)")),
         };
 
         let mut buf = vec![0u8; 8192];
@@ -289,7 +289,7 @@ async fn handle_loopback_callback(
         }
 
         let parsed = Url::parse(&format!("http://127.0.0.1{target_path}"))
-            .context("Callback URL ni o'qib bo'lmadi")?;
+            .context("Failed to parse callback URL")?;
         let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
 
         if let Some(err_code) = params.get("error") {
@@ -300,11 +300,11 @@ async fn handle_loopback_callback(
             write_html_response(
                 &mut socket,
                 "400 Bad Request",
-                "Kirish bekor qilindi",
-                &format!("Google OAuth xatosi: {msg}"),
+                "Sign-in Canceled",
+                &format!("Google OAuth error: {msg}"),
             )
             .await;
-            return Err(anyhow!("Google OAuth bekor qilindi: {msg}"));
+            return Err(anyhow!("Google OAuth canceled: {msg}"));
         }
 
         let got_state = params.get("state").map(|s| s.as_str()).unwrap_or("");
@@ -312,22 +312,22 @@ async fn handle_loopback_callback(
             write_html_response(
                 &mut socket,
                 "400 Bad Request",
-                "Xavfsizlik tekshiruvi muvaffaqiyatsiz",
-                "OAuth state parametri mos kelmadi.",
+                "Security Check Failed",
+                "OAuth state parameter mismatch.",
             )
             .await;
-            return Err(anyhow!("Google OAuth state mos kelmadi"));
+            return Err(anyhow!("Google OAuth state mismatch"));
         }
 
         let Some(code) = params.get("code").filter(|c| !c.is_empty()) else {
             write_html_response(
                 &mut socket,
                 "400 Bad Request",
-                "Autorizatsiya kodi topilmadi",
-                "Google callback so'rovida code parametri yo'q.",
+                "Authorization Code Missing",
+                "No authorization code found in Google callback request.",
             )
             .await;
-            return Err(anyhow!("Google callback code parametri bo'sh"));
+            return Err(anyhow!("Empty Google callback authorization code"));
         };
 
         let exchange = exchange_code_and_fetch_profile(
@@ -353,9 +353,9 @@ async fn handle_loopback_callback(
                 write_html_response(
                     &mut socket,
                     "200 OK",
-                    "Gemini Bots — Google akkauntingiz ulandi",
+                    "Gemini Bots — Google Account Connected",
                     &format!(
-                        "{} ({}) sifatida muvaffaqiyatli kirdingiz. Endi bu brauzer oynasini yopishingiz mumkin.",
+                        "Signed in successfully as {} ({}). You may now close this browser tab and return to Gemini Bots.",
                         escape_html(&profile.name),
                         escape_html(&profile.email)
                     ),
@@ -367,7 +367,7 @@ async fn handle_loopback_callback(
                 write_html_response(
                     &mut socket,
                     "500 Internal Server Error",
-                    "Token almashishda xato",
+                    "Token Exchange Error",
                     &escape_html(&err.to_string()),
                 )
                 .await;
@@ -410,14 +410,14 @@ async fn exchange_code_and_fetch_profile(
         let desc = tok_json["error_description"]
             .as_str()
             .or_else(|| tok_json["error"].as_str())
-            .unwrap_or("Token endpoint xatosi");
-        return Err(anyhow!("Google token xatosi ({status}): {desc}"));
+            .unwrap_or("Token endpoint error");
+        return Err(anyhow!("Google token error ({status}): {desc}"));
     }
 
     let access_token = tok_json["access_token"]
         .as_str()
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow!("Google javobida access_token topilmadi"))?
+        .ok_or_else(|| anyhow!("Missing access_token in Google response"))?
         .to_string();
     let refresh_token = tok_json["refresh_token"].as_str().map(str::to_string);
     let expires_in = tok_json["expires_in"].as_i64().unwrap_or(3600);
@@ -432,7 +432,7 @@ async fn exchange_code_and_fetch_profile(
     let info_status = info_resp.status();
     let info_json: serde_json::Value = info_resp.json().await.unwrap_or_default();
     if !info_status.is_success() {
-        return Err(anyhow!("Google userinfo xatosi ({info_status})"));
+        return Err(anyhow!("Google userinfo error ({info_status})"));
     }
 
     let sub = info_json["sub"]
@@ -441,7 +441,7 @@ async fn exchange_code_and_fetch_profile(
         .to_string();
     let email = info_json["email"].as_str().unwrap_or("").to_string();
     if email.is_empty() {
-        return Err(anyhow!("Google profilida email topilmadi"));
+        return Err(anyhow!("No email address returned in Google profile"));
     }
     let name = info_json["name"]
         .as_str()
@@ -535,14 +535,14 @@ fn mask_client_id(id: &str) -> String {
 
 fn open_system_browser(url: &str) -> Result<()> {
     if !(url.starts_with("https://") || url.starts_with("http://127.0.0.1")) {
-        return Err(anyhow!("Xavfsiz bo'lmagan URL sxemasi bloklandi"));
+        return Err(anyhow!("Blocked unsafe URL scheme"));
     }
     #[cfg(windows)]
     {
         std::process::Command::new("rundll32")
             .args(["url.dll,FileProtocolHandler", url])
             .spawn()
-            .context("rundll32 orqali brauzerni ochib bo'lmadi")?;
+            .context("Failed to open browser via rundll32")?;
     }
     #[cfg(target_os = "macos")]
     {
@@ -562,7 +562,7 @@ async fn write_html_response(
     body_text: &str,
 ) {
     let html = format!(
-        "<!doctype html><html lang=\"uz\"><head><meta charset=\"utf-8\"/><title>{title}</title>\
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"/><title>{title}</title>\
          <style>body{{margin:0;background:#141414;color:#f5f5f5;font-family:'Segoe UI',sans-serif;\
          display:flex;align-items:center;justify-content:center;min-height:100vh;padding:24px}}\
          .card{{max-width:440px;background:#1d1d21;border:1px solid rgba(255,255,255,0.1);\

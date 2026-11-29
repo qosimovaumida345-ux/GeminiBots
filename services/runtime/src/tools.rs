@@ -221,9 +221,9 @@ pub fn read_file_range(
     end_line: usize,
 ) -> Result<(String, usize, bool)> {
     let abs = resolve_within_workspace(workspace_root, requested_path)?;
-    let bytes = std::fs::read(&abs).with_context(|| format!("Fayl o'qilmadi: {}", abs.display()))?;
+    let bytes = std::fs::read(&abs).with_context(|| format!("Failed to read file: {}", abs.display()))?;
     if bytes.contains(&0) {
-        return Err(anyhow!("Binar faylni matn sifatida o'qib bo'lmaydi"));
+        return Err(anyhow!("Cannot read binary file as UTF-8 text"));
     }
     let decoded = decode_lossy_utf8_or_cp1251(&bytes);
     let lines: Vec<&str> = decoded.lines().collect();
@@ -316,7 +316,7 @@ pub fn apply_patch(
     };
     if current_sha.as_deref() != expected_base_sha256 {
         return Err(anyhow!(
-            "Fayl orada tashqaridan o'zgartirilgan (SHA mos kelmadi), eskirgan patch bekor qilindi"
+            "Target file changed externally (SHA mismatch); stale patch canceled"
         ));
     }
     if let Some(parent) = abs.parent() {
@@ -336,20 +336,20 @@ pub fn prepare_block_edit(
     replacement: &str,
 ) -> Result<PatchProposal> {
     if target.is_empty() {
-        return Err(anyhow!("target bo'sh bo'lishi mumkin emas"));
+        return Err(anyhow!("target block cannot be empty"));
     }
     let abs = resolve_within_workspace(workspace_root, requested_path)?;
     if !abs.exists() {
-        return Err(anyhow!("Fayl topilmadi: {requested_path}"));
+        return Err(anyhow!("File not found: {requested_path}"));
     }
     let original = decode_lossy_utf8_or_cp1251(&std::fs::read(&abs)?);
     if !original.contains(target) {
-        return Err(anyhow!("Faylda kutilgan target blok topilmadi: {requested_path}"));
+        return Err(anyhow!("Expected target block not found in file: {requested_path}"));
     }
     let count = original.matches(target).count();
     if count > 1 {
         return Err(anyhow!(
-            "Target blok faylda {count} marta uchradi; aniqroq kontekst bering"
+            "Target block appeared {count} times in file; provide more surrounding context"
         ));
     }
     let new_content = original.replacen(target, replacement, 1);
@@ -366,12 +366,12 @@ pub fn prepare_line_range_edit(
 ) -> Result<PatchProposal> {
     if start_line == 0 || end_line < start_line {
         return Err(anyhow!(
-            "Noto'g'ri qator oralig'i: start_line={start_line}, end_line={end_line}"
+            "Invalid line range: start_line={start_line}, end_line={end_line}"
         ));
     }
     let abs = resolve_within_workspace(workspace_root, requested_path)?;
     if !abs.exists() {
-        return Err(anyhow!("Fayl topilmadi: {requested_path}"));
+        return Err(anyhow!("File not found: {requested_path}"));
     }
     let original = decode_lossy_utf8_or_cp1251(&std::fs::read(&abs)?);
     let had_trailing_nl = original.ends_with('\n');
@@ -381,7 +381,7 @@ pub fn prepare_line_range_edit(
     }
     if start_line > lines.len() {
         return Err(anyhow!(
-            "Faylda faqat {} qator bor; {start_line}-qator mavjud emas",
+            "File has only {} lines; line {start_line} does not exist",
             lines.len()
         ));
     }
@@ -406,15 +406,15 @@ pub fn read_workspace_file_full(
 ) -> Result<(String, usize, u64)> {
     let abs = resolve_within_workspace(workspace_root, requested_path)?;
     if !abs.exists() || !abs.is_file() {
-        return Err(anyhow!("Fayl topilmadi: {requested_path}"));
+        return Err(anyhow!("File not found: {requested_path}"));
     }
     let meta = std::fs::metadata(&abs)?;
     if meta.len() > 2 * 1024 * 1024 {
-        return Err(anyhow!("Fayl 2 MB dan katta; read_file_range dan foydalaning"));
+        return Err(anyhow!("File exceeds 2 MB; use read_file_range instead"));
     }
     let bytes = std::fs::read(&abs)?;
     if bytes.contains(&0) {
-        return Err(anyhow!("Binar faylni kod muharririda ochib bo'lmaydi"));
+        return Err(anyhow!("Cannot open binary file in code viewer"));
     }
     let text = decode_lossy_utf8_or_cp1251(&bytes);
     let line_count = text.lines().count().max(1);
@@ -425,13 +425,13 @@ pub fn delete_workspace_file(workspace_root: &Path, requested_path: &str) -> Res
     let abs = resolve_within_workspace(workspace_root, requested_path)?;
     let can_root = crate::security::dunce_canonicalize(workspace_root)?;
     if abs == can_root {
-        return Err(anyhow!("Workspace ildiz papkasini o'chirib bo'lmaydi"));
+        return Err(anyhow!("Cannot delete the workspace root directory"));
     }
     if !abs.exists() {
-        return Err(anyhow!("O'chiriladigan fayl topilmadi: {requested_path}"));
+        return Err(anyhow!("File to delete was not found: {requested_path}"));
     }
     if !abs.is_file() {
-        return Err(anyhow!("Faqat fayl o'chirilishi mumkin: {requested_path}"));
+        return Err(anyhow!("Only regular files can be deleted: {requested_path}"));
     }
     std::fs::remove_file(&abs)?;
     let rel = abs
@@ -475,7 +475,7 @@ pub fn check_pre_tool_hooks(tool_name: &str, args: &serde_json::Value) -> Result
         ];
         if dangerous.iter().any(|pat| full.contains(pat)) {
             return Err(anyhow!(
-                "Xavfsizlik hook'i: halokatli tizim buyrug'i bloklandi ({full})"
+                "Safety hook: blocked destructive system command ({full})"
             ));
         }
     }
@@ -495,7 +495,7 @@ pub fn check_pre_tool_hooks(tool_name: &str, args: &serde_json::Value) -> Result
         for m in secret_markers {
             if text.contains(m) {
                 return Err(anyhow!(
-                    "Xavfsizlik hook'i: faylga haqiqiy maxfiy kalit ({m}...) yozish bloklandi"
+                    "Safety hook: blocked writing raw secret material ({m}...) to disk"
                 ));
             }
         }
@@ -506,14 +506,14 @@ pub fn check_pre_tool_hooks(tool_name: &str, args: &serde_json::Value) -> Result
 /// Safe read-only Git inspector (`status`, `diff`, `log`).
 pub async fn git_inspect(workspace_root: &Path, subcmd: &str) -> Result<String> {
     if !workspace_root.join(".git").exists() {
-        return Ok("Ushbu papkada .git repozitoriysi topilmadi.".to_string());
+        return Ok("No .git repository found in this directory.".to_string());
     }
     let args: Vec<String> = match subcmd {
         "status" => vec!["status".into(), "-sb".into()],
         "diff" => vec!["diff".into(), "--stat".into()],
         "diff_full" => vec!["diff".into()],
         "log" => vec!["log".into(), "-n".into(), "10".into(), "--oneline".into()],
-        other => return Err(anyhow!("Faqat read-only git amallari ruxsat etiladi: {other}")),
+        other => return Err(anyhow!("Only read-only git inspection subcommands are permitted: {other}")),
     };
     let (_tx, rx) = watch::channel(false);
     let res = run_terminal_command(
@@ -572,7 +572,7 @@ pub fn revert_patch_preserving_user_edits(
                     result_lines.splice(pos..pos + new_len, original_block);
                 } else {
                     return Err(anyhow!(
-                        "Foydalanuvchining keyingi tahriri aynan agent o'zgartirgan qatorga tegishli; qo'lda ko'rib chiqish kerak"
+                        "Subsequent user edit overlapped the agent-modified line; manual review required"
                     ));
                 }
             }
@@ -702,7 +702,7 @@ pub async fn run_terminal_command(
     let start = Instant::now();
     let mut child = cmd
         .spawn()
-        .with_context(|| format!("Buyruq ishga tushmadi: {}", spec.executable))?;
+        .with_context(|| format!("Failed to launch command: {}", spec.executable))?;
 
     #[cfg(windows)]
     let _job_guard = child.id().and_then(attach_to_kill_on_close_job);

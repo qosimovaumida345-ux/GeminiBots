@@ -32,7 +32,7 @@ export async function buildCloudApp(db: DbAdapter) {
     const token = auth.startsWith('Bearer ') ? auth.slice(7) : '';
     const decoded = verifyAccessToken(token);
     if (!decoded) {
-      throw Object.assign(new Error('Ruxsat rad etildi (token yaroqsiz)'), { statusCode: 401 });
+      throw Object.assign(new Error('Unauthorized (invalid token)'), { statusCode: 401 });
     }
     return { userId: decoded.sub, email: decoded.email };
   }
@@ -97,7 +97,7 @@ export async function buildCloudApp(db: DbAdapter) {
         return reply.send(await rotateRefreshToken(db, body.refresh_token));
       }
       if (!body.code || !body.code_verifier) {
-        return reply.code(400).send({ error: 'code va code_verifier kerak' });
+        return reply.code(400).send({ error: 'code and code_verifier are required' });
       }
       return reply.send(await exchangePkceCode(db, body.code, body.code_verifier, body.device_name));
     } catch (err: any) {
@@ -186,7 +186,7 @@ export async function buildCloudApp(db: DbAdapter) {
 
     const runCheck = await db.query('SELECT id FROM runs WHERE id = $1 AND user_id = $2', [id, userId]);
     if (runCheck.rows.length === 0) {
-      return reply.code(404).send({ error: 'Run topilmadi' });
+      return reply.code(404).send({ error: 'Run not found' });
     }
 
     const events = await db.query(
@@ -220,14 +220,14 @@ export async function buildCloudApp(db: DbAdapter) {
       [body.tool_call_id, id],
     );
     if (tc.rows.length === 0 || tc.rows[0].user_id !== userId) {
-      return reply.code(403).send({ error: 'Begona akkaunt yoki topilmagan tool_call' });
+      return reply.code(403).send({ error: 'Account mismatch or unknown tool_call' });
     }
     if (tc.rows[0].approval_hash !== body.approval_hash) {
-      return reply.code(409).send({ error: 'Eski approval_hash rad etildi' });
+      return reply.code(409).send({ error: 'Stale approval_hash rejected' });
     }
     const existing = await db.query('SELECT id FROM approvals WHERE tool_call_id = $1', [body.tool_call_id]);
     if (existing.rows.length > 0) {
-      return reply.code(409).send({ error: 'Ikkinchi qarorga ruxsat berilmaydi' });
+      return reply.code(409).send({ error: 'Second decision is not permitted' });
     }
     const decision = body.approve ? 'approved' : 'rejected';
     await db.query(
@@ -244,7 +244,7 @@ export async function buildCloudApp(db: DbAdapter) {
       'SELECT reserved_credits_cents FROM runs WHERE id = $1 AND user_id = $2',
       [id, userId],
     );
-    if (res.rows.length === 0) return reply.code(404).send({ error: 'Run topilmadi' });
+    if (res.rows.length === 0) return reply.code(404).send({ error: 'Run not found' });
     await db.query(`UPDATE runs SET status = 'canceled', ended_at = NOW() WHERE id = $1`, [id]);
     await settleCreditsForRun(db, userId, id, Number(res.rows[0].reserved_credits_cents), 0);
     return reply.send({ ok: true, status: 'canceled' });

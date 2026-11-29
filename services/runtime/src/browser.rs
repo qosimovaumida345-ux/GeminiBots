@@ -7,7 +7,7 @@ use tokio::process::Command;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrowserStepAction {
-    pub action: String, // open | accessibility_tree | click | tap | type | select | upload | assert_text | assert_url | screenshot | trace
+    pub action: String, // open | search | accessibility_tree | extract_links | extract_text | click | tap | type | select | upload | press_key | scroll | assert_text | assert_url | screenshot | trace
     pub role: Option<String>,
     pub label: Option<String>,
     pub selector: Option<String>,
@@ -36,6 +36,10 @@ pub struct BrowserRunReport {
     pub screenshot_path: Option<String>,
     pub trace_path: Option<String>,
     pub accessibility_snapshot: Option<Value>,
+    #[serde(default)]
+    pub extracted_text: Option<String>,
+    #[serde(default)]
+    pub extracted_links: Vec<Value>,
     pub cookies_redacted: bool,
     pub step_logs: Vec<String>,
 }
@@ -44,13 +48,26 @@ pub fn is_origin_allowed(url_str: &str, allowed_origins: &[String]) -> bool {
     let Ok(parsed) = url::Url::parse(url_str) else {
         return false;
     };
-    let host = parsed.host_str().unwrap_or_default();
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
     let is_localhost = host == "127.0.0.1" || host == "localhost";
-    let origin = format!("{}://{}{}", parsed.scheme(), host, parsed.port().map(|p| format!(":{p}")).unwrap_or_default());
-    if is_localhost && allowed_origins.is_empty() {
+    let origin = format!(
+        "{}://{}{}",
+        parsed.scheme(),
+        host,
+        parsed.port().map(|p| format!(":{p}")).unwrap_or_default()
+    );
+    if !allowed_origins.is_empty() {
+        return allowed_origins
+            .iter()
+            .any(|o| o.trim_end_matches('/') == origin || o.trim() == "*");
+    }
+    if is_localhost {
         return true;
     }
-    allowed_origins.iter().any(|o| o.trim_end_matches('/') == origin)
+    parsed.scheme() == "https" && !host.starts_with("169.254.") && !host.ends_with(".local")
 }
 
 pub async fn run_isolated_browser_session(
@@ -61,7 +78,7 @@ pub async fn run_isolated_browser_session(
         if let Some(u) = &step.url {
             if !is_origin_allowed(u, &req.allowed_origins) {
                 return Err(anyhow!(
-                    "Brauzer manzili ('{u}') sessiya doirasida ruxsat etilmagan. Avval test origin'ga ruxsat bering."
+                    "Browser URL ('{u}') is not permitted in this session."
                 ));
             }
         }
@@ -80,7 +97,7 @@ pub async fn run_isolated_browser_session(
 
     let mut child = cmd
         .spawn()
-        .context("Brauzer worker (node + playwright) ishga tushmadi")?;
+        .context("Failed to start browser worker (node + playwright)")?;
     if let Some(mut stdin) = child.stdin.take() {
         use tokio::io::AsyncWriteExt;
         stdin.write_all(input_json.as_bytes()).await?;
@@ -88,15 +105,40 @@ pub async fn run_isolated_browser_session(
     let output = child.wait_with_output().await?;
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
-        return Err(anyhow!("Brauzer worker xatosi: {err}"));
+        return Err(anyhow!("Browser worker error: {err}"));
     }
     let report: BrowserRunReport = serde_json::from_slice(&output.stdout)
-        .with_context(|| format!("Noto'g'ri brauzer hisoboti: {}", String::from_utf8_lossy(&output.stdout)))?;
+        .with_context(|| format!("Invalid browser report: {}", String::from_utf8_lossy(&output.stdout)))?;
     Ok(report)
 }
 
+const EMBEDDED_BROWSER_WORKER_INDEX: &str = include_str!("../browser-worker/index.mjs");
+
 pub fn default_worker_script(base_dir: &Path) -> std::path::PathBuf {
-    base_dir.join("browser-worker").join("index.mjs")
+    let direct = base_dir.join("browser-worker").join("index.mjs");
+    if direct.exists() {
+        return direct;
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let cand = cwd.join("services").join("runtime").join("browser-worker").join("index.mjs");
+        if cand.exists() {
+            return cand;
+        }
+        let cand2 = cwd.join("browser-worker").join("index.mjs");
+        if cand2.exists() {
+            return cand2;
+        }
+    }
+    let materialized_dir = std::env::temp_dir().join("geminibots-worker");
+    let _ = std::fs::create_dir_all(&materialized_dir);
+    let materialized = materialized_dir.join("index.mjs");
+    let needs_write = std::fs::read_to_string(&materialized)
+        .map(|existing| existing != EMBEDDED_BROWSER_WORKER_INDEX)
+        .unwrap_or(true);
+    if needs_write {
+        let _ = std::fs::write(&materialized, EMBEDDED_BROWSER_WORKER_INDEX);
+    }
+    materialized
 }
 
 #[allow(dead_code)]

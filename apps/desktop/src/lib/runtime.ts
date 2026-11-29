@@ -189,4 +189,288 @@ export class RuntimeApiClient {
     };
     return () => es.close();
   }
+
+  async archiveConversation(id: string, archived: boolean): Promise<{ ok: boolean }> {
+    return this.req(`/api/conversations/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ archived }),
+    });
+  }
+
+  async deleteConversation(id: string): Promise<{ ok: boolean }> {
+    return this.req(`/api/conversations/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async installSkill(payload: SkillInstallPayload): Promise<{ skill: any; ok: boolean }> {
+    return this.req('/api/skills/install', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async deleteSkill(sourcePath: string): Promise<{ ok: boolean }> {
+    return this.req('/api/skills/delete', {
+      method: 'POST',
+      body: JSON.stringify({ source_path: sourcePath }),
+    });
+  }
+
+  async getConnectorPresets(): Promise<{ presets: ConnectorPreset[] }> {
+    return this.req('/api/connectors/presets');
+  }
+
+  async toggleMcpServer(id: string, enabled: boolean): Promise<{ ok: boolean }> {
+    return this.req(`/api/mcp/servers/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled }),
+    });
+  }
+
+  async deleteMcpServer(id: string): Promise<{ ok: boolean }> {
+    return this.req(`/api/mcp/servers/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async searchFreeApis(
+    q = '',
+    category = 'All',
+    limit = 40
+  ): Promise<{
+    total_catalog: number;
+    matched_total: number;
+    categories: { name: string; count: number }[];
+    apis: FreePublicApiEntry[];
+  }> {
+    const params = new URLSearchParams({
+      q,
+      category,
+      limit: String(limit),
+    });
+    return this.req(`/api/free-apis?${params.toString()}`);
+  }
+
+  async testFreeApi(payload: {
+    url: string;
+    method?: string;
+    query_params?: Record<string, string>;
+    headers?: Record<string, string>;
+    json_body?: any;
+  }): Promise<{ result: FreeApiCallResult }> {
+    return this.req('/api/free-apis/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async getVoiceModels(): Promise<{
+    models: VoiceModelOption[];
+    has_openrouter_key: boolean;
+    stt_model: string;
+  }> {
+    return this.req('/api/voice/models');
+  }
+
+  async synthesizeVoice(payload: {
+    text: string;
+    model?: string;
+    voice?: string;
+    speed?: number;
+  }): Promise<{ tts: VoiceTtsResult }> {
+    return this.req('/api/voice/tts', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async transcribeVoice(payload: {
+    audio_base64: string;
+    format?: string;
+    hint_lang?: string;
+  }): Promise<{ transcript: VoiceTranscriptResult }> {
+    return this.req('/api/voice/transcribe', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async getComputerState(): Promise<{ state: BotComputerState }> {
+    return this.req('/api/computer/state');
+  }
+
+  async computerAction(payload: {
+    mode?: 'browser' | 'win32_desktop';
+    action: string;
+    url?: string;
+    query?: string;
+    app?: string;
+    arg?: string;
+    x?: number;
+    y?: number;
+    text?: string;
+    key?: string;
+    delta_y?: number;
+  }): Promise<{ state: BotComputerState }> {
+    return this.req('/api/computer/action', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async setComputerVisibility(visible: boolean): Promise<{ state: BotComputerState }> {
+    return this.req('/api/computer/visibility', {
+      method: 'POST',
+      body: JSON.stringify({ visible }),
+    });
+  }
+
+  async closeComputer(): Promise<{ state: BotComputerState }> {
+    return this.req('/api/computer/close', { method: 'POST' });
+  }
+
+  async getPetStatus(): Promise<PetStatusInfo> {
+    return this.req('/api/pet/status');
+  }
+}
+
+export interface SkillInstallPayload {
+  scope?: 'global' | 'workspace';
+  workspace_root?: string | null;
+  name: string;
+  description: string;
+  instructions: string;
+}
+
+export interface ConnectorPreset {
+  id: string;
+  name: string;
+  description: string;
+  transport: string;
+  command_or_url: string;
+  args: string[];
+  category: string;
+}
+
+export interface FreePublicApiEntry {
+  id: string;
+  category: string;
+  name: string;
+  url: string;
+  description: string;
+  cors: string;
+}
+
+export interface FreeApiCallResult {
+  ok: boolean;
+  url: string;
+  status: number;
+  content_type: string;
+  body: any;
+  raw_preview: string;
+}
+
+export interface VoiceModelOption {
+  id: string;
+  label: string;
+  provider: string;
+  voices: string[];
+  default_voice: string;
+  pricing_note: string;
+  response_format: string;
+}
+
+export interface VoiceTtsResult {
+  model: string;
+  voice: string;
+  mime_type: string;
+  audio_base64: string;
+  data_url: string;
+  byte_len: number;
+  upstream: string;
+}
+
+export interface VoiceTranscriptResult {
+  text: string;
+  model_used: string;
+  upstream: string;
+}
+
+export interface BotComputerState {
+  active: boolean;
+  mode: 'browser' | 'win32_desktop' | string;
+  desktop_name: string;
+  visible_in_ui: boolean;
+  active_window_title: string;
+  active_url: string;
+  cursor_x: number;
+  cursor_y: number;
+  width: number;
+  height: number;
+  screenshot_data_url: string | null;
+  accessibility_summary: string;
+  recent_actions: string[];
+  updated_at: string;
+}
+
+export interface PetStatusInfo {
+  bot_id: string;
+  bot_name: string;
+  avatar: { shape: string; finish: string } | string | null;
+  mood: string;
+  run: {
+    id: string;
+    conversation_id: string;
+    status: string;
+    goal?: string;
+    ended_at?: string | null;
+  } | null;
+  latest_reply: {
+    conversation_id: string;
+    preview: string;
+    created_at: string;
+  } | null;
+  computer_active: boolean;
+  computer_visible: boolean;
+}
+
+export const isTauriEnvironment = (): boolean =>
+  typeof window !== 'undefined' && Boolean((window as any).__TAURI_INTERNALS__);
+
+export async function openMainWindowFromPet(conversationId?: string | null): Promise<void> {
+  if (!isTauriEnvironment()) return;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke('open_main_window', { conversationId: conversationId ?? null });
+  } catch {}
+}
+
+export async function setPetWindowVisible(visible: boolean): Promise<boolean> {
+  if (!isTauriEnvironment()) return false;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return await invoke<boolean>('set_pet_visible', { visible });
+  } catch {
+    return false;
+  }
+}
+
+export async function getPetWindowVisible(): Promise<boolean> {
+  if (!isTauriEnvironment()) return false;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return await invoke<boolean>('is_pet_visible');
+  } catch {
+    return false;
+  }
+}
+
+export async function restartDesktopApp(): Promise<void> {
+  if (!isTauriEnvironment()) {
+    window.location.reload();
+    return;
+  }
+  const { invoke } = await import('@tauri-apps/api/core');
+  await invoke('restart_app');
 }

@@ -1,39 +1,144 @@
 import React, { useEffect, useState } from 'react';
-import { CalendarClock, Pause, Play, Plus, Puzzle } from 'lucide-react';
-import type { RuntimeApiClient } from '../lib/runtime';
+import {
+  CalendarClock,
+  ExternalLink,
+  Globe,
+  Pause,
+  Play,
+  Plus,
+  Puzzle,
+  RotateCw,
+  Search,
+  Trash2,
+} from 'lucide-react';
+import {
+  ConnectorPreset,
+  FreeApiCallResult,
+  FreePublicApiEntry,
+  RuntimeApiClient,
+  restartDesktopApp,
+} from '../lib/runtime';
 import { StudioSelect } from './StudioSelect';
+
+const CODEX_SKILL_STARTERS = [
+  {
+    name: 'code-reviewer',
+    description: 'Strict senior code review checking bugs, security, performance, and test coverage.',
+    instructions:
+      '# Code Reviewer\n\nReview changed files carefully for correctness, edge cases, injection/SSRF risks, race conditions, and missing tests.\nAlways run existing checks before approving.',
+  },
+  {
+    name: 'browser-qa',
+    description: 'End-to-end Playwright visual QA, console/network audit, and responsive verification.',
+    instructions:
+      '# Browser QA\n\nUse browser_run or computer_use to load the UI, verify layout across desktop/mobile widths, inspect console errors, and test user interactions.',
+  },
+  {
+    name: 'free-api-integrator',
+    description: 'Discover keyless public APIs from the 1,151 catalog and wire live REST integrations.',
+    instructions:
+      '# Free API Integrator\n\n1. Search endpoints with free_api_search.\n2. Verify live JSON responses with free_api_request.\n3. Implement typed client wrappers with clean error handling.',
+  },
+];
 
 export const ExtensionsView: React.FC<{
   client: RuntimeApiClient;
   workspaceRoot: string | null;
 }> = ({ client, workspaceRoot }) => {
-  const [tab, setTab] = useState<'skills' | 'mcp' | 'plugins'>('skills');
+  const [tab, setTab] = useState<'skills' | 'mcp' | 'free_apis' | 'plugins'>('skills');
   const [skills, setSkills] = useState<any[]>([]);
   const [mcpServers, setMcpServers] = useState<any[]>([]);
+  const [presets, setPresets] = useState<ConnectorPreset[]>([]);
   const [plugins, setPlugins] = useState<any[]>([]);
+
+  const [showAddSkill, setShowAddSkill] = useState(false);
+  const [skillScope, setSkillScope] = useState<'global' | 'workspace'>('global');
+  const [skillName, setSkillName] = useState('');
+  const [skillDesc, setSkillDesc] = useState('');
+  const [skillInstructions, setSkillInstructions] = useState('');
 
   const [showAddMcp, setShowAddMcp] = useState(false);
   const [mcpName, setMcpName] = useState('');
   const [mcpTransport, setMcpTransport] = useState('stdio');
   const [mcpCmdUrl, setMcpCmdUrl] = useState('');
   const [mcpArgs, setMcpArgs] = useState('');
+
+  const [apiQuery, setApiQuery] = useState('');
+  const [apiCategory, setApiCategory] = useState('All');
+  const [apiCatalogTotal, setApiCatalogTotal] = useState(0);
+  const [apiMatchedTotal, setApiMatchedTotal] = useState(0);
+  const [apiCategories, setApiCategories] = useState<{ name: string; count: number }[]>([]);
+  const [freeApis, setFreeApis] = useState<FreePublicApiEntry[]>([]);
+  const [testingUrl, setTestingUrl] = useState<string | null>(null);
+  const [apiTestResult, setApiTestResult] = useState<FreeApiCallResult | null>(null);
+
   const [notice, setNotice] = useState('');
+  const [needsRestart, setNeedsRestart] = useState(false);
 
   const loadAll = async () => {
     const q = workspaceRoot ? `?workspace_root=${encodeURIComponent(workspaceRoot)}` : '';
-    const [s, m, p] = await Promise.all([
+    const [s, m, p, c] = await Promise.all([
       client.req<{ skills: any[] }>(`/api/skills${q}`),
       client.req<{ servers: any[] }>('/api/mcp/servers'),
       client.req<{ plugins: any[] }>('/api/plugins'),
+      client.getConnectorPresets().catch(() => ({ presets: [] })),
     ]);
     setSkills(s.skills);
     setMcpServers(m.servers);
     setPlugins(p.plugins);
+    setPresets(c.presets || []);
+  };
+
+  const loadFreeApis = async (q = apiQuery, cat = apiCategory) => {
+    const res = await client.searchFreeApis(q, cat, 40);
+    setApiCatalogTotal(res.total_catalog);
+    setApiMatchedTotal(res.matched_total);
+    setApiCategories(res.categories || []);
+    setFreeApis(res.apis || []);
   };
 
   useEffect(() => {
     loadAll().catch(() => {});
+    loadFreeApis('', 'All').catch(() => {});
   }, [client, workspaceRoot]);
+
+  const handleInstallSkill = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!skillName.trim()) return;
+    await client.installSkill({
+      scope: skillScope,
+      workspace_root: workspaceRoot,
+      name: skillName.trim(),
+      description: skillDesc.trim() || `${skillName.trim()} Codex skill`,
+      instructions: skillInstructions.trim() || `# ${skillName.trim()}\n\nFollow standard project verification steps.`,
+    });
+    setNotice(`Installed SKILL.md: ${skillName.trim()}`);
+    setNeedsRestart(true);
+    setSkillName('');
+    setSkillDesc('');
+    setSkillInstructions('');
+    setShowAddSkill(false);
+    await loadAll();
+  };
+
+  const installStarterSkill = async (starter: (typeof CODEX_SKILL_STARTERS)[number]) => {
+    await client.installSkill({
+      scope: workspaceRoot ? skillScope : 'global',
+      workspace_root: workspaceRoot,
+      name: starter.name,
+      description: starter.description,
+      instructions: starter.instructions,
+    });
+    setNotice(`Installed starter skill: ${starter.name}`);
+    setNeedsRestart(true);
+    await loadAll();
+  };
+
+  const handleDeleteSkill = async (sourcePath: string, name: string) => {
+    await client.deleteSkill(sourcePath);
+    setNotice(`Removed skill: ${name}`);
+    await loadAll();
+  };
 
   const addMcpServer = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -50,7 +155,8 @@ export const ExtensionsView: React.FC<{
           .filter(Boolean),
       }),
     });
-    setNotice(`MCP server added: ${mcpName.trim()}`);
+    setNotice(`MCP connector installed: ${mcpName.trim()}`);
+    setNeedsRestart(true);
     setMcpName('');
     setMcpCmdUrl('');
     setMcpArgs('');
@@ -58,17 +164,57 @@ export const ExtensionsView: React.FC<{
     await loadAll();
   };
 
+  const installPresetConnector = async (preset: ConnectorPreset) => {
+    await client.req('/api/mcp/servers', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: preset.name,
+        transport: preset.transport,
+        command_or_url: preset.command_or_url,
+        args: preset.args,
+      }),
+    });
+    setNotice(`Installed connector: ${preset.name}`);
+    setNeedsRestart(true);
+    await loadAll();
+  };
+
+  const handleToggleMcp = async (id: string, nextEnabled: boolean) => {
+    await client.toggleMcpServer(id, nextEnabled);
+    setNeedsRestart(true);
+    await loadAll();
+  };
+
+  const handleDeleteMcp = async (id: string, name: string) => {
+    await client.deleteMcpServer(id);
+    setNotice(`Removed connector: ${name}`);
+    await loadAll();
+  };
+
+  const handleTestApi = async (entry: FreePublicApiEntry) => {
+    setTestingUrl(entry.url);
+    setApiTestResult(null);
+    try {
+      const res = await client.testFreeApi({ url: entry.url, method: 'GET' });
+      setApiTestResult(res.result);
+    } catch (err: any) {
+      setNotice(`API probe note (${entry.name}): ${err?.message || 'Probe failed'}`);
+    } finally {
+      setTestingUrl(null);
+    }
+  };
+
   return (
     <div className="view-scroll">
       <div className="view-container">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
           <div>
-            <h2 style={{ margin: 0 }}>Skills, MCP &amp; Plugins</h2>
+            <h2 style={{ margin: 0 }}>Skills, Connectors &amp; Free APIs</h2>
             <p style={{ margin: '4px 0 0', color: 'var(--text-muted)' }}>
-              Workspace and global skills, Model Context Protocol servers, and declarative plugins.
+              Codex-compatible skills, 1-click MCP connectors, and {apiCatalogTotal || 1151} keyless public REST APIs.
             </p>
           </div>
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
             <div className="tab-bar" role="tablist">
               <button
                 type="button"
@@ -76,6 +222,7 @@ export const ExtensionsView: React.FC<{
                 aria-selected={tab === 'skills'}
                 className={`tab-btn ${tab === 'skills' ? 'active' : ''}`}
                 onClick={() => setTab('skills')}
+                data-testid="ext-tab-skills"
               >
                 Skills ({skills.length})
               </button>
@@ -85,8 +232,19 @@ export const ExtensionsView: React.FC<{
                 aria-selected={tab === 'mcp'}
                 className={`tab-btn ${tab === 'mcp' ? 'active' : ''}`}
                 onClick={() => setTab('mcp')}
+                data-testid="ext-tab-mcp"
               >
-                MCP ({mcpServers.length})
+                Connectors ({mcpServers.length})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === 'free_apis'}
+                className={`tab-btn ${tab === 'free_apis' ? 'active' : ''}`}
+                onClick={() => setTab('free_apis')}
+                data-testid="ext-tab-free-apis"
+              >
+                Free APIs ({apiCatalogTotal || 1151})
               </button>
               <button
                 type="button"
@@ -101,48 +259,196 @@ export const ExtensionsView: React.FC<{
             <button type="button" className="pill-btn" onClick={() => loadAll()}>
               <Puzzle size={14} /> Refresh
             </button>
+            <button
+              type="button"
+              className={`pill-btn ${needsRestart ? 'primary' : ''}`}
+              data-testid="ext-restart-app-btn"
+              onClick={() => void restartDesktopApp()}
+              title="Restart Gemini Bots Studio to reload external connectors cleanly"
+            >
+              <RotateCw size={14} /> Restart App
+            </button>
           </div>
         </div>
 
-        {notice && <div className="panel-card" style={{ fontSize: 12.5, color: 'var(--ok)' }}>{notice}</div>}
+        {(notice || needsRestart) && (
+          <div
+            className="panel-card"
+            style={{
+              fontSize: 12.5,
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: 10,
+              flexWrap: 'wrap',
+            }}
+          >
+            <span style={{ color: 'var(--ok)' }}>
+              {notice || 'Extension configuration updated.'}
+            </span>
+            {needsRestart && (
+              <button type="button" className="pill-btn primary" onClick={() => void restartDesktopApp()}>
+                <RotateCw size={13} /> Restart Studio Now
+              </button>
+            )}
+          </div>
+        )}
 
         {tab === 'skills' && (
-          <div className="panel-card" style={{ display: 'grid', gap: 8 }}>
-            <h3 style={{ margin: 0 }}>SKILL.md Catalog ({skills.length})</h3>
-            {skills.length === 0 ? (
-              <div style={{ color: 'var(--text-muted)' }}>
-                No <code>SKILL.md</code> found in workspace (<code>.gemini/skills/</code>) or global skills directory.
+          <div style={{ display: 'grid', gap: 12 }}>
+            <div className="panel-card" style={{ display: 'grid', gap: 10 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                <strong>1-Click Codex Starter Skills</strong>
+                <button
+                  type="button"
+                  className="pill-btn primary"
+                  data-testid="ext-new-skill-btn"
+                  onClick={() => setShowAddSkill(!showAddSkill)}
+                >
+                  <Plus size={14} /> Create Custom Skill
+                </button>
               </div>
-            ) : (
-              skills.map((s) => (
-                <div key={s.id} style={{ padding: '8px 0', borderBottom: '1px solid var(--border)' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                    <strong>{s.name}</strong>
-                    <span className="badge">{s.source_scope}</span>
-                    {s.active_winner ? (
-                      <span className="badge ok">Active</span>
-                    ) : (
-                      <span className="badge warn">Shadowed</span>
-                    )}
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 8 }}>
+                {CODEX_SKILL_STARTERS.map((st) => (
+                  <div key={st.name} className="preset-card">
+                    <div>
+                      <strong>{st.name}</strong>
+                      <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 3 }}>{st.description}</div>
+                    </div>
+                    <button
+                      type="button"
+                      className="pill-btn"
+                      onClick={() => void installStarterSkill(st)}
+                    >
+                      <Plus size={12} /> Install
+                    </button>
                   </div>
-                  <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 3 }}>{s.description}</div>
+                ))}
+              </div>
+            </div>
+
+            {showAddSkill && (
+              <form className="panel-card" onSubmit={handleInstallSkill} style={{ display: 'grid', gap: 10 }}>
+                <strong>Install Custom SKILL.md</strong>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 180px', gap: 8 }}>
+                  <input
+                    className="studio-input"
+                    placeholder="Skill slug (e.g. api-security-audit)"
+                    value={skillName}
+                    onChange={(e) => setSkillName(e.target.value)}
+                  />
+                  <StudioSelect
+                    ariaLabel="Skill Scope"
+                    value={skillScope}
+                    onChange={(v) => setSkillScope(v as 'global' | 'workspace')}
+                    options={[
+                      { value: 'global', label: 'Global (~/.agents)' },
+                      { value: 'workspace', label: 'Workspace (.gemini)' },
+                    ]}
+                  />
                 </div>
-              ))
+                <input
+                  className="studio-input"
+                  placeholder="Short description of when agents should trigger this skill"
+                  value={skillDesc}
+                  onChange={(e) => setSkillDesc(e.target.value)}
+                />
+                <textarea
+                  rows={5}
+                  className="studio-input"
+                  placeholder="# Skill Instructions&#10;Write clear step-by-step commands, checklists, and guardrails..."
+                  value={skillInstructions}
+                  onChange={(e) => setSkillInstructions(e.target.value)}
+                />
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                  <button type="button" className="pill-btn" onClick={() => setShowAddSkill(false)}>
+                    Cancel
+                  </button>
+                  <button type="submit" className="pill-btn primary">
+                    Install SKILL.md
+                  </button>
+                </div>
+              </form>
             )}
+
+            <div className="panel-card" style={{ display: 'grid', gap: 8 }}>
+              <h3 style={{ margin: 0 }}>Installed SKILL.md Catalog ({skills.length})</h3>
+              {skills.length === 0 ? (
+                <div style={{ color: 'var(--text-muted)' }}>
+                  No <code>SKILL.md</code> found yet. Install a starter skill or create a custom one above.
+                </div>
+              ) : (
+                skills.map((s) => (
+                  <div
+                    key={s.id}
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: 10,
+                      padding: '8px 0',
+                      borderBottom: '1px solid var(--border)',
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <strong>{s.name}</strong>
+                        <span className="badge">{s.source_scope}</span>
+                        {s.active_winner ? (
+                          <span className="badge ok">Active</span>
+                        ) : (
+                          <span className="badge warn">Shadowed</span>
+                        )}
+                      </div>
+                      <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 3 }}>{s.description}</div>
+                    </div>
+                    <button
+                      type="button"
+                      className="pill-btn"
+                      title="Delete skill file"
+                      onClick={() => void handleDeleteSkill(s.source_path, s.name)}
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
           </div>
         )}
 
         {tab === 'mcp' && (
           <div style={{ display: 'grid', gap: 12 }}>
-            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-              <button type="button" className="pill-btn primary" onClick={() => setShowAddMcp(!showAddMcp)}>
-                <Plus size={14} /> Add MCP Server
-              </button>
-            </div>
+            {presets.length > 0 && (
+              <div className="panel-card" style={{ display: 'grid', gap: 10 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                  <strong>1-Click Connector Presets</strong>
+                  <button type="button" className="pill-btn primary" onClick={() => setShowAddMcp(!showAddMcp)}>
+                    <Plus size={14} /> Add Custom Connector
+                  </button>
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 8 }}>
+                  {presets.map((p) => (
+                    <div key={p.id} className="preset-card">
+                      <div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <strong>{p.name}</strong>
+                          <span className="badge">{p.transport}</span>
+                        </div>
+                        <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 3 }}>{p.description}</div>
+                      </div>
+                      <button type="button" className="pill-btn" onClick={() => void installPresetConnector(p)}>
+                        <Plus size={12} /> Install
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {showAddMcp && (
               <form className="panel-card" onSubmit={addMcpServer} style={{ display: 'grid', gap: 10 }}>
-                <strong>New MCP Server (stdio / Streamable HTTP)</strong>
+                <strong>New MCP Connector (stdio / Streamable HTTP)</strong>
                 <div className="grid-2">
                   <input
                     className="studio-input"
@@ -189,7 +495,7 @@ export const ExtensionsView: React.FC<{
               <h3 style={{ margin: 0 }}>Connected MCP Servers ({mcpServers.length})</h3>
               {mcpServers.length === 0 ? (
                 <div style={{ color: 'var(--text-muted)' }}>
-                  No MCP servers configured yet (supports stdio and Streamable HTTP).
+                  No MCP connectors installed yet. Click Install on any preset above or add a custom connector.
                 </div>
               ) : (
                 mcpServers.map((m) => (
@@ -201,15 +507,143 @@ export const ExtensionsView: React.FC<{
                       alignItems: 'center',
                       padding: '8px 0',
                       borderBottom: '1px solid var(--border)',
+                      gap: 10,
                     }}
                   >
-                    <div>
+                    <div style={{ minWidth: 0 }}>
                       <strong>{m.name}</strong> <span className="badge">{m.transport}</span>
                       <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>
                         <code>{m.command_or_url}</code>
                       </div>
                     </div>
-                    <span className={`badge ${m.enabled ? 'ok' : 'warn'}`}>{m.enabled ? 'Enabled' : 'Disabled'}</span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <button
+                        type="button"
+                        className="pill-btn"
+                        onClick={() => void handleToggleMcp(m.id, !m.enabled)}
+                      >
+                        <span className={`badge ${m.enabled ? 'ok' : 'warn'}`}>{m.enabled ? 'Enabled' : 'Disabled'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="pill-btn"
+                        title="Delete connector"
+                        onClick={() => void handleDeleteMcp(m.id, m.name)}
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        )}
+
+        {tab === 'free_apis' && (
+          <div style={{ display: 'grid', gap: 12 }}>
+            <div className="panel-card" style={{ display: 'grid', gap: 10 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                <div>
+                  <strong>Keyless Public REST APIs ({apiMatchedTotal} / {apiCatalogTotal})</strong>
+                  <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>
+                    Available to all bots via <code>free_api_search</code> and <code>free_api_request</code> with zero API keys.
+                  </div>
+                </div>
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 220px auto', gap: 8, alignItems: 'center' }}>
+                <input
+                  className="studio-input"
+                  data-testid="free-apis-search-input"
+                  placeholder="Search weather, crypto, github, anime, countries, nasa..."
+                  value={apiQuery}
+                  onChange={(e) => {
+                    const nextQ = e.target.value;
+                    setApiQuery(nextQ);
+                    void loadFreeApis(nextQ, apiCategory);
+                  }}
+                />
+                <StudioSelect
+                  ariaLabel="Free API Category"
+                  value={apiCategory}
+                  onChange={(nextCat) => {
+                    setApiCategory(nextCat);
+                    void loadFreeApis(apiQuery, nextCat);
+                  }}
+                  options={[
+                    { value: 'All', label: `All Categories (${apiCatalogTotal || 1151})` },
+                    ...apiCategories.map((c) => ({ value: c.name, label: `${c.name} (${c.count})` })),
+                  ]}
+                />
+                <button type="button" className="pill-btn" onClick={() => void loadFreeApis(apiQuery, apiCategory)}>
+                  <Search size={13} /> Search
+                </button>
+              </div>
+            </div>
+
+            {apiTestResult && (
+              <div className="panel-card" style={{ display: 'grid', gap: 6 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                  <strong>
+                    HTTP {apiTestResult.status} &middot; {apiTestResult.ok ? 'OK' : 'Error'} &middot; {apiTestResult.url}
+                  </strong>
+                  <button type="button" className="pill-btn" onClick={() => setApiTestResult(null)}>
+                    Close
+                  </button>
+                </div>
+                <pre className="diff-view" style={{ maxHeight: 220, overflow: 'auto' }}>
+                  {apiTestResult.raw_preview}
+                </pre>
+              </div>
+            )}
+
+            <div className="panel-card" style={{ display: 'grid', gap: 8 }}>
+              {freeApis.length === 0 ? (
+                <div style={{ color: 'var(--text-muted)' }}>No matching free public APIs found.</div>
+              ) : (
+                freeApis.map((entry, idx) => (
+                  <div
+                    key={`${entry.id}:${entry.url}:${idx}`}
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: 10,
+                      padding: '8px 0',
+                      borderBottom: '1px solid var(--border)',
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <strong>{entry.name}</strong>
+                        <span className="badge">{entry.category}</span>
+                        <span className="badge">CORS: {entry.cors}</span>
+                      </div>
+                      <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>{entry.description}</div>
+                      <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 2 }}>
+                        <code>{entry.url}</code>
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                      <button
+                        type="button"
+                        className="pill-btn"
+                        disabled={testingUrl === entry.url}
+                        onClick={() => void handleTestApi(entry)}
+                      >
+                        <Globe size={12} /> {testingUrl === entry.url ? 'Testing...' : 'Test GET'}
+                      </button>
+                      <a
+                        href={entry.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="pill-btn"
+                        title="Open endpoint URL"
+                      >
+                        <ExternalLink size={12} />
+                      </a>
+                    </div>
                   </div>
                 ))
               )}

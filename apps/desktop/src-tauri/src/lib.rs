@@ -1,6 +1,11 @@
 use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::{Manager, RunEvent};
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    Emitter, Manager, PhysicalPosition, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+};
 use tauri_plugin_shell::process::CommandChild;
 use tauri_plugin_shell::ShellExt;
 
@@ -8,6 +13,7 @@ struct RuntimeConnection {
     base_url: String,
     token: String,
     child: Mutex<Option<CommandChild>>,
+    quitting: AtomicBool,
 }
 
 #[tauri::command]
@@ -17,6 +23,57 @@ fn get_runtime_connection(state: tauri::State<'_, Arc<RuntimeConnection>>) -> se
         "token": state.token,
         "mode": "tauri_sidecar"
     })
+}
+
+#[tauri::command]
+fn open_main_window(app: tauri::AppHandle, conversation_id: Option<String>) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+        if let Some(cid) = conversation_id {
+            let _ = win.emit("pet-open-conversation", serde_json::json!({ "conversation_id": cid }));
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_pet_visible(app: tauri::AppHandle, visible: bool) -> Result<bool, String> {
+    if let Some(pet) = app.get_webview_window("pet") {
+        if visible {
+            let _ = pet.show();
+        } else {
+            let _ = pet.hide();
+        }
+        return Ok(visible);
+    }
+    Ok(false)
+}
+
+#[tauri::command]
+fn is_pet_visible(app: tauri::AppHandle) -> bool {
+    app.get_webview_window("pet")
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+fn quit_app(app: tauri::AppHandle, state: tauri::State<'_, Arc<RuntimeConnection>>) {
+    state.quitting.store(true, Ordering::SeqCst);
+    if let Some(child) = state.child.lock().unwrap().take() {
+        let _ = child.kill();
+    }
+    app.exit(0);
+}
+
+#[tauri::command]
+fn restart_app(app: tauri::AppHandle, state: tauri::State<'_, Arc<RuntimeConnection>>) {
+    state.quitting.store(true, Ordering::SeqCst);
+    if let Some(child) = state.child.lock().unwrap().take() {
+        let _ = child.kill();
+    }
+    app.restart();
 }
 
 fn pick_free_port() -> u16 {
@@ -35,15 +92,25 @@ pub fn run() {
         base_url: base_url.clone(),
         token: token.clone(),
         child: Mutex::new(None),
+        quitting: AtomicBool::new(false),
     });
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(conn_state.clone())
-        .invoke_handler(tauri::generate_handler![get_runtime_connection])
+        .invoke_handler(tauri::generate_handler![
+            get_runtime_connection,
+            open_main_window,
+            set_pet_visible,
+            is_pet_visible,
+            quit_app,
+            restart_app,
+        ])
         .setup(move |app| {
-            // Spawn the bundled Rust runtime sidecar in release/packaged mode (or fall back in dev if started separately)
+            let handle = app.handle();
+
+            // 1. Spawn the bundled Rust runtime sidecar
             if let Ok(sidecar) = app.shell().sidecar("gemini-bots-runtime") {
                 let data_dir = app
                     .path()
@@ -59,16 +126,126 @@ pub fn run() {
                     *conn_state.child.lock().unwrap() = Some(child);
                 }
             }
+
+            // 2. Create floating transparent frameless always-on-top Desktop Pet Companion window
+            let pet_w = 260.0f64;
+            let pet_h = 240.0f64;
+            if let Ok(pet) = WebviewWindowBuilder::new(
+                handle,
+                "pet",
+                WebviewUrl::App("index.html?window=pet".into()),
+            )
+            .title("Gemini Pet")
+            .inner_size(pet_w, pet_h)
+            .decorations(false)
+            .transparent(true)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(false)
+            .visible(false)
+            .build()
+            {
+                if let Ok(Some(mon)) = app.primary_monitor() {
+                    let sf = mon.scale_factor();
+                    let sz = mon.size();
+                    let px = (sz.width as f64 - (pet_w + 26.0) * sf).max(40.0) as i32;
+                    let py = (sz.height as f64 - (pet_h + 72.0) * sf).max(40.0) as i32;
+                    let _ = pet.set_position(PhysicalPosition::new(px, py));
+                }
+            }
+
+            // 3. System Tray so closing the Studio keeps the Pet companion running cleanly on desktop
+            let show_item = MenuItem::with_id(handle, "show_studio", "Open Gemini Bots Studio", true, None::<&str>)?;
+            let toggle_pet_item = MenuItem::with_id(handle, "toggle_pet", "Toggle Desktop Pet", true, None::<&str>)?;
+            let restart_item = MenuItem::with_id(handle, "restart_studio", "Restart Studio", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(handle, "quit_studio", "Quit Gemini Bots", true, None::<&str>)?;
+            let tray_menu = Menu::with_items(handle, &[&show_item, &toggle_pet_item, &restart_item, &quit_item])?;
+
+            if let Some(icon) = app.default_window_icon().cloned() {
+                let state_for_menu = conn_state.clone();
+                let state_for_tray = conn_state.clone();
+                let _ = TrayIconBuilder::new()
+                    .icon(icon)
+                    .tooltip("Gemini Bots Studio")
+                    .menu(&tray_menu)
+                    .show_menu_on_left_click(false)
+                    .on_tray_icon_event(move |tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            if let Some(win) = tray.app_handle().get_webview_window("main") {
+                                let _ = win.unminimize();
+                                let _ = win.show();
+                                let _ = win.set_focus();
+                            }
+                        }
+                        let _ = &state_for_tray;
+                    })
+                    .on_menu_event(move |app_h, event| match event.id().as_ref() {
+                        "show_studio" => {
+                            if let Some(win) = app_h.get_webview_window("main") {
+                                let _ = win.unminimize();
+                                let _ = win.show();
+                                let _ = win.set_focus();
+                            }
+                        }
+                        "toggle_pet" => {
+                            if let Some(pet) = app_h.get_webview_window("pet") {
+                                if pet.is_visible().unwrap_or(false) {
+                                    let _ = pet.hide();
+                                } else {
+                                    let _ = pet.show();
+                                }
+                            }
+                        }
+                        "restart_studio" => {
+                            state_for_menu.quitting.store(true, Ordering::SeqCst);
+                            if let Some(child) = state_for_menu.child.lock().unwrap().take() {
+                                let _ = child.kill();
+                            }
+                            app_h.restart();
+                        }
+                        "quit_studio" => {
+                            state_for_menu.quitting.store(true, Ordering::SeqCst);
+                            if let Some(child) = state_for_menu.child.lock().unwrap().take() {
+                                let _ = child.kill();
+                            }
+                            app_h.exit(0);
+                        }
+                        _ => {}
+                    })
+                    .build(app);
+            }
+
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    let state = window.state::<Arc<RuntimeConnection>>();
+                    if !state.quitting.load(Ordering::SeqCst) {
+                        api.prevent_close();
+                        let _ = window.hide();
+                        if let Some(pet) = window.app_handle().get_webview_window("pet") {
+                            let _ = pet.show();
+                        }
+                    }
+                }
+            }
+        })
         .build(tauri::generate_context!())
-        .expect("Gemini Bots oynasini ishga tushirishda xato");
+        .expect("Failed to launch Gemini Bots Studio window");
 
     let exit_state = app.state::<Arc<RuntimeConnection>>().inner().clone();
     app.run(move |_app_handle, event| {
         if let RunEvent::ExitRequested { .. } | RunEvent::Exit = event {
-            if let Some(child) = exit_state.child.lock().unwrap().take() {
-                let _ = child.kill();
+            if exit_state.quitting.load(Ordering::SeqCst) {
+                if let Some(child) = exit_state.child.lock().unwrap().take() {
+                    let _ = child.kill();
+                }
             }
         }
     });

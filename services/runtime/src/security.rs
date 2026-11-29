@@ -141,14 +141,14 @@ pub fn redact_sensitive_text(input: &str, known_secrets: &[String]) -> String {
 /// blocking junction/symlink/UNC/cross-drive escapes even if the target file does not exist yet.
 pub fn resolve_within_workspace(workspace_root: &Path, requested: &str) -> Result<PathBuf> {
     if requested.trim().is_empty() {
-        return Err(anyhow!("Bo'sh fayl yo'li taqiqlangan"));
+        return Err(anyhow!("Empty file path is not permitted"));
     }
     if requested.starts_with(r"\\") || requested.starts_with("//") {
-        return Err(anyhow!("UNC tarmoq yo'llariga ruxsat berilmaydi"));
+        return Err(anyhow!("UNC network paths are not permitted"));
     }
 
     let canonical_root = dunce_canonicalize(workspace_root)
-        .with_context(|| format!("Workspace ildizi topilmadi: {}", workspace_root.display()))?;
+        .with_context(|| format!("Workspace root not found: {}", workspace_root.display()))?;
 
     let req_path = Path::new(requested);
     let candidate = if req_path.is_absolute() {
@@ -163,32 +163,32 @@ pub fn resolve_within_workspace(workspace_root: &Path, requested: &str) -> Resul
     while !existing.exists() {
         let name = existing
             .file_name()
-            .ok_or_else(|| anyhow!("Yo'l workspace chegarasidan tashqarida"))?
+            .ok_or_else(|| anyhow!("Path is outside workspace boundaries"))?
             .to_string_lossy()
             .to_string();
         if name == ".." || name == "." {
-            return Err(anyhow!("Nisbiy traversal segmenti taqiqlangan"));
+            return Err(anyhow!("Relative traversal segment is not permitted"));
         }
         missing_tail.push(name);
         existing = existing
             .parent()
-            .ok_or_else(|| anyhow!("Yo'l workspace chegarasidan tashqarida"))?
+            .ok_or_else(|| anyhow!("Path is outside workspace boundaries"))?
             .to_path_buf();
     }
 
     let canonical_existing = dunce_canonicalize(&existing)
-        .with_context(|| format!("Yo'l tekshiruvida xato: {}", existing.display()))?;
+        .with_context(|| format!("Path canonicalization failed: {}", existing.display()))?;
     let mut resolved = canonical_existing;
     for seg in missing_tail.into_iter().rev() {
         if seg == ".." || seg == "." || seg.contains('\0') {
-            return Err(anyhow!("Yaroqsiz yo'l segmenti"));
+            return Err(anyhow!("Invalid path segment"));
         }
         resolved.push(seg);
     }
 
     if !is_path_inside_root(&canonical_root, &resolved) {
         return Err(anyhow!(
-            "Xavfsizlik chegarasi: '{}' tanlangan workspace ('{}') tashqarisida",
+            "Security boundary: '{}' is outside the selected workspace ('{}')",
             resolved.display(),
             canonical_root.display()
         ));
