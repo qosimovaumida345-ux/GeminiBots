@@ -356,6 +356,92 @@ pub fn prepare_block_edit(
     prepare_patch(workspace_root, requested_path, &new_content)
 }
 
+/// Surgical 1-based inclusive line-range edit (`start_line..=end_line` replaced by `replacement`).
+pub fn prepare_line_range_edit(
+    workspace_root: &Path,
+    requested_path: &str,
+    start_line: usize,
+    end_line: usize,
+    replacement: &str,
+) -> Result<PatchProposal> {
+    if start_line == 0 || end_line < start_line {
+        return Err(anyhow!(
+            "Noto'g'ri qator oralig'i: start_line={start_line}, end_line={end_line}"
+        ));
+    }
+    let abs = resolve_within_workspace(workspace_root, requested_path)?;
+    if !abs.exists() {
+        return Err(anyhow!("Fayl topilmadi: {requested_path}"));
+    }
+    let original = decode_lossy_utf8_or_cp1251(&std::fs::read(&abs)?);
+    let had_trailing_nl = original.ends_with('\n');
+    let mut lines: Vec<String> = original.lines().map(String::from).collect();
+    if lines.is_empty() && start_line == 1 {
+        lines.push(String::new());
+    }
+    if start_line > lines.len() {
+        return Err(anyhow!(
+            "Faylda faqat {} qator bor; {start_line}-qator mavjud emas",
+            lines.len()
+        ));
+    }
+    let clamped_end = end_line.min(lines.len());
+    let repl_norm = replacement.replace("\r\n", "\n");
+    let repl_lines: Vec<String> = if repl_norm.is_empty() {
+        Vec::new()
+    } else {
+        repl_norm.trim_end_matches('\n').split('\n').map(String::from).collect()
+    };
+    lines.splice((start_line - 1)..clamped_end, repl_lines);
+    let mut new_content = lines.join("\n");
+    if had_trailing_nl && !new_content.ends_with('\n') && !new_content.is_empty() {
+        new_content.push('\n');
+    }
+    prepare_patch(workspace_root, requested_path, &new_content)
+}
+
+pub fn read_workspace_file_full(
+    workspace_root: &Path,
+    requested_path: &str,
+) -> Result<(String, usize, u64)> {
+    let abs = resolve_within_workspace(workspace_root, requested_path)?;
+    if !abs.exists() || !abs.is_file() {
+        return Err(anyhow!("Fayl topilmadi: {requested_path}"));
+    }
+    let meta = std::fs::metadata(&abs)?;
+    if meta.len() > 2 * 1024 * 1024 {
+        return Err(anyhow!("Fayl 2 MB dan katta; read_file_range dan foydalaning"));
+    }
+    let bytes = std::fs::read(&abs)?;
+    if bytes.contains(&0) {
+        return Err(anyhow!("Binar faylni kod muharririda ochib bo'lmaydi"));
+    }
+    let text = decode_lossy_utf8_or_cp1251(&bytes);
+    let line_count = text.lines().count().max(1);
+    Ok((text, line_count, meta.len()))
+}
+
+pub fn delete_workspace_file(workspace_root: &Path, requested_path: &str) -> Result<String> {
+    let abs = resolve_within_workspace(workspace_root, requested_path)?;
+    let can_root = crate::security::dunce_canonicalize(workspace_root)?;
+    if abs == can_root {
+        return Err(anyhow!("Workspace ildiz papkasini o'chirib bo'lmaydi"));
+    }
+    if !abs.exists() {
+        return Err(anyhow!("O'chiriladigan fayl topilmadi: {requested_path}"));
+    }
+    if !abs.is_file() {
+        return Err(anyhow!("Faqat fayl o'chirilishi mumkin: {requested_path}"));
+    }
+    std::fs::remove_file(&abs)?;
+    let rel = abs
+        .strip_prefix(&can_root)
+        .unwrap_or(&abs)
+        .to_string_lossy()
+        .replace('\\', "/");
+    Ok(rel)
+}
+
 /// Deterministic Pre-Tool Safety Hook (blocks catastrophic commands & hardcoded secret writes).
 pub fn check_pre_tool_hooks(tool_name: &str, args: &serde_json::Value) -> Result<()> {
     if tool_name == "terminal_exec" {
@@ -393,7 +479,7 @@ pub fn check_pre_tool_hooks(tool_name: &str, args: &serde_json::Value) -> Result
             ));
         }
     }
-    if matches!(tool_name, "apply_patch" | "edit_file_block") {
+    if matches!(tool_name, "apply_patch" | "edit_file_block" | "edit_file_lines") {
         let text = args
             .get("new_content")
             .or_else(|| args.get("replacement"))
@@ -766,6 +852,19 @@ mod tests {
         let final_txt = std::fs::read_to_string(ws.join("sample.ts")).unwrap();
         assert!(final_txt.contains("line2_buggy"));
         assert!(final_txt.contains("user_added_later"));
+    }
+
+    #[test]
+    fn line_range_edit_updates_exact_lines_and_produces_diff() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path();
+        std::fs::write(ws.join("calc.js"), "line1\nconst bug = 1;\nconst bad = 2;\nline4\n").unwrap();
+        let prop = prepare_line_range_edit(ws, "calc.js", 2, 3, "const fixed = 42;").unwrap();
+        assert_eq!(prop.removed_lines, 2);
+        assert_eq!(prop.added_lines, 1);
+        assert!(prop.unified_diff.contains("-const bug = 1;"));
+        assert!(prop.unified_diff.contains("+const fixed = 42;"));
+        assert_eq!(prop.proposed_content, "line1\nconst fixed = 42;\nline4\n");
     }
 
     #[tokio::test]

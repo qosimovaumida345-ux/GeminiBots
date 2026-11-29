@@ -575,7 +575,7 @@ pub async fn chat_completion(
     tools: &[ToolDefinition],
     max_tokens: u64,
 ) -> Result<CompletionResult> {
-    chat_completion_stream(db, provider_id, model_id, messages, tools, max_tokens, |_| {}).await
+    chat_completion_stream(db, provider_id, model_id, messages, tools, max_tokens, None, |_| {}).await
 }
 
 pub async fn chat_completion_stream<F>(
@@ -585,6 +585,7 @@ pub async fn chat_completion_stream<F>(
     messages: &[ChatMessagePayload],
     tools: &[ToolDefinition],
     max_tokens: u64,
+    temperature: Option<f32>,
     mut on_delta: F,
 ) -> Result<CompletionResult>
 where
@@ -632,6 +633,9 @@ where
                 "messages": anth_msgs,
                 "stream": true,
             });
+            if let Some(temp) = temperature {
+                body["temperature"] = json!(temp);
+            }
             if !system_parts.is_empty() {
                 body["system"] = json!(system_parts.join("\n\n"));
             }
@@ -827,9 +831,13 @@ where
                     }));
                 }
             }
+            let mut gen_cfg = json!({ "maxOutputTokens": max_tokens });
+            if let Some(temp) = temperature {
+                gen_cfg["temperature"] = json!(temp);
+            }
             let mut body = json!({
                 "contents": contents,
-                "generationConfig": { "maxOutputTokens": max_tokens }
+                "generationConfig": gen_cfg
             });
             if !system_text.trim().is_empty() {
                 body["systemInstruction"] = json!({ "parts": [{ "text": system_text.trim() }] });
@@ -1001,6 +1009,9 @@ where
                 "max_tokens": max_tokens,
                 "stream": true,
             });
+            if let Some(temp) = temperature {
+                body["temperature"] = json!(temp);
+            }
             if !tools.is_empty() {
                 body["tools"] = json!(tools
                     .iter()

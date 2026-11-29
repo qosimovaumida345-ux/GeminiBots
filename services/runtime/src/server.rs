@@ -15,8 +15,12 @@ use crate::providers::{
 };
 use crate::scheduler::{create_local_schedule, list_local_schedules};
 use crate::search::search_and_verify;
-use crate::security::redact_sensitive_text;
-use crate::tools::{build_folder_tree, detect_workspace_tasks, prepare_patch, apply_patch, revert_patch_preserving_user_edits, run_terminal_command, TerminalRunSpec};
+use crate::security::{redact_sensitive_text, resolve_within_workspace, sha256_bytes};
+use crate::tools::{
+    apply_patch, build_folder_tree, delete_workspace_file, detect_workspace_tasks, prepare_patch,
+    read_workspace_file_full, revert_patch_preserving_user_edits, run_terminal_command,
+    TerminalRunSpec,
+};
 use axum::{
     extract::{Path as AxPath, Query, State},
     http::{HeaderMap, StatusCode},
@@ -88,6 +92,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/workspaces", get(list_workspaces).post(select_workspace))
         .route("/api/workspaces/tree", post(workspace_tree))
         .route("/api/workspaces/tasks", post(workspace_tasks))
+        .route("/api/workspaces/file/read", post(api_workspace_file_read))
+        .route("/api/workspaces/file/write", post(api_workspace_file_write))
+        .route("/api/workspaces/file/delete", post(api_workspace_file_delete))
         .route("/api/providers", get(get_providers).post(create_custom_provider))
         .route("/api/providers/:id/key", post(set_provider_key))
         .route("/api/providers/:id/test", post(probe_provider))
@@ -124,7 +131,7 @@ pub fn build_router(state: AppState) -> Router {
 }
 
 async fn healthz() -> Json<Value> {
-    Json(json!({ "ok": true, "service": "gemini-bots-runtime", "version": "0.3.0" }))
+    Json(json!({ "ok": true, "service": "gemini-bots-runtime", "version": "0.4.0" }))
 }
 
 async fn readyz(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
@@ -641,6 +648,8 @@ struct ApiStartRunBody {
     #[serde(default)]
     attachments: Vec<AttachmentInput>,
     async_mode: Option<bool>,
+    temperature: Option<f32>,
+    max_tokens: Option<u32>,
 }
 
 async fn start_run(
@@ -664,6 +673,8 @@ async fn start_run(
         scope_nonce: nonce,
         explicit_external_grant: None,
         attachments: body.attachments,
+        temperature: body.temperature,
+        max_tokens: body.max_tokens,
     };
 
     if body.async_mode.unwrap_or(false) {
@@ -1371,4 +1382,67 @@ async fn api_google_auth_logout(
     check_auth(&state, &headers)?;
     let status = state.google_auth.logout(&state.db).map_err(err_resp)?;
     Ok(Json(json!({ "auth": status })))
+}
+
+#[derive(Deserialize)]
+struct WorkspaceFileReadBody {
+    workspace_root: String,
+    path: String,
+}
+
+async fn api_workspace_file_read(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<WorkspaceFileReadBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let (content, total_lines, size_bytes) =
+        read_workspace_file_full(Path::new(&body.workspace_root), &body.path).map_err(err_resp)?;
+    Ok(Json(json!({
+        "path": body.path,
+        "content": content,
+        "total_lines": total_lines,
+        "size_bytes": size_bytes,
+    })))
+}
+
+#[derive(Deserialize)]
+struct WorkspaceFileWriteBody {
+    workspace_root: String,
+    path: String,
+    content: String,
+}
+
+async fn api_workspace_file_write(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<WorkspaceFileWriteBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let ws = Path::new(&body.workspace_root);
+    let abs = resolve_within_workspace(ws, &body.path).map_err(err_resp)?;
+    if let Some(parent) = abs.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| err_resp(e.into()))?;
+    }
+    let tmp = abs.with_extension("tmp.geminibots");
+    std::fs::write(&tmp, body.content.as_bytes()).map_err(|e| err_resp(e.into()))?;
+    std::fs::rename(&tmp, &abs).map_err(|e| err_resp(e.into()))?;
+    let hash = sha256_bytes(body.content.as_bytes());
+    let total_lines = body.content.lines().count().max(1);
+    Ok(Json(json!({
+        "ok": true,
+        "path": body.path,
+        "sha256": hash,
+        "total_lines": total_lines,
+    })))
+}
+
+async fn api_workspace_file_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<WorkspaceFileReadBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let rel = delete_workspace_file(Path::new(&body.workspace_root), &body.path).map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "path": rel })))
 }

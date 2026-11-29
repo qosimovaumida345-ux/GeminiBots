@@ -4,6 +4,7 @@ import type { RuntimeApiClient } from '../lib/runtime';
 
 export interface GoogleAuthStatus {
   configured: boolean;
+  builtin?: boolean;
   client_id_masked: string | null;
   has_client_secret: boolean;
   signed_in: boolean;
@@ -26,7 +27,7 @@ interface Props {
 }
 
 const GoogleMark: React.FC = () => (
-  <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
+  <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
     <path
       fill="#4285F4"
       d="M23.49 12.27c0-.79-.07-1.54-.19-2.27H12v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58v3h3.86c2.26-2.09 3.56-5.17 3.56-8.82z"
@@ -78,7 +79,7 @@ export const GoogleAuthModal: React.FC<Props> = ({
     return () => window.clearInterval(timer);
   }, [client, status?.pending, onStatusChange]);
 
-  const handleSaveConfig = async (e: React.FormEvent) => {
+  const handleSaveCustomConfig = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!clientId.trim()) return;
     setBusy(true);
@@ -93,7 +94,7 @@ export const GoogleAuthModal: React.FC<Props> = ({
       });
       onStatusChange(res.auth);
       setClientSecret('');
-      setMessage('Desktop OAuth kalitlari Windows DPAPI bilan lokal shifrlab saqlandi.');
+      setMessage('Maxsus Desktop OAuth kalitlari saqlandi.');
     } catch (err: any) {
       setMessage(err.message);
     } finally {
@@ -101,28 +102,17 @@ export const GoogleAuthModal: React.FC<Props> = ({
     }
   };
 
-  const handleStartLogin = async () => {
+  const handleOneClickSignIn = async () => {
     setBusy(true);
     setMessage('');
     try {
-      if (clientId.trim()) {
-        const saved = await client.req<{ auth: GoogleAuthStatus }>('/api/auth/google/config', {
-          method: 'POST',
-          body: JSON.stringify({
-            client_id: clientId.trim(),
-            client_secret: clientSecret.trim() || undefined,
-          }),
-        });
-        onStatusChange(saved.auth);
-        setClientSecret('');
-      }
       const res = await client.req<{
         started: { auth_url: string; redirect_uri: string; state: string };
       }>('/api/auth/google/start', { method: 'POST', body: JSON.stringify({}) });
       setFallbackAuthUrl(res.started.auth_url);
       const st = await client.req<{ auth: GoogleAuthStatus }>('/api/auth/google/status');
       onStatusChange(st.auth);
-      setMessage('Brauzeringizda Google kirish oynasi ochildi. Tasdiqlangandan keyin bu oyna avtomatik yangilanadi.');
+      setMessage('Brauzeringizda Google kirish oynasi ochildi. Tasdiqlashdan so‘ng bu oyna avtomatik yangilanadi.');
     } catch (err: any) {
       setMessage(err.message);
     } finally {
@@ -146,35 +136,29 @@ export const GoogleAuthModal: React.FC<Props> = ({
   };
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Google Desktop OAuth kirish">
-      <div className="modal-dialog" style={{ display: 'grid', gap: 14 }}>
+    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Google bilan kirish">
+      <div className="modal-dialog" style={{ display: 'grid', gap: 16, maxWidth: 460 }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <GoogleMark />
-            <h3 style={{ margin: 0 }}>Google bilan kirish (Serversiz Desktop OAuth)</h3>
+            <h3 style={{ margin: 0 }}>Gemini Bots Akkaunti</h3>
           </div>
           <button type="button" className="pill-btn" aria-label="Yopish" onClick={onClose}>
             <X size={14} />
           </button>
         </div>
 
-        <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
-          <ShieldCheck size={14} style={{ verticalAlign: 'middle', marginRight: 6, color: 'var(--ok)' }} />
-          Hech qanday tashqi server kerak emas: OAuth 2.0 PKCE to‘g‘ridan-to‘g‘ri kompyuteringizdagi{' '}
-          <code>http://127.0.0.1</code> loopback portida ishlaydi va tokenlar Windows DPAPI bilan shifrlanadi.
-        </div>
-
         {status?.signed_in && status.user ? (
-          <div className="panel-card" style={{ display: 'grid', gap: 12 }}>
+          <div className="panel-card" style={{ display: 'grid', gap: 14 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
               {status.user.picture ? (
                 <img
                   src={status.user.picture}
                   alt={status.user.name}
-                  style={{ width: 42, height: 42, borderRadius: '50%' }}
+                  style={{ width: 44, height: 44, borderRadius: '50%' }}
                 />
               ) : (
-                <div className="avatar-fallback">
+                <div className="avatar-fallback" style={{ width: 44, height: 44, fontSize: 16 }}>
                   {status.user.name.slice(0, 1).toUpperCase()}
                 </div>
               )}
@@ -186,6 +170,10 @@ export const GoogleAuthModal: React.FC<Props> = ({
                 <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>{status.user.email}</div>
               </div>
             </div>
+            <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+              <ShieldCheck size={13} style={{ verticalAlign: 'middle', marginRight: 5, color: 'var(--ok)' }} />
+              Sessiya tokenlari kompyuteringizda Windows DPAPI bilan shifrlangan.
+            </div>
             <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
               <button type="button" className="pill-btn" onClick={handleLogout} disabled={busy}>
                 <LogOut size={14} /> Akkauntdan chiqish
@@ -193,61 +181,49 @@ export const GoogleAuthModal: React.FC<Props> = ({
             </div>
           </div>
         ) : (
-          <form onSubmit={handleSaveConfig} style={{ display: 'grid', gap: 12 }}>
-            <div className="panel-card" style={{ fontSize: 12.5, color: 'var(--text-muted)', display: 'grid', gap: 4 }}>
-              <strong style={{ color: 'var(--text)' }}>Google Cloud Console&apos;da 3 qadamli sozlash:</strong>
-              <div>1. Google Cloud Console &rarr; APIs &amp; Services &rarr; Credentials &rarr; Create OAuth client ID</div>
-              <div>2. Application type: <strong>Desktop app</strong> ni tanlang (Redirect URI kiritish shart emas!)</div>
-              <div>3. Olingan Client ID (va ixtiyoriy Client Secret) ni shu yerga kiriting:</div>
-            </div>
+          <div style={{ display: 'grid', gap: 14 }}>
+            <p style={{ margin: 0, fontSize: 13.5, color: 'var(--text-muted)' }}>
+              Bir bosishda Google akkauntingiz orqali tizimga kiring. Barcha kalit va tokenlar Windows DPAPI bilan himoyalanadi.
+            </p>
 
-            {status?.configured && (
-              <div style={{ fontSize: 12, color: 'var(--ok)' }}>
-                Saqlangan Client ID: <code>{status.client_id_masked}</code>
-                {status.has_client_secret ? ' | Client Secret: shifrlangan' : ''}
-              </div>
+            <button
+              type="button"
+              className="pill-btn primary"
+              data-testid="start-google-login-btn"
+              style={{ justifyContent: 'center', minHeight: 42, fontSize: 14, fontWeight: 500 }}
+              disabled={busy || !status?.configured}
+              onClick={handleOneClickSignIn}
+            >
+              <GoogleMark />
+              <span>{status?.pending ? 'Brauzerda tasdiqlanmoqda...' : 'Google bilan kirish'}</span>
+            </button>
+
+            {!status?.configured && (
+              <details style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
+                <summary style={{ cursor: 'pointer' }}>Ishlab chiquvchi build: custom Client ID ulash</summary>
+                <form onSubmit={handleSaveCustomConfig} style={{ display: 'grid', gap: 8, marginTop: 10 }}>
+                  <input
+                    data-testid="google-client-id-input"
+                    value={clientId}
+                    onChange={(e) => setClientId(e.target.value)}
+                    placeholder="Google Desktop Client ID"
+                    className="studio-input"
+                  />
+                  <input
+                    type="password"
+                    data-testid="google-client-secret-input"
+                    value={clientSecret}
+                    onChange={(e) => setClientSecret(e.target.value)}
+                    placeholder="Client Secret (ixtiyoriy)"
+                    className="studio-input"
+                  />
+                  <button type="submit" className="pill-btn" disabled={busy || !clientId.trim()}>
+                    Saqlash
+                  </button>
+                </form>
+              </details>
             )}
-
-            <label style={{ display: 'grid', gap: 4 }}>
-              <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>Google Desktop Client ID</span>
-              <input
-                data-testid="google-client-id-input"
-                value={clientId}
-                onChange={(e) => setClientId(e.target.value)}
-                placeholder="1234567890-xxxx.apps.googleusercontent.com"
-                className="studio-input"
-              />
-            </label>
-
-            <label style={{ display: 'grid', gap: 4 }}>
-              <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                Google Desktop Client Secret (ixtiyoriy, DPAPI shifrlanadi)
-              </span>
-              <input
-                type="password"
-                data-testid="google-client-secret-input"
-                value={clientSecret}
-                onChange={(e) => setClientSecret(e.target.value)}
-                placeholder="GOCSPX-..."
-                className="studio-input"
-              />
-            </label>
-
-            <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-              <button type="submit" className="pill-btn" disabled={busy || !clientId.trim()}>
-                Kalitlarni saqlash
-              </button>
-              <button
-                type="button"
-                className="pill-btn primary"
-                data-testid="start-google-login-btn"
-                disabled={busy || (!status?.configured && !clientId.trim())}
-                onClick={handleStartLogin}
-              >
-                <GoogleMark /> {status?.pending ? 'Brauzerda tasdiqlanmoqda...' : 'Google bilan kirish'}
-              </button>
-            </div>
-          </form>
+          </div>
         )}
 
         {(message || status?.last_error) && (
@@ -263,7 +239,7 @@ export const GoogleAuthModal: React.FC<Props> = ({
             rel="noreferrer"
             style={{ fontSize: 12, color: 'var(--accent-blue)', display: 'inline-flex', alignItems: 'center', gap: 4 }}
           >
-            <ExternalLink size={12} /> Agar brauzer ochilmagan bo‘lsa, shu havolani bosing
+            <ExternalLink size={12} /> Brauzer avtomatik ochilmasa, bu yerni bosing
           </a>
         )}
       </div>

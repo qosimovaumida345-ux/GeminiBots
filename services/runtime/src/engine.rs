@@ -14,9 +14,9 @@ use crate::providers::{chat_completion_stream, ChatMessagePayload, StreamDelta, 
 use crate::search::search_and_verify;
 use crate::security::{resolve_within_workspace, sha256_file};
 use crate::tools::{
-    apply_patch, build_folder_tree, check_pre_tool_hooks, git_inspect, glob_files, grep_text,
-    prepare_block_edit, prepare_patch, read_file_range, revert_patch_preserving_user_edits,
-    run_terminal_command, TerminalRunSpec,
+    apply_patch, build_folder_tree, check_pre_tool_hooks, delete_workspace_file, git_inspect,
+    glob_files, grep_text, prepare_block_edit, prepare_line_range_edit, prepare_patch,
+    read_file_range, revert_patch_preserving_user_edits, run_terminal_command, TerminalRunSpec,
 };
 use anyhow::{anyhow, Result};
 use chrono::Utc;
@@ -52,6 +52,10 @@ pub struct StartRunRequest {
     pub explicit_external_grant: Option<bool>,
     #[serde(default)]
     pub attachments: Vec<AttachmentInput>,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -439,6 +443,31 @@ impl RunManager {
                     }),
                 },
                 ToolDefinition {
+                    name: "edit_file_lines".into(),
+                    description: "Faylning aniq 1-indeksli qator oralig'ini (start_line..=end_line) yangi kod bilan almashtirish".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "start_line": { "type": "integer", "minimum": 1 },
+                            "end_line": { "type": "integer", "minimum": 1 },
+                            "replacement": { "type": "string" }
+                        },
+                        "required": ["path", "start_line", "end_line", "replacement"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "delete_file".into(),
+                    description: "Workspace ichidagi keraksiz faylni xavfsiz o'chirish".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" }
+                        },
+                        "required": ["path"]
+                    }),
+                },
+                ToolDefinition {
                     name: "apply_patch".into(),
                     description: "Yangi fayl yaratish yoki butun faylni diff preview bilan yangilash".into(),
                     parameters: json!({
@@ -530,7 +559,9 @@ impl RunManager {
             "folder_tree" | "glob_files" | "grep_text" | "read_file_range" | "git_inspect"
             | "web_search" | "load_skill" | "update_plan" | "memory_read" | "memory_save"
             | "delegate_subagents" => ToolActionClass::WorkspaceRead,
-            "apply_patch" | "edit_file_block" | "revert_patch" => ToolActionClass::WorkspacePatch,
+            "apply_patch" | "edit_file_block" | "edit_file_lines" | "revert_patch" | "delete_file" => {
+                ToolActionClass::WorkspacePatch
+            }
             "terminal_exec" => ToolActionClass::TerminalTestOrBuild,
             "browser_run" | "browser_step" => ToolActionClass::BrowserLocalTest,
             "mcp_call" => ToolActionClass::ExternalPaidOrRelease,
@@ -590,6 +621,20 @@ impl RunManager {
             if let Some(obj) = normalized_args.as_object_mut() {
                 obj.insert("new_content".into(), json!(prop.proposed_content));
             }
+        } else if tool_name == "edit_file_lines" {
+            let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("path kerak"))?;
+            let s = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+            let e = args.get("end_line").and_then(|v| v.as_u64()).unwrap_or(s as u64) as usize;
+            let repl = args.get("replacement").and_then(|v| v.as_str()).unwrap_or("");
+            let prop = prepare_line_range_edit(workspace_root, path, s, e, repl)?;
+            diff_preview = Some(prop.unified_diff.clone());
+            expected_base_sha = prop.base_sha256;
+            if let Some(obj) = normalized_args.as_object_mut() {
+                obj.insert("new_content".into(), json!(prop.proposed_content));
+            }
+        } else if tool_name == "delete_file" {
+            let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("path kerak"))?;
+            diff_preview = Some(format!("Fayl o'chiriladi: {path}"));
         }
 
         let cmd_preview = if tool_name == "terminal_exec" {
@@ -753,17 +798,32 @@ impl RunManager {
                     let s = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
                     let e = args.get("end_line").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
                     let (chunk, total, has_more) = read_file_range(workspace_root, path, s, e)?;
+                    let _ = self.emit_event(
+                        run_id,
+                        "file_opened",
+                        Some(bot_name),
+                        Some(tc_id),
+                        &format!("Fayl o'qildi: {path} ({s}-{e})"),
+                        None,
+                        json!({ "path": path, "start_line": s, "end_line": e, "total_lines": total }),
+                    );
                     (format!("Jami qator: {total}, davomi bormi: {has_more}\n{chunk}"), None, None)
                 }
-                "apply_patch" | "edit_file_block" => {
+                "apply_patch" | "edit_file_block" | "edit_file_lines" => {
                     let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("path kerak"))?;
                     let new_c = if let Some(nc) = args.get("new_content").and_then(|v| v.as_str()) {
                         nc.to_string()
+                    } else if tool_name == "edit_file_lines" {
+                        let s = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+                        let e = args.get("end_line").and_then(|v| v.as_u64()).unwrap_or(s as u64) as usize;
+                        let repl = args.get("replacement").and_then(|v| v.as_str()).unwrap_or("");
+                        prepare_line_range_edit(workspace_root, path, s, e, repl)?.proposed_content
                     } else {
                         let target = args.get("target").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("target kerak"))?;
                         let repl = args.get("replacement").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("replacement kerak"))?;
                         prepare_block_edit(workspace_root, path, target, repl)?.proposed_content
                     };
+                    let prop = prepare_patch(workspace_root, path, &new_c)?;
                     let expected_post_sha = crate::security::sha256_bytes(new_c.as_bytes());
                     let mut post_map = BTreeMap::new();
                     post_map.insert(path.to_string(), Some(expected_post_sha));
@@ -781,6 +841,24 @@ impl RunManager {
                         sha256_file(&p)?
                     };
                     let new_sha = apply_patch(workspace_root, path, base.as_deref(), &new_c)?;
+                    let _ = self.emit_event(
+                        run_id,
+                        "file_changed",
+                        Some(bot_name),
+                        Some(tc_id),
+                        &format!(
+                            "Kod yangilandi: {} (+{} / -{})",
+                            prop.relative_path, prop.added_lines, prop.removed_lines
+                        ),
+                        None,
+                        json!({
+                            "path": prop.relative_path,
+                            "unified_diff": prop.unified_diff,
+                            "added_lines": prop.added_lines,
+                            "removed_lines": prop.removed_lines,
+                            "content": new_c,
+                        }),
+                    );
                     (format!("Patch muvaffaqiyatli qo'llandi ({path}, sha256={new_sha})"), None, Some(post_map))
                 }
                 "revert_patch" => {
@@ -788,7 +866,32 @@ impl RunManager {
                     let before = args.get("agent_before").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("agent_before kerak"))?;
                     let after = args.get("agent_after").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("agent_after kerak"))?;
                     let sha = revert_patch_preserving_user_edits(workspace_root, path, before, after)?;
+                    if let Ok((restored, _, _)) = crate::tools::read_workspace_file_full(workspace_root, path) {
+                        let _ = self.emit_event(
+                            run_id,
+                            "file_changed",
+                            Some(bot_name),
+                            Some(tc_id),
+                            &format!("Patch bekor qilindi: {path}"),
+                            None,
+                            json!({ "path": path, "content": restored }),
+                        );
+                    }
                     (format!("Patch ehtiyotkor bekor qilindi ({path}, sha256={sha})"), None, None)
+                }
+                "delete_file" => {
+                    let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("path kerak"))?;
+                    let rel = delete_workspace_file(workspace_root, path)?;
+                    let _ = self.emit_event(
+                        run_id,
+                        "file_deleted",
+                        Some(bot_name),
+                        Some(tc_id),
+                        &format!("Fayl o'chirildi: {rel}"),
+                        None,
+                        json!({ "path": rel }),
+                    );
+                    (format!("Fayl o'chirildi: {rel}"), None, None)
                 }
                 "git_inspect" => {
                     let sub = args.get("subcommand").and_then(|v| v.as_str()).unwrap_or("status");
@@ -1357,7 +1460,8 @@ impl RunManager {
                 &req.model_id,
                 &msgs,
                 &tools,
-                4096,
+                req.max_tokens.unwrap_or(4096) as u64,
+                req.temperature,
                 |delta| match delta {
                     StreamDelta::Content(tok) => {
                         let _ = self.emit_event(

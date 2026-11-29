@@ -15,6 +15,8 @@ use url::Url;
 const DEFAULT_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const DEFAULT_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const DEFAULT_USERINFO_URL: &str = "https://openidconnect.googleapis.com/v1/userinfo";
+const BUILTIN_GOOGLE_CLIENT_ID: Option<&str> = option_env!("GEMINI_BOTS_GOOGLE_CLIENT_ID");
+const BUILTIN_GOOGLE_CLIENT_SECRET: Option<&str> = option_env!("GEMINI_BOTS_GOOGLE_CLIENT_SECRET");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GoogleUserProfile {
@@ -36,6 +38,7 @@ pub struct GoogleTokenBundle {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GoogleAuthStatus {
     pub configured: bool,
+    pub builtin: bool,
     pub client_id_masked: Option<String>,
     pub has_client_secret: bool,
     pub signed_in: bool,
@@ -91,8 +94,14 @@ impl GoogleAuthManager {
             (st.pending, st.last_error.clone())
         };
 
+        let env_builtin = std::env::var("GEMINI_BOTS_GOOGLE_CLIENT_ID")
+            .ok()
+            .is_some_and(|s| !s.trim().is_empty())
+            || BUILTIN_GOOGLE_CLIENT_ID.is_some_and(|s| !s.trim().is_empty());
+
         Ok(GoogleAuthStatus {
             configured: client_id.as_ref().is_some_and(|s| !s.trim().is_empty()),
+            builtin: env_builtin,
             client_id_masked: client_id.as_deref().map(mask_client_id),
             has_client_secret: client_secret.as_ref().is_some_and(|s| !s.trim().is_empty()),
             signed_in,
@@ -542,17 +551,30 @@ fn delete_global_setting(db: &Database, key: &str) -> Result<()> {
 }
 
 fn resolve_client_id(db: &Database) -> Result<Option<String>> {
+    if let Ok(val) = std::env::var("GEMINI_BOTS_GOOGLE_CLIENT_ID") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some(trimmed.to_string()));
+        }
+    }
     if let Some(val) = read_global_setting(db, "google_oauth_client_id")? {
         if !val.trim().is_empty() {
             return Ok(Some(val));
         }
     }
-    Ok(std::env::var("GEMINI_BOTS_GOOGLE_CLIENT_ID")
-        .ok()
-        .filter(|s| !s.trim().is_empty()))
+    Ok(BUILTIN_GOOGLE_CLIENT_ID
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string))
 }
 
 fn resolve_client_secret(db: &Database) -> Result<Option<String>> {
+    if let Ok(val) = std::env::var("GEMINI_BOTS_GOOGLE_CLIENT_SECRET") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some(trimmed.to_string()));
+        }
+    }
     if let Some(enc) = read_global_setting(db, "google_oauth_client_secret")? {
         if !enc.trim().is_empty() {
             if let Ok(plain) = DpapiSecretStore::unprotect(&enc) {
@@ -560,9 +582,10 @@ fn resolve_client_secret(db: &Database) -> Result<Option<String>> {
             }
         }
     }
-    Ok(std::env::var("GEMINI_BOTS_GOOGLE_CLIENT_SECRET")
-        .ok()
-        .filter(|s| !s.trim().is_empty()))
+    Ok(BUILTIN_GOOGLE_CLIENT_SECRET
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string))
 }
 
 #[cfg(test)]

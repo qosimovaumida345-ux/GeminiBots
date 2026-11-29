@@ -637,6 +637,11 @@ impl Database {
             "INSERT OR IGNORE INTO settings(scope, key, value, updated_at) VALUES ('global', 'theme', 'dark', ?1)",
             params![now],
         )?;
+        // Enforce permanent Obsidian Dark mode even for databases created in earlier versions
+        conn.execute(
+            "UPDATE settings SET value = 'dark', updated_at = ?1 WHERE scope = 'global' AND key = 'theme' AND value = 'light'",
+            params![now],
+        )?;
         conn.execute(
             "INSERT OR IGNORE INTO settings(scope, key, value, updated_at) VALUES ('global', 'reduced_motion', 'false', ?1)",
             params![now],

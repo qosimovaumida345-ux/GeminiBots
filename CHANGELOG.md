@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0] - 2026-11-29
+### Qo'shildi va Qayta Loyihalandi
+- **Ichki O'rnatilgan Bir-Bosishli Google Akkaunt (Zero-Setup OAuth 2.0 PKCE)**: Google Desktop OAuth ilovaning compile-time qismiga kiritildi; endi foydalanuvchidan Client ID yoki Secret so'ralmaydi — "Google bilan kirish" bir bosishda ishlaydi.
+- **Doimiy Gemini Obsidian Dark Rejimi**: Yorug' (Light) tema to'liq olib tashlandi; butun ilova, SQLite bazasi va UI komponentlar doimo chuqur `#141414` / `#191919` Obsidian Dark uslubida ochiladi.
+- **Jonli IDE Split Kod Paneli (`WorkspaceCodePanel`) va To'liq Qatorli Tahrirlash**: `edit_file_lines`, `delete_file` (jami 19 ta agent tool) hamda `file_opened` / `file_changed` / `file_deleted` SSE oqimi qo'shildi; agent yozgan yoki o'zgartirgan fayllar chat yonidagi sintaksis-yoritilgan kod va diff oynasida avtomatik ochiladi, qatorlarni belgilab AI ga yuborish va bevosita tahrirlash mumkin.
+- **Qayta Yig'ilgan Modellar Studiyasi (`ModelsStudioView`)**: Master-Detail provayder kartalari, qidiruv/filtrlar, har bir model uchun Temperature va Max Output Tokens sozlash hamda yuqori panel tezkor model almashtirgichi.
+
 ## [0.3.0] - 2026-11-29
 ### Qo'shildi va Qayta Yig'ildi
 - **Real Vaqtdagi 3D WebGL2 Botlar (`GeminiBot3D`) va Bot Studiyasi**: 12 ta 3D SDF shakl (`orb`, `squircle`, `pebble`, `capsule`, `gem`, `crystal`, `dome`, `cloud`, `clover`, `star`, `teardrop`, `shield`), 7 ta material (`Gemini Rainbow`, `Obsidian Prizma`, `Kobalt Shisha`, `Binafsha Nebula`, `Zumrad Kristall`, `Koral Quyosh`, `Pearl Keramika`), tabiiy ko'z pirpirashi, kursor kuzatish, 7 ta jonli kayfiyat (`idle`, `listening`, `thinking`, `working`, `happy`, `waiting`, `error`), interaktiv 360° aylantirish sahnasi va WebGL2 bo'lmagan GPUlar uchun 2D Canvas 3D-soyali zaxira rejimi.

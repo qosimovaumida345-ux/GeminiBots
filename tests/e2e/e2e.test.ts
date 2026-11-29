@@ -110,6 +110,11 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
     expect(diag.ok).toBe(true);
     expect(diag.json.secrets_redacted).toBe(true);
     expect(diag.json.diagnostics_json).not.toContain(fakeSecret);
+
+    const gStatus = await api('/api/auth/google/status');
+    expect(gStatus.ok).toBe(true);
+    expect(gStatus.json.auth).toBeDefined();
+    expect(JSON.stringify(gStatus.json)).not.toContain('GOCSPX-');
   });
 
   it('Scenario 3 + End-to-End Checkout Bug: Before Fail -> Approval Rejected -> Approval Accepted -> Patch Applied -> Tests Pass + Isolated Browser Verification', async () => {
@@ -117,6 +122,24 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
     fs.cpSync(path.join(rootDir, 'fixtures', 'checkout-bug-demo'), tempWs, { recursive: true });
 
     await api('/api/workspaces', { method: 'POST', body: JSON.stringify({ root_path: tempWs }) });
+    const readFileRes = await api('/api/workspaces/file/read', {
+      method: 'POST',
+      body: JSON.stringify({ workspace_root: tempWs, path: 'src/payment.js' }),
+    });
+    expect(readFileRes.ok).toBe(true);
+    expect(readFileRes.json.content).toContain('forceSubmitFlag');
+
+    const writeHelperRes = await api('/api/workspaces/file/write', {
+      method: 'POST',
+      body: JSON.stringify({ workspace_root: tempWs, path: 'src/e2e_note.txt', content: 'ok_v040\n' }),
+    });
+    expect(writeHelperRes.ok).toBe(true);
+    const delHelperRes = await api('/api/workspaces/file/delete', {
+      method: 'POST',
+      body: JSON.stringify({ workspace_root: tempWs, path: 'src/e2e_note.txt' }),
+    });
+    expect(delHelperRes.ok).toBe(true);
+
     const conv = await api('/api/conversations', { method: 'POST', body: JSON.stringify({ title: 'Checkout fix' }) });
 
     // 1. Confirm test fails BEFORE fix

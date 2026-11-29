@@ -1,8 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CalendarClock,
+  ChevronDown,
+  Code2,
   Cpu,
   FolderOpen,
+  Gauge,
   MessageSquarePlus,
   PanelLeftClose,
   PanelLeftOpen,
@@ -12,7 +15,6 @@ import {
   Settings,
   SlidersHorizontal,
   Square,
-  Gauge,
 } from 'lucide-react';
 import {
   detectRuntimeConnection,
@@ -22,6 +24,7 @@ import {
   type ChatMessage,
   type ContextBreakdown,
   type ExecutionMode,
+  type FolderTreeNode,
   type ModelMetadata,
   type PermissionProfile,
   type ProviderConfig,
@@ -41,7 +44,9 @@ import {
 } from './components/GeminiBot3D';
 import { BotStudioView } from './components/BotStudioView';
 import { GoogleAuthModal, type GoogleAuthStatus } from './components/GoogleAuthModal';
-import { ExtensionsView, ModelsView, SchedulesView } from './components/SecondaryViews';
+import { ModelsStudioView, type ModelPreference } from './components/ModelsStudioView';
+import { WorkspaceCodePanel, type ChangedFileEntry } from './components/WorkspaceCodePanel';
+import { ExtensionsView, SchedulesView } from './components/SecondaryViews';
 import { SettingsView } from './components/SettingsView';
 
 type ActiveView = 'chat' | 'bots' | 'models' | 'extensions' | 'schedules' | 'settings';
@@ -50,20 +55,22 @@ const STARTER_PROMPTS = [
   'Loyiha arxitekturasini qisqa tushuntir',
   'Oxirgi xatoni top va unit test yoz',
   'Papka tuzilmasini ko‘rsat',
-  'Yangi komponent uchun reja tuz',
+  'Kodning kerakli qatorini o‘zgartir va tekshir',
 ];
 
 export function App() {
   const [client, setClient] = useState<RuntimeApiClient | null>(null);
   const [view, setView] = useState<ActiveView>('chat');
   const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [theme, setTheme] = useState<'light' | 'dark'>('dark');
   const [fontMode, setFontMode] = useState<'sans' | 'serif' | 'mono'>('sans');
   const [fontSize, setFontSize] = useState<string>('14px');
   const [reducedMotion, setReducedMotion] = useState(false);
 
   const [providers, setProviders] = useState<ProviderConfig[]>([]);
   const [models, setModels] = useState<ModelMetadata[]>([]);
+  const [modelPrefs, setModelPrefs] = useState<Record<string, ModelPreference>>({});
+  const [showModelPopover, setShowModelPopover] = useState(false);
+
   const [bots, setBots] = useState<BotProfile[]>([]);
   const [avatarMap, setAvatarMap] = useState<Record<string, BotAvatarConfig>>({});
   const [googleAuthStatus, setGoogleAuthStatus] = useState<GoogleAuthStatus | null>(null);
@@ -76,6 +83,12 @@ export function App() {
   const [attachments, setAttachments] = useState<{ name: string; size: number; content: string }[]>([]);
 
   const [workspaceRoot, setWorkspaceRoot] = useState<string | null>(null);
+  const [workspaceTree, setWorkspaceTree] = useState<FolderTreeNode | null>(null);
+  const [codePanelOpen, setCodePanelOpen] = useState(false);
+  const [activeCodeFile, setActiveCodeFile] = useState<string | null>(null);
+  const [changedFiles, setChangedFiles] = useState<Record<string, ChangedFileEntry>>({});
+  const [aiHighlightRange, setAiHighlightRange] = useState<{ start: number; end: number } | null>(null);
+
   const [selectedBotId, setSelectedBotId] = useState<string>('bot_koordinator');
   const [selectedProviderId, setSelectedProviderId] = useState<string>('openrouter');
   const [selectedModelId, setSelectedModelId] = useState<string>('google/gemini-2.5-flash');
@@ -108,6 +121,16 @@ export function App() {
   const setCurrentDraft = (val: string) =>
     setDraftByConv((prev) => ({ ...prev, [activeConvId]: val }));
 
+  const refreshWorkspaceTree = async (apiClient: RuntimeApiClient, wsRoot: string) => {
+    try {
+      const r = await apiClient.req<{ tree: FolderTreeNode }>('/api/workspaces/tree', {
+        method: 'POST',
+        body: JSON.stringify({ workspace_root: wsRoot, max_depth: 5 }),
+      });
+      setWorkspaceTree(r.tree);
+    } catch {}
+  };
+
   const bootStudio = async () => {
     const conn = await detectRuntimeConnection();
     for (let i = 0; i < 30; i++) {
@@ -139,22 +162,26 @@ export function App() {
     if (authRes?.auth) setGoogleAuthStatus(authRes.auth);
 
     const parsedAvatars: Record<string, BotAvatarConfig> = {};
+    const parsedModelPrefs: Record<string, ModelPreference> = {};
     for (const [k, entry] of Object.entries(setRes.settings || {})) {
       if (k.startsWith('bot_avatar:') && entry?.value) {
         try {
           parsedAvatars[k.slice('bot_avatar:'.length)] = JSON.parse(entry.value);
         } catch {}
+      } else if (k.startsWith('model_prefs:') && entry?.value) {
+        try {
+          parsedModelPrefs[k.slice('model_prefs:'.length)] = JSON.parse(entry.value);
+        } catch {}
       }
     }
     setAvatarMap(parsedAvatars);
+    setModelPrefs(parsedModelPrefs);
 
     const gSys = setRes.settings?.system_prompt?.value || '';
-    const th = (setRes.settings?.theme?.value as 'light' | 'dark') || 'dark';
     const fm = (setRes.settings?.font_mode?.value as 'sans' | 'serif' | 'mono') || 'sans';
     const fs = setRes.settings?.font_size?.value || '14px';
     const rm = setRes.settings?.reduced_motion?.value === 'true';
     setGlobalSystemPrompt(gSys);
-    setTheme(th);
     setFontMode(fm);
     setFontSize(fs);
     setReducedMotion(rm);
@@ -172,6 +199,7 @@ export function App() {
   };
 
   useEffect(() => {
+    document.documentElement.setAttribute('data-theme', 'dark');
     bootStudio().catch((e) => setRunStatusText(`Runtime ulanish xatosi: ${e.message}`));
     return () => {
       unsubSseRef.current?.();
@@ -180,11 +208,11 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    document.documentElement.setAttribute('data-theme', theme);
+    document.documentElement.setAttribute('data-theme', 'dark');
     document.documentElement.setAttribute('data-font', fontMode);
     document.documentElement.setAttribute('data-reduced-motion', String(reducedMotion));
     document.documentElement.style.setProperty('--prose-size', fontSize);
-  }, [theme, fontMode, fontSize, reducedMotion]);
+  }, [fontMode, fontSize, reducedMotion]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth' });
@@ -237,7 +265,7 @@ export function App() {
           system_prompt: `${globalSystemPrompt}\n${workspaceSystemPrompt}`,
           conversation_text: convText,
           skill_metadata_text: '',
-          tool_schemas_text: '17 agent tools',
+          tool_schemas_text: '19 agent tools',
           attachments_text: attText,
           tool_results_text: '',
         }),
@@ -255,6 +283,19 @@ export function App() {
         scope: 'global',
         key: `bot_avatar:${botId}`,
         value: JSON.stringify(next),
+      }),
+    });
+  };
+
+  const handleSaveModelPref = async (modelId: string, pref: ModelPreference) => {
+    setModelPrefs((prev) => ({ ...prev, [modelId]: pref }));
+    if (!client) return;
+    await client.req('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify({
+        scope: 'global',
+        key: `model_prefs:${modelId}`,
+        value: JSON.stringify(pref),
       }),
     });
   };
@@ -281,10 +322,15 @@ export function App() {
       body: JSON.stringify({ root_path: chosenPath }),
     });
     setWorkspaceRoot(res.root_path);
-    const wsSet = await client.req<{ settings: Record<string, { value: string }> }>(
-      `/api/settings?scope=${encodeURIComponent(`workspace:${res.root_path}`)}`,
-    );
+    const [wsSet] = await Promise.all([
+      client.req<{ settings: Record<string, { value: string }> }>(
+        `/api/settings?scope=${encodeURIComponent(`workspace:${res.root_path}`)}`,
+      ),
+      refreshWorkspaceTree(client, res.root_path),
+    ]);
     setWorkspaceSystemPrompt(wsSet.settings?.system_prompt?.value || '');
+    setCodePanelOpen(true);
+    setView('chat');
   };
 
   const handleAttachFile = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -333,6 +379,8 @@ export function App() {
     setRunStatusState('running');
     setRunStatusText('So‘rov yuborilmoqda...');
 
+    const pref = modelPrefs[selectedModelId];
+
     try {
       const res = await client.req<{ run_id: string; status: string }>('/api/runs', {
         method: 'POST',
@@ -347,6 +395,8 @@ export function App() {
           user_prompt: promptText,
           attachments: sentAtts,
           async_mode: true,
+          temperature: pref?.temperature ?? null,
+          max_tokens: pref?.max_tokens ?? null,
         }),
       });
 
@@ -373,9 +423,39 @@ export function App() {
             ),
           );
         } else if (ev.kind === 'folder_tree_artifact' && ev.payload?.tree) {
+          setWorkspaceTree(ev.payload.tree as FolderTreeNode);
           setMessages((prev) =>
             prev.map((m) => (m.id === streamMsgId ? { ...m, folder_tree: ev.payload.tree as any } : m)),
           );
+        } else if (ev.kind === 'file_opened' && ev.payload?.path) {
+          const fp = String(ev.payload.path);
+          setActiveCodeFile(fp);
+          setAiHighlightRange({
+            start: Number(ev.payload.start_line || 1),
+            end: Number(ev.payload.end_line || 1),
+          });
+        } else if (ev.kind === 'file_changed' && ev.payload?.path) {
+          const fp = String(ev.payload.path);
+          setChangedFiles((prev) => ({
+            ...prev,
+            [fp]: {
+              unifiedDiff: ev.payload.unified_diff ? String(ev.payload.unified_diff) : undefined,
+              addedLines: Number(ev.payload.added_lines ?? 0),
+              removedLines: Number(ev.payload.removed_lines ?? 0),
+              content: ev.payload.content !== undefined ? String(ev.payload.content) : undefined,
+            },
+          }));
+          setActiveCodeFile(fp);
+          setCodePanelOpen(true);
+          if (workspaceRoot) refreshWorkspaceTree(client, workspaceRoot);
+        } else if (ev.kind === 'file_deleted' && ev.payload?.path) {
+          const fp = String(ev.payload.path);
+          setChangedFiles((prev) => {
+            const copy = { ...prev };
+            delete copy[fp];
+            return copy;
+          });
+          if (workspaceRoot) refreshWorkspaceTree(client, workspaceRoot);
         } else if (ev.kind === 'plan_updated' && Array.isArray(ev.payload?.steps)) {
           setLivePlanSteps(ev.payload.steps as PlanStepItem[]);
         } else if (ev.kind === 'subagent_started') {
@@ -495,11 +575,13 @@ export function App() {
     setRunEvents([]);
     setLivePlanSteps([]);
     setLiveSubagents([]);
+    setChangedFiles({});
     setRunStatusText('');
     setView('chat');
   };
 
   const isHomeEmpty = view === 'chat' && messages.length === 0 && !pendingApproval;
+  const changedCount = Object.keys(changedFiles).length;
 
   return (
     <div className="studio-shell">
@@ -608,7 +690,7 @@ export function App() {
             className="account-dock"
             data-testid="google-auth-btn"
             onClick={() => setShowGoogleAuthModal(true)}
-            title="Google bilan kirish (Desktop OAuth)"
+            title="Google bilan kirish"
           >
             {googleAuthStatus?.signed_in && googleAuthStatus.user ? (
               googleAuthStatus.user.picture ? (
@@ -635,7 +717,7 @@ export function App() {
                 <div style={{ fontSize: 11, color: 'var(--text-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                   {googleAuthStatus?.signed_in && googleAuthStatus.user
                     ? googleAuthStatus.user.email
-                    : 'Serversiz Desktop OAuth'}
+                    : 'Bir bosishda ulanish'}
                 </div>
               </div>
             )}
@@ -655,48 +737,86 @@ export function App() {
 
       <main className="main-area">
         <header className="topbar">
-          <div className="topbar-group">
+          <div className="topbar-group" style={{ position: 'relative' }}>
             <button type="button" className="pill-btn" data-testid="pick-workspace-btn" onClick={handlePickWorkspace}>
               <FolderOpen size={14} />
               <span>{workspaceRoot ? workspaceRoot.split(/[/\\]/).pop() : 'Loyiha tanlash'}</span>
             </button>
 
-            {workspaceRoot && (
+            <button
+              type="button"
+              className={`pill-btn ${codePanelOpen ? 'primary' : ''}`}
+              data-testid="toggle-code-panel-btn"
+              onClick={async () => {
+                setView('chat');
+                const next = !codePanelOpen;
+                setCodePanelOpen(next);
+                if (next && client && workspaceRoot) {
+                  await refreshWorkspaceTree(client, workspaceRoot);
+                }
+              }}
+            >
+              <Code2 size={14} />
+              <span>Kod / Fayllar</span>
+              {changedCount > 0 && (
+                <span className="badge ok" style={{ marginLeft: 2 }}>
+                  {changedCount}
+                </span>
+              )}
+            </button>
+
+            <div style={{ position: 'relative' }}>
               <button
                 type="button"
                 className="pill-btn"
-                data-testid="inspect-tree-btn"
-                onClick={async () => {
-                  if (!client || !workspaceRoot) return;
-                  const r = await client.req<{ tree: any }>('/api/workspaces/tree', {
-                    method: 'POST',
-                    body: JSON.stringify({ workspace_root: workspaceRoot, max_depth: 4 }),
-                  });
-                  setView('chat');
-                  setMessages((prev) => [
-                    ...prev,
-                    {
-                      id: `tree_${Date.now()}`,
-                      role: 'assistant',
-                      content: `Tanlangan papka tuzilmasi (**${workspaceRoot}**):`,
-                      folder_tree: r.tree,
-                    },
-                  ]);
-                }}
+                data-testid="topbar-model-btn"
+                onClick={() => setShowModelPopover(!showModelPopover)}
               >
-                Papka daraxti
+                <Cpu size={14} />
+                <span>{selectedModelId}</span>
+                <ChevronDown size={12} />
               </button>
-            )}
 
-            <button
-              type="button"
-              className="pill-btn"
-              data-testid="topbar-model-btn"
-              onClick={() => setView('models')}
-            >
-              <Cpu size={14} />
-              <span>{selectedModelId}</span>
-            </button>
+              {showModelPopover && (
+                <div className="model-popover" data-testid="model-quick-popover">
+                  <div style={{ fontSize: 11.5, color: 'var(--text-muted)', padding: '2px 4px' }}>
+                    Tezkor model tanlash
+                  </div>
+                  {models.slice(0, 12).map((m) => {
+                    const isSel = m.id === selectedModelId && m.provider_id === selectedProviderId;
+                    return (
+                      <button
+                        key={`${m.provider_id}:${m.id}`}
+                        type="button"
+                        className={`nav-btn ${isSel ? 'active' : ''}`}
+                        style={{ minHeight: 32, padding: '5px 8px', fontSize: 12.5 }}
+                        onClick={() => {
+                          setSelectedProviderId(m.provider_id);
+                          setSelectedModelId(m.id);
+                          setShowModelPopover(false);
+                        }}
+                      >
+                        <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {m.name}
+                        </span>
+                        <span className="badge">{m.provider_id}</span>
+                      </button>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    className="pill-btn primary"
+                    style={{ justifyContent: 'center', marginTop: 4 }}
+                    onClick={() => {
+                      setShowModelPopover(false);
+                      setView('models');
+                    }}
+                  >
+                    Modellar va parametrlarni sozlash...
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
 
           <div className="topbar-group">
@@ -717,215 +837,252 @@ export function App() {
         </header>
 
         {view === 'chat' && (
-          <div className={`chat-stage ${isHomeEmpty ? 'empty-stage' : ''}`}>
-            <div className="reading-column">
-              {isHomeEmpty ? (
-                <div className="hero-bot-stage">
-                  <div className="hero-bot-backdrop">
-                    <GeminiBot3D
-                      shape={activeBotAvatar.shape}
-                      finish={activeBotAvatar.finish}
-                      mood={activeBotMood}
-                      size={136}
-                      interactive
-                      label={`${activeBot?.name || 'Koordinator'} 3D`}
-                    />
-                  </div>
-                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, marginTop: 4 }}>
-                    <span className="badge blue">
-                      {activeBot?.name || 'Koordinator'} &middot; {activeBot?.role || 'coordinator'}
-                    </span>
-                    <button
-                      type="button"
-                      className="pill-btn"
-                      style={{ minHeight: 24, padding: '0 9px', fontSize: 11.5 }}
-                      onClick={() => setView('bots')}
-                    >
-                      3D Studiya
-                    </button>
-                  </div>
-                  <h1 className="gemini-gradient-text">Salom, nima quramiz?</h1>
-                  <p>Oddiy savol bering yoki loyiha papkasini tanlab agentli vazifa yuklang.</p>
-                </div>
-              ) : (
-                <div className="messages-scroll">
-                  {messages.map((m) =>
-                    m.role === 'user' ? (
-                      <div key={m.id} className="msg-user">
-                        <div>{m.content}</div>
-                        {m.attachments && m.attachments.length > 0 && (
-                          <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 6 }}>
-                            Biriktirilgan: {m.attachments.map((a) => `${a.name} (${Math.ceil(a.size / 1024)} KB)`).join(', ')}
-                          </div>
-                        )}
+          <div className="workspace-split">
+            <div className="chat-column">
+              <div className={`chat-stage ${isHomeEmpty ? 'empty-stage' : ''}`}>
+                <div className="reading-column">
+                  {isHomeEmpty ? (
+                    <div className="hero-bot-stage">
+                      <div className="hero-bot-backdrop">
+                        <GeminiBot3D
+                          shape={activeBotAvatar.shape}
+                          finish={activeBotAvatar.finish}
+                          mood={activeBotMood}
+                          size={136}
+                          interactive
+                          label={`${activeBot?.name || 'Koordinator'} 3D`}
+                        />
                       </div>
-                    ) : (
-                      <div key={m.id} className="msg-assistant">
-                        {m.reasoning_summary && (
-                          <ThinkingDrawer reasoning={m.reasoning_summary} isStreaming={Boolean(m.streaming)} />
-                        )}
-                        {m.content && (
-                          <div
-                            className="reading-prose"
-                            dangerouslySetInnerHTML={{ __html: renderSafeMarkdown(m.content, Boolean(m.streaming)) }}
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, marginTop: 4 }}>
+                        <span className="badge blue">
+                          {activeBot?.name || 'Koordinator'} &middot; {activeBot?.role || 'coordinator'}
+                        </span>
+                        <button
+                          type="button"
+                          className="pill-btn"
+                          style={{ minHeight: 24, padding: '0 9px', fontSize: 11.5 }}
+                          onClick={() => setView('bots')}
+                        >
+                          3D Studiya
+                        </button>
+                      </div>
+                      <h1 className="gemini-gradient-text">Salom, nima quramiz?</h1>
+                      <p>Oddiy savol bering yoki loyiha papkasini tanlab agentli vazifa yuklang.</p>
+                    </div>
+                  ) : (
+                    <div className="messages-scroll">
+                      {messages.map((m) =>
+                        m.role === 'user' ? (
+                          <div key={m.id} className="msg-user">
+                            <div>{m.content}</div>
+                            {m.attachments && m.attachments.length > 0 && (
+                              <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 6 }}>
+                                Biriktirilgan: {m.attachments.map((a) => `${a.name} (${Math.ceil(a.size / 1024)} KB)`).join(', ')}
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <div key={m.id} className="msg-assistant">
+                            {m.reasoning_summary && (
+                              <ThinkingDrawer reasoning={m.reasoning_summary} isStreaming={Boolean(m.streaming)} />
+                            )}
+                            {m.content && (
+                              <div
+                                className="reading-prose"
+                                dangerouslySetInnerHTML={{ __html: renderSafeMarkdown(m.content, Boolean(m.streaming)) }}
+                              />
+                            )}
+                            {m.folder_tree && (
+                              <FolderTreeViewer
+                                tree={m.folder_tree}
+                                onOpenFile={(rel) => {
+                                  setActiveCodeFile(rel);
+                                  setCodePanelOpen(true);
+                                }}
+                              />
+                            )}
+                          </div>
+                        ),
+                      )}
+
+                      <LivePlanAndSubagents planSteps={livePlanSteps} subagents={liveSubagents} />
+
+                      {pendingApproval && (
+                        <ApprovalCard approval={pendingApproval} onDecide={handleApprovalDecision} />
+                      )}
+
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                        {(runStatusState !== 'idle' || runStatusText) && (
+                          <GeminiBot3D
+                            shape={activeBotAvatar.shape}
+                            finish={activeBotAvatar.finish}
+                            mood={activeBotMood}
+                            size={36}
                           />
                         )}
-                        {m.folder_tree && <FolderTreeViewer tree={m.folder_tree} />}
+                        <div style={{ flex: 1 }}>
+                          <ActivityVisualizer state={runStatusState} statusText={runStatusText} recentEvents={runEvents} />
+                        </div>
                       </div>
-                    ),
+                      <div ref={messagesEndRef} />
+                    </div>
                   )}
 
-                  <LivePlanAndSubagents planSteps={livePlanSteps} subagents={liveSubagents} />
+                  <div className="composer-rainbow-wrap" data-active={activeRunId !== null ? 'true' : 'false'}>
+                    <div className="composer-card">
+                      {attachments.length > 0 && (
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
+                          {attachments.map((a, idx) => (
+                            <span key={idx} className="badge blue">
+                              {a.name} ({Math.max(1, Math.ceil(a.size / 1024))} KB)
+                            </span>
+                          ))}
+                        </div>
+                      )}
 
-                  {pendingApproval && (
-                    <ApprovalCard approval={pendingApproval} onDecide={handleApprovalDecision} />
-                  )}
-
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                    {(runStatusState !== 'idle' || runStatusText) && (
-                      <GeminiBot3D
-                        shape={activeBotAvatar.shape}
-                        finish={activeBotAvatar.finish}
-                        mood={activeBotMood}
-                        size={36}
+                      <textarea
+                        data-testid="composer-input"
+                        className="composer-textarea"
+                        placeholder="Vazifa yoki savolingizni yozing... (Enter — yuborish, Shift+Enter — yangi qator)"
+                        value={currentDraft}
+                        onChange={(e) => setCurrentDraft(e.target.value)}
+                        onCompositionStart={() => setIsComposingIme(true)}
+                        onCompositionEnd={() => setIsComposingIme(false)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && !e.shiftKey && !isComposingIme) {
+                            e.preventDefault();
+                            handleSend();
+                          }
+                        }}
                       />
-                    )}
-                    <div style={{ flex: 1 }}>
-                      <ActivityVisualizer state={runStatusState} statusText={runStatusText} recentEvents={runEvents} />
+
+                      <div className="composer-footer">
+                        <div className="composer-controls">
+                          <input
+                            ref={fileInputRef}
+                            type="file"
+                            multiple
+                            style={{ display: 'none' }}
+                            onChange={handleAttachFile}
+                          />
+                          <button
+                            type="button"
+                            className="pill-btn"
+                            style={{ minHeight: 30, fontSize: 12 }}
+                            aria-label="Fayl biriktirish"
+                            onClick={() => fileInputRef.current?.click()}
+                          >
+                            <Paperclip size={13} /> Fayl
+                          </button>
+
+                          <select
+                            className="compact-select"
+                            aria-label="Bot tanlash"
+                            value={selectedBotId}
+                            onChange={(e) => setSelectedBotId(e.target.value)}
+                          >
+                            {bots.map((b) => (
+                              <option key={b.id} value={b.id}>
+                                {b.name}
+                              </option>
+                            ))}
+                          </select>
+
+                          <select
+                            className="compact-select"
+                            aria-label="Bajarish usuli"
+                            value={executionMode}
+                            onChange={(e) => setExecutionMode(e.target.value as ExecutionMode)}
+                          >
+                            <option value="execute">Bajarish</option>
+                            <option value="plan_only">Plan only</option>
+                          </select>
+
+                          <select
+                            className="compact-select"
+                            aria-label="Ruxsat profili"
+                            value={permissionProfile}
+                            onChange={(e) => setPermissionProfile(e.target.value as PermissionProfile)}
+                          >
+                            <option value="ask_every_time">Ask every time</option>
+                            <option value="auto_approve">Auto approve</option>
+                            <option value="full_access">Full access</option>
+                          </select>
+                        </div>
+
+                        <div>
+                          {activeRunId ? (
+                            <button type="button" className="pill-btn" data-testid="stop-run-btn" onClick={handleStop}>
+                              <Square size={13} /> To&apos;xtatish
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="pill-btn primary"
+                              data-testid="send-prompt-btn"
+                              disabled={!currentDraft.trim()}
+                              onClick={handleSend}
+                            >
+                              <Send size={13} /> Yuborish
+                            </button>
+                          )}
+                        </div>
+                      </div>
                     </div>
                   </div>
-                  <div ref={messagesEndRef} />
-                </div>
-              )}
 
-              <div className="composer-rainbow-wrap" data-active={activeRunId !== null ? 'true' : 'false'}>
-                <div className="composer-card">
-                  {attachments.length > 0 && (
-                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
-                      {attachments.map((a, idx) => (
-                        <span key={idx} className="badge blue">
-                          {a.name} ({Math.max(1, Math.ceil(a.size / 1024))} KB)
-                        </span>
+                  {isHomeEmpty && (
+                    <div className="starter-chips">
+                      {STARTER_PROMPTS.map((sample) => (
+                        <button
+                          key={sample}
+                          type="button"
+                          className="starter-chip"
+                          onClick={() => setCurrentDraft(sample)}
+                        >
+                          {sample}
+                        </button>
                       ))}
                     </div>
                   )}
-
-                  <textarea
-                    data-testid="composer-input"
-                    className="composer-textarea"
-                    placeholder="Vazifa yoki savolingizni yozing... (Enter — yuborish, Shift+Enter — yangi qator)"
-                    value={currentDraft}
-                    onChange={(e) => setCurrentDraft(e.target.value)}
-                    onCompositionStart={() => setIsComposingIme(true)}
-                    onCompositionEnd={() => setIsComposingIme(false)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' && !e.shiftKey && !isComposingIme) {
-                        e.preventDefault();
-                        handleSend();
-                      }
-                    }}
-                  />
-
-                  <div className="composer-footer">
-                    <div className="composer-controls">
-                      <input
-                        ref={fileInputRef}
-                        type="file"
-                        multiple
-                        style={{ display: 'none' }}
-                        onChange={handleAttachFile}
-                      />
-                      <button
-                        type="button"
-                        className="pill-btn"
-                        style={{ minHeight: 30, fontSize: 12 }}
-                        aria-label="Fayl biriktirish"
-                        onClick={() => fileInputRef.current?.click()}
-                      >
-                        <Paperclip size={13} /> Fayl
-                      </button>
-
-                      <select
-                        className="compact-select"
-                        aria-label="Bot tanlash"
-                        value={selectedBotId}
-                        onChange={(e) => setSelectedBotId(e.target.value)}
-                      >
-                        {bots.map((b) => (
-                          <option key={b.id} value={b.id}>
-                            {b.name}
-                          </option>
-                        ))}
-                      </select>
-
-                      <select
-                        className="compact-select"
-                        aria-label="Bajarish usuli"
-                        value={executionMode}
-                        onChange={(e) => setExecutionMode(e.target.value as ExecutionMode)}
-                      >
-                        <option value="execute">Bajarish</option>
-                        <option value="plan_only">Plan only</option>
-                      </select>
-
-                      <select
-                        className="compact-select"
-                        aria-label="Ruxsat profili"
-                        value={permissionProfile}
-                        onChange={(e) => setPermissionProfile(e.target.value as PermissionProfile)}
-                      >
-                        <option value="ask_every_time">Ask every time</option>
-                        <option value="auto_approve">Auto approve</option>
-                        <option value="full_access">Full access</option>
-                      </select>
-                    </div>
-
-                    <div>
-                      {activeRunId ? (
-                        <button type="button" className="pill-btn" data-testid="stop-run-btn" onClick={handleStop}>
-                          <Square size={13} /> To&apos;xtatish
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          className="pill-btn primary"
-                          data-testid="send-prompt-btn"
-                          disabled={!currentDraft.trim()}
-                          onClick={handleSend}
-                        >
-                          <Send size={13} /> Yuborish
-                        </button>
-                      )}
-                    </div>
-                  </div>
                 </div>
               </div>
-
-              {isHomeEmpty && (
-                <div className="starter-chips">
-                  {STARTER_PROMPTS.map((sample) => (
-                    <button
-                      key={sample}
-                      type="button"
-                      className="starter-chip"
-                      onClick={() => setCurrentDraft(sample)}
-                    >
-                      {sample}
-                    </button>
-                  ))}
-                </div>
-              )}
             </div>
+
+            {codePanelOpen && client && (
+              <WorkspaceCodePanel
+                client={client}
+                workspaceRoot={workspaceRoot}
+                tree={workspaceTree}
+                activeFilePath={activeCodeFile}
+                changedFiles={changedFiles}
+                highlightRange={aiHighlightRange}
+                onSelectFile={(p) => {
+                  setActiveCodeFile(p);
+                  setAiHighlightRange(null);
+                }}
+                onRefreshTree={async () => {
+                  if (workspaceRoot) await refreshWorkspaceTree(client, workspaceRoot);
+                }}
+                onSendSnippetToChat={(snippetPrompt) => {
+                  setCurrentDraft(snippetPrompt);
+                }}
+                onPickWorkspace={handlePickWorkspace}
+                onClose={() => setCodePanelOpen(false)}
+              />
+            )}
           </div>
         )}
 
         {view === 'models' && client && (
-          <ModelsView
+          <ModelsStudioView
             client={client}
             providers={providers}
             models={models}
             selectedProviderId={selectedProviderId}
             selectedModelId={selectedModelId}
+            modelPrefs={modelPrefs}
+            onSaveModelPref={handleSaveModelPref}
             onSelectModel={(pid, mid) => {
               setSelectedProviderId(pid);
               setSelectedModelId(mid);
@@ -964,7 +1121,6 @@ export function App() {
             workspaceRoot={workspaceRoot}
             globalSystemPrompt={globalSystemPrompt}
             workspaceSystemPrompt={workspaceSystemPrompt}
-            theme={theme}
             fontMode={fontMode}
             fontSize={fontSize}
             reducedMotion={reducedMotion}
@@ -979,11 +1135,6 @@ export function App() {
               else setWorkspaceSystemPrompt(val);
             }}
             onChangeAppearance={async (key, val) => {
-              // Apply synchronously before persisting so UI theme toggles with zero repaint lag
-              if (key === 'theme') {
-                document.documentElement.setAttribute('data-theme', val);
-                setTheme(val as 'light' | 'dark');
-              }
               if (key === 'font_mode') {
                 document.documentElement.setAttribute('data-font', val);
                 setFontMode(val as 'sans' | 'serif' | 'mono');
@@ -1026,9 +1177,9 @@ export function App() {
             </p>
             <div className="grid-2" style={{ marginTop: 14 }}>
               <div className="panel-card">
-                <strong>1. Google bilan kirish (Desktop OAuth)</strong>
+                <strong>1. Google bilan kirish</strong>
                 <p style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
-                  Hech qanday serversiz to‘g‘ridan-to‘g‘ri Desktop App Client ID orqali Google akkauntingizni ulang.
+                  Bir bosishda Google akkauntingizni ulang.
                 </p>
                 <button
                   type="button"
@@ -1039,7 +1190,7 @@ export function App() {
                     setShowGoogleAuthModal(true);
                   }}
                 >
-                  Google bilan ulash
+                  Google bilan kirish
                 </button>
               </div>
               <div className="panel-card">

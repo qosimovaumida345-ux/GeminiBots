@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Save, Download, ShieldCheck, UserCheck } from 'lucide-react';
+import { Save, Download, ShieldCheck, UserCheck, Moon } from 'lucide-react';
 import type { RuntimeApiClient } from '../lib/runtime';
 import type { GoogleAuthStatus } from './GoogleAuthModal';
 
@@ -8,7 +8,6 @@ interface Props {
   workspaceRoot: string | null;
   globalSystemPrompt: string;
   workspaceSystemPrompt: string;
-  theme: 'light' | 'dark';
   fontMode: 'sans' | 'serif' | 'mono';
   fontSize: string;
   reducedMotion: boolean;
@@ -23,7 +22,6 @@ export const SettingsView: React.FC<Props> = ({
   workspaceRoot,
   globalSystemPrompt,
   workspaceSystemPrompt,
-  theme,
   fontMode,
   fontSize,
   reducedMotion,
@@ -100,19 +98,10 @@ export const SettingsView: React.FC<Props> = ({
 
         <div className="panel-card" style={{ display: 'grid', gap: 10 }}>
           <strong>Ko&apos;rinish va Shriftlar (OFL paketlangan)</strong>
-          <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
-            <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              <span>Tema:</span>
-              <select
-                className="compact-select"
-                data-testid="theme-select"
-                value={theme}
-                onChange={(e) => onChangeAppearance('theme', e.target.value)}
-              >
-                <option value="dark">Qorong&apos;i (Gemini Dark — Standart)</option>
-                <option value="light">Yorug&apos; (Sokin Light)</option>
-              </select>
-            </label>
+          <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'center' }}>
+            <span className="badge blue" data-testid="permanent-dark-badge">
+              <Moon size={12} /> Gemini Obsidian Dark (Doimiy)
+            </span>
 
             <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
               <span>Matn shrifti:</span>
@@ -156,7 +145,7 @@ export const SettingsView: React.FC<Props> = ({
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <UserCheck size={16} color="var(--accent-blue)" />
-              <strong>Google Akkaunt (Serversiz Desktop OAuth 2.0)</strong>
+              <strong>Google Akkaunt</strong>
             </div>
             <button
               type="button"
@@ -164,13 +153,13 @@ export const SettingsView: React.FC<Props> = ({
               data-testid="settings-google-auth-btn"
               onClick={onOpenGoogleAuth}
             >
-              {googleAuthStatus?.signed_in ? 'Akkauntni boshqarish' : 'Google OAuth sozlash'}
+              {googleAuthStatus?.signed_in ? 'Akkauntni boshqarish' : 'Google bilan kirish'}
             </button>
           </div>
           <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
             {googleAuthStatus?.signed_in && googleAuthStatus.user
               ? `Ulangan: ${googleAuthStatus.user.name} (${googleAuthStatus.user.email})`
-              : 'Hozircha ulanmagan. O‘zingizning Google Cloud Desktop OAuth Client ID orqali serversiz ulashingiz mumkin.'}
+              : 'Google OAuth tizimi ichida tayyor. Bir bosishda akkauntingizni ulashingiz mumkin.'}
           </div>
         </div>
 

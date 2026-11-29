@@ -35,6 +35,9 @@ jobs:
           npm run test:sandbox
 
       - name: Build sidecar and NSIS Windows installer
+        env:
+          GEMINI_BOTS_GOOGLE_CLIENT_ID: ${{ secrets.GEMINI_BOTS_GOOGLE_CLIENT_ID }}
+          GEMINI_BOTS_GOOGLE_CLIENT_SECRET: ${{ secrets.GEMINI_BOTS_GOOGLE_CLIENT_SECRET }}
         run: npm run build:installer
 
       - name: Prepare SHA256SUMS and signing status
