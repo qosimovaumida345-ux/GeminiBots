@@ -283,6 +283,59 @@ pub fn update_bot_profile(
     Ok(new_ver)
 }
 
+pub fn create_bot_profile(
+    db: &Database,
+    name: &str,
+    role: &str,
+    system_prompt: &str,
+    model_policy: &str,
+    enabled_skills: &[String],
+) -> Result<crate::models::BotProfile> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("Bot nomi bo'sh bo'lishi mumkin emas"));
+    }
+    let slug_base: String = trimmed
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string();
+    let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let id = format!("bot_{short_id}");
+    let slug = if slug_base.is_empty() {
+        id.clone()
+    } else {
+        format!("{slug_base}-{short_id}")
+    };
+    let now = Utc::now().to_rfc3339();
+    let skills_json = serde_json::to_string(enabled_skills)?;
+    let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+    conn.execute(
+        "INSERT INTO bots(id, slug, name, role, system_prompt, model_policy, enabled_skills_json, version, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,1,?8,?8)",
+        params![id, slug, trimmed, role.trim(), system_prompt, model_policy, skills_json, now],
+    )?;
+    conn.execute(
+        "INSERT INTO bot_versions(bot_id, version, name, role, system_prompt, model_policy, enabled_skills_json, created_at) VALUES (?1,1,?2,?3,?4,?5,?6,?7)",
+        params![id, trimmed, role.trim(), system_prompt, model_policy, skills_json, now],
+    )?;
+    Ok(crate::models::BotProfile {
+        id,
+        slug,
+        name: trimmed.to_string(),
+        role: role.trim().to_string(),
+        system_prompt: system_prompt.to_string(),
+        model_policy: model_policy.to_string(),
+        preferred_provider_id: None,
+        preferred_model_id: None,
+        enabled_skills: enabled_skills.to_vec(),
+        version: 1,
+        last_run_at: None,
+        last_run_status: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.3.0] - 2026-11-29
+### Qo'shildi va Qayta Yig'ildi
+- **Real Vaqtdagi 3D WebGL2 Botlar (`GeminiBot3D`) va Bot Studiyasi**: 12 ta 3D SDF shakl (`orb`, `squircle`, `pebble`, `capsule`, `gem`, `crystal`, `dome`, `cloud`, `clover`, `star`, `teardrop`, `shield`), 7 ta material (`Gemini Rainbow`, `Obsidian Prizma`, `Kobalt Shisha`, `Binafsha Nebula`, `Zumrad Kristall`, `Koral Quyosh`, `Pearl Keramika`), tabiiy ko'z pirpirashi, kursor kuzatish, 7 ta jonli kayfiyat (`idle`, `listening`, `thinking`, `working`, `happy`, `waiting`, `error`), interaktiv 360° aylantirish sahnasi va WebGL2 bo'lmagan GPUlar uchun 2D Canvas 3D-soyali zaxira rejimi.
+- **Yangi Bot Yaratish va Doimiy 3D Sozlash**: Chap paneldagi jonli 3D botlar ro'yxati (`Botlarim`), yangi maxsus bot yaratish (`POST /api/bots`) va har bir botning 3D tashqi ko'rinishini SQLite bazasida saqlash.
+- **Obsidian Dark Studio UI Qayta Yig'imi**: `#141414` yon panel + `#191919` asosiy studio palitrasi, yangilangan `Gemini Bots Logo.png` va Windows ikonalari (`icon.ico` + PNG to'plam), `.composer-textarea` ichidagi ortiqcha ko'k fokus ramkasini olib tashlash va tezkor Light/Dark almashtirish.
+- **Serversiz Desktop Google OAuth 2.0 (RFC 8252 PKCE Loopback)**: Tashqi serversiz bevosita `127.0.0.1` loopback portida ishlaydigan Google bilan kirish, `GoogleAuthModal`, Client ID/Secret hamda tokenlarni Windows DPAPI bilan shifrlash.
+
+## [0.2.0] - 2026-11-29
+### Qo'shildi va Mukammallashtirildi
+- **Odatiy Dark Mode va Gemini Rainbow Animatsiyalari**: Ilova birinchi ochilishdan chuqur Obsidian Dark (`#0D0F14`) rejimida ishlaydi; Houdini `@property` orqali Gemini Rainbow composer ramkasi, `ThinkingDrawer`, `ActivityVisualizer`, `LivePlanAndSubagents` va reduced-motion moslashuvi qo'shildi.
+- **To'liq 17-Vositadan Iborat Agent Harness**: `edit_file_block`, `glob_files`, `revert_patch`, `git_inspect`, `web_search`, `browser_run`, `load_skill`, `mcp_call`, `delegate_subagents`, `update_plan`, `memory_read`/`memory_save` toollari modelga ochildi.
+- **Jonli SSE Token & Reasoning Oqimi + Tasdiqdan Keyin Davom Etish**: OpenAI-compat, Anthropic va Gemini Native uchun real SSE streaming; `Ask every time` tasdiqidan so'ng aynan shu agent loop avtomatik davom etadi.
+- **Deterministik Xavfsizlik Hooklari & Multi-Turn Xotira**: Halokatli buyruqlar (`rm -rf /`, `del /s /q`) va kodga maxfiy kalit yozish avtomatik bloklanadi; suhbat tarixi va 75% avtomatik compacting ishga tushirildi.
+
 ## [0.1.0] - 2026-11-29
 ### Qo'shildi
 - Tauri 2 + React 19 Windows x64 Desktop Studio (Gemini uslubidagi sokin dizayn, o'zbekcha O'/G' va kirill shriftlari bilan).

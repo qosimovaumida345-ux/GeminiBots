@@ -317,6 +317,10 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
         await offlineBtn.click();
       }
 
+      // Verify Dark Mode is active by default!
+      const initialTheme = await page.evaluate(() => document.documentElement.getAttribute('data-theme'));
+      expect(initialTheme).toBe('dark');
+
       // Check Uzbek O', G', no emojis/slop, greeting present
       await page.waitForSelector('[data-testid="composer-input"]');
       await page.screenshot({ path: path.join(shotsDir, 'home_1280x800_150dpi.png') });

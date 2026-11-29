@@ -561,6 +561,12 @@ pub async fn test_provider_connection(db: &Database, provider_id: &str) -> Resul
     }
 }
 
+#[derive(Debug, Clone)]
+pub enum StreamDelta {
+    Content(String),
+    Reasoning(String),
+}
+
 pub async fn chat_completion(
     db: &Database,
     provider_id: &str,
@@ -569,6 +575,23 @@ pub async fn chat_completion(
     tools: &[ToolDefinition],
     max_tokens: u64,
 ) -> Result<CompletionResult> {
+    chat_completion_stream(db, provider_id, model_id, messages, tools, max_tokens, |_| {}).await
+}
+
+pub async fn chat_completion_stream<F>(
+    db: &Database,
+    provider_id: &str,
+    model_id: &str,
+    messages: &[ChatMessagePayload],
+    tools: &[ToolDefinition],
+    max_tokens: u64,
+    mut on_delta: F,
+) -> Result<CompletionResult>
+where
+    F: FnMut(StreamDelta) + Send,
+{
+    use futures::StreamExt;
+
     let provider = get_provider(db, provider_id)?;
     let key = load_provider_key(db, provider_id)?;
     if provider.requires_key && key.is_none() {
@@ -576,7 +599,7 @@ pub async fn chat_completion(
     }
     let start = Instant::now();
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(90))
+        .timeout(Duration::from_secs(120))
         .build()?;
 
     match provider.kind.as_str() {
@@ -607,6 +630,7 @@ pub async fn chat_completion(
                 "model": model_id,
                 "max_tokens": max_tokens,
                 "messages": anth_msgs,
+                "stream": true,
             });
             if !system_parts.is_empty() {
                 body["system"] = json!(system_parts.join("\n\n"));
@@ -623,64 +647,170 @@ pub async fn chat_completion(
             }
             let resp = req.json(&body).send().await?;
             let status = resp.status();
-            let v: Value = resp.json().await?;
+            let ct = resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+
             if !status.is_success() {
-                return Err(anyhow!("Anthropic xato ({status}) model={model_id}: {v}"));
+                let txt = resp.text().await.unwrap_or_default();
+                return Err(anyhow!("Anthropic xato ({status}) model={model_id}: {txt}"));
             }
+
+            if !ct.contains("text/event-stream") {
+                let v: Value = resp.json().await?;
+                let mut text = String::new();
+                let mut reasoning = None;
+                let mut out_tools = Vec::new();
+                if let Some(blocks) = v.get("content").and_then(|c| c.as_array()) {
+                    for b in blocks {
+                        match b.get("type").and_then(|x| x.as_str()) {
+                            Some("text") => {
+                                if let Some(t) = b.get("text").and_then(|x| x.as_str()) {
+                                    text.push_str(t);
+                                    on_delta(StreamDelta::Content(t.to_string()));
+                                }
+                            }
+                            Some("thinking") => {
+                                if let Some(t) = b.get("thinking").and_then(|x| x.as_str()) {
+                                    reasoning = Some(t.to_string());
+                                    on_delta(StreamDelta::Reasoning(t.to_string()));
+                                }
+                            }
+                            Some("tool_use") => {
+                                let id = b.get("id").and_then(|x| x.as_str()).unwrap_or("call_1").to_string();
+                                let name = b.get("name").and_then(|x| x.as_str()).unwrap_or_default().to_string();
+                                let args = b.get("input").cloned().unwrap_or(json!({}));
+                                out_tools.push(ToolCallSpec {
+                                    id,
+                                    name,
+                                    arguments_json: args.to_string(),
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let usage = v.get("usage").map(|u| {
+                    let p = u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let c = u.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                    ProviderUsageRecord {
+                        prompt_tokens: p,
+                        completion_tokens: c,
+                        total_tokens: p + c,
+                        cost_usd: None,
+                        measured_at: Utc::now().to_rfc3339(),
+                    }
+                });
+                return Ok(CompletionResult {
+                    content: text,
+                    reasoning_summary: reasoning,
+                    tool_calls: out_tools,
+                    usage,
+                    finish_reason: v.get("stop_reason").and_then(|x| x.as_str()).unwrap_or("stop").to_string(),
+                    latency_ms: start.elapsed().as_millis() as u64,
+                });
+            }
+
             let mut text = String::new();
-            let mut reasoning = None;
+            let mut reasoning = String::new();
+            let mut active_tool_id: Option<String> = None;
+            let mut active_tool_name: Option<String> = None;
+            let mut active_tool_args = String::new();
             let mut out_tools = Vec::new();
-            if let Some(blocks) = v.get("content").and_then(|c| c.as_array()) {
-                for b in blocks {
-                    match b.get("type").and_then(|x| x.as_str()) {
-                        Some("text") => {
-                            if let Some(t) = b.get("text").and_then(|x| x.as_str()) {
-                                text.push_str(t);
+            let mut usage: Option<ProviderUsageRecord> = None;
+            let mut buf = String::new();
+            let mut byte_stream = resp.bytes_stream();
+
+            while let Some(chunk) = byte_stream.next().await {
+                let bytes = chunk?;
+                buf.push_str(&String::from_utf8_lossy(&bytes));
+                while let Some(nl) = buf.find('\n') {
+                    let line = buf[..nl].trim().to_string();
+                    buf.drain(..=nl);
+                    if let Some(data) = line.strip_prefix("data:") {
+                        let data = data.trim();
+                        if data == "[DONE]" || data.is_empty() {
+                            continue;
+                        }
+                        if let Ok(ev) = serde_json::from_str::<Value>(data) {
+                            match ev.get("type").and_then(|t| t.as_str()) {
+                                Some("content_block_start") => {
+                                    if let Some(cb) = ev.get("content_block") {
+                                        if cb.get("type").and_then(|t| t.as_str()) == Some("tool_use") {
+                                            active_tool_id = cb.get("id").and_then(|x| x.as_str()).map(String::from);
+                                            active_tool_name = cb.get("name").and_then(|x| x.as_str()).map(String::from);
+                                            active_tool_args.clear();
+                                        }
+                                    }
+                                }
+                                Some("content_block_delta") => {
+                                    if let Some(d) = ev.get("delta") {
+                                        match d.get("type").and_then(|t| t.as_str()) {
+                                            Some("text_delta") => {
+                                                if let Some(t) = d.get("text").and_then(|x| x.as_str()) {
+                                                    text.push_str(t);
+                                                    on_delta(StreamDelta::Content(t.to_string()));
+                                                }
+                                            }
+                                            Some("thinking_delta") => {
+                                                if let Some(t) = d.get("thinking").and_then(|x| x.as_str()) {
+                                                    reasoning.push_str(t);
+                                                    on_delta(StreamDelta::Reasoning(t.to_string()));
+                                                }
+                                            }
+                                            Some("input_json_delta") => {
+                                                if let Some(pj) = d.get("partial_json").and_then(|x| x.as_str()) {
+                                                    active_tool_args.push_str(pj);
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                Some("content_block_stop") => {
+                                    if let (Some(id), Some(name)) = (active_tool_id.take(), active_tool_name.take()) {
+                                        out_tools.push(ToolCallSpec {
+                                            id,
+                                            name,
+                                            arguments_json: if active_tool_args.is_empty() { "{}".into() } else { active_tool_args.clone() },
+                                        });
+                                        active_tool_args.clear();
+                                    }
+                                }
+                                Some("message_delta") => {
+                                    if let Some(u) = ev.get("usage") {
+                                        let c = u.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                                        usage = Some(ProviderUsageRecord {
+                                            prompt_tokens: 0,
+                                            completion_tokens: c,
+                                            total_tokens: c,
+                                            cost_usd: None,
+                                            measured_at: Utc::now().to_rfc3339(),
+                                        });
+                                    }
+                                }
+                                _ => {}
                             }
                         }
-                        Some("thinking") => {
-                            if let Some(t) = b.get("thinking").and_then(|x| x.as_str()) {
-                                reasoning = Some(t.to_string());
-                            }
-                        }
-                        Some("tool_use") => {
-                            let id = b.get("id").and_then(|x| x.as_str()).unwrap_or("call_1").to_string();
-                            let name = b.get("name").and_then(|x| x.as_str()).unwrap_or_default().to_string();
-                            let args = b.get("input").cloned().unwrap_or(json!({}));
-                            out_tools.push(ToolCallSpec {
-                                id,
-                                name,
-                                arguments_json: args.to_string(),
-                            });
-                        }
-                        _ => {}
                     }
                 }
             }
-            let usage = v.get("usage").map(|u| {
-                let p = u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
-                let c = u.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
-                ProviderUsageRecord {
-                    prompt_tokens: p,
-                    completion_tokens: c,
-                    total_tokens: p + c,
-                    cost_usd: None,
-                    measured_at: Utc::now().to_rfc3339(),
-                }
-            });
             Ok(CompletionResult {
                 content: text,
-                reasoning_summary: reasoning,
+                reasoning_summary: if reasoning.is_empty() { None } else { Some(reasoning) },
                 tool_calls: out_tools,
                 usage,
-                finish_reason: v.get("stop_reason").and_then(|x| x.as_str()).unwrap_or("stop").to_string(),
+                finish_reason: "stop".into(),
                 latency_ms: start.elapsed().as_millis() as u64,
             })
         }
         "gemini_native" => {
             let k = key.as_deref().unwrap_or_default();
             let url = format!(
-                "{}/models/{}:generateContent",
+                "{}/models/{}:streamGenerateContent?alt=sse",
                 provider.base_url.trim_end_matches('/'),
                 model_id
             );
@@ -724,44 +854,105 @@ pub async fn chat_completion(
                 .send()
                 .await?;
             let status = resp.status();
-            let v: Value = resp.json().await?;
+            let ct = resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
             if !status.is_success() {
-                return Err(anyhow!("Gemini Native xato ({status}) model={model_id}: {v}"));
+                let txt = resp.text().await.unwrap_or_default();
+                return Err(anyhow!("Gemini Native xato ({status}) model={model_id}: {txt}"));
             }
+
             let mut text = String::new();
+            let mut reasoning = String::new();
             let mut out_tools = Vec::new();
-            if let Some(parts) = v
-                .get("candidates")
-                .and_then(|c| c.get(0))
-                .and_then(|c| c.get("content"))
-                .and_then(|c| c.get("parts"))
-                .and_then(|p| p.as_array())
-            {
-                for (idx, p) in parts.iter().enumerate() {
-                    if let Some(t) = p.get("text").and_then(|x| x.as_str()) {
-                        text.push_str(t);
+            let mut usage: Option<ProviderUsageRecord> = None;
+
+            if ct.contains("text/event-stream") {
+                let mut buf = String::new();
+                let mut byte_stream = resp.bytes_stream();
+                while let Some(chunk) = byte_stream.next().await {
+                    let bytes = chunk?;
+                    buf.push_str(&String::from_utf8_lossy(&bytes));
+                    while let Some(nl) = buf.find('\n') {
+                        let line = buf[..nl].trim().to_string();
+                        buf.drain(..=nl);
+                        if let Some(data) = line.strip_prefix("data:") {
+                            if let Ok(v) = serde_json::from_str::<Value>(data.trim()) {
+                                if let Some(parts) = v
+                                    .get("candidates")
+                                    .and_then(|c| c.get(0))
+                                    .and_then(|c| c.get("content"))
+                                    .and_then(|c| c.get("parts"))
+                                    .and_then(|p| p.as_array())
+                                {
+                                    for p in parts {
+                                        let is_thought = p.get("thought").and_then(|x| x.as_bool()).unwrap_or(false);
+                                        if let Some(t) = p.get("text").and_then(|x| x.as_str()) {
+                                            if is_thought {
+                                                reasoning.push_str(t);
+                                                on_delta(StreamDelta::Reasoning(t.to_string()));
+                                            } else {
+                                                text.push_str(t);
+                                                on_delta(StreamDelta::Content(t.to_string()));
+                                            }
+                                        }
+                                        if let Some(fc) = p.get("functionCall") {
+                                            let name = fc.get("name").and_then(|x| x.as_str()).unwrap_or_default().to_string();
+                                            let args = fc.get("args").cloned().unwrap_or(json!({}));
+                                            out_tools.push(ToolCallSpec {
+                                                id: format!("gem_call_{}", out_tools.len()),
+                                                name,
+                                                arguments_json: args.to_string(),
+                                            });
+                                        }
+                                    }
+                                }
+                                if let Some(u) = v.get("usageMetadata") {
+                                    usage = Some(ProviderUsageRecord {
+                                        prompt_tokens: u.get("promptTokenCount").and_then(|x| x.as_u64()).unwrap_or(0),
+                                        completion_tokens: u.get("candidatesTokenCount").and_then(|x| x.as_u64()).unwrap_or(0),
+                                        total_tokens: u.get("totalTokenCount").and_then(|x| x.as_u64()).unwrap_or(0),
+                                        cost_usd: None,
+                                        measured_at: Utc::now().to_rfc3339(),
+                                    });
+                                }
+                            }
+                        }
                     }
-                    if let Some(fc) = p.get("functionCall") {
-                        let name = fc.get("name").and_then(|x| x.as_str()).unwrap_or_default().to_string();
-                        let args = fc.get("args").cloned().unwrap_or(json!({}));
-                        out_tools.push(ToolCallSpec {
-                            id: format!("gem_call_{idx}"),
-                            name,
-                            arguments_json: args.to_string(),
-                        });
+                }
+            } else {
+                let v: Value = resp.json().await?;
+                if let Some(parts) = v
+                    .get("candidates")
+                    .and_then(|c| c.get(0))
+                    .and_then(|c| c.get("content"))
+                    .and_then(|c| c.get("parts"))
+                    .and_then(|p| p.as_array())
+                {
+                    for (idx, p) in parts.iter().enumerate() {
+                        if let Some(t) = p.get("text").and_then(|x| x.as_str()) {
+                            text.push_str(t);
+                            on_delta(StreamDelta::Content(t.to_string()));
+                        }
+                        if let Some(fc) = p.get("functionCall") {
+                            let name = fc.get("name").and_then(|x| x.as_str()).unwrap_or_default().to_string();
+                            let args = fc.get("args").cloned().unwrap_or(json!({}));
+                            out_tools.push(ToolCallSpec {
+                                id: format!("gem_call_{idx}"),
+                                name,
+                                arguments_json: args.to_string(),
+                            });
+                        }
                     }
                 }
             }
-            let usage = v.get("usageMetadata").map(|u| ProviderUsageRecord {
-                prompt_tokens: u.get("promptTokenCount").and_then(|x| x.as_u64()).unwrap_or(0),
-                completion_tokens: u.get("candidatesTokenCount").and_then(|x| x.as_u64()).unwrap_or(0),
-                total_tokens: u.get("totalTokenCount").and_then(|x| x.as_u64()).unwrap_or(0),
-                cost_usd: None,
-                measured_at: Utc::now().to_rfc3339(),
-            });
+
             Ok(CompletionResult {
                 content: text,
-                reasoning_summary: None,
+                reasoning_summary: if reasoning.is_empty() { None } else { Some(reasoning) },
                 tool_calls: out_tools,
                 usage,
                 finish_reason: "stop".to_string(),
@@ -769,7 +960,7 @@ pub async fn chat_completion(
             })
         }
         _ => {
-            // OpenAI-compatible (OpenRouter, NVIDIA NIM, OpenAI, Groq, Mistral, Together, Fireworks, DeepSeek, xAI, Ollama, LM Studio, Azure)
+            // OpenAI-compatible SSE streaming (OpenRouter, NVIDIA NIM, OpenAI, Groq, Mistral, Together, Fireworks, DeepSeek, xAI, Ollama, LM Studio, Azure)
             let url = if provider.kind == "azure_openai" {
                 let dep = provider.azure_deployment.as_deref().unwrap_or(model_id);
                 let ver = provider.azure_api_version.as_deref().unwrap_or("2024-10-21");
@@ -808,6 +999,7 @@ pub async fn chat_completion(
                 "model": model_id,
                 "messages": oai_msgs,
                 "max_tokens": max_tokens,
+                "stream": true,
             });
             if !tools.is_empty() {
                 body["tools"] = json!(tools
@@ -840,68 +1032,184 @@ pub async fn chat_completion(
                 );
             }
 
-            let resp = client.post(&url).headers(headers).json(&body).send().await?;
+            // Bounded retry for HTTP 429 respecting Retry-After
+            let mut attempt = 0u32;
+            let resp = loop {
+                let r = client.post(&url).headers(headers.clone()).json(&body).send().await?;
+                if r.status().as_u16() == 429 && attempt < 2 {
+                    let wait_secs = r
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(1)
+                        .min(4);
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+                    continue;
+                }
+                break r;
+            };
+
             let status = resp.status();
             let retry_after = resp
                 .headers()
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
                 .map(String::from);
-            let v: Value = resp.json().await?;
+            let ct = resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+
             if !status.is_success() {
+                let txt = resp.text().await.unwrap_or_default();
                 return Err(anyhow!(
-                    "endpoint={url} model={model_id} status={} retry_after={:?} javob={v}",
+                    "endpoint={url} model={model_id} status={} retry_after={:?} javob={txt}",
                     status.as_u16(),
                     retry_after
                 ));
             }
-            let choice = v
-                .get("choices")
-                .and_then(|c| c.get(0))
-                .ok_or_else(|| anyhow!("Javobda choices bo'sh"))?;
-            let msg = choice.get("message").unwrap_or(&Value::Null);
-            let content = msg.get("content").and_then(|c| c.as_str()).unwrap_or("").to_string();
-            let reasoning = msg
-                .get("reasoning_content")
-                .or_else(|| msg.get("reasoning"))
-                .and_then(|r| r.as_str())
-                .filter(|s| !s.trim().is_empty())
-                .map(String::from);
-            let mut out_tools = Vec::new();
-            if let Some(tcs) = msg.get("tool_calls").and_then(|t| t.as_array()) {
-                for tc in tcs {
-                    let id = tc.get("id").and_then(|x| x.as_str()).unwrap_or("call_1").to_string();
-                    let func = tc.get("function").unwrap_or(&Value::Null);
-                    let name = func.get("name").and_then(|x| x.as_str()).unwrap_or_default().to_string();
-                    let args = func
-                        .get("arguments")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("{}")
-                        .to_string();
-                    out_tools.push(ToolCallSpec {
-                        id,
-                        name,
-                        arguments_json: args,
-                    });
+
+            // Fallback if upstream returned standard non-streaming JSON
+            if !ct.contains("text/event-stream") {
+                let v: Value = resp.json().await?;
+                let choice = v
+                    .get("choices")
+                    .and_then(|c| c.get(0))
+                    .ok_or_else(|| anyhow!("Javobda choices bo'sh"))?;
+                let msg = choice.get("message").unwrap_or(&Value::Null);
+                let content = msg.get("content").and_then(|c| c.as_str()).unwrap_or("").to_string();
+                let reasoning = msg
+                    .get("reasoning_content")
+                    .or_else(|| msg.get("reasoning"))
+                    .and_then(|r| r.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(String::from);
+                if let Some(r) = &reasoning {
+                    on_delta(StreamDelta::Reasoning(r.clone()));
+                }
+                if !content.is_empty() {
+                    on_delta(StreamDelta::Content(content.clone()));
+                }
+                let mut out_tools = Vec::new();
+                if let Some(tcs) = msg.get("tool_calls").and_then(|t| t.as_array()) {
+                    for tc in tcs {
+                        let id = tc.get("id").and_then(|x| x.as_str()).unwrap_or("call_1").to_string();
+                        let func = tc.get("function").unwrap_or(&Value::Null);
+                        let name = func.get("name").and_then(|x| x.as_str()).unwrap_or_default().to_string();
+                        let args = func.get("arguments").and_then(|x| x.as_str()).unwrap_or("{}").to_string();
+                        out_tools.push(ToolCallSpec { id, name, arguments_json: args });
+                    }
+                }
+                let usage = v.get("usage").map(|u| ProviderUsageRecord {
+                    prompt_tokens: u.get("prompt_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
+                    completion_tokens: u.get("completion_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
+                    total_tokens: u.get("total_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
+                    cost_usd: u.get("cost").and_then(|x| x.as_f64()),
+                    measured_at: Utc::now().to_rfc3339(),
+                });
+                return Ok(CompletionResult {
+                    content,
+                    reasoning_summary: reasoning,
+                    tool_calls: out_tools,
+                    usage,
+                    finish_reason: choice.get("finish_reason").and_then(|x| x.as_str()).unwrap_or("stop").to_string(),
+                    latency_ms: start.elapsed().as_millis() as u64,
+                });
+            }
+
+            // Parse OpenAI SSE chunks live!
+            let mut content = String::new();
+            let mut reasoning = String::new();
+            let mut finish_reason = String::from("stop");
+            let mut usage: Option<ProviderUsageRecord> = None;
+            let mut tool_acc: std::collections::BTreeMap<usize, (String, String, String)> = std::collections::BTreeMap::new();
+            let mut buf = String::new();
+            let mut byte_stream = resp.bytes_stream();
+
+            while let Some(chunk) = byte_stream.next().await {
+                let bytes = chunk?;
+                buf.push_str(&String::from_utf8_lossy(&bytes));
+                while let Some(nl) = buf.find('\n') {
+                    let line = buf[..nl].trim().to_string();
+                    buf.drain(..=nl);
+                    let Some(data) = line.strip_prefix("data:") else { continue };
+                    let data = data.trim();
+                    if data == "[DONE]" || data.is_empty() {
+                        continue;
+                    }
+                    if let Ok(v) = serde_json::from_str::<Value>(data) {
+                        if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
+                            usage = Some(ProviderUsageRecord {
+                                prompt_tokens: u.get("prompt_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
+                                completion_tokens: u.get("completion_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
+                                total_tokens: u.get("total_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
+                                cost_usd: u.get("cost").and_then(|x| x.as_f64()),
+                                measured_at: Utc::now().to_rfc3339(),
+                            });
+                        }
+                        if let Some(choice) = v.get("choices").and_then(|c| c.get(0)) {
+                            if let Some(fr) = choice.get("finish_reason").and_then(|x| x.as_str()) {
+                                finish_reason = fr.to_string();
+                            }
+                            if let Some(delta) = choice.get("delta") {
+                                if let Some(rc) = delta
+                                    .get("reasoning_content")
+                                    .or_else(|| delta.get("reasoning"))
+                                    .and_then(|x| x.as_str())
+                                {
+                                    if !rc.is_empty() {
+                                        reasoning.push_str(rc);
+                                        on_delta(StreamDelta::Reasoning(rc.to_string()));
+                                    }
+                                }
+                                if let Some(c) = delta.get("content").and_then(|x| x.as_str()) {
+                                    if !c.is_empty() {
+                                        content.push_str(c);
+                                        on_delta(StreamDelta::Content(c.to_string()));
+                                    }
+                                }
+                                if let Some(tcs) = delta.get("tool_calls").and_then(|x| x.as_array()) {
+                                    for tc in tcs {
+                                        let idx = tc.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                                        let entry = tool_acc.entry(idx).or_insert_with(|| (String::new(), String::new(), String::new()));
+                                        if let Some(id) = tc.get("id").and_then(|x| x.as_str()) {
+                                            entry.0 = id.to_string();
+                                        }
+                                        if let Some(f) = tc.get("function") {
+                                            if let Some(n) = f.get("name").and_then(|x| x.as_str()) {
+                                                entry.1.push_str(n);
+                                            }
+                                            if let Some(a) = f.get("arguments").and_then(|x| x.as_str()) {
+                                                entry.2.push_str(a);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
-            let usage = v.get("usage").map(|u| ProviderUsageRecord {
-                prompt_tokens: u.get("prompt_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
-                completion_tokens: u.get("completion_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
-                total_tokens: u.get("total_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
-                cost_usd: u.get("cost").and_then(|x| x.as_f64()),
-                measured_at: Utc::now().to_rfc3339(),
-            });
+
+            let out_tools = tool_acc
+                .into_iter()
+                .map(|(idx, (id, name, args))| ToolCallSpec {
+                    id: if id.is_empty() { format!("call_{idx}") } else { id },
+                    name,
+                    arguments_json: if args.is_empty() { "{}".into() } else { args },
+                })
+                .collect();
+
             Ok(CompletionResult {
                 content,
-                reasoning_summary: reasoning,
+                reasoning_summary: if reasoning.is_empty() { None } else { Some(reasoning) },
                 tool_calls: out_tools,
                 usage,
-                finish_reason: choice
-                    .get("finish_reason")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("stop")
-                    .to_string(),
+                finish_reason,
                 latency_ms: start.elapsed().as_millis() as u64,
             })
         }

@@ -2,12 +2,13 @@ use crate::approvals::resolve_approval;
 use crate::browser::{run_isolated_browser_session, BrowserRunRequest};
 use crate::context::{compact_conversation, compute_context_breakdown, CompactableTurn};
 use crate::db::Database;
-use crate::engine::{RunManager, StartRunRequest};
+use crate::engine::{AttachmentInput, RunManager, StartRunRequest};
 use crate::extensions::{
     install_or_upgrade_plugin, list_plugins, load_skill_detail, scan_skills, McpClient, PluginManifest,
 };
+use crate::google_auth::{GoogleAuthManager, StartLoopbackOptions};
 use crate::models::{BotProfile, ExecutionMode, PermissionProfile, RunEvent};
-use crate::orchestrator::update_bot_profile;
+use crate::orchestrator::{create_bot_profile, update_bot_profile};
 use crate::providers::{
     list_cached_models, list_providers, refresh_provider_models, save_provider_key,
     test_provider_connection, upsert_custom_provider,
@@ -39,6 +40,7 @@ use tower_http::cors::{Any, CorsLayer};
 pub struct AppState {
     pub db: Arc<Database>,
     pub runs: Arc<RunManager>,
+    pub google_auth: Arc<GoogleAuthManager>,
     pub auth_token: Option<String>,
     pub runtime_dir: PathBuf,
     pub global_skills_dir: PathBuf,
@@ -79,6 +81,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/recovery", get(get_recovery))
         .route("/api/settings", get(get_settings).put(put_setting))
         .route("/api/diagnostics/export", get(export_diagnostics))
+        .route("/api/auth/google/status", get(api_google_auth_status))
+        .route("/api/auth/google/config", post(api_google_auth_config))
+        .route("/api/auth/google/start", post(api_google_auth_start))
+        .route("/api/auth/google/logout", post(api_google_auth_logout))
         .route("/api/workspaces", get(list_workspaces).post(select_workspace))
         .route("/api/workspaces/tree", post(workspace_tree))
         .route("/api/workspaces/tasks", post(workspace_tasks))
@@ -87,7 +93,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/providers/:id/test", post(probe_provider))
         .route("/api/models", get(get_models))
         .route("/api/models/refresh", post(refresh_models))
-        .route("/api/bots", get(get_bots))
+        .route("/api/bots", get(get_bots).post(create_bot))
         .route("/api/bots/:id", put(edit_bot))
         .route("/api/conversations", get(list_conversations).post(create_conversation))
         .route("/api/conversations/:id/messages", get(list_messages))
@@ -118,7 +124,7 @@ pub fn build_router(state: AppState) -> Router {
 }
 
 async fn healthz() -> Json<Value> {
-    Json(json!({ "ok": true, "service": "gemini-bots-runtime", "version": "0.1.0" }))
+    Json(json!({ "ok": true, "service": "gemini-bots-runtime", "version": "0.3.0" }))
 }
 
 async fn readyz(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
@@ -220,6 +226,13 @@ async fn export_diagnostics(
                 }
             }
         };
+    }
+    for key in ["google_oauth_client_secret", "google_oauth_tokens"] {
+        if let Ok(Some(enc)) = crate::google_auth::read_global_setting(&state.db, key) {
+            if let Ok(plain) = crate::security::DpapiSecretStore::unprotect(&enc) {
+                known_secrets.push(plain);
+            }
+        }
     }
     let providers = list_providers(&state.db).map_err(err_resp)?;
     let raw_dump = serde_json::to_string_pretty(&json!({
@@ -625,6 +638,9 @@ struct ApiStartRunBody {
     user_prompt: String,
     max_cost_usd: Option<f64>,
     max_steps: Option<usize>,
+    #[serde(default)]
+    attachments: Vec<AttachmentInput>,
+    async_mode: Option<bool>,
 }
 
 async fn start_run(
@@ -647,7 +663,46 @@ async fn start_run(
         max_steps: body.max_steps,
         scope_nonce: nonce,
         explicit_external_grant: None,
+        attachments: body.attachments,
     };
+
+    if body.async_mode.unwrap_or(false) {
+        let run_id = format!("run_{}", uuid::Uuid::new_v4().simple());
+        // Pre-insert run row synchronously so immediate GET /events finds it cleanly
+        {
+            let now = Utc::now().to_rfc3339();
+            let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+            conn.execute(
+                "INSERT OR IGNORE INTO conversations(id, title, bot_id, bot_version, created_at, updated_at) VALUES (?1,?2,?3,1,?4,?4)",
+                params![req.conversation_id, req.user_prompt.chars().take(60).collect::<String>(), req.bot_id, now],
+            ).map_err(|e| err_resp(e.into()))?;
+            conn.execute(
+                "INSERT INTO runs(id, conversation_id, workspace_root, bot_id, bot_version, execution_mode, permission_profile, provider_id, model_id, goal, success_criteria, max_cost_usd, max_steps, status, started_at)
+                 VALUES (?1,?2,?3,?4,1,?5,?6,?7,?8,?9,'Dalil bilan yakunlash',?10,?11,'running',?12)",
+                params![
+                    run_id,
+                    req.conversation_id,
+                    req.workspace_root,
+                    req.bot_id,
+                    serde_json::to_string(&req.execution_mode).unwrap().trim_matches('"'),
+                    serde_json::to_string(&req.permission_profile).unwrap().trim_matches('"'),
+                    req.provider_id,
+                    req.model_id,
+                    req.user_prompt,
+                    req.max_cost_usd,
+                    req.max_steps.unwrap_or(10) as i64,
+                    now
+                ],
+            ).map_err(|e| err_resp(e.into()))?;
+        }
+        let runs = state.runs.clone();
+        let spawn_id = run_id.clone();
+        tokio::spawn(async move {
+            let _ = runs.run_prompt_with_id(spawn_id, req).await;
+        });
+        return Ok(Json(json!({ "run_id": run_id, "status": "running" })));
+    }
+
     let out = state.runs.run_prompt(req).await.map_err(err_resp)?;
     Ok(Json(out))
 }
@@ -839,6 +894,11 @@ async fn decide_approval(
         &nonce,
     )
     .map_err(err_resp)?;
+
+    // If an active async agent loop is paused waiting for this approval, wake it up so it executes & continues!
+    if state.runs.notify_approval_waiter(&approval_id, body.approve) {
+        return Ok(Json(json!({ "approval": resolved, "resumed_loop": true })));
+    }
 
     if body.approve {
         // Execute the approved tool_call now
@@ -1229,4 +1289,86 @@ async fn api_get_artifact(
         )
         .map_err(|e| err_resp(e.into()))?;
     Ok(Json(json!({ "artifact": art })))
+}
+
+#[derive(Deserialize)]
+struct CreateBotBody {
+    name: String,
+    role: Option<String>,
+    system_prompt: Option<String>,
+    model_policy: Option<String>,
+    enabled_skills: Option<Vec<String>>,
+}
+
+async fn create_bot(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<CreateBotBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let role = body.role.unwrap_or_else(|| "specialist".into());
+    let prompt = body.system_prompt.unwrap_or_else(|| {
+        "Siz Gemini Bots studiyasining ixtisoslashgan yordamchi botisiz. Vazifani aniq va dalillar bilan bajaring.".into()
+    });
+    let policy = body.model_policy.unwrap_or_else(|| "balanced".into());
+    let skills = body.enabled_skills.unwrap_or_default();
+    let bot = create_bot_profile(&state.db, &body.name, &role, &prompt, &policy, &skills)
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "bot": bot })))
+}
+
+async fn api_google_auth_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let status = state.google_auth.get_status(&state.db).map_err(err_resp)?;
+    Ok(Json(json!({ "auth": status })))
+}
+
+#[derive(Deserialize)]
+struct GoogleAuthConfigBody {
+    client_id: String,
+    client_secret: Option<String>,
+}
+
+async fn api_google_auth_config(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<GoogleAuthConfigBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let status = state
+        .google_auth
+        .save_config(&state.db, &body.client_id, body.client_secret.as_deref())
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "auth": status })))
+}
+
+async fn api_google_auth_start(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let res = state
+        .google_auth
+        .start_loopback_login(
+            state.db.clone(),
+            StartLoopbackOptions {
+                open_browser: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "started": res })))
+}
+
+async fn api_google_auth_logout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let status = state.google_auth.logout(&state.db).map_err(err_resp)?;
+    Ok(Json(json!({ "auth": status })))
 }

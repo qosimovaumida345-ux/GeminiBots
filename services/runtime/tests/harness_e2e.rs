@@ -1,0 +1,312 @@
+use axum::{
+    extract::State,
+    response::sse::{Event, Sse},
+    routing::post,
+    Json, Router,
+};
+use gemini_bots_runtime::db::Database;
+use gemini_bots_runtime::engine::RunManager;
+use gemini_bots_runtime::google_auth::GoogleAuthManager;
+use gemini_bots_runtime::models::{ExecutionMode, PermissionProfile};
+use gemini_bots_runtime::providers::upsert_custom_provider;
+use gemini_bots_runtime::server::{build_router, AppState};
+use serde_json::{json, Value};
+use std::convert::Infallible;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
+};
+use tempfile::tempdir;
+
+#[derive(Clone)]
+struct MockLlmState {
+    turn: Arc<AtomicUsize>,
+    seen_prompts: Arc<Mutex<Vec<String>>>,
+}
+
+async fn mock_chat_completions(
+    State(st): State<MockLlmState>,
+    Json(body): Json<Value>,
+) -> Sse<impl futures::stream::Stream<Item = Result<Event, Infallible>>> {
+    let idx = st.turn.fetch_add(1, Ordering::SeqCst);
+    let msgs_str = body.to_string();
+    st.seen_prompts.lock().unwrap().push(msgs_str);
+
+    let chunks: Vec<String> = match idx {
+        0 => {
+            // Turn 0: stream reasoning + call folder_tree & update_plan & memory_save
+            vec![
+                json!({"choices":[{"delta":{"reasoning_content":"Avval loyiha tuzilmasini ko'rib chiqaman."}}]}).to_string(),
+                json!({"choices":[{"delta":{"tool_calls":[
+                    {"index":0,"id":"c_plan","function":{"name":"update_plan","arguments":"{\"steps\":[{\"title\":\"Kodni o'qish\",\"status\":\"in_progress\"},{\"title\":\"Tuzatish\",\"status\":\"pending\"}]}"}},
+                    {"index":1,"id":"c_tree","function":{"name":"folder_tree","arguments":"{\"max_depth\":3}"}},
+                    {"index":2,"id":"c_mem","function":{"name":"memory_save","arguments":"{\"key\":\"stack\",\"value\":\"Node test\"}"}}
+                ]}}]}).to_string(),
+                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":120,"completion_tokens":40,"total_tokens":160}}).to_string(),
+            ]
+        }
+        1 => {
+            // Turn 1: call edit_file_block (pauses for approval!) + delegate_subagents
+            vec![
+                json!({"choices":[{"delta":{"reasoning_content":"Endi xato blokni tuzataman va subagentlarni ishga tushiraman."}}]}).to_string(),
+                json!({"choices":[{"delta":{"tool_calls":[
+                    {"index":0,"id":"c_sub","function":{"name":"delegate_subagents","arguments":"{\"tasks\":[{\"bot_slug\":\"reviewer\",\"goal\":\"Kodni tekshir\",\"target_files\":[\"app.js\"]}]}"}},
+                    {"index":1,"id":"c_edit","function":{"name":"edit_file_block","arguments":"{\"path\":\"app.js\",\"target\":\"return false;\",\"replacement\":\"return true;\"}"}}
+                ]}}]}).to_string(),
+                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}).to_string(),
+            ]
+        }
+        2 => {
+            // Turn 2 (AFTER approval woke up the loop!): run terminal_exec test + finish!
+            vec![
+                json!({"choices":[{"delta":{"tool_calls":[
+                    {"index":0,"id":"c_term","function":{"name":"terminal_exec","arguments":"{\"executable\":\"node\",\"args\":[\"-e\",\"process.exit(0)\"]}"}}
+                ]}}]}).to_string(),
+                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}).to_string(),
+            ]
+        }
+        _ => {
+            // Final turn (and multi-turn follow-up): stream Uzbek text tokens!
+            vec![
+                json!({"choices":[{"delta":{"content":"Muammo "}}]}).to_string(),
+                json!({"choices":[{"delta":{"content":"tuzatildi va test o'tdi."}}]}).to_string(),
+                json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":200,"completion_tokens":15,"total_tokens":215}}).to_string(),
+            ]
+        }
+    };
+
+    let s = async_stream::stream! {
+        for c in chunks {
+            yield Ok(Event::default().data(c));
+        }
+        yield Ok(Event::default().data("[DONE]"));
+    };
+    Sse::new(s)
+}
+
+#[tokio::test]
+async fn full_agent_harness_streams_pauses_resumes_and_enforces_safety_hooks() {
+    let mock_state = MockLlmState {
+        turn: Arc::new(AtomicUsize::new(0)),
+        seen_prompts: Arc::new(Mutex::new(Vec::new())),
+    };
+    let mock_app = Router::new()
+        .route("/v1/chat/completions", post(mock_chat_completions))
+        .with_state(mock_state.clone());
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_app).await;
+    });
+
+    let dir = tempdir().unwrap();
+    let db = Arc::new(Database::open_with_migrations(&dir.path().join("studio.db")).unwrap());
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("app.js"), "export function ok() {\n  return false;\n}\n").unwrap();
+
+    // Register mock provider
+    upsert_custom_provider(
+        &db,
+        Some("mock_oai".into()),
+        "Mock OpenAI".into(),
+        "openai_compat".into(),
+        format!("http://{mock_addr}/v1"),
+        Some("mock-coder".into()),
+        None,
+        None,
+        Some("sk-mock-local-123".into()),
+    )
+    .unwrap();
+
+    let runs = Arc::new(RunManager::new(db.clone()));
+    let state = AppState {
+        db: db.clone(),
+        runs: runs.clone(),
+        google_auth: Arc::new(GoogleAuthManager::new()),
+        auth_token: None,
+        runtime_dir: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        global_skills_dir: dir.path().join("skills"),
+        scope_nonce: Arc::new(Mutex::new("nonce-harness".into())),
+    };
+    let app = build_router(state);
+    let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rt_addr = rt_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(rt_listener, app).await;
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{rt_addr}");
+
+    // 1. Verify default theme in DB is 'dark'
+    let set_resp: Value = client
+        .get(format!("{base}/api/settings?scope=global"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(set_resp["settings"]["theme"]["value"], "dark");
+
+    // 2. Verify safety hooks block catastrophic rm -rf & secret writes
+    assert!(gemini_bots_runtime::tools::check_pre_tool_hooks(
+        "terminal_exec",
+        &json!({ "executable": "rm", "args": ["-rf", "/"] })
+    )
+    .is_err());
+    assert!(gemini_bots_runtime::tools::check_pre_tool_hooks(
+        "apply_patch",
+        &json!({ "path": "a.txt", "new_content": "nvapi-secretshouldbeblocked123" })
+    )
+    .is_err());
+
+    // 3. Start async run in AskEveryTime mode -> agent streams & pauses for edit_file_block approval!
+    let start_res: Value = client
+        .post(format!("{base}/api/runs"))
+        .json(&json!({
+            "conversation_id": "conv_harness",
+            "workspace_root": ws.to_string_lossy(),
+            "bot_id": "bot_koordinator",
+            "execution_mode": ExecutionMode::Execute,
+            "permission_profile": PermissionProfile::AskEveryTime,
+            "provider_id": "mock_oai",
+            "model_id": "mock-coder",
+            "user_prompt": "Xatoni tuzat va tekshir",
+            "async_mode": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let run_id = start_res["run_id"].as_str().unwrap().to_string();
+
+    // Poll DB/approvals until edit_file_block approval is pending
+    let mut pending_appr: Option<(String, String)> = None;
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let conn = db.conn.lock().unwrap();
+        if let Ok(row) = conn.query_row(
+            "SELECT id, approval_hash FROM approvals WHERE run_id = ?1 AND decision = 'pending' LIMIT 1",
+            rusqlite::params![run_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        ) {
+            pending_appr = Some(row);
+            break;
+        }
+    }
+    let (appr_id, appr_hash) = pending_appr.expect("Agent loop must pause for edit_file_block approval");
+
+    // 4. Approve -> wakes the SAME loop so it writes app.js, runs terminal_exec, and completes!
+    let appr_res: Value = client
+        .post(format!("{base}/api/approvals/{appr_id}"))
+        .json(&json!({
+            "approve": true,
+            "approval_hash": appr_hash,
+            "workspace_root": ws.to_string_lossy()
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(appr_res["resumed_loop"], true);
+
+    // Wait for completion, automatically approving any secondary AskEveryTime gate (e.g. terminal_exec)
+    let mut final_status = String::new();
+    for _ in 0..60 {
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let maybe_next_appr: Option<(String, String)> = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT id, approval_hash FROM approvals WHERE run_id = ?1 AND decision = 'pending' LIMIT 1",
+                rusqlite::params![run_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .ok()
+        };
+        if let Some((next_id, next_hash)) = maybe_next_appr {
+            let _ = client
+                .post(format!("{base}/api/approvals/{next_id}"))
+                .json(&json!({
+                    "approve": true,
+                    "approval_hash": next_hash,
+                    "workspace_root": ws.to_string_lossy()
+                }))
+                .send()
+                .await;
+        }
+        let r: Value = client
+            .get(format!("{base}/api/runs/{run_id}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        final_status = r["run"]["status"].as_str().unwrap_or("").to_string();
+        if final_status == "completed" {
+            break;
+        }
+    }
+    assert_eq!(final_status, "completed");
+
+    // Confirm surgical edit persisted to disk!
+    let edited = std::fs::read_to_string(ws.join("app.js")).unwrap();
+    assert!(edited.contains("return true;"));
+
+    // Confirm streaming events (reasoning_delta, plan_updated, folder_tree_artifact, subagent_completed, token_delta) were recorded!
+    let kinds: Vec<String> = {
+        let conn = db.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT kind FROM run_events WHERE run_id = ?1")
+            .unwrap();
+        let mapped = stmt
+            .query_map(rusqlite::params![run_id], |r| r.get::<_, String>(0))
+            .unwrap();
+        mapped.filter_map(|x| x.ok()).collect()
+    };
+    for expected_kind in [
+        "reasoning_delta",
+        "plan_updated",
+        "folder_tree_artifact",
+        "subagent_completed",
+        "approval_required",
+        "token_delta",
+        "run_completed",
+    ] {
+        assert!(
+            kinds.iter().any(|k| k == expected_kind),
+            "Missing event kind {expected_kind}; got {kinds:?}"
+        );
+    }
+
+    // 5. Turn 2 multi-turn memory verification: next prompt sees Turn 1 in history!
+    let turn2: Value = client
+        .post(format!("{base}/api/runs"))
+        .json(&json!({
+            "conversation_id": "conv_harness",
+            "workspace_root": ws.to_string_lossy(),
+            "bot_id": "bot_koordinator",
+            "execution_mode": ExecutionMode::Execute,
+            "permission_profile": PermissionProfile::AutoApprove,
+            "provider_id": "mock_oai",
+            "model_id": "mock-coder",
+            "user_prompt": "Oldingi qadamda nima qilding?"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(turn2["status"], "completed");
+    let prompts = mock_state.seen_prompts.lock().unwrap();
+    let last_prompt = prompts.last().unwrap();
+    assert!(last_prompt.contains("Xatoni tuzat va tekshir"));
+    assert!(last_prompt.contains("Muammo tuzatildi va test o'tdi."));
+}

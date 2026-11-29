@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Bot,
   CalendarClock,
   Cpu,
   FolderOpen,
@@ -11,9 +10,8 @@ import {
   Puzzle,
   Send,
   Settings,
+  SlidersHorizontal,
   Square,
-  ChevronDown,
-  ChevronRight,
   Gauge,
 } from 'lucide-react';
 import {
@@ -32,27 +30,50 @@ import {
 import { renderSafeMarkdown } from './lib/markdown';
 import { ApprovalCard } from './components/ApprovalCard';
 import { FolderTreeViewer } from './components/FolderTreeViewer';
-import { BotsView, ExtensionsView, ModelsView, SchedulesView } from './components/SecondaryViews';
+import { ActivityVisualizer } from './components/ActivityVisualizer';
+import { ThinkingDrawer } from './components/ThinkingDrawer';
+import { LivePlanAndSubagents, type PlanStepItem, type SubagentLaneItem } from './components/LivePlanAndSubagents';
+import {
+  GeminiBot3D,
+  getDefaultAvatarForBot,
+  type BotAvatarConfig,
+  type BotMood,
+} from './components/GeminiBot3D';
+import { BotStudioView } from './components/BotStudioView';
+import { GoogleAuthModal, type GoogleAuthStatus } from './components/GoogleAuthModal';
+import { ExtensionsView, ModelsView, SchedulesView } from './components/SecondaryViews';
 import { SettingsView } from './components/SettingsView';
 
 type ActiveView = 'chat' | 'bots' | 'models' | 'extensions' | 'schedules' | 'settings';
+
+const STARTER_PROMPTS = [
+  'Loyiha arxitekturasini qisqa tushuntir',
+  'Oxirgi xatoni top va unit test yoz',
+  'Papka tuzilmasini ko‘rsat',
+  'Yangi komponent uchun reja tuz',
+];
 
 export function App() {
   const [client, setClient] = useState<RuntimeApiClient | null>(null);
   const [view, setView] = useState<ActiveView>('chat');
   const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [theme, setTheme] = useState<'light' | 'dark'>('light');
-  const [fontMode, setFontMode] = useState<'sans' | 'serif'>('sans');
+  const [theme, setTheme] = useState<'light' | 'dark'>('dark');
+  const [fontMode, setFontMode] = useState<'sans' | 'serif' | 'mono'>('sans');
+  const [fontSize, setFontSize] = useState<string>('14px');
   const [reducedMotion, setReducedMotion] = useState(false);
 
   const [providers, setProviders] = useState<ProviderConfig[]>([]);
   const [models, setModels] = useState<ModelMetadata[]>([]);
   const [bots, setBots] = useState<BotProfile[]>([]);
+  const [avatarMap, setAvatarMap] = useState<Record<string, BotAvatarConfig>>({});
+  const [googleAuthStatus, setGoogleAuthStatus] = useState<GoogleAuthStatus | null>(null);
+  const [showGoogleAuthModal, setShowGoogleAuthModal] = useState(false);
+
   const [conversations, setConversations] = useState<any[]>([]);
   const [activeConvId, setActiveConvId] = useState<string>('conv_default');
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [draftByConv, setDraftByConv] = useState<Record<string, string>>({});
-  const [attachments, setAttachments] = useState<{ name: string; size: number; text: string }[]>([]);
+  const [attachments, setAttachments] = useState<{ name: string; size: number; content: string }[]>([]);
 
   const [workspaceRoot, setWorkspaceRoot] = useState<string | null>(null);
   const [selectedBotId, setSelectedBotId] = useState<string>('bot_koordinator');
@@ -67,7 +88,11 @@ export function App() {
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [runStatusText, setRunStatusText] = useState<string>('');
   const [runStatusState, setRunStatusState] = useState<'idle' | 'running' | 'waiting' | 'error'>('idle');
+  const [runEvents, setRunEvents] = useState<RunEvent[]>([]);
+  const [livePlanSteps, setLivePlanSteps] = useState<PlanStepItem[]>([]);
+  const [liveSubagents, setLiveSubagents] = useState<SubagentLaneItem[]>([]);
   const [pendingApproval, setPendingApproval] = useState<ApprovalRequestPayload | null>(null);
+  const [justFinishedHappy, setJustFinishedHappy] = useState(false);
 
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [showContextModal, setShowContextModal] = useState(false);
@@ -75,7 +100,9 @@ export function App() {
   const [isComposingIme, setIsComposingIme] = useState(false);
 
   const unsubSseRef = useRef<(() => void) | null>(null);
+  const happyTimerRef = useRef<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
 
   const currentDraft = draftByConv[activeConvId] ?? '';
   const setCurrentDraft = (val: string) =>
@@ -96,26 +123,40 @@ export function App() {
   };
 
   const loadInitialData = async (api: RuntimeApiClient) => {
-    const [provRes, modRes, botRes, convRes, setRes] = await Promise.all([
+    const [provRes, modRes, botRes, convRes, setRes, authRes] = await Promise.all([
       api.req<{ providers: ProviderConfig[] }>('/api/providers'),
       api.req<{ models: ModelMetadata[] }>('/api/models'),
       api.req<{ bots: BotProfile[] }>('/api/bots'),
       api.req<{ conversations: any[] }>('/api/conversations'),
       api.req<{ settings: Record<string, { value: string }> }>('/api/settings?scope=global'),
+      api.req<{ auth: GoogleAuthStatus }>('/api/auth/google/status').catch(() => ({ auth: null })),
     ]);
 
     setProviders(provRes.providers);
     setModels(modRes.models);
     setBots(botRes.bots);
     setConversations(convRes.conversations);
+    if (authRes?.auth) setGoogleAuthStatus(authRes.auth);
+
+    const parsedAvatars: Record<string, BotAvatarConfig> = {};
+    for (const [k, entry] of Object.entries(setRes.settings || {})) {
+      if (k.startsWith('bot_avatar:') && entry?.value) {
+        try {
+          parsedAvatars[k.slice('bot_avatar:'.length)] = JSON.parse(entry.value);
+        } catch {}
+      }
+    }
+    setAvatarMap(parsedAvatars);
 
     const gSys = setRes.settings?.system_prompt?.value || '';
-    const th = (setRes.settings?.theme?.value as 'light' | 'dark') || 'light';
-    const fm = (setRes.settings?.font_mode?.value as 'sans' | 'serif') || 'sans';
+    const th = (setRes.settings?.theme?.value as 'light' | 'dark') || 'dark';
+    const fm = (setRes.settings?.font_mode?.value as 'sans' | 'serif' | 'mono') || 'sans';
+    const fs = setRes.settings?.font_size?.value || '14px';
     const rm = setRes.settings?.reduced_motion?.value === 'true';
     setGlobalSystemPrompt(gSys);
     setTheme(th);
     setFontMode(fm);
+    setFontSize(fs);
     setReducedMotion(rm);
 
     if (modRes.models.length > 0) {
@@ -124,7 +165,8 @@ export function App() {
     }
 
     const hasAnyConfiguredKey = provRes.providers.some((p) => p.has_key);
-    if (!hasAnyConfiguredKey && !localStorage.getItem('gemini_bots_onboarding_dismissed')) {
+    const isGoogleSignedIn = Boolean(authRes?.auth?.signed_in);
+    if (!hasAnyConfiguredKey && !isGoogleSignedIn && !localStorage.getItem('gemini_bots_onboarding_dismissed')) {
       setShowOnboarding(true);
     }
   };
@@ -133,6 +175,7 @@ export function App() {
     bootStudio().catch((e) => setRunStatusText(`Runtime ulanish xatosi: ${e.message}`));
     return () => {
       unsubSseRef.current?.();
+      if (happyTimerRef.current) window.clearTimeout(happyTimerRef.current);
     };
   }, []);
 
@@ -140,18 +183,50 @@ export function App() {
     document.documentElement.setAttribute('data-theme', theme);
     document.documentElement.setAttribute('data-font', fontMode);
     document.documentElement.setAttribute('data-reduced-motion', String(reducedMotion));
-  }, [theme, fontMode, reducedMotion]);
+    document.documentElement.style.setProperty('--prose-size', fontSize);
+  }, [theme, fontMode, fontSize, reducedMotion]);
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth' });
+  }, [messages, runEvents, pendingApproval, reducedMotion]);
 
   const activeModelMeta = useMemo(
     () => models.find((m) => m.id === selectedModelId && m.provider_id === selectedProviderId) || null,
     [models, selectedModelId, selectedProviderId],
   );
 
-  // Recalculate context breakdown reactively
+  const activeBot = useMemo(
+    () => bots.find((b) => b.id === selectedBotId) || bots[0] || null,
+    [bots, selectedBotId],
+  );
+
+  const activeBotAvatar = useMemo(
+    () =>
+      activeBot
+        ? avatarMap[activeBot.id] || getDefaultAvatarForBot(activeBot.id, activeBot.role)
+        : getDefaultAvatarForBot('bot_koordinator', 'coordinator'),
+    [activeBot, avatarMap],
+  );
+
+  const activeBotMood: BotMood = useMemo(() => {
+    if (runStatusState === 'error') return 'error';
+    if (pendingApproval) return 'waiting';
+    if (activeRunId) {
+      const last = runEvents[runEvents.length - 1];
+      if (last && (last.kind === 'tool_started' || last.kind === 'subagent_started')) {
+        return 'working';
+      }
+      return 'thinking';
+    }
+    if (justFinishedHappy) return 'happy';
+    if (currentDraft.trim().length > 0) return 'listening';
+    return 'idle';
+  }, [runStatusState, pendingApproval, activeRunId, runEvents, justFinishedHappy, currentDraft]);
+
   useEffect(() => {
     if (!client) return;
     const convText = messages.map((m) => m.content).join('\n');
-    const attText = attachments.map((a) => a.text).join('\n');
+    const attText = attachments.map((a) => a.content).join('\n');
     client
       .req<{ breakdown: ContextBreakdown }>('/api/context/breakdown', {
         method: 'POST',
@@ -162,7 +237,7 @@ export function App() {
           system_prompt: `${globalSystemPrompt}\n${workspaceSystemPrompt}`,
           conversation_text: convText,
           skill_metadata_text: '',
-          tool_schemas_text: 'folder_tree grep_text read_file_range apply_patch terminal_exec',
+          tool_schemas_text: '17 agent tools',
           attachments_text: attText,
           tool_results_text: '',
         }),
@@ -170,6 +245,19 @@ export function App() {
       .then((r) => setContextBreakdown(r.breakdown))
       .catch(() => {});
   }, [client, messages, attachments, selectedModelId, activeModelMeta, globalSystemPrompt, workspaceSystemPrompt]);
+
+  const handleAvatarChange = async (botId: string, next: BotAvatarConfig) => {
+    setAvatarMap((prev) => ({ ...prev, [botId]: next }));
+    if (!client) return;
+    await client.req('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify({
+        scope: 'global',
+        key: `bot_avatar:${botId}`,
+        value: JSON.stringify(next),
+      }),
+    });
+  };
 
   const handlePickWorkspace = async () => {
     if (!client) return;
@@ -182,7 +270,10 @@ export function App() {
       } catch {}
     }
     if (!chosenPath) {
-      chosenPath = window.prompt('Loyiha papkasining to‘liq yo‘lini kiriting:', workspaceRoot || 'C:\\Users\\user\\Desktop\\Gemini Bots');
+      chosenPath = window.prompt(
+        'Loyiha papkasining to‘liq yo‘lini kiriting:',
+        workspaceRoot || 'C:\\Users\\user\\Desktop\\Gemini Bots',
+      );
     }
     if (!chosenPath) return;
     const res = await client.req<{ root_path: string }>('/api/workspaces', {
@@ -204,7 +295,7 @@ export function App() {
       reader.onload = () => {
         setAttachments((prev) => [
           ...prev,
-          { name: f.name, size: f.size, text: String(reader.result || '') },
+          { name: f.name, size: f.size, content: String(reader.result || '') },
         ]);
       };
       reader.readAsText(f);
@@ -216,27 +307,34 @@ export function App() {
     if (!client || !currentDraft.trim() || activeRunId) return;
     const promptText = currentDraft.trim();
     setCurrentDraft('');
-    const sentAtts = attachments.map((a) => ({ name: a.name, size: a.size }));
+    const sentAtts = attachments.map((a) => ({ name: a.name, size: a.size, content: a.content }));
     setAttachments([]);
 
+    const streamMsgId = `a_stream_${Date.now()}`;
     const userMsg: ChatMessage = {
       id: `u_${Date.now()}`,
       role: 'user',
       content: promptText,
-      attachments: sentAtts,
+      attachments: sentAtts.map((a) => ({ name: a.name, size: a.size })),
     };
-    setMessages((prev) => [...prev, userMsg]);
+    const placeholderAssistant: ChatMessage = {
+      id: streamMsgId,
+      role: 'assistant',
+      content: '',
+      reasoning_summary: '',
+      streaming: true,
+    };
+
+    setMessages((prev) => [...prev, userMsg, placeholderAssistant]);
+    setRunEvents([]);
+    setLivePlanSteps([]);
+    setLiveSubagents([]);
+    setPendingApproval(null);
     setRunStatusState('running');
     setRunStatusText('So‘rov yuborilmoqda...');
 
     try {
-      const res = await client.req<{
-        run_id: string;
-        status: string;
-        content: string;
-        reasoning_summary?: string | null;
-        pending_approval?: ApprovalRequestPayload | null;
-      }>('/api/runs', {
+      const res = await client.req<{ run_id: string; status: string }>('/api/runs', {
         method: 'POST',
         body: JSON.stringify({
           conversation_id: activeConvId,
@@ -247,36 +345,95 @@ export function App() {
           provider_id: selectedProviderId,
           model_id: selectedModelId,
           user_prompt: promptText,
+          attachments: sentAtts,
+          async_mode: true,
         }),
       });
 
       setActiveRunId(res.run_id);
       unsubSseRef.current?.();
       unsubSseRef.current = client.subscribeRunEvents(res.run_id, 0, (ev: RunEvent) => {
-        setRunStatusText(ev.summary);
-        if (ev.kind === 'run_failed') setRunStatusState('error');
-        if (ev.kind === 'approval_required') setRunStatusState('waiting');
-      });
+        setRunEvents((prev) => [...prev, ev]);
+        if (!['token_delta', 'reasoning_delta'].includes(ev.kind)) {
+          setRunStatusText(ev.summary);
+        }
 
-      if (res.pending_approval) {
-        setPendingApproval(res.pending_approval);
-        setRunStatusState('waiting');
-        setRunStatusText(`Tasdiq kutmoqda: ${res.pending_approval.tool_name}`);
-      } else {
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: `a_${Date.now()}`,
-            role: 'assistant',
-            content: res.content || '',
-            reasoning_summary: res.reasoning_summary,
-          },
-        ]);
-        setRunStatusState('idle');
-        setRunStatusText('');
-        setActiveRunId(null);
-      }
+        if (ev.kind === 'token_delta') {
+          const delta = String(ev.payload?.delta || '');
+          setMessages((prev) =>
+            prev.map((m) => (m.id === streamMsgId ? { ...m, content: m.content + delta, streaming: true } : m)),
+          );
+        } else if (ev.kind === 'reasoning_delta') {
+          const delta = String(ev.payload?.delta || '');
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === streamMsgId
+                ? { ...m, reasoning_summary: (m.reasoning_summary || '') + delta, streaming: true }
+                : m,
+            ),
+          );
+        } else if (ev.kind === 'folder_tree_artifact' && ev.payload?.tree) {
+          setMessages((prev) =>
+            prev.map((m) => (m.id === streamMsgId ? { ...m, folder_tree: ev.payload.tree as any } : m)),
+          );
+        } else if (ev.kind === 'plan_updated' && Array.isArray(ev.payload?.steps)) {
+          setLivePlanSteps(ev.payload.steps as PlanStepItem[]);
+        } else if (ev.kind === 'subagent_started') {
+          const tid = String(ev.payload?.task_id || ev.seq);
+          setLiveSubagents((prev) => [
+            ...prev,
+            {
+              task_id: tid,
+              bot_slug: String(ev.payload?.bot_slug || 'worker'),
+              goal: String(ev.payload?.goal || ''),
+              status: 'running',
+            },
+          ]);
+        } else if (ev.kind === 'subagent_completed') {
+          const tid = String(ev.payload?.task_id || '');
+          setLiveSubagents((prev) =>
+            prev.map((s) =>
+              s.task_id === tid
+                ? { ...s, status: 'completed', evidence_count: Number(ev.payload?.evidence_count ?? 0) }
+                : s,
+            ),
+          );
+        } else if (ev.kind === 'approval_required') {
+          setPendingApproval(ev.payload as unknown as ApprovalRequestPayload);
+          setRunStatusState('waiting');
+        } else if (ev.kind === 'run_completed') {
+          const finalContent = String(ev.payload?.content || '');
+          const finalReason = ev.payload?.reasoning_summary ? String(ev.payload.reasoning_summary) : null;
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === streamMsgId
+                ? {
+                    ...m,
+                    content: finalContent || m.content,
+                    reasoning_summary: finalReason || m.reasoning_summary || null,
+                    streaming: false,
+                  }
+                : m,
+            ),
+          );
+          setRunStatusState('idle');
+          setRunStatusText('Vazifa yakunlandi');
+          setActiveRunId(null);
+          setJustFinishedHappy(true);
+          if (happyTimerRef.current) window.clearTimeout(happyTimerRef.current);
+          happyTimerRef.current = window.setTimeout(() => setJustFinishedHappy(false), 3200);
+          unsubSseRef.current?.();
+        } else if (ev.kind === 'run_failed' || ev.kind === 'run_canceled') {
+          setMessages((prev) =>
+            prev.map((m) => (m.id === streamMsgId ? { ...m, streaming: false } : m)),
+          );
+          setRunStatusState(ev.kind === 'run_failed' ? 'error' : 'idle');
+          setActiveRunId(null);
+          unsubSseRef.current?.();
+        }
+      });
     } catch (err: any) {
+      setMessages((prev) => prev.map((m) => (m.id === streamMsgId ? { ...m, streaming: false } : m)));
       setRunStatusState('error');
       setRunStatusText(`Xato: ${err.message}`);
       setActiveRunId(null);
@@ -287,34 +444,40 @@ export function App() {
     if (!client || !activeRunId) return;
     await client.req(`/api/runs/${activeRunId}/cancel`, { method: 'POST' });
     setActiveRunId(null);
+    setPendingApproval(null);
     setRunStatusState('idle');
     setRunStatusText('Bekor qilindi');
   };
 
   const handleApprovalDecision = async (approve: boolean) => {
     if (!client || !pendingApproval) return;
+    const current = pendingApproval;
+    setPendingApproval(null);
+    setRunStatusState('running');
+    setRunStatusText(approve ? 'Tasdiqlandi — bajarilmoqda...' : 'Rad etildi — agent xabardor qilindi...');
     try {
-      const res = await client.req<{ execution_output?: string }>(`/api/approvals/${pendingApproval.id}`, {
+      const res = await client.req<{ resumed_loop?: boolean; execution_output?: string }>(`/api/approvals/${current.id}`, {
         method: 'POST',
         body: JSON.stringify({
           approve,
-          approval_hash: pendingApproval.approval_hash,
-          workspace_root: pendingApproval.workspace_root,
+          approval_hash: current.approval_hash,
+          workspace_root: current.workspace_root,
         }),
       });
-      setPendingApproval(null);
-      setRunStatusState('idle');
-      setActiveRunId(null);
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `appr_${Date.now()}`,
-          role: 'assistant',
-          content: approve
-            ? `Tasdiqlandi va bajarildi:\n\`\`\`\n${res.execution_output || 'Bajarildi'}\n\`\`\``
-            : 'Foydalanuvchi tomonidan rad etildi. Diskdagi fayl o‘zgartirilmadi.',
-        },
-      ]);
+      if (!res.resumed_loop) {
+        setRunStatusState('idle');
+        setActiveRunId(null);
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `appr_${Date.now()}`,
+            role: 'assistant',
+            content: approve
+              ? `Tasdiqlandi va bajarildi:\n\`\`\`\n${res.execution_output || 'Bajarildi'}\n\`\`\``
+              : 'Foydalanuvchi tomonidan rad etildi. Diskdagi fayl o‘zgartirilmadi.',
+          },
+        ]);
+      }
     } catch (err: any) {
       setRunStatusState('error');
       setRunStatusText(err.message);
@@ -329,6 +492,10 @@ export function App() {
     });
     setActiveConvId(conv.id);
     setMessages([]);
+    setRunEvents([]);
+    setLivePlanSteps([]);
+    setLiveSubagents([]);
+    setRunStatusText('');
     setView('chat');
   };
 
@@ -341,7 +508,7 @@ export function App() {
           {sidebarOpen && (
             <div className="brand-id">
               <img src="/brand/gemini-bots-logo.png" alt="Gemini Bots" className="brand-logo" />
-              <span>Gemini Bots</span>
+              <span className="gemini-gradient-text">Gemini Bots</span>
             </div>
           )}
           <button
@@ -359,9 +526,45 @@ export function App() {
           <MessageSquarePlus size={16} />
           {sidebarOpen && <span>Yangi suhbat</span>}
         </button>
+
+        {sidebarOpen && <div className="sidebar-section-label">Botlarim (3D)</div>}
+        <div className="bot-roster">
+          {bots.slice(0, 6).map((b) => {
+            const av = avatarMap[b.id] || getDefaultAvatarForBot(b.id, b.role);
+            const isSel = b.id === selectedBotId && view === 'chat';
+            return (
+              <button
+                key={b.id}
+                type="button"
+                className={`bot-roster-item ${isSel ? 'active' : ''}`}
+                title={`${b.name} (${b.role})`}
+                onClick={() => {
+                  setSelectedBotId(b.id);
+                  setView('chat');
+                }}
+              >
+                <GeminiBot3D
+                  shape={av.shape}
+                  finish={av.finish}
+                  mood={b.id === selectedBotId ? activeBotMood : 'idle'}
+                  size={28}
+                />
+                {sidebarOpen && (
+                  <>
+                    <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {b.name}
+                    </span>
+                    {b.id === selectedBotId && <span className="bot-dot" />}
+                  </>
+                )}
+              </button>
+            );
+          })}
+        </div>
+
         <button type="button" className={`nav-btn ${view === 'bots' ? 'active' : ''}`} onClick={() => setView('bots')}>
-          <Bot size={16} />
-          {sidebarOpen && <span>Botlarim</span>}
+          <SlidersHorizontal size={16} />
+          {sidebarOpen && <span>Bot Studiyasi</span>}
         </button>
         <button type="button" className={`nav-btn ${view === 'models' ? 'active' : ''}`} onClick={() => setView('models')}>
           <Cpu size={16} />
@@ -377,7 +580,7 @@ export function App() {
         </button>
 
         {sidebarOpen && conversations.length > 0 && (
-          <div style={{ flex: 1, overflowY: 'auto', marginTop: 8, borderTop: '1px solid var(--border)', paddingTop: 8 }}>
+          <div style={{ flex: 1, minHeight: 60, overflowY: 'auto', marginTop: 4, borderTop: '1px solid var(--border)', paddingTop: 6 }}>
             <div style={{ fontSize: 11, color: 'var(--text-subtle)', padding: '0 8px 4px' }}>So&apos;nggi suhbatlar</div>
             {conversations.slice(0, 12).map((c) => (
               <button
@@ -399,7 +602,45 @@ export function App() {
           </div>
         )}
 
-        <div style={{ marginTop: 'auto' }}>
+        <div style={{ marginTop: 'auto', display: 'grid', gap: 6, paddingTop: 6, borderTop: '1px solid var(--border)' }}>
+          <button
+            type="button"
+            className="account-dock"
+            data-testid="google-auth-btn"
+            onClick={() => setShowGoogleAuthModal(true)}
+            title="Google bilan kirish (Desktop OAuth)"
+          >
+            {googleAuthStatus?.signed_in && googleAuthStatus.user ? (
+              googleAuthStatus.user.picture ? (
+                <img
+                  src={googleAuthStatus.user.picture}
+                  alt={googleAuthStatus.user.name}
+                  style={{ width: 28, height: 28, borderRadius: '50%' }}
+                />
+              ) : (
+                <span className="avatar-fallback">
+                  {googleAuthStatus.user.name.slice(0, 1).toUpperCase()}
+                </span>
+              )
+            ) : (
+              <span className="avatar-fallback">G</span>
+            )}
+            {sidebarOpen && (
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <div style={{ fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {googleAuthStatus?.signed_in && googleAuthStatus.user
+                    ? googleAuthStatus.user.name
+                    : 'Google bilan kirish'}
+                </div>
+                <div style={{ fontSize: 11, color: 'var(--text-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {googleAuthStatus?.signed_in && googleAuthStatus.user
+                    ? googleAuthStatus.user.email
+                    : 'Serversiz Desktop OAuth'}
+                </div>
+              </div>
+            )}
+          </button>
+
           <button
             type="button"
             className={`nav-btn ${view === 'settings' ? 'active' : ''}`}
@@ -461,7 +702,7 @@ export function App() {
           <div className="topbar-group">
             <button
               type="button"
-              className="pill-btn"
+              className="pill-btn num-tabular"
               data-testid="context-meter-btn"
               onClick={() => setShowContextModal(true)}
             >
@@ -479,10 +720,32 @@ export function App() {
           <div className={`chat-stage ${isHomeEmpty ? 'empty-stage' : ''}`}>
             <div className="reading-column">
               {isHomeEmpty ? (
-                <div className="greeting-box">
-                  <img src="/brand/gemini-bots-logo.png" alt="Gemini Bots" style={{ width: 52, height: 52, borderRadius: 14 }} />
-                  <h1>Salom, nima quramiz?</h1>
-                  <p>Oddiy savol bering yoki loyiha papkasini tanlab vazifa yuklang.</p>
+                <div className="hero-bot-stage">
+                  <div className="hero-bot-backdrop">
+                    <GeminiBot3D
+                      shape={activeBotAvatar.shape}
+                      finish={activeBotAvatar.finish}
+                      mood={activeBotMood}
+                      size={136}
+                      interactive
+                      label={`${activeBot?.name || 'Koordinator'} 3D`}
+                    />
+                  </div>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, marginTop: 4 }}>
+                    <span className="badge blue">
+                      {activeBot?.name || 'Koordinator'} &middot; {activeBot?.role || 'coordinator'}
+                    </span>
+                    <button
+                      type="button"
+                      className="pill-btn"
+                      style={{ minHeight: 24, padding: '0 9px', fontSize: 11.5 }}
+                      onClick={() => setView('bots')}
+                    >
+                      3D Studiya
+                    </button>
+                  </div>
+                  <h1 className="gemini-gradient-text">Salom, nima quramiz?</h1>
+                  <p>Oddiy savol bering yoki loyiha papkasini tanlab agentli vazifa yuklang.</p>
                 </div>
               ) : (
                 <div className="messages-scroll">
@@ -499,142 +762,159 @@ export function App() {
                     ) : (
                       <div key={m.id} className="msg-assistant">
                         {m.reasoning_summary && (
-                          <details className="panel-card" style={{ padding: '8px 12px' }}>
-                            <summary style={{ cursor: 'pointer', fontSize: 12.5, color: 'var(--text-muted)' }}>
-                              Fikrlash xulosasi (modeldan olingan)
-                            </summary>
-                            <div style={{ marginTop: 6, fontSize: 13 }}>{m.reasoning_summary}</div>
-                          </details>
+                          <ThinkingDrawer reasoning={m.reasoning_summary} isStreaming={Boolean(m.streaming)} />
                         )}
-                        <div
-                          className="reading-prose"
-                          dangerouslySetInnerHTML={{ __html: renderSafeMarkdown(m.content, Boolean(m.streaming)) }}
-                        />
+                        {m.content && (
+                          <div
+                            className="reading-prose"
+                            dangerouslySetInnerHTML={{ __html: renderSafeMarkdown(m.content, Boolean(m.streaming)) }}
+                          />
+                        )}
                         {m.folder_tree && <FolderTreeViewer tree={m.folder_tree} />}
                       </div>
                     ),
                   )}
 
+                  <LivePlanAndSubagents planSteps={livePlanSteps} subagents={liveSubagents} />
+
                   {pendingApproval && (
                     <ApprovalCard approval={pendingApproval} onDecide={handleApprovalDecision} />
                   )}
 
-                  {runStatusText && (
-                    <div className="status-strip" data-testid="runtime-status-strip">
-                      {runStatusState === 'running' && <span className="pulse-dot" />}
-                      <span
-                        className={`badge ${
-                          runStatusState === 'error' ? 'danger' : runStatusState === 'waiting' ? 'warn' : 'blue'
-                        }`}
-                      >
-                        {runStatusState === 'error' ? 'Xato' : runStatusState === 'waiting' ? 'Kutmoqda' : 'Jarayon'}
-                      </span>
-                      <span>{runStatusText}</span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                    {(runStatusState !== 'idle' || runStatusText) && (
+                      <GeminiBot3D
+                        shape={activeBotAvatar.shape}
+                        finish={activeBotAvatar.finish}
+                        mood={activeBotMood}
+                        size={36}
+                      />
+                    )}
+                    <div style={{ flex: 1 }}>
+                      <ActivityVisualizer state={runStatusState} statusText={runStatusText} recentEvents={runEvents} />
                     </div>
-                  )}
+                  </div>
+                  <div ref={messagesEndRef} />
                 </div>
               )}
 
-              <div className="composer-card">
-                {attachments.length > 0 && (
-                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
-                    {attachments.map((a, idx) => (
-                      <span key={idx} className="badge blue">
-                        {a.name} ({Math.max(1, Math.ceil(a.size / 1024))} KB)
-                      </span>
-                    ))}
-                  </div>
-                )}
-
-                <textarea
-                  data-testid="composer-input"
-                  className="composer-textarea"
-                  placeholder="Vazifa yoki savolingizni yozing... (Enter — yuborish, Shift+Enter — yangi qator)"
-                  value={currentDraft}
-                  onChange={(e) => setCurrentDraft(e.target.value)}
-                  onCompositionStart={() => setIsComposingIme(true)}
-                  onCompositionEnd={() => setIsComposingIme(false)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.shiftKey && !isComposingIme) {
-                      e.preventDefault();
-                      handleSend();
-                    }
-                  }}
-                />
-
-                <div className="composer-footer">
-                  <div className="composer-controls">
-                    <input
-                      ref={fileInputRef}
-                      type="file"
-                      multiple
-                      style={{ display: 'none' }}
-                      onChange={handleAttachFile}
-                    />
-                    <button
-                      type="button"
-                      className="pill-btn"
-                      style={{ height: 28, fontSize: 12 }}
-                      aria-label="Fayl biriktirish"
-                      onClick={() => fileInputRef.current?.click()}
-                    >
-                      <Paperclip size={13} /> Fayl
-                    </button>
-
-                    <select
-                      className="compact-select"
-                      aria-label="Bot tanlash"
-                      value={selectedBotId}
-                      onChange={(e) => setSelectedBotId(e.target.value)}
-                    >
-                      {bots.map((b) => (
-                        <option key={b.id} value={b.id}>
-                          {b.name}
-                        </option>
+              <div className="composer-rainbow-wrap" data-active={activeRunId !== null ? 'true' : 'false'}>
+                <div className="composer-card">
+                  {attachments.length > 0 && (
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
+                      {attachments.map((a, idx) => (
+                        <span key={idx} className="badge blue">
+                          {a.name} ({Math.max(1, Math.ceil(a.size / 1024))} KB)
+                        </span>
                       ))}
-                    </select>
+                    </div>
+                  )}
 
-                    <select
-                      className="compact-select"
-                      aria-label="Bajarish usuli"
-                      value={executionMode}
-                      onChange={(e) => setExecutionMode(e.target.value as ExecutionMode)}
-                    >
-                      <option value="execute">Bajarish</option>
-                      <option value="plan_only">Plan only</option>
-                    </select>
+                  <textarea
+                    data-testid="composer-input"
+                    className="composer-textarea"
+                    placeholder="Vazifa yoki savolingizni yozing... (Enter — yuborish, Shift+Enter — yangi qator)"
+                    value={currentDraft}
+                    onChange={(e) => setCurrentDraft(e.target.value)}
+                    onCompositionStart={() => setIsComposingIme(true)}
+                    onCompositionEnd={() => setIsComposingIme(false)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.shiftKey && !isComposingIme) {
+                        e.preventDefault();
+                        handleSend();
+                      }
+                    }}
+                  />
 
-                    <select
-                      className="compact-select"
-                      aria-label="Ruxsat profili"
-                      value={permissionProfile}
-                      onChange={(e) => setPermissionProfile(e.target.value as PermissionProfile)}
-                    >
-                      <option value="ask_every_time">Ask every time</option>
-                      <option value="auto_approve">Auto approve</option>
-                      <option value="full_access">Full access</option>
-                    </select>
-                  </div>
-
-                  <div>
-                    {activeRunId ? (
-                      <button type="button" className="pill-btn" data-testid="stop-run-btn" onClick={handleStop}>
-                        <Square size={13} /> To&apos;xtatish
-                      </button>
-                    ) : (
+                  <div className="composer-footer">
+                    <div className="composer-controls">
+                      <input
+                        ref={fileInputRef}
+                        type="file"
+                        multiple
+                        style={{ display: 'none' }}
+                        onChange={handleAttachFile}
+                      />
                       <button
                         type="button"
-                        className="pill-btn primary"
-                        data-testid="send-prompt-btn"
-                        disabled={!currentDraft.trim()}
-                        onClick={handleSend}
+                        className="pill-btn"
+                        style={{ minHeight: 30, fontSize: 12 }}
+                        aria-label="Fayl biriktirish"
+                        onClick={() => fileInputRef.current?.click()}
                       >
-                        <Send size={13} /> Yuborish
+                        <Paperclip size={13} /> Fayl
                       </button>
-                    )}
+
+                      <select
+                        className="compact-select"
+                        aria-label="Bot tanlash"
+                        value={selectedBotId}
+                        onChange={(e) => setSelectedBotId(e.target.value)}
+                      >
+                        {bots.map((b) => (
+                          <option key={b.id} value={b.id}>
+                            {b.name}
+                          </option>
+                        ))}
+                      </select>
+
+                      <select
+                        className="compact-select"
+                        aria-label="Bajarish usuli"
+                        value={executionMode}
+                        onChange={(e) => setExecutionMode(e.target.value as ExecutionMode)}
+                      >
+                        <option value="execute">Bajarish</option>
+                        <option value="plan_only">Plan only</option>
+                      </select>
+
+                      <select
+                        className="compact-select"
+                        aria-label="Ruxsat profili"
+                        value={permissionProfile}
+                        onChange={(e) => setPermissionProfile(e.target.value as PermissionProfile)}
+                      >
+                        <option value="ask_every_time">Ask every time</option>
+                        <option value="auto_approve">Auto approve</option>
+                        <option value="full_access">Full access</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      {activeRunId ? (
+                        <button type="button" className="pill-btn" data-testid="stop-run-btn" onClick={handleStop}>
+                          <Square size={13} /> To&apos;xtatish
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="pill-btn primary"
+                          data-testid="send-prompt-btn"
+                          disabled={!currentDraft.trim()}
+                          onClick={handleSend}
+                        >
+                          <Send size={13} /> Yuborish
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
               </div>
+
+              {isHomeEmpty && (
+                <div className="starter-chips">
+                  {STARTER_PROMPTS.map((sample) => (
+                    <button
+                      key={sample}
+                      type="button"
+                      className="starter-chip"
+                      onClick={() => setCurrentDraft(sample)}
+                    >
+                      {sample}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -656,7 +936,18 @@ export function App() {
         )}
 
         {view === 'bots' && client && (
-          <BotsView client={client} bots={bots} onReload={() => loadInitialData(client)} />
+          <BotStudioView
+            client={client}
+            bots={bots}
+            selectedBotId={selectedBotId}
+            avatarMap={avatarMap}
+            onAvatarChange={handleAvatarChange}
+            onSelectForChat={(botId) => {
+              setSelectedBotId(botId);
+              setView('chat');
+            }}
+            onReload={() => loadInitialData(client)}
+          />
         )}
 
         {view === 'extensions' && client && (
@@ -675,7 +966,10 @@ export function App() {
             workspaceSystemPrompt={workspaceSystemPrompt}
             theme={theme}
             fontMode={fontMode}
+            fontSize={fontSize}
             reducedMotion={reducedMotion}
+            googleAuthStatus={googleAuthStatus}
+            onOpenGoogleAuth={() => setShowGoogleAuthModal(true)}
             onSavePrompt={async (scope, val) => {
               await client.req('/api/settings', {
                 method: 'PUT',
@@ -685,9 +979,23 @@ export function App() {
               else setWorkspaceSystemPrompt(val);
             }}
             onChangeAppearance={async (key, val) => {
-              if (key === 'theme') setTheme(val as 'light' | 'dark');
-              if (key === 'font_mode') setFontMode(val as 'sans' | 'serif');
-              if (key === 'reduced_motion') setReducedMotion(val === 'true');
+              // Apply synchronously before persisting so UI theme toggles with zero repaint lag
+              if (key === 'theme') {
+                document.documentElement.setAttribute('data-theme', val);
+                setTheme(val as 'light' | 'dark');
+              }
+              if (key === 'font_mode') {
+                document.documentElement.setAttribute('data-font', val);
+                setFontMode(val as 'sans' | 'serif' | 'mono');
+              }
+              if (key === 'font_size') {
+                document.documentElement.style.setProperty('--prose-size', val);
+                setFontSize(val);
+              }
+              if (key === 'reduced_motion') {
+                document.documentElement.setAttribute('data-reduced-motion', val);
+                setReducedMotion(val === 'true');
+              }
               await client.req('/api/settings', {
                 method: 'PUT',
                 body: JSON.stringify({ scope: 'global', key, value: val }),
@@ -696,6 +1004,15 @@ export function App() {
           />
         )}
       </main>
+
+      {showGoogleAuthModal && client && (
+        <GoogleAuthModal
+          client={client}
+          status={googleAuthStatus}
+          onStatusChange={setGoogleAuthStatus}
+          onClose={() => setShowGoogleAuthModal(false)}
+        />
+      )}
 
       {showOnboarding && (
         <div className="modal-backdrop" role="dialog" aria-label="Birinchi ochilish">
@@ -709,9 +1026,9 @@ export function App() {
             </p>
             <div className="grid-2" style={{ marginTop: 14 }}>
               <div className="panel-card">
-                <strong>1. Studio obunasi</strong>
+                <strong>1. Google bilan kirish (Desktop OAuth)</strong>
                 <p style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
-                  Boshqariladigan modellar, bulut jadvali va sandbox bilan tizimga kirish.
+                  Hech qanday serversiz to‘g‘ridan-to‘g‘ri Desktop App Client ID orqali Google akkauntingizni ulang.
                 </p>
                 <button
                   type="button"
@@ -719,10 +1036,10 @@ export function App() {
                   onClick={() => {
                     localStorage.setItem('gemini_bots_onboarding_dismissed', '1');
                     setShowOnboarding(false);
-                    setView('settings');
+                    setShowGoogleAuthModal(true);
                   }}
                 >
-                  Sozlamalarda ulash
+                  Google bilan ulash
                 </button>
               </div>
               <div className="panel-card">
@@ -764,7 +1081,7 @@ export function App() {
           <div className="modal-dialog">
             <h3 style={{ marginTop: 0 }}>Kontekst o&apos;lchagich tafsilotlari</h3>
             <p style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>{contextBreakdown.note}</p>
-            <div style={{ display: 'grid', gap: 6, fontSize: 13 }}>
+            <div className="num-tabular" style={{ display: 'grid', gap: 6, fontSize: 13 }}>
               <div>System prompt: <strong>{contextBreakdown.system_prompt_tokens}</strong></div>
               <div>Suhbat tarixi: <strong>{contextBreakdown.conversation_tokens}</strong></div>
               <div>Skill metadata: <strong>{contextBreakdown.skill_metadata_tokens}</strong></div>

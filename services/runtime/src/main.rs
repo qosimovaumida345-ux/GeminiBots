@@ -1,5 +1,6 @@
 use gemini_bots_runtime::db::Database;
 use gemini_bots_runtime::engine::RunManager;
+use gemini_bots_runtime::google_auth::GoogleAuthManager;
 use gemini_bots_runtime::server::{build_router, AppState};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -29,7 +30,17 @@ async fn main() -> anyhow::Result<()> {
 
     let db_path = data_dir.join("studio.db");
     let db = Arc::new(Database::open_with_migrations(&db_path)?);
-    let runs = Arc::new(RunManager::new(db.clone()));
+    let runtime_dir = std::env::var("GEMINI_BOTS_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    let global_skills_dir = data_dir.join("skills");
+    std::fs::create_dir_all(&global_skills_dir)?;
+
+    let runs = Arc::new(RunManager::with_dirs(
+        db.clone(),
+        runtime_dir.clone(),
+        global_skills_dir.clone(),
+    ));
     let recovered = runs.reconcile_interrupted_runs().unwrap_or_default();
     if !recovered.is_empty() {
         tracing::info!("Crash recovery reconciled {} in-flight tool calls", recovered.len());
@@ -39,16 +50,10 @@ async fn main() -> anyhow::Result<()> {
         .ok()
         .filter(|s| !s.trim().is_empty());
 
-    let runtime_dir = std::env::var("GEMINI_BOTS_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
-
-    let global_skills_dir = data_dir.join("skills");
-    std::fs::create_dir_all(&global_skills_dir)?;
-
     let state = AppState {
         db,
         runs,
+        google_auth: Arc::new(GoogleAuthManager::new()),
         auth_token,
         runtime_dir,
         global_skills_dir,

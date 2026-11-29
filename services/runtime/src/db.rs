@@ -281,6 +281,20 @@ CREATE TABLE IF NOT EXISTS schedules (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS project_memory (
+    scope TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (scope, key)
+);
+
+CREATE TABLE IF NOT EXISTS run_plans (
+    run_id TEXT PRIMARY KEY,
+    steps_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS schedule_runs (
     id TEXT PRIMARY KEY,
     schedule_id TEXT NOT NULL,
@@ -620,7 +634,7 @@ impl Database {
             params![now],
         )?;
         conn.execute(
-            "INSERT OR IGNORE INTO settings(scope, key, value, updated_at) VALUES ('global', 'theme', 'light', ?1)",
+            "INSERT OR IGNORE INTO settings(scope, key, value, updated_at) VALUES ('global', 'theme', 'dark', ?1)",
             params![now],
         )?;
         conn.execute(

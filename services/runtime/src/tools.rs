@@ -328,6 +328,127 @@ pub fn apply_patch(
     Ok(sha256_bytes(new_content.as_bytes()))
 }
 
+/// Surgical block replacement: verifies `target` matches uniquely (or first exact match), produces new content + proposal.
+pub fn prepare_block_edit(
+    workspace_root: &Path,
+    requested_path: &str,
+    target: &str,
+    replacement: &str,
+) -> Result<PatchProposal> {
+    if target.is_empty() {
+        return Err(anyhow!("target bo'sh bo'lishi mumkin emas"));
+    }
+    let abs = resolve_within_workspace(workspace_root, requested_path)?;
+    if !abs.exists() {
+        return Err(anyhow!("Fayl topilmadi: {requested_path}"));
+    }
+    let original = decode_lossy_utf8_or_cp1251(&std::fs::read(&abs)?);
+    if !original.contains(target) {
+        return Err(anyhow!("Faylda kutilgan target blok topilmadi: {requested_path}"));
+    }
+    let count = original.matches(target).count();
+    if count > 1 {
+        return Err(anyhow!(
+            "Target blok faylda {count} marta uchradi; aniqroq kontekst bering"
+        ));
+    }
+    let new_content = original.replacen(target, replacement, 1);
+    prepare_patch(workspace_root, requested_path, &new_content)
+}
+
+/// Deterministic Pre-Tool Safety Hook (blocks catastrophic commands & hardcoded secret writes).
+pub fn check_pre_tool_hooks(tool_name: &str, args: &serde_json::Value) -> Result<()> {
+    if tool_name == "terminal_exec" {
+        let exe = args
+            .get("executable")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let joined_args = args
+            .get("args")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default()
+            .to_lowercase();
+        let full = format!("{exe} {joined_args}");
+        let dangerous = [
+            "rm -rf /",
+            "rm -rf ~",
+            "rm -rf c:\\",
+            "del /s /q c:\\",
+            "rd /s /q c:\\",
+            "format c:",
+            "shutdown ",
+            "mkfs.",
+            "dd if=",
+        ];
+        if dangerous.iter().any(|pat| full.contains(pat)) {
+            return Err(anyhow!(
+                "Xavfsizlik hook'i: halokatli tizim buyrug'i bloklandi ({full})"
+            ));
+        }
+    }
+    if matches!(tool_name, "apply_patch" | "edit_file_block") {
+        let text = args
+            .get("new_content")
+            .or_else(|| args.get("replacement"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let secret_markers = [
+            "nvapi-",
+            "sk-or-v1-",
+            "sk_live_",
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+        ];
+        for m in secret_markers {
+            if text.contains(m) {
+                return Err(anyhow!(
+                    "Xavfsizlik hook'i: faylga haqiqiy maxfiy kalit ({m}...) yozish bloklandi"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Safe read-only Git inspector (`status`, `diff`, `log`).
+pub async fn git_inspect(workspace_root: &Path, subcmd: &str) -> Result<String> {
+    if !workspace_root.join(".git").exists() {
+        return Ok("Ushbu papkada .git repozitoriysi topilmadi.".to_string());
+    }
+    let args: Vec<String> = match subcmd {
+        "status" => vec!["status".into(), "-sb".into()],
+        "diff" => vec!["diff".into(), "--stat".into()],
+        "diff_full" => vec!["diff".into()],
+        "log" => vec!["log".into(), "-n".into(), "10".into(), "--oneline".into()],
+        other => return Err(anyhow!("Faqat read-only git amallari ruxsat etiladi: {other}")),
+    };
+    let (_tx, rx) = watch::channel(false);
+    let res = run_terminal_command(
+        workspace_root,
+        TerminalRunSpec {
+            executable: "git".into(),
+            args,
+            cwd_relative: None,
+            timeout_ms: 8_000,
+            env: BTreeMap::new(),
+        },
+        rx,
+    )
+    .await?;
+    Ok(if res.stdout_preview.is_empty() {
+        res.stderr_preview
+    } else {
+        res.stdout_preview
+    })
+}
+
 /// Reverts only the exact hunks introduced by `agent_after`, preserving independent user edits made afterwards.
 pub fn revert_patch_preserving_user_edits(
     workspace_root: &Path,

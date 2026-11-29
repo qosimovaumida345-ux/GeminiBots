@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { Save, Download, ShieldCheck } from 'lucide-react';
+import { Save, Download, ShieldCheck, UserCheck } from 'lucide-react';
 import type { RuntimeApiClient } from '../lib/runtime';
+import type { GoogleAuthStatus } from './GoogleAuthModal';
 
 interface Props {
   client: RuntimeApiClient;
@@ -8,8 +9,11 @@ interface Props {
   globalSystemPrompt: string;
   workspaceSystemPrompt: string;
   theme: 'light' | 'dark';
-  fontMode: 'sans' | 'serif';
+  fontMode: 'sans' | 'serif' | 'mono';
+  fontSize: string;
   reducedMotion: boolean;
+  googleAuthStatus: GoogleAuthStatus | null;
+  onOpenGoogleAuth: () => void;
   onSavePrompt: (scope: string, text: string) => Promise<void>;
   onChangeAppearance: (key: string, val: string) => Promise<void>;
 }
@@ -21,7 +25,10 @@ export const SettingsView: React.FC<Props> = ({
   workspaceSystemPrompt,
   theme,
   fontMode,
+  fontSize,
   reducedMotion,
+  googleAuthStatus,
+  onOpenGoogleAuth,
   onSavePrompt,
   onChangeAppearance,
 }) => {
@@ -98,11 +105,12 @@ export const SettingsView: React.FC<Props> = ({
               <span>Tema:</span>
               <select
                 className="compact-select"
+                data-testid="theme-select"
                 value={theme}
                 onChange={(e) => onChangeAppearance('theme', e.target.value)}
               >
-                <option value="light">Yorug&apos; (Sokin Gemini)</option>
-                <option value="dark">Qorong&apos;i (#0E1117)</option>
+                <option value="dark">Qorong&apos;i (Gemini Dark — Standart)</option>
+                <option value="light">Yorug&apos; (Sokin Light)</option>
               </select>
             </label>
 
@@ -115,6 +123,21 @@ export const SettingsView: React.FC<Props> = ({
               >
                 <option value="sans">Inter (O&apos;qilishi qulay Sans)</option>
                 <option value="serif">Source Serif 4 (Uzun hujjatlar)</option>
+                <option value="mono">JetBrains Mono (Texnik kod uslubi)</option>
+              </select>
+            </label>
+
+            <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <span>O&apos;lcham:</span>
+              <select
+                className="compact-select"
+                value={fontSize}
+                onChange={(e) => onChangeAppearance('font_size', e.target.value)}
+              >
+                <option value="13px">13 px</option>
+                <option value="14px">14 px (Standart)</option>
+                <option value="15px">15 px</option>
+                <option value="16px">16 px</option>
               </select>
             </label>
 
@@ -129,15 +152,35 @@ export const SettingsView: React.FC<Props> = ({
           </div>
         </div>
 
+        <div className="panel-card" style={{ display: 'grid', gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <UserCheck size={16} color="var(--accent-blue)" />
+              <strong>Google Akkaunt (Serversiz Desktop OAuth 2.0)</strong>
+            </div>
+            <button
+              type="button"
+              className="pill-btn primary"
+              data-testid="settings-google-auth-btn"
+              onClick={onOpenGoogleAuth}
+            >
+              {googleAuthStatus?.signed_in ? 'Akkauntni boshqarish' : 'Google OAuth sozlash'}
+            </button>
+          </div>
+          <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
+            {googleAuthStatus?.signed_in && googleAuthStatus.user
+              ? `Ulangan: ${googleAuthStatus.user.name} (${googleAuthStatus.user.email})`
+              : 'Hozircha ulanmagan. O‘zingizning Google Cloud Desktop OAuth Client ID orqali serversiz ulashingiz mumkin.'}
+          </div>
+        </div>
+
         <div className="panel-card" style={{ display: 'grid', gap: 8 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <ShieldCheck size={16} color="var(--accent-blue)" />
-            <strong>Obuna, Kvota va Diagnostika Eksporti</strong>
+            <strong>Mahalliy Xavfsizlik va Diagnostika Eksporti</strong>
           </div>
           <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
-            Reja: <strong>Local BYOK / Free Tier</strong> | Qolgan bulut sandbox daqiqasi: <strong>15 daqiqa (server ulanganda faollashadi)</strong>.
-            <br />
-            Barcha lokal API kalitlari Windows DPAPI bilan shifrlanadi va diagnostika eksportida avtomatik yashiriladi.
+            Barcha API kalitlari va Google OAuth tokenlari Windows DPAPI bilan shifrlanadi va diagnostika eksportida avtomatik yashiriladi.
           </div>
           <div>
             <button type="button" className="pill-btn" data-testid="export-diagnostics-btn" onClick={handleExportDiag}>

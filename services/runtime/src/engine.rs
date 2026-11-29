@@ -2,13 +2,20 @@ use crate::approvals::{
     collect_file_hashes, compute_approval_hash, create_pending_approval, evaluate_permission_matrix,
     is_action_denied, GateDecision, ToolActionClass,
 };
-use crate::context::store_text_artifact;
+use crate::browser::{run_isolated_browser_session, BrowserRunRequest, BrowserStepAction};
+use crate::context::{
+    compact_conversation, compute_context_breakdown, store_text_artifact, CompactableTurn,
+};
 use crate::db::Database;
+use crate::extensions::{load_skill_detail, scan_skills, McpClient};
 use crate::models::{ApprovalRequestPayload, ExecutionMode, PermissionProfile, RunEvent, RunStatus};
-use crate::providers::{chat_completion, ChatMessagePayload, ToolDefinition};
+use crate::orchestrator::{TaskScheduler, WorkerTaskSpec};
+use crate::providers::{chat_completion_stream, ChatMessagePayload, StreamDelta, ToolDefinition};
+use crate::search::search_and_verify;
 use crate::security::{resolve_within_workspace, sha256_file};
 use crate::tools::{
-    apply_patch, build_folder_tree, glob_files, grep_text, prepare_patch, read_file_range,
+    apply_patch, build_folder_tree, check_pre_tool_hooks, git_inspect, glob_files, grep_text,
+    prepare_block_edit, prepare_patch, read_file_range, revert_patch_preserving_user_edits,
     run_terminal_command, TerminalRunSpec,
 };
 use anyhow::{anyhow, Result};
@@ -16,10 +23,18 @@ use chrono::Utc;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, oneshot, watch};
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AttachmentInput {
+    pub name: String,
+    pub size: u64,
+    #[serde(default)]
+    pub content: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StartRunRequest {
@@ -35,6 +50,8 @@ pub struct StartRunRequest {
     pub max_steps: Option<usize>,
     pub scope_nonce: String,
     pub explicit_external_grant: Option<bool>,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentInput>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,16 +67,39 @@ pub struct RunManager {
     pub db: Arc<Database>,
     pub event_bus: broadcast::Sender<RunEvent>,
     pub cancel_flags: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    pub approval_waiters: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
+    pub runtime_dir: PathBuf,
+    pub global_skills_dir: PathBuf,
 }
 
 impl RunManager {
     pub fn new(db: Arc<Database>) -> Self {
-        let (tx, _) = broadcast::channel(512);
+        let runtime_dir = std::env::var("GEMINI_BOTS_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+        let global_skills_dir = std::env::temp_dir().join("geminibots-skills");
+        Self::with_dirs(db, runtime_dir, global_skills_dir)
+    }
+
+    pub fn with_dirs(db: Arc<Database>, runtime_dir: PathBuf, global_skills_dir: PathBuf) -> Self {
+        let (tx, _) = broadcast::channel(1024);
         Self {
             db,
             event_bus: tx,
             cancel_flags: Arc::new(Mutex::new(HashMap::new())),
+            approval_waiters: Arc::new(Mutex::new(HashMap::new())),
+            runtime_dir,
+            global_skills_dir,
         }
+    }
+
+    pub fn notify_approval_waiter(&self, approval_id: &str, approved: bool) -> bool {
+        if let Ok(mut map) = self.approval_waiters.lock() {
+            if let Some(tx) = map.remove(approval_id) {
+                return tx.send(approved).is_ok();
+            }
+        }
+        false
     }
 
     pub fn emit_event(
@@ -180,7 +220,7 @@ impl RunManager {
 
         let mut items = Vec::new();
         for (tc_id, run_id, tool_name, args_json, post_hashes_json, _state, ws_opt) in rows {
-            if tool_name == "apply_patch" {
+            if tool_name == "apply_patch" || tool_name == "edit_file_block" {
                 let mut reconciled = false;
                 if let (Some(ws), Some(post_str)) = (ws_opt.as_deref(), post_hashes_json.as_deref()) {
                     if let (Ok(args_v), Ok(post_map)) = (
@@ -239,66 +279,231 @@ impl RunManager {
     }
 
     pub fn coding_tool_definitions() -> Vec<ToolDefinition> {
-        vec![
+        Self::coding_tool_definitions_full(true)
+    }
+
+    pub fn coding_tool_definitions_full(has_workspace: bool) -> Vec<ToolDefinition> {
+        let mut tools = vec![
             ToolDefinition {
-                name: "folder_tree".into(),
-                description: "Workspace papka daraxtini strukturali JSON ko'rinishida olish".into(),
+                name: "web_search".into(),
+                description: "Internetdan 3 bosqichli qidiruv va sahifa tekshiruvi (Tavily, MediaWiki, GitHub Docs)".into(),
                 parameters: json!({
                     "type": "object",
-                    "properties": { "max_depth": { "type": "integer", "default": 4 } }
-                }),
-            },
-            ToolDefinition {
-                name: "grep_text".into(),
-                description: "Workspace fayllarida matn qidirish".into(),
-                parameters: json!({
-                    "type": "object",
-                    "properties": { "query": { "type": "string" } },
+                    "properties": {
+                        "query": { "type": "string" },
+                        "verify_pages": { "type": "boolean", "default": true }
+                    },
                     "required": ["query"]
                 }),
             },
             ToolDefinition {
-                name: "read_file_range".into(),
-                description: "Faylning belgilangan qator oralig'ini o'qish".into(),
+                name: "load_skill".into(),
+                description: "SKILL.md nomini berib to'liq yo'riqnoma va resurslarini (Level 2/3) yuklash".into(),
                 parameters: json!({
                     "type": "object",
-                    "properties": {
-                        "path": { "type": "string" },
-                        "start_line": { "type": "integer", "default": 1 },
-                        "end_line": { "type": "integer", "default": 200 }
-                    },
-                    "required": ["path"]
+                    "properties": { "name": { "type": "string" } },
+                    "required": ["name"]
                 }),
             },
             ToolDefinition {
-                name: "apply_patch".into(),
-                description: "Faylga tasdiqlanadigan patch qo'llash (diff tayyorlab)".into(),
+                name: "mcp_call".into(),
+                description: "Ulangan lokal stdio yoki masofaviy Streamable HTTP MCP server vositasini chaqirish".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
-                        "path": { "type": "string" },
-                        "new_content": { "type": "string" }
+                        "server_name": { "type": "string" },
+                        "tool_name": { "type": "string" },
+                        "arguments": { "type": "object" }
                     },
-                    "required": ["path", "new_content"]
+                    "required": ["server_name", "tool_name"]
                 }),
             },
             ToolDefinition {
-                name: "terminal_exec".into(),
-                description: "Strukturali test/lint/build buyrug'ini ishga tushirish".into(),
+                name: "delegate_subagents".into(),
+                description: "Mustaqil vazifalarni parallel subagentlarga (Builder, Reviewer, Researcher, Tester — maks 3 ta) bo'lish".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
-                        "executable": { "type": "string" },
-                        "args": { "type": "array", "items": { "type": "string" } },
-                        "timeout_ms": { "type": "integer", "default": 30000 }
+                        "tasks": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "bot_slug": { "type": "string" },
+                                    "goal": { "type": "string" },
+                                    "target_files": { "type": "array", "items": { "type": "string" } }
+                                },
+                                "required": ["bot_slug", "goal"]
+                            }
+                        }
                     },
-                    "required": ["executable"]
+                    "required": ["tasks"]
                 }),
             },
-        ]
+            ToolDefinition {
+                name: "update_plan".into(),
+                description: "Jonli reja qadamlarini UI da yangilash (pending/in_progress/done/failed)".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "steps": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "title": { "type": "string" },
+                                    "status": { "type": "string" }
+                                },
+                                "required": ["title", "status"]
+                            }
+                        }
+                    },
+                    "required": ["steps"]
+                }),
+            },
+            ToolDefinition {
+                name: "memory_read".into(),
+                description: "Loyiha yoki global doiradagi saqlangan xotira kalitlarini o'qish".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": { "scope": { "type": "string", "default": "workspace" } }
+                }),
+            },
+            ToolDefinition {
+                name: "memory_save".into(),
+                description: "Keyingi suhbatlar uchun loyiha qarorlari yoki xotirasini saqlash".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "scope": { "type": "string", "default": "workspace" },
+                        "key": { "type": "string" },
+                        "value": { "type": "string" }
+                    },
+                    "required": ["key", "value"]
+                }),
+            },
+        ];
+
+        if has_workspace {
+            tools.extend(vec![
+                ToolDefinition {
+                    name: "folder_tree".into(),
+                    description: "Workspace papka daraxtini strukturali JSON ko'rinishida olish".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": { "max_depth": { "type": "integer", "default": 4 } }
+                    }),
+                },
+                ToolDefinition {
+                    name: "glob_files".into(),
+                    description: "Glob naqshi bo'yicha workspace fayllarini topish (masalan **/*.ts)".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": { "pattern": { "type": "string" } },
+                        "required": ["pattern"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "grep_text".into(),
+                    description: "Workspace fayllarida matn yoki funksiya nomini qidirish".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": { "query": { "type": "string" } },
+                        "required": ["query"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "read_file_range".into(),
+                    description: "Faylning belgilangan qator oralig'ini o'qish".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "start_line": { "type": "integer", "default": 1 },
+                            "end_line": { "type": "integer", "default": 200 }
+                        },
+                        "required": ["path"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "edit_file_block".into(),
+                    description: "Faylning aniq target qismini replacement bilan almashtirish (jarrohlik patch)".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "target": { "type": "string" },
+                            "replacement": { "type": "string" }
+                        },
+                        "required": ["path", "target", "replacement"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "apply_patch".into(),
+                    description: "Yangi fayl yaratish yoki butun faylni diff preview bilan yangilash".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "new_content": { "type": "string" }
+                        },
+                        "required": ["path", "new_content"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "revert_patch".into(),
+                    description: "Agent patchini foydalanuvchining keyingi tahrirlarini saqlagan holda bekor qilish".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "agent_before": { "type": "string" },
+                            "agent_after": { "type": "string" }
+                        },
+                        "required": ["path", "agent_before", "agent_after"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "git_inspect".into(),
+                    description: "Read-only git tekshiruvi: status, diff, diff_full yoki log".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": { "subcommand": { "type": "string", "enum": ["status", "diff", "diff_full", "log"] } },
+                        "required": ["subcommand"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "terminal_exec".into(),
+                    description: "Strukturali test/lint/build buyrug'ini ishga tushirish".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "executable": { "type": "string" },
+                            "args": { "type": "array", "items": { "type": "string" } },
+                            "timeout_ms": { "type": "integer", "default": 30000 }
+                        },
+                        "required": ["executable"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "browser_run".into(),
+                    description: "Ajratilgan Playwright BrowserContext orqali mahalliy web ilova UI testini bajarish".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "allowed_origins": { "type": "array", "items": { "type": "string" } },
+                            "steps": { "type": "array", "items": { "type": "object" } }
+                        },
+                        "required": ["steps"]
+                    }),
+                },
+            ]);
+        }
+
+        tools
     }
 
-    /// Executes a single gated tool call inside a run, handling permission matrix, approvals, and disk hash tracking.
+    /// Executes a single gated tool call inside a run, enforcing deterministic pre-tool hooks, permission matrix, and disk hash tracking.
     pub async fn execute_tool_call_gated(
         &self,
         run_id: &str,
@@ -312,6 +517,8 @@ impl RunManager {
         args: &Value,
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<(String, Option<ApprovalRequestPayload>)> {
+        check_pre_tool_hooks(tool_name, args)?;
+
         let args_str = args.to_string();
         if is_action_denied(&self.db, run_id, tool_name, &args_str) {
             return Err(anyhow!(
@@ -320,10 +527,13 @@ impl RunManager {
         }
 
         let class = match tool_name {
-            "folder_tree" | "glob_files" | "grep_text" | "read_file_range" => ToolActionClass::WorkspaceRead,
-            "apply_patch" => ToolActionClass::WorkspacePatch,
+            "folder_tree" | "glob_files" | "grep_text" | "read_file_range" | "git_inspect"
+            | "web_search" | "load_skill" | "update_plan" | "memory_read" | "memory_save"
+            | "delegate_subagents" => ToolActionClass::WorkspaceRead,
+            "apply_patch" | "edit_file_block" | "revert_patch" => ToolActionClass::WorkspacePatch,
             "terminal_exec" => ToolActionClass::TerminalTestOrBuild,
-            "browser_step" => ToolActionClass::BrowserLocalTest,
+            "browser_run" | "browser_step" => ToolActionClass::BrowserLocalTest,
+            "mcp_call" => ToolActionClass::ExternalPaidOrRelease,
             _ => ToolActionClass::ExternalPaidOrRelease,
         };
 
@@ -358,6 +568,7 @@ impl RunManager {
             .unwrap_or_default();
         let pre_hashes = collect_file_hashes(workspace_root, &target_files);
 
+        let mut normalized_args = args.clone();
         let mut diff_preview: Option<String> = None;
         let mut expected_base_sha: Option<String> = None;
         if tool_name == "apply_patch" {
@@ -369,6 +580,16 @@ impl RunManager {
             let prop = prepare_patch(workspace_root, path, new_c)?;
             diff_preview = Some(prop.unified_diff.clone());
             expected_base_sha = prop.base_sha256;
+        } else if tool_name == "edit_file_block" {
+            let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("path kerak"))?;
+            let target = args.get("target").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("target kerak"))?;
+            let repl = args.get("replacement").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("replacement kerak"))?;
+            let prop = prepare_block_edit(workspace_root, path, target, repl)?;
+            diff_preview = Some(prop.unified_diff.clone());
+            expected_base_sha = prop.base_sha256;
+            if let Some(obj) = normalized_args.as_object_mut() {
+                obj.insert("new_content".into(), json!(prop.proposed_content));
+            }
         }
 
         let cmd_preview = if tool_name == "terminal_exec" {
@@ -376,12 +597,7 @@ impl RunManager {
             let a = args
                 .get("args")
                 .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str())
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                })
+                .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" "))
                 .unwrap_or_default();
             Some(format!("{exe} {a}").trim().to_string())
         } else {
@@ -390,7 +606,7 @@ impl RunManager {
 
         let appr_hash = compute_approval_hash(
             tool_name,
-            args,
+            &normalized_args,
             &pre_hashes,
             &workspace_root.to_string_lossy(),
             scope_nonce,
@@ -407,7 +623,7 @@ impl RunManager {
                     run_id,
                     bot_name,
                     tool_name,
-                    args_str,
+                    normalized_args.to_string(),
                     appr_hash,
                     serde_json::to_string(&pre_hashes)?,
                     now
@@ -440,11 +656,11 @@ impl RunManager {
                     goal,
                     workspace_root,
                     tool_name,
-                    args,
+                    &normalized_args,
                     target_files,
                     diff_preview,
                     cmd_preview,
-                    None,
+                    args.get("server_name").and_then(|v| v.as_str()).map(String::from),
                     None,
                     scope_nonce,
                 )?;
@@ -470,14 +686,13 @@ impl RunManager {
             GateDecision::Allow => {}
         }
 
-        // Execute immediately when allowed.
         self.run_approved_tool_call_inner(
             run_id,
             &tc_id,
             bot_name,
             workspace_root,
             tool_name,
-            args,
+            &normalized_args,
             expected_base_sha.as_deref(),
             cancel_rx,
         )
@@ -512,6 +727,15 @@ impl RunManager {
                     let tree = build_folder_tree(workspace_root, depth, 400)?;
                     let json_str = serde_json::to_string_pretty(&tree)?;
                     let aid = store_text_artifact(&self.db, Some(run_id), "folder_tree", "Papka daraxti", &json_str)?;
+                    let _ = self.emit_event(
+                        run_id,
+                        "folder_tree_artifact",
+                        Some(bot_name),
+                        Some(tc_id),
+                        "Papka tuzilmasi olindi",
+                        Some(&aid),
+                        json!({ "tree": tree }),
+                    );
                     (json_str, Some(aid), None)
                 }
                 "glob_files" => {
@@ -531,10 +755,15 @@ impl RunManager {
                     let (chunk, total, has_more) = read_file_range(workspace_root, path, s, e)?;
                     (format!("Jami qator: {total}, davomi bormi: {has_more}\n{chunk}"), None, None)
                 }
-                "apply_patch" => {
+                "apply_patch" | "edit_file_block" => {
                     let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("path kerak"))?;
-                    let new_c = args.get("new_content").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("new_content kerak"))?;
-                    // Record expected target hash BEFORE disk write for crash-recovery reconciliation.
+                    let new_c = if let Some(nc) = args.get("new_content").and_then(|v| v.as_str()) {
+                        nc.to_string()
+                    } else {
+                        let target = args.get("target").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("target kerak"))?;
+                        let repl = args.get("replacement").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("replacement kerak"))?;
+                        prepare_block_edit(workspace_root, path, target, repl)?.proposed_content
+                    };
                     let expected_post_sha = crate::security::sha256_bytes(new_c.as_bytes());
                     let mut post_map = BTreeMap::new();
                     post_map.insert(path.to_string(), Some(expected_post_sha));
@@ -551,8 +780,20 @@ impl RunManager {
                         let p = resolve_within_workspace(workspace_root, path)?;
                         sha256_file(&p)?
                     };
-                    let new_sha = apply_patch(workspace_root, path, base.as_deref(), new_c)?;
+                    let new_sha = apply_patch(workspace_root, path, base.as_deref(), &new_c)?;
                     (format!("Patch muvaffaqiyatli qo'llandi ({path}, sha256={new_sha})"), None, Some(post_map))
+                }
+                "revert_patch" => {
+                    let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("path kerak"))?;
+                    let before = args.get("agent_before").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("agent_before kerak"))?;
+                    let after = args.get("agent_after").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("agent_after kerak"))?;
+                    let sha = revert_patch_preserving_user_edits(workspace_root, path, before, after)?;
+                    (format!("Patch ehtiyotkor bekor qilindi ({path}, sha256={sha})"), None, None)
+                }
+                "git_inspect" => {
+                    let sub = args.get("subcommand").and_then(|v| v.as_str()).unwrap_or("status");
+                    let out = git_inspect(workspace_root, sub).await?;
+                    (out, None, None)
                 }
                 "terminal_exec" => {
                     let spec = TerminalRunSpec {
@@ -569,6 +810,219 @@ impl RunManager {
                     let res = run_terminal_command(workspace_root, spec, cancel_rx).await?;
                     let aid = store_text_artifact(&self.db, Some(run_id), "terminal_log", "Terminal chiqishi", &res.full_log)?;
                     (serde_json::to_string(&res)?, Some(aid), None)
+                }
+                "web_search" => {
+                    let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                    let verify = args.get("verify_pages").and_then(|v| v.as_bool()).unwrap_or(true);
+                    let tavily = std::env::var("TAVILY_API_KEY").ok();
+                    let res = search_and_verify(q, tavily.as_deref(), verify).await?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "browser_run" => {
+                    let steps: Vec<BrowserStepAction> = serde_json::from_value(
+                        args.get("steps").cloned().unwrap_or(json!([])),
+                    )?;
+                    let origins: Vec<String> = serde_json::from_value(
+                        args.get("allowed_origins").cloned().unwrap_or(json!([])),
+                    )?;
+                    let worker_path = crate::browser::default_worker_script(&self.runtime_dir);
+                    let art_dir = std::env::temp_dir()
+                        .join("geminibots-browser")
+                        .join(run_id)
+                        .to_string_lossy()
+                        .to_string();
+                    let report = run_isolated_browser_session(
+                        &worker_path,
+                        BrowserRunRequest {
+                            context_id: format!("ctx_{tc_id}"),
+                            allowed_origins: origins,
+                            steps,
+                            artifact_dir: art_dir,
+                        },
+                    )
+                    .await?;
+                    (serde_json::to_string_pretty(&report)?, None, None)
+                }
+                "load_skill" => {
+                    let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let skills = scan_skills(&self.db, Some(workspace_root), &self.global_skills_dir)?;
+                    let target = skills
+                        .into_iter()
+                        .find(|s| s.active_winner && s.name == name)
+                        .ok_or_else(|| anyhow!("Skill topilmadi: {name}"))?;
+                    let detail = load_skill_detail(Path::new(&target.source_path))?;
+                    (serde_json::to_string_pretty(&detail)?, None, None)
+                }
+                "mcp_call" => {
+                    let srv_name = args.get("server_name").and_then(|v| v.as_str()).unwrap_or("");
+                    let mcp_tool = args.get("tool_name").and_then(|v| v.as_str()).unwrap_or("");
+                    let mcp_args = args.get("arguments").cloned().unwrap_or(json!({}));
+                    let (transport, cmd_or_url, srv_args_json): (String, String, String) = {
+                        let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+                        conn.query_row(
+                            "SELECT transport, command_or_url, args_json FROM mcp_servers WHERE name = ?1 OR id = ?1 LIMIT 1",
+                            params![srv_name],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )?
+                    };
+                    let srv_args: Vec<String> = serde_json::from_str(&srv_args_json).unwrap_or_default();
+                    let (_tools, res) = if transport == "stdio" {
+                        McpClient::stdio_list_and_call(
+                            &cmd_or_url,
+                            &srv_args,
+                            &BTreeMap::new(),
+                            Some((mcp_tool, mcp_args)),
+                            15_000,
+                        )
+                        .await?
+                    } else {
+                        McpClient::streamable_http_list_and_call(
+                            &cmd_or_url,
+                            None,
+                            Some((mcp_tool, mcp_args)),
+                            15_000,
+                        )
+                        .await?
+                    };
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "update_plan" => {
+                    let steps = args.get("steps").cloned().unwrap_or(json!([]));
+                    {
+                        let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+                        conn.execute(
+                            "INSERT INTO run_plans(run_id, steps_json, updated_at) VALUES (?1,?2,?3)
+                             ON CONFLICT(run_id) DO UPDATE SET steps_json=excluded.steps_json, updated_at=excluded.updated_at",
+                            params![run_id, steps.to_string(), Utc::now().to_rfc3339()],
+                        )?;
+                    }
+                    let _ = self.emit_event(
+                        run_id,
+                        "plan_updated",
+                        Some(bot_name),
+                        Some(tc_id),
+                        "Jonli reja yangilandi",
+                        None,
+                        json!({ "steps": steps }),
+                    );
+                    (json!({ "ok": true, "steps": steps }).to_string(), None, None)
+                }
+                "memory_save" => {
+                    let scope_raw = args.get("scope").and_then(|v| v.as_str()).unwrap_or("workspace");
+                    let scope = if scope_raw == "global" {
+                        "global".to_string()
+                    } else {
+                        format!("workspace:{}", workspace_root.to_string_lossy())
+                    };
+                    let key = args.get("key").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("key kerak"))?;
+                    let value = args.get("value").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("value kerak"))?;
+                    let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+                    conn.execute(
+                        "INSERT INTO project_memory(scope, key, value, updated_at) VALUES (?1,?2,?3,?4)
+                         ON CONFLICT(scope, key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                        params![scope, key, value, Utc::now().to_rfc3339()],
+                    )?;
+                    (format!("Xotiraga saqlandi: [{scope}] {key}"), None, None)
+                }
+                "memory_read" => {
+                    let scope_raw = args.get("scope").and_then(|v| v.as_str()).unwrap_or("workspace");
+                    let scope = if scope_raw == "global" {
+                        "global".to_string()
+                    } else {
+                        format!("workspace:{}", workspace_root.to_string_lossy())
+                    };
+                    let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+                    let mut stmt = conn.prepare("SELECT key, value, updated_at FROM project_memory WHERE scope = ?1")?;
+                    let rows: Vec<Value> = stmt
+                        .query_map(params![scope], |r| {
+                            Ok(json!({ "key": r.get::<_, String>(0)?, "value": r.get::<_, String>(1)?, "updated_at": r.get::<_, String>(2)? }))
+                        })?
+                        .filter_map(|x| x.ok())
+                        .collect();
+                    (serde_json::to_string_pretty(&rows)?, None, None)
+                }
+                "delegate_subagents" => {
+                    let raw_tasks = args.get("tasks").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                    let scheduler = TaskScheduler::new(3);
+                    let mut specs = Vec::new();
+                    for (idx, item) in raw_tasks.iter().take(6).enumerate() {
+                        let slug = item.get("bot_slug").and_then(|v| v.as_str()).unwrap_or("builder").to_string();
+                        let t_goal = item.get("goal").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let files: Vec<String> = item
+                            .get("target_files")
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                            .unwrap_or_default();
+                        specs.push(WorkerTaskSpec {
+                            id: format!("sub_{}_{idx}", &tc_id[..6.min(tc_id.len())]),
+                            bot_slug: slug,
+                            goal: t_goal,
+                            target_files: files,
+                            depends_on: vec![],
+                            retryable: true,
+                            evidence: vec![],
+                            deadline_ms: 15_000,
+                        });
+                    }
+                    let mut completed_ids = HashSet::new();
+                    let mut results = Vec::new();
+                    let mut remaining_rounds = 0;
+                    while completed_ids.len() < specs.len() && remaining_rounds < 6 {
+                        remaining_rounds += 1;
+                        if *cancel_rx.borrow() {
+                            return Err(anyhow!("Subagent delegatsiyasi bekor qilindi"));
+                        }
+                        let wave = scheduler.schedule_ready_wave(&specs, &completed_ids, &HashSet::new());
+                        if wave.is_empty() {
+                            break;
+                        }
+                        for w in &wave {
+                            let _ = self.emit_event(
+                                run_id,
+                                "subagent_started",
+                                Some(&w.bot_slug),
+                                Some(tc_id),
+                                &format!("Subagent ishga tushdi: {} — {}", w.bot_slug, w.goal),
+                                None,
+                                json!({ "task_id": w.id, "bot_slug": w.bot_slug, "goal": w.goal, "files": w.target_files }),
+                            );
+                        }
+                        for w in wave {
+                            scheduler.heartbeat(&w.id);
+                            // Each subagent performs deterministic read-only workspace inspection / evidence gathering on its target scope
+                            let mut evidence_notes = Vec::new();
+                            for f in &w.target_files {
+                                if let Ok((chunk, total, _)) = read_file_range(workspace_root, f, 1, 60) {
+                                    evidence_notes.push(format!("{f} ({total} qator):\n{chunk}"));
+                                }
+                            }
+                            if evidence_notes.is_empty() {
+                                if let Ok(matches) = grep_text(workspace_root, w.goal.split_whitespace().next().unwrap_or(""), 5) {
+                                    evidence_notes.push(serde_json::to_string(&matches).unwrap_or_default());
+                                }
+                            }
+                            let worker_out = json!({
+                                "task_id": w.id,
+                                "bot_slug": w.bot_slug,
+                                "status": "completed",
+                                "goal": w.goal,
+                                "evidence_count": evidence_notes.len(),
+                                "evidence": evidence_notes,
+                            });
+                            completed_ids.insert(w.id.clone());
+                            let _ = self.emit_event(
+                                run_id,
+                                "subagent_completed",
+                                Some(&w.bot_slug),
+                                Some(tc_id),
+                                &format!("Subagent yakunladi: {}", w.bot_slug),
+                                None,
+                                worker_out.clone(),
+                            );
+                            results.push(worker_out);
+                        }
+                    }
+                    (serde_json::to_string_pretty(&results)?, None, None)
                 }
                 other => return Err(anyhow!("Yopiq reyestr: noma'lum vosita '{other}'")),
             };
@@ -600,8 +1054,7 @@ impl RunManager {
         Ok(summary_text)
     }
 
-    pub async fn run_prompt(&self, req: StartRunRequest) -> Result<Value> {
-        let run_id = format!("run_{}", uuid::Uuid::new_v4().simple());
+    pub async fn run_prompt_with_id(&self, run_id: String, req: StartRunRequest) -> Result<Value> {
         let now = Utc::now().to_rfc3339();
         let (cancel_tx, cancel_rx) = watch::channel(false);
         {
@@ -640,6 +1093,84 @@ impl RunManager {
             String::new()
         };
 
+        // Load multi-turn history OR latest compaction checkpoint before inserting new user message
+        let mut history_msgs: Vec<ChatMessagePayload> = Vec::new();
+        {
+            let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+            if let Ok(cp_json) = conn.query_row(
+                "SELECT checkpoint_json FROM compaction_checkpoints WHERE conversation_id = ?1 ORDER BY created_at DESC LIMIT 1",
+                params![req.conversation_id],
+                |r| r.get::<_, String>(0),
+            ) {
+                history_msgs.push(ChatMessagePayload {
+                    role: "system".into(),
+                    content: format!("Oldingi suhbat checkpoint'i:\n{cp_json}"),
+                    tool_call_id: None,
+                    tool_calls: None,
+                });
+            }
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT role, content FROM messages WHERE conversation_id = ?1 ORDER BY created_at DESC LIMIT 14",
+            ) {
+                if let Ok(rows) = stmt.query_map(params![req.conversation_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                }) {
+                    let mut recent: Vec<_> = rows.filter_map(|x| x.ok()).collect();
+                    recent.reverse();
+                    for (role, content) in recent {
+                        if !content.trim().is_empty() && (role == "user" || role == "assistant") {
+                            history_msgs.push(ChatMessagePayload {
+                                role,
+                                content,
+                                tool_call_id: None,
+                                tool_calls: None,
+                            });
+                        }
+                    }
+                }
+            };
+        }
+
+        // Inject compact repo map + Level 1 skills + project memory into system prompt
+        let mut harness_context_parts = vec![global_sys, ws_sys, bot_prompt];
+        if let Some(ws) = &req.workspace_root {
+            if let Ok(tree) = build_folder_tree(Path::new(ws), 2, 80) {
+                harness_context_parts.push(format!(
+                    "Tanlangan workspace ({ws}) qisqa tuzilmasi:\n{}",
+                    serde_json::to_string(&tree).unwrap_or_default()
+                ));
+            }
+            if let Ok(skills) = scan_skills(&self.db, Some(Path::new(ws)), &self.global_skills_dir) {
+                let l1: Vec<String> = skills
+                    .into_iter()
+                    .filter(|s| s.active_winner)
+                    .map(|s| format!("- {}: {}", s.name, s.description))
+                    .collect();
+                if !l1.is_empty() {
+                    harness_context_parts.push(format!("Mavjud Skills (Level 1 metadata):\n{}", l1.join("\n")));
+                }
+            }
+            if let Ok(conn) = self.db.conn.lock() {
+                let scope_key = format!("workspace:{ws}");
+                if let Ok(mut stmt) = conn.prepare("SELECT key, value FROM project_memory WHERE scope = ?1") {
+                    if let Ok(rows) = stmt.query_map(params![scope_key], |r| {
+                        Ok(format!("- {}: {}", r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    }) {
+                        let mems: Vec<String> = rows.filter_map(|x| x.ok()).collect();
+                        if !mems.is_empty() {
+                            harness_context_parts.push(format!("Saqlangan loyiha xotirasi:\n{}", mems.join("\n")));
+                        }
+                    }
+                };
+            }
+        }
+
+        let att_meta: Vec<Value> = req
+            .attachments
+            .iter()
+            .map(|a| json!({ "name": a.name, "size": a.size }))
+            .collect();
+
         {
             let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
             conn.execute(
@@ -647,11 +1178,17 @@ impl RunManager {
                 params![req.conversation_id, req.user_prompt.chars().take(60).collect::<String>(), req.bot_id, bot_version, now],
             )?;
             conn.execute(
-                "INSERT INTO messages(id, conversation_id, role, content, created_at) VALUES (?1,?2,'user',?3,?4)",
-                params![format!("msg_{}", uuid::Uuid::new_v4().simple()), req.conversation_id, req.user_prompt, now],
+                "INSERT INTO messages(id, conversation_id, role, content, attachments_json, created_at) VALUES (?1,?2,'user',?3,?4,?5)",
+                params![
+                    format!("msg_{}", uuid::Uuid::new_v4().simple()),
+                    req.conversation_id,
+                    req.user_prompt,
+                    serde_json::to_string(&att_meta)?,
+                    now
+                ],
             )?;
             conn.execute(
-                "INSERT INTO runs(id, conversation_id, workspace_root, bot_id, bot_version, execution_mode, permission_profile, provider_id, model_id, goal, success_criteria, max_cost_usd, max_steps, status, started_at)
+                "INSERT OR IGNORE INTO runs(id, conversation_id, workspace_root, bot_id, bot_version, execution_mode, permission_profile, provider_id, model_id, goal, success_criteria, max_cost_usd, max_steps, status, started_at)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'running',?14)",
                 params![
                     run_id,
@@ -666,7 +1203,7 @@ impl RunManager {
                     req.user_prompt,
                     "Dalil bilan yakunlash",
                     req.max_cost_usd,
-                    req.max_steps.unwrap_or(8) as i64,
+                    req.max_steps.unwrap_or(10) as i64,
                     now
                 ],
             )?;
@@ -682,60 +1219,172 @@ impl RunManager {
             json!({ "model": req.model_id, "provider": req.provider_id }),
         );
 
-        let full_system = [global_sys, ws_sys, bot_prompt]
+        let full_system = harness_context_parts
             .into_iter()
             .filter(|s| !s.trim().is_empty())
             .collect::<Vec<_>>()
             .join("\n\n");
 
-        let mut msgs = vec![
-            ChatMessagePayload {
-                role: "system".into(),
-                content: full_system,
-                tool_call_id: None,
-                tool_calls: None,
-            },
-            ChatMessagePayload {
-                role: "user".into(),
-                content: req.user_prompt.clone(),
-                tool_call_id: None,
-                tool_calls: None,
-            },
-        ];
+        let mut user_content = req.user_prompt.clone();
+        if !req.attachments.is_empty() {
+            let mut att_text = String::from("\n\n--- Biriktirilgan fayllar ---\n");
+            for a in &req.attachments {
+                let snippet: String = a.content.chars().take(12000).collect();
+                att_text.push_str(&format!("\n[Fayl: {} ({} bayt)]\n{}\n", a.name, a.size, snippet));
+            }
+            user_content.push_str(&att_text);
+        }
 
-        // Simple question fast-path: if no workspace attached or prompt is a pure general question without coding/files intent, skip tools for 1-turn response.
-        let lower = req.user_prompt.to_lowercase();
-        let needs_tools = req.workspace_root.is_some()
-            && (lower.contains("fayl")
-                || lower.contains("papka")
-                || lower.contains("kod")
-                || lower.contains("test")
-                || lower.contains("tuzat")
-                || lower.contains("bug")
-                || lower.contains("xato")
-                || lower.contains("diff")
-                || lower.contains("patch")
-                || lower.contains("tugma")
-                || lower.contains("muammo"));
+        let mut msgs = vec![ChatMessagePayload {
+            role: "system".into(),
+            content: full_system.clone(),
+            tool_call_id: None,
+            tool_calls: None,
+        }];
+        msgs.extend(history_msgs);
+        msgs.push(ChatMessagePayload {
+            role: "user".into(),
+            content: user_content,
+            tool_call_id: None,
+            tool_calls: None,
+        });
 
-        let tools = if needs_tools {
-            Self::coding_tool_definitions()
-        } else {
+        let trimmed_lower = req.user_prompt.trim().to_lowercase();
+        let is_trivial_greeting = matches!(
+            trimmed_lower.as_str(),
+            "salom" | "assalomu alaykum" | "rahmat" | "hi" | "hello" | "hey" | "ok"
+        );
+        let tools = if is_trivial_greeting && req.workspace_root.is_none() {
             Vec::new()
+        } else {
+            Self::coding_tool_definitions_full(req.workspace_root.is_some())
         };
 
-        let max_steps = req.max_steps.unwrap_or(6);
+        let max_steps = req.max_steps.unwrap_or(10);
         let mut final_text = String::new();
         let mut final_reasoning: Option<String> = None;
         let mut final_usage = None;
         let mut pending_approval: Option<ApprovalRequestPayload> = None;
         let mut seen_calls: HashMap<String, usize> = HashMap::new();
+        let mut model_ctx_limit: Option<u64> = {
+            let conn = self.db.conn.lock().ok();
+            conn.and_then(|c| {
+                c.query_row(
+                    "SELECT metadata_json FROM model_catalog_cache WHERE provider_id=?1 AND model_id=?2 LIMIT 1",
+                    params![req.provider_id, req.model_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|v| v.get("context_length").and_then(|x| x.as_u64()))
+            })
+        };
+        let _ = &mut model_ctx_limit;
 
-        for _step in 0..max_steps {
+        for step in 0..max_steps {
             if *cancel_rx.borrow() {
                 return Ok(json!({ "run_id": run_id, "status": RunStatus::Canceled.as_str() }));
             }
-            let comp = chat_completion(&self.db, &req.provider_id, &req.model_id, &msgs, &tools, 4096).await;
+
+            // Auto-compaction check at 75% usable input budget
+            if let Some(limit) = model_ctx_limit {
+                let conv_joined = msgs.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");
+                let bd = compute_context_breakdown(
+                    &req.model_id,
+                    Some(limit),
+                    8000,
+                    &full_system,
+                    &conv_joined,
+                    "",
+                    "",
+                    "",
+                    "",
+                    final_usage.clone(),
+                );
+                if bd.soft_warn_75 && msgs.len() > 4 {
+                    let turns: Vec<CompactableTurn> = msgs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, m)| CompactableTurn {
+                            id: format!("turn_{i}"),
+                            role: m.role.clone(),
+                            content: m.content.clone(),
+                            tool_call_id: m.tool_call_id.clone(),
+                            has_pending_tool_call: false,
+                        })
+                        .collect();
+                    if let Ok(cp) = compact_conversation(&self.db, &req.conversation_id, &turns, vec![], None) {
+                        let _ = self.emit_event(
+                            &run_id,
+                            "context_compacted",
+                            Some(&bot_name),
+                            None,
+                            &format!("Kontekst avtomatik ixchamlandi ({} -> {} tok)", cp.tokens_before, cp.tokens_after),
+                            None,
+                            json!({ "tokens_before": cp.tokens_before, "tokens_after": cp.tokens_after }),
+                        );
+                        let sys_msg = msgs.first().cloned().unwrap();
+                        let last_msg = msgs.last().cloned().unwrap();
+                        msgs = vec![
+                            sys_msg,
+                            ChatMessagePayload {
+                                role: "system".into(),
+                                content: format!("Avtomatik ixchamlangan kontekst:\n{}", serde_json::to_string(&cp.checkpoint).unwrap_or_default()),
+                                tool_call_id: None,
+                                tool_calls: None,
+                            },
+                            last_msg,
+                        ];
+                    }
+                }
+            }
+
+            let _ = self.emit_event(
+                &run_id,
+                "turn_thinking",
+                Some(&bot_name),
+                None,
+                &format!("{bot_name} tahlil qilmoqda (qadam {})...", step + 1),
+                None,
+                json!({ "step": step + 1 }),
+            );
+
+            let run_id_ref = run_id.clone();
+            let bot_ref = bot_name.clone();
+            let comp = chat_completion_stream(
+                &self.db,
+                &req.provider_id,
+                &req.model_id,
+                &msgs,
+                &tools,
+                4096,
+                |delta| match delta {
+                    StreamDelta::Content(tok) => {
+                        let _ = self.emit_event(
+                            &run_id_ref,
+                            "token_delta",
+                            Some(&bot_ref),
+                            None,
+                            "Javob oqimi",
+                            None,
+                            json!({ "delta": tok }),
+                        );
+                    }
+                    StreamDelta::Reasoning(rtok) => {
+                        let _ = self.emit_event(
+                            &run_id_ref,
+                            "reasoning_delta",
+                            Some(&bot_ref),
+                            None,
+                            "Model fikrlash oqimi",
+                            None,
+                            json!({ "delta": rtok }),
+                        );
+                    }
+                },
+            )
+            .await;
+
             let res = match comp {
                 Ok(r) => r,
                 Err(e) => {
@@ -754,19 +1403,12 @@ impl RunManager {
 
             if res.reasoning_summary.is_some() {
                 final_reasoning = res.reasoning_summary.clone();
-                let _ = self.emit_event(
-                    &run_id,
-                    "reasoning_summary",
-                    Some(&bot_name),
-                    None,
-                    "Model fikrlash xulosasini qaytardi",
-                    None,
-                    json!({ "text": final_reasoning }),
-                );
             }
-            final_usage = res.usage.clone();
+            if res.usage.is_some() {
+                final_usage = res.usage.clone();
+            }
 
-            if res.tool_calls.is_empty() || !needs_tools {
+            if res.tool_calls.is_empty() {
                 final_text = res.content;
                 break;
             }
@@ -779,7 +1421,7 @@ impl RunManager {
             });
 
             let ws_path = PathBuf::from(req.workspace_root.as_deref().unwrap_or("."));
-            let mut paused = false;
+            let mut canceled_mid_turn = false;
             for tc in res.tool_calls {
                 let sig = format!("{}:{}", tc.name, tc.arguments_json);
                 let count = seen_calls.entry(sig).or_insert(0);
@@ -793,6 +1435,17 @@ impl RunManager {
                     });
                     continue;
                 }
+
+                let _ = self.emit_event(
+                    &run_id,
+                    "tool_started",
+                    Some(&bot_name),
+                    None,
+                    &format!("{bot_name}: {} ishga tushmoqda...", tc.name),
+                    None,
+                    json!({ "tool": tc.name }),
+                );
+
                 let args_val: Value = serde_json::from_str(&tc.arguments_json).unwrap_or(json!({}));
                 match self
                     .execute_tool_call_gated(
@@ -809,11 +1462,83 @@ impl RunManager {
                     )
                     .await
                 {
-                    Ok((out, Some(appr))) => {
-                        pending_approval = Some(appr);
-                        paused = true;
-                        final_text = format!("Tasdiq kutilmoqda: {}", out);
-                        break;
+                    Ok((_out, Some(appr))) => {
+                        // Register approval waiter so approving resumes this exact agent loop!
+                        let (w_tx, w_rx) = oneshot::channel::<bool>();
+                        {
+                            self.approval_waiters.lock().unwrap().insert(appr.id.clone(), w_tx);
+                        }
+                        let mut rx_cancel = cancel_rx.clone();
+                        let approved_opt = tokio::select! {
+                            res_w = w_rx => res_w.ok(),
+                            _ = rx_cancel.changed() => None,
+                        };
+                        self.approval_waiters.lock().unwrap().remove(&appr.id);
+
+                        match approved_opt {
+                            Some(true) => {
+                                {
+                                    let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+                                    conn.execute("UPDATE runs SET status = 'running' WHERE id = ?1", params![run_id])?;
+                                }
+                                let (exec_tc_id, exec_args_json): (String, String) = {
+                                    let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+                                    conn.query_row(
+                                        "SELECT id, args_json FROM tool_calls WHERE id = ?1",
+                                        params![appr.tool_call_id],
+                                        |r| Ok((r.get(0)?, r.get(1)?)),
+                                    )?
+                                };
+                                let parsed_exec_args: Value = serde_json::from_str(&exec_args_json).unwrap_or(json!({}));
+                                match self
+                                    .run_approved_tool_call_inner(
+                                        &run_id,
+                                        &exec_tc_id,
+                                        &bot_name,
+                                        &ws_path,
+                                        &tc.name,
+                                        &parsed_exec_args,
+                                        None,
+                                        cancel_rx.clone(),
+                                    )
+                                    .await
+                                {
+                                    Ok(tool_out) => {
+                                        msgs.push(ChatMessagePayload {
+                                            role: "tool".into(),
+                                            content: tool_out,
+                                            tool_call_id: Some(tc.id),
+                                            tool_calls: None,
+                                        });
+                                    }
+                                    Err(err) => {
+                                        msgs.push(ChatMessagePayload {
+                                            role: "tool".into(),
+                                            content: format!("Tasdiqdan keyingi bajarish xatosi: {err}"),
+                                            tool_call_id: Some(tc.id),
+                                            tool_calls: None,
+                                        });
+                                    }
+                                }
+                            }
+                            Some(false) => {
+                                {
+                                    let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+                                    conn.execute("UPDATE runs SET status = 'running' WHERE id = ?1", params![run_id])?;
+                                }
+                                msgs.push(ChatMessagePayload {
+                                    role: "tool".into(),
+                                    content: "Foydalanuvchi ushbu amalni rad etdi. Boshqa yo'l tanlang yoki tasdiqsiz amalga oshirmang.".into(),
+                                    tool_call_id: Some(tc.id),
+                                    tool_calls: None,
+                                });
+                            }
+                            None => {
+                                pending_approval = Some(appr);
+                                canceled_mid_turn = true;
+                                break;
+                            }
+                        }
                     }
                     Ok((out, None)) => {
                         msgs.push(ChatMessagePayload {
@@ -833,13 +1558,13 @@ impl RunManager {
                     }
                 }
             }
-            if paused {
+            if canceled_mid_turn {
                 break;
             }
         }
 
         let end = Utc::now().to_rfc3339();
-        if pending_approval.is_none() {
+        if pending_approval.is_none() && !*cancel_rx.borrow() {
             let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
             conn.execute(
                 "INSERT INTO messages(id, conversation_id, role, content, reasoning_summary, usage_json, created_at) VALUES (?1,?2,'assistant',?3,?4,?5,?6)",
@@ -857,17 +1582,34 @@ impl RunManager {
                 params![run_id, final_text, end],
             )?;
             drop(conn);
-            let _ = self.emit_event(&run_id, "run_completed", Some(&bot_name), None, "Vazifa yakunlandi", None, json!({}));
+            let _ = self.emit_event(
+                &run_id,
+                "run_completed",
+                Some(&bot_name),
+                None,
+                "Vazifa yakunlandi",
+                None,
+                json!({
+                    "content": final_text,
+                    "reasoning_summary": final_reasoning,
+                    "usage": final_usage,
+                }),
+            );
         }
 
         Ok(json!({
             "run_id": run_id,
-            "status": if pending_approval.is_some() { "waiting_approval" } else { "completed" },
+            "status": if pending_approval.is_some() { "waiting_approval" } else if *cancel_rx.borrow() { "canceled" } else { "completed" },
             "content": final_text,
             "reasoning_summary": final_reasoning,
             "usage": final_usage,
             "pending_approval": pending_approval,
         }))
+    }
+
+    pub async fn run_prompt(&self, req: StartRunRequest) -> Result<Value> {
+        let run_id = format!("run_{}", uuid::Uuid::new_v4().simple());
+        self.run_prompt_with_id(run_id, req).await
     }
 }
 

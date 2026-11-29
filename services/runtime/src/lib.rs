@@ -4,6 +4,7 @@ pub mod context;
 pub mod db;
 pub mod engine;
 pub mod extensions;
+pub mod google_auth;
 pub mod models;
 pub mod orchestrator;
 pub mod providers;
