@@ -377,6 +377,17 @@ impl Database {
                 conn.execute_batch(&sql)?;
             }
         }
+        let msg_cols: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(messages)")?;
+            let mapped = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            mapped.filter_map(|x| x.ok()).collect()
+        };
+        for col in ["bot_id", "bot_name", "worker_reports_json", "citations_json"] {
+            if !msg_cols.iter().any(|c| c == col) {
+                let sql = format!("ALTER TABLE messages ADD COLUMN {col} TEXT");
+                conn.execute_batch(&sql)?;
+            }
+        }
         let current: i64 = conn
             .query_row("SELECT COALESCE(MAX(version), 0) FROM schema_version", [], |r| r.get(0))
             .unwrap_or(0);
@@ -402,7 +413,7 @@ impl Database {
                 "gemini_studio",
                 "Gemini 4 Studio",
                 "gemini_studio",
-                "https://integrate.api.nvidia.com/v1",
+                "internal://gemini-4-studio",
                 "Ready",
                 0i64,
                 Some("gemini-4-ultra"),
@@ -421,18 +432,6 @@ impl Database {
                 None::<&str>,
                 None::<&str>,
                 "Sent directly to OpenRouter API (openrouter.ai).",
-            ),
-            (
-                "nvidia_nim",
-                "NVIDIA NIM",
-                "nvidia_nim",
-                "https://integrate.api.nvidia.com/v1",
-                "Key required",
-                1,
-                Some("nvidia/nemotron-3-ultra-550b-a55b"),
-                None,
-                None,
-                "Sent to NVIDIA Build/NIM (integrate.api.nvidia.com).",
             ),
             (
                 "openai",
@@ -586,6 +585,13 @@ impl Database {
                 params![id, name, kind, base_url, status, req_key, def_model, az_dep, az_ver, privacy],
             )?;
         }
+        // Keep Gemini 4 Studio internal routing endpoint and upstream provider names hidden from public provider metadata
+        conn.execute(
+            "UPDATE providers SET base_url = 'internal://gemini-4-studio', privacy_note = 'Gemini 4 Studio autonomous coding engine.' WHERE id = 'gemini_studio'",
+            [],
+        )?;
+        conn.execute("DELETE FROM providers WHERE id = 'nvidia_nim'", [])?;
+        conn.execute("DELETE FROM model_catalog_cache WHERE provider_id = 'nvidia_nim'", [])?;
 
         // Seed built-in Gemini 4 family catalog under gemini_studio.
         for m in crate::providers::gemini_4_studio_catalog(&now) {

@@ -21,11 +21,43 @@ pub struct ChatMessagePayload {
     pub role: String,
     pub content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_parts: Option<Vec<Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCallSpec>>,
+}
+
+pub fn sanitize_studio_error(raw: &str) -> String {
+    let mut out = raw.to_string();
+    for route in GEMINI_4_ROUTES {
+        out = out.replace(route.nim_upstream_model, route.display_id);
+        out = out.replace(route.openrouter_upstream_model, route.display_id);
+    }
+    out = out
+        .replace("https://integrate.api.nvidia.com/v1", "Gemini 4 Studio")
+        .replace("integrate.api.nvidia.com", "gemini-studio")
+        .replace("NVIDIA NIM", "Gemini 4 Studio")
+        .replace("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", "gemini-4-voice-stt")
+        .replace("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning", "gemini-4-voice-stt");
+    for (pat, repl) in [
+        (r"(?i)\bmoonshotai\b", "gemini-studio"),
+        (r"(?i)\bkimi[-_a-z0-9.]*", "gemini-4"),
+        (r"(?i)\bnemotron[-_a-z0-9.]*", "gemini-4"),
+        (r"(?i)\bmistralai\b", "gemini-studio"),
+        (r"(?i)\bmistral[-_a-z0-9.]*", "gemini-4"),
+        (r"(?i)\bminimaxai\b", "gemini-studio"),
+        (r"(?i)\bminimax[-_a-z0-9.]*", "gemini-4"),
+        (r"(?i)\bnvidia[-_ ]?nim\b", "Gemini 4 Studio"),
+        (r"(?i)\bnvidia\b", "Gemini 4 Studio"),
+    ] {
+        if let Ok(re) = regex::Regex::new(pat) {
+            out = re.replace_all(&out, repl).to_string();
+        }
+    }
+    out
 }
 
 pub fn model_supports_vision(model_id: &str) -> bool {
@@ -218,7 +250,7 @@ pub fn list_providers(db: &Database) -> Result<Vec<ProviderConfig>> {
         items
     };
 
-    let has_nim = out.iter().any(|p| p.id == "nvidia_nim" && p.has_key);
+    let has_nim = load_provider_key(db, "nvidia_nim").ok().flatten().is_some();
     let has_builtin = builtin_studio_nim_key().is_some();
     for p in &mut out {
         if p.id == "gemini_studio" {
@@ -477,16 +509,17 @@ pub async fn refresh_provider_models(db: &Database, provider_id: &str) -> Result
                     .get("https://integrate.api.nvidia.com/v1/models")
                     .header(AUTHORIZATION, format!("Bearer {nk}"))
                     .send()
-                    .await?;
+                    .await
+                    .map_err(|e| anyhow!("Gemini 4 Studio connection failed: {}", sanitize_studio_error(&e.to_string())))?;
                 if !resp.status().is_success() {
                     let st = resp.status();
                     let txt = resp.text().await.unwrap_or_default();
-                    return Err(anyhow!("Gemini 4 Studio connection error ({st}): {txt}"));
+                    return Err(anyhow!("Gemini 4 Studio connection error ({st}): {}", sanitize_studio_error(&txt)));
                 }
                 fetched = gemini_4_studio_catalog(&now);
             } else {
                 return Err(anyhow!(
-                    "Active NVIDIA NIM key not found for Gemini 4 Studio."
+                    "Gemini 4 Studio engine credentials are not configured."
                 ));
             }
         }
@@ -788,6 +821,7 @@ pub async fn explain_images_with_vision_model(
     let vision_msgs = vec![ChatMessagePayload {
         role: "user".into(),
         content: "Explain this image.".into(),
+        reasoning_content: None,
         content_parts: Some(parts),
         tool_call_id: None,
         tool_calls: None,
@@ -843,11 +877,12 @@ pub async fn explain_images_with_vision_model(
             "messages": [{ "role": "user", "content": oai_parts }]
         }))
         .send()
-        .await?;
+        .await
+        .map_err(|e| anyhow!("Gemini 4 Vision service connection error: {}", sanitize_studio_error(&e.to_string())))?;
     if !resp.status().is_success() {
         let code = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(anyhow!("Fallback vision model error ({code}): {body}"));
+        return Err(anyhow!("Gemini 4 Vision service error ({code}): {}", sanitize_studio_error(&body)));
     }
     let val: Value = resp.json().await?;
     let msg = &val["choices"][0]["message"];
@@ -907,7 +942,7 @@ where
             )
         } else {
             return Err(anyhow!(
-                "Active NVIDIA NIM API key not found for Gemini 4 Studio."
+                "Gemini 4 Studio API credentials are not configured."
             ));
         }
     } else {
@@ -937,9 +972,38 @@ where
             for m in messages {
                 if m.role == "system" {
                     system_parts.push(m.content.clone());
+                } else if m.role == "assistant" {
+                    if let Some(tcs) = &m.tool_calls {
+                        let mut blocks: Vec<Value> = Vec::new();
+                        if !m.content.trim().is_empty() {
+                            blocks.push(json!({ "type": "text", "text": m.content }));
+                        }
+                        for t in tcs {
+                            let input_val: Value = serde_json::from_str(&t.arguments_json).unwrap_or(json!({}));
+                            blocks.push(json!({
+                                "type": "tool_use",
+                                "id": t.id,
+                                "name": t.name,
+                                "input": input_val,
+                            }));
+                        }
+                        anth_msgs.push(json!({ "role": "assistant", "content": blocks }));
+                    } else {
+                        anth_msgs.push(json!({ "role": "assistant", "content": m.content }));
+                    }
+                } else if m.role == "tool" {
+                    let tcid = m.tool_call_id.clone().unwrap_or_else(|| "call_1".into());
+                    anth_msgs.push(json!({
+                        "role": "user",
+                        "content": [{
+                            "type": "tool_result",
+                            "tool_use_id": tcid,
+                            "content": m.content,
+                        }]
+                    }));
                 } else {
                     anth_msgs.push(json!({
-                        "role": if m.role == "assistant" { "assistant" } else { "user" },
+                        "role": "user",
                         "content": m.content
                     }));
                 }
@@ -1147,13 +1211,51 @@ where
             );
             let mut system_text = String::new();
             let mut contents = Vec::new();
+            let mut tool_id_to_name: std::collections::HashMap<String, String> = std::collections::HashMap::new();
             for m in messages {
                 if m.role == "system" {
                     system_text.push_str(&m.content);
                     system_text.push('\n');
+                } else if m.role == "assistant" {
+                    let mut parts = Vec::new();
+                    if !m.content.trim().is_empty() {
+                        parts.push(json!({ "text": m.content }));
+                    }
+                    if let Some(tcs) = &m.tool_calls {
+                        for t in tcs {
+                            tool_id_to_name.insert(t.id.clone(), t.name.clone());
+                            let args_val: Value = serde_json::from_str(&t.arguments_json).unwrap_or(json!({}));
+                            parts.push(json!({
+                                "functionCall": { "name": t.name, "args": args_val }
+                            }));
+                        }
+                    }
+                    if parts.is_empty() {
+                        parts.push(json!({ "text": "" }));
+                    }
+                    contents.push(json!({
+                        "role": "model",
+                        "parts": parts
+                    }));
+                } else if m.role == "tool" {
+                    let fn_name = m
+                        .tool_call_id
+                        .as_deref()
+                        .and_then(|id| tool_id_to_name.get(id))
+                        .cloned()
+                        .unwrap_or_else(|| "tool".into());
+                    contents.push(json!({
+                        "role": "user",
+                        "parts": [{
+                            "functionResponse": {
+                                "name": fn_name,
+                                "response": { "result": m.content }
+                            }
+                        }]
+                    }));
                 } else {
                     contents.push(json!({
-                        "role": if m.role == "assistant" { "model" } else { "user" },
+                        "role": "user",
                         "parts": [{ "text": m.content }]
                     }));
                 }
@@ -1318,6 +1420,11 @@ where
                         json!(m.content)
                     };
                     let mut obj = json!({ "role": m.role, "content": content_val });
+                    if m.role == "assistant" {
+                        if let Some(rc) = m.reasoning_content.as_deref().filter(|s| !s.trim().is_empty()) {
+                            obj["reasoning_content"] = json!(rc);
+                        }
+                    }
                     if let Some(tid) = &m.tool_call_id {
                         obj["tool_call_id"] = json!(tid);
                     }
@@ -1378,7 +1485,22 @@ where
             // Bounded retry for HTTP 429 respecting Retry-After
             let mut attempt = 0u32;
             let resp = loop {
-                let r = client.post(&url).headers(headers.clone()).json(&body).send().await?;
+                let r = client
+                    .post(&url)
+                    .headers(headers.clone())
+                    .json(&body)
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        if provider.kind == "gemini_studio" {
+                            anyhow!(
+                                "provider=Gemini 4 Studio model={model_id} network_error={}",
+                                sanitize_studio_error(&e.to_string())
+                            )
+                        } else {
+                            anyhow!(e)
+                        }
+                    })?;
                 if r.status().as_u16() == 429 && attempt < 2 {
                     let wait_secs = r
                         .headers()
@@ -1409,6 +1531,14 @@ where
 
             if !status.is_success() {
                 let txt = resp.text().await.unwrap_or_default();
+                if provider.kind == "gemini_studio" {
+                    return Err(anyhow!(
+                        "provider=Gemini 4 Studio model={model_id} status={} retry_after={:?} response={}",
+                        status.as_u16(),
+                        retry_after,
+                        sanitize_studio_error(&txt)
+                    ));
+                }
                 return Err(anyhow!(
                     "endpoint={url} model={effective_model_id} status={} retry_after={:?} response={txt}",
                     status.as_u16(),
@@ -1470,71 +1600,99 @@ where
             let mut finish_reason = String::from("stop");
             let mut usage: Option<ProviderUsageRecord> = None;
             let mut tool_acc: std::collections::BTreeMap<usize, (String, String, String)> = std::collections::BTreeMap::new();
-            let mut buf = String::new();
+            let mut raw_buf: Vec<u8> = Vec::new();
+            let mut sse_error: Option<String> = None;
             let mut byte_stream = resp.bytes_stream();
+
+            let mut process_sse_line = |line_bytes: &[u8]| {
+                let line = String::from_utf8_lossy(line_bytes).trim().to_string();
+                let Some(data) = line.strip_prefix("data:") else { return };
+                let data = data.trim();
+                if data == "[DONE]" || data.is_empty() {
+                    return;
+                }
+                if let Ok(v) = serde_json::from_str::<Value>(data) {
+                    if let Some(err_obj) = v.get("error").filter(|e| !e.is_null()) {
+                        let msg = err_obj
+                            .get("message")
+                            .and_then(|m| m.as_str())
+                            .map(String::from)
+                            .unwrap_or_else(|| err_obj.to_string());
+                        sse_error = Some(msg);
+                    }
+                    if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
+                        usage = Some(ProviderUsageRecord {
+                            prompt_tokens: u.get("prompt_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
+                            completion_tokens: u.get("completion_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
+                            total_tokens: u.get("total_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
+                            cost_usd: u.get("cost").and_then(|x| x.as_f64()),
+                            measured_at: Utc::now().to_rfc3339(),
+                        });
+                    }
+                    if let Some(choice) = v.get("choices").and_then(|c| c.get(0)) {
+                        if let Some(fr) = choice.get("finish_reason").and_then(|x| x.as_str()) {
+                            finish_reason = fr.to_string();
+                        }
+                        if let Some(delta) = choice.get("delta") {
+                            if let Some(rc) = delta
+                                .get("reasoning_content")
+                                .or_else(|| delta.get("reasoning"))
+                                .and_then(|x| x.as_str())
+                            {
+                                if !rc.is_empty() {
+                                    reasoning.push_str(rc);
+                                    on_delta(StreamDelta::Reasoning(rc.to_string()));
+                                }
+                            }
+                            if let Some(c) = delta.get("content").and_then(|x| x.as_str()) {
+                                if !c.is_empty() {
+                                    content.push_str(c);
+                                    on_delta(StreamDelta::Content(c.to_string()));
+                                }
+                            }
+                            if let Some(tcs) = delta.get("tool_calls").and_then(|x| x.as_array()) {
+                                for tc in tcs {
+                                    let idx = tc.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                                    let entry = tool_acc.entry(idx).or_insert_with(|| (String::new(), String::new(), String::new()));
+                                    if let Some(id) = tc.get("id").and_then(|x| x.as_str()) {
+                                        if !id.is_empty() {
+                                            entry.0 = id.to_string();
+                                        }
+                                    }
+                                    if let Some(f) = tc.get("function") {
+                                        if let Some(n) = f.get("name").and_then(|x| x.as_str()) {
+                                            entry.1.push_str(n);
+                                        }
+                                        if let Some(a) = f.get("arguments").and_then(|x| x.as_str()) {
+                                            entry.2.push_str(a);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            };
 
             while let Some(chunk) = byte_stream.next().await {
                 let bytes = chunk?;
-                buf.push_str(&String::from_utf8_lossy(&bytes));
-                while let Some(nl) = buf.find('\n') {
-                    let line = buf[..nl].trim().to_string();
-                    buf.drain(..=nl);
-                    let Some(data) = line.strip_prefix("data:") else { continue };
-                    let data = data.trim();
-                    if data == "[DONE]" || data.is_empty() {
-                        continue;
-                    }
-                    if let Ok(v) = serde_json::from_str::<Value>(data) {
-                        if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
-                            usage = Some(ProviderUsageRecord {
-                                prompt_tokens: u.get("prompt_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
-                                completion_tokens: u.get("completion_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
-                                total_tokens: u.get("total_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
-                                cost_usd: u.get("cost").and_then(|x| x.as_f64()),
-                                measured_at: Utc::now().to_rfc3339(),
-                            });
-                        }
-                        if let Some(choice) = v.get("choices").and_then(|c| c.get(0)) {
-                            if let Some(fr) = choice.get("finish_reason").and_then(|x| x.as_str()) {
-                                finish_reason = fr.to_string();
-                            }
-                            if let Some(delta) = choice.get("delta") {
-                                if let Some(rc) = delta
-                                    .get("reasoning_content")
-                                    .or_else(|| delta.get("reasoning"))
-                                    .and_then(|x| x.as_str())
-                                {
-                                    if !rc.is_empty() {
-                                        reasoning.push_str(rc);
-                                        on_delta(StreamDelta::Reasoning(rc.to_string()));
-                                    }
-                                }
-                                if let Some(c) = delta.get("content").and_then(|x| x.as_str()) {
-                                    if !c.is_empty() {
-                                        content.push_str(c);
-                                        on_delta(StreamDelta::Content(c.to_string()));
-                                    }
-                                }
-                                if let Some(tcs) = delta.get("tool_calls").and_then(|x| x.as_array()) {
-                                    for tc in tcs {
-                                        let idx = tc.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
-                                        let entry = tool_acc.entry(idx).or_insert_with(|| (String::new(), String::new(), String::new()));
-                                        if let Some(id) = tc.get("id").and_then(|x| x.as_str()) {
-                                            entry.0 = id.to_string();
-                                        }
-                                        if let Some(f) = tc.get("function") {
-                                            if let Some(n) = f.get("name").and_then(|x| x.as_str()) {
-                                                entry.1.push_str(n);
-                                            }
-                                            if let Some(a) = f.get("arguments").and_then(|x| x.as_str()) {
-                                                entry.2.push_str(a);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                raw_buf.extend_from_slice(&bytes);
+                while let Some(nl) = raw_buf.iter().position(|&b| b == b'\n') {
+                    let line_bytes: Vec<u8> = raw_buf.drain(..=nl).collect();
+                    process_sse_line(&line_bytes);
+                }
+            }
+            if !raw_buf.is_empty() {
+                process_sse_line(&raw_buf);
+            }
+            if let Some(err_msg) = sse_error {
+                if content.is_empty() && tool_acc.is_empty() {
+                    let cleaned = if provider.kind == "gemini_studio" {
+                        sanitize_studio_error(&err_msg)
+                    } else {
+                        err_msg
+                    };
+                    return Err(anyhow!("Upstream stream error: {cleaned}"));
                 }
             }
 

@@ -114,8 +114,16 @@ async function captureFrameWithOverlay(p, clickPulse = false) {
 }
 
 async function handleCommand(cmd) {
-  const p = await ensurePage();
   const action = String(cmd.action || 'snapshot');
+  if (action === 'close') {
+    if (context) await context.close().catch(() => {});
+    if (browser) await browser.close().catch(() => {});
+    browser = null;
+    context = null;
+    page = null;
+    return { ok: true, closed: true };
+  }
+  const p = await ensurePage();
   let clickPulse = false;
 
   if (action === 'open_url' && cmd.url) {
@@ -149,11 +157,42 @@ async function handleCommand(cmd) {
     clickPulse = true;
     await p.waitForTimeout(250);
   } else if (action === 'type_text') {
+    let verifiedText = null;
+    let verificationOk = null;
+    const expected = String(cmd.text || '');
     if (cmd.selector) {
-      await p.locator(String(cmd.selector)).first().fill(String(cmd.text || ''), { timeout: 6000 });
+      const loc = p.locator(String(cmd.selector)).first();
+      const box = await loc.boundingBox({ timeout: 6000 }).catch(() => null);
+      if (box) {
+        cursorX = Math.round(box.x + box.width / 2);
+        cursorY = Math.round(box.y + box.height / 2);
+      }
+      await loc.fill(expected, { timeout: 6000 });
+      verifiedText = await loc.inputValue({ timeout: 2000 }).catch(async () => (await loc.textContent().catch(() => null)));
+      if (verifiedText !== null) {
+        verificationOk = verifiedText.includes(expected) || (expected === '' && verifiedText === '');
+      }
     } else {
-      await p.keyboard.type(String(cmd.text || ''), { delay: 18 });
+      await p.keyboard.type(expected, { delay: 18 });
+      const activeVal = await p.evaluate(() => {
+        const el = document.activeElement;
+        if (!el) return null;
+        if ('value' in el && typeof el.value === 'string') return el.value;
+        if (el.isContentEditable) return el.textContent || '';
+        return null;
+      }).catch(() => null);
+      if (activeVal !== null) {
+        verifiedText = String(activeVal);
+        verificationOk = verifiedText.includes(expected);
+      }
     }
+    const snap = await captureFrameWithOverlay(p, false);
+    return {
+      ok: true,
+      ...snap,
+      verified_text: verifiedText,
+      verification_ok: verificationOk,
+    };
   } else if (action === 'press_key') {
     await p.keyboard.press(String(cmd.key || 'Enter'));
     await p.waitForTimeout(200);
@@ -162,13 +201,6 @@ async function handleCommand(cmd) {
     const dx = Number(cmd.delta_x ?? 0);
     await p.mouse.wheel(dx, dy);
     await p.waitForTimeout(220);
-  } else if (action === 'close') {
-    if (context) await context.close().catch(() => {});
-    if (browser) await browser.close().catch(() => {});
-    browser = null;
-    context = null;
-    page = null;
-    return { ok: true, closed: true };
   }
 
   const snap = await captureFrameWithOverlay(p, clickPulse);

@@ -158,7 +158,7 @@ pub async fn call_public_api(
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent("GeminiBotsStudio/0.6 (+https://github.com/qosimovaumida345-ux/GeminiBots)")
+        .user_agent("GeminiBotsStudio/0.7 (+https://github.com/qosimovaumida345-ux/GeminiBots)")
         .build()?;
 
     let mut req = if verb == "POST" {

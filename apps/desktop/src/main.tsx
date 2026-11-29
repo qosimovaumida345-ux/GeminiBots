@@ -8,13 +8,29 @@ import '@fontsource/source-serif-4/400.css';
 import './styles/studio.css';
 import { App } from './App';
 import { PetCompanion } from './components/PetCompanion';
+import { ComputerOverlay } from './components/ComputerOverlay';
 
-const isPetWindow =
-  typeof window !== 'undefined' &&
-  new URLSearchParams(window.location.search).get('window') === 'pet';
+const windowParam =
+  typeof window !== 'undefined'
+    ? new URLSearchParams(window.location.search).get('window')
+    : null;
+
+if (typeof document !== 'undefined') {
+  if (windowParam === 'pet') {
+    document.documentElement.classList.add('pet-window-mode');
+  } else if (windowParam === 'computer-overlay') {
+    document.documentElement.classList.add('overlay-window-mode');
+  }
+}
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    {isPetWindow ? <PetCompanion /> : <App />}
+    {windowParam === 'pet' ? (
+      <PetCompanion />
+    ) : windowParam === 'computer-overlay' ? (
+      <ComputerOverlay />
+    ) : (
+      <App />
+    )}
   </React.StrictMode>,
 );

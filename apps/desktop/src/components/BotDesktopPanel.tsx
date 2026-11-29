@@ -54,9 +54,13 @@ export const BotDesktopPanel: React.FC<Props> = ({
         <div className="bot-desktop-meta">
           <Monitor size={14} />
           <span>
-            Isolated Bot Computer running in background ({state.mode === 'win32_desktop' ? state.desktop_name : 'Virtual Browser'})
+            Hybrid Bot Computer active ({state.mode === 'win32_desktop' ? state.desktop_name : 'Virtual Browser'})
           </span>
-          {state.active && <span className="badge ok">Active</span>}
+          {state.glow_mode === 'blue' && <span className="badge">Planning (Blue)</span>}
+          {state.glow_mode === 'rainbow' && <span className="badge ok">Executing (Rainbow)</span>}
+          {state.active && state.glow_mode !== 'rainbow' && state.glow_mode !== 'blue' && (
+            <span className="badge ok">Active</span>
+          )}
         </div>
         <button
           type="button"
@@ -95,8 +99,13 @@ export const BotDesktopPanel: React.FC<Props> = ({
           <span className="badge">
             {state.mode === 'win32_desktop' ? state.desktop_name : 'Isolated Browser'}
           </span>
+          {state.glow_mode && state.glow_mode !== 'none' && (
+            <span className={`badge ${state.glow_mode === 'rainbow' ? 'ok' : ''}`}>
+              {state.glow_mode === 'blue' ? 'Planning' : 'Executing'}
+            </span>
+          )}
           <span className="bot-desktop-coords">
-            <MousePointer size={11} /> ({state.cursor_x}, {state.cursor_y})
+            <MousePointer size={11} /> ({state.screen_cursor_x || state.cursor_x}, {state.screen_cursor_y || state.cursor_y})
           </span>
           {state.active_window_title && (
             <span className="bot-desktop-title" title={state.active_window_title}>
@@ -131,7 +140,7 @@ export const BotDesktopPanel: React.FC<Props> = ({
             disabled={busy}
             data-testid="bot-desktop-close-btn"
             onClick={() => void onClose()}
-            title="Close isolated desktop session"
+            title="Close active computer session"
           >
             <X size={12} />
           </button>
@@ -185,7 +194,7 @@ export const BotDesktopPanel: React.FC<Props> = ({
             if (!typeInput.trim()) return;
             void onAction({
               mode: (state.mode as 'browser' | 'win32_desktop') || 'browser',
-              action: 'type_text',
+              action: state.mode === 'win32_desktop' ? 'set_text' : 'type_text',
               text: typeInput,
             });
             setTypeInput('');
@@ -195,10 +204,10 @@ export const BotDesktopPanel: React.FC<Props> = ({
             className="studio-input compact"
             value={typeInput}
             onChange={(e) => setTypeInput(e.target.value)}
-            placeholder="Send isolated keystrokes..."
+            placeholder="Write verified text to active window..."
           />
           <button type="submit" className="pill-btn" disabled={busy || !typeInput.trim()}>
-            Type
+            Write
           </button>
         </form>
       </div>
@@ -213,10 +222,19 @@ export const BotDesktopPanel: React.FC<Props> = ({
           />
         ) : (
           <div className="bot-desktop-empty">
-            Click Go, launch Notepad on GeminiBotsDesktop, or ask a bot to use its isolated mouse &amp; screen. Your physical cursor is never touched.
+            Click Go, launch Notepad on Windows, or ask a bot to automate your desktop or virtual browser while you watch the live overlay cursor.
           </div>
         )}
       </div>
+
+      {state.verification_ok !== null && state.verification_ok !== undefined && (
+        <div className="bot-desktop-log" style={{ borderBottom: '1px solid var(--border)' }}>
+          <div className="bot-desktop-log-line">
+            {state.verification_ok ? 'Verified Readback:' : 'Readback Warning:'}{' '}
+            {(state.verified_text || '').slice(0, 140)}
+          </div>
+        </div>
+      )}
 
       {state.recent_actions.length > 0 && (
         <div className="bot-desktop-log">

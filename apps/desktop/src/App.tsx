@@ -6,11 +6,14 @@ import {
   ArrowUp,
   Bot,
   CalendarClock,
+  Check,
   ChevronDown,
   Code2,
   Cpu,
+  ExternalLink,
   FolderOpen,
   Gauge,
+  Globe,
   Image as ImageIcon,
   Lock,
   MessageSquarePlus,
@@ -20,12 +23,15 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Paperclip,
+  Pencil,
   Plus,
   Puzzle,
   Settings,
   SlidersHorizontal,
+  Sparkles,
   Square,
   Trash2,
+  Users,
   Volume2,
   VolumeX,
   X,
@@ -47,6 +53,8 @@ import {
   type PermissionProfile,
   type ProviderConfig,
   type RunEvent,
+  type SearchCitation,
+  type WorkerReportItem,
 } from './lib/runtime';
 import {
   playVoiceDataUrl,
@@ -91,18 +99,15 @@ interface DraftAttachment {
 const SLASH_COMMANDS = [
   { cmd: '/plan', title: 'Plan Mode', desc: 'Switch to Plan Only (no edits, structured step plan)' },
   { cmd: '/goal', title: 'Goal Mode', desc: 'Autonomous multi-step goal loop with live checklist & verification' },
+  { cmd: '/boost', title: 'Boost Mode', desc: 'Extended deep reasoning, edge-case audit, and full verification' },
+  { cmd: '/teamwork', title: 'Teamwork Mode', desc: 'Ping & assign specialized Studio bots and collect their reports' },
+  { cmd: '/swarm', title: 'Swarm Mode', desc: 'Launch parallel worker lanes simultaneously and synthesize findings' },
+  { cmd: '/browser', title: 'Browser Mode', desc: 'Launch Playwright web automation & DOM inspection workflow' },
+  { cmd: '/computer', title: 'Bot Computer', desc: 'Enable dual-model Computer Use (Blue plan -> Rainbow execute) or toggle viewer' },
   { cmd: '/execute', title: 'Execute Mode', desc: 'Switch execution mode back to Execute' },
   { cmd: '/full', title: 'Full Access', desc: 'Grant Full Access permission profile immediately' },
   { cmd: '/auto', title: 'Auto Approve', desc: 'Grant Auto Approve permission profile immediately' },
   { cmd: '/ask', title: 'Ask Every Time', desc: 'Require explicit approval before tool mutations' },
-  { cmd: '/computer', title: 'Bot Computer', desc: 'Open or hide isolated Bot Computer viewer' },
-];
-
-const STARTER_PROMPTS = [
-  'Explain project architecture',
-  'Find bugs and add unit tests',
-  'Inspect folder structure',
-  'Edit specific lines and verify',
 ];
 
 export function App() {
@@ -171,6 +176,15 @@ export function App() {
   const [botDesktopBusy, setBotDesktopBusy] = useState(false);
   const [petVisible, setPetVisible] = useState(false);
   const [goalMode, setGoalMode] = useState(false);
+  const [boostMode, setBoostMode] = useState(false);
+  const [teamworkMode, setTeamworkMode] = useState(false);
+  const [swarmMode, setSwarmMode] = useState(false);
+  const [browserMode, setBrowserMode] = useState(false);
+  const [computerMode, setComputerMode] = useState(false);
+  const [activeLoadedSkills, setActiveLoadedSkills] = useState<string[]>([]);
+  const [activeLoadedSkillsBytes, setActiveLoadedSkillsBytes] = useState(0);
+  const [renamingBotId, setRenamingBotId] = useState<string | null>(null);
+  const [renameBotDraft, setRenameBotDraft] = useState('');
   const [installedSkills, setInstalledSkills] = useState<
     { id: string; name: string; description: string; source_scope: string; active_winner: boolean }[]
   >([]);
@@ -179,6 +193,7 @@ export function App() {
   const [paletteIndex, setPaletteIndex] = useState(0);
   const skillsPopoverRef = useRef<HTMLDivElement | null>(null);
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const newChatInFlightRef = useRef(false);
 
   const [voiceModel, setVoiceModel] = useState('heygen/heygen-voice-1-turbo');
   const [voiceName, setVoiceName] = useState('nadine');
@@ -447,6 +462,10 @@ export function App() {
     const attText = attachments
       .map((a) => (a.kind === 'image' ? `[Image: ${a.name}]` : a.content.slice(0, 6000)))
       .join('\n');
+    const skillsPlaceholderLen = Math.max(
+      activeLoadedSkillsBytes,
+      activeLoadedSkills.length * 160,
+    );
     client
       .req<{ breakdown: ContextBreakdown }>('/api/context/breakdown', {
         method: 'POST',
@@ -456,15 +475,15 @@ export function App() {
           reserved_output_tokens: 8000,
           system_prompt: `${globalSystemPrompt}\n${workspaceSystemPrompt}`,
           conversation_text: convText,
-          skill_metadata_text: '',
-          tool_schemas_text: '19 agent tools',
+          skill_metadata_text: 'x'.repeat(skillsPlaceholderLen),
+          tool_schemas_text: '20 agent tools',
           attachments_text: attText,
           tool_results_text: '',
         }),
       })
       .then((r) => setContextBreakdown(r.breakdown))
       .catch(() => {});
-  }, [client, messages, attachments, selectedModelId, activeModelMeta, globalSystemPrompt, workspaceSystemPrompt]);
+  }, [client, messages, attachments, selectedModelId, activeModelMeta, globalSystemPrompt, workspaceSystemPrompt, activeLoadedSkills, activeLoadedSkillsBytes]);
 
   const syncConvMeta = async (
     api: RuntimeApiClient,
@@ -594,11 +613,18 @@ export function App() {
     let rawPromptText = currentDraft.trim() || 'Explain the attached image(s) and help me with them.';
     let effectiveMode: ExecutionMode = executionMode;
     let effectiveGoalMode = goalMode;
+    let effectiveBoostMode = boostMode;
+    let effectiveTeamworkMode = teamworkMode;
+    let effectiveSwarmMode = swarmMode;
+    let effectiveBrowserMode = browserMode;
+    let effectiveComputerMode = computerMode;
     let effectivePerm: PermissionProfile = permissionProfile;
 
     const lowerTrim = rawPromptText.toLowerCase();
     if (lowerTrim === '/computer') {
       setCurrentDraft('');
+      setComputerMode(true);
+      setExecutionMode('execute');
       await handleToggleBotComputer();
       return;
     }
@@ -641,6 +667,60 @@ export function App() {
         return;
       }
       rawPromptText = rest;
+    } else if (/^\/boost(?:\s+|$)/i.test(rawPromptText)) {
+      effectiveMode = 'execute';
+      effectiveBoostMode = true;
+      setExecutionMode('execute');
+      setBoostMode(true);
+      const rest = rawPromptText.replace(/^\/boost\s*/i, '').trim();
+      if (!rest) {
+        setCurrentDraft('');
+        setRunStatusText('Boost Mode active — deep verification enabled');
+        return;
+      }
+      rawPromptText = rest;
+    } else if (/^\/teamwork(?:\s+|$)/i.test(rawPromptText)) {
+      effectiveMode = 'execute';
+      effectiveTeamworkMode = true;
+      setExecutionMode('execute');
+      setTeamworkMode(true);
+      const rest = rawPromptText.replace(/^\/teamwork\s*/i, '').trim();
+      if (!rest) {
+        setCurrentDraft('');
+        setRunStatusText('Teamwork Mode active — bots collaborate & report');
+        return;
+      }
+      rawPromptText = rest;
+    } else if (/^\/swarm(?:\s+|$)/i.test(rawPromptText)) {
+      effectiveMode = 'execute';
+      effectiveSwarmMode = true;
+      setExecutionMode('execute');
+      setSwarmMode(true);
+      const rest = rawPromptText.replace(/^\/swarm\s*/i, '').trim();
+      if (!rest) {
+        setCurrentDraft('');
+        setRunStatusText('Swarm Mode active — parallel multi-worker lanes');
+        return;
+      }
+      rawPromptText = rest;
+    } else if (/^\/browser(?:\s+|$)/i.test(rawPromptText)) {
+      effectiveMode = 'execute';
+      effectiveBrowserMode = true;
+      setExecutionMode('execute');
+      setBrowserMode(true);
+      const rest = rawPromptText.replace(/^\/browser\s*/i, '').trim();
+      if (!rest) {
+        setCurrentDraft('');
+        setRunStatusText('Browser Mode active — enter URL or web task');
+        return;
+      }
+      rawPromptText = rest;
+    } else if (/^\/computer\s+/i.test(rawPromptText)) {
+      effectiveMode = 'execute';
+      effectiveComputerMode = true;
+      setExecutionMode('execute');
+      setComputerMode(true);
+      rawPromptText = rawPromptText.replace(/^\/computer\s*/i, '').trim();
     } else if (/^\/execute(?:\s+|$)/i.test(rawPromptText)) {
       effectiveMode = 'execute';
       setExecutionMode('execute');
@@ -677,15 +757,31 @@ export function App() {
         preview_url: a.kind === 'image' ? a.content : undefined,
       })),
     };
+    const activeBotObj = bots.find((b) => b.id === selectedBotId) || bots[0];
     const placeholderAssistant: ChatMessage = {
       id: streamMsgId,
       role: 'assistant',
       content: '',
       reasoning_summary: '',
       streaming: true,
+      bot_id: activeBotObj?.id || selectedBotId,
+      bot_name: activeBotObj?.name || 'Gemini',
+      worker_reports: [],
+      citations: [],
     };
 
     setMessages((prev) => [...prev, userMsg, placeholderAssistant]);
+    setConversations((prev) =>
+      prev.map((c) =>
+        c.id === activeConvId
+          ? {
+              ...c,
+              title: c.title === 'New Chat' ? promptText.slice(0, 60) : c.title,
+              message_count: Number(c.message_count ?? 0) + 2,
+            }
+          : c,
+      ),
+    );
     setRunEvents([]);
     setLivePlanSteps([]);
     setLiveSubagents([]);
@@ -712,6 +808,11 @@ export function App() {
           temperature: pref?.temperature ?? null,
           max_tokens: pref?.max_tokens ?? null,
           goal_mode: effectiveGoalMode,
+          boost_mode: effectiveBoostMode,
+          teamwork_mode: effectiveTeamworkMode,
+          swarm_mode: effectiveSwarmMode,
+          browser_mode: effectiveBrowserMode,
+          computer_mode: effectiveComputerMode,
         }),
       });
 
@@ -741,6 +842,23 @@ export function App() {
           setWorkspaceTree(ev.payload.tree as FolderTreeNode);
           setMessages((prev) =>
             prev.map((m) => (m.id === streamMsgId ? { ...m, folder_tree: ev.payload.tree as any } : m)),
+          );
+        } else if (ev.kind === 'web_search_results' && Array.isArray(ev.payload?.citations)) {
+          const incoming = ev.payload.citations as SearchCitation[];
+          setMessages((prev) =>
+            prev.map((m) => {
+              if (m.id !== streamMsgId) return m;
+              const existing = m.citations || [];
+              const seen = new Set(existing.map((c) => c.canonical_url));
+              const merged = [...existing];
+              for (const cit of incoming) {
+                if (!seen.has(cit.canonical_url)) {
+                  seen.add(cit.canonical_url);
+                  merged.push(cit);
+                }
+              }
+              return { ...m, citations: merged };
+            }),
           );
         } else if (ev.kind === 'file_opened' && ev.payload?.path) {
           const fp = String(ev.payload.path);
@@ -779,33 +897,85 @@ export function App() {
             ...prev,
             {
               task_id: tid,
+              bot_id: ev.payload?.bot_id ? String(ev.payload.bot_id) : null,
               bot_slug: String(ev.payload?.bot_slug || 'worker'),
+              bot_name: ev.payload?.bot_name ? String(ev.payload.bot_name) : String(ev.payload?.bot_slug || 'worker'),
               goal: String(ev.payload?.goal || ''),
               status: 'running',
             },
           ]);
         } else if (ev.kind === 'subagent_completed') {
           const tid = String(ev.payload?.task_id || '');
+          const repText = ev.payload?.report ? String(ev.payload.report) : undefined;
+          const bName = ev.payload?.bot_name ? String(ev.payload.bot_name) : undefined;
           setLiveSubagents((prev) =>
             prev.map((s) =>
               s.task_id === tid
-                ? { ...s, status: 'completed', evidence_count: Number(ev.payload?.evidence_count ?? 0) }
+                ? {
+                    ...s,
+                    status: 'completed',
+                    bot_name: bName || s.bot_name,
+                    evidence_count: Number(ev.payload?.evidence_count ?? 0),
+                    report: repText,
+                  }
                 : s,
             ),
           );
+          const wReport: WorkerReportItem = {
+            task_id: tid,
+            bot_id: ev.payload?.bot_id ? String(ev.payload.bot_id) : null,
+            bot_slug: String(ev.payload?.bot_slug || 'worker'),
+            bot_name: bName || String(ev.payload?.bot_slug || 'worker'),
+            goal: String(ev.payload?.goal || ''),
+            status: 'completed',
+            report: repText,
+            evidence_count: Number(ev.payload?.evidence_count ?? 0),
+          };
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === streamMsgId
+                ? {
+                    ...m,
+                    worker_reports: [
+                      ...(m.worker_reports || []).filter((r) => r.task_id !== tid),
+                      wReport,
+                    ],
+                  }
+                : m,
+            ),
+          );
         } else if (ev.kind === 'computer_updated') {
-          setComputerDrawerOpen(true);
+          const gm = String(ev.payload?.glow_mode || '');
+          if (gm === 'blue' || gm === 'rainbow') {
+            setComputerDrawerOpen(true);
+          }
           void client.getComputerState().then((r) => setBotComputerState(r.state)).catch(() => {});
         } else if (ev.kind === 'policy_updated') {
           setRunStatusText(ev.summary);
         } else if (ev.kind === 'skills_loaded') {
           setRunStatusText(ev.summary);
+          const loaded = Array.isArray(ev.payload?.skills)
+            ? (ev.payload.skills as string[]).map((x) => String(x))
+            : [];
+          const skillBytes = Number(ev.payload?.skills_bytes ?? ev.payload?.bytes ?? 0);
+          if (Number.isFinite(skillBytes) && skillBytes > 0) {
+            setActiveLoadedSkillsBytes((prev) => prev + skillBytes);
+          }
+          if (loaded.length > 0) {
+            setActiveLoadedSkills((prev) => Array.from(new Set([...prev, ...loaded])));
+          }
         } else if (ev.kind === 'approval_required') {
           setPendingApproval(ev.payload as unknown as ApprovalRequestPayload);
           setRunStatusState('waiting');
         } else if (ev.kind === 'run_completed') {
           const finalContent = String(ev.payload?.content || '');
           const finalReason = ev.payload?.reasoning_summary ? String(ev.payload.reasoning_summary) : null;
+          const finalCitations = Array.isArray(ev.payload?.citations)
+            ? (ev.payload.citations as SearchCitation[])
+            : undefined;
+          const finalReports = Array.isArray(ev.payload?.worker_reports)
+            ? (ev.payload.worker_reports as WorkerReportItem[])
+            : undefined;
           setMessages((prev) =>
             prev.map((m) =>
               m.id === streamMsgId
@@ -813,6 +983,8 @@ export function App() {
                     ...m,
                     content: finalContent || m.content,
                     reasoning_summary: finalReason || m.reasoning_summary || null,
+                    citations: finalCitations && finalCitations.length > 0 ? finalCitations : m.citations,
+                    worker_reports: finalReports && finalReports.length > 0 ? finalReports : m.worker_reports,
                     streaming: false,
                   }
                 : m,
@@ -825,6 +997,7 @@ export function App() {
           if (happyTimerRef.current) window.clearTimeout(happyTimerRef.current);
           happyTimerRef.current = window.setTimeout(() => setJustFinishedHappy(false), 3200);
           unsubSseRef.current?.();
+          void client.getComputerState().then((r) => setBotComputerState(r.state)).catch(() => {});
           if (voiceAutoSpeakRef.current && finalContent) {
             void speakAssistantText(streamMsgId, finalContent);
           }
@@ -896,36 +1069,39 @@ export function App() {
     }
   };
 
+  const handleRenameBot = async (botId: string, rawName: string) => {
+    const trimmed = rawName.trim();
+    setRenamingBotId(null);
+    if (!client || !trimmed) return;
+    try {
+      const res = await client.req<{ ok: boolean; bot: BotProfile }>(`/api/bots/${botId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ name: trimmed }),
+      });
+      if (res.bot) {
+        setBots((prev) => prev.map((b) => (b.id === botId ? res.bot : b)));
+      }
+    } catch (err: any) {
+      setRunStatusText(`Rename note: ${err?.message || 'Could not rename bot'}`);
+    }
+  };
+
+  const resetRunModeToggles = () => {
+    setExecutionMode('execute');
+    setGoalMode(false);
+    setBoostMode(false);
+    setTeamworkMode(false);
+    setSwarmMode(false);
+    setBrowserMode(false);
+    setComputerMode(false);
+    setActiveLoadedSkills([]);
+    setActiveLoadedSkillsBytes(0);
+  };
+
   const handleNewChat = async () => {
-    if (!client) return;
-    const conv = await client.req<{ id: string }>('/api/conversations', {
-      method: 'POST',
-      body: JSON.stringify({
-        title: 'New Chat',
-        bot_id: selectedBotId,
-        workspace_root: null,
-        provider_id: selectedProviderId,
-        model_id: selectedModelId,
-      }),
-    });
-    setActiveConvId(conv.id);
-    setConversations((prev) => [
-      {
-        id: conv.id,
-        title: 'New Chat',
-        bot_id: selectedBotId,
-        workspace_root: null,
-        provider_id: selectedProviderId,
-        model_id: selectedModelId,
-      },
-      ...prev,
-    ]);
-    setMessages([]);
+    if (!client || newChatInFlightRef.current) return;
+    resetRunModeToggles();
     setAttachments([]);
-    setWorkspaceRoot(null);
-    setWorkspaceTree(null);
-    setWorkspaceSystemPrompt('');
-    setCodePanelOpen(false);
     setRunEvents([]);
     setLivePlanSteps([]);
     setLiveSubagents([]);
@@ -933,17 +1109,79 @@ export function App() {
     setRunStatusText('');
     setRunStatusState('idle');
     setView('chat');
+
+    // Avoid duplicating empty "New Chat" entries if current chat or another unarchived chat is already empty
+    const currentConv = conversations.find((c) => c.id === activeConvId);
+    if (
+      currentConv &&
+      !currentConv.archived_at &&
+      String(currentConv.title || '').trim().toLowerCase() === 'new chat' &&
+      messages.length === 0 &&
+      !activeRunId
+    ) {
+      return;
+    }
+
+    const existingEmpty = conversations.find(
+      (c) =>
+        !c.archived_at &&
+        String(c.title || '').trim().toLowerCase() === 'new chat' &&
+        Number(c.message_count ?? 1) === 0,
+    );
+    if (existingEmpty && !activeRunId) {
+      setActiveConvId(existingEmpty.id);
+      setMessages([]);
+      return;
+    }
+
+    newChatInFlightRef.current = true;
+    try {
+      const conv = await client.req<{ id: string; reused?: boolean; workspace_root?: string | null }>(
+        '/api/conversations',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            title: 'New Chat',
+            bot_id: selectedBotId,
+            workspace_root: workspaceRoot,
+            provider_id: selectedProviderId,
+            model_id: selectedModelId,
+          }),
+        },
+      );
+      setActiveConvId(conv.id);
+      setMessages([]);
+      setConversations((prev) => {
+        const withoutDup = prev.filter((c) => c.id !== conv.id);
+        return [
+          {
+            id: conv.id,
+            title: 'New Chat',
+            bot_id: selectedBotId,
+            workspace_root: conv.workspace_root ?? workspaceRoot,
+            provider_id: selectedProviderId,
+            model_id: selectedModelId,
+            message_count: 0,
+          },
+          ...withoutDup,
+        ];
+      });
+    } finally {
+      newChatInFlightRef.current = false;
+    }
   };
 
   const handleSelectConversation = async (c: any) => {
     setActiveConvId(c.id);
     setView('chat');
+    resetRunModeToggles();
     setRunEvents([]);
+    setLivePlanSteps([]);
+    setLiveSubagents([]);
     setRunStatusText('');
     setRunStatusState('idle');
-    const nextWs = c.workspace_root || null;
+    const nextWs = c.workspace_root || workspaceRoot || null;
     setWorkspaceRoot(nextWs);
-    setWorkspaceTree(null);
     setChangedFiles({});
     if (c.provider_id) setSelectedProviderId(c.provider_id);
     if (c.model_id) setSelectedModelId(c.model_id);
@@ -1239,6 +1477,26 @@ export function App() {
         handleChangeExecutionMode('execute');
         setCurrentDraft(cleaned);
         setRunStatusText('Goal Mode active — autonomous checklist & verification');
+      } else if (item.label === '/boost') {
+        setBoostMode(true);
+        handleChangeExecutionMode('execute');
+        setCurrentDraft(cleaned);
+        setRunStatusText('Boost Mode active — deep reasoning & verification');
+      } else if (item.label === '/teamwork') {
+        setTeamworkMode(true);
+        handleChangeExecutionMode('execute');
+        setCurrentDraft(cleaned);
+        setRunStatusText('Teamwork Mode active — Studio bots collaborate & report');
+      } else if (item.label === '/swarm') {
+        setSwarmMode(true);
+        handleChangeExecutionMode('execute');
+        setCurrentDraft(cleaned);
+        setRunStatusText('Swarm Mode active — parallel worker lanes');
+      } else if (item.label === '/browser') {
+        setBrowserMode(true);
+        handleChangeExecutionMode('execute');
+        setCurrentDraft(cleaned);
+        setRunStatusText('Browser Mode active — describe URL or web automation task');
       } else if (item.label === '/execute') {
         handleChangeExecutionMode('execute');
         setCurrentDraft(cleaned);
@@ -1252,8 +1510,10 @@ export function App() {
         handleChangePermissionProfile('ask_every_time');
         setCurrentDraft(cleaned);
       } else if (item.label === '/computer') {
+        setComputerMode(true);
+        handleChangeExecutionMode('execute');
         setCurrentDraft(cleaned);
-        void handleToggleBotComputer();
+        setRunStatusText('Computer Use Mode active — enter desktop task (Blue Plan -> Rainbow Execute)');
       }
     } else {
       const base = suffixStrip(currentDraft, paletteState.token);
@@ -1338,32 +1598,85 @@ export function App() {
           {bots.slice(0, 6).map((b) => {
             const av = avatarMap[b.id] || getDefaultAvatarForBot(b.id, b.role);
             const isSel = b.id === selectedBotId && view === 'chat';
+            const isEditingName = renamingBotId === b.id;
             return (
-              <button
-                key={b.id}
-                type="button"
-                className={`bot-roster-item ${isSel ? 'active' : ''}`}
-                title={`${b.name} (${b.role})`}
-                onClick={() => {
-                  setSelectedBotId(b.id);
-                  setView('chat');
-                }}
-              >
-                <GeminiBot3D
-                  shape={av.shape}
-                  finish={normalizeBotFinish(av.finish)}
-                  mood={b.id === selectedBotId ? activeBotMood : 'idle'}
-                  size={26}
-                />
-                {sidebarOpen && (
+              <div key={b.id} className="bot-roster-row">
+                {isEditingName ? (
+                  <form
+                    className="bot-rename-inline-form"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void handleRenameBot(b.id, renameBotDraft);
+                    }}
+                  >
+                    <input
+                      autoFocus
+                      data-testid={`rename-bot-input-${b.id}`}
+                      className="studio-input compact"
+                      value={renameBotDraft}
+                      onChange={(e) => setRenameBotDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape') setRenamingBotId(null);
+                      }}
+                    />
+                    <button type="submit" className="conv-action-btn" title="Save name" aria-label="Save bot name">
+                      <Check size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className="conv-action-btn"
+                      title="Cancel"
+                      aria-label="Cancel rename"
+                      onClick={() => setRenamingBotId(null)}
+                    >
+                      <X size={12} />
+                    </button>
+                  </form>
+                ) : (
                   <>
-                    <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      {b.name}
-                    </span>
-                    {b.id === selectedBotId && <span className="bot-dot" />}
+                    <button
+                      type="button"
+                      className={`bot-roster-item ${isSel ? 'active' : ''}`}
+                      style={{ flex: 1, minWidth: 0 }}
+                      title={`${b.name} (${b.role})`}
+                      onClick={() => {
+                        setSelectedBotId(b.id);
+                        setView('chat');
+                      }}
+                    >
+                      <GeminiBot3D
+                        shape={av.shape}
+                        finish={normalizeBotFinish(av.finish)}
+                        mood={b.id === selectedBotId ? activeBotMood : 'idle'}
+                        size={26}
+                      />
+                      {sidebarOpen && (
+                        <>
+                          <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {b.name}
+                          </span>
+                          {b.id === selectedBotId && <span className="bot-dot" />}
+                        </>
+                      )}
+                    </button>
+                    {sidebarOpen && (
+                      <button
+                        type="button"
+                        className="conv-action-btn bot-rename-trigger"
+                        title={`Rename ${b.name}`}
+                        aria-label={`Rename ${b.name}`}
+                        data-testid={`rename-bot-btn-${b.id}`}
+                        onClick={() => {
+                          setRenamingBotId(b.id);
+                          setRenameBotDraft(b.name);
+                        }}
+                      >
+                        <Pencil size={11} />
+                      </button>
+                    )}
                   </>
                 )}
-              </button>
+              </div>
             );
           })}
         </div>
@@ -1503,139 +1816,79 @@ export function App() {
       </aside>
 
       <main className="main-area">
-        {view === 'chat' && (
-          <>
-            <header className="topbar" data-testid="chat-topbar">
-              <div className="topbar-group" style={{ position: 'relative' }}>
-                <button type="button" className="pill-btn" data-testid="pick-workspace-btn" onClick={handlePickWorkspace}>
-                  <FolderOpen size={14} />
-                  <span>{workspaceRoot ? workspaceRoot.split(/[/\\]/).pop() : 'Select Project'}</span>
-                </button>
+        <header className="global-workspace-bar" data-testid="global-workspace-bar">
+          <div className="topbar-group">
+            <button type="button" className="pill-btn" data-testid="pick-workspace-btn" onClick={handlePickWorkspace}>
+              <FolderOpen size={14} />
+              <span>{workspaceRoot ? workspaceRoot.split(/[/\\]/).pop() : 'Select Project'}</span>
+            </button>
 
-                <button
-                  type="button"
-                  className={`pill-btn ${codePanelOpen ? 'primary' : ''}`}
-                  data-testid="toggle-code-panel-btn"
-                  onClick={async () => {
-                    setView('chat');
-                    const next = !codePanelOpen;
-                    setCodePanelOpen(next);
-                    if (next && client && workspaceRoot) {
-                      await refreshWorkspaceTree(client, workspaceRoot);
-                    }
-                  }}
-                >
-                  <Code2 size={14} />
-                  <span>Code / Files</span>
-                  {changedCount > 0 && (
-                    <span className="badge ok" style={{ marginLeft: 2 }}>
-                      {changedCount}
-                    </span>
-                  )}
-                </button>
+            <button
+              type="button"
+              className={`pill-btn ${codePanelOpen ? 'primary' : ''}`}
+              data-testid="toggle-code-panel-btn"
+              onClick={async () => {
+                const next = !codePanelOpen;
+                setCodePanelOpen(next);
+                if (next && client && workspaceRoot) {
+                  await refreshWorkspaceTree(client, workspaceRoot);
+                }
+              }}
+            >
+              <Code2 size={14} />
+              <span>Code / Files</span>
+              {changedCount > 0 && (
+                <span className="badge ok" style={{ marginLeft: 2 }}>
+                  {changedCount}
+                </span>
+              )}
+            </button>
+          </div>
 
-                <div ref={modelPopoverRef} style={{ position: 'relative' }}>
-                  <button
-                    type="button"
-                    className="pill-btn"
-                    data-testid="topbar-model-btn"
-                    onClick={() => setShowModelPopover(!showModelPopover)}
-                  >
-                    <Cpu size={14} />
-                    <span>{activeModelMeta?.name || selectedModelId}</span>
-                    <ChevronDown size={12} />
-                  </button>
+          <div className="topbar-group">
+            <button
+              type="button"
+              className={`pill-btn ${computerDrawerOpen ? 'primary' : ''}`}
+              data-testid="topbar-computer-btn"
+              onClick={() => void handleToggleBotComputer()}
+              title="Show / hide Hybrid Bot Computer (Blue plan -> Rainbow execute)"
+            >
+              <Monitor size={14} />
+              <span>Bot Computer</span>
+              {botComputerState?.active && <span className="bot-dot" />}
+            </button>
 
-                  {showModelPopover && (
-                    <div className="model-popover" data-testid="model-quick-popover">
-                      <div style={{ fontSize: 11.5, color: 'var(--text-muted)', padding: '2px 6px' }}>
-                        Gemini 4 Models
-                      </div>
-                      {gemini4Models.map((m) => {
-                        const isSel = m.id === selectedModelId && m.provider_id === selectedProviderId;
-                        return (
-                          <button
-                            key={`${m.provider_id}:${m.id}`}
-                            type="button"
-                            className={`nav-btn ${isSel ? 'active' : ''}`}
-                            style={{ minHeight: 32, padding: '5px 8px', fontSize: 12.5 }}
-                            onClick={() => {
-                              setSelectedProviderId(m.provider_id);
-                              setSelectedModelId(m.id);
-                              setShowModelPopover(false);
-                              if (client) {
-                                syncConvMeta(client, activeConvId, {
-                                  provider_id: m.provider_id,
-                                  model_id: m.id,
-                                });
-                              }
-                            }}
-                          >
-                            <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                              {m.name}
-                            </span>
-                            <span className="badge">Gemini 4</span>
-                          </button>
-                        );
-                      })}
-                      <button
-                        type="button"
-                        className="pill-btn"
-                        style={{ justifyContent: 'center', marginTop: 4 }}
-                        onClick={() => {
-                          setShowModelPopover(false);
-                          setView('models');
-                        }}
-                      >
-                        Configure models...
-                      </button>
-                    </div>
-                  )}
-                </div>
-              </div>
+            <button
+              type="button"
+              className={`pill-btn ${petVisible ? 'primary' : ''}`}
+              data-testid="topbar-pet-btn"
+              onClick={() => void handleTogglePet()}
+              title="Pop out / hide animated Desktop Pet"
+            >
+              <Bot size={14} />
+              <span>Pet</span>
+            </button>
 
-              <div className="topbar-group">
-                <button
-                  type="button"
-                  className={`pill-btn ${computerDrawerOpen ? 'primary' : ''}`}
-                  data-testid="topbar-computer-btn"
-                  onClick={() => void handleToggleBotComputer()}
-                  title="Show / hide isolated Bot Computer (uses its own mouse & desktop)"
-                >
-                  <Monitor size={14} />
-                  <span>Bot Computer</span>
-                  {botComputerState?.active && <span className="bot-dot" />}
-                </button>
+            <button
+              type="button"
+              className="pill-btn num-tabular"
+              data-testid="context-meter-btn"
+              onClick={() => setShowContextModal(true)}
+            >
+              <Gauge size={14} />
+              <span>
+                {contextBreakdown?.context_limit
+                  ? `${contextBreakdown.usage_percent}% context`
+                  : `${contextBreakdown?.next_request_total || 0} tok (Est.)`}
+              </span>
+            </button>
+          </div>
+        </header>
 
-                <button
-                  type="button"
-                  className={`pill-btn ${petVisible ? 'primary' : ''}`}
-                  data-testid="topbar-pet-btn"
-                  onClick={() => void handleTogglePet()}
-                  title="Pop out / hide animated Desktop Pet"
-                >
-                  <Bot size={14} />
-                  <span>Pet</span>
-                </button>
-
-                <button
-                  type="button"
-                  className="pill-btn num-tabular"
-                  data-testid="context-meter-btn"
-                  onClick={() => setShowContextModal(true)}
-                >
-                  <Gauge size={14} />
-                  <span>
-                    {contextBreakdown?.context_limit
-                      ? `${contextBreakdown.usage_percent}% context`
-                      : `${contextBreakdown?.next_request_total || 0} tok (Est.)`}
-                  </span>
-                </button>
-              </div>
-            </header>
-
-            <div className="workspace-split">
-              <div className="chat-column">
+        <div className="workspace-split">
+          <div className="chat-column">
+            {view === 'chat' && (
+              <>
                 {botComputerState && (botComputerState.active || computerDrawerOpen) && (
                   <BotDesktopPanel
                     state={botComputerState}
@@ -1664,7 +1917,45 @@ export function App() {
                           />
                         </div>
                         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, marginTop: 6 }}>
-                          <span className="badge">{activeBot?.name || 'Gemini'}</span>
+                          {renamingBotId === `hero:${selectedBotId}` ? (
+                            <form
+                              className="bot-rename-inline-form"
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                void handleRenameBot(selectedBotId, renameBotDraft);
+                              }}
+                            >
+                              <input
+                                autoFocus
+                                data-testid="hero-rename-bot-input"
+                                className="studio-input compact"
+                                value={renameBotDraft}
+                                onChange={(e) => setRenameBotDraft(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Escape') setRenamingBotId(null);
+                                }}
+                              />
+                              <button type="submit" className="pill-btn" style={{ minHeight: 24, padding: '0 8px', fontSize: 11.5 }}>
+                                Save
+                              </button>
+                            </form>
+                          ) : (
+                            <>
+                              <span className="badge" data-testid="hero-bot-name">{activeBot?.name || 'Gemini'}</span>
+                              <button
+                                type="button"
+                                className="pill-btn"
+                                style={{ minHeight: 24, padding: '0 8px', fontSize: 11.5 }}
+                                data-testid="hero-rename-bot-btn"
+                                onClick={() => {
+                                  setRenamingBotId(`hero:${selectedBotId}`);
+                                  setRenameBotDraft(activeBot?.name || 'Gemini');
+                                }}
+                              >
+                                <Pencil size={11} /> Rename
+                              </button>
+                            </>
+                          )}
                           <button
                             type="button"
                             className="pill-btn"
@@ -1726,6 +2017,78 @@ export function App() {
                                       setCodePanelOpen(true);
                                     }}
                                   />
+                                )}
+                                {m.worker_reports && m.worker_reports.length > 0 && (
+                                  <details className="worker-reports-panel" data-testid="worker-reports-panel" open>
+                                    <summary className="panel-details-summary">
+                                      <Users size={13} />
+                                      <span>Team Bot Reports ({m.worker_reports.length})</span>
+                                    </summary>
+                                    <div className="worker-reports-list">
+                                      {m.worker_reports.map((rep, rIdx) => (
+                                        <div key={rep.task_id || rIdx} className="worker-report-card">
+                                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, justifyContent: 'space-between' }}>
+                                            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                              <span className="badge">{rep.bot_name || rep.bot_slug}</span>
+                                              <strong style={{ fontSize: 12.5 }}>{rep.goal}</strong>
+                                            </div>
+                                            <span className="badge ok">Reported</span>
+                                          </div>
+                                          {rep.report && (
+                                            <div className="worker-report-body">{rep.report}</div>
+                                          )}
+                                        </div>
+                                      ))}
+                                    </div>
+                                  </details>
+                                )}
+                                {m.citations && m.citations.length > 0 && (
+                                  <details className="citations-panel" data-testid="citations-panel" open>
+                                    <summary className="panel-details-summary">
+                                      <Globe size={13} />
+                                      <span>Searched Sites &amp; Results ({m.citations.length})</span>
+                                    </summary>
+                                    <div className="citations-list">
+                                      {m.citations.map((cit, cIdx) => {
+                                        let fallbackDomain = 'web';
+                                        try {
+                                          fallbackDomain = new URL(cit.canonical_url).hostname.replace(/^www\./, '') || 'web';
+                                        } catch {
+                                          fallbackDomain = 'web';
+                                        }
+                                        const citDomain = cit.domain || fallbackDomain;
+                                        const citExcerpt = cit.excerpt || cit.verified_excerpt || cit.snippet;
+                                        return (
+                                          <div key={`${cit.canonical_url}:${cIdx}`} className="citation-card">
+                                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                              <span className="badge">{citDomain}</span>
+                                              {cit.provider && <span className="badge">{cit.provider}</span>}
+                                              <a
+                                                href={cit.canonical_url}
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                                className="citation-title-link"
+                                              >
+                                                <span>{cit.title || cit.canonical_url}</span>
+                                                <ExternalLink size={11} />
+                                              </a>
+                                            </div>
+                                            {citExcerpt && (
+                                              <div className="citation-excerpt">
+                                                {citExcerpt}
+                                              </div>
+                                            )}
+                                            {cit.access_note && (
+                                              <div className="citation-url" style={{ opacity: 0.78 }}>
+                                                {cit.access_note}
+                                              </div>
+                                            )}
+                                            <div className="citation-url">{cit.canonical_url}</div>
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  </details>
                                 )}
                                 {m.content && !m.streaming && (
                                   <div className="msg-assistant-tools">
@@ -1865,19 +2228,56 @@ export function App() {
                         </div>
                       )}
 
-                      {goalMode && (
-                        <div style={{ display: 'flex', gap: 6, marginBottom: 8 }}>
-                          <span className="composer-mode-chip" data-testid="goal-mode-active-chip">
-                            Goal Mode Active
-                            <button
-                              type="button"
-                              className="attachment-remove-btn"
-                              aria-label="Exit Goal Mode"
-                              onClick={() => setGoalMode(false)}
-                            >
-                              <X size={11} />
-                            </button>
-                          </span>
+                      {(goalMode || boostMode || teamworkMode || swarmMode || browserMode || computerMode) && (
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
+                          {goalMode && (
+                            <span className="composer-mode-chip" data-testid="goal-mode-active-chip">
+                              Goal Mode Active
+                              <button type="button" className="attachment-remove-btn" aria-label="Exit Goal Mode" onClick={() => setGoalMode(false)}>
+                                <X size={11} />
+                              </button>
+                            </span>
+                          )}
+                          {boostMode && (
+                            <span className="composer-mode-chip" data-testid="boost-mode-active-chip">
+                              <Sparkles size={11} /> Boost Active
+                              <button type="button" className="attachment-remove-btn" aria-label="Exit Boost Mode" onClick={() => setBoostMode(false)}>
+                                <X size={11} />
+                              </button>
+                            </span>
+                          )}
+                          {teamworkMode && (
+                            <span className="composer-mode-chip" data-testid="teamwork-mode-active-chip">
+                              <Users size={11} /> Teamwork
+                              <button type="button" className="attachment-remove-btn" aria-label="Exit Teamwork" onClick={() => setTeamworkMode(false)}>
+                                <X size={11} />
+                              </button>
+                            </span>
+                          )}
+                          {swarmMode && (
+                            <span className="composer-mode-chip" data-testid="swarm-mode-active-chip">
+                              Swarm Parallel
+                              <button type="button" className="attachment-remove-btn" aria-label="Exit Swarm" onClick={() => setSwarmMode(false)}>
+                                <X size={11} />
+                              </button>
+                            </span>
+                          )}
+                          {browserMode && (
+                            <span className="composer-mode-chip" data-testid="browser-mode-active-chip">
+                              Browser Mode
+                              <button type="button" className="attachment-remove-btn" aria-label="Exit Browser" onClick={() => setBrowserMode(false)}>
+                                <X size={11} />
+                              </button>
+                            </span>
+                          )}
+                          {computerMode && (
+                            <span className="composer-mode-chip" data-testid="computer-mode-active-chip">
+                              Computer Use (Blue Plan -&gt; Rainbow)
+                              <button type="button" className="attachment-remove-btn" aria-label="Exit Computer Use" onClick={() => setComputerMode(false)}>
+                                <X size={11} />
+                              </button>
+                            </span>
+                          )}
                         </div>
                       )}
 
@@ -1903,7 +2303,7 @@ export function App() {
                         ref={composerInputRef}
                         data-testid="composer-input"
                         className="composer-textarea"
-                        placeholder="Ask anything, type /plan or /goal, paste/drop an image... (Enter to send)"
+                        placeholder="Ask anything, type /plan /goal /boost /swarm /computer, @bot or @skill, paste/drop an image... (Enter to send)"
                         value={currentDraft}
                         onChange={(e) => setCurrentDraft(e.target.value)}
                         onPaste={handleComposerPaste}
@@ -2060,6 +2460,85 @@ export function App() {
                               </div>
                             )}
                           </div>
+
+                          <div ref={modelPopoverRef} style={{ position: 'relative' }}>
+                            <button
+                              type="button"
+                              className="pill-btn"
+                              style={{ minHeight: 29, fontSize: 12 }}
+                              data-testid="composer-model-btn"
+                              onClick={() => setShowModelPopover(!showModelPopover)}
+                              title="Switch Gemini 4 model"
+                            >
+                              <Cpu size={13} />
+                              <span>{activeModelMeta?.name || selectedModelId}</span>
+                              <ChevronDown size={11} />
+                            </button>
+
+                            {showModelPopover && (
+                              <div className="model-popover model-popover-up" data-testid="model-quick-popover">
+                                <div style={{ fontSize: 11.5, color: 'var(--text-muted)', padding: '2px 6px' }}>
+                                  Gemini 4 Models
+                                </div>
+                                {activeModelMeta &&
+                                  !gemini4Models.some(
+                                    (gm) =>
+                                      gm.id === activeModelMeta.id &&
+                                      gm.provider_id === activeModelMeta.provider_id,
+                                  ) && (
+                                    <button
+                                      type="button"
+                                      className="nav-btn active"
+                                      style={{ minHeight: 32, padding: '5px 8px', fontSize: 12.5 }}
+                                      onClick={() => setShowModelPopover(false)}
+                                    >
+                                      <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                        {activeModelMeta.name}
+                                      </span>
+                                      <span className="badge">Active</span>
+                                    </button>
+                                  )}
+                                {gemini4Models.map((m) => {
+                                  const isSel = m.id === selectedModelId && m.provider_id === selectedProviderId;
+                                  return (
+                                    <button
+                                      key={`${m.provider_id}:${m.id}`}
+                                      type="button"
+                                      className={`nav-btn ${isSel ? 'active' : ''}`}
+                                      style={{ minHeight: 32, padding: '5px 8px', fontSize: 12.5 }}
+                                      onClick={() => {
+                                        setSelectedProviderId(m.provider_id);
+                                        setSelectedModelId(m.id);
+                                        setShowModelPopover(false);
+                                        if (client) {
+                                          syncConvMeta(client, activeConvId, {
+                                            provider_id: m.provider_id,
+                                            model_id: m.id,
+                                          });
+                                        }
+                                      }}
+                                    >
+                                      <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                        {m.name}
+                                      </span>
+                                      <span className="badge">Gemini 4</span>
+                                    </button>
+                                  );
+                                })}
+                                <button
+                                  type="button"
+                                  className="pill-btn"
+                                  style={{ justifyContent: 'center', marginTop: 4 }}
+                                  onClick={() => {
+                                    setShowModelPopover(false);
+                                    setView('models');
+                                  }}
+                                >
+                                  Configure models...
+                                </button>
+                              </div>
+                            )}
+                          </div>
                         </div>
 
                         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -2079,7 +2558,7 @@ export function App() {
                             className={`mic-btn ${isRecordingVoice ? 'recording' : ''}`}
                             data-testid="voice-mic-btn"
                             disabled={voiceBusy || Boolean(activeRunId)}
-                            title={isRecordingVoice ? 'Click to stop & transcribe voice' : 'Speak prompt (OpenRouter Voice STT)'}
+                            title={isRecordingVoice ? 'Click to stop & transcribe voice' : 'Speak prompt (Voice STT)'}
                             onClick={() => void handleToggleRecordingVoice()}
                           >
                             {isRecordingVoice ? <MicOff size={14} /> : <Mic size={14} />}
@@ -2106,50 +2585,10 @@ export function App() {
                         </div>
                       </div>
                     </div>
-
-                    {isHomeEmpty && (
-                      <div className="starter-chips">
-                        {STARTER_PROMPTS.map((sample) => (
-                          <button
-                            key={sample}
-                            type="button"
-                            className="starter-chip"
-                            onClick={() => setCurrentDraft(sample)}
-                          >
-                            {sample}
-                          </button>
-                        ))}
-                      </div>
-                    )}
                   </div>
                 </div>
-              </div>
-
-              {codePanelOpen && client && (
-                <WorkspaceCodePanel
-                  client={client}
-                  workspaceRoot={workspaceRoot}
-                  tree={workspaceTree}
-                  activeFilePath={activeCodeFile}
-                  changedFiles={changedFiles}
-                  highlightRange={aiHighlightRange}
-                  onSelectFile={(p) => {
-                    setActiveCodeFile(p);
-                    setAiHighlightRange(null);
-                  }}
-                  onRefreshTree={async () => {
-                    if (workspaceRoot) await refreshWorkspaceTree(client, workspaceRoot);
-                  }}
-                  onSendSnippetToChat={(snippetPrompt) => {
-                    setCurrentDraft(snippetPrompt);
-                  }}
-                  onPickWorkspace={handlePickWorkspace}
-                  onClose={() => setCodePanelOpen(false)}
-                />
-              )}
-            </div>
-          </>
-        )}
+              </>
+            )}
 
         {view === 'models' && client && (
           <ModelsStudioView
@@ -2238,6 +2677,32 @@ export function App() {
             }}
           />
         )}
+          </div>
+
+          {codePanelOpen && client && (
+            <WorkspaceCodePanel
+              client={client}
+              workspaceRoot={workspaceRoot}
+              tree={workspaceTree}
+              activeFilePath={activeCodeFile}
+              changedFiles={changedFiles}
+              highlightRange={aiHighlightRange}
+              onSelectFile={(p) => {
+                setActiveCodeFile(p);
+                setAiHighlightRange(null);
+              }}
+              onRefreshTree={async () => {
+                if (workspaceRoot) await refreshWorkspaceTree(client, workspaceRoot);
+              }}
+              onSendSnippetToChat={(snippetPrompt) => {
+                setCurrentDraft(snippetPrompt);
+                setView('chat');
+              }}
+              onPickWorkspace={handlePickWorkspace}
+              onClose={() => setCodePanelOpen(false)}
+            />
+          )}
+        </div>
       </main>
 
       {showProjectModal && client && (

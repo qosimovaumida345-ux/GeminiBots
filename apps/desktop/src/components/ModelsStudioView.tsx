@@ -21,11 +21,11 @@ interface Props {
 }
 
 const GEMINI_4_DESCRIPTIONS: Record<string, string> = {
-  'gemini-4-ultra': 'Flagship Kimi K3.1 Pro engine (1M context) for deep coding & architecture with unlimited wait time.',
-  'gemini-4-carbon': 'Mistral Large 4 engine tuned for multi-file refactoring, systems design, and long-context analysis.',
-  'gemini-4-neon': 'Nemotron 3 Ultra 550B reasoning engine for complex tool harnesses and computer-use automation.',
-  'gemini-4-argon': 'MiniMax M3.1 Flash ultra-fast coding engine for crisp diffs, tests, and quick iterations.',
-  'gemini-4-hydrogen': 'Nemotron 3.5 Super VL 120B native vision engine; also powers Vision Bridge for coding models.',
+  'gemini-4-ultra': 'Flagship 1M-context reasoning & deep software engineering engine for full-repo builds.',
+  'gemini-4-carbon': 'High-precision systems and multi-file refactoring engine tuned for complex architectures.',
+  'gemini-4-neon': 'Deep reasoning & planning engine built for multi-step tool harnesses and Computer Use.',
+  'gemini-4-argon': 'Ultra-fast execution & coding engine for rapid diffs, terminal verification, and instant UI actions.',
+  'gemini-4-hydrogen': 'Native vision & screen-understanding engine for screenshots, UI inspection, and Vision Bridge.',
 };
 
 export const ModelsStudioView: React.FC<Props> = ({

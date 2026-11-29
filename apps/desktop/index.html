@@ -7,8 +7,11 @@
     <link rel="icon" type="image/png" href="/brand/gemini-bots-logo.png" />
   </head>
   <script>
-    if (new URLSearchParams(window.location.search).get('window') === 'pet') {
+    const winMode = new URLSearchParams(window.location.search).get('window');
+    if (winMode === 'pet') {
       document.documentElement.classList.add('pet-window-mode');
+    } else if (winMode === 'computer-overlay') {
+      document.documentElement.classList.add('overlay-window-mode');
     }
   </script>
   <body>

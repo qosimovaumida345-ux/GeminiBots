@@ -48,8 +48,8 @@ pub fn evaluate_permission_matrix(
     }
 
     match (profile, class) {
-        (PermissionProfile::AskEveryTime, ToolActionClass::WorkspaceRead) => GateDecision::RequireApproval,
-        (PermissionProfile::AutoApprove, ToolActionClass::WorkspaceRead)
+        (PermissionProfile::AskEveryTime, ToolActionClass::WorkspaceRead)
+        | (PermissionProfile::AutoApprove, ToolActionClass::WorkspaceRead)
         | (PermissionProfile::FullAccess, ToolActionClass::WorkspaceRead) => GateDecision::Allow,
 
         (PermissionProfile::AskEveryTime, ToolActionClass::WorkspacePatch) => GateDecision::RequireApproval,

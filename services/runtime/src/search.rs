@@ -111,6 +111,16 @@ pub async fn check_robots_allows(client: &reqwest::Client, target_url: &str) -> 
     true
 }
 
+fn decode_basic_html_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", " ")
+}
+
 /// Multi-source web research pipeline (Tavily, DuckDuckGo, MediaWiki, GitHub, crates.io + verified page read).
 pub async fn search_and_verify(
     query: &str,
@@ -118,43 +128,101 @@ pub async fn search_and_verify(
     verify_pages: bool,
 ) -> Result<SearchResponseBundle> {
     let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(6))
-        .timeout(Duration::from_secs(12))
-        .user_agent("GeminiBotsResearcher/0.6 (+https://github.com/qosimovaumida345-ux/GeminiBots)")
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(8))
+        .user_agent("GeminiBotsResearcher/0.7 (+https://github.com/qosimovaumida345-ux/GeminiBots)")
         .build()?;
     let now = Utc::now().to_rfc3339();
     let mut citations: Vec<SearchCitation> = Vec::new();
     let mut blocked_reasons: Vec<String> = Vec::new();
 
-    // 1. Optional Tavily Search API
-    if let Some(key) = tavily_key.filter(|k| !k.trim().is_empty()) {
+    // Stage 1: Parallel search across Tavily (optional), DuckDuckGo Instant, DuckDuckGo HTML, Wikipedia, GitHub, crates.io
+    let tavily_fut = async {
+        let mut out = Vec::new();
+        if let Some(key) = tavily_key.filter(|k| !k.trim().is_empty()) {
+            if let Ok(resp) = client
+                .post("https://api.tavily.com/search")
+                .json(&json!({
+                    "api_key": key,
+                    "query": query,
+                    "max_results": 4,
+                    "include_raw_content": false
+                }))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(v) = resp.json::<Value>().await {
+                        if let Some(arr) = v.get("results").and_then(|r| r.as_array()) {
+                            for item in arr {
+                                let url = item.get("url").and_then(|u| u.as_str()).unwrap_or_default().to_string();
+                                let title = item.get("title").and_then(|u| u.as_str()).unwrap_or(&url).to_string();
+                                let snippet = item.get("content").and_then(|u| u.as_str()).unwrap_or("").to_string();
+                                if !url.is_empty() {
+                                    out.push(SearchCitation {
+                                        canonical_url: url,
+                                        title,
+                                        provider: "tavily".into(),
+                                        accessed_at: now.clone(),
+                                        published_at: None,
+                                        evidence_type: EvidenceType::IndexSnippet,
+                                        excerpt: snippet.chars().take(420).collect(),
+                                        access_note: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    };
+
+    let ddg_api_fut = async {
+        let mut out = Vec::new();
         if let Ok(resp) = client
-            .post("https://api.tavily.com/search")
-            .json(&json!({
-                "api_key": key,
-                "query": query,
-                "max_results": 4,
-                "include_raw_content": false
-            }))
+            .get("https://api.duckduckgo.com/")
+            .query(&[
+                ("q", query),
+                ("format", "json"),
+                ("no_html", "1"),
+                ("skip_disambig", "1"),
+            ])
             .send()
             .await
         {
             if resp.status().is_success() {
                 if let Ok(v) = resp.json::<Value>().await {
-                    if let Some(arr) = v.get("results").and_then(|r| r.as_array()) {
-                        for item in arr {
-                            let url = item.get("url").and_then(|u| u.as_str()).unwrap_or_default().to_string();
-                            let title = item.get("title").and_then(|u| u.as_str()).unwrap_or(&url).to_string();
-                            let snippet = item.get("content").and_then(|u| u.as_str()).unwrap_or("").to_string();
-                            if !url.is_empty() {
-                                citations.push(SearchCitation {
-                                    canonical_url: url,
-                                    title,
-                                    provider: "tavily".into(),
+                    let abs_url = v.get("AbstractURL").and_then(|u| u.as_str()).unwrap_or("");
+                    let abs_txt = v.get("AbstractText").and_then(|u| u.as_str()).unwrap_or("");
+                    let heading = v.get("Heading").and_then(|u| u.as_str()).unwrap_or(query);
+                    if !abs_url.is_empty() && !abs_txt.is_empty() {
+                        out.push(SearchCitation {
+                            canonical_url: abs_url.to_string(),
+                            title: heading.to_string(),
+                            provider: "duckduckgo".into(),
+                            accessed_at: now.clone(),
+                            published_at: None,
+                            evidence_type: EvidenceType::OfficialCorroborated,
+                            excerpt: abs_txt.chars().take(420).collect(),
+                            access_note: Some("DuckDuckGo Instant Answer API".into()),
+                        });
+                    }
+                    if let Some(topics) = v.get("RelatedTopics").and_then(|r| r.as_array()) {
+                        for t in topics.iter().take(4) {
+                            if let (Some(u), Some(txt)) = (
+                                t.get("FirstURL").and_then(|x| x.as_str()),
+                                t.get("Text").and_then(|x| x.as_str()),
+                            ) {
+                                out.push(SearchCitation {
+                                    canonical_url: u.to_string(),
+                                    title: txt.split(" - ").next().unwrap_or(u).to_string(),
+                                    provider: "duckduckgo".into(),
                                     accessed_at: now.clone(),
                                     published_at: None,
                                     evidence_type: EvidenceType::IndexSnippet,
-                                    excerpt: snippet.chars().take(420).collect(),
+                                    excerpt: txt.chars().take(320).collect(),
                                     access_note: None,
                                 });
                             }
@@ -163,237 +231,249 @@ pub async fn search_and_verify(
                 }
             }
         }
-    }
+        out
+    };
 
-    // 2. Keyless DuckDuckGo Instant Answer + HTML Search fallback
-    if let Ok(resp) = client
-        .get("https://api.duckduckgo.com/")
-        .query(&[
-            ("q", query),
-            ("format", "json"),
-            ("no_html", "1"),
-            ("skip_disambig", "1"),
-        ])
-        .send()
-        .await
-    {
-        if resp.status().is_success() {
-            if let Ok(v) = resp.json::<Value>().await {
-                let abs_url = v.get("AbstractURL").and_then(|u| u.as_str()).unwrap_or("");
-                let abs_txt = v.get("AbstractText").and_then(|u| u.as_str()).unwrap_or("");
-                let heading = v.get("Heading").and_then(|u| u.as_str()).unwrap_or(query);
-                if !abs_url.is_empty() && !abs_txt.is_empty() {
-                    citations.push(SearchCitation {
-                        canonical_url: abs_url.to_string(),
-                        title: heading.to_string(),
-                        provider: "duckduckgo".into(),
-                        accessed_at: now.clone(),
-                        published_at: None,
-                        evidence_type: EvidenceType::OfficialCorroborated,
-                        excerpt: abs_txt.chars().take(420).collect(),
-                        access_note: Some("DuckDuckGo Instant Answer API".into()),
-                    });
-                }
-                if let Some(topics) = v.get("RelatedTopics").and_then(|r| r.as_array()) {
-                    for t in topics.iter().take(4) {
-                        if let (Some(u), Some(txt)) = (
-                            t.get("FirstURL").and_then(|x| x.as_str()),
-                            t.get("Text").and_then(|x| x.as_str()),
-                        ) {
-                            citations.push(SearchCitation {
-                                canonical_url: u.to_string(),
-                                title: txt.split(" - ").next().unwrap_or(u).to_string(),
+    let ddg_html_fut = async {
+        let mut out = Vec::new();
+        if let Ok(resp) = client
+            .get("https://html.duckduckgo.com/html/")
+            .query(&[("q", query)])
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(html) = resp.text().await {
+                    let a_tag_re = regex::Regex::new(r#"(?s)<a\b([^>]*\bresult__a\b[^>]*)>(.*?)</a>"#).unwrap();
+                    let href_re = regex::Regex::new(r#"href=["']([^"']+)["']"#).unwrap();
+                    let snip_re = regex::Regex::new(r#"(?s)class="[^"]*\bresult__snippet\b[^"]*"[^>]*>(.*?)</(?:a|div|span|td)>"#).unwrap();
+                    let strip_tags = regex::Regex::new(r"<[^>]+>").unwrap();
+                    let snippets: Vec<String> = snip_re
+                        .captures_iter(&html)
+                        .map(|c| decode_basic_html_entities(&strip_tags.replace_all(&c[1], "")).trim().to_string())
+                        .collect();
+                    for (idx, cap) in a_tag_re.captures_iter(&html).take(6).enumerate() {
+                        let attrs = &cap[1];
+                        let Some(hcap) = href_re.captures(attrs) else { continue };
+                        let raw_href = decode_basic_html_entities(&hcap[1]);
+                        let resolved = extract_ddg_uddg_url(&raw_href).unwrap_or_else(|| raw_href.clone());
+                        let title = decode_basic_html_entities(&strip_tags.replace_all(&cap[2], "")).trim().to_string();
+                        let snippet = snippets.get(idx).cloned().unwrap_or_default();
+                        if is_safe_public_http_url(&resolved)
+                            && !out.iter().any(|c: &SearchCitation| c.canonical_url == resolved)
+                        {
+                            out.push(SearchCitation {
+                                canonical_url: resolved,
+                                title,
                                 provider: "duckduckgo".into(),
                                 accessed_at: now.clone(),
                                 published_at: None,
                                 evidence_type: EvidenceType::IndexSnippet,
-                                excerpt: txt.chars().take(320).collect(),
-                                access_note: None,
+                                excerpt: snippet.chars().take(360).collect(),
+                                access_note: Some("DuckDuckGo search index".into()),
                             });
                         }
                     }
                 }
             }
         }
-    }
+        out
+    };
 
-    if let Ok(resp) = client
-        .get("https://html.duckduckgo.com/html/")
-        .query(&[("q", query)])
-        .send()
-        .await
-    {
-        if resp.status().is_success() {
-            if let Ok(html) = resp.text().await {
-                let link_re = regex::Regex::new(r#"(?s)<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>"#).unwrap();
-                let snip_re = regex::Regex::new(r#"(?s)class="result__snippet"[^>]*>(.*?)</a>"#).unwrap();
-                let strip_tags = regex::Regex::new(r"<[^>]+>").unwrap();
-                let snippets: Vec<String> = snip_re
-                    .captures_iter(&html)
-                    .map(|c| strip_tags.replace_all(&c[1], "").trim().to_string())
-                    .collect();
-                for (idx, cap) in link_re.captures_iter(&html).take(4).enumerate() {
-                    let raw_href = &cap[1];
-                    let resolved = extract_ddg_uddg_url(raw_href).unwrap_or_else(|| raw_href.to_string());
-                    let title = strip_tags.replace_all(&cap[2], "").trim().to_string();
-                    let snippet = snippets.get(idx).cloned().unwrap_or_default();
-                    if resolved.starts_with("https://") && !citations.iter().any(|c| c.canonical_url == resolved) {
-                        citations.push(SearchCitation {
-                            canonical_url: resolved,
-                            title,
-                            provider: "duckduckgo".into(),
-                            accessed_at: now.clone(),
-                            published_at: None,
-                            evidence_type: EvidenceType::IndexSnippet,
-                            excerpt: snippet.chars().take(360).collect(),
-                            access_note: Some("DuckDuckGo search index".into()),
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. Keyless Official Wikipedia/MediaWiki API
-    if let Ok(resp) = client
-        .get("https://en.wikipedia.org/w/api.php")
-        .query(&[
-            ("action", "query"),
-            ("list", "search"),
-            ("srsearch", query),
-            ("format", "json"),
-            ("srlimit", "3"),
-        ])
-        .send()
-        .await
-    {
-        if resp.status().is_success() {
-            if let Ok(v) = resp.json::<Value>().await {
-                if let Some(arr) = v.get("query").and_then(|q| q.get("search")).and_then(|s| s.as_array()) {
-                    let strip_tags = regex::Regex::new("<[^>]+>").unwrap();
-                    for item in arr {
-                        let title = item.get("title").and_then(|t| t.as_str()).unwrap_or("");
-                        let snippet = item.get("snippet").and_then(|t| t.as_str()).unwrap_or("");
-                        let clean = strip_tags.replace_all(snippet, "").to_string();
-                        if !title.is_empty() {
-                            let canonical = format!("https://en.wikipedia.org/wiki/{}", title.replace(' ', "_"));
-                            citations.push(SearchCitation {
-                                canonical_url: canonical,
-                                title: title.to_string(),
-                                provider: "mediawiki".into(),
-                                accessed_at: now.clone(),
-                                published_at: item.get("timestamp").and_then(|t| t.as_str()).map(String::from),
-                                evidence_type: EvidenceType::OfficialCorroborated,
-                                excerpt: clean.chars().take(320).collect(),
-                                access_note: Some("Verified via official MediaWiki API".into()),
-                            });
+    let wiki_fut = async {
+        let mut out = Vec::new();
+        if let Ok(resp) = client
+            .get("https://en.wikipedia.org/w/api.php")
+            .query(&[
+                ("action", "query"),
+                ("list", "search"),
+                ("srsearch", query),
+                ("format", "json"),
+                ("srlimit", "3"),
+            ])
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<Value>().await {
+                    if let Some(arr) = v.get("query").and_then(|q| q.get("search")).and_then(|s| s.as_array()) {
+                        let strip_tags = regex::Regex::new("<[^>]+>").unwrap();
+                        for item in arr {
+                            let title = item.get("title").and_then(|t| t.as_str()).unwrap_or("");
+                            let snippet = item.get("snippet").and_then(|t| t.as_str()).unwrap_or("");
+                            let clean = decode_basic_html_entities(&strip_tags.replace_all(snippet, ""));
+                            if !title.is_empty() {
+                                let canonical = format!("https://en.wikipedia.org/wiki/{}", title.replace(' ', "_"));
+                                out.push(SearchCitation {
+                                    canonical_url: canonical,
+                                    title: title.to_string(),
+                                    provider: "mediawiki".into(),
+                                    accessed_at: now.clone(),
+                                    published_at: item.get("timestamp").and_then(|t| t.as_str()).map(String::from),
+                                    evidence_type: EvidenceType::OfficialCorroborated,
+                                    excerpt: clean.chars().take(320).collect(),
+                                    access_note: Some("Verified via official MediaWiki API".into()),
+                                });
+                            }
                         }
                     }
                 }
             }
         }
-    }
+        out
+    };
 
-    // 4. Keyless GitHub Repo Search API
-    if let Ok(resp) = client
-        .get("https://api.github.com/search/repositories")
-        .query(&[("q", query), ("per_page", "3")])
-        .send()
-        .await
-    {
-        if resp.status().is_success() {
-            if let Ok(v) = resp.json::<Value>().await {
-                if let Some(arr) = v.get("items").and_then(|i| i.as_array()) {
-                    for item in arr {
-                        let url = item.get("html_url").and_then(|u| u.as_str()).unwrap_or_default().to_string();
-                        let name = item.get("full_name").and_then(|u| u.as_str()).unwrap_or(&url).to_string();
-                        let desc = item.get("description").and_then(|u| u.as_str()).unwrap_or("");
-                        let updated = item.get("updated_at").and_then(|u| u.as_str()).map(String::from);
-                        if !url.is_empty() {
-                            citations.push(SearchCitation {
-                                canonical_url: url,
-                                title: name,
-                                provider: "github_docs".into(),
-                                accessed_at: now.clone(),
-                                published_at: updated,
-                                evidence_type: EvidenceType::OfficialCorroborated,
-                                excerpt: desc.chars().take(280).collect(),
-                                access_note: Some("Retrieved via official GitHub API".into()),
-                            });
+    let gh_fut = async {
+        let mut out = Vec::new();
+        if let Ok(resp) = client
+            .get("https://api.github.com/search/repositories")
+            .query(&[("q", query), ("per_page", "3")])
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<Value>().await {
+                    if let Some(arr) = v.get("items").and_then(|i| i.as_array()) {
+                        for item in arr {
+                            let url = item.get("html_url").and_then(|u| u.as_str()).unwrap_or_default().to_string();
+                            let name = item.get("full_name").and_then(|u| u.as_str()).unwrap_or(&url).to_string();
+                            let desc = item.get("description").and_then(|u| u.as_str()).unwrap_or("");
+                            let updated = item.get("updated_at").and_then(|u| u.as_str()).map(String::from);
+                            if !url.is_empty() {
+                                out.push(SearchCitation {
+                                    canonical_url: url,
+                                    title: name,
+                                    provider: "github_docs".into(),
+                                    accessed_at: now.clone(),
+                                    published_at: updated,
+                                    evidence_type: EvidenceType::OfficialCorroborated,
+                                    excerpt: desc.chars().take(280).collect(),
+                                    access_note: Some("Retrieved via official GitHub API".into()),
+                                });
+                            }
                         }
                     }
                 }
             }
         }
-    }
+        out
+    };
 
-    // 5. Keyless crates.io search
-    if let Ok(resp) = client
-        .get("https://crates.io/api/v1/crates")
-        .query(&[("q", query), ("per_page", "2")])
-        .send()
-        .await
-    {
-        if resp.status().is_success() {
-            if let Ok(v) = resp.json::<Value>().await {
-                if let Some(arr) = v.get("crates").and_then(|c| c.as_array()) {
-                    for krate in arr.iter().take(2) {
-                        let name = krate.get("name").and_then(|s| s.as_str()).unwrap_or("");
-                        let ver = krate.get("max_version").and_then(|s| s.as_str()).unwrap_or("");
-                        let desc = krate.get("description").and_then(|s| s.as_str()).unwrap_or("");
-                        if !name.is_empty() {
-                            citations.push(SearchCitation {
-                                canonical_url: format!("https://crates.io/crates/{name}"),
-                                title: format!("{name} v{ver}"),
-                                provider: "github_docs".into(),
-                                accessed_at: now.clone(),
-                                published_at: krate.get("updated_at").and_then(|s| s.as_str()).map(String::from),
-                                evidence_type: EvidenceType::OfficialCorroborated,
-                                excerpt: desc.chars().take(240).collect(),
-                                access_note: Some("Verified via crates.io official API".into()),
-                            });
+    let crates_fut = async {
+        let mut out = Vec::new();
+        if let Ok(resp) = client
+            .get("https://crates.io/api/v1/crates")
+            .query(&[("q", query), ("per_page", "2")])
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<Value>().await {
+                    if let Some(arr) = v.get("crates").and_then(|c| c.as_array()) {
+                        for krate in arr.iter().take(2) {
+                            let name = krate.get("name").and_then(|s| s.as_str()).unwrap_or("");
+                            let ver = krate.get("max_version").and_then(|s| s.as_str()).unwrap_or("");
+                            let desc = krate.get("description").and_then(|s| s.as_str()).unwrap_or("");
+                            if !name.is_empty() {
+                                out.push(SearchCitation {
+                                    canonical_url: format!("https://crates.io/crates/{name}"),
+                                    title: format!("{name} v{ver}"),
+                                    provider: "github_docs".into(),
+                                    accessed_at: now.clone(),
+                                    published_at: krate.get("updated_at").and_then(|s| s.as_str()).map(String::from),
+                                    evidence_type: EvidenceType::OfficialCorroborated,
+                                    excerpt: desc.chars().take(240).collect(),
+                                    access_note: Some("Verified via crates.io official API".into()),
+                                });
+                            }
                         }
                     }
                 }
             }
         }
+        out
+    };
+
+    let (r_tavily, r_ddg_api, r_ddg_html, r_wiki, r_gh, r_crates) =
+        tokio::join!(tavily_fut, ddg_api_fut, ddg_html_fut, wiki_fut, gh_fut, crates_fut);
+
+    for list in [r_tavily, r_ddg_api, r_ddg_html, r_wiki, r_gh, r_crates] {
+        for item in list {
+            if !citations.iter().any(|c| c.canonical_url == item.canonical_url) {
+                citations.push(item);
+            }
+        }
     }
 
-    // Stage 2: Verify accessible pages cleanly (never bypass robots.txt, 403, or login wall).
+    // Stage 2: Parallelize page verification cleanly (never bypass robots.txt, 403, or login wall).
     if verify_pages {
         let strip_html = regex::Regex::new("(?s)<script.*?</script>|<style.*?</style>|<[^>]+>").unwrap();
-        for c in citations.iter_mut().take(8) {
-            if c.evidence_type != EvidenceType::IndexSnippet {
-                continue;
-            }
-            if !check_robots_allows(&client, &c.canonical_url).await {
-                c.access_note = Some("Full page skipped per robots.txt; index snippet retained".into());
-                blocked_reasons.push(format!("{} (robots.txt)", c.canonical_url));
-                continue;
-            }
-            match client.get(&c.canonical_url).send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    if let Ok(html) = resp.text().await {
-                        let stripped = strip_html
-                            .replace_all(&html, " ")
-                            .split_whitespace()
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        if !stripped.is_empty() {
-                            c.evidence_type = EvidenceType::PageRead;
-                            c.excerpt = stripped.chars().take(480).collect();
-                            c.access_note = Some("Verified directly by reading page content".into());
+        let target_indices: Vec<usize> = citations
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.evidence_type == EvidenceType::IndexSnippet)
+            .map(|(i, _)| i)
+            .take(8)
+            .collect();
+
+        let verify_futs = target_indices.into_iter().map(|idx| {
+            let url = citations[idx].canonical_url.clone();
+            let client_ref = &client;
+            let strip_ref = &strip_html;
+            async move {
+                if !is_safe_public_http_url(&url) {
+                    return (
+                        idx,
+                        None,
+                        Some("Blocked non-public URL during verification".to_string()),
+                        None,
+                    );
+                }
+                if !check_robots_allows(client_ref, &url).await {
+                    return (
+                        idx,
+                        None,
+                        Some("Full page skipped per robots.txt; index snippet retained".to_string()),
+                        Some(format!("{url} (robots.txt)")),
+                    );
+                }
+                match client_ref.get(&url).timeout(Duration::from_secs(5)).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        if let Ok(html) = resp.text().await {
+                            let stripped = decode_basic_html_entities(&strip_ref.replace_all(&html, " "))
+                                .split_whitespace()
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            if !stripped.is_empty() {
+                                return (
+                                    idx,
+                                    Some(stripped.chars().take(480).collect::<String>()),
+                                    Some("Verified directly by reading page content".to_string()),
+                                    None,
+                                );
+                            }
                         }
+                        (idx, None, None, None)
                     }
+                    Ok(resp) => {
+                        let msg = format!("HTTP {} (restricted; use official alternative source)", resp.status().as_u16());
+                        (idx, None, Some(msg.clone()), Some(format!("{url} ({msg})")))
+                    }
+                    Err(e) => (idx, None, Some(format!("Network error: {e}")), None),
                 }
-                Ok(resp) => {
-                    let msg = format!("HTTP {} (restricted; use official alternative source)", resp.status().as_u16());
-                    c.access_note = Some(msg.clone());
-                    blocked_reasons.push(format!("{} ({msg})", c.canonical_url));
-                }
-                Err(e) => {
-                    c.access_note = Some(format!("Network error: {e}"));
-                }
+            }
+        });
+
+        for (idx, maybe_excerpt, maybe_note, maybe_blocked) in futures::future::join_all(verify_futs).await {
+            if let Some(ex) = maybe_excerpt {
+                citations[idx].evidence_type = EvidenceType::PageRead;
+                citations[idx].excerpt = ex;
+            }
+            if let Some(note) = maybe_note {
+                citations[idx].access_note = Some(note);
+            }
+            if let Some(blocked) = maybe_blocked {
+                blocked_reasons.push(blocked);
             }
         }
     }
@@ -417,19 +497,49 @@ pub async fn search_and_verify(
     })
 }
 
+fn is_safe_public_http_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".local") || lower == "0.0.0.0" {
+        return false;
+    }
+    if let Ok(ip) = host.trim_matches(|c| c == '[' || c == ']').parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                !v4.is_loopback() && !v4.is_private() && !v4.is_link_local() && !v4.is_unspecified()
+            }
+            std::net::IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unspecified(),
+        };
+    }
+    true
+}
+
 fn extract_ddg_uddg_url(href: &str) -> Option<String> {
-    let normalized = if href.starts_with("//") {
-        format!("https:{href}")
+    let decoded = decode_basic_html_entities(href.trim());
+    let normalized = if decoded.starts_with("//") {
+        format!("https:{decoded}")
+    } else if decoded.starts_with('/') {
+        format!("https://duckduckgo.com{decoded}")
     } else {
-        href.to_string()
+        decoded
     };
     let parsed = url::Url::parse(&normalized).ok()?;
     for (k, v) in parsed.query_pairs() {
-        if k == "uddg" && v.starts_with("http") {
+        if k == "uddg" && (v.starts_with("https://") || v.starts_with("http://")) {
             return Some(v.to_string());
         }
     }
-    if normalized.starts_with("https://") && !normalized.contains("duckduckgo.com/l/") {
+    if (normalized.starts_with("https://") || normalized.starts_with("http://"))
+        && !normalized.contains("duckduckgo.com/l/")
+    {
         Some(normalized)
     } else {
         None
@@ -474,5 +584,20 @@ mod tests {
         };
         assert!(verify_claim_supported("Cancel button closes dialog", &cit).is_ok());
         assert!(verify_claim_supported("Quantum encryption protocol benchmark", &cit).is_err());
+    }
+
+    #[test]
+    fn ddg_url_extractor_decodes_entities_relative_paths_and_blocks_ssrf() {
+        assert_eq!(
+            extract_ddg_uddg_url("/l/?kh=-1&amp;uddg=https%3A%2F%2Fdoc.rust-lang.org%2Fbook%2F").as_deref(),
+            Some("https://doc.rust-lang.org/book/")
+        );
+        assert_eq!(
+            extract_ddg_uddg_url("//duckduckgo.com/l/?uddg=http%3A%2F%2Fexample.org%2Fguide").as_deref(),
+            Some("http://example.org/guide")
+        );
+        assert!(is_safe_public_http_url("https://doc.rust-lang.org/book/"));
+        assert!(!is_safe_public_http_url("http://127.0.0.1:8080/secret"));
+        assert!(!is_safe_public_http_url("http://169.254.169.254/latest/meta-data"));
     }
 }

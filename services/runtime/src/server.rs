@@ -10,7 +10,7 @@ use crate::extensions::{
 use crate::free_apis::{call_public_api, search_free_apis};
 use crate::google_auth::{GoogleAuthManager, StartLoopbackOptions};
 use crate::models::{BotProfile, ExecutionMode, PermissionProfile, RunEvent};
-use crate::orchestrator::{create_bot_profile, update_bot_profile};
+use crate::orchestrator::{create_bot_profile, rename_bot_profile, update_bot_profile};
 use crate::providers::{
     builtin_studio_openrouter_key, list_cached_models, list_providers, refresh_provider_models,
     save_provider_key, test_provider_connection, upsert_custom_provider,
@@ -104,7 +104,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/models", get(get_models))
         .route("/api/models/refresh", post(refresh_models))
         .route("/api/bots", get(get_bots).post(create_bot))
-        .route("/api/bots/:id", put(edit_bot))
+        .route("/api/bots/:id", put(edit_bot).patch(rename_bot_route))
         .route("/api/conversations", get(list_conversations).post(create_conversation))
         .route("/api/conversations/:id", patch(update_conversation_meta).delete(delete_conversation))
         .route("/api/conversations/:id/messages", get(list_messages))
@@ -150,7 +150,7 @@ pub fn build_router(state: AppState) -> Router {
 }
 
 async fn healthz() -> Json<Value> {
-    Json(json!({ "ok": true, "service": "gemini-bots-runtime", "version": "0.6.2" }))
+    Json(json!({ "ok": true, "service": "gemini-bots-runtime", "version": "0.7.0" }))
 }
 
 async fn readyz(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
@@ -532,11 +532,31 @@ async fn edit_bot(
     Ok(Json(json!({ "ok": true, "version": ver })))
 }
 
+#[derive(Deserialize)]
+struct RenameBotBody {
+    name: String,
+}
+
+async fn rename_bot_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+    Json(body): Json<RenameBotBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let bot = rename_bot_profile(&state.db, &id, &body.name).map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "bot": bot })))
+}
+
 async fn list_conversations(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
     let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
     let mut stmt = conn
-        .prepare("SELECT id, title, workspace_id, bot_id, bot_version, workspace_root, provider_id, model_id, archived_at, created_at, updated_at FROM conversations ORDER BY updated_at DESC")
+        .prepare(
+            "SELECT id, title, workspace_id, bot_id, bot_version, workspace_root, provider_id, model_id, archived_at, created_at, updated_at,
+                    (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = conversations.id) AS message_count
+             FROM conversations ORDER BY updated_at DESC",
+        )
         .map_err(|e| err_resp(e.into()))?;
     let rows = stmt
         .query_map([], |r| {
@@ -552,6 +572,7 @@ async fn list_conversations(State(state): State<AppState>, headers: HeaderMap) -
                 "archived_at": r.get::<_, Option<String>>(8)?,
                 "created_at": r.get::<_, String>(9)?,
                 "updated_at": r.get::<_, String>(10)?,
+                "message_count": r.get::<_, i64>(11)?,
             }))
         })
         .map_err(|e| err_resp(e.into()))?;
@@ -574,10 +595,46 @@ async fn create_conversation(
     Json(body): Json<NewConvBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
-    let id = format!("conv_{}", uuid::Uuid::new_v4().simple());
     let now = Utc::now().to_rfc3339();
     let title = body.title.unwrap_or_else(|| "New Chat".into());
     let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+
+    if title.trim().eq_ignore_ascii_case("New Chat") {
+        let existing_empty: Option<(String, Option<String>, Option<String>, Option<String>, String)> = conn
+            .query_row(
+                "SELECT id, workspace_root, provider_id, model_id, created_at
+                 FROM conversations
+                 WHERE archived_at IS NULL
+                   AND LOWER(TRIM(title)) = 'new chat'
+                   AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = conversations.id)
+                 ORDER BY updated_at DESC
+                 LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .ok();
+        if let Some((eid, ews, eprov, emod, ecreated)) = existing_empty {
+            let final_ws = body.workspace_root.clone().or(ews);
+            let final_prov = body.provider_id.clone().or(eprov);
+            let final_mod = body.model_id.clone().or(emod);
+            let _ = conn.execute(
+                "UPDATE conversations SET workspace_root = COALESCE(?2, workspace_root), bot_id = COALESCE(?3, bot_id), provider_id = COALESCE(?4, provider_id), model_id = COALESCE(?5, model_id), updated_at = ?6 WHERE id = ?1",
+                params![eid, final_ws, body.bot_id, final_prov, final_mod, now],
+            );
+            return Ok(Json(json!({
+                "id": eid,
+                "title": "New Chat",
+                "workspace_root": final_ws,
+                "provider_id": final_prov,
+                "model_id": final_mod,
+                "created_at": ecreated,
+                "message_count": 0,
+                "reused": true,
+            })));
+        }
+    }
+
+    let id = format!("conv_{}", uuid::Uuid::new_v4().simple());
     conn.execute(
         "INSERT INTO conversations(id,title,workspace_id,bot_id,bot_version,workspace_root,provider_id,model_id,created_at,updated_at) VALUES (?1,?2,?3,?4,1,?5,?6,?7,?8,?8)",
         params![id, title, body.workspace_id, body.bot_id, body.workspace_root, body.provider_id, body.model_id, now],
@@ -589,7 +646,9 @@ async fn create_conversation(
         "workspace_root": body.workspace_root,
         "provider_id": body.provider_id,
         "model_id": body.model_id,
-        "created_at": now
+        "created_at": now,
+        "message_count": 0,
+        "reused": false,
     })))
 }
 
@@ -685,7 +744,7 @@ async fn list_messages(
     check_auth(&state, &headers)?;
     let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
     let mut stmt = conn
-        .prepare("SELECT id, role, content, reasoning_summary, attachments_json, usage_json, created_at FROM messages WHERE conversation_id = ?1 ORDER BY created_at ASC")
+        .prepare("SELECT id, role, content, reasoning_summary, attachments_json, usage_json, bot_id, bot_name, worker_reports_json, citations_json, created_at FROM messages WHERE conversation_id = ?1 ORDER BY created_at ASC, rowid ASC")
         .map_err(|e| err_resp(e.into()))?;
     let rows = stmt
         .query_map(params![id], |r| {
@@ -696,7 +755,11 @@ async fn list_messages(
                 "reasoning_summary": r.get::<_, Option<String>>(3)?,
                 "attachments": serde_json::from_str::<Value>(&r.get::<_, String>(4)?).unwrap_or(json!([])),
                 "usage": r.get::<_, Option<String>>(5)?.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
-                "created_at": r.get::<_, String>(6)?,
+                "bot_id": r.get::<_, Option<String>>(6)?,
+                "bot_name": r.get::<_, Option<String>>(7)?,
+                "worker_reports": r.get::<_, Option<String>>(8)?.and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or(json!([])),
+                "citations": r.get::<_, Option<String>>(9)?.and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or(json!([])),
+                "created_at": r.get::<_, String>(10)?,
             }))
         })
         .map_err(|e| err_resp(e.into()))?;
@@ -775,6 +838,16 @@ struct ApiStartRunBody {
     max_tokens: Option<u32>,
     #[serde(default)]
     goal_mode: bool,
+    #[serde(default)]
+    boost_mode: bool,
+    #[serde(default)]
+    teamwork_mode: bool,
+    #[serde(default)]
+    swarm_mode: bool,
+    #[serde(default)]
+    browser_mode: bool,
+    #[serde(default)]
+    computer_mode: bool,
 }
 
 async fn start_run(
@@ -796,6 +869,11 @@ async fn start_run(
         }
     }
     let nonce = state.scope_nonce.lock().unwrap().clone();
+    let default_steps = if body.boost_mode || body.goal_mode || body.swarm_mode || body.teamwork_mode || body.computer_mode {
+        28
+    } else {
+        24
+    };
     let req = StartRunRequest {
         conversation_id: body.conversation_id,
         workspace_root: body.workspace_root,
@@ -806,13 +884,18 @@ async fn start_run(
         model_id: body.model_id,
         user_prompt: body.user_prompt,
         max_cost_usd: body.max_cost_usd,
-        max_steps: body.max_steps,
+        max_steps: Some(body.max_steps.unwrap_or(default_steps)),
         scope_nonce: nonce,
         explicit_external_grant: None,
         attachments: body.attachments,
         temperature: body.temperature,
         max_tokens: body.max_tokens,
         goal_mode: body.goal_mode,
+        boost_mode: body.boost_mode,
+        teamwork_mode: body.teamwork_mode,
+        swarm_mode: body.swarm_mode,
+        browser_mode: body.browser_mode,
+        computer_mode: body.computer_mode,
     };
 
     if body.async_mode.unwrap_or(false) {
@@ -821,11 +904,12 @@ async fn start_run(
         {
             let now = Utc::now().to_rfc3339();
             let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+            let auto_title: String = req.user_prompt.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();
             conn.execute(
                 "INSERT OR IGNORE INTO conversations(id, title, bot_id, bot_version, workspace_root, provider_id, model_id, created_at, updated_at) VALUES (?1,?2,?3,1,?4,?5,?6,?7,?7)",
                 params![
                     req.conversation_id,
-                    req.user_prompt.chars().take(60).collect::<String>(),
+                    auto_title,
                     req.bot_id,
                     req.workspace_root,
                     req.provider_id,
@@ -834,8 +918,8 @@ async fn start_run(
                 ],
             ).map_err(|e| err_resp(e.into()))?;
             conn.execute(
-                "UPDATE conversations SET workspace_root=COALESCE(?2, workspace_root), provider_id=?3, model_id=?4, updated_at=?5 WHERE id=?1",
-                params![req.conversation_id, req.workspace_root, req.provider_id, req.model_id, now],
+                "UPDATE conversations SET title = CASE WHEN LOWER(TRIM(title)) = 'new chat' AND ?6 != '' THEN ?6 ELSE title END, workspace_root=COALESCE(?2, workspace_root), provider_id=?3, model_id=?4, updated_at=?5 WHERE id=?1",
+                params![req.conversation_id, req.workspace_root, req.provider_id, req.model_id, now, auto_title],
             ).map_err(|e| err_resp(e.into()))?;
             conn.execute(
                 "INSERT INTO runs(id, conversation_id, workspace_root, bot_id, bot_version, execution_mode, permission_profile, provider_id, model_id, goal, success_criteria, max_cost_usd, max_steps, status, started_at)
@@ -1771,7 +1855,7 @@ async fn api_voice_models(
         "models": list_voice_catalog(),
         "has_openrouter_key": builtin_studio_openrouter_key().is_some()
             || crate::providers::load_provider_key(&state.db, "openrouter").ok().flatten().is_some(),
-        "stt_model": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
+        "stt_model": "gemini-4-voice-stt"
     })))
 }
 

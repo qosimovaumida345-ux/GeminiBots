@@ -384,11 +384,13 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
       const botEngine = await page.getByTestId('gemini-bot-3d').first().getAttribute('data-engine');
       expect(botEngine).toBe('svg-2d');
 
-      // Verify composer ready, auth gate banner, custom dropdowns, custom project modal & chat-scoped topbar
+      // Verify composer ready, auth gate banner, custom dropdowns, persistent global workspace bar & composer model selector
       await page.waitForSelector('[data-testid="composer-input"]');
       expect(await page.locator('select').count()).toBe(0);
       expect(await page.getByTestId('auth-required-banner').isVisible()).toBe(true);
-      expect(await page.getByTestId('chat-topbar').isVisible()).toBe(true);
+      expect(await page.getByTestId('global-workspace-bar').isVisible()).toBe(true);
+      expect(await page.locator('.composer-footer [data-testid="composer-model-btn"]').isVisible()).toBe(true);
+      expect(await page.locator('.starter-chips').count()).toBe(0);
 
       await page.getByTestId('execution-mode-select').click();
       expect(await page.locator('.studio-select-menu').isVisible()).toBe(true);
@@ -411,9 +413,10 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
       });
       expect(treeRes.json.tree.children.length).toBeGreaterThan(0);
 
-      // Navigate to Settings -> confirm chat topbar is hidden -> save persistent system prompt -> toggle reduced motion
+      // Navigate to Settings -> confirm global workspace bar persists outside chat while chat composer model btn is hidden
       await page.getByTestId('nav-settings-btn').click();
-      expect(await page.getByTestId('chat-topbar').count()).toBe(0);
+      expect(await page.getByTestId('global-workspace-bar').isVisible()).toBe(true);
+      expect(await page.getByTestId('composer-model-btn').count()).toBe(0);
       expect(await page.locator('select').count()).toBe(0);
       const promptBox = page.getByTestId('settings-system-prompt-input');
       await promptBox.fill('Persistent rule: always verify diffs with tests.');
@@ -689,6 +692,167 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
       expect(bubbleRaw).not.toContain('**');
       const petBg = await petPage.evaluate(() => getComputedStyle(document.body).backgroundColor);
       expect(petBg).toBe('rgba(0, 0, 0, 0)');
+
+      await ctx.close();
+    } finally {
+      await browser.close();
+    }
+  }, 45000);
+
+  it('v0.7.0 Release: Clean Models, Upward Composer Model Selector, Empty Chat Dedup, Bot Shapes/Rename, Slash Modes, Citations & Blue->Rainbow Overlay', async () => {
+    const exe = findBrowserExe();
+    const browser = await chromium.launch({ headless: true, executablePath: exe });
+    try {
+      const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+      const page = await ctx.newPage();
+      await page.goto('http://127.0.0.1:4173', { waitUntil: 'networkidle' });
+      const skipBtn = page.getByRole('button', { name: /Continue|Offline|Skip/i });
+      if (await skipBtn.isVisible().catch(() => false)) await skipBtn.click();
+
+      // 1. No starter chips under composer
+      expect(await page.locator('.starter-chips').count()).toBe(0);
+
+      // 2. Model selector sits inside .composer-footer and opens upward with solid opaque surface; no upstream names in Models Studio
+      const modBtn = page.getByTestId('composer-model-btn');
+      await modBtn.click();
+      const modPop = page.getByTestId('model-quick-popover');
+      await modPop.waitFor();
+      const popBox = await modPop.boundingBox();
+      const btnBox = await modBtn.boundingBox();
+      expect(popBox).not.toBeNull();
+      expect(btnBox).not.toBeNull();
+      expect((popBox?.y || 0) + (popBox?.height || 0)).toBeLessThanOrEqual((btnBox?.y || 0) + 4);
+      const popStyle = await modPop.evaluate((el) => {
+        const cs = getComputedStyle(el);
+        return { bg: cs.backgroundColor, opacity: cs.opacity, zIndex: cs.zIndex };
+      });
+      expect(popStyle.bg).toBe('rgb(32, 32, 38)');
+      expect(Number(popStyle.opacity)).toBeGreaterThanOrEqual(0.95);
+      expect(Number(popStyle.zIndex)).toBeGreaterThanOrEqual(80);
+      await modBtn.click();
+
+      await page.getByRole('button', { name: /^Models$/i }).click();
+      await page.waitForSelector('[data-testid="model-search-input"]');
+      const modelsBody = (await page.locator('.main-area').innerText()).toLowerCase();
+      for (const forbidden of ['kimi', 'mistral', 'nemotron', 'minimax', 'nvidia nim']) {
+        expect(modelsBody).not.toContain(forbidden);
+      }
+
+      // 3. Global Workspace bar (Select Project + Code / Files) stays visible outside Chat Stage (on Models view!)
+      expect(await page.getByTestId('global-workspace-bar').isVisible()).toBe(true);
+      expect(await page.getByTestId('pick-workspace-btn').isVisible()).toBe(true);
+      expect(await page.getByTestId('toggle-code-panel-btn').isVisible()).toBe(true);
+
+      // 4. Bot Studio: 22 shapes & 15 finishes + inline rename works via PATCH /api/bots/:id
+      await page.getByRole('button', { name: 'Bot Studio', exact: true }).click();
+      expect(await page.locator('[data-testid^="shape-option-"]').count()).toBeGreaterThanOrEqual(22);
+      expect(await page.locator('[data-testid^="finish-option-"]').count()).toBeGreaterThanOrEqual(15);
+      const nameInput = page.getByTestId('bot-studio-name-input');
+      await nameInput.fill('Atlas');
+      await page.getByTestId('bot-quick-rename-btn').click();
+      await page.waitForTimeout(250);
+      expect((await api('/api/bots')).json.bots[0].name).toBe('Atlas');
+      await nameInput.fill('Gemini');
+      await page.getByTestId('bot-quick-rename-btn').click();
+      await page.waitForTimeout(250);
+      expect((await api('/api/bots')).json.bots[0].name).toBe('Gemini');
+
+      // 5. Empty New Chat deduplication: clicking New Chat 3 times does not create duplicate empty chats
+      await page.getByRole('button', { name: 'New Chat' }).first().click();
+      await page.waitForTimeout(200);
+      const beforeNewCount = await page.locator('[data-testid^="conv-row-"]').count();
+      await page.getByRole('button', { name: 'New Chat' }).first().click();
+      await page.waitForTimeout(200);
+      await page.getByRole('button', { name: 'New Chat' }).first().click();
+      await page.waitForTimeout(200);
+      const afterNewCount = await page.locator('[data-testid^="conv-row-"]').count();
+      expect(afterNewCount).toBe(beforeNewCount);
+
+      // 6. Slash commands include /boost, /teamwork, /swarm, /browser, /computer
+      const composer = page.getByTestId('composer-input');
+      await composer.fill('/');
+      await page.waitForSelector('[data-testid="slash-command-menu"]');
+      const slashTxt = await page.getByTestId('slash-command-menu').innerText();
+      expect(slashTxt).toContain('/boost');
+      expect(slashTxt).toContain('/teamwork');
+      expect(slashTxt).toContain('/swarm');
+      expect(slashTxt).toContain('/browser');
+      expect(slashTxt).toContain('/computer');
+      await page.keyboard.press('Escape');
+
+      // 7. Assistant Citations ("Searched Sites & Results") + Team Bot Reports panel render cleanly
+      const citConv = await api('/api/conversations', { method: 'POST', body: JSON.stringify({ title: 'Citations Check' }) });
+      await page.route(`**/api/conversations/${citConv.json.id}/messages`, async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            messages: [
+              { id: 'u1', role: 'user', content: 'Search Rust docs and ask Atlas' },
+              {
+                id: 'a1',
+                role: 'assistant',
+                content: 'Here are the verified findings.',
+                bot_id: 'bot_koordinator',
+                bot_name: 'Gemini',
+                worker_reports: [
+                  { task_id: 't1', bot_slug: 'atlas', bot_name: 'Atlas', goal: 'Audit app', status: 'completed', report: 'All checks passed.' },
+                ],
+                citations: [
+                  {
+                    canonical_url: 'https://doc.rust-lang.org/book/',
+                    title: 'The Rust Programming Language',
+                    provider: 'duckduckgo_html',
+                    excerpt: 'Official Rust Book documentation.',
+                    evidence_type: 'primary_official',
+                  },
+                ],
+              },
+            ],
+          }),
+        });
+      });
+      await page.reload({ waitUntil: 'networkidle' });
+      const skipBtn2 = page.getByRole('button', { name: /Continue|Offline|Skip/i });
+      if (await skipBtn2.isVisible().catch(() => false)) await skipBtn2.click();
+      await page.getByTestId(`conv-row-${citConv.json.id}`).click();
+      await page.waitForSelector('[data-testid="citations-panel"]');
+      await page.waitForSelector('[data-testid="worker-reports-panel"]');
+      const citationsTxt = await page.getByTestId('citations-panel').innerText();
+      expect(citationsTxt).toContain('doc.rust-lang.org');
+      expect(citationsTxt).toContain('Official Rust Book documentation.');
+      expect(await page.getByTestId('worker-reports-panel').innerText()).toContain('Atlas');
+
+      // 8. Click-through Computer Overlay route renders Blue planning glow -> Rainbow executing glow + visible Bot Cursor
+      const overlayPage = await ctx.newPage();
+      await overlayPage.goto('http://127.0.0.1:4173/?window=computer-overlay&phase=planning&glow=blue&bot=Gemini', { waitUntil: 'networkidle' });
+      await overlayPage.waitForSelector('[data-testid="computer-overlay-root"]');
+      expect(await overlayPage.getByTestId('computer-overlay-root').getAttribute('data-glow')).toBe('blue');
+      const blueOverlayStyles = await overlayPage.evaluate(() => ({
+        bodyBg: getComputedStyle(document.body).backgroundColor,
+        rootBg: getComputedStyle(document.querySelector('#root')!).backgroundColor,
+      }));
+      expect(blueOverlayStyles.bodyBg).toBe('rgba(0, 0, 0, 0)');
+      expect(blueOverlayStyles.rootBg).toBe('rgba(0, 0, 0, 0)');
+
+      await overlayPage.goto('http://127.0.0.1:4173/?window=computer-overlay&phase=executing&glow=rainbow&x=360&y=280&action=set_text&bot=Gemini', { waitUntil: 'networkidle' });
+      await overlayPage.waitForSelector('[data-testid="computer-overlay-cursor"]');
+      expect(await overlayPage.getByTestId('computer-overlay-root').getAttribute('data-glow')).toBe('rainbow');
+      expect(await overlayPage.getByTestId('computer-overlay-cursor').innerText()).toContain('set_text');
+      const rainbowOverlayStyles = await overlayPage.evaluate(() => {
+        const edgeFrame = document.querySelector('.computer-overlay-edge-frame')!;
+        return {
+          bodyBg: getComputedStyle(document.body).backgroundColor,
+          rootBg: getComputedStyle(document.querySelector('#root')!).backgroundColor,
+          edgeBgImage: getComputedStyle(edgeFrame).backgroundImage,
+          edgeBgColor: getComputedStyle(edgeFrame).backgroundColor,
+        };
+      });
+      expect(rainbowOverlayStyles.bodyBg).toBe('rgba(0, 0, 0, 0)');
+      expect(rainbowOverlayStyles.rootBg).toBe('rgba(0, 0, 0, 0)');
+      expect(rainbowOverlayStyles.edgeBgImage).toBe('none');
+      expect(rainbowOverlayStyles.edgeBgColor).toBe('rgba(0, 0, 0, 0)');
 
       await ctx.close();
     } finally {

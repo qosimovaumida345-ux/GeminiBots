@@ -1,6 +1,6 @@
 [package]
 name = "gemini-bots-runtime"
-version = "0.6.2"
+version = "0.7.0"
 edition = "2021"
 description = "Gemini Bots local agent runtime sidecar for Windows"
 
@@ -38,6 +38,14 @@ encoding_rs = "0.8"
 png = "0.17"
 
 [target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_WindowsAndMessaging",
+] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -47,6 +55,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Memory",
     "Win32_System_StationsAndDesktops",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
     "Win32_Graphics_Gdi",
     "Win32_Storage_Xps",
 ] }

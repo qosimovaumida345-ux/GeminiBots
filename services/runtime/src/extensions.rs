@@ -99,9 +99,9 @@ pub fn ensure_starter_skills(global_skills_dir: &Path) {
     let starters = [
         (
             "computer-use-operator",
-            "Operate the isolated Bot Desktop with virtual cursor, GUI snapshots, and window automation without disturbing the user's physical mouse.",
-            "1.0.0",
-            "# Computer Use Operator\n\n- Always start by inspecting `computer_use(action=\"snapshot\")` or `open_url` / `launch_app`.\n- Use Playwright DOM selectors when available, falling back to virtual `[x, y]` click coordinates only from a fresh snapshot.\n- Never touch user credentials or bypass CAPTCHAs/payments.\n- Summarize state transitions with visual evidence.\n",
+            "Operate the Hybrid Bot Desktop (background UIA/child-HWND & real desktop overlay) with visible Bot Cursor and verified text readback.",
+            "1.1.0",
+            "# Computer Use Operator\n\n- Start with `update_plan` during planning (Blue glow), then execute actions via `computer_use` (Rainbow glow + live Bot Cursor).\n- For Windows apps like Notepad, call `launch_app(app=\"notepad\")` or `attach_window(window_title=...)`, then `set_text(text=..., window_title=...)` or `type_text(...)`.\n- Always verify `verification_ok=true` and `verified_text` readback before reporting success.\n- Never bypass CAPTCHAs, UAC prompts, or payments.\n",
         ),
         (
             "browser-web-researcher",
@@ -340,6 +340,52 @@ pub fn load_skill_detail(skill_path: &Path) -> Result<SkillDetail> {
         scripts,
         references,
     })
+}
+
+/// Searches active-winner skills lazily by query string, returning ranked matches without dumping all skills into context.
+pub fn search_skills_ranked(skills: &[SkillMetadata], query: &str, limit: usize) -> Vec<SkillMetadata> {
+    let q = query.trim().to_ascii_lowercase();
+    let cap = limit.clamp(1, 25);
+    let tokens: Vec<&str> = q
+        .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+        .filter(|t| t.len() >= 2)
+        .collect();
+
+    let mut scored: Vec<(i32, &SkillMetadata)> = skills
+        .iter()
+        .filter(|s| s.active_winner)
+        .filter_map(|s| {
+            if q.is_empty() {
+                return Some((1, s));
+            }
+            let name_l = s.name.to_ascii_lowercase();
+            let desc_l = s.description.to_ascii_lowercase();
+            let mut score = 0i32;
+            if name_l == q {
+                score += 100;
+            } else if name_l.contains(&q) {
+                score += 50;
+            }
+            if desc_l.contains(&q) {
+                score += 25;
+            }
+            for tok in &tokens {
+                if name_l.contains(tok) {
+                    score += 15;
+                } else if desc_l.contains(tok) {
+                    score += 6;
+                }
+            }
+            if score > 0 {
+                Some((score, s))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+    scored.into_iter().take(cap).map(|(_, s)| s.clone()).collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

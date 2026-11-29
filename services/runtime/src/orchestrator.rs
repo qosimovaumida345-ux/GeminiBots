@@ -255,6 +255,57 @@ impl ModelRouter {
     }
 }
 
+pub fn list_all_bots(db: &Database) -> Result<Vec<crate::models::BotProfile>> {
+    let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+    let mut stmt = conn.prepare(
+        "SELECT id, slug, name, role, system_prompt, model_policy, preferred_provider_id, preferred_model_id, enabled_skills_json, version
+         FROM bots ORDER BY created_at ASC",
+    )?;
+    let bots = stmt
+        .query_map([], |r| {
+            let skills_str: String = r.get(8)?;
+            Ok(crate::models::BotProfile {
+                id: r.get(0)?,
+                slug: r.get(1)?,
+                name: r.get(2)?,
+                role: r.get(3)?,
+                system_prompt: r.get(4)?,
+                model_policy: r.get(5)?,
+                preferred_provider_id: r.get(6)?,
+                preferred_model_id: r.get(7)?,
+                enabled_skills: serde_json::from_str(&skills_str).unwrap_or_default(),
+                version: r.get(9)?,
+                last_run_at: None,
+                last_run_status: None,
+            })
+        })?
+        .filter_map(|x| x.ok())
+        .collect();
+    Ok(bots)
+}
+
+pub fn resolve_bot_for_target(db: &Database, target: &str) -> Option<crate::models::BotProfile> {
+    let clean = target.trim().trim_start_matches('@').to_ascii_lowercase();
+    if clean.is_empty() {
+        return None;
+    }
+    let bots = list_all_bots(db).ok()?;
+    // Priority: exact id -> exact slug -> exact case-insensitive name -> partial slug/name match
+    bots.iter()
+        .find(|b| b.id.to_ascii_lowercase() == clean)
+        .or_else(|| bots.iter().find(|b| b.slug.to_ascii_lowercase() == clean))
+        .or_else(|| bots.iter().find(|b| b.name.trim().to_ascii_lowercase() == clean))
+        .or_else(|| {
+            let slug_norm = clean.replace(' ', "-");
+            bots.iter().find(|b| {
+                b.slug.to_ascii_lowercase().starts_with(&slug_norm)
+                    || b.name.to_ascii_lowercase().starts_with(&clean)
+                    || b.role.to_ascii_lowercase() == clean
+            })
+        })
+        .cloned()
+}
+
 pub fn update_bot_profile(
     db: &Database,
     id: &str,
@@ -264,23 +315,53 @@ pub fn update_bot_profile(
     model_policy: &str,
     enabled_skills: &[String],
 ) -> Result<i64> {
+    let trimmed_name = name.trim();
+    if trimmed_name.is_empty() {
+        return Err(anyhow!("Bot name cannot be empty"));
+    }
+    let trimmed_role = if role.trim().is_empty() { "specialist" } else { role.trim() };
     let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
     let prev_ver: i64 = conn
         .query_row("SELECT version FROM bots WHERE id = ?1", params![id], |r| r.get(0))
-        .unwrap_or(0);
+        .map_err(|_| anyhow!("Bot not found: {id}"))?;
     let new_ver = prev_ver + 1;
     let now = Utc::now().to_rfc3339();
     let skills_json = serde_json::to_string(enabled_skills)?;
     conn.execute(
         "UPDATE bots SET name=?2, role=?3, system_prompt=?4, model_policy=?5, enabled_skills_json=?6, version=?7, updated_at=?8 WHERE id=?1",
-        params![id, name, role, system_prompt, model_policy, skills_json, new_ver, now],
+        params![id, trimmed_name, trimmed_role, system_prompt, model_policy, skills_json, new_ver, now],
     )?;
     // Old bot_versions rows remain immutable so historical runs still reference their exact version instructions!
     conn.execute(
         "INSERT INTO bot_versions(bot_id, version, name, role, system_prompt, model_policy, enabled_skills_json, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-        params![id, new_ver, name, role, system_prompt, model_policy, skills_json, now],
+        params![id, new_ver, trimmed_name, trimmed_role, system_prompt, model_policy, skills_json, now],
     )?;
     Ok(new_ver)
+}
+
+pub fn rename_bot_profile(db: &Database, id: &str, new_name: &str) -> Result<crate::models::BotProfile> {
+    let trimmed_name = new_name.trim();
+    if trimmed_name.is_empty() {
+        return Err(anyhow!("Bot name cannot be empty"));
+    }
+    let existing = list_all_bots(db)?
+        .into_iter()
+        .find(|b| b.id == id)
+        .ok_or_else(|| anyhow!("Bot not found: {id}"))?;
+    let new_ver = update_bot_profile(
+        db,
+        id,
+        trimmed_name,
+        &existing.role,
+        &existing.system_prompt,
+        &existing.model_policy,
+        &existing.enabled_skills,
+    )?;
+    Ok(crate::models::BotProfile {
+        name: trimmed_name.to_string(),
+        version: new_ver,
+        ..existing
+    })
 }
 
 pub fn create_bot_profile(

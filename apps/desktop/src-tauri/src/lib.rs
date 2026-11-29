@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Emitter, Manager, PhysicalPosition, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+    Emitter, Manager, PhysicalPosition, PhysicalSize, RunEvent, WebviewUrl, WebviewWindowBuilder,
+    WindowEvent,
 };
 use tauri_plugin_shell::process::CommandChild;
 use tauri_plugin_shell::ShellExt;
@@ -59,6 +60,21 @@ fn is_pet_visible(app: tauri::AppHandle) -> bool {
 }
 
 #[tauri::command]
+fn set_computer_overlay_visible(app: tauri::AppHandle, visible: bool) -> Result<bool, String> {
+    if let Some(overlay) = app.get_webview_window("computer-overlay") {
+        let _ = overlay.set_ignore_cursor_events(true);
+        if visible {
+            let _ = overlay.show();
+            let _ = overlay.set_ignore_cursor_events(true);
+        } else {
+            let _ = overlay.hide();
+        }
+        return Ok(visible);
+    }
+    Ok(false)
+}
+
+#[tauri::command]
 fn quit_app(app: tauri::AppHandle, state: tauri::State<'_, Arc<RuntimeConnection>>) {
     state.quitting.store(true, Ordering::SeqCst);
     if let Some(child) = state.child.lock().unwrap().take() {
@@ -104,6 +120,7 @@ pub fn run() {
             open_main_window,
             set_pet_visible,
             is_pet_visible,
+            set_computer_overlay_visible,
             quit_app,
             restart_app,
         ])
@@ -153,6 +170,94 @@ pub fn run() {
                     let py = (sz.height as f64 - (pet_h + 72.0) * sf).max(40.0) as i32;
                     let _ = pet.set_position(PhysicalPosition::new(px, py));
                 }
+            }
+
+            // 2b. Create click-through full-screen transparent Computer Overlay window
+            if let Ok(overlay) = WebviewWindowBuilder::new(
+                handle,
+                "computer-overlay",
+                WebviewUrl::App("index.html?window=computer-overlay".into()),
+            )
+            .title("Gemini Computer Overlay")
+            .decorations(false)
+            .transparent(true)
+            .shadow(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(false)
+            .focused(false)
+            .visible(false)
+            .build()
+            {
+                if let Ok(Some(mon)) = app.primary_monitor() {
+                    let sz = mon.size();
+                    let pos = mon.position();
+                    let _ = overlay.set_position(PhysicalPosition::new(pos.x, pos.y));
+                    let _ = overlay.set_size(PhysicalSize::new(sz.width, sz.height));
+                }
+                let _ = overlay.set_ignore_cursor_events(true);
+            }
+
+            // Poll runtime computer state to drive the click-through Blue -> Rainbow screen edge glow + Bot Cursor
+            {
+                let poll_app = handle.clone();
+                let poll_conn = conn_state.clone();
+                tauri::async_runtime::spawn(async move {
+                    let client = reqwest::Client::builder()
+                        .timeout(std::time::Duration::from_millis(900))
+                        .build()
+                        .unwrap_or_else(|_| reqwest::Client::new());
+                    let mut was_visible = false;
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+                        if poll_conn.quitting.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let url = format!("{}/api/computer/state", poll_conn.base_url);
+                        let resp = client
+                            .get(&url)
+                            .header("Authorization", format!("Bearer {}", poll_conn.token))
+                            .send()
+                            .await;
+                        if let Ok(r) = resp {
+                            if r.status().is_success() {
+                                if let Ok(txt) = r.text().await {
+                                    if let Ok(body) = serde_json::from_str::<serde_json::Value>(&txt) {
+                                        if let Some(st) = body.get("state") {
+                                            let glow_mode = st.get("glow_mode").and_then(|v| v.as_str()).unwrap_or("none");
+                                            let phase = st.get("phase").and_then(|v| v.as_str()).unwrap_or("idle");
+                                            let active = st.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
+                                            let should_show = (glow_mode == "blue" || glow_mode == "rainbow")
+                                                && (phase == "planning" || phase == "executing" || active);
+                                            if let Some(overlay) = poll_app.get_webview_window("computer-overlay") {
+                                                if should_show {
+                                                    let _ = overlay.set_ignore_cursor_events(true);
+                                                    if !was_visible {
+                                                        if let Ok(Some(mon)) = poll_app.primary_monitor() {
+                                                            let sz = mon.size();
+                                                            let pos = mon.position();
+                                                            let _ = overlay.set_position(PhysicalPosition::new(pos.x, pos.y));
+                                                            let _ = overlay.set_size(PhysicalSize::new(sz.width, sz.height));
+                                                        }
+                                                        let _ = overlay.show();
+                                                        let _ = overlay.set_ignore_cursor_events(true);
+                                                        was_visible = true;
+                                                    }
+                                                    let _ = overlay.emit("computer-overlay-state", st.clone());
+                                                } else if was_visible {
+                                                    let _ = overlay.emit("computer-overlay-state", st.clone());
+                                                    let _ = overlay.hide();
+                                                    let _ = overlay.set_ignore_cursor_events(true);
+                                                    was_visible = false;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
             }
 
             // 3. System Tray so closing the Studio keeps the Pet companion running cleanly on desktop

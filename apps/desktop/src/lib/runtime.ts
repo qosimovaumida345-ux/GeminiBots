@@ -122,6 +122,33 @@ export interface ChatAttachmentMeta {
   preview_url?: string;
 }
 
+export interface SearchCitation {
+  query?: string;
+  canonical_url: string;
+  domain?: string;
+  title?: string;
+  snippet?: string;
+  excerpt?: string;
+  verified_excerpt?: string | null;
+  verified_via_fetch?: boolean;
+  provider?: string;
+  accessed_at?: string;
+  published_at?: string | null;
+  evidence_type?: string;
+  access_note?: string | null;
+}
+
+export interface WorkerReportItem {
+  task_id: string;
+  bot_id?: string | null;
+  bot_slug: string;
+  bot_name?: string;
+  goal: string;
+  status: string;
+  report?: string;
+  evidence_count?: number;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -132,6 +159,10 @@ export interface ChatMessage {
   diff_preview?: string | null;
   folder_tree?: FolderTreeNode | null;
   events?: RunEvent[];
+  bot_id?: string | null;
+  bot_name?: string | null;
+  worker_reports?: WorkerReportItem[];
+  citations?: SearchCitation[];
 }
 
 export interface RuntimeConnection {
@@ -410,16 +441,25 @@ export interface VoiceTranscriptResult {
 export interface BotComputerState {
   active: boolean;
   mode: 'browser' | 'win32_desktop' | string;
+  phase?: 'idle' | 'planning' | 'executing' | string;
+  glow_mode?: 'none' | 'blue' | 'rainbow' | string;
   desktop_name: string;
   visible_in_ui: boolean;
   active_window_title: string;
   active_url: string;
   cursor_x: number;
   cursor_y: number;
+  screen_cursor_x?: number;
+  screen_cursor_y?: number;
+  cursor_action?: string;
+  action_badge?: string;
+  active_bot_name?: string;
   width: number;
   height: number;
   screenshot_data_url: string | null;
   accessibility_summary: string;
+  verified_text?: string | null;
+  verification_ok?: boolean | null;
   recent_actions: string[];
   updated_at: string;
 }
@@ -471,6 +511,16 @@ export async function getPetWindowVisible(): Promise<boolean> {
   try {
     const { invoke } = await import('@tauri-apps/api/core');
     return await invoke<boolean>('is_pet_visible');
+  } catch {
+    return false;
+  }
+}
+
+export async function setComputerOverlayVisible(visible: boolean): Promise<boolean> {
+  if (!isTauriEnvironment()) return false;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return await invoke<boolean>('set_computer_overlay_visible', { visible });
   } catch {
     return false;
   }

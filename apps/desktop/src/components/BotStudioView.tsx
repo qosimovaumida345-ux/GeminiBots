@@ -229,7 +229,7 @@ export const BotStudioView: React.FC<Props> = ({
 
             <div>
               <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 6 }}>
-                Shape (12)
+                Shape ({BOT_SHAPES.length})
               </div>
               <div className="shape-grid">
                 {BOT_SHAPES.map((s) => (
@@ -248,7 +248,7 @@ export const BotStudioView: React.FC<Props> = ({
 
             <div>
               <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 6 }}>
-                Surface Palette
+                Surface Palette ({BOT_FINISHES.length})
               </div>
               <div className="finish-row">
                 {BOT_FINISHES.map((f) => (
@@ -269,13 +269,41 @@ export const BotStudioView: React.FC<Props> = ({
             <div className="grid-2">
               <label style={{ display: 'grid', gap: 4 }}>
                 <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>Bot Name</span>
-                <input
-                  required
-                  value={nameInput}
-                  onChange={(e) => setNameInput(e.target.value)}
-                  placeholder="e.g. Frontend Architect"
-                  className="studio-input"
-                />
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <input
+                    required
+                    data-testid="bot-studio-name-input"
+                    value={nameInput}
+                    onChange={(e) => setNameInput(e.target.value)}
+                    placeholder="e.g. Atlas Architect"
+                    className="studio-input"
+                    style={{ flex: 1 }}
+                  />
+                  {!creating && focusedBot && nameInput.trim() && nameInput.trim() !== focusedBot.name && (
+                    <button
+                      type="button"
+                      className="pill-btn"
+                      data-testid="bot-quick-rename-btn"
+                      onClick={async () => {
+                        setSaving(true);
+                        try {
+                          await client.req(`/api/bots/${focusedBot.id}`, {
+                            method: 'PATCH',
+                            body: JSON.stringify({ name: nameInput.trim() }),
+                          });
+                          setNotice(`Renamed bot to ${nameInput.trim()}`);
+                          await onReload();
+                        } catch (err: any) {
+                          setNotice(`Error: ${err.message}`);
+                        } finally {
+                          setSaving(false);
+                        }
+                      }}
+                    >
+                      Rename
+                    </button>
+                  )}
+                </div>
               </label>
 
               <div style={{ display: 'grid', gap: 4 }}>

@@ -282,7 +282,7 @@ pub async fn transcribe_audio(
                     if let Some(t) = extract_transcript_text(&v) {
                         return Ok(SttTranscriptionResult {
                             text: t,
-                            model_used: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free".into(),
+                            model_used: "gemini-4-voice-stt".into(),
                             upstream: "openrouter".into(),
                         });
                     }
@@ -290,7 +290,10 @@ pub async fn transcribe_audio(
             } else {
                 let st = r.status();
                 let txt = r.text().await.unwrap_or_default();
-                last_err = format!("OpenRouter STT HTTP {st}: {txt}");
+                last_err = format!(
+                    "Primary STT HTTP {st}: {}",
+                    crate::providers::sanitize_studio_error(&txt)
+                );
             }
         }
     }
@@ -318,15 +321,18 @@ pub async fn transcribe_audio(
                     if let Some(t) = extract_transcript_text(&v) {
                         return Ok(SttTranscriptionResult {
                             text: t,
-                            model_used: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning".into(),
-                            upstream: "nvidia_nim".into(),
+                            model_used: "gemini-4-voice-stt".into(),
+                            upstream: "gemini_studio".into(),
                         });
                     }
                 }
             } else {
                 let st = r.status();
                 let txt = r.text().await.unwrap_or_default();
-                last_err = format!("NVIDIA NIM STT HTTP {st}: {txt}");
+                last_err = format!(
+                    "Studio STT HTTP {st}: {}",
+                    crate::providers::sanitize_studio_error(&txt)
+                );
             }
         }
     }

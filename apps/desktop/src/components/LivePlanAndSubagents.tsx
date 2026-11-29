@@ -8,10 +8,13 @@ export interface PlanStepItem {
 
 export interface SubagentLaneItem {
   task_id: string;
+  bot_id?: string | null;
   bot_slug: string;
+  bot_name?: string;
   goal: string;
   status: 'running' | 'completed';
   evidence_count?: number;
+  report?: string;
 }
 
 export const LivePlanAndSubagents: React.FC<{
@@ -48,18 +51,26 @@ export const LivePlanAndSubagents: React.FC<{
         <div className="subagent-card" data-testid="subagent-lanes-card">
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5 }}>
             <Users size={14} color="var(--text-muted)" />
-            <strong>Parallel Subagents ({subagents.length})</strong>
+            <strong>Team Bots Active ({subagents.length})</strong>
           </div>
           {subagents.map((sa) => (
-            <div key={sa.task_id} className="subagent-lane">
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-                {sa.status === 'running' ? <span className="pulse-dot" /> : <CheckCircle2 size={14} color="var(--ok)" />}
-                <span className="badge">{sa.bot_slug}</span>
-                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{sa.goal}</span>
+            <div key={sa.task_id} className="subagent-lane" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                  {sa.status === 'running' ? <span className="pulse-dot" /> : <CheckCircle2 size={14} color="var(--ok)" />}
+                  <span className="badge">{sa.bot_name || sa.bot_slug}</span>
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{sa.goal}</span>
+                </div>
+                <span className={`badge ${sa.status === 'completed' ? 'ok' : ''}`}>
+                  {sa.status === 'completed' ? `Reported (${sa.evidence_count ?? 0})` : 'Running'}
+                </span>
               </div>
-              <span className={`badge ${sa.status === 'completed' ? 'ok' : ''}`}>
-                {sa.status === 'completed' ? `Done (${sa.evidence_count ?? 0} evidence)` : 'Running'}
-              </span>
+              {sa.report && (
+                <div className="subagent-report-preview">
+                  {sa.report.slice(0, 260)}
+                  {sa.report.length > 260 ? '…' : ''}
+                </div>
+              )}
             </div>
           ))}
         </div>

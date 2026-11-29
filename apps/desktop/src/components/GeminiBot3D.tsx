@@ -12,7 +12,17 @@ export type BotShape =
   | 'clover'
   | 'star'
   | 'teardrop'
-  | 'shield';
+  | 'shield'
+  | 'hexagon'
+  | 'prism'
+  | 'cat'
+  | 'fox'
+  | 'bunny'
+  | 'owl'
+  | 'alien'
+  | 'robot'
+  | 'crown'
+  | 'spiral';
 
 export type BotFinish =
   | 'studio_obsidian'
@@ -21,7 +31,15 @@ export type BotFinish =
   | 'cobalt_glass'
   | 'indigo_glass'
   | 'emerald_crystal'
-  | 'bronze_satin';
+  | 'bronze_satin'
+  | 'gemini_rainbow'
+  | 'aurora_borealis'
+  | 'cyber_neon'
+  | 'sunset_coral'
+  | 'violet_nebula'
+  | 'obsidian_prism'
+  | 'sakura_rose'
+  | 'gold_aurelia';
 
 export type BotMood =
   | 'idle'
@@ -98,6 +116,56 @@ export const BOT_SHAPES: { id: BotShape; label: string; path: string }[] = [
     label: 'Shield',
     path: 'M24 28 C24 22 29 18 36 18 L84 18 C91 18 96 22 96 28 L96 54 C96 76 79 91 60 98 C41 91 24 76 24 54 Z',
   },
+  {
+    id: 'hexagon',
+    label: 'Hexagon',
+    path: 'M36 19 L84 19 L104 56 L84 93 L36 93 L16 56 Z',
+  },
+  {
+    id: 'prism',
+    label: 'Prism',
+    path: 'M60 14 L98 45 L84 95 L36 95 L22 45 Z',
+  },
+  {
+    id: 'cat',
+    label: 'Cat',
+    path: 'M28 20 Q32 14 40 24 C46 21 74 21 80 24 Q88 14 92 20 L95 45 C101 58 98 83 84 91 C71 97 49 97 36 91 C22 83 19 58 25 45 Z',
+  },
+  {
+    id: 'fox',
+    label: 'Fox',
+    path: 'M24 17 Q31 15 44 26 L76 26 Q89 15 96 17 L99 49 C100 71 81 89 60 98 C39 89 20 71 21 49 Z',
+  },
+  {
+    id: 'bunny',
+    label: 'Bunny',
+    path: 'M42 10 C50 10 53 22 53 28 L67 28 C67 22 70 10 78 10 C86 10 88 26 84 36 C96 44 100 62 96 77 C91 91 77 97 60 97 C43 97 29 91 24 77 C20 62 24 44 36 36 C32 26 34 10 42 10 Z',
+  },
+  {
+    id: 'owl',
+    label: 'Owl',
+    path: 'M26 24 Q33 17 44 25 C51 22 69 22 76 25 Q87 17 94 24 C101 39 102 68 92 84 C82 95 70 97 60 97 C50 97 38 95 28 84 C18 68 19 39 26 24 Z',
+  },
+  {
+    id: 'alien',
+    label: 'Cosmic',
+    path: 'M60 15 C84 15 101 31 101 52 C101 74 80 97 60 97 C40 97 19 74 19 52 C19 31 36 15 60 15 Z',
+  },
+  {
+    id: 'robot',
+    label: 'Mecha',
+    path: 'M34 22 L86 22 Q98 22 98 34 L98 78 Q98 92 84 92 L36 92 Q22 92 22 78 L22 34 Q22 22 34 22 Z',
+  },
+  {
+    id: 'crown',
+    label: 'Crown',
+    path: 'M22 32 L38 45 L60 19 L82 45 L98 32 L98 76 Q98 93 80 93 L40 93 Q22 93 22 76 Z',
+  },
+  {
+    id: 'spiral',
+    label: 'Orbit',
+    path: 'M60 16 C83 14 100 32 100 54 C100 78 82 96 58 96 C34 96 18 80 18 57 C18 35 37 18 60 16 Z',
+  },
 ];
 
 interface FinishPalette {
@@ -105,26 +173,181 @@ interface FinishPalette {
   label: string;
   swatch: string;
   top: string;
+  mid?: string;
   bottom: string;
   rim: string;
   visorFill: string;
   visorStroke: string;
   eyeColor: string;
   catchlight: string;
+  animated?: boolean;
+  cycleHues?: [string, string, string];
 }
 
 export const BOT_FINISHES: FinishPalette[] = [
   {
-    id: 'studio_obsidian',
-    label: 'Graphite',
-    swatch: 'linear-gradient(135deg, #2B2E38, #16181F)',
-    top: '#2D303B',
-    bottom: '#171920',
-    rim: 'rgba(255, 255, 255, 0.18)',
-    visorFill: 'rgba(8, 9, 13, 0.48)',
-    visorStroke: 'rgba(255, 255, 255, 0.08)',
-    eyeColor: '#F5F5F7',
-    catchlight: 'rgba(255, 255, 255, 0.45)',
+    id: 'gemini_rainbow',
+    label: 'Rainbow',
+    swatch: 'linear-gradient(135deg, #3B82F6, #A855F7 48%, #EC4899 78%, #10B981)',
+    top: '#3B82F6',
+    mid: '#A855F7',
+    bottom: '#EC4899',
+    rim: 'rgba(255, 255, 255, 0.55)',
+    visorFill: 'rgba(11, 13, 22, 0.44)',
+    visorStroke: 'rgba(255, 255, 255, 0.28)',
+    eyeColor: '#FFFFFF',
+    catchlight: 'rgba(186, 230, 253, 0.85)',
+    animated: true,
+    cycleHues: ['#3B82F6', '#A855F7', '#EC4899'],
+  },
+  {
+    id: 'aurora_borealis',
+    label: 'Aurora',
+    swatch: 'linear-gradient(135deg, #06B6D4, #10B981 52%, #6366F1)',
+    top: '#06B6D4',
+    mid: '#10B981',
+    bottom: '#4F46E5',
+    rim: 'rgba(167, 243, 208, 0.5)',
+    visorFill: 'rgba(6, 22, 28, 0.44)',
+    visorStroke: 'rgba(103, 232, 249, 0.25)',
+    eyeColor: '#ECFDF5',
+    catchlight: 'rgba(103, 232, 249, 0.8)',
+    animated: true,
+    cycleHues: ['#06B6D4', '#10B981', '#6366F1'],
+  },
+  {
+    id: 'cyber_neon',
+    label: 'Cyber Neon',
+    swatch: 'linear-gradient(135deg, #00F0FF, #7C3AED 55%, #F43F5E)',
+    top: '#00D9F5',
+    mid: '#6D28D9',
+    bottom: '#E11D48',
+    rim: 'rgba(0, 240, 255, 0.55)',
+    visorFill: 'rgba(8, 10, 20, 0.56)',
+    visorStroke: 'rgba(0, 240, 255, 0.35)',
+    eyeColor: '#67E8F9',
+    catchlight: '#FFFFFF',
+    animated: true,
+    cycleHues: ['#00F0FF', '#8B5CF6', '#F43F5E'],
+  },
+  {
+    id: 'sunset_coral',
+    label: 'Sunset',
+    swatch: 'linear-gradient(135deg, #F97316, #EC4899 55%, #7C3AED)',
+    top: '#FB923C',
+    mid: '#F43F5E',
+    bottom: '#9333EA',
+    rim: 'rgba(255, 228, 210, 0.48)',
+    visorFill: 'rgba(28, 11, 20, 0.42)',
+    visorStroke: 'rgba(255, 255, 255, 0.2)',
+    eyeColor: '#FFF7ED',
+    catchlight: 'rgba(254, 215, 170, 0.8)',
+    animated: true,
+    cycleHues: ['#F97316', '#EC4899', '#8B5CF6'],
+  },
+  {
+    id: 'violet_nebula',
+    label: 'Nebula',
+    swatch: 'linear-gradient(135deg, #8B5CF6, #D946EF 55%, #3B82F6)',
+    top: '#8B5CF6',
+    mid: '#D946EF',
+    bottom: '#3B82F6',
+    rim: 'rgba(233, 213, 255, 0.48)',
+    visorFill: 'rgba(18, 9, 34, 0.45)',
+    visorStroke: 'rgba(216, 180, 254, 0.26)',
+    eyeColor: '#FAF5FF',
+    catchlight: 'rgba(240, 171, 252, 0.85)',
+    animated: true,
+    cycleHues: ['#8B5CF6', '#EC4899', '#38BDF8'],
+  },
+  {
+    id: 'sakura_rose',
+    label: 'Sakura',
+    swatch: 'linear-gradient(135deg, #FDA4AF, #EC4899)',
+    top: '#FBCFE8',
+    mid: '#F472B6',
+    bottom: '#DB2777',
+    rim: 'rgba(255, 255, 255, 0.56)',
+    visorFill: 'rgba(46, 12, 28, 0.36)',
+    visorStroke: 'rgba(255, 255, 255, 0.25)',
+    eyeColor: '#FFFFFF',
+    catchlight: 'rgba(255, 241, 242, 0.85)',
+  },
+  {
+    id: 'gold_aurelia',
+    label: 'Solar Gold',
+    swatch: 'linear-gradient(135deg, #FDE047, #F59E0B 55%, #B45309)',
+    top: '#FDE047',
+    mid: '#F59E0B',
+    bottom: '#B45309',
+    rim: 'rgba(254, 249, 195, 0.6)',
+    visorFill: 'rgba(30, 20, 6, 0.46)',
+    visorStroke: 'rgba(254, 240, 138, 0.28)',
+    eyeColor: '#FEFCE8',
+    catchlight: 'rgba(255, 255, 255, 0.8)',
+  },
+  {
+    id: 'obsidian_prism',
+    label: 'Prism',
+    swatch: 'linear-gradient(135deg, #1E293B, #0F172A 55%, #38BDF8)',
+    top: '#334155',
+    mid: '#1E293B',
+    bottom: '#0F172A',
+    rim: 'rgba(56, 189, 248, 0.58)',
+    visorFill: 'rgba(4, 8, 18, 0.62)',
+    visorStroke: 'rgba(125, 211, 252, 0.32)',
+    eyeColor: '#38BDF8',
+    catchlight: '#FFFFFF',
+    animated: true,
+    cycleHues: ['#38BDF8', '#A78BFA', '#34D399'],
+  },
+  {
+    id: 'cobalt_glass',
+    label: 'Cobalt',
+    swatch: 'linear-gradient(135deg, #3A72EB, #1B429E)',
+    top: '#3B73EC',
+    bottom: '#1A429D',
+    rim: 'rgba(255, 255, 255, 0.28)',
+    visorFill: 'rgba(10, 22, 54, 0.38)',
+    visorStroke: 'rgba(255, 255, 255, 0.16)',
+    eyeColor: '#FFFFFF',
+    catchlight: 'rgba(255, 255, 255, 0.55)',
+  },
+  {
+    id: 'indigo_glass',
+    label: 'Indigo',
+    swatch: 'linear-gradient(135deg, #625AE2, #38309A)',
+    top: '#635BE3',
+    bottom: '#372F98',
+    rim: 'rgba(255, 255, 255, 0.26)',
+    visorFill: 'rgba(17, 14, 48, 0.38)',
+    visorStroke: 'rgba(255, 255, 255, 0.14)',
+    eyeColor: '#FFFFFF',
+    catchlight: 'rgba(255, 255, 255, 0.5)',
+  },
+  {
+    id: 'emerald_crystal',
+    label: 'Emerald',
+    swatch: 'linear-gradient(135deg, #34D399, #065F46)',
+    top: '#34D399',
+    bottom: '#065F46',
+    rim: 'rgba(255, 255, 255, 0.3)',
+    visorFill: 'rgba(7, 30, 22, 0.38)',
+    visorStroke: 'rgba(255, 255, 255, 0.15)',
+    eyeColor: '#FFFFFF',
+    catchlight: 'rgba(255, 255, 255, 0.55)',
+  },
+  {
+    id: 'bronze_satin',
+    label: 'Bronze',
+    swatch: 'linear-gradient(135deg, #C07A4E, #7A4426)',
+    top: '#C07A4E',
+    bottom: '#794326',
+    rim: 'rgba(255, 255, 255, 0.24)',
+    visorFill: 'rgba(34, 18, 10, 0.38)',
+    visorStroke: 'rgba(255, 255, 255, 0.13)',
+    eyeColor: '#FFFFFF',
+    catchlight: 'rgba(255, 255, 255, 0.48)',
   },
   {
     id: 'titanium_slate',
@@ -132,7 +355,7 @@ export const BOT_FINISHES: FinishPalette[] = [
     swatch: 'linear-gradient(135deg, #525969, #303542)',
     top: '#535B6B',
     bottom: '#2E3340',
-    rim: 'rgba(255, 255, 255, 0.22)',
+    rim: 'rgba(255, 255, 255, 0.24)',
     visorFill: 'rgba(13, 15, 20, 0.42)',
     visorStroke: 'rgba(255, 255, 255, 0.1)',
     eyeColor: '#F5F5F7',
@@ -151,64 +374,21 @@ export const BOT_FINISHES: FinishPalette[] = [
     catchlight: 'rgba(255, 255, 255, 0.65)',
   },
   {
-    id: 'cobalt_glass',
-    label: 'Cobalt',
-    swatch: 'linear-gradient(135deg, #3A72EB, #1B429E)',
-    top: '#3B73EC',
-    bottom: '#1A429D',
-    rim: 'rgba(255, 255, 255, 0.24)',
-    visorFill: 'rgba(10, 22, 54, 0.36)',
-    visorStroke: 'rgba(255, 255, 255, 0.12)',
-    eyeColor: '#FFFFFF',
-    catchlight: 'rgba(255, 255, 255, 0.5)',
-  },
-  {
-    id: 'indigo_glass',
-    label: 'Indigo',
-    swatch: 'linear-gradient(135deg, #625AE2, #38309A)',
-    top: '#635BE3',
-    bottom: '#372F98',
-    rim: 'rgba(255, 255, 255, 0.24)',
-    visorFill: 'rgba(17, 14, 48, 0.38)',
-    visorStroke: 'rgba(255, 255, 255, 0.12)',
-    eyeColor: '#FFFFFF',
-    catchlight: 'rgba(255, 255, 255, 0.5)',
-  },
-  {
-    id: 'emerald_crystal',
-    label: 'Sage',
-    swatch: 'linear-gradient(135deg, #279672, #135E46)',
-    top: '#289873',
-    bottom: '#125C44',
-    rim: 'rgba(255, 255, 255, 0.22)',
-    visorFill: 'rgba(7, 30, 22, 0.38)',
-    visorStroke: 'rgba(255, 255, 255, 0.11)',
-    eyeColor: '#FFFFFF',
-    catchlight: 'rgba(255, 255, 255, 0.5)',
-  },
-  {
-    id: 'bronze_satin',
-    label: 'Bronze',
-    swatch: 'linear-gradient(135deg, #B87148, #7A4426)',
-    top: '#BA7248',
-    bottom: '#794326',
-    rim: 'rgba(255, 255, 255, 0.22)',
-    visorFill: 'rgba(34, 18, 10, 0.38)',
-    visorStroke: 'rgba(255, 255, 255, 0.11)',
-    eyeColor: '#FFFFFF',
-    catchlight: 'rgba(255, 255, 255, 0.48)',
+    id: 'studio_obsidian',
+    label: 'Graphite',
+    swatch: 'linear-gradient(135deg, #2B2E38, #16181F)',
+    top: '#2D303B',
+    bottom: '#171920',
+    rim: 'rgba(255, 255, 255, 0.18)',
+    visorFill: 'rgba(8, 9, 13, 0.48)',
+    visorStroke: 'rgba(255, 255, 255, 0.08)',
+    eyeColor: '#F5F5F7',
+    catchlight: 'rgba(255, 255, 255, 0.45)',
   },
 ];
 
 export function normalizeBotFinish(raw?: string): BotFinish {
-  if (!raw) return 'studio_obsidian';
-  const legacyMap: Record<string, BotFinish> = {
-    gemini_rainbow: 'studio_obsidian',
-    obsidian_prism: 'titanium_slate',
-    violet_nebula: 'indigo_glass',
-    sunset_coral: 'bronze_satin',
-  };
-  if (raw in legacyMap) return legacyMap[raw];
+  if (!raw) return 'gemini_rainbow';
   if (BOT_FINISHES.some((f) => f.id === raw)) return raw as BotFinish;
   return 'studio_obsidian';
 }
@@ -268,14 +448,19 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
   const gradId = `botGrad_${uid}`;
   const specId = `botSpec_${uid}`;
   const clipId = `botClip_${uid}`;
+  const glowGradId = `botGlow_${uid}`;
 
   const svgRef = useRef<SVGSVGElement | null>(null);
   const bodyGroupRef = useRef<SVGGElement | null>(null);
   const auraRingRef = useRef<SVGCircleElement | null>(null);
+  const sparklesGroupRef = useRef<SVGGElement | null>(null);
   const shadowRef = useRef<SVGEllipseElement | null>(null);
   const visorGroupRef = useRef<SVGGElement | null>(null);
   const leftEyeGroupRef = useRef<SVGGElement | null>(null);
   const rightEyeGroupRef = useRef<SVGGElement | null>(null);
+  const gradStop1Ref = useRef<SVGStopElement | null>(null);
+  const gradStop2Ref = useRef<SVGStopElement | null>(null);
+  const gradStop3Ref = useRef<SVGStopElement | null>(null);
 
   const [tapHappy, setTapHappy] = useState(false);
   const tapTimerRef = useRef<number | null>(null);
@@ -305,8 +490,18 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
 
   const resolvedFinish = normalizeBotFinish(finish);
   const palette = BOT_FINISHES.find((f) => f.id === resolvedFinish) || BOT_FINISHES[0];
+  const paletteRef = useRef(palette);
+  paletteRef.current = palette;
   const shapeEntry = BOT_SHAPES.find((s) => s.id === shape) || BOT_SHAPES[1];
   const shapePath = shapeEntry.path;
+
+  useEffect(() => {
+    gradStop1Ref.current?.setAttribute('stop-color', palette.top);
+    if (palette.mid) {
+      gradStop2Ref.current?.setAttribute('stop-color', palette.mid);
+    }
+    gradStop3Ref.current?.setAttribute('stop-color', palette.bottom);
+  }, [palette]);
 
   const eyeBaseY = shape === 'teardrop' ? 61 : 55;
   const leftEyeX = 48;
@@ -378,13 +573,50 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
         return;
       }
 
+      const curPalette = paletteRef.current;
+
       if (st.reducedMotion) {
         bodyGroupRef.current?.setAttribute('transform', 'translate(0, 0)');
         visorGroupRef.current?.setAttribute('transform', 'translate(0, 0)');
         shadowRef.current?.setAttribute('rx', '27');
         leftEyeGroupRef.current?.setAttribute('transform', `translate(${leftEyeX}, ${eyeBaseY})`);
         rightEyeGroupRef.current?.setAttribute('transform', `translate(${rightEyeX}, ${eyeBaseY})`);
+        sparklesGroupRef.current?.setAttribute('opacity', '0');
+        auraRingRef.current?.setAttribute('opacity', '0');
+        gradStop1Ref.current?.setAttribute('stop-color', curPalette.top);
+        if (curPalette.mid) gradStop2Ref.current?.setAttribute('stop-color', curPalette.mid);
+        gradStop3Ref.current?.setAttribute('stop-color', curPalette.bottom);
+        rafId = requestAnimationFrame(tick);
         return;
+      }
+
+      if (curPalette.animated) {
+        const hueShift = (t * 46) % 360;
+        if (curPalette.id === 'gemini_rainbow') {
+          gradStop1Ref.current?.setAttribute('stop-color', `hsl(${(hueShift + 210) % 360}, 90%, 60%)`);
+          gradStop2Ref.current?.setAttribute('stop-color', `hsl(${(hueShift + 275) % 360}, 85%, 62%)`);
+          gradStop3Ref.current?.setAttribute('stop-color', `hsl(${(hueShift + 335) % 360}, 88%, 58%)`);
+        } else if (curPalette.id === 'aurora_borealis') {
+          gradStop1Ref.current?.setAttribute('stop-color', `hsl(${(172 + Math.sin(t * 1.4) * 26).toFixed(0)}, 86%, 48%)`);
+          gradStop2Ref.current?.setAttribute('stop-color', `hsl(${(152 + Math.cos(t * 1.2) * 22).toFixed(0)}, 78%, 42%)`);
+          gradStop3Ref.current?.setAttribute('stop-color', `hsl(${(238 + Math.sin(t * 0.9) * 25).toFixed(0)}, 76%, 56%)`);
+        } else if (curPalette.id === 'cyber_neon') {
+          gradStop1Ref.current?.setAttribute('stop-color', `hsl(${(188 + Math.sin(t * 2.1) * 18).toFixed(0)}, 98%, 52%)`);
+          gradStop2Ref.current?.setAttribute('stop-color', `hsl(${(264 + Math.sin(t * 1.5) * 14).toFixed(0)}, 82%, 52%)`);
+          gradStop3Ref.current?.setAttribute('stop-color', `hsl(${(335 + Math.cos(t * 1.8) * 20).toFixed(0)}, 90%, 56%)`);
+        } else if (curPalette.id === 'sunset_coral') {
+          gradStop1Ref.current?.setAttribute('stop-color', `hsl(${(26 + Math.sin(t * 1.3) * 12).toFixed(0)}, 95%, 60%)`);
+          gradStop2Ref.current?.setAttribute('stop-color', `hsl(${(344 + Math.cos(t * 1.1) * 14).toFixed(0)}, 88%, 58%)`);
+          gradStop3Ref.current?.setAttribute('stop-color', `hsl(${(276 + Math.sin(t * 0.9) * 16).toFixed(0)}, 76%, 54%)`);
+        } else if (curPalette.id === 'violet_nebula') {
+          gradStop1Ref.current?.setAttribute('stop-color', `hsl(${(262 + Math.sin(t * 1.2) * 16).toFixed(0)}, 88%, 62%)`);
+          gradStop2Ref.current?.setAttribute('stop-color', `hsl(${(296 + Math.cos(t * 1.4) * 18).toFixed(0)}, 86%, 60%)`);
+          gradStop3Ref.current?.setAttribute('stop-color', `hsl(${(218 + Math.sin(t * 1.0) * 14).toFixed(0)}, 90%, 58%)`);
+        } else if (curPalette.id === 'obsidian_prism') {
+          gradStop1Ref.current?.setAttribute('stop-color', `hsl(${(214 + Math.sin(t * 1.1) * 14).toFixed(0)}, 28%, 26%)`);
+          gradStop2Ref.current?.setAttribute('stop-color', `hsl(${(222 + Math.cos(t * 1.3) * 16).toFixed(0)}, 36%, 18%)`);
+          gradStop3Ref.current?.setAttribute('stop-color', `hsl(${(hueShift + 195) % 360}, 78%, 28%)`);
+        }
       }
 
       let desiredX = st.targetX;
@@ -466,14 +698,40 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
         if (m === 'thinking') {
           auraRingRef.current.setAttribute(
             'transform',
-            `rotate(${((t * 72) % 360).toFixed(1)}, 60, 56)`,
+            `rotate(${((t * 88) % 360).toFixed(1)}, 60, 56)`,
           );
-          auraRingRef.current.setAttribute('opacity', '0.55');
-        } else if (m === 'working') {
-          const pulseOp = (0.35 + 0.3 * Math.sin(t * 5.0)).toFixed(2);
+          auraRingRef.current.setAttribute('opacity', '0.72');
+        } else if (m === 'working' || m === 'listening') {
+          auraRingRef.current.setAttribute(
+            'transform',
+            `rotate(${((t * 48) % 360).toFixed(1)}, 60, 56)`,
+          );
+          const pulseOp = (0.42 + 0.34 * Math.sin(t * 5.2)).toFixed(2);
           auraRingRef.current.setAttribute('opacity', pulseOp);
+        } else if (curPalette.animated) {
+          auraRingRef.current.setAttribute(
+            'transform',
+            `rotate(${((t * 18) % 360).toFixed(1)}, 60, 56)`,
+          );
+          auraRingRef.current.setAttribute('opacity', '0.28');
         } else {
           auraRingRef.current.setAttribute('opacity', '0');
+        }
+      }
+
+      if (sparklesGroupRef.current) {
+        const showSparkles = m === 'happy' || m === 'working' || m === 'thinking' || curPalette.animated;
+        if (showSparkles) {
+          sparklesGroupRef.current.setAttribute(
+            'transform',
+            `translate(0, ${(Math.sin(t * 3.1) * 2.5).toFixed(2)})`,
+          );
+          sparklesGroupRef.current.setAttribute(
+            'opacity',
+            m === 'happy' ? '0.95' : m === 'working' || m === 'thinking' ? '0.8' : '0.45',
+          );
+        } else {
+          sparklesGroupRef.current.setAttribute('opacity', '0');
         }
       }
 
@@ -629,14 +887,20 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
       }}
     >
       <defs>
-        <linearGradient id={gradId} x1="15%" y1="8%" x2="85%" y2="95%">
-          <stop offset="0%" stopColor={palette.top} />
-          <stop offset="100%" stopColor={palette.bottom} />
+        <linearGradient id={gradId} x1="12%" y1="8%" x2="88%" y2="95%">
+          <stop ref={gradStop1Ref} offset="0%" stopColor={palette.top} />
+          {palette.mid && <stop ref={gradStop2Ref} offset="52%" stopColor={palette.mid} />}
+          <stop ref={gradStop3Ref} offset="100%" stopColor={palette.bottom} />
+        </linearGradient>
+        <linearGradient id={glowGradId} x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stopColor={palette.cycleHues?.[0] || '#38BDF8'} />
+          <stop offset="50%" stopColor={palette.cycleHues?.[1] || '#A855F7'} />
+          <stop offset="100%" stopColor={palette.cycleHues?.[2] || '#EC4899'} />
         </linearGradient>
         <linearGradient id={specId} x1="0%" y1="0%" x2="0%" y2="100%">
-          <stop offset="0%" stopColor="rgba(255,255,255,0.22)" />
-          <stop offset="38%" stopColor="rgba(255,255,255,0.03)" />
-          <stop offset="100%" stopColor="rgba(0,0,0,0.12)" />
+          <stop offset="0%" stopColor="rgba(255,255,255,0.28)" />
+          <stop offset="40%" stopColor="rgba(255,255,255,0.04)" />
+          <stop offset="100%" stopColor="rgba(0,0,0,0.14)" />
         </linearGradient>
         <clipPath id={clipId}>
           <path d={shapePath} />
@@ -657,27 +921,33 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
         ref={auraRingRef}
         cx="60"
         cy="56"
-        r="50"
+        r="51"
         fill="none"
-        stroke="rgba(242, 242, 244, 0.45)"
-        strokeWidth="1.2"
-        strokeDasharray={effectiveMood === 'thinking' ? '8 7' : undefined}
+        stroke={palette.animated ? `url(#${glowGradId})` : 'rgba(242, 242, 244, 0.55)'}
+        strokeWidth="1.6"
+        strokeDasharray={effectiveMood === 'thinking' ? '8 6' : '12 5'}
         opacity="0"
         pointerEvents="none"
       />
+
+      <g ref={sparklesGroupRef} opacity="0" pointerEvents="none">
+        <circle cx="15" cy="24" r="2.2" fill={palette.cycleHues?.[0] || '#60A5FA'} />
+        <circle cx="105" cy="28" r="1.9" fill={palette.cycleHues?.[1] || '#C084FC'} />
+        <path d="M101 82 L103 77 L105 82 L110 84 L105 86 L103 91 L101 86 L96 84 Z" fill={palette.cycleHues?.[2] || '#F472B6'} />
+      </g>
 
       <g ref={bodyGroupRef}>
         <path
           d={shapePath}
           fill={`url(#${gradId})`}
-          stroke={effectiveMood === 'error' ? 'rgba(248, 113, 113, 0.85)' : palette.rim}
-          strokeWidth={effectiveMood === 'error' ? 2.4 : 1.5}
+          stroke={effectiveMood === 'error' ? 'rgba(248, 113, 113, 0.9)' : palette.rim}
+          strokeWidth={effectiveMood === 'error' ? 2.4 : 1.6}
           strokeLinejoin="round"
         />
 
         <g clipPath={`url(#${clipId})`} pointerEvents="none">
           <path d={shapePath} fill={`url(#${specId})`} />
-          <ellipse cx="48" cy="22" rx="26" ry="8" fill="rgba(255, 255, 255, 0.09)" />
+          <ellipse cx="48" cy="22" rx="26" ry="8" fill="rgba(255, 255, 255, 0.12)" />
         </g>
 
         {showVisor && (
@@ -690,12 +960,38 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
               rx="12"
               fill={palette.visorFill}
               stroke={palette.visorStroke}
-              strokeWidth="1"
+              strokeWidth="1.1"
             />
           </g>
         )}
 
         {renderEyes()}
+
+        {size >= 40 && (
+          <g pointerEvents="none">
+            {effectiveMood === 'happy' && (
+              <path
+                d={`M 54 ${eyeBaseY + 15} Q 60 ${eyeBaseY + 21} 66 ${eyeBaseY + 15}`}
+                fill="none"
+                stroke={palette.eyeColor}
+                strokeWidth="2.1"
+                strokeLinecap="round"
+              />
+            )}
+            {effectiveMood === 'listening' && (
+              <circle cx="60" cy={eyeBaseY + 17} r="2.4" fill={palette.eyeColor} opacity="0.88" />
+            )}
+            {effectiveMood === 'error' && (
+              <path
+                d={`M 54 ${eyeBaseY + 19} Q 60 ${eyeBaseY + 14} 66 ${eyeBaseY + 19}`}
+                fill="none"
+                stroke="#FCA5A5"
+                strokeWidth="2.1"
+                strokeLinecap="round"
+              />
+            )}
+          </g>
+        )}
       </g>
     </svg>
   );
