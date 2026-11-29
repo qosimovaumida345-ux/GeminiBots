@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.6.1] - 2026-11-29
+### Embedded Production Keys in Local & CI Installers + Clean 1-Click Google Auth UI
+- **Compile-Time Secret Tracking (`services/runtime/build.rs`, `tools/build-sidecar.mjs`)**: Added `cargo:rerun-if-env-changed` tracking for `GEMINI_BOTS_GOOGLE_CLIENT_ID`, `GEMINI_BOTS_GOOGLE_CLIENT_SECRET`, `GEMINI_BOTS_STUDIO_NIM_KEY`, and `GEMINI_BOTS_STUDIO_OPENROUTER_KEY` plus gitignored `.env.build.local` support so local NSIS installer builds always bake all built-in credentials identically to GitHub Actions releases.
+- **Removed Custom OAuth Client Inputs (`GoogleAuthModal.tsx`, `google_auth.rs`)**: Removed the `"Developer build: configure OAuth client"` Client ID/Secret form so end-users see only the clean 1-click **Sign in with Google** flow backed by built-in OAuth credentials.
+
 ## [0.6.0] - 2026-11-29
 ### Flagship NIM Routing, Free Public APIs Catalog (1,151), OpenRouter Voice, Isolated Bot Computer & Floating Desktop Pet
 - **Verified NVIDIA NIM Flagship Coding Routes & Unlimited Wait**: Routed `Gemini 4 Ultra` (`moonshotai/kimi-k3.1-pro`), `Gemini 4 Carbon` (`mistralai/mistral-large-4-1t-a52b`), `Gemini 4 Neon` (`nvidia/nemotron-3-ultra-550b-a55b`), `Gemini 4 Argon` (`minimaxai/minimax-m3.1-flash`), and `Gemini 4 Hydrogen` (`nvidia/nemotron-3.5-super-vl-120b-a12b`) directly to live NIM endpoints with total request timeouts removed while preserving instant `Stop` cancellation.

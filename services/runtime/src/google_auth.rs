@@ -621,15 +621,15 @@ fn resolve_client_id(db: &Database) -> Result<Option<String>> {
             return Ok(Some(trimmed.to_string()));
         }
     }
+    if let Some(builtin) = BUILTIN_GOOGLE_CLIENT_ID.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(Some(builtin.to_string()));
+    }
     if let Some(val) = read_global_setting(db, "google_oauth_client_id")? {
         if !val.trim().is_empty() {
             return Ok(Some(val));
         }
     }
-    Ok(BUILTIN_GOOGLE_CLIENT_ID
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string))
+    Ok(None)
 }
 
 fn resolve_client_secret(db: &Database) -> Result<Option<String>> {
@@ -639,6 +639,9 @@ fn resolve_client_secret(db: &Database) -> Result<Option<String>> {
             return Ok(Some(trimmed.to_string()));
         }
     }
+    if let Some(builtin) = BUILTIN_GOOGLE_CLIENT_SECRET.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(Some(builtin.to_string()));
+    }
     if let Some(enc) = read_global_setting(db, "google_oauth_client_secret")? {
         if !enc.trim().is_empty() {
             if let Ok(plain) = DpapiSecretStore::unprotect(&enc) {
@@ -646,10 +649,7 @@ fn resolve_client_secret(db: &Database) -> Result<Option<String>> {
             }
         }
     }
-    Ok(BUILTIN_GOOGLE_CLIENT_SECRET
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string))
+    Ok(None)
 }
 
 #[cfg(test)]

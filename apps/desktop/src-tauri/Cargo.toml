@@ -1,6 +1,6 @@
 [package]
 name = "gemini-bots-desktop"
-version = "0.6.0"
+version = "0.6.1"
 description = "Gemini Bots — Agentic coding studio for Windows"
 authors = ["Gemini Bots Contributors"]
 edition = "2021"

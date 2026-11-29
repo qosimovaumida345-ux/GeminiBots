@@ -149,7 +149,7 @@ pub fn build_router(state: AppState) -> Router {
 }
 
 async fn healthz() -> Json<Value> {
-    Json(json!({ "ok": true, "service": "gemini-bots-runtime", "version": "0.6.0" }))
+    Json(json!({ "ok": true, "service": "gemini-bots-runtime", "version": "0.6.1" }))
 }
 
 async fn readyz(State(state): State<AppState>) -> (StatusCode, Json<Value>) {

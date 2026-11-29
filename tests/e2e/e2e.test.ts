@@ -524,6 +524,7 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
       const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
       const page = await ctx.newPage();
       await page.goto('http://127.0.0.1:4173', { waitUntil: 'networkidle' });
+      expect(await page.locator('[data-testid="google-client-id-input"]').count()).toBe(0);
       const skipBtn = page.getByRole('button', { name: /Skip/i });
       if (await skipBtn.isVisible().catch(() => false)) await skipBtn.click();
 

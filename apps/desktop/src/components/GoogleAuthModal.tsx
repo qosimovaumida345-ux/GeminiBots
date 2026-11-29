@@ -53,8 +53,6 @@ export const GoogleAuthModal: React.FC<Props> = ({
   onStatusChange,
   onClose,
 }) => {
-  const [clientId, setClientId] = useState('');
-  const [clientSecret, setClientSecret] = useState('');
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const [fallbackAuthUrl, setFallbackAuthUrl] = useState('');
@@ -83,29 +81,6 @@ export const GoogleAuthModal: React.FC<Props> = ({
     }, 1200);
     return () => window.clearInterval(timer);
   }, [client, status?.pending, onStatusChange]);
-
-  const handleSaveCustomConfig = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!clientId.trim()) return;
-    setBusy(true);
-    setMessage('');
-    try {
-      const res = await client.req<{ auth: GoogleAuthStatus }>('/api/auth/google/config', {
-        method: 'POST',
-        body: JSON.stringify({
-          client_id: clientId.trim(),
-          client_secret: clientSecret.trim() || undefined,
-        }),
-      });
-      onStatusChange(res.auth);
-      setClientSecret('');
-      setMessage('Desktop OAuth credentials saved.');
-    } catch (err: any) {
-      setMessage(err.message);
-    } finally {
-      setBusy(false);
-    }
-  };
 
   const handleOneClickSignIn = async () => {
     setBusy(true);
@@ -198,38 +173,12 @@ export const GoogleAuthModal: React.FC<Props> = ({
               className="pill-btn primary"
               data-testid="start-google-login-btn"
               style={{ justifyContent: 'center', minHeight: 42, fontSize: 14, fontWeight: 500 }}
-              disabled={busy || !status?.configured}
+              disabled={busy}
               onClick={handleOneClickSignIn}
             >
               <GoogleMark />
               <span>{status?.pending ? 'Waiting for browser confirmation...' : 'Sign in with Google'}</span>
             </button>
-
-            {!status?.configured && (
-              <details style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
-                <summary style={{ cursor: 'pointer' }}>Developer build: configure OAuth client</summary>
-                <form onSubmit={handleSaveCustomConfig} style={{ display: 'grid', gap: 8, marginTop: 10 }}>
-                  <input
-                    data-testid="google-client-id-input"
-                    value={clientId}
-                    onChange={(e) => setClientId(e.target.value)}
-                    placeholder="Google Desktop Client ID"
-                    className="studio-input"
-                  />
-                  <input
-                    type="password"
-                    data-testid="google-client-secret-input"
-                    value={clientSecret}
-                    onChange={(e) => setClientSecret(e.target.value)}
-                    placeholder="Client Secret (optional)"
-                    className="studio-input"
-                  />
-                  <button type="submit" className="pill-btn" disabled={busy || !clientId.trim()}>
-                    Save
-                  </button>
-                </form>
-              </details>
-            )}
           </div>
         )}
 

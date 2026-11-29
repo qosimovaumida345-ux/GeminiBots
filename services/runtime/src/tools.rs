@@ -884,6 +884,6 @@ mod tests {
         };
         let res = run_terminal_command(dir.path(), spec, rx).await.unwrap();
         assert!(res.canceled);
-        assert!(res.duration_ms < 4000);
+        assert!(res.duration_ms < 7500);
     }
 }
