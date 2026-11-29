@@ -82,16 +82,28 @@ export const ActivityVisualizer: React.FC<{
     <div className="activity-strip compact-activity" data-testid="runtime-status-strip">
       {state === 'running' && <div className="studio-progress-bar" />}
       <div className="activity-row">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-          {state === 'running' ? <Loader2 size={14} className="studio-spin" /> : <PhaseIcon size={14} />}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap', flex: 1 }}>
+          <span style={{ flexShrink: 0, display: 'inline-flex' }}>
+            {state === 'running' ? <Loader2 size={14} className="studio-spin" /> : <PhaseIcon size={14} />}
+          </span>
           <span
+            style={{ flexShrink: 0 }}
             className={`badge ${
               state === 'error' ? 'danger' : state === 'waiting' ? 'warn' : state === 'idle' ? 'ok' : ''
             }`}
           >
             {state === 'error' ? 'Error' : state === 'waiting' ? 'Approval Required' : state === 'idle' ? 'Ready' : phase.label}
           </span>
-          <span style={{ color: 'var(--text)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          <span
+            style={{
+              color: 'var(--text)',
+              minWidth: 0,
+              maxWidth: '100%',
+              whiteSpace: 'normal',
+              overflowWrap: 'anywhere',
+              wordBreak: 'break-word',
+            }}
+          >
             {statusText}
           </span>
         </div>

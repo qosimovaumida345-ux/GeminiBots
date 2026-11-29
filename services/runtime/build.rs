@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+const DEFAULT_CLOUD_URL: &str = "https://gemini-bots-api.onrender.com";
+
 const BUILD_SECRET_KEYS: &[&str] = &[
     "GEMINI_BOTS_GOOGLE_CLIENT_ID",
     "GEMINI_BOTS_GOOGLE_CLIENT_SECRET",
-    "GEMINI_BOTS_STUDIO_NIM_KEY",
-    "GEMINI_BOTS_STUDIO_OPENROUTER_KEY",
+    "GEMINI_BOTS_CLOUD_URL",
 ];
 
 fn load_local_env_file() -> HashMap<String, String> {
@@ -44,6 +45,8 @@ fn main() {
         if existing.is_none() {
             if let Some(local_val) = local_env.get(key) {
                 println!("cargo:rustc-env={key}={local_val}");
+            } else if key == "GEMINI_BOTS_CLOUD_URL" {
+                println!("cargo:rustc-env={key}={DEFAULT_CLOUD_URL}");
             }
         }
     }

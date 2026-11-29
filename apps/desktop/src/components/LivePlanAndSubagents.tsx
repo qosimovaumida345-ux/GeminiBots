@@ -1,5 +1,13 @@
 import React from 'react';
-import { CheckCircle2, Circle, Loader2, XCircle, Users } from 'lucide-react';
+import { Bot, CheckCircle2, Circle, Loader2, XCircle, Users } from 'lucide-react';
+import type { BotProfile } from '../lib/runtime';
+import { renderSafeMarkdown } from '../lib/markdown';
+import {
+  GeminiBot3D,
+  getDefaultAvatarForBot,
+  normalizeBotFinish,
+  type BotAvatarConfig,
+} from './GeminiBot3D';
 
 export interface PlanStepItem {
   title: string;
@@ -11,7 +19,11 @@ export interface SubagentLaneItem {
   bot_id?: string | null;
   bot_slug: string;
   bot_name?: string;
+  caller_bot_id?: string | null;
+  caller_bot_name?: string | null;
+  delegated_goal?: string;
   goal: string;
+  joined_notice?: string | null;
   status: 'running' | 'completed';
   evidence_count?: number;
   report?: string;
@@ -20,27 +32,42 @@ export interface SubagentLaneItem {
 export const LivePlanAndSubagents: React.FC<{
   planSteps: PlanStepItem[];
   subagents: SubagentLaneItem[];
-}> = ({ planSteps, subagents }) => {
+  bots?: BotProfile[];
+  avatarMap?: Record<string, BotAvatarConfig>;
+  defaultCallerName?: string;
+}> = ({ planSteps, subagents, bots = [], avatarMap = {}, defaultCallerName = 'Gemini' }) => {
   if (planSteps.length === 0 && subagents.length === 0) return null;
+  const knownBotNames = bots.map((b) => b.name);
 
   return (
-    <div style={{ display: 'grid', gap: 10 }}>
+    <div style={{ display: 'grid', gap: 10, minWidth: 0, maxWidth: '100%' }}>
       {planSteps.length > 0 && (
         <div className="plan-card" data-testid="live-plan-card">
           <strong style={{ fontSize: 12.5 }}>Execution Plan</strong>
-          <div style={{ display: 'grid', gap: 5 }}>
+          <div style={{ display: 'grid', gap: 5, minWidth: 0 }}>
             {planSteps.map((s, idx) => (
-              <div key={idx} style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5 }}>
-                {s.status === 'done' ? (
-                  <CheckCircle2 size={14} color="var(--ok)" />
-                ) : s.status === 'failed' ? (
-                  <XCircle size={14} color="var(--danger)" />
-                ) : s.status === 'in_progress' ? (
-                  <Loader2 size={14} className="studio-spin" color="var(--text)" />
-                ) : (
-                  <Circle size={14} color="var(--text-subtle)" />
-                )}
-                <span style={{ color: s.status === 'done' ? 'var(--text-muted)' : 'var(--text)' }}>{s.title}</span>
+              <div key={idx} style={{ display: 'flex', alignItems: 'flex-start', gap: 8, fontSize: 12.5, minWidth: 0 }}>
+                <span style={{ marginTop: 2, flexShrink: 0, display: 'inline-flex' }}>
+                  {s.status === 'done' ? (
+                    <CheckCircle2 size={14} color="var(--ok)" />
+                  ) : s.status === 'failed' ? (
+                    <XCircle size={14} color="var(--danger)" />
+                  ) : s.status === 'in_progress' ? (
+                    <Loader2 size={14} className="studio-spin" color="var(--text)" />
+                  ) : (
+                    <Circle size={14} color="var(--text-subtle)" />
+                  )}
+                </span>
+                <span
+                  style={{
+                    color: s.status === 'done' ? 'var(--text-muted)' : 'var(--text)',
+                    minWidth: 0,
+                    overflowWrap: 'anywhere',
+                    wordBreak: 'break-word',
+                  }}
+                >
+                  {s.title}
+                </span>
               </div>
             ))}
           </div>
@@ -53,26 +80,76 @@ export const LivePlanAndSubagents: React.FC<{
             <Users size={14} color="var(--text-muted)" />
             <strong>Team Bots Active ({subagents.length})</strong>
           </div>
-          {subagents.map((sa) => (
-            <div key={sa.task_id} className="subagent-lane" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-                  {sa.status === 'running' ? <span className="pulse-dot" /> : <CheckCircle2 size={14} color="var(--ok)" />}
-                  <span className="badge">{sa.bot_name || sa.bot_slug}</span>
-                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{sa.goal}</span>
+          {subagents.map((sa) => {
+            const targetName = sa.bot_name || sa.bot_slug || 'Worker';
+            const callerName = sa.caller_bot_name || defaultCallerName;
+            const goalText = sa.delegated_goal || sa.goal || '';
+            const joinText = sa.joined_notice || `${targetName} joined the conversation`;
+            const matchedBot = bots.find(
+              (b) =>
+                (sa.bot_id && b.id === sa.bot_id) ||
+                b.slug.toLowerCase() === sa.bot_slug.toLowerCase() ||
+                b.name.toLowerCase() === targetName.toLowerCase(),
+            );
+            const av = matchedBot
+              ? avatarMap[matchedBot.id] || getDefaultAvatarForBot(matchedBot.id, matchedBot.role)
+              : getDefaultAvatarForBot(sa.bot_id || sa.bot_slug || targetName);
+
+            return (
+              <div
+                key={sa.task_id}
+                className="subagent-lane"
+                style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8, minWidth: 0 }}
+              >
+                <div className="bot-ping-header" data-testid="live-bot-ping-header">
+                  <strong>{callerName}</strong>{' '}
+                  <span className="bot-ping-arrow">&rarr;</span>{' '}
+                  <span className="mention-bot-blue">@{targetName}</span>
+                  {goalText && <span className="bot-ping-goal">: {goalText}</span>}
                 </div>
-                <span className={`badge ${sa.status === 'completed' ? 'ok' : ''}`}>
-                  {sa.status === 'completed' ? `Reported (${sa.evidence_count ?? 0})` : 'Running'}
-                </span>
+
+                <div className="bot-join-banner" data-testid="live-bot-join-banner">
+                  <Bot size={13} />
+                  <span>{joinText}</span>
+                </div>
+
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: 1 }}>
+                    <GeminiBot3D
+                      shape={av.shape}
+                      finish={normalizeBotFinish(av.finish)}
+                      mood={sa.status === 'running' ? 'working' : 'happy'}
+                      size={24}
+                    />
+                    {sa.status === 'running' ? (
+                      <span className="pulse-dot" />
+                    ) : (
+                      <CheckCircle2 size={14} color="var(--ok)" style={{ flexShrink: 0 }} />
+                    )}
+                    <span className="badge">{targetName}</span>
+                    {matchedBot?.role && (
+                      <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                        {matchedBot.role}
+                      </span>
+                    )}
+                  </div>
+                  <span className={`badge ${sa.status === 'completed' ? 'ok' : ''}`} style={{ flexShrink: 0 }}>
+                    {sa.status === 'completed' ? `Reported (${sa.evidence_count ?? 0})` : 'Running'}
+                  </span>
+                </div>
+
+                {sa.report && (
+                  <div
+                    className="reading-prose worker-report-markdown"
+                    data-testid="live-subagent-report-markdown"
+                    dangerouslySetInnerHTML={{
+                      __html: renderSafeMarkdown(sa.report, sa.status === 'running', knownBotNames),
+                    }}
+                  />
+                )}
               </div>
-              {sa.report && (
-                <div className="subagent-report-preview">
-                  {sa.report.slice(0, 260)}
-                  {sa.report.length > 260 ? '…' : ''}
-                </div>
-              )}
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </div>

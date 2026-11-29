@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { CheckCircle2, RefreshCw, Search, Sliders } from 'lucide-react';
-import type { ModelMetadata, ProviderConfig, RuntimeApiClient } from '../lib/runtime';
+import { formatModelDisplayName, type ModelMetadata, type ProviderConfig, type RuntimeApiClient } from '../lib/runtime';
 
 export interface ModelPreference {
   temperature: number;
@@ -94,7 +94,7 @@ export const ModelsStudioView: React.FC<Props> = ({
       note: noteDraft.trim() || undefined,
     });
     setStatusMsg(
-      `Saved parameters for ${customizingModel.name} (temperature=${tempDraft}, max_tokens=${maxTokDraft}).`,
+      `Saved parameters for ${formatModelDisplayName(customizingModel.id, customizingModel)} (temperature=${tempDraft}, max_tokens=${maxTokDraft}).`,
     );
     setCustomizingModel(null);
   };
@@ -103,7 +103,8 @@ export const ModelsStudioView: React.FC<Props> = ({
     const q = searchQuery.trim().toLowerCase();
     return models.filter((m) => {
       if (m.provider_id !== 'gemini_studio') return false;
-      if (q && !m.name.toLowerCase().includes(q) && !m.id.toLowerCase().includes(q)) {
+      const displayName = formatModelDisplayName(m.id, m);
+      if (q && !displayName.toLowerCase().includes(q) && !m.name.toLowerCase().includes(q) && !m.id.toLowerCase().includes(q)) {
         return false;
       }
       if (filterMode === 'coding') return Boolean(m.is_coding_candidate);
@@ -150,7 +151,7 @@ export const ModelsStudioView: React.FC<Props> = ({
         {customizingModel && (
           <form className="model-customize-card" onSubmit={saveCustomModelPref}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <strong>Tune Model: {customizingModel.name}</strong>
+              <strong>Tune Model: {formatModelDisplayName(customizingModel.id, customizingModel)}</strong>
               <span className="badge">{customizingModel.id}</span>
             </div>
             <div className="grid-2">
@@ -260,11 +261,12 @@ export const ModelsStudioView: React.FC<Props> = ({
                     : m.context_length
                       ? `${Math.round(m.context_length / 1000)}K Context`
                       : 'Unknown';
+                const displayName = formatModelDisplayName(m.id, m);
                 return (
                   <div key={`${m.provider_id}:${m.id}`} className={`model-row ${isSel ? 'active' : ''}`}>
                     <div style={{ minWidth: 0, flex: 1 }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                        <strong>{m.name}</strong>
+                        <strong>{displayName}</strong>
                         <span className="badge">Gemini 4</span>
                         <span className="badge ok">Installed · Ready</span>
                         {pref && (
@@ -274,7 +276,7 @@ export const ModelsStudioView: React.FC<Props> = ({
                         )}
                       </div>
                       <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 3 }}>
-                        {GEMINI_4_DESCRIPTIONS[m.id] || m.name} &middot; {ctxLabel} &middot; Tools:{' '}
+                        {GEMINI_4_DESCRIPTIONS[m.id] || displayName} &middot; {ctxLabel} &middot; Tools:{' '}
                         {m.supports_tools ? 'Supported' : 'Standard'}
                       </div>
                     </div>

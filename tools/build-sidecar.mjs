@@ -25,15 +25,20 @@ if (existsSync(localEnvPath)) {
   }
 }
 
+delete buildEnv.GEMINI_BOTS_STUDIO_NIM_KEY;
+delete buildEnv.GEMINI_BOTS_STUDIO_OPENROUTER_KEY;
+delete buildEnv.NVIDIA_NIM_API_KEY;
+delete buildEnv.OPENROUTER_API_KEY;
+
+const cloudUrl = buildEnv.GEMINI_BOTS_CLOUD_URL?.trim() || 'https://gemini-bots-api.onrender.com';
 const embeddedSummary = [
   'GEMINI_BOTS_GOOGLE_CLIENT_ID',
   'GEMINI_BOTS_GOOGLE_CLIENT_SECRET',
-  'GEMINI_BOTS_STUDIO_NIM_KEY',
-  'GEMINI_BOTS_STUDIO_OPENROUTER_KEY',
 ]
   .map((k) => `${k}=${buildEnv[k]?.trim() ? 'EMBEDDED' : 'MISSING'}`)
+  .concat([`GEMINI_BOTS_CLOUD_URL=${cloudUrl}`])
   .join(' ');
-console.log(`[build-sidecar] Secrets check: ${embeddedSummary}`);
+console.log(`[build-sidecar] Config check: ${embeddedSummary}`);
 
 console.log('[build-sidecar] Building release Rust runtime...');
 execSync('cargo build --release', { cwd: runtimeDir, env: buildEnv, stdio: 'inherit' });

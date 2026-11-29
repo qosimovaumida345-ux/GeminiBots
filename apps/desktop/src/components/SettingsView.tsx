@@ -1,12 +1,94 @@
 import React, { useEffect, useState } from 'react';
-import { Bot, Download, Moon, RotateCw, Save, ShieldCheck, UserCheck, Volume2 } from 'lucide-react';
+import {
+  Bot,
+  Check,
+  Copy,
+  Crown,
+  Download,
+  KeyRound,
+  Moon,
+  RefreshCw,
+  RotateCw,
+  Save,
+  ShieldCheck,
+  Sparkles,
+  UserCheck,
+  Volume2,
+} from 'lucide-react';
 import {
   RuntimeApiClient,
   VoiceModelOption,
   restartDesktopApp,
+  type CloudAccountInfo,
+  type CloudAdminCodeItem,
+  type CloudPlanTier,
 } from '../lib/runtime';
 import type { GoogleAuthStatus } from './GoogleAuthModal';
 import { StudioSelect } from './StudioSelect';
+
+const FALLBACK_PLANS: CloudPlanTier[] = [
+  {
+    code: 'basic',
+    name: 'Basic',
+    price_label: 'Tekin',
+    price_uzs: 0,
+    daily_token_limit: 5_000_000,
+    multiplier_label: '',
+  },
+  {
+    code: 'pro',
+    name: 'Pro',
+    price_label: '20k UZS / mo',
+    price_uzs: 20_000,
+    daily_token_limit: 25_000_000,
+    multiplier_label: '',
+  },
+  {
+    code: 'max',
+    name: 'Max',
+    price_label: '100k UZS / mo',
+    price_uzs: 100_000,
+    daily_token_limit: 125_000_000,
+    multiplier_label: '5x Pro',
+  },
+  {
+    code: 'ultra',
+    name: 'Ultra',
+    price_label: '200k UZS / mo',
+    price_uzs: 200_000,
+    daily_token_limit: 500_000_000,
+    multiplier_label: '20x Pro',
+  },
+];
+
+function formatTokensCompact(n: number): string {
+  if (n >= 1_000_000) {
+    const m = n / 1_000_000;
+    return Number.isInteger(m) ? `${m}M` : `${m.toFixed(1)}M`;
+  }
+  if (n >= 1_000) {
+    const k = n / 1_000;
+    return Number.isInteger(k) ? `${k}K` : `${k.toFixed(1)}K`;
+  }
+  return String(n);
+}
+
+function formatTierMultiplier(raw?: string): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return '';
+  const parenMatch = /\(([^)]+)\)/.exec(trimmed);
+  const candidate = (parenMatch ? parenMatch[1] : trimmed).trim();
+  const lower = candidate.toLowerCase();
+  if (
+    lower === '1x' ||
+    lower === 'base' ||
+    lower.includes('tokens/day') ||
+    lower.includes('tokens/kun')
+  ) {
+    return '';
+  }
+  return candidate;
+}
 
 interface Props {
   client: RuntimeApiClient;
@@ -17,13 +99,15 @@ interface Props {
   fontSize: string;
   reducedMotion: boolean;
   googleAuthStatus: GoogleAuthStatus | null;
+  cloudAccount: CloudAccountInfo | null;
   voiceModel?: string;
   voiceName?: string;
-  voiceAutoSpeak?: boolean;
   petVisible?: boolean;
   onTogglePet?: () => void;
-  onChangeVoice?: (model: string, voice: string, autoSpeak: boolean) => void;
+  onChangeVoice?: (model: string, voice: string) => void;
   onOpenGoogleAuth: () => void;
+  onRefreshCloudAccount: () => Promise<void>;
+  onCloudAccountUpdated: (next: CloudAccountInfo) => void;
   onSavePrompt: (scope: string, text: string) => Promise<void>;
   onChangeAppearance: (key: string, val: string) => Promise<void>;
 }
@@ -37,13 +121,15 @@ export const SettingsView: React.FC<Props> = ({
   fontSize,
   reducedMotion,
   googleAuthStatus,
+  cloudAccount,
   voiceModel = 'heygen/heygen-voice-1-turbo',
   voiceName = 'nadine',
-  voiceAutoSpeak = false,
   petVisible = false,
   onTogglePet,
   onChangeVoice,
   onOpenGoogleAuth,
+  onRefreshCloudAccount,
+  onCloudAccountUpdated,
   onSavePrompt,
   onChangeAppearance,
 }) => {
@@ -54,12 +140,51 @@ export const SettingsView: React.FC<Props> = ({
   const [diagExport, setDiagExport] = useState('');
   const [voiceModels, setVoiceModels] = useState<VoiceModelOption[]>([]);
 
+  const [refreshingAccount, setRefreshingAccount] = useState(false);
+  const [redeemCodeInput, setRedeemCodeInput] = useState('');
+  const [redeemBusy, setRedeemBusy] = useState(false);
+  const [redeemMessage, setRedeemMessage] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const [grantEmail, setGrantEmail] = useState('');
+  const [grantPlan, setGrantPlan] = useState('pro');
+  const [grantDays, setGrantDays] = useState('30');
+  const [grantBusy, setGrantBusy] = useState(false);
+  const [grantStatus, setGrantStatus] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const [codePlan, setCodePlan] = useState('pro');
+  const [codeTargetEmail, setCodeTargetEmail] = useState('');
+  const [codeDays, setCodeDays] = useState('30');
+  const [codeBusy, setCodeBusy] = useState(false);
+  const [generatedCode, setGeneratedCode] = useState<string | null>(null);
+  const [copiedCode, setCopiedCode] = useState(false);
+  const [codeError, setCodeError] = useState('');
+  const [adminCodes, setAdminCodes] = useState<CloudAdminCodeItem[]>([]);
+
   useEffect(() => {
     client
       .getVoiceModels()
       .then((res) => setVoiceModels(res.models || []))
       .catch(() => {});
   }, [client]);
+
+  useEffect(() => {
+    void onRefreshCloudAccount();
+  }, [client]);
+
+  const loadAdminCodes = async () => {
+    try {
+      const res = await client.adminListCodes();
+      setAdminCodes(res.codes || []);
+    } catch {}
+  };
+
+  useEffect(() => {
+    if (cloudAccount?.is_admin) {
+      void loadAdminCodes();
+    } else {
+      setAdminCodes([]);
+    }
+  }, [cloudAccount?.is_admin, client]);
 
   const handleSave = async () => {
     const scope = scopeTab === 'global' ? 'global' : `workspace:${workspaceRoot}`;
@@ -75,10 +200,524 @@ export const SettingsView: React.FC<Props> = ({
     setDiagExport(res.diagnostics_json);
   };
 
+  const handleRefreshQuota = async () => {
+    setRefreshingAccount(true);
+    try {
+      await onRefreshCloudAccount();
+      if (cloudAccount?.is_admin) {
+        await loadAdminCodes();
+      }
+    } finally {
+      setRefreshingAccount(false);
+    }
+  };
+
+  const handleRedeemCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = redeemCodeInput.trim();
+    if (!trimmed) return;
+    setRedeemBusy(true);
+    setRedeemMessage(null);
+    try {
+      const res = await client.redeemActivationCode(trimmed);
+      if (res.account) {
+        onCloudAccountUpdated(res.account);
+      } else {
+        await onRefreshCloudAccount();
+      }
+      setRedeemCodeInput('');
+      setRedeemMessage({
+        ok: true,
+        text: `Plan activated: ${res.account?.plan_name || 'Updated'}!`,
+      });
+    } catch (err: any) {
+      setRedeemMessage({
+        ok: false,
+        text: err?.message || 'Could not redeem activation code.',
+      });
+    } finally {
+      setRedeemBusy(false);
+    }
+  };
+
+  const handleAdminGrantPlan = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const email = grantEmail.trim();
+    if (!email) return;
+    setGrantBusy(true);
+    setGrantStatus(null);
+    try {
+      const daysNum = Math.min(3650, Math.max(1, parseInt(grantDays || '30', 10) || 30));
+      const res = await client.adminGrantPlan({
+        email,
+        plan_code: grantPlan,
+        duration_days: daysNum,
+      });
+      setGrantStatus({
+        ok: true,
+        text: `Assigned ${res.plan_code.toUpperCase()} to ${res.email} (${res.status}).`,
+      });
+      await onRefreshCloudAccount();
+    } catch (err: any) {
+      setGrantStatus({
+        ok: false,
+        text: err?.message || 'Failed to grant plan.',
+      });
+    } finally {
+      setGrantBusy(false);
+    }
+  };
+
+  const handleAdminGenerateCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCodeBusy(true);
+    setCodeError('');
+    setCopiedCode(false);
+    try {
+      const daysNum = Math.min(3650, Math.max(1, parseInt(codeDays || '30', 10) || 30));
+      const res = await client.adminGenerateCode({
+        plan_code: codePlan,
+        duration_days: daysNum,
+        target_email: codeTargetEmail.trim() || undefined,
+      });
+      setGeneratedCode(res.code);
+      await loadAdminCodes();
+    } catch (err: any) {
+      setCodeError(err?.message || 'Failed to generate activation code.');
+    } finally {
+      setCodeBusy(false);
+    }
+  };
+
+  const handleCopyGeneratedCode = () => {
+    if (!generatedCode) return;
+    navigator.clipboard?.writeText(generatedCode).catch(() => {});
+    setCopiedCode(true);
+    window.setTimeout(() => setCopiedCode(false), 1800);
+  };
+
+  const plansList = cloudAccount?.plans && cloudAccount.plans.length > 0 ? cloudAccount.plans : FALLBACK_PLANS;
+  const isAccountSignedIn = cloudAccount ? Boolean(cloudAccount.signed_in) : Boolean(googleAuthStatus?.signed_in);
+  const displayEmail = cloudAccount?.email || googleAuthStatus?.user?.email || '';
+  const displayName = cloudAccount?.display_name || cloudAccount?.name || googleAuthStatus?.user?.name || '';
+  const dailyLimit = cloudAccount?.daily_token_limit ?? 5_000_000;
+  const tokensUsedToday = cloudAccount?.tokens_used_today ?? 0;
+  const percentUsed =
+    cloudAccount?.percent_used !== undefined &&
+    cloudAccount?.percent_used !== null &&
+    Number.isFinite(Number(cloudAccount.percent_used))
+      ? Number(cloudAccount.percent_used)
+      : dailyLimit > 0
+        ? (tokensUsedToday / dailyLimit) * 100
+        : 0;
+  const clampedPercent = Math.min(100, Math.max(0, percentUsed));
+
   return (
     <div className="view-scroll">
       <div className="view-container">
         <h2 style={{ margin: 0 }}>Settings &amp; Privacy</h2>
+
+        {/* Account & Quota Card */}
+        <div className="panel-card" data-testid="settings-quota-card" style={{ display: 'grid', gap: 12 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <UserCheck size={16} color="var(--text-muted)" />
+              <strong>Account &amp; Daily Quota</strong>
+              {isAccountSignedIn && (
+                <>
+                  <span className="badge blue" data-testid="cloud-plan-badge">
+                    {cloudAccount?.plan_name || 'Basic'}
+                  </span>
+                  {cloudAccount?.is_unlimited && (
+                    <span className="badge ok" data-testid="cloud-unlimited-badge">
+                      <Crown size={11} /> Unlimited (Admin)
+                    </span>
+                  )}
+                </>
+              )}
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="pill-btn"
+                data-testid="cloud-account-refresh-btn"
+                disabled={refreshingAccount}
+                onClick={() => void handleRefreshQuota()}
+              >
+                <RefreshCw size={13} className={refreshingAccount ? 'studio-spin' : ''} /> Refresh
+              </button>
+              <button
+                type="button"
+                className="pill-btn primary"
+                data-testid="settings-google-auth-btn"
+                onClick={onOpenGoogleAuth}
+              >
+                {isAccountSignedIn ? 'Manage Account' : 'Sign in with Google'}
+              </button>
+            </div>
+          </div>
+
+          {!isAccountSignedIn ? (
+            <div className="quota-signed-out-box" data-testid="quota-signed-out-prompt">
+              <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>
+                Sign in with Google to track your daily Gemini 4 token quota, redeem activation codes, and unlock higher UZS plans.
+              </div>
+            </div>
+          ) : (
+            <div style={{ display: 'grid', gap: 10 }}>
+              <div style={{ fontSize: 12.5, color: 'var(--text-muted)', display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+                <span>
+                  Connected: <strong style={{ color: 'var(--text)' }}>{displayEmail}</strong>
+                  {displayName ? ` (${displayName})` : ''}
+                </span>
+                {cloudAccount?.plan_expires_at && (
+                  <span className="badge">
+                    Expires: {new Date(cloudAccount.plan_expires_at).toLocaleDateString()}
+                  </span>
+                )}
+              </div>
+
+              {cloudAccount?.is_unlimited ? (
+                <div className="quota-meter-block">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12.5 }}>
+                    <span className="num-tabular">
+                      {tokensUsedToday.toLocaleString()} tokens used today &middot; Unlimited quota active
+                    </span>
+                    <span className="badge ok">Unlimited (Admin)</span>
+                  </div>
+                </div>
+              ) : (
+                <div className="quota-meter-block">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, fontSize: 12.5, flexWrap: 'wrap' }}>
+                    <span className="num-tabular" data-testid="quota-usage-numbers">
+                      {tokensUsedToday.toLocaleString()} / {dailyLimit.toLocaleString()} tokens today
+                    </span>
+                    <strong
+                      className="num-tabular"
+                      data-testid="quota-percent-text"
+                      style={{
+                        color:
+                          clampedPercent >= 95
+                            ? 'var(--danger)'
+                            : clampedPercent >= 75
+                              ? 'var(--warn)'
+                              : 'var(--accent-blue)',
+                      }}
+                    >
+                      {percentUsed.toFixed(1)}%
+                    </strong>
+                  </div>
+                  <div
+                    className="quota-progress-track"
+                    role="progressbar"
+                    aria-label="Daily token quota usage"
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={Math.round(clampedPercent * 10) / 10}
+                    data-testid="quota-progress-bar"
+                  >
+                    <div
+                      className={`quota-progress-fill ${
+                        clampedPercent >= 95 ? 'danger' : clampedPercent >= 75 ? 'warn' : ''
+                      }`}
+                      style={{ width: `${clampedPercent}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {cloudAccount?.cloud_error && (
+                <div style={{ fontSize: 12, color: 'var(--warn)' }}>
+                  Cloud sync notice: {cloudAccount.cloud_error}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Upgrade Plan Card */}
+        <div className="panel-card" data-testid="settings-upgrade-plans-card" style={{ display: 'grid', gap: 14 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <Sparkles size={16} color="var(--accent-blue)" />
+              <strong>Upgrade Plan (UZS Tiers)</strong>
+            </div>
+            <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+              Enter an activation code below to upgrade immediately
+            </span>
+          </div>
+
+          <div className="plans-grid">
+            {plansList.map((tier) => {
+              const isCurrent = isAccountSignedIn && cloudAccount?.plan_code === tier.code;
+              const limitLabel = `${formatTokensCompact(tier.daily_token_limit)} tokens/kun`;
+              const cleanMult = formatTierMultiplier(tier.multiplier_label);
+              return (
+                <div
+                  key={tier.code}
+                  className={`plan-tier-card ${isCurrent ? 'active' : ''}`}
+                  data-testid={`plan-tier-${tier.code}`}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                    <strong style={{ fontSize: 14 }}>{tier.name}</strong>
+                    {isCurrent && <span className="badge ok">Active</span>}
+                  </div>
+                  <div style={{ fontSize: 16, fontWeight: 600, color: 'var(--text)', marginTop: 2 }}>
+                    {tier.price_label}
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                    {limitLabel}
+                    {cleanMult ? ` · ${cleanMult}` : ''}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          <form
+            data-testid="redeem-code-form"
+            onSubmit={handleRedeemCode}
+            style={{
+              display: 'flex',
+              gap: 8,
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              paddingTop: 6,
+              borderTop: '1px solid var(--border)',
+            }}
+          >
+            <KeyRound size={15} color="var(--text-muted)" style={{ flexShrink: 0 }} />
+            <input
+              className="studio-input"
+              style={{ flex: 1, minWidth: 210 }}
+              data-testid="redeem-code-input"
+              placeholder="Paste 1-time activation code (e.g. GB-PRO-XXXX)..."
+              value={redeemCodeInput}
+              onChange={(e) => setRedeemCodeInput(e.target.value)}
+            />
+            <button
+              type="submit"
+              className="pill-btn primary"
+              data-testid="redeem-code-btn"
+              disabled={redeemBusy || !redeemCodeInput.trim()}
+            >
+              {redeemBusy ? 'Redeeming...' : 'Redeem Code'}
+            </button>
+          </form>
+
+          {redeemMessage && (
+            <div
+              data-testid="redeem-code-status"
+              style={{ fontSize: 12.5, color: redeemMessage.ok ? 'var(--ok)' : 'var(--danger)' }}
+            >
+              {redeemMessage.text}
+            </div>
+          )}
+        </div>
+
+        {/* Admin Plan Manager Card (visible ONLY for is_admin === true) */}
+        {cloudAccount?.is_admin === true && (
+          <div className="panel-card" data-testid="admin-plan-manager-card" style={{ display: 'grid', gap: 16 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <Crown size={16} color="var(--warn)" />
+                <strong>Admin Plan Manager</strong>
+              </div>
+              <span className="badge warn">Admin Console</span>
+            </div>
+
+            {/* Direct Assign by Gmail */}
+            <form
+              onSubmit={handleAdminGrantPlan}
+              style={{
+                display: 'grid',
+                gap: 8,
+                padding: 12,
+                borderRadius: 12,
+                background: 'var(--chrome)',
+                border: '1px solid var(--border)',
+              }}
+            >
+              <strong style={{ fontSize: 12.5 }}>Direct Assign Plan by Gmail</strong>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                <input
+                  type="email"
+                  required
+                  className="studio-input"
+                  style={{ flex: 1, minWidth: 200 }}
+                  data-testid="admin-grant-email-input"
+                  placeholder="user@gmail.com"
+                  value={grantEmail}
+                  onChange={(e) => setGrantEmail(e.target.value)}
+                />
+                <StudioSelect
+                  ariaLabel="Admin Grant Plan"
+                  testId="admin-grant-plan-select"
+                  value={grantPlan}
+                  onChange={setGrantPlan}
+                  options={[
+                    { value: 'basic', label: 'Basic (Tekin)' },
+                    { value: 'pro', label: 'Pro (20k UZS)' },
+                    { value: 'max', label: 'Max (100k UZS)' },
+                    { value: 'ultra', label: 'Ultra (200k UZS)' },
+                  ]}
+                />
+                <input
+                  type="number"
+                  min={1}
+                  max={3650}
+                  className="studio-input"
+                  style={{ width: 88 }}
+                  data-testid="admin-grant-days-input"
+                  aria-label="Duration days"
+                  value={grantDays}
+                  onChange={(e) => setGrantDays(e.target.value)}
+                />
+                <button
+                  type="submit"
+                  className="pill-btn primary"
+                  data-testid="admin-grant-plan-btn"
+                  disabled={grantBusy || !grantEmail.trim()}
+                >
+                  {grantBusy ? 'Assigning...' : 'Assign Plan'}
+                </button>
+              </div>
+              {grantStatus && (
+                <div
+                  data-testid="admin-grant-status"
+                  style={{ fontSize: 12, color: grantStatus.ok ? 'var(--ok)' : 'var(--danger)' }}
+                >
+                  {grantStatus.text}
+                </div>
+              )}
+            </form>
+
+            {/* Generate 1-Time Activation Code */}
+            <form
+              onSubmit={handleAdminGenerateCode}
+              style={{
+                display: 'grid',
+                gap: 8,
+                padding: 12,
+                borderRadius: 12,
+                background: 'var(--chrome)',
+                border: '1px solid var(--border)',
+              }}
+            >
+              <strong style={{ fontSize: 12.5 }}>Generate 1-Time Activation Code</strong>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                <StudioSelect
+                  ariaLabel="Admin Code Plan"
+                  testId="admin-code-plan-select"
+                  value={codePlan}
+                  onChange={setCodePlan}
+                  options={[
+                    { value: 'pro', label: 'Pro (20k UZS)' },
+                    { value: 'max', label: 'Max (100k UZS)' },
+                    { value: 'ultra', label: 'Ultra (200k UZS)' },
+                  ]}
+                />
+                <input
+                  type="email"
+                  className="studio-input"
+                  style={{ flex: 1, minWidth: 190 }}
+                  data-testid="admin-code-target-email-input"
+                  placeholder="Optional Gmail lock (leave blank for any user)"
+                  value={codeTargetEmail}
+                  onChange={(e) => setCodeTargetEmail(e.target.value)}
+                />
+                <input
+                  type="number"
+                  min={1}
+                  max={3650}
+                  className="studio-input"
+                  style={{ width: 88 }}
+                  data-testid="admin-code-days-input"
+                  aria-label="Code validity days"
+                  value={codeDays}
+                  onChange={(e) => setCodeDays(e.target.value)}
+                />
+                <button
+                  type="submit"
+                  className="pill-btn primary"
+                  data-testid="admin-generate-code-btn"
+                  disabled={codeBusy}
+                >
+                  {codeBusy ? 'Generating...' : 'Generate 1-Time Code'}
+                </button>
+              </div>
+
+              {generatedCode && (
+                <div
+                  data-testid="admin-generated-code-box"
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                    padding: '8px 10px',
+                    borderRadius: 9,
+                    background: 'var(--surface-elevated)',
+                    border: '1px solid var(--border-strong)',
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <code data-testid="admin-generated-code" style={{ fontSize: 13, fontWeight: 600 }}>
+                    {generatedCode}
+                  </code>
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    data-testid="admin-copy-code-btn"
+                    onClick={handleCopyGeneratedCode}
+                  >
+                    {copiedCode ? (
+                      <>
+                        <Check size={12} /> Copied
+                      </>
+                    ) : (
+                      <>
+                        <Copy size={12} /> Copy
+                      </>
+                    )}
+                  </button>
+                </div>
+              )}
+
+              {codeError && (
+                <div style={{ fontSize: 12, color: 'var(--danger)' }}>{codeError}</div>
+              )}
+            </form>
+
+            {/* Recent Generated Codes List */}
+            <div style={{ display: 'grid', gap: 6 }}>
+              <strong style={{ fontSize: 12.5 }}>Recent Activation Codes ({adminCodes.length})</strong>
+              {adminCodes.length === 0 ? (
+                <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>No activation codes generated yet.</div>
+              ) : (
+                <div className="admin-codes-list" data-testid="admin-codes-list">
+                  {adminCodes.map((c) => (
+                    <div key={c.id} className="admin-code-row" data-testid={`admin-code-row-${c.id}`}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
+                        <code>{c.code_preview}</code>
+                        <span className="badge">{c.plan_code.toUpperCase()}</span>
+                        <span className="badge">{c.duration_days}d</span>
+                        {c.target_email && (
+                          <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                            Lock: {c.target_email}
+                          </span>
+                        )}
+                      </div>
+                      <span className={`badge ${c.redeemed_by_email ? 'warn' : 'ok'}`}>
+                        {c.redeemed_by_email ? `Redeemed by ${c.redeemed_by_email}` : 'Unused'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
 
         <div className="panel-card" style={{ display: 'grid', gap: 10 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
@@ -172,28 +811,6 @@ export const SettingsView: React.FC<Props> = ({
           </div>
         </div>
 
-        <div className="panel-card" style={{ display: 'grid', gap: 10 }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <UserCheck size={16} color="var(--text-muted)" />
-              <strong>Google Account</strong>
-            </div>
-            <button
-              type="button"
-              className="pill-btn primary"
-              data-testid="settings-google-auth-btn"
-              onClick={onOpenGoogleAuth}
-            >
-              {googleAuthStatus?.signed_in ? 'Manage Account' : 'Sign in with Google'}
-            </button>
-          </div>
-          <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
-            {googleAuthStatus?.signed_in && googleAuthStatus.user
-              ? `Connected: ${googleAuthStatus.user.name} (${googleAuthStatus.user.email})`
-              : 'Built-in Google OAuth is ready. Connect your account with one click.'}
-          </div>
-        </div>
-
         <div className="panel-card" style={{ display: 'grid', gap: 8 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <ShieldCheck size={16} color="var(--text-muted)" />
@@ -216,12 +833,12 @@ export const SettingsView: React.FC<Props> = ({
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <Volume2 size={16} color="var(--text-muted)" />
-              <strong>Voice Mode (OpenRouter Free Speech &amp; STT)</strong>
+              <strong>Voice Mode (OpenRouter Speech &amp; STT)</strong>
             </div>
-            <span className="badge ok">Free $0/M</span>
+            <span className="badge ok">OpenRouter Voice</span>
           </div>
           <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
-            Speak with Push-to-Talk microphone and listen to natural bot replies using free OpenRouter voice models.
+            Speak with Push-to-Talk microphone and click Listen on any assistant message to synthesize natural speech via OpenRouter.
           </div>
 
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10 }}>
@@ -232,7 +849,7 @@ export const SettingsView: React.FC<Props> = ({
                 value={voiceModel}
                 onChange={(nextModel) => {
                   const found = voiceModels.find((m) => m.id === nextModel);
-                  onChangeVoice?.(nextModel, found?.default_voice || 'default', voiceAutoSpeak);
+                  onChangeVoice?.(nextModel, found?.default_voice || 'default');
                 }}
                 options={
                   voiceModels.length > 0
@@ -250,7 +867,7 @@ export const SettingsView: React.FC<Props> = ({
               <StudioSelect
                 ariaLabel="Speaker Voice"
                 value={voiceName}
-                onChange={(nextVoice) => onChangeVoice?.(voiceModel, nextVoice, voiceAutoSpeak)}
+                onChange={(nextVoice) => onChangeVoice?.(voiceModel, nextVoice)}
                 options={(
                   voiceModels.find((m) => m.id === voiceModel)?.voices || [
                     'nadine',
@@ -267,19 +884,6 @@ export const SettingsView: React.FC<Props> = ({
                 ).map((v) => ({ value: v, label: v }))}
               />
             </label>
-          </div>
-
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-            <span style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
-              Automatically speak completed assistant messages
-            </span>
-            <button
-              type="button"
-              className={`pill-btn ${voiceAutoSpeak ? 'primary' : ''}`}
-              onClick={() => onChangeVoice?.(voiceModel, voiceName, !voiceAutoSpeak)}
-            >
-              {voiceAutoSpeak ? 'Auto-Speak On' : 'Auto-Speak Off'}
-            </button>
           </div>
         </div>
 

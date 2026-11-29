@@ -1,6 +1,5 @@
 export interface RecordedVoiceClip {
   wavBase64: string;
-  interimText: string;
   durationMs: number;
 }
 
@@ -69,9 +68,7 @@ function encodeWavBase64(pcm16: Int16Array, sampleRate = 16000): string {
   return btoa(binary);
 }
 
-export async function startVoiceCapture(
-  onInterimText?: (text: string) => void
-): Promise<ActiveVoiceCapture> {
+export async function startVoiceCapture(): Promise<ActiveVoiceCapture> {
   if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
     throw new Error('Microphone capture is unavailable in this environment');
   }
@@ -91,33 +88,8 @@ export async function startVoiceCapture(
   source.connect(processor);
   processor.connect(ctx.destination);
 
-  let interimText = '';
-  let recognition: any = null;
-  const SpeechRec = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
-  if (SpeechRec) {
-    try {
-      recognition = new SpeechRec();
-      recognition.continuous = true;
-      recognition.interimResults = true;
-      recognition.onresult = (event: any) => {
-        let transcript = '';
-        for (let i = 0; i < event.results.length; i++) {
-          transcript += event.results[i][0]?.transcript || '';
-        }
-        interimText = transcript.trim();
-        onInterimText?.(interimText);
-      };
-      recognition.start();
-    } catch {
-      recognition = null;
-    }
-  }
-
   return {
     stop: async () => {
-      try {
-        recognition?.stop?.();
-      } catch {}
       try {
         processor.disconnect();
         source.disconnect();
@@ -139,7 +111,6 @@ export async function startVoiceCapture(
       const wavBase64 = encodeWavBase64(pcm16, 16000);
       return {
         wavBase64,
-        interimText,
         durationMs: Math.max(0, Date.now() - startedAt),
       };
     },
@@ -156,41 +127,32 @@ export function stopActiveAudio(): void {
     } catch {}
     activeAudioEl = null;
   }
-  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-    try {
-      window.speechSynthesis.cancel();
-    } catch {}
-  }
 }
 
 export async function playVoiceDataUrl(
   dataUrl: string,
-  fallbackText?: string,
   onEnded?: () => void
 ): Promise<void> {
   stopActiveAudio();
-  if (dataUrl) {
-    const audio = new Audio(dataUrl);
-    activeAudioEl = audio;
-    audio.onended = () => {
-      if (activeAudioEl === audio) activeAudioEl = null;
-      onEnded?.();
-    };
-    audio.onerror = () => {
-      if (activeAudioEl === audio) activeAudioEl = null;
-      onEnded?.();
-    };
-    try {
-      await audio.play();
-      return;
-    } catch {}
-  }
-  if (fallbackText && typeof window !== 'undefined' && 'speechSynthesis' in window) {
-    const utt = new SpeechSynthesisUtterance(fallbackText);
-    utt.onend = () => onEnded?.();
-    utt.onerror = () => onEnded?.();
-    window.speechSynthesis.speak(utt);
-  } else {
+  if (!dataUrl || !dataUrl.startsWith('data:audio/')) {
     onEnded?.();
+    throw new Error('OpenRouter voice synthesis did not return playable audio.');
+  }
+  const audio = new Audio(dataUrl);
+  activeAudioEl = audio;
+  audio.onended = () => {
+    if (activeAudioEl === audio) activeAudioEl = null;
+    onEnded?.();
+  };
+  audio.onerror = () => {
+    if (activeAudioEl === audio) activeAudioEl = null;
+    onEnded?.();
+  };
+  try {
+    await audio.play();
+  } catch (err: any) {
+    if (activeAudioEl === audio) activeAudioEl = null;
+    onEnded?.();
+    throw new Error(err?.message || 'Failed to play OpenRouter audio stream.');
   }
 }

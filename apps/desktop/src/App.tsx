@@ -2,11 +2,9 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   ArchiveRestore,
-  ArrowDown,
   ArrowUp,
   Bot,
   CalendarClock,
-  Check,
   ChevronDown,
   Code2,
   Cpu,
@@ -23,7 +21,6 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Paperclip,
-  Pencil,
   Plus,
   Puzzle,
   Settings,
@@ -38,6 +35,7 @@ import {
 } from 'lucide-react';
 import {
   detectRuntimeConnection,
+  formatModelDisplayName,
   getPetWindowVisible,
   isTauriEnvironment,
   RuntimeApiClient,
@@ -46,6 +44,7 @@ import {
   type BotComputerState,
   type BotProfile,
   type ChatMessage,
+  type CloudAccountInfo,
   type ContextBreakdown,
   type ExecutionMode,
   type FolderTreeNode,
@@ -63,7 +62,8 @@ import {
   type ActiveVoiceCapture,
 } from './lib/voiceRecorder';
 import { BotDesktopPanel } from './components/BotDesktopPanel';
-import { renderSafeMarkdown } from './lib/markdown';
+import { ChatMinimapRail } from './components/ChatMinimapRail';
+import { renderSafeMarkdown, splitBotMentions } from './lib/markdown';
 import { ApprovalCard } from './components/ApprovalCard';
 import { FolderTreeViewer } from './components/FolderTreeViewer';
 import { ActivityVisualizer } from './components/ActivityVisualizer';
@@ -96,6 +96,8 @@ interface DraftAttachment {
   mime_type: string;
 }
 
+const EMPTY_ATTACHMENTS: DraftAttachment[] = [];
+
 const SLASH_COMMANDS = [
   { cmd: '/plan', title: 'Plan Mode', desc: 'Switch to Plan Only (no edits, structured step plan)' },
   { cmd: '/goal', title: 'Goal Mode', desc: 'Autonomous multi-step goal loop with live checklist & verification' },
@@ -127,6 +129,7 @@ export function App() {
   const [bots, setBots] = useState<BotProfile[]>([]);
   const [avatarMap, setAvatarMap] = useState<Record<string, BotAvatarConfig>>({});
   const [googleAuthStatus, setGoogleAuthStatus] = useState<GoogleAuthStatus | null>(null);
+  const [cloudAccount, setCloudAccount] = useState<CloudAccountInfo | null>(null);
   const [showGoogleAuthModal, setShowGoogleAuthModal] = useState(false);
   const [sidebarAvatarFailed, setSidebarAvatarFailed] = useState(false);
 
@@ -134,7 +137,7 @@ export function App() {
   const [activeConvId, setActiveConvId] = useState<string>('conv_default');
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [draftByConv, setDraftByConv] = useState<Record<string, string>>({});
-  const [attachments, setAttachments] = useState<DraftAttachment[]>([]);
+  const [attachmentsByConv, setAttachmentsByConv] = useState<Record<string, DraftAttachment[]>>({});
 
   const [workspaceRoot, setWorkspaceRoot] = useState<string | null>(null);
   const [recentWorkspaces, setRecentWorkspaces] = useState<{ id?: string; name?: string; root_path: string }[]>([]);
@@ -183,39 +186,100 @@ export function App() {
   const [computerMode, setComputerMode] = useState(false);
   const [activeLoadedSkills, setActiveLoadedSkills] = useState<string[]>([]);
   const [activeLoadedSkillsBytes, setActiveLoadedSkillsBytes] = useState(0);
-  const [renamingBotId, setRenamingBotId] = useState<string | null>(null);
-  const [renameBotDraft, setRenameBotDraft] = useState('');
   const [installedSkills, setInstalledSkills] = useState<
     { id: string; name: string; description: string; source_scope: string; active_winner: boolean }[]
   >([]);
-  const [installedMcpServers, setInstalledMcpServers] = useState<any[]>([]);
-  const [showSkillsPopover, setShowSkillsPopover] = useState(false);
   const [paletteIndex, setPaletteIndex] = useState(0);
-  const skillsPopoverRef = useRef<HTMLDivElement | null>(null);
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
   const newChatInFlightRef = useRef(false);
 
   const [voiceModel, setVoiceModel] = useState('heygen/heygen-voice-1-turbo');
   const [voiceName, setVoiceName] = useState('nadine');
-  const [voiceAutoSpeak, setVoiceAutoSpeak] = useState(false);
   const [isRecordingVoice, setIsRecordingVoice] = useState(false);
   const [voiceBusy, setVoiceBusy] = useState(false);
   const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
+  const [speakingError, setSpeakingError] = useState<{ msgId: string; error: string } | null>(null);
 
   const unsubSseRef = useRef<(() => void) | null>(null);
   const clientRef = useRef<RuntimeApiClient | null>(null);
+  const activeConvIdRef = useRef<string>('conv_default');
+  const convSelectionSeqRef = useRef<number>(0);
+  const speakReqIdRef = useRef<number>(0);
+  const conversationsRef = useRef<any[]>([]);
+  const selectConversationRef = useRef<(conv: any) => Promise<void>>(async () => {});
+  const unpersistedConvsRef = useRef<Map<string, any>>(new Map());
+  const pendingSendConvIdsRef = useRef<Set<string>>(new Set());
+  const inFlightCreateRunRef = useRef<Record<string, Promise<void>>>({});
+  const [sendingConvIdState, setSendingConvIdState] = useState<string | null>(null);
   const happyTimerRef = useRef<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const messagesScrollRef = useRef<HTMLDivElement | null>(null);
   const activeCaptureRef = useRef<ActiveVoiceCapture | null>(null);
-  const voiceAutoSpeakRef = useRef(false);
   const voiceModelRef = useRef('heygen/heygen-voice-1-turbo');
   const voiceNameRef = useRef('nadine');
 
+  useEffect(() => {
+    activeConvIdRef.current = activeConvId;
+  }, [activeConvId]);
+
+  useEffect(() => {
+    conversationsRef.current = conversations;
+  }, [conversations]);
+
+  const attachments = useMemo(
+    () => attachmentsByConv[activeConvId] ?? EMPTY_ATTACHMENTS,
+    [attachmentsByConv, activeConvId],
+  );
+  const setCurrentAttachments = (
+    updater: DraftAttachment[] | ((prev: DraftAttachment[]) => DraftAttachment[]),
+    convIdOverride?: string,
+  ) => {
+    const targetId = convIdOverride || activeConvIdRef.current;
+    setAttachmentsByConv((prev) => {
+      const current = prev[targetId] ?? [];
+      const next = typeof updater === 'function' ? updater(current) : updater;
+      return { ...prev, [targetId]: next };
+    });
+  };
+
   const currentDraft = draftByConv[activeConvId] ?? '';
-  const setCurrentDraft = (val: string) =>
-    setDraftByConv((prev) => ({ ...prev, [activeConvId]: val }));
+  const setCurrentDraft = (val: string) => {
+    const cid = activeConvIdRef.current;
+    setDraftByConv((prev) => ({ ...prev, [cid]: val }));
+  };
+
+  const refreshConversations = async (apiClient = clientRef.current) => {
+    if (!apiClient) return;
+    try {
+      const convRes = await apiClient.listConversations();
+      const serverList = Array.isArray(convRes.conversations) ? convRes.conversations : [];
+      const serverIds = new Set(serverList.map((c: any) => c.id));
+      const extras: any[] = [];
+      unpersistedConvsRef.current.forEach((optConv, cid) => {
+        if (!serverIds.has(cid)) {
+          extras.push(optConv);
+        } else {
+          unpersistedConvsRef.current.delete(cid);
+        }
+      });
+      setConversations([...extras, ...serverList]);
+    } catch {}
+  };
+
+  const refreshCloudAccount = async (apiClient = clientRef.current) => {
+    if (!apiClient) return;
+    const [accRes, authRes] = await Promise.allSettled([
+      apiClient.getCloudAccount(),
+      apiClient.req<{ auth: GoogleAuthStatus }>('/api/auth/google/status'),
+    ]);
+    if (accRes.status === 'fulfilled' && accRes.value) {
+      setCloudAccount(accRes.value);
+    }
+    if (authRes.status === 'fulfilled' && authRes.value?.auth) {
+      setGoogleAuthStatus(authRes.value.auth);
+    }
+  };
 
   const refreshWorkspaceTree = async (apiClient: RuntimeApiClient, wsRoot: string) => {
     try {
@@ -243,7 +307,7 @@ export function App() {
   };
 
   const loadInitialData = async (api: RuntimeApiClient) => {
-    const [provRes, modRes, botRes, convRes, setRes, authRes, wsRes, compRes, skRes, mcpRes] = await Promise.all([
+    const [provRes, modRes, botRes, convRes, setRes, authRes, wsRes, compRes, skRes, cloudRes] = await Promise.all([
       api.req<{ providers: ProviderConfig[] }>('/api/providers'),
       api.req<{ models: ModelMetadata[] }>('/api/models'),
       api.req<{ bots: BotProfile[] }>('/api/bots'),
@@ -253,7 +317,7 @@ export function App() {
       api.req<{ workspaces: { id?: string; name?: string; root_path: string }[] }>('/api/workspaces').catch(() => ({ workspaces: [] })),
       api.getComputerState().catch(() => ({ state: null })),
       api.req<{ skills: any[] }>('/api/skills').catch(() => ({ skills: [] })),
-      api.req<{ servers: any[] }>('/api/mcp/servers').catch(() => ({ servers: [] })),
+      api.getCloudAccount().catch(() => null),
     ]);
 
     setProviders(provRes.providers);
@@ -262,7 +326,9 @@ export function App() {
     setConversations(convRes.conversations);
     setRecentWorkspaces(wsRes.workspaces || []);
     setInstalledSkills((skRes.skills || []).filter((s) => s.active_winner));
-    setInstalledMcpServers(mcpRes.servers || []);
+    if (cloudRes) {
+      setCloudAccount(cloudRes);
+    }
     if (compRes?.state) {
       setBotComputerState(compRes.state);
       if (compRes.state.active) {
@@ -300,25 +366,27 @@ export function App() {
     const rm = setRes.settings?.reduced_motion?.value === 'true';
     const vm = setRes.settings?.voice_model?.value || 'heygen/heygen-voice-1-turbo';
     const vn = setRes.settings?.voice_name?.value || 'nadine';
-    const vas = setRes.settings?.voice_auto_speak?.value === 'true';
     setGlobalSystemPrompt(gSys);
     setFontMode(fm);
     setFontSize(fs);
     setReducedMotion(rm);
     setVoiceModel(vm);
     setVoiceName(vn);
-    setVoiceAutoSpeak(vas);
     voiceModelRef.current = vm;
     voiceNameRef.current = vn;
-    voiceAutoSpeakRef.current = vas;
 
-    const studioDefault =
-      modRes.models.find((m) => m.provider_id === 'gemini_studio' && m.id === 'gemini-4-ultra') ||
-      modRes.models.find((m) => m.provider_id === 'gemini_studio') ||
-      modRes.models[0];
-    if (studioDefault) {
-      setSelectedProviderId(studioDefault.provider_id);
-      setSelectedModelId(studioDefault.id);
+    const currentStillExists = modRes.models.some(
+      (m) => m.provider_id === selectedProviderId && m.id === selectedModelId,
+    );
+    if (!currentStillExists) {
+      const studioDefault =
+        modRes.models.find((m) => m.provider_id === 'gemini_studio' && m.id === 'gemini-4-ultra') ||
+        modRes.models.find((m) => m.provider_id === 'gemini_studio') ||
+        modRes.models[0];
+      if (studioDefault) {
+        setSelectedProviderId(studioDefault.provider_id);
+        setSelectedModelId(studioDefault.id);
+      }
     }
 
     const isGoogleSignedIn = Boolean(authRes?.auth?.signed_in);
@@ -332,27 +400,19 @@ export function App() {
   }, [googleAuthStatus?.user?.picture]);
 
   useEffect(() => {
-    if (!client || view !== 'chat') return;
-    const q = workspaceRoot ? `?workspace_root=${encodeURIComponent(workspaceRoot)}` : '';
-    Promise.all([
-      client.req<{ skills: any[] }>(`/api/skills${q}`).catch(() => ({ skills: [] })),
-      client.req<{ servers: any[] }>('/api/mcp/servers').catch(() => ({ servers: [] })),
-    ]).then(([skRes, mcpRes]) => {
-      setInstalledSkills((skRes.skills || []).filter((s) => s.active_winner));
-      setInstalledMcpServers(mcpRes.servers || []);
-    });
+    if (!client) return;
+    if (view === 'chat') {
+      const q = workspaceRoot ? `?workspace_root=${encodeURIComponent(workspaceRoot)}` : '';
+      client
+        .req<{ skills: any[] }>(`/api/skills${q}`)
+        .then((skRes) => {
+          setInstalledSkills((skRes.skills || []).filter((s) => s.active_winner));
+        })
+        .catch(() => {});
+    } else if (view === 'settings') {
+      void refreshCloudAccount(client);
+    }
   }, [client, view, workspaceRoot]);
-
-  useEffect(() => {
-    if (!showSkillsPopover) return;
-    const onDown = (e: MouseEvent) => {
-      if (skillsPopoverRef.current && !skillsPopoverRef.current.contains(e.target as Node)) {
-        setShowSkillsPopover(false);
-      }
-    };
-    window.addEventListener('mousedown', onDown);
-    return () => window.removeEventListener('mousedown', onDown);
-  }, [showSkillsPopover]);
 
   useEffect(() => {
     if (!showModelPopover) return;
@@ -380,18 +440,21 @@ export function App() {
     if (isTauriEnvironment()) {
       import('@tauri-apps/api/event')
         .then(({ listen }) =>
-          listen<string | null>('pet-open-conversation', async (ev) => {
+          listen<string | { conversation_id?: string | null } | null>('pet-open-conversation', async (ev) => {
             setView('chat');
-            const convId = ev.payload;
+            const raw = ev.payload;
+            const convId = typeof raw === 'string' ? raw : raw?.conversation_id ?? null;
             if (!convId) return;
-            setActiveConvId(convId);
+            let targetConv = conversationsRef.current.find((c) => c.id === convId);
             const api = clientRef.current;
-            if (api) {
+            if (!targetConv && api) {
               try {
-                const r = await api.req<{ messages: ChatMessage[] }>(`/api/conversations/${convId}/messages`);
-                setMessages(r.messages);
+                const convRes = await api.listConversations();
+                const list = Array.isArray(convRes.conversations) ? convRes.conversations : [];
+                targetConv = list.find((c: any) => c.id === convId);
               } catch {}
             }
+            await selectConversationRef.current(targetConv || { id: convId });
           })
         )
         .then((fn) => {
@@ -403,6 +466,10 @@ export function App() {
       unsubSseRef.current?.();
       unlistenPet?.();
       stopActiveAudio();
+      if (activeCaptureRef.current) {
+        void activeCaptureRef.current.stop().catch(() => {});
+        activeCaptureRef.current = null;
+      }
       if (happyTimerRef.current) window.clearTimeout(happyTimerRef.current);
     };
   }, []);
@@ -556,21 +623,25 @@ export function App() {
   };
 
   const processAttachedFiles = (files: FileList | File[]) => {
+    const targetConvId = activeConvIdRef.current;
     Array.from(files).forEach((f) => {
       const isImage =
         f.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp)$/i.test(f.name);
       const reader = new FileReader();
       reader.onload = () => {
-        setAttachments((prev) => [
-          ...prev,
-          {
-            name: f.name || `image-${Date.now()}.png`,
-            size: f.size,
-            kind: isImage ? 'image' : 'file',
-            mime_type: f.type || (isImage ? 'image/png' : 'text/plain'),
-            content: String(reader.result || ''),
-          },
-        ]);
+        setCurrentAttachments(
+          (prev) => [
+            ...prev,
+            {
+              name: f.name || `image-${Date.now()}.png`,
+              size: f.size,
+              kind: isImage ? 'image' : 'file',
+              mime_type: f.type || (isImage ? 'image/png' : 'text/plain'),
+              content: String(reader.result || ''),
+            },
+          ],
+          targetConvId,
+        );
       };
       if (isImage) {
         reader.readAsDataURL(f);
@@ -602,8 +673,282 @@ export function App() {
     }
   };
 
+  const attachRunStream = (
+    apiClient: RuntimeApiClient,
+    runId: string,
+    targetConvId: string,
+    streamMsgId: string,
+    lastSeq = 0,
+    wsRootSnapshot: string | null = workspaceRoot,
+  ) => {
+    unsubSseRef.current?.();
+    unsubSseRef.current = apiClient.subscribeRunEvents(runId, lastSeq, (ev: RunEvent) => {
+      if (activeConvIdRef.current !== targetConvId) {
+        return;
+      }
+      setRunEvents((prev) => [...prev, ev]);
+      if (!['token_delta', 'reasoning_delta'].includes(ev.kind)) {
+        setRunStatusText(ev.summary);
+      }
+
+      if (ev.kind === 'token_delta') {
+        const delta = String(ev.payload?.delta || '');
+        setMessages((prev) =>
+          prev.map((m) => (m.id === streamMsgId ? { ...m, content: m.content + delta, streaming: true } : m)),
+        );
+      } else if (ev.kind === 'reasoning_delta') {
+        const delta = String(ev.payload?.delta || '');
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === streamMsgId
+              ? { ...m, reasoning_summary: (m.reasoning_summary || '') + delta, streaming: true }
+              : m,
+          ),
+        );
+      } else if (ev.kind === 'folder_tree_artifact' && ev.payload?.tree) {
+        setWorkspaceTree(ev.payload.tree as FolderTreeNode);
+        setMessages((prev) =>
+          prev.map((m) => (m.id === streamMsgId ? { ...m, folder_tree: ev.payload.tree as any } : m)),
+        );
+      } else if (ev.kind === 'web_search_results' && Array.isArray(ev.payload?.citations)) {
+        const incoming = ev.payload.citations as SearchCitation[];
+        setMessages((prev) =>
+          prev.map((m) => {
+            if (m.id !== streamMsgId) return m;
+            const existing = m.citations || [];
+            const seen = new Set(existing.map((c) => c.canonical_url));
+            const merged = [...existing];
+            for (const cit of incoming) {
+              if (!seen.has(cit.canonical_url)) {
+                seen.add(cit.canonical_url);
+                merged.push(cit);
+              }
+            }
+            return { ...m, citations: merged };
+          }),
+        );
+      } else if (ev.kind === 'file_opened' && ev.payload?.path) {
+        const fp = String(ev.payload.path);
+        setActiveCodeFile(fp);
+        setAiHighlightRange({
+          start: Number(ev.payload.start_line || 1),
+          end: Number(ev.payload.end_line || 1),
+        });
+      } else if (ev.kind === 'file_changed' && ev.payload?.path) {
+        const fp = String(ev.payload.path);
+        setChangedFiles((prev) => ({
+          ...prev,
+          [fp]: {
+            unifiedDiff: ev.payload.unified_diff ? String(ev.payload.unified_diff) : undefined,
+            addedLines: Number(ev.payload.added_lines ?? 0),
+            removedLines: Number(ev.payload.removed_lines ?? 0),
+            content: ev.payload.content !== undefined ? String(ev.payload.content) : undefined,
+          },
+        }));
+        setActiveCodeFile(fp);
+        setCodePanelOpen(true);
+        if (wsRootSnapshot) void refreshWorkspaceTree(apiClient, wsRootSnapshot);
+      } else if (ev.kind === 'file_deleted' && ev.payload?.path) {
+        const fp = String(ev.payload.path);
+        setChangedFiles((prev) => {
+          const copy = { ...prev };
+          delete copy[fp];
+          return copy;
+        });
+        if (wsRootSnapshot) void refreshWorkspaceTree(apiClient, wsRootSnapshot);
+      } else if (ev.kind === 'plan_updated' && Array.isArray(ev.payload?.steps)) {
+        setLivePlanSteps(ev.payload.steps as PlanStepItem[]);
+      } else if (ev.kind === 'subagent_started') {
+        const tid = String(ev.payload?.task_id || ev.seq);
+        const bSlug = String(ev.payload?.bot_slug || 'worker');
+        const bName = ev.payload?.bot_name ? String(ev.payload.bot_name) : bSlug;
+        const goalStr = String(ev.payload?.delegated_goal || ev.payload?.goal || '');
+        setLiveSubagents((prev) => [
+          ...prev.filter((s) => s.task_id !== tid),
+          {
+            task_id: tid,
+            bot_id: ev.payload?.bot_id ? String(ev.payload.bot_id) : null,
+            bot_slug: bSlug,
+            bot_name: bName,
+            caller_bot_id: ev.payload?.caller_bot_id ? String(ev.payload.caller_bot_id) : null,
+            caller_bot_name: ev.payload?.caller_bot_name ? String(ev.payload.caller_bot_name) : null,
+            delegated_goal: goalStr,
+            goal: goalStr,
+            joined_notice: ev.payload?.joined_notice ? String(ev.payload.joined_notice) : `${bName} joined the conversation`,
+            status: 'running',
+          },
+        ]);
+      } else if (ev.kind === 'subagent_completed') {
+        const tid = String(ev.payload?.task_id || '');
+        const repText = ev.payload?.report ? String(ev.payload.report) : undefined;
+        const bSlug = String(ev.payload?.bot_slug || 'worker');
+        const bName = ev.payload?.bot_name ? String(ev.payload.bot_name) : undefined;
+        const goalStr = String(ev.payload?.delegated_goal || ev.payload?.goal || '');
+        const callerId = ev.payload?.caller_bot_id ? String(ev.payload.caller_bot_id) : null;
+        const callerName = ev.payload?.caller_bot_name ? String(ev.payload.caller_bot_name) : null;
+        const joinedNotice = ev.payload?.joined_notice
+          ? String(ev.payload.joined_notice)
+          : `${bName || bSlug} joined the conversation`;
+        setLiveSubagents((prev) =>
+          prev.map((s) =>
+            s.task_id === tid
+              ? {
+                  ...s,
+                  status: 'completed',
+                  bot_name: bName || s.bot_name,
+                  caller_bot_id: callerId ?? s.caller_bot_id,
+                  caller_bot_name: callerName ?? s.caller_bot_name,
+                  delegated_goal: goalStr || s.delegated_goal,
+                  goal: goalStr || s.goal,
+                  joined_notice: joinedNotice || s.joined_notice,
+                  evidence_count: Number(ev.payload?.evidence_count ?? 0),
+                  report: repText,
+                }
+              : s,
+          ),
+        );
+        const wReport: WorkerReportItem = {
+          task_id: tid,
+          bot_id: ev.payload?.bot_id ? String(ev.payload.bot_id) : null,
+          bot_slug: bSlug,
+          bot_name: bName || bSlug,
+          caller_bot_id: callerId,
+          caller_bot_name: callerName,
+          delegated_goal: goalStr,
+          goal: goalStr,
+          joined_notice: joinedNotice,
+          status: 'completed',
+          report: repText,
+          evidence_count: Number(ev.payload?.evidence_count ?? 0),
+        };
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === streamMsgId
+              ? {
+                  ...m,
+                  worker_reports: [
+                    ...(m.worker_reports || []).filter((r) => r.task_id !== tid),
+                    wReport,
+                  ],
+                }
+              : m,
+          ),
+        );
+      } else if (ev.kind === 'tool_started' || ev.kind === 'tool_completed') {
+        setPendingApproval((curr) =>
+          curr && (!ev.tool_call_id || curr.tool_call_id === ev.tool_call_id) ? null : curr,
+        );
+        setRunStatusState((curr) => (curr === 'waiting' ? 'running' : curr));
+      } else if (ev.kind === 'computer_updated') {
+        const gm = String(ev.payload?.glow_mode || '');
+        if (gm === 'blue' || gm === 'rainbow') {
+          setComputerDrawerOpen(true);
+        }
+        void apiClient.getComputerState().then((r) => setBotComputerState(r.state)).catch(() => {});
+      } else if (ev.kind === 'policy_updated') {
+        setRunStatusText(ev.summary);
+        const nextPerm = String(ev.payload?.permission_profile || '');
+        if (nextPerm === 'auto_approve' || nextPerm === 'full_access') {
+          setPendingApproval(null);
+          setRunStatusState('running');
+        }
+      } else if (ev.kind === 'skills_loaded') {
+        setRunStatusText(ev.summary);
+        const loaded = Array.isArray(ev.payload?.skills)
+          ? (ev.payload.skills as string[]).map((x) => String(x))
+          : [];
+        const skillBytes = Number(ev.payload?.skills_bytes ?? ev.payload?.bytes ?? 0);
+        if (Number.isFinite(skillBytes) && skillBytes > 0) {
+          setActiveLoadedSkillsBytes((prev) => prev + skillBytes);
+        }
+        if (loaded.length > 0) {
+          setActiveLoadedSkills((prev) => Array.from(new Set([...prev, ...loaded])));
+        }
+      } else if (ev.kind === 'approval_required') {
+        setPendingApproval(ev.payload as unknown as ApprovalRequestPayload);
+        setRunStatusState('waiting');
+      } else if (ev.kind === 'run_completed') {
+        const finalContent = String(ev.payload?.content || '');
+        const finalReason = ev.payload?.reasoning_summary ? String(ev.payload.reasoning_summary) : null;
+        const finalCitations = Array.isArray(ev.payload?.citations)
+          ? (ev.payload.citations as SearchCitation[])
+          : undefined;
+        const finalReports = Array.isArray(ev.payload?.worker_reports)
+          ? (ev.payload.worker_reports as WorkerReportItem[])
+          : undefined;
+        setPendingApproval(null);
+        setLiveSubagents([]);
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === streamMsgId
+              ? {
+                  ...m,
+                  content: finalContent || m.content,
+                  reasoning_summary: finalReason || m.reasoning_summary || null,
+                  citations: finalCitations && finalCitations.length > 0 ? finalCitations : m.citations,
+                  worker_reports: finalReports && finalReports.length > 0 ? finalReports : m.worker_reports,
+                  streaming: false,
+                }
+              : m,
+          ),
+        );
+        setRunStatusState('idle');
+        setRunStatusText('Task completed');
+        setActiveRunId(null);
+        setJustFinishedHappy(true);
+        if (happyTimerRef.current) window.clearTimeout(happyTimerRef.current);
+        happyTimerRef.current = window.setTimeout(() => setJustFinishedHappy(false), 3200);
+        unsubSseRef.current?.();
+        unsubSseRef.current = null;
+        void apiClient.getComputerState().then((r) => setBotComputerState(r.state)).catch(() => {});
+        void refreshConversations(apiClient);
+        void refreshCloudAccount(apiClient);
+        if (typeof document !== 'undefined' && document.hidden && 'Notification' in window) {
+          if (Notification.permission === 'granted') {
+            new Notification('Gemini Bots', {
+              body: finalContent.slice(0, 140) || 'Task completed',
+            });
+          }
+        }
+      } else if (ev.kind === 'run_failed' || ev.kind === 'run_canceled') {
+        setPendingApproval(null);
+        setLiveSubagents([]);
+        setMessages((prev) =>
+          prev
+            .map((m) => (m.id === streamMsgId ? { ...m, streaming: false } : m))
+            .filter(
+              (m) =>
+                m.id !== streamMsgId ||
+                Boolean(
+                  m.content.trim() ||
+                    m.reasoning_summary?.trim() ||
+                    m.worker_reports?.length ||
+                    m.citations?.length ||
+                    m.folder_tree,
+                ),
+            ),
+        );
+        setRunStatusState(ev.kind === 'run_failed' ? 'error' : 'idle');
+        setActiveRunId(null);
+        unsubSseRef.current?.();
+        unsubSseRef.current = null;
+        void refreshConversations(apiClient);
+        void refreshCloudAccount(apiClient);
+      }
+    });
+  };
+
   const handleSend = async () => {
-    if (!client || (!currentDraft.trim() && attachments.length === 0) || activeRunId) return;
+    const sendingConvId = activeConvIdRef.current;
+    const convAttachments = attachmentsByConv[sendingConvId] ?? [];
+    if (
+      !client ||
+      (!currentDraft.trim() && convAttachments.length === 0) ||
+      activeRunId ||
+      Boolean(inFlightCreateRunRef.current[sendingConvId])
+    ) {
+      return;
+    }
     if (selectedProviderId === 'gemini_studio' && !googleAuthStatus?.signed_in) {
       setRunStatusState('error');
       setRunStatusText('Sign in with Google before running Gemini 4 models.');
@@ -734,15 +1079,15 @@ export function App() {
     }
 
     const promptText = rawPromptText;
-    setCurrentDraft('');
-    const sentAtts = attachments.map((a) => ({
+    setDraftByConv((prev) => ({ ...prev, [sendingConvId]: '' }));
+    const sentAtts = convAttachments.map((a) => ({
       name: a.name,
       size: a.size,
       kind: a.kind,
       mime_type: a.mime_type,
       content: a.content,
     }));
-    setAttachments([]);
+    setCurrentAttachments([], sendingConvId);
 
     const streamMsgId = `a_stream_${Date.now()}`;
     const userMsg: ChatMessage = {
@@ -770,18 +1115,34 @@ export function App() {
       citations: [],
     };
 
+    const immediateTitle = promptText.replace(/\s+/g, ' ').trim().slice(0, 40) || 'New Chat';
+    const optimisticConv = {
+      id: sendingConvId,
+      title: immediateTitle,
+      bot_id: selectedBotId,
+      workspace_root: workspaceRoot,
+      provider_id: selectedProviderId,
+      model_id: selectedModelId,
+      message_count: 2,
+      updated_at: new Date().toISOString(),
+    };
+    unpersistedConvsRef.current.set(sendingConvId, optimisticConv);
+    pendingSendConvIdsRef.current.add(sendingConvId);
+
     setMessages((prev) => [...prev, userMsg, placeholderAssistant]);
-    setConversations((prev) =>
-      prev.map((c) =>
-        c.id === activeConvId
-          ? {
-              ...c,
-              title: c.title === 'New Chat' ? promptText.slice(0, 60) : c.title,
-              message_count: Number(c.message_count ?? 0) + 2,
-            }
-          : c,
-      ),
-    );
+    setConversations((prev) => {
+      const existing = prev.find((c) => c.id === sendingConvId);
+      if (!existing) {
+        return [optimisticConv, ...prev];
+      }
+      const updated = {
+        ...existing,
+        title: String(existing.title || '').trim().toLowerCase() === 'new chat' ? immediateTitle : existing.title,
+        message_count: Number(existing.message_count ?? 0) + 2,
+        updated_at: optimisticConv.updated_at,
+      };
+      return [updated, ...prev.filter((c) => c.id !== sendingConvId)];
+    });
     setRunEvents([]);
     setLivePlanSteps([]);
     setLiveSubagents([]);
@@ -790,246 +1151,125 @@ export function App() {
     setRunStatusText(effectiveGoalMode ? 'Goal Mode started...' : 'Sending request...');
 
     const pref = modelPrefs[selectedModelId];
+    const wsRootSnapshot = workspaceRoot;
+    const sendSeq = convSelectionSeqRef.current;
+    setSendingConvIdState(sendingConvId);
 
-    try {
-      const res = await client.req<{ run_id: string; status: string }>('/api/runs', {
-        method: 'POST',
-        body: JSON.stringify({
-          conversation_id: activeConvId,
-          workspace_root: workspaceRoot,
-          bot_id: selectedBotId,
-          execution_mode: effectiveMode,
-          permission_profile: effectivePerm,
-          provider_id: selectedProviderId,
-          model_id: selectedModelId,
-          user_prompt: promptText,
-          attachments: sentAtts,
-          async_mode: true,
-          temperature: pref?.temperature ?? null,
-          max_tokens: pref?.max_tokens ?? null,
-          goal_mode: effectiveGoalMode,
-          boost_mode: effectiveBoostMode,
-          teamwork_mode: effectiveTeamworkMode,
-          swarm_mode: effectiveSwarmMode,
-          browser_mode: effectiveBrowserMode,
-          computer_mode: effectiveComputerMode,
-        }),
-      });
+    const createRunPromise = (async () => {
+      try {
+        const res = await client.req<{
+          run_id: string;
+          status?: string;
+          conversation_id?: string;
+          conversation?: any;
+          user_message?: ChatMessage;
+        }>('/api/runs', {
+          method: 'POST',
+          body: JSON.stringify({
+            conversation_id: sendingConvId,
+            workspace_root: wsRootSnapshot,
+            bot_id: selectedBotId,
+            execution_mode: effectiveMode,
+            permission_profile: effectivePerm,
+            provider_id: selectedProviderId,
+            model_id: selectedModelId,
+            user_prompt: promptText,
+            attachments: sentAtts,
+            async_mode: true,
+            temperature: pref?.temperature ?? null,
+            max_tokens: pref?.max_tokens ?? null,
+            goal_mode: effectiveGoalMode,
+            boost_mode: effectiveBoostMode,
+            teamwork_mode: effectiveTeamworkMode,
+            swarm_mode: effectiveSwarmMode,
+            browser_mode: effectiveBrowserMode,
+            computer_mode: effectiveComputerMode,
+          }),
+        });
 
-      setActiveRunId(res.run_id);
-      unsubSseRef.current?.();
-      unsubSseRef.current = client.subscribeRunEvents(res.run_id, 0, (ev: RunEvent) => {
-        setRunEvents((prev) => [...prev, ev]);
-        if (!['token_delta', 'reasoning_delta'].includes(ev.kind)) {
-          setRunStatusText(ev.summary);
+        const resolvedConvId = res.conversation_id || sendingConvId;
+        pendingSendConvIdsRef.current.delete(sendingConvId);
+
+        if (resolvedConvId !== sendingConvId) {
+          unpersistedConvsRef.current.delete(sendingConvId);
+          setDraftByConv((prev) => {
+            if (!(sendingConvId in prev)) return prev;
+            const next = { ...prev };
+            if (!next[resolvedConvId]) next[resolvedConvId] = next[sendingConvId];
+            delete next[sendingConvId];
+            return next;
+          });
+          setAttachmentsByConv((prev) => {
+            if (!(sendingConvId in prev)) return prev;
+            const next = { ...prev };
+            if (!next[resolvedConvId]?.length) next[resolvedConvId] = next[sendingConvId];
+            delete next[sendingConvId];
+            return next;
+          });
+          if (activeConvIdRef.current === sendingConvId) {
+            activeConvIdRef.current = resolvedConvId;
+            setActiveConvId(resolvedConvId);
+          }
         }
 
-        if (ev.kind === 'token_delta') {
-          const delta = String(ev.payload?.delta || '');
-          setMessages((prev) =>
-            prev.map((m) => (m.id === streamMsgId ? { ...m, content: m.content + delta, streaming: true } : m)),
-          );
-        } else if (ev.kind === 'reasoning_delta') {
-          const delta = String(ev.payload?.delta || '');
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.id === streamMsgId
-                ? { ...m, reasoning_summary: (m.reasoning_summary || '') + delta, streaming: true }
-                : m,
-            ),
-          );
-        } else if (ev.kind === 'folder_tree_artifact' && ev.payload?.tree) {
-          setWorkspaceTree(ev.payload.tree as FolderTreeNode);
-          setMessages((prev) =>
-            prev.map((m) => (m.id === streamMsgId ? { ...m, folder_tree: ev.payload.tree as any } : m)),
-          );
-        } else if (ev.kind === 'web_search_results' && Array.isArray(ev.payload?.citations)) {
-          const incoming = ev.payload.citations as SearchCitation[];
-          setMessages((prev) =>
-            prev.map((m) => {
-              if (m.id !== streamMsgId) return m;
-              const existing = m.citations || [];
-              const seen = new Set(existing.map((c) => c.canonical_url));
-              const merged = [...existing];
-              for (const cit of incoming) {
-                if (!seen.has(cit.canonical_url)) {
-                  seen.add(cit.canonical_url);
-                  merged.push(cit);
-                }
-              }
-              return { ...m, citations: merged };
-            }),
-          );
-        } else if (ev.kind === 'file_opened' && ev.payload?.path) {
-          const fp = String(ev.payload.path);
-          setActiveCodeFile(fp);
-          setAiHighlightRange({
-            start: Number(ev.payload.start_line || 1),
-            end: Number(ev.payload.end_line || 1),
+        if (res.conversation) {
+          unpersistedConvsRef.current.set(resolvedConvId, res.conversation);
+          setConversations((prev) => {
+            const filtered = prev.filter((c) => c.id !== sendingConvId && c.id !== resolvedConvId);
+            return [res.conversation, ...filtered];
           });
-        } else if (ev.kind === 'file_changed' && ev.payload?.path) {
-          const fp = String(ev.payload.path);
-          setChangedFiles((prev) => ({
-            ...prev,
-            [fp]: {
-              unifiedDiff: ev.payload.unified_diff ? String(ev.payload.unified_diff) : undefined,
-              addedLines: Number(ev.payload.added_lines ?? 0),
-              removedLines: Number(ev.payload.removed_lines ?? 0),
-              content: ev.payload.content !== undefined ? String(ev.payload.content) : undefined,
-            },
-          }));
-          setActiveCodeFile(fp);
-          setCodePanelOpen(true);
-          if (workspaceRoot) refreshWorkspaceTree(client, workspaceRoot);
-        } else if (ev.kind === 'file_deleted' && ev.payload?.path) {
-          const fp = String(ev.payload.path);
-          setChangedFiles((prev) => {
-            const copy = { ...prev };
-            delete copy[fp];
-            return copy;
-          });
-          if (workspaceRoot) refreshWorkspaceTree(client, workspaceRoot);
-        } else if (ev.kind === 'plan_updated' && Array.isArray(ev.payload?.steps)) {
-          setLivePlanSteps(ev.payload.steps as PlanStepItem[]);
-        } else if (ev.kind === 'subagent_started') {
-          const tid = String(ev.payload?.task_id || ev.seq);
-          setLiveSubagents((prev) => [
-            ...prev,
-            {
-              task_id: tid,
-              bot_id: ev.payload?.bot_id ? String(ev.payload.bot_id) : null,
-              bot_slug: String(ev.payload?.bot_slug || 'worker'),
-              bot_name: ev.payload?.bot_name ? String(ev.payload.bot_name) : String(ev.payload?.bot_slug || 'worker'),
-              goal: String(ev.payload?.goal || ''),
-              status: 'running',
-            },
-          ]);
-        } else if (ev.kind === 'subagent_completed') {
-          const tid = String(ev.payload?.task_id || '');
-          const repText = ev.payload?.report ? String(ev.payload.report) : undefined;
-          const bName = ev.payload?.bot_name ? String(ev.payload.bot_name) : undefined;
-          setLiveSubagents((prev) =>
-            prev.map((s) =>
-              s.task_id === tid
-                ? {
-                    ...s,
-                    status: 'completed',
-                    bot_name: bName || s.bot_name,
-                    evidence_count: Number(ev.payload?.evidence_count ?? 0),
-                    report: repText,
-                  }
-                : s,
-            ),
-          );
-          const wReport: WorkerReportItem = {
-            task_id: tid,
-            bot_id: ev.payload?.bot_id ? String(ev.payload.bot_id) : null,
-            bot_slug: String(ev.payload?.bot_slug || 'worker'),
-            bot_name: bName || String(ev.payload?.bot_slug || 'worker'),
-            goal: String(ev.payload?.goal || ''),
-            status: 'completed',
-            report: repText,
-            evidence_count: Number(ev.payload?.evidence_count ?? 0),
-          };
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.id === streamMsgId
-                ? {
-                    ...m,
-                    worker_reports: [
-                      ...(m.worker_reports || []).filter((r) => r.task_id !== tid),
-                      wReport,
-                    ],
-                  }
-                : m,
-            ),
-          );
-        } else if (ev.kind === 'computer_updated') {
-          const gm = String(ev.payload?.glow_mode || '');
-          if (gm === 'blue' || gm === 'rainbow') {
-            setComputerDrawerOpen(true);
-          }
-          void client.getComputerState().then((r) => setBotComputerState(r.state)).catch(() => {});
-        } else if (ev.kind === 'policy_updated') {
-          setRunStatusText(ev.summary);
-        } else if (ev.kind === 'skills_loaded') {
-          setRunStatusText(ev.summary);
-          const loaded = Array.isArray(ev.payload?.skills)
-            ? (ev.payload.skills as string[]).map((x) => String(x))
-            : [];
-          const skillBytes = Number(ev.payload?.skills_bytes ?? ev.payload?.bytes ?? 0);
-          if (Number.isFinite(skillBytes) && skillBytes > 0) {
-            setActiveLoadedSkillsBytes((prev) => prev + skillBytes);
-          }
-          if (loaded.length > 0) {
-            setActiveLoadedSkills((prev) => Array.from(new Set([...prev, ...loaded])));
-          }
-        } else if (ev.kind === 'approval_required') {
-          setPendingApproval(ev.payload as unknown as ApprovalRequestPayload);
-          setRunStatusState('waiting');
-        } else if (ev.kind === 'run_completed') {
-          const finalContent = String(ev.payload?.content || '');
-          const finalReason = ev.payload?.reasoning_summary ? String(ev.payload.reasoning_summary) : null;
-          const finalCitations = Array.isArray(ev.payload?.citations)
-            ? (ev.payload.citations as SearchCitation[])
-            : undefined;
-          const finalReports = Array.isArray(ev.payload?.worker_reports)
-            ? (ev.payload.worker_reports as WorkerReportItem[])
-            : undefined;
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.id === streamMsgId
-                ? {
-                    ...m,
-                    content: finalContent || m.content,
-                    reasoning_summary: finalReason || m.reasoning_summary || null,
-                    citations: finalCitations && finalCitations.length > 0 ? finalCitations : m.citations,
-                    worker_reports: finalReports && finalReports.length > 0 ? finalReports : m.worker_reports,
-                    streaming: false,
-                  }
-                : m,
-            ),
-          );
-          setRunStatusState('idle');
-          setRunStatusText('Task completed');
-          setActiveRunId(null);
-          setJustFinishedHappy(true);
-          if (happyTimerRef.current) window.clearTimeout(happyTimerRef.current);
-          happyTimerRef.current = window.setTimeout(() => setJustFinishedHappy(false), 3200);
-          unsubSseRef.current?.();
-          void client.getComputerState().then((r) => setBotComputerState(r.state)).catch(() => {});
-          if (voiceAutoSpeakRef.current && finalContent) {
-            void speakAssistantText(streamMsgId, finalContent);
-          }
-          if (typeof document !== 'undefined' && document.hidden && 'Notification' in window) {
-            if (Notification.permission === 'granted') {
-              new Notification('Gemini Bots', {
-                body: finalContent.slice(0, 140) || 'Task completed',
-              });
-            }
-          }
-        } else if (ev.kind === 'run_failed' || ev.kind === 'run_canceled') {
-          setMessages((prev) =>
-            prev.map((m) => (m.id === streamMsgId ? { ...m, streaming: false } : m)),
-          );
-          setRunStatusState(ev.kind === 'run_failed' ? 'error' : 'idle');
-          setActiveRunId(null);
-          unsubSseRef.current?.();
         }
-      });
-    } catch (err: any) {
-      setMessages((prev) => prev.map((m) => (m.id === streamMsgId ? { ...m, streaming: false } : m)));
-      setRunStatusState('error');
-      setRunStatusText(`Error: ${err.message}`);
-      setActiveRunId(null);
-    }
+        await refreshConversations(client);
+
+        if (convSelectionSeqRef.current !== sendSeq || activeConvIdRef.current !== resolvedConvId) {
+          return;
+        }
+
+        setActiveRunId(res.run_id);
+        attachRunStream(client, res.run_id, resolvedConvId, streamMsgId, 0, wsRootSnapshot);
+      } catch (err: any) {
+        pendingSendConvIdsRef.current.delete(sendingConvId);
+        unpersistedConvsRef.current.delete(sendingConvId);
+        if (convSelectionSeqRef.current === sendSeq && activeConvIdRef.current === sendingConvId) {
+          setMessages((prev) => prev.filter((m) => m.id !== streamMsgId));
+          setRunStatusState('error');
+          setRunStatusText(`Error: ${err.message}`);
+          setActiveRunId(null);
+        }
+        void refreshConversations(client);
+      } finally {
+        delete inFlightCreateRunRef.current[sendingConvId];
+        setSendingConvIdState((curr) => (curr === sendingConvId ? null : curr));
+      }
+    })();
+
+    inFlightCreateRunRef.current[sendingConvId] = createRunPromise;
+    await createRunPromise;
   };
 
   const handleStop = async () => {
     if (!client || !activeRunId) return;
-    await client.req(`/api/runs/${activeRunId}/cancel`, { method: 'POST' });
+    await client.req(`/api/runs/${activeRunId}/cancel`, { method: 'POST' }).catch(() => {});
+    unsubSseRef.current?.();
+    unsubSseRef.current = null;
     setActiveRunId(null);
     setPendingApproval(null);
+    setLiveSubagents([]);
+    setMessages((prev) =>
+      prev
+        .map((m) => (m.streaming ? { ...m, streaming: false } : m))
+        .filter(
+          (m) =>
+            m.role !== 'assistant' ||
+            Boolean(
+              m.content.trim() ||
+                m.reasoning_summary?.trim() ||
+                m.worker_reports?.length ||
+                m.citations?.length ||
+                m.folder_tree,
+            ),
+        ),
+    );
     setRunStatusState('idle');
     setRunStatusText('Canceled');
   };
@@ -1069,23 +1309,6 @@ export function App() {
     }
   };
 
-  const handleRenameBot = async (botId: string, rawName: string) => {
-    const trimmed = rawName.trim();
-    setRenamingBotId(null);
-    if (!client || !trimmed) return;
-    try {
-      const res = await client.req<{ ok: boolean; bot: BotProfile }>(`/api/bots/${botId}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ name: trimmed }),
-      });
-      if (res.bot) {
-        setBots((prev) => prev.map((b) => (b.id === botId ? res.bot : b)));
-      }
-    } catch (err: any) {
-      setRunStatusText(`Rename note: ${err?.message || 'Could not rename bot'}`);
-    }
-  };
-
   const resetRunModeToggles = () => {
     setExecutionMode('execute');
     setGoalMode(false);
@@ -1100,42 +1323,73 @@ export function App() {
 
   const handleNewChat = async () => {
     if (!client || newChatInFlightRef.current) return;
+    convSelectionSeqRef.current += 1;
+    unsubSseRef.current?.();
+    unsubSseRef.current = null;
+    speakReqIdRef.current += 1;
+    stopActiveAudio();
+    setSpeakingMessageId(null);
+    const prevConvId = activeConvIdRef.current;
+    const hadActiveRun = Boolean(activeRunId);
+    const hasUnpersistedMessages =
+      messages.length > 0 ||
+      hadActiveRun ||
+      pendingSendConvIdsRef.current.has(prevConvId) ||
+      unpersistedConvsRef.current.has(prevConvId);
+
     resetRunModeToggles();
-    setAttachments([]);
+    setActiveRunId(null);
+    setPendingApproval(null);
+    setSpeakingError(null);
     setRunEvents([]);
     setLivePlanSteps([]);
     setLiveSubagents([]);
     setChangedFiles({});
+    setActiveCodeFile(null);
+    setAiHighlightRange(null);
     setRunStatusText('');
     setRunStatusState('idle');
     setView('chat');
 
     // Avoid duplicating empty "New Chat" entries if current chat or another unarchived chat is already empty
-    const currentConv = conversations.find((c) => c.id === activeConvId);
+    const currentConv = conversations.find((c) => c.id === prevConvId);
     if (
+      !hasUnpersistedMessages &&
       currentConv &&
       !currentConv.archived_at &&
       String(currentConv.title || '').trim().toLowerCase() === 'new chat' &&
-      messages.length === 0 &&
-      !activeRunId
+      Number(currentConv.message_count ?? 0) === 0
     ) {
+      void refreshConversations(client);
       return;
     }
 
-    const existingEmpty = conversations.find(
-      (c) =>
-        !c.archived_at &&
-        String(c.title || '').trim().toLowerCase() === 'new chat' &&
-        Number(c.message_count ?? 1) === 0,
-    );
-    if (existingEmpty && !activeRunId) {
+    const existingEmpty = !hasUnpersistedMessages
+      ? conversations.find(
+          (c) =>
+            c.id !== prevConvId &&
+            !c.archived_at &&
+            !pendingSendConvIdsRef.current.has(c.id) &&
+            !unpersistedConvsRef.current.has(c.id) &&
+            String(c.title || '').trim().toLowerCase() === 'new chat' &&
+            Number(c.message_count ?? 1) === 0,
+        )
+      : undefined;
+    if (existingEmpty) {
+      activeConvIdRef.current = existingEmpty.id;
       setActiveConvId(existingEmpty.id);
       setMessages([]);
+      void refreshConversations(client);
       return;
     }
 
     newChatInFlightRef.current = true;
     try {
+      const pendingCreate = inFlightCreateRunRef.current[prevConvId];
+      if (pendingCreate) {
+        await Promise.race([pendingCreate.catch(() => {}), new Promise((r) => setTimeout(r, 250))]);
+      }
+
       const conv = await client.req<{ id: string; reused?: boolean; workspace_root?: string | null }>(
         '/api/conversations',
         {
@@ -1149,8 +1403,13 @@ export function App() {
           }),
         },
       );
+      activeConvIdRef.current = conv.id;
       setActiveConvId(conv.id);
       setMessages([]);
+      if (!conv.reused) {
+        setCurrentAttachments([], conv.id);
+        setDraftByConv((prev) => ({ ...prev, [conv.id]: '' }));
+      }
       setConversations((prev) => {
         const withoutDup = prev.filter((c) => c.id !== conv.id);
         return [
@@ -1166,15 +1425,26 @@ export function App() {
           ...withoutDup,
         ];
       });
+      await refreshConversations(client);
     } finally {
       newChatInFlightRef.current = false;
     }
   };
 
   const handleSelectConversation = async (c: any) => {
+    const selectSeq = ++convSelectionSeqRef.current;
+    unsubSseRef.current?.();
+    unsubSseRef.current = null;
+    speakReqIdRef.current += 1;
+    stopActiveAudio();
+    setSpeakingMessageId(null);
+    activeConvIdRef.current = c.id;
     setActiveConvId(c.id);
     setView('chat');
     resetRunModeToggles();
+    setActiveRunId(null);
+    setPendingApproval(null);
+    setSpeakingError(null);
     setRunEvents([]);
     setLivePlanSteps([]);
     setLiveSubagents([]);
@@ -1183,17 +1453,68 @@ export function App() {
     const nextWs = c.workspace_root || workspaceRoot || null;
     setWorkspaceRoot(nextWs);
     setChangedFiles({});
+    setActiveCodeFile(null);
+    setAiHighlightRange(null);
     if (c.provider_id) setSelectedProviderId(c.provider_id);
     if (c.model_id) setSelectedModelId(c.model_id);
     if (c.bot_id) setSelectedBotId(c.bot_id);
     if (client) {
-      const r = await client.req<{ messages: ChatMessage[] }>(`/api/conversations/${c.id}/messages`);
-      setMessages(r.messages);
+      const pendingCreate = inFlightCreateRunRef.current[c.id];
+      if (pendingCreate) {
+        await Promise.race([pendingCreate.catch(() => {}), new Promise((r) => setTimeout(r, 2500))]);
+        if (convSelectionSeqRef.current !== selectSeq || activeConvIdRef.current !== c.id) return;
+      }
+
+      const [msgRes, runsRes] = await Promise.all([
+        client.req<{ messages: ChatMessage[] }>(`/api/conversations/${c.id}/messages`).catch(() => ({ messages: [] as ChatMessage[] })),
+        client.listConversationRuns(c.id).catch(() => ({ runs: [] as any[] })),
+      ]);
+      if (convSelectionSeqRef.current !== selectSeq || activeConvIdRef.current !== c.id) return;
+
+      const loadedMessages = msgRes.messages || [];
+      const runningRun = (runsRes.runs || []).find((r: any) =>
+        ['running', 'waiting', 'waiting_approval', 'queued', 'retrying'].includes(String(r.status || '').toLowerCase()),
+      );
+      const lastLoadedMsg = loadedMessages[loadedMessages.length - 1];
+      if (runningRun && lastLoadedMsg?.role !== 'assistant') {
+        const streamMsgId = `a_stream_${runningRun.id}`;
+        const activeBotObj = bots.find((b) => b.id === (runningRun.bot_id || selectedBotId)) || bots[0];
+        const hasStreamingAlready = loadedMessages.some((m) => m.id === streamMsgId);
+        const withPlaceholder: ChatMessage[] = hasStreamingAlready
+          ? loadedMessages
+          : [
+              ...loadedMessages,
+              {
+                id: streamMsgId,
+                role: 'assistant',
+                content: '',
+                reasoning_summary: '',
+                streaming: true,
+                bot_id: activeBotObj?.id || selectedBotId,
+                bot_name: activeBotObj?.name || 'Gemini',
+                worker_reports: [],
+                citations: [],
+              },
+            ];
+        setMessages(withPlaceholder);
+        setActiveRunId(runningRun.id);
+        const runSt = String(runningRun.status || '').toLowerCase();
+        setRunStatusState(runSt === 'waiting' || runSt === 'waiting_approval' ? 'waiting' : 'running');
+        setRunStatusText(
+          runSt === 'waiting' || runSt === 'waiting_approval'
+            ? 'Waiting for approval...'
+            : 'Reattached to running task...',
+        );
+        attachRunStream(client, runningRun.id, c.id, streamMsgId, 0, nextWs);
+      } else {
+        setMessages(loadedMessages);
+      }
       if (nextWs) {
         await refreshWorkspaceTree(client, nextWs);
       }
     }
   };
+  selectConversationRef.current = handleSelectConversation;
 
   const handleArchiveConversation = async (conv: any, archive: boolean) => {
     if (!client) return;
@@ -1215,6 +1536,18 @@ export function App() {
     if (!client || !confirmDeleteConv) return;
     const targetId = confirmDeleteConv.id;
     setConfirmDeleteConv(null);
+    unpersistedConvsRef.current.delete(targetId);
+    pendingSendConvIdsRef.current.delete(targetId);
+    setDraftByConv((prev) => {
+      const next = { ...prev };
+      delete next[targetId];
+      return next;
+    });
+    setAttachmentsByConv((prev) => {
+      const next = { ...prev };
+      delete next[targetId];
+      return next;
+    });
     await client.deleteConversation(targetId);
     const remaining = conversations.filter((c) => c.id !== targetId);
     setConversations(remaining);
@@ -1228,13 +1561,11 @@ export function App() {
     }
   };
 
-  const handleChangeVoice = (nextModel: string, nextVoice: string, nextAuto: boolean) => {
+  const handleChangeVoice = (nextModel: string, nextVoice: string) => {
     setVoiceModel(nextModel);
     setVoiceName(nextVoice);
-    setVoiceAutoSpeak(nextAuto);
     voiceModelRef.current = nextModel;
     voiceNameRef.current = nextVoice;
-    voiceAutoSpeakRef.current = nextAuto;
     if (client) {
       void client.req('/api/settings', {
         method: 'PUT',
@@ -1244,15 +1575,14 @@ export function App() {
         method: 'PUT',
         body: JSON.stringify({ scope: 'global', key: 'voice_name', value: nextVoice }),
       });
-      void client.req('/api/settings', {
-        method: 'PUT',
-        body: JSON.stringify({ scope: 'global', key: 'voice_auto_speak', value: String(nextAuto) }),
-      });
     }
   };
 
   const speakAssistantText = async (msgId: string, rawText: string) => {
     if (!client) return;
+    setSpeakingError(null);
+    const reqId = ++speakReqIdRef.current;
+    const targetConvId = activeConvIdRef.current;
     if (speakingMessageId === msgId) {
       stopActiveAudio();
       setSpeakingMessageId(null);
@@ -1271,13 +1601,24 @@ export function App() {
         model: voiceModelRef.current,
         voice: voiceNameRef.current,
       });
-      await playVoiceDataUrl(res.tts.data_url, clean, () => {
+      if (speakReqIdRef.current !== reqId || activeConvIdRef.current !== targetConvId) {
+        return;
+      }
+      if (!res?.tts?.data_url) {
+        throw new Error('OpenRouter voice synthesis returned no audio.');
+      }
+      await playVoiceDataUrl(res.tts.data_url, () => {
         setSpeakingMessageId((curr) => (curr === msgId ? null : curr));
       });
-    } catch {
-      await playVoiceDataUrl('', clean, () => {
-        setSpeakingMessageId((curr) => (curr === msgId ? null : curr));
-      });
+    } catch (err: any) {
+      if (speakReqIdRef.current !== reqId || activeConvIdRef.current !== targetConvId) {
+        return;
+      }
+      setSpeakingMessageId((curr) => (curr === msgId ? null : curr));
+      const errMsg = err?.message || 'OpenRouter TTS failed';
+      setSpeakingError({ msgId, error: errMsg });
+      setRunStatusState('error');
+      setRunStatusText(`Voice error: ${errMsg}`);
     }
   };
 
@@ -1287,37 +1628,32 @@ export function App() {
       const capture = activeCaptureRef.current;
       activeCaptureRef.current = null;
       if (!capture) return;
+      const targetConvId = activeConvIdRef.current;
       setVoiceBusy(true);
       setRunStatusText('Transcribing voice via OpenRouter...');
       try {
         const clip = await capture.stop();
-        if (client && clip.wavBase64) {
-          const res = await client.transcribeVoice({
-            audio_base64: clip.wavBase64,
-            format: 'wav',
-            hint_lang: 'en',
-          });
-          const transcript = (res.transcript?.text || clip.interimText || '').trim();
-          if (transcript) {
-            setDraftByConv((prev) => ({
-              ...prev,
-              [activeConvId]: prev[activeConvId]
-                ? `${prev[activeConvId].trimEnd()} ${transcript}`
-                : transcript,
-            }));
-          }
-          setRunStatusText(transcript ? 'Voice transcribed' : 'No speech detected');
-        } else if (clip.interimText) {
+        if (!client || !clip.wavBase64) {
+          throw new Error('No recorded audio available for OpenRouter transcription');
+        }
+        const res = await client.transcribeVoice({
+          audio_base64: clip.wavBase64,
+          format: 'wav',
+          hint_lang: 'en',
+        });
+        const transcript = (res.transcript?.text || '').trim();
+        if (transcript) {
           setDraftByConv((prev) => ({
             ...prev,
-            [activeConvId]: prev[activeConvId]
-              ? `${prev[activeConvId].trimEnd()} ${clip.interimText}`
-              : clip.interimText,
+            [targetConvId]: prev[targetConvId]
+              ? `${prev[targetConvId].trimEnd()} ${transcript}`
+              : transcript,
           }));
-          setRunStatusText('Voice transcribed');
         }
+        setRunStatusText(transcript ? 'Voice transcribed' : 'No speech detected');
       } catch (err: any) {
-        setRunStatusText(`Voice error: ${err?.message || 'Microphone failed'}`);
+        setRunStatusState('error');
+        setRunStatusText(`Voice error: ${err?.message || 'Transcription failed'}`);
       } finally {
         setVoiceBusy(false);
       }
@@ -1325,12 +1661,10 @@ export function App() {
     }
 
     try {
-      const capture = await startVoiceCapture((interim) => {
-        if (interim) setRunStatusText(`Listening: "${interim.slice(-60)}"`);
-      });
+      const capture = await startVoiceCapture();
       activeCaptureRef.current = capture;
       setIsRecordingVoice(true);
-      setRunStatusText('Listening... Click Mic again to transcribe');
+      setRunStatusText('Recording... Click Mic again to transcribe via OpenRouter');
     } catch (err: any) {
       setRunStatusText(`Mic unavailable: ${err?.message || 'Permission denied'}`);
     }
@@ -1453,10 +1787,12 @@ export function App() {
           label: `@${b.name}`,
           subtitle: `Bot (${b.role})`,
         }));
-      return { token: mentionMatch[1], items: [...skillItems, ...botItems].slice(0, 8) };
+      return { token: mentionMatch[1], items: [...botItems, ...skillItems].slice(0, 20) };
     }
     return { token: '', items: [] as { kind: 'slash' | 'skill' | 'bot'; key: string; label: string; subtitle: string }[] };
   }, [currentDraft, installedSkills, bots]);
+
+  const botNamesList = useMemo(() => bots.map((b) => b.name), [bots]);
 
   useEffect(() => {
     setPaletteIndex(0);
@@ -1595,87 +1931,36 @@ export function App() {
           </div>
         )}
         <div className="bot-roster">
-          {bots.slice(0, 6).map((b) => {
+          {bots.map((b) => {
             const av = avatarMap[b.id] || getDefaultAvatarForBot(b.id, b.role);
             const isSel = b.id === selectedBotId && view === 'chat';
-            const isEditingName = renamingBotId === b.id;
             return (
               <div key={b.id} className="bot-roster-row">
-                {isEditingName ? (
-                  <form
-                    className="bot-rename-inline-form"
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      void handleRenameBot(b.id, renameBotDraft);
-                    }}
-                  >
-                    <input
-                      autoFocus
-                      data-testid={`rename-bot-input-${b.id}`}
-                      className="studio-input compact"
-                      value={renameBotDraft}
-                      onChange={(e) => setRenameBotDraft(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Escape') setRenamingBotId(null);
-                      }}
-                    />
-                    <button type="submit" className="conv-action-btn" title="Save name" aria-label="Save bot name">
-                      <Check size={12} />
-                    </button>
-                    <button
-                      type="button"
-                      className="conv-action-btn"
-                      title="Cancel"
-                      aria-label="Cancel rename"
-                      onClick={() => setRenamingBotId(null)}
-                    >
-                      <X size={12} />
-                    </button>
-                  </form>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      className={`bot-roster-item ${isSel ? 'active' : ''}`}
-                      style={{ flex: 1, minWidth: 0 }}
-                      title={`${b.name} (${b.role})`}
-                      onClick={() => {
-                        setSelectedBotId(b.id);
-                        setView('chat');
-                      }}
-                    >
-                      <GeminiBot3D
-                        shape={av.shape}
-                        finish={normalizeBotFinish(av.finish)}
-                        mood={b.id === selectedBotId ? activeBotMood : 'idle'}
-                        size={26}
-                      />
-                      {sidebarOpen && (
-                        <>
-                          <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                            {b.name}
-                          </span>
-                          {b.id === selectedBotId && <span className="bot-dot" />}
-                        </>
-                      )}
-                    </button>
-                    {sidebarOpen && (
-                      <button
-                        type="button"
-                        className="conv-action-btn bot-rename-trigger"
-                        title={`Rename ${b.name}`}
-                        aria-label={`Rename ${b.name}`}
-                        data-testid={`rename-bot-btn-${b.id}`}
-                        onClick={() => {
-                          setRenamingBotId(b.id);
-                          setRenameBotDraft(b.name);
-                        }}
-                      >
-                        <Pencil size={11} />
-                      </button>
-                    )}
-                  </>
-                )}
+                <button
+                  type="button"
+                  className={`bot-roster-item ${isSel ? 'active' : ''}`}
+                  style={{ flex: 1, minWidth: 0 }}
+                  title={`${b.name} (${b.role})`}
+                  onClick={() => {
+                    setSelectedBotId(b.id);
+                    setView('chat');
+                  }}
+                >
+                  <GeminiBot3D
+                    shape={av.shape}
+                    finish={normalizeBotFinish(av.finish)}
+                    mood={b.id === selectedBotId ? activeBotMood : 'idle'}
+                    size={26}
+                  />
+                  {sidebarOpen && (
+                    <>
+                      <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {b.name}
+                      </span>
+                      {b.id === selectedBotId && <span className="bot-dot" />}
+                    </>
+                  )}
+                </button>
               </div>
             );
           })}
@@ -1916,55 +2201,9 @@ export function App() {
                             label={`${activeBot?.name || 'Gemini'}`}
                           />
                         </div>
-                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, marginTop: 6 }}>
-                          {renamingBotId === `hero:${selectedBotId}` ? (
-                            <form
-                              className="bot-rename-inline-form"
-                              onSubmit={(e) => {
-                                e.preventDefault();
-                                void handleRenameBot(selectedBotId, renameBotDraft);
-                              }}
-                            >
-                              <input
-                                autoFocus
-                                data-testid="hero-rename-bot-input"
-                                className="studio-input compact"
-                                value={renameBotDraft}
-                                onChange={(e) => setRenameBotDraft(e.target.value)}
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Escape') setRenamingBotId(null);
-                                }}
-                              />
-                              <button type="submit" className="pill-btn" style={{ minHeight: 24, padding: '0 8px', fontSize: 11.5 }}>
-                                Save
-                              </button>
-                            </form>
-                          ) : (
-                            <>
-                              <span className="badge" data-testid="hero-bot-name">{activeBot?.name || 'Gemini'}</span>
-                              <button
-                                type="button"
-                                className="pill-btn"
-                                style={{ minHeight: 24, padding: '0 8px', fontSize: 11.5 }}
-                                data-testid="hero-rename-bot-btn"
-                                onClick={() => {
-                                  setRenamingBotId(`hero:${selectedBotId}`);
-                                  setRenameBotDraft(activeBot?.name || 'Gemini');
-                                }}
-                              >
-                                <Pencil size={11} /> Rename
-                              </button>
-                            </>
-                          )}
-                          <button
-                            type="button"
-                            className="pill-btn"
-                            style={{ minHeight: 24, padding: '0 9px', fontSize: 11.5 }}
-                            onClick={() => setView('bots')}
-                          >
-                            Customize
-                          </button>
-                        </div>
+                        <span className="badge" data-testid="hero-bot-name" style={{ marginTop: 6 }}>
+                          {activeBot?.name || 'Gemini'}
+                        </span>
                         <h1>What are we building?</h1>
                         <p>Ask anything or open a project folder to run an autonomous coding agent.</p>
                       </div>
@@ -1973,8 +2212,18 @@ export function App() {
                         <div className="messages-scroll" ref={messagesScrollRef}>
                           {messages.map((m) =>
                             m.role === 'user' ? (
-                              <div key={m.id} className="msg-user">
-                                <div>{m.content}</div>
+                              <div key={m.id} className="msg-user" data-msg-id={m.id}>
+                                <div className="msg-user-text">
+                                  {splitBotMentions(m.content, botNamesList).map((part, pIdx) =>
+                                    part.isMention ? (
+                                      <span key={pIdx} className="mention-bot-blue">
+                                        {part.text}
+                                      </span>
+                                    ) : (
+                                      <React.Fragment key={pIdx}>{part.text}</React.Fragment>
+                                    ),
+                                  )}
+                                </div>
                                 {m.attachments && m.attachments.length > 0 && (
                                   <>
                                     <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 6 }}>
@@ -2006,7 +2255,9 @@ export function App() {
                                 {m.content && (
                                   <div
                                     className="reading-prose"
-                                    dangerouslySetInnerHTML={{ __html: renderSafeMarkdown(m.content, Boolean(m.streaming)) }}
+                                    dangerouslySetInnerHTML={{
+                                      __html: renderSafeMarkdown(m.content, Boolean(m.streaming), botNamesList),
+                                    }}
                                   />
                                 )}
                                 {m.folder_tree && (
@@ -2018,27 +2269,64 @@ export function App() {
                                     }}
                                   />
                                 )}
-                                {m.worker_reports && m.worker_reports.length > 0 && (
+                                {!m.streaming && m.worker_reports && m.worker_reports.length > 0 && (
                                   <details className="worker-reports-panel" data-testid="worker-reports-panel" open>
                                     <summary className="panel-details-summary">
                                       <Users size={13} />
                                       <span>Team Bot Reports ({m.worker_reports.length})</span>
                                     </summary>
                                     <div className="worker-reports-list">
-                                      {m.worker_reports.map((rep, rIdx) => (
-                                        <div key={rep.task_id || rIdx} className="worker-report-card">
-                                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, justifyContent: 'space-between' }}>
-                                            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                                              <span className="badge">{rep.bot_name || rep.bot_slug}</span>
-                                              <strong style={{ fontSize: 12.5 }}>{rep.goal}</strong>
+                                      {m.worker_reports.map((rep, rIdx) => {
+                                        const targetName = rep.bot_name || rep.bot_slug || 'Worker';
+                                        const callerName = rep.caller_bot_name || m.bot_name || activeBot?.name || 'Gemini';
+                                        const askedGoal = rep.delegated_goal || rep.goal || '';
+                                        const joinText = rep.joined_notice || `${targetName} joined the conversation`;
+                                        const matchedBot = bots.find(
+                                          (b) =>
+                                            (rep.bot_id && b.id === rep.bot_id) ||
+                                            b.slug.toLowerCase() === rep.bot_slug.toLowerCase() ||
+                                            b.name.toLowerCase() === targetName.toLowerCase(),
+                                        );
+                                        const repAvatar = matchedBot
+                                          ? avatarMap[matchedBot.id] || getDefaultAvatarForBot(matchedBot.id, matchedBot.role)
+                                          : getDefaultAvatarForBot(rep.bot_id || rep.bot_slug || targetName);
+
+                                        return (
+                                          <div key={rep.task_id || rIdx} className="worker-report-card">
+                                            <div className="bot-ping-header" data-testid="bot-ping-header">
+                                              <strong>{callerName}</strong>{' '}
+                                              <span className="bot-ping-arrow">&rarr;</span>{' '}
+                                              <span className="mention-bot-blue">@{targetName}</span>
+                                              {askedGoal && <span className="bot-ping-goal">: {askedGoal}</span>}
                                             </div>
-                                            <span className="badge ok">Reported</span>
+                                            <div className="bot-join-banner" data-testid="bot-join-banner">
+                                              <Bot size={13} />
+                                              <span>{joinText}</span>
+                                            </div>
+                                            <div style={{ display: 'flex', alignItems: 'center', gap: 8, justifyContent: 'space-between', flexWrap: 'wrap', minWidth: 0 }}>
+                                              <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: 1 }}>
+                                                <GeminiBot3D
+                                                  shape={repAvatar.shape}
+                                                  finish={normalizeBotFinish(repAvatar.finish)}
+                                                  mood="happy"
+                                                  size={26}
+                                                />
+                                                <span className="badge">{targetName}</span>
+                                              </div>
+                                              <span className="badge ok" style={{ flexShrink: 0 }}>Reported</span>
+                                            </div>
+                                            {rep.report && (
+                                              <div
+                                                className="reading-prose worker-report-markdown"
+                                                data-testid="worker-report-markdown"
+                                                dangerouslySetInnerHTML={{
+                                                  __html: renderSafeMarkdown(rep.report, false, botNamesList),
+                                                }}
+                                              />
+                                            )}
                                           </div>
-                                          {rep.report && (
-                                            <div className="worker-report-body">{rep.report}</div>
-                                          )}
-                                        </div>
-                                      ))}
+                                        );
+                                      })}
                                     </div>
                                   </details>
                                 )}
@@ -2060,7 +2348,7 @@ export function App() {
                                         const citExcerpt = cit.excerpt || cit.verified_excerpt || cit.snippet;
                                         return (
                                           <div key={`${cit.canonical_url}:${cIdx}`} className="citation-card">
-                                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
                                               <span className="badge">{citDomain}</span>
                                               {cit.provider && <span className="badge">{cit.provider}</span>}
                                               <a
@@ -2092,6 +2380,15 @@ export function App() {
                                 )}
                                 {m.content && !m.streaming && (
                                   <div className="msg-assistant-tools">
+                                    {speakingError?.msgId === m.id && (
+                                      <span
+                                        className="voice-error-text"
+                                        data-testid={`voice-error-${m.id}`}
+                                        style={{ fontSize: 11.5, color: 'var(--danger)', marginRight: 'auto' }}
+                                      >
+                                        {speakingError.error}
+                                      </span>
+                                    )}
                                     <button
                                       type="button"
                                       className={`msg-speak-btn ${speakingMessageId === m.id ? 'speaking' : ''}`}
@@ -2114,13 +2411,19 @@ export function App() {
                             ),
                           )}
 
-                          <LivePlanAndSubagents planSteps={livePlanSteps} subagents={liveSubagents} />
+                          <LivePlanAndSubagents
+                            planSteps={livePlanSteps}
+                            subagents={liveSubagents}
+                            bots={bots}
+                            avatarMap={avatarMap}
+                            defaultCallerName={activeBot?.name || 'Gemini'}
+                          />
 
                           {pendingApproval && (
                             <ApprovalCard approval={pendingApproval} onDecide={handleApprovalDecision} />
                           )}
 
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, maxWidth: '100%' }}>
                             {(runStatusState !== 'idle' || runStatusText) && (
                               <GeminiBot3D
                                 shape={activeBotAvatar.shape}
@@ -2129,44 +2432,11 @@ export function App() {
                                 size={36}
                               />
                             )}
-                            <div style={{ flex: 1 }}>
+                            <div style={{ flex: 1, minWidth: 0 }}>
                               <ActivityVisualizer state={runStatusState} statusText={runStatusText} recentEvents={runEvents} />
                             </div>
                           </div>
                           <div ref={messagesEndRef} />
-                        </div>
-
-                        <div className="chat-scroll-controls" aria-label="Scroll controls">
-                          <button
-                            type="button"
-                            className="scroll-jump-btn"
-                            data-testid="scroll-top-btn"
-                            title="Scroll to top"
-                            aria-label="Scroll to top"
-                            onClick={() =>
-                              messagesScrollRef.current?.scrollTo({
-                                top: 0,
-                                behavior: reducedMotion ? 'auto' : 'smooth',
-                              })
-                            }
-                          >
-                            <ArrowUp size={15} />
-                          </button>
-                          <button
-                            type="button"
-                            className="scroll-jump-btn"
-                            data-testid="scroll-bottom-btn"
-                            title="Scroll to bottom"
-                            aria-label="Scroll to bottom"
-                            onClick={() =>
-                              messagesScrollRef.current?.scrollTo({
-                                top: messagesScrollRef.current.scrollHeight,
-                                behavior: reducedMotion ? 'auto' : 'smooth',
-                              })
-                            }
-                          >
-                            <ArrowDown size={15} />
-                          </button>
                         </div>
                       </div>
                     )}
@@ -2219,7 +2489,7 @@ export function App() {
                                 type="button"
                                 className="attachment-remove-btn"
                                 aria-label={`Remove ${a.name}`}
-                                onClick={() => setAttachments((prev) => prev.filter((_, i) => i !== idx))}
+                                onClick={() => setCurrentAttachments((prev) => prev.filter((_, i) => i !== idx))}
                               >
                                 <X size={12} />
                               </button>
@@ -2360,17 +2630,6 @@ export function App() {
                             <Paperclip size={13} /> Attach
                           </button>
 
-                          {bots.length > 1 && (
-                            <StudioSelect
-                              compact
-                              placement="up"
-                              ariaLabel="Select Bot"
-                              value={selectedBotId}
-                              onChange={setSelectedBotId}
-                              options={bots.map((b) => ({ value: b.id, label: b.name }))}
-                            />
-                          )}
-
                           <StudioSelect
                             compact
                             placement="up"
@@ -2398,69 +2657,6 @@ export function App() {
                             ]}
                           />
 
-                          <div ref={skillsPopoverRef} style={{ position: 'relative' }}>
-                            <button
-                              type="button"
-                              className="pill-btn"
-                              style={{ minHeight: 29, fontSize: 12 }}
-                              data-testid="composer-skills-status-btn"
-                              onClick={() => setShowSkillsPopover(!showSkillsPopover)}
-                              title="View active installed Skills & Connectors"
-                            >
-                              <Puzzle size={13} />
-                              <span>Skills ({installedSkills.length})</span>
-                            </button>
-
-                            {showSkillsPopover && (
-                              <div className="skills-popover" data-testid="composer-skills-popover">
-                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                  <strong style={{ fontSize: 12.5 }}>
-                                    Installed Skills ({installedSkills.length})
-                                  </strong>
-                                  <button
-                                    type="button"
-                                    className="pill-btn"
-                                    style={{ minHeight: 22, padding: '0 8px', fontSize: 11 }}
-                                    onClick={() => {
-                                      setShowSkillsPopover(false);
-                                      setView('extensions');
-                                    }}
-                                  >
-                                    Manage
-                                  </button>
-                                </div>
-                                {installedSkills.length === 0 ? (
-                                  <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                                    No skills installed yet. Click Manage to install starter or custom skills.
-                                  </div>
-                                ) : (
-                                  <div style={{ display: 'grid', gap: 6 }}>
-                                    {installedSkills.map((sk) => (
-                                      <div
-                                        key={sk.id}
-                                        style={{
-                                          fontSize: 12,
-                                          paddingBottom: 5,
-                                          borderBottom: '1px solid var(--border)',
-                                        }}
-                                      >
-                                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                                          <strong>@{sk.name}</strong>
-                                          <span className="badge ok">Installed · {sk.source_scope}</span>
-                                        </div>
-                                        <div style={{ color: 'var(--text-muted)', marginTop: 2 }}>{sk.description}</div>
-                                      </div>
-                                    ))}
-                                  </div>
-                                )}
-                                <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                                  Connectors active: {installedMcpServers.filter((m) => m.enabled).length} /{' '}
-                                  {installedMcpServers.length}
-                                </div>
-                              </div>
-                            )}
-                          </div>
-
                           <div ref={modelPopoverRef} style={{ position: 'relative' }}>
                             <button
                               type="button"
@@ -2471,7 +2667,7 @@ export function App() {
                               title="Switch Gemini 4 model"
                             >
                               <Cpu size={13} />
-                              <span>{activeModelMeta?.name || selectedModelId}</span>
+                              <span>{formatModelDisplayName(selectedModelId, activeModelMeta)}</span>
                               <ChevronDown size={11} />
                             </button>
 
@@ -2493,7 +2689,7 @@ export function App() {
                                       onClick={() => setShowModelPopover(false)}
                                     >
                                       <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                        {activeModelMeta.name}
+                                        {formatModelDisplayName(activeModelMeta.id, activeModelMeta)}
                                       </span>
                                       <span className="badge">Active</span>
                                     </button>
@@ -2519,7 +2715,7 @@ export function App() {
                                       }}
                                     >
                                       <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                        {m.name}
+                                        {formatModelDisplayName(m.id, m)}
                                       </span>
                                       <span className="badge">Gemini 4</span>
                                     </button>
@@ -2544,20 +2740,9 @@ export function App() {
                         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                           <button
                             type="button"
-                            className="pill-btn"
-                            style={{ minHeight: 29, padding: '0 8px' }}
-                            data-testid="voice-autospeak-btn"
-                            title={voiceAutoSpeak ? 'Auto-speak replies: On' : 'Auto-speak replies: Off'}
-                            onClick={() => handleChangeVoice(voiceModel, voiceName, !voiceAutoSpeak)}
-                          >
-                            {voiceAutoSpeak ? <Volume2 size={13} /> : <VolumeX size={13} />}
-                          </button>
-
-                          <button
-                            type="button"
                             className={`mic-btn ${isRecordingVoice ? 'recording' : ''}`}
                             data-testid="voice-mic-btn"
-                            disabled={voiceBusy || Boolean(activeRunId)}
+                            disabled={voiceBusy || Boolean(activeRunId) || sendingConvIdState === activeConvId}
                             title={isRecordingVoice ? 'Click to stop & transcribe voice' : 'Speak prompt (Voice STT)'}
                             onClick={() => void handleToggleRecordingVoice()}
                           >
@@ -2576,7 +2761,7 @@ export function App() {
                               data-testid="send-prompt-btn"
                               aria-label="Send"
                               title="Send"
-                              disabled={!currentDraft.trim() && attachments.length === 0}
+                              disabled={(!currentDraft.trim() && attachments.length === 0) || sendingConvIdState === activeConvId}
                               onClick={handleSend}
                             >
                               <ArrowUp size={16} strokeWidth={2.2} />
@@ -2586,6 +2771,13 @@ export function App() {
                       </div>
                     </div>
                   </div>
+                  {!isHomeEmpty && (
+                    <ChatMinimapRail
+                      messages={messages}
+                      scrollContainerRef={messagesScrollRef}
+                      reducedMotion={reducedMotion}
+                    />
+                  )}
                 </div>
               </>
             )}
@@ -2642,13 +2834,15 @@ export function App() {
             fontSize={fontSize}
             reducedMotion={reducedMotion}
             googleAuthStatus={googleAuthStatus}
+            cloudAccount={cloudAccount}
             voiceModel={voiceModel}
             voiceName={voiceName}
-            voiceAutoSpeak={voiceAutoSpeak}
             petVisible={petVisible}
             onTogglePet={() => void handleTogglePet()}
             onChangeVoice={handleChangeVoice}
             onOpenGoogleAuth={() => setShowGoogleAuthModal(true)}
+            onRefreshCloudAccount={() => refreshCloudAccount(client)}
+            onCloudAccountUpdated={(next) => setCloudAccount(next)}
             onSavePrompt={async (scope, val) => {
               await client.req('/api/settings', {
                 method: 'PUT',
@@ -2718,7 +2912,10 @@ export function App() {
         <GoogleAuthModal
           client={client}
           status={googleAuthStatus}
-          onStatusChange={setGoogleAuthStatus}
+          onStatusChange={(next) => {
+            setGoogleAuthStatus(next);
+            void refreshCloudAccount(client);
+          }}
           onClose={() => setShowGoogleAuthModal(false)}
         />
       )}

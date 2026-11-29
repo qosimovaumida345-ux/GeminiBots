@@ -2,18 +2,21 @@ use crate::approvals::resolve_approval;
 use crate::browser::{run_isolated_browser_session, BrowserRunRequest};
 use crate::context::{compact_conversation, compute_context_breakdown, CompactableTurn};
 use crate::db::Database;
-use crate::engine::{AttachmentInput, RunManager, StartRunRequest};
+use crate::engine::{build_attachments_meta, AttachmentInput, RunManager, StartRunRequest};
 use crate::extensions::{
     delete_skill_file, ensure_starter_skills, install_or_upgrade_plugin, install_skill_markdown,
     list_connector_presets, list_plugins, load_skill_detail, scan_skills, McpClient, PluginManifest,
 };
 use crate::free_apis::{call_public_api, search_free_apis};
-use crate::google_auth::{GoogleAuthManager, StartLoopbackOptions};
+use crate::google_auth::{
+    ensure_cloud_access_token, force_refresh_cloud_access_token, has_cloud_or_google_auth,
+    GoogleAuthManager, StartLoopbackOptions,
+};
 use crate::models::{BotProfile, ExecutionMode, PermissionProfile, RunEvent};
 use crate::orchestrator::{create_bot_profile, rename_bot_profile, update_bot_profile};
 use crate::providers::{
-    builtin_studio_openrouter_key, list_cached_models, list_providers, refresh_provider_models,
-    save_provider_key, test_provider_connection, upsert_custom_provider,
+    cloud_base_url, extract_cloud_error_message, list_cached_models, list_providers,
+    refresh_provider_models, save_provider_key, test_provider_connection, upsert_custom_provider,
 };
 use crate::scheduler::{create_local_schedule, list_local_schedules};
 use crate::search::search_and_verify;
@@ -76,7 +79,24 @@ fn err_resp(err: anyhow::Error) -> (StatusCode, Json<Value>) {
     (StatusCode::BAD_REQUEST, Json(json!({ "error": err.to_string() })))
 }
 
+pub fn spawn_cloud_warmup() {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let base = cloud_base_url();
+        handle.spawn(async move {
+            if let Ok(client) = reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .timeout(std::time::Duration::from_secs(45))
+                .build()
+            {
+                let _ = client.get(format!("{base}/healthz")).send().await;
+            }
+        });
+    }
+}
+
 pub fn build_router(state: AppState) -> Router {
+    spawn_cloud_warmup();
+
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
@@ -92,6 +112,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/auth/google/config", post(api_google_auth_config))
         .route("/api/auth/google/start", post(api_google_auth_start))
         .route("/api/auth/google/logout", post(api_google_auth_logout))
+        .route("/api/cloud/account", get(api_cloud_account))
+        .route("/api/cloud/redeem", post(api_cloud_redeem))
+        .route("/api/cloud/admin/grant-plan", post(api_cloud_admin_grant_plan))
+        .route(
+            "/api/cloud/admin/codes",
+            get(api_cloud_admin_list_codes).post(api_cloud_admin_create_code),
+        )
         .route("/api/workspaces", get(list_workspaces).post(select_workspace))
         .route("/api/workspaces/tree", post(workspace_tree))
         .route("/api/workspaces/tasks", post(workspace_tasks))
@@ -108,6 +135,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/conversations", get(list_conversations).post(create_conversation))
         .route("/api/conversations/:id", patch(update_conversation_meta).delete(delete_conversation))
         .route("/api/conversations/:id/messages", get(list_messages))
+        .route("/api/conversations/:id/runs", get(list_conversation_runs))
         .route("/api/context/breakdown", post(context_breakdown))
         .route("/api/context/compact", post(compact_conv))
         .route("/api/runs", post(start_run))
@@ -202,6 +230,10 @@ async fn get_settings(
     for r in rows.flatten() {
         map.insert(r.0, json!({ "value": r.1, "updated_at": r.2 }));
     }
+    if scope == "global" {
+        map.entry("voice_auto_speak".to_string())
+            .or_insert_with(|| json!({ "value": "false", "updated_at": "" }));
+    }
     Ok(Json(json!({ "scope": scope, "settings": map })))
 }
 
@@ -256,15 +288,24 @@ async fn export_diagnostics(
     for key in ["google_oauth_client_secret", "google_oauth_tokens"] {
         if let Ok(Some(enc)) = crate::google_auth::read_global_setting(&state.db, key) {
             if let Ok(plain) = crate::security::DpapiSecretStore::unprotect(&enc) {
+                if let Ok(val) = serde_json::from_str::<Value>(&plain) {
+                    for field in [
+                        "access_token",
+                        "refresh_token",
+                        "id_token",
+                        "cloud_access_token",
+                        "cloud_refresh_token",
+                    ] {
+                        if let Some(tok) = val.get(field).and_then(|v| v.as_str()) {
+                            if !tok.is_empty() {
+                                known_secrets.push(tok.to_string());
+                            }
+                        }
+                    }
+                }
                 known_secrets.push(plain);
             }
         }
-    }
-    if let Some(studio_k) = crate::providers::builtin_studio_nim_key() {
-        known_secrets.push(studio_k);
-    }
-    if let Some(or_k) = builtin_studio_openrouter_key() {
-        known_secrets.push(or_k);
     }
     let providers = list_providers(&state.db).map_err(err_resp)?;
     let raw_dump = serde_json::to_string_pretty(&json!({
@@ -607,6 +648,7 @@ async fn create_conversation(
                  WHERE archived_at IS NULL
                    AND LOWER(TRIM(title)) = 'new chat'
                    AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = conversations.id)
+                   AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.conversation_id = conversations.id)
                  ORDER BY updated_at DESC
                  LIMIT 1",
                 [],
@@ -766,6 +808,42 @@ async fn list_messages(
     Ok(Json(json!({ "messages": rows.filter_map(|x| x.ok()).collect::<Vec<_>>() })))
 }
 
+async fn list_conversation_runs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, conversation_id, workspace_root, bot_id, bot_version, execution_mode, permission_profile, provider_id, model_id, status, last_seq, partial_response, error_message, started_at, ended_at FROM runs WHERE conversation_id = ?1 ORDER BY started_at DESC, rowid DESC LIMIT 50",
+        )
+        .map_err(|e| err_resp(e.into()))?;
+    let rows = stmt
+        .query_map(params![id], |r| {
+            Ok(json!({
+                "id": r.get::<_, String>(0)?,
+                "conversation_id": r.get::<_, String>(1)?,
+                "workspace_root": r.get::<_, Option<String>>(2)?,
+                "bot_id": r.get::<_, String>(3)?,
+                "bot_version": r.get::<_, i64>(4)?,
+                "execution_mode": r.get::<_, String>(5)?,
+                "permission_profile": r.get::<_, String>(6)?,
+                "provider_id": r.get::<_, String>(7)?,
+                "model_id": r.get::<_, String>(8)?,
+                "status": r.get::<_, String>(9)?,
+                "last_seq": r.get::<_, i64>(10)?,
+                "partial_response": r.get::<_, String>(11)?,
+                "error_message": r.get::<_, Option<String>>(12)?,
+                "started_at": r.get::<_, String>(13)?,
+                "ended_at": r.get::<_, Option<String>>(14)?,
+            }))
+        })
+        .map_err(|e| err_resp(e.into()))?;
+    Ok(Json(json!({ "runs": rows.filter_map(|x| x.ok()).collect::<Vec<_>>() })))
+}
+
 #[derive(Deserialize)]
 struct ContextBreakdownBody {
     model_id: String,
@@ -850,6 +928,32 @@ struct ApiStartRunBody {
     computer_mode: bool,
 }
 
+fn query_conversation_summary(conn: &rusqlite::Connection, conv_id: &str) -> anyhow::Result<Value> {
+    conn.query_row(
+        "SELECT id, title, workspace_id, bot_id, bot_version, workspace_root, provider_id, model_id, archived_at, created_at, updated_at,
+                (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = conversations.id) AS message_count
+         FROM conversations WHERE id = ?1 LIMIT 1",
+        params![conv_id],
+        |r| {
+            Ok(json!({
+                "id": r.get::<_, String>(0)?,
+                "title": r.get::<_, String>(1)?,
+                "workspace_id": r.get::<_, Option<String>>(2)?,
+                "bot_id": r.get::<_, Option<String>>(3)?,
+                "bot_version": r.get::<_, Option<i64>>(4)?,
+                "workspace_root": r.get::<_, Option<String>>(5)?,
+                "provider_id": r.get::<_, Option<String>>(6)?,
+                "model_id": r.get::<_, Option<String>>(7)?,
+                "archived_at": r.get::<_, Option<String>>(8)?,
+                "created_at": r.get::<_, String>(9)?,
+                "updated_at": r.get::<_, String>(10)?,
+                "message_count": r.get::<_, i64>(11)?,
+            }))
+        },
+    )
+    .map_err(Into::into)
+}
+
 async fn start_run(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -858,7 +962,12 @@ async fn start_run(
     check_auth(&state, &headers)?;
     if body.provider_id == "gemini_studio" {
         let auth_st = state.google_auth.get_status(&state.db).map_err(err_resp)?;
-        if !auth_st.signed_in {
+        let has_tokens = has_cloud_or_google_auth(&state.db);
+        let has_local_override = crate::providers::load_provider_key(&state.db, "gemini_studio")
+            .ok()
+            .flatten()
+            .is_some();
+        if !auth_st.signed_in && !has_tokens && !has_local_override {
             return Err((
                 StatusCode::UNAUTHORIZED,
                 Json(json!({
@@ -874,7 +983,12 @@ async fn start_run(
     } else {
         24
     };
-    let req = StartRunRequest {
+    let is_async = body.async_mode.unwrap_or(false);
+    let run_id = format!("run_{}", uuid::Uuid::new_v4().simple());
+    let user_msg_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
+    let att_meta = build_attachments_meta(&body.attachments);
+
+    let mut req = StartRunRequest {
         conversation_id: body.conversation_id,
         workspace_root: body.workspace_root,
         bot_id: body.bot_id,
@@ -896,31 +1010,92 @@ async fn start_run(
         swarm_mode: body.swarm_mode,
         browser_mode: body.browser_mode,
         computer_mode: body.computer_mode,
+        existing_user_msg_id: Some(user_msg_id.clone()),
     };
 
-    if body.async_mode.unwrap_or(false) {
-        let run_id = format!("run_{}", uuid::Uuid::new_v4().simple());
-        // Pre-insert run row synchronously so immediate GET /events finds it cleanly
-        {
-            let now = Utc::now().to_rfc3339();
-            let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
-            let auto_title: String = req.user_prompt.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();
-            conn.execute(
-                "INSERT OR IGNORE INTO conversations(id, title, bot_id, bot_version, workspace_root, provider_id, model_id, created_at, updated_at) VALUES (?1,?2,?3,1,?4,?5,?6,?7,?7)",
-                params![
-                    req.conversation_id,
-                    auto_title,
-                    req.bot_id,
-                    req.workspace_root,
-                    req.provider_id,
-                    req.model_id,
-                    now
-                ],
-            ).map_err(|e| err_resp(e.into()))?;
-            conn.execute(
-                "UPDATE conversations SET title = CASE WHEN LOWER(TRIM(title)) = 'new chat' AND ?6 != '' THEN ?6 ELSE title END, workspace_root=COALESCE(?2, workspace_root), provider_id=?3, model_id=?4, updated_at=?5 WHERE id=?1",
-                params![req.conversation_id, req.workspace_root, req.provider_id, req.model_id, now, auto_title],
-            ).map_err(|e| err_resp(e.into()))?;
+    // Synchronously persist conversation, derived non-default title, initial user message (and async run row)
+    // BEFORE returning HTTP 200 so immediate UI refreshes or New Chat clicks never lose the sent prompt.
+    let now = Utc::now().to_rfc3339();
+    let (conv_summary, user_msg_json) = {
+        let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+        let resolved_bot_id: String = conn
+            .query_row(
+                "SELECT id FROM bots WHERE id = ?1 OR slug = ?1 OR LOWER(name) = LOWER(?1) LIMIT 1",
+                params![req.bot_id],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|_| req.bot_id.clone());
+
+        let auto_title_raw: String = req
+            .user_prompt
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(60)
+            .collect();
+        let auto_title = if !auto_title_raw.is_empty() {
+            auto_title_raw
+        } else if let Some(first_att) = req.attachments.first() {
+            format!("File: {}", first_att.name).chars().take(60).collect()
+        } else {
+            String::new()
+        };
+        let initial_title = if auto_title.is_empty() {
+            "New Chat".to_string()
+        } else {
+            auto_title.clone()
+        };
+
+        conn.execute(
+            "INSERT OR IGNORE INTO conversations(id, title, bot_id, bot_version, workspace_root, provider_id, model_id, created_at, updated_at) VALUES (?1,?2,?3,1,?4,?5,?6,?7,?7)",
+            params![
+                req.conversation_id,
+                initial_title,
+                resolved_bot_id,
+                req.workspace_root,
+                req.provider_id,
+                req.model_id,
+                now
+            ],
+        )
+        .map_err(|e| err_resp(e.into()))?;
+
+        conn.execute(
+            "UPDATE conversations
+             SET title = CASE WHEN (LOWER(TRIM(title)) = 'new chat' OR TRIM(title) = '') AND ?6 != '' THEN ?6 ELSE title END,
+                 workspace_root = COALESCE(?2, workspace_root),
+                 bot_id = ?7,
+                 provider_id = ?3,
+                 model_id = ?4,
+                 updated_at = ?5
+             WHERE id = ?1",
+            params![
+                req.conversation_id,
+                req.workspace_root,
+                req.provider_id,
+                req.model_id,
+                now,
+                auto_title,
+                resolved_bot_id
+            ],
+        )
+        .map_err(|e| err_resp(e.into()))?;
+
+        let att_json_str = serde_json::to_string(&att_meta).map_err(|e| err_resp(e.into()))?;
+        conn.execute(
+            "INSERT INTO messages(id, conversation_id, role, content, attachments_json, created_at) VALUES (?1,?2,'user',?3,?4,?5)",
+            params![
+                user_msg_id,
+                req.conversation_id,
+                req.user_prompt,
+                att_json_str,
+                now
+            ],
+        )
+        .map_err(|e| err_resp(e.into()))?;
+
+        if is_async {
             conn.execute(
                 "INSERT INTO runs(id, conversation_id, workspace_root, bot_id, bot_version, execution_mode, permission_profile, provider_id, model_id, goal, success_criteria, max_cost_usd, max_steps, status, started_at)
                  VALUES (?1,?2,?3,?4,1,?5,?6,?7,?8,?9,'Verify with evidence',?10,?11,'running',?12)",
@@ -928,7 +1103,7 @@ async fn start_run(
                     run_id,
                     req.conversation_id,
                     req.workspace_root,
-                    req.bot_id,
+                    resolved_bot_id,
                     serde_json::to_string(&req.execution_mode).unwrap().trim_matches('"'),
                     serde_json::to_string(&req.permission_profile).unwrap().trim_matches('"'),
                     req.provider_id,
@@ -938,17 +1113,69 @@ async fn start_run(
                     req.max_steps.unwrap_or(10) as i64,
                     now
                 ],
-            ).map_err(|e| err_resp(e.into()))?;
+            )
+            .map_err(|e| err_resp(e.into()))?;
         }
+
+        let conv_summary = query_conversation_summary(&conn, &req.conversation_id).map_err(err_resp)?;
+        let msg_json = json!({
+            "id": user_msg_id,
+            "conversation_id": req.conversation_id,
+            "role": "user",
+            "content": req.user_prompt,
+            "attachments": att_meta,
+            "created_at": now,
+        });
+        (conv_summary, msg_json)
+    };
+
+    if is_async {
+        let conv_id = req.conversation_id.clone();
         let runs = state.runs.clone();
         let spawn_id = run_id.clone();
         tokio::spawn(async move {
-            let _ = runs.run_prompt_with_id(spawn_id, req).await;
+            if let Err(err) = runs.run_prompt_with_id(spawn_id.clone(), req).await {
+                let err_str = err.to_string();
+                let mut should_emit = false;
+                if let Ok(conn) = runs.db.conn.lock() {
+                    let end = Utc::now().to_rfc3339();
+                    if let Ok(changed) = conn.execute(
+                        "UPDATE runs SET status='failed', error_message=?2, ended_at=?3 WHERE id=?1 AND status IN ('running', 'queued', 'retrying', 'waiting_approval')",
+                        params![spawn_id, err_str, end],
+                    ) {
+                        should_emit = changed > 0;
+                    }
+                }
+                if should_emit {
+                    let _ = runs.emit_event(&spawn_id, "run_failed", None, None, &err_str, None, json!({}));
+                }
+            }
         });
-        return Ok(Json(json!({ "run_id": run_id, "status": "running" })));
+        return Ok(Json(json!({
+            "run_id": run_id,
+            "status": "running",
+            "conversation_id": conv_id,
+            "conversation": conv_summary,
+            "user_message": user_msg_json,
+        })));
     }
 
-    let out = state.runs.run_prompt(req).await.map_err(err_resp)?;
+    let conv_id = req.conversation_id.clone();
+    req.existing_user_msg_id = Some(user_msg_id);
+    let mut out = state
+        .runs
+        .run_prompt_with_id(run_id, req)
+        .await
+        .map_err(err_resp)?;
+    let latest_conv = {
+        let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+        query_conversation_summary(&conn, &conv_id).unwrap_or(conv_summary)
+    };
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("conversation_id".into(), json!(conv_id));
+        obj.insert("conversation".into(), latest_conv);
+        obj.insert("user_message".into(), user_msg_json);
+    }
     Ok(Json(out))
 }
 
@@ -1851,10 +2078,15 @@ async fn api_voice_models(
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
+    let cloud_ready = has_cloud_or_google_auth(&state.db);
+    let custom_or = crate::providers::load_provider_key(&state.db, "openrouter")
+        .ok()
+        .flatten()
+        .is_some();
     Ok(Json(json!({
         "models": list_voice_catalog(),
-        "has_openrouter_key": builtin_studio_openrouter_key().is_some()
-            || crate::providers::load_provider_key(&state.db, "openrouter").ok().flatten().is_some(),
+        "has_openrouter_key": cloud_ready || custom_or,
+        "cloud_voice_ready": cloud_ready,
         "stt_model": "gemini-4-voice-stt"
     })))
 }
@@ -2026,4 +2258,296 @@ async fn api_pet_status(
         "computer_active": desktop_st.active,
         "computer_visible": desktop_st.visible_in_ui,
     })))
+}
+
+async fn proxy_cloud_json(
+    db: &Database,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let mut jwt = ensure_cloud_access_token(db).await.map_err(|e| {
+        let msg = e.to_string();
+        let code = if msg.to_ascii_lowercase().contains("sign in with google") {
+            StatusCode::UNAUTHORIZED
+        } else {
+            StatusCode::BAD_GATEWAY
+        };
+        (code, Json(json!({ "error": msg })))
+    })?;
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .timeout(std::time::Duration::from_secs(95))
+        .build()
+        .map_err(|e| err_resp(e.into()))?;
+
+    let url = format!("{}{}", cloud_base_url(), path);
+    let mut refreshed = false;
+    loop {
+        let mut req = client.request(method.clone(), &url).bearer_auth(&jwt);
+        if let Some(ref b) = body {
+            req = req.json(b);
+        }
+        let resp = req.send().await.map_err(|e| {
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": format!("Cloud connection error: {e}") })),
+            )
+        })?;
+
+        if resp.status().as_u16() == 401 && !refreshed {
+            refreshed = true;
+            jwt = force_refresh_cloud_access_token(db)
+                .await
+                .map_err(|e| (StatusCode::UNAUTHORIZED, Json(json!({ "error": e.to_string() }))))?;
+            continue;
+        }
+
+        let st = resp.status();
+        let raw = resp.text().await.unwrap_or_default();
+        let parsed_val: Option<Value> = serde_json::from_str(&raw).ok();
+
+        if !st.is_success() {
+            let msg = extract_cloud_error_message(&raw);
+            let final_msg = if msg.is_empty() {
+                format!("Cloud request failed ({})", st.as_u16())
+            } else {
+                msg
+            };
+            let err_json = match parsed_val {
+                Some(Value::Object(mut obj)) => {
+                    obj.insert("error".to_string(), json!(final_msg));
+                    Value::Object(obj)
+                }
+                _ => json!({ "error": final_msg }),
+            };
+            let ax_status = StatusCode::from_u16(st.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            return Err((ax_status, Json(err_json)));
+        }
+
+        let val = parsed_val.unwrap_or_else(|| json!({ "ok": true }));
+        return Ok(Json(val));
+    }
+}
+
+fn cloud_default_plans() -> Value {
+    json!([
+        {
+            "code": "basic",
+            "name": "Basic",
+            "price_label": "Tekin",
+            "price_uzs": 0,
+            "daily_token_limit": 5_000_000u64,
+            "multiplier_label": "5M tokens/day"
+        },
+        {
+            "code": "pro",
+            "name": "Pro",
+            "price_label": "20k UZS / mo",
+            "price_uzs": 20_000,
+            "daily_token_limit": 25_000_000u64,
+            "multiplier_label": "25M tokens/day (1x)"
+        },
+        {
+            "code": "max",
+            "name": "Max",
+            "price_label": "100k UZS / mo",
+            "price_uzs": 100_000,
+            "daily_token_limit": 125_000_000u64,
+            "multiplier_label": "125M tokens/day (5x Pro)"
+        },
+        {
+            "code": "ultra",
+            "name": "Ultra",
+            "price_label": "200k UZS / mo",
+            "price_uzs": 200_000,
+            "daily_token_limit": 500_000_000u64,
+            "multiplier_label": "500M tokens/day (20x Pro)"
+        }
+    ])
+}
+
+async fn api_cloud_account(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let cloud_url = cloud_base_url();
+    if !has_cloud_or_google_auth(&state.db) {
+        return Ok(Json(json!({
+            "signed_in": false,
+            "is_admin": false,
+            "is_unlimited": false,
+            "plan_code": "basic",
+            "plan_name": "Basic",
+            "price_label": "Tekin",
+            "price_uzs": 0,
+            "tokens_used_today": 0,
+            "daily_token_limit": 5_000_000u64,
+            "multiplier_label": "5M tokens/day",
+            "percent_used": 0,
+            "cloud_url": cloud_url,
+            "cloud_error": Value::Null,
+            "plans": cloud_default_plans(),
+        })));
+    }
+
+    let fetched = match proxy_cloud_json(&state.db, reqwest::Method::GET, "/v1/account/quota", None).await {
+        Ok(Json(v)) => Ok(v),
+        Err((StatusCode::NOT_FOUND, _)) => {
+            proxy_cloud_json(&state.db, reqwest::Method::GET, "/v1/account", None)
+                .await
+                .map(|Json(v)| v)
+        }
+        Err(e) => Err(e),
+    };
+
+    let mut res = match fetched {
+        Ok(v) => v,
+        Err((_, Json(err_val))) => {
+            let err_msg = err_val["error"]
+                .as_str()
+                .unwrap_or("Cloud server is currently unreachable.")
+                .to_string();
+            let (local_email, local_name) = {
+                let conn = state.db.conn.lock().ok();
+                conn.and_then(|c| {
+                    c.query_row(
+                        "SELECT value FROM settings WHERE scope = 'global' AND key = 'google_oauth_profile' LIMIT 1",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .ok()
+                })
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .map(|p| {
+                    (
+                        p["email"].as_str().map(|s| s.to_string()),
+                        p["name"].as_str().map(|s| s.to_string()),
+                    )
+                })
+                .unwrap_or((None, None))
+            };
+            return Ok(Json(json!({
+                "signed_in": true,
+                "email": local_email,
+                "name": local_name,
+                "display_name": local_name,
+                "is_admin": false,
+                "is_unlimited": false,
+                "plan_code": "basic",
+                "plan_name": "Basic",
+                "price_label": "Tekin",
+                "price_uzs": 0,
+                "tokens_used_today": 0,
+                "daily_token_limit": 5_000_000u64,
+                "multiplier_label": "5M tokens/day",
+                "percent_used": 0,
+                "cloud_url": cloud_url,
+                "cloud_error": err_msg,
+                "plans": cloud_default_plans(),
+            })));
+        }
+    };
+
+    if let Some(obj) = res.as_object_mut() {
+        obj.entry("signed_in".to_string()).or_insert_with(|| json!(true));
+        obj.entry("cloud_url".to_string()).or_insert_with(|| json!(cloud_url));
+        obj.entry("cloud_error".to_string()).or_insert_with(|| Value::Null);
+        obj.entry("plans".to_string()).or_insert_with(cloud_default_plans);
+    }
+    Ok(Json(res))
+}
+
+#[derive(Deserialize)]
+struct CloudRedeemBody {
+    code: String,
+}
+
+async fn api_cloud_redeem(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<CloudRedeemBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let trimmed = body.code.trim();
+    if trimmed.is_empty() {
+        return Err(err_resp(anyhow::anyhow!("Redeem code cannot be empty")));
+    }
+    proxy_cloud_json(
+        &state.db,
+        reqwest::Method::POST,
+        "/v1/billing/redeem",
+        Some(json!({ "code": trimmed })),
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct CloudAdminGrantPlanBody {
+    email: String,
+    plan_code: String,
+    duration_days: Option<i64>,
+}
+
+async fn api_cloud_admin_grant_plan(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<CloudAdminGrantPlanBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let mut payload = json!({
+        "email": body.email.trim(),
+        "plan_code": body.plan_code.trim(),
+    });
+    if let Some(days) = body.duration_days {
+        payload["duration_days"] = json!(days);
+    }
+    proxy_cloud_json(
+        &state.db,
+        reqwest::Method::POST,
+        "/v1/admin/grant-plan",
+        Some(payload),
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct CloudAdminCreateCodeBody {
+    plan_code: String,
+    duration_days: Option<i64>,
+    target_email: Option<String>,
+}
+
+async fn api_cloud_admin_create_code(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<CloudAdminCreateCodeBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let mut payload = json!({
+        "plan_code": body.plan_code.trim(),
+    });
+    if let Some(days) = body.duration_days {
+        payload["duration_days"] = json!(days);
+    }
+    if let Some(email) = body.target_email.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        payload["target_email"] = json!(email);
+    }
+    proxy_cloud_json(
+        &state.db,
+        reqwest::Method::POST,
+        "/v1/admin/codes",
+        Some(payload),
+    )
+    .await
+}
+
+async fn api_cloud_admin_list_codes(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    proxy_cloud_json(&state.db, reqwest::Method::GET, "/v1/admin/codes", None).await
 }

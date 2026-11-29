@@ -1,13 +1,16 @@
 use crate::db::Database;
+use crate::providers::cloud_base_url;
 use crate::security::DpapiSecretStore;
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use url::Url;
@@ -18,6 +21,8 @@ const DEFAULT_USERINFO_URL: &str = "https://openidconnect.googleapis.com/v1/user
 const BUILTIN_GOOGLE_CLIENT_ID: Option<&str> = option_env!("GEMINI_BOTS_GOOGLE_CLIENT_ID");
 const BUILTIN_GOOGLE_CLIENT_SECRET: Option<&str> = option_env!("GEMINI_BOTS_GOOGLE_CLIENT_SECRET");
 
+static CLOUD_TOKEN_REFRESH_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GoogleUserProfile {
     pub sub: String,
@@ -27,13 +32,26 @@ pub struct GoogleUserProfile {
     pub email_verified: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct GoogleTokenBundle {
     pub access_token: String,
+    #[serde(default)]
     pub refresh_token: Option<String>,
+    #[serde(default)]
     pub expires_at: Option<String>,
+    #[serde(default)]
     pub scope: Option<String>,
+    #[serde(default)]
+    pub id_token: Option<String>,
+    #[serde(default)]
+    pub cloud_access_token: Option<String>,
+    #[serde(default)]
+    pub cloud_refresh_token: Option<String>,
+    #[serde(default)]
+    pub cloud_expires_at: Option<i64>,
 }
+
+pub type GoogleTokenPayload = GoogleTokenBundle;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GoogleAuthStatus {
@@ -53,6 +71,7 @@ pub struct StartLoopbackOptions {
     pub auth_base_url: Option<String>,
     pub token_url: Option<String>,
     pub userinfo_url: Option<String>,
+    pub cloud_base_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -81,13 +100,12 @@ impl GoogleAuthManager {
     pub fn get_status(&self, db: &Database) -> Result<GoogleAuthStatus> {
         let client_id = resolve_client_id(db)?;
         let client_secret = resolve_client_secret(db)?;
-        let tokens_raw = read_global_setting(db, "google_oauth_tokens")?;
         let profile_raw = read_global_setting(db, "google_oauth_profile")?;
 
         let user: Option<GoogleUserProfile> = profile_raw
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok());
-        let signed_in = user.is_some() && tokens_raw.is_some();
+        let signed_in = user.is_some() && has_cloud_or_google_auth(db);
 
         let (pending, last_error) = {
             let st = self.state.lock().map_err(|_| anyhow!("GoogleAuth lock"))?;
@@ -166,6 +184,7 @@ impl GoogleAuthManager {
         let userinfo_url = opts
             .userinfo_url
             .unwrap_or_else(|| DEFAULT_USERINFO_URL.to_string());
+        let resolved_cloud_url = opts.cloud_base_url.unwrap_or_else(cloud_base_url);
 
         let mut url = Url::parse(&auth_base).context("Invalid Google auth URL")?;
         url.query_pairs_mut()
@@ -207,6 +226,7 @@ impl GoogleAuthManager {
                 redirect_clone,
                 token_url,
                 userinfo_url,
+                resolved_cloud_url,
             )
             .await;
 
@@ -245,13 +265,66 @@ impl GoogleAuthManager {
     }
 
     pub fn logout(&self, db: &Database) -> Result<GoogleAuthStatus> {
+        let prev_tokens = load_stored_tokens(db).ok().flatten();
         delete_global_setting(db, "google_oauth_tokens")?;
         delete_global_setting(db, "google_oauth_profile")?;
+        delete_global_setting(db, "cloud_auth_tokens")?;
         if let Ok(mut st) = self.state.lock() {
             st.pending = false;
             st.last_error = None;
         }
+        if let Some(tokens) = prev_tokens {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let base_url = cloud_base_url();
+                handle.spawn(async move {
+                    let _ = revoke_tokens_best_effort(&base_url, &tokens).await;
+                });
+            }
+        }
         self.get_status(db)
+    }
+}
+
+async fn revoke_tokens_best_effort(cloud_url: &str, tokens: &GoogleTokenBundle) {
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(6))
+        .build()
+    else {
+        return;
+    };
+
+    if tokens.cloud_refresh_token.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || tokens.cloud_access_token.as_deref().is_some_and(|s| !s.trim().is_empty())
+    {
+        let mut req = client.post(format!("{}/v1/auth/logout", cloud_url.trim_end_matches('/')));
+        if let Some(jwt) = tokens.cloud_access_token.as_deref().filter(|s| !s.trim().is_empty()) {
+            req = req.bearer_auth(jwt);
+        }
+        let _ = req
+            .json(&json!({
+                "refresh_token": tokens.cloud_refresh_token,
+            }))
+            .send()
+            .await;
+    }
+
+    let is_local_cloud = cloud_url.contains("127.0.0.1") || cloud_url.contains("localhost");
+    let google_tok = tokens
+        .refresh_token
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            let at = tokens.access_token.trim();
+            if at.is_empty() { None } else { Some(at) }
+        });
+    if let Some(tok) = google_tok {
+        if !is_local_cloud && !tok.contains("mock") && !tok.contains("test") {
+            let _ = client
+                .post("https://oauth2.googleapis.com/revoke")
+                .form(&[("token", tok)])
+                .send()
+                .await;
+        }
     }
 }
 
@@ -265,6 +338,7 @@ async fn handle_loopback_callback(
     redirect_uri: String,
     token_url: String,
     userinfo_url: String,
+    cloud_url: String,
 ) -> Result<()> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
     loop {
@@ -343,13 +417,24 @@ async fn handle_loopback_callback(
 
         match exchange {
             Ok((tokens, profile)) => {
-                let enc_tokens = DpapiSecretStore::protect(&serde_json::to_string(&tokens)?)?;
-                write_global_setting(&db, "google_oauth_tokens", &enc_tokens)?;
+                save_stored_tokens(&db, &tokens)?;
                 write_global_setting(
                     &db,
                     "google_oauth_profile",
                     &serde_json::to_string(&profile)?,
                 )?;
+                let db_cloud = db.clone();
+                let cloud_url_bg = cloud_url.clone();
+                let token_url_bg = token_url.clone();
+                tokio::spawn(async move {
+                    let _ = ensure_cloud_access_token_with_urls(
+                        &db_cloud,
+                        &cloud_url_bg,
+                        &token_url_bg,
+                        false,
+                    )
+                    .await;
+                });
                 write_html_response(
                     &mut socket,
                     "200 OK",
@@ -420,6 +505,11 @@ async fn exchange_code_and_fetch_profile(
         .ok_or_else(|| anyhow!("Missing access_token in Google response"))?
         .to_string();
     let refresh_token = tok_json["refresh_token"].as_str().map(str::to_string);
+    let id_token = tok_json["id_token"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let expires_in = tok_json["expires_in"].as_i64().unwrap_or(3600);
     let expires_at = (Utc::now() + ChronoDuration::seconds(expires_in)).to_rfc3339();
     let scope = tok_json["scope"].as_str().map(str::to_string);
@@ -463,6 +553,10 @@ async fn exchange_code_and_fetch_profile(
             refresh_token,
             expires_at: Some(expires_at),
             scope,
+            id_token,
+            cloud_access_token: None,
+            cloud_refresh_token: None,
+            cloud_expires_at: None,
         },
         GoogleUserProfile {
             sub,
@@ -652,6 +746,371 @@ fn resolve_client_secret(db: &Database) -> Result<Option<String>> {
     Ok(None)
 }
 
+pub fn load_stored_tokens(db: &Database) -> Result<Option<GoogleTokenBundle>> {
+    let Some(enc) = read_global_setting(db, "google_oauth_tokens")? else {
+        return Ok(None);
+    };
+    if enc.trim().is_empty() {
+        return Ok(None);
+    }
+    let plain = DpapiSecretStore::unprotect(&enc)?;
+    let bundle: GoogleTokenBundle =
+        serde_json::from_str(&plain).context("Invalid stored Google token bundle")?;
+    Ok(Some(bundle))
+}
+
+pub fn save_stored_tokens(db: &Database, tokens: &GoogleTokenBundle) -> Result<()> {
+    let enc = DpapiSecretStore::protect(&serde_json::to_string(tokens)?)?;
+    write_global_setting(db, "google_oauth_tokens", &enc)
+}
+
+pub fn has_cloud_or_google_auth(db: &Database) -> bool {
+    match load_stored_tokens(db) {
+        Ok(Some(t)) => {
+            !t.access_token.trim().is_empty()
+                || t.id_token.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || t.refresh_token.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || t.cloud_access_token.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || t.cloud_refresh_token.as_deref().is_some_and(|s| !s.trim().is_empty())
+        }
+        _ => false,
+    }
+}
+
+fn is_google_token_expiring(tokens: &GoogleTokenBundle) -> bool {
+    let Some(raw_exp) = tokens.expires_at.as_deref().filter(|s| !s.trim().is_empty()) else {
+        return false;
+    };
+    let Ok(parsed) = DateTime::parse_from_rfc3339(raw_exp) else {
+        return false;
+    };
+    parsed.with_timezone(&Utc) - Utc::now() <= ChronoDuration::seconds(60)
+}
+
+fn extract_auth_error(json_val: &Value, raw_text: &str) -> String {
+    json_val["error_description"]
+        .as_str()
+        .or_else(|| json_val["error"].as_str())
+        .or_else(|| json_val["error"]["message"].as_str())
+        .or_else(|| json_val["message"].as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let trimmed = raw_text.trim();
+            if trimmed.is_empty() {
+                "Authentication endpoint error".to_string()
+            } else {
+                trimmed.chars().take(240).collect()
+            }
+        })
+}
+
+fn save_tokens_if_session_unchanged(
+    db: &Database,
+    expected_access: &str,
+    expected_refresh: Option<&str>,
+    updated: &GoogleTokenBundle,
+) -> Result<bool> {
+    let Some(cur) = load_stored_tokens(db)? else {
+        return Ok(false);
+    };
+    if cur.access_token != expected_access || cur.refresh_token.as_deref() != expected_refresh {
+        return Ok(false);
+    }
+    save_stored_tokens(db, updated)?;
+    Ok(true)
+}
+
+pub async fn refresh_google_tokens(db: &Database) -> Result<GoogleTokenBundle> {
+    refresh_google_tokens_with_url(db, DEFAULT_TOKEN_URL).await
+}
+
+pub async fn refresh_google_tokens_with_url(
+    db: &Database,
+    token_url: &str,
+) -> Result<GoogleTokenBundle> {
+    let mut tokens = load_stored_tokens(db)?.ok_or_else(|| {
+        anyhow!("Sign in with Google to use Gemini Bots Cloud models and voice.")
+    })?;
+    let expected_access = tokens.access_token.clone();
+    let expected_refresh = tokens.refresh_token.clone();
+    let refresh_tok = tokens
+        .refresh_token
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| anyhow!("Google refresh token missing; please sign in with Google again."))?;
+    let client_id = resolve_client_id(db)?
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| anyhow!("Google Client ID is not configured."))?;
+    let client_secret = resolve_client_secret(db)?;
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(30))
+        .build()?;
+
+    let mut form: Vec<(&str, &str)> = vec![
+        ("grant_type", "refresh_token"),
+        ("refresh_token", &refresh_tok),
+        ("client_id", &client_id),
+    ];
+    if let Some(ref sec) = client_secret {
+        if !sec.trim().is_empty() {
+            form.push(("client_secret", sec.trim()));
+        }
+    }
+
+    let resp = client.post(token_url).form(&form).send().await?;
+    let status = resp.status();
+    let raw = resp.text().await.unwrap_or_default();
+    let tok_json: Value = serde_json::from_str(&raw).unwrap_or_default();
+    if !status.is_success() {
+        let msg = extract_auth_error(&tok_json, &raw);
+        return Err(anyhow!("Google token refresh failed ({status}): {msg}"));
+    }
+
+    if let Some(new_at) = tok_json["access_token"].as_str().filter(|s| !s.trim().is_empty()) {
+        tokens.access_token = new_at.to_string();
+    }
+    if let Some(new_id) = tok_json["id_token"].as_str().filter(|s| !s.trim().is_empty()) {
+        tokens.id_token = Some(new_id.to_string());
+    } else {
+        // Never leave a stale/expired id_token attached to a newly refreshed access_token.
+        tokens.id_token = None;
+    }
+    if let Some(new_rt) = tok_json["refresh_token"].as_str().filter(|s| !s.trim().is_empty()) {
+        tokens.refresh_token = Some(new_rt.to_string());
+    }
+    if let Some(new_scope) = tok_json["scope"].as_str().filter(|s| !s.trim().is_empty()) {
+        tokens.scope = Some(new_scope.to_string());
+    }
+    let expires_in = tok_json["expires_in"].as_i64().unwrap_or(3600);
+    tokens.expires_at = Some((Utc::now() + ChronoDuration::seconds(expires_in)).to_rfc3339());
+
+    if !save_tokens_if_session_unchanged(db, &expected_access, expected_refresh.as_deref(), &tokens)? {
+        return Err(anyhow!(
+            "Sign in with Google to use Gemini Bots Cloud models and voice."
+        ));
+    }
+    Ok(tokens)
+}
+
+pub async fn ensure_cloud_access_token(db: &Database) -> Result<String> {
+    ensure_cloud_access_token_with_urls(db, &cloud_base_url(), DEFAULT_TOKEN_URL, false).await
+}
+
+pub async fn force_refresh_cloud_access_token(db: &Database) -> Result<String> {
+    ensure_cloud_access_token_with_urls(db, &cloud_base_url(), DEFAULT_TOKEN_URL, true).await
+}
+
+async fn ensure_cloud_access_token_with_urls(
+    db: &Database,
+    cloud_url: &str,
+    google_token_url: &str,
+    force_refresh: bool,
+) -> Result<String> {
+    let Some(initial_tokens) = load_stored_tokens(db)? else {
+        return Err(anyhow!(
+            "Sign in with Google to use Gemini Bots Cloud models and voice."
+        ));
+    };
+
+    let has_any_token = !initial_tokens.access_token.trim().is_empty()
+        || initial_tokens.id_token.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || initial_tokens.refresh_token.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || initial_tokens.cloud_access_token.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || initial_tokens.cloud_refresh_token.as_deref().is_some_and(|s| !s.trim().is_empty());
+    if !has_any_token {
+        return Err(anyhow!(
+            "Sign in with Google to use Gemini Bots Cloud models and voice."
+        ));
+    }
+
+    let now_ts = Utc::now().timestamp();
+    if !force_refresh {
+        if let (Some(tok), Some(exp)) = (
+            initial_tokens.cloud_access_token.as_deref().filter(|s| !s.trim().is_empty()),
+            initial_tokens.cloud_expires_at,
+        ) {
+            if exp - now_ts > 60 {
+                return Ok(tok.to_string());
+            }
+        }
+    }
+
+    let prev_cloud_tok = initial_tokens.cloud_access_token.clone();
+    let lock = CLOUD_TOKEN_REFRESH_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
+    let _guard = lock.lock().await;
+
+    let Some(mut tokens) = load_stored_tokens(db)? else {
+        return Err(anyhow!(
+            "Sign in with Google to use Gemini Bots Cloud models and voice."
+        ));
+    };
+    let mut session_access = tokens.access_token.clone();
+    let mut session_refresh = tokens.refresh_token.clone();
+    let now_ts2 = Utc::now().timestamp();
+    if let (Some(tok), Some(exp)) = (
+        tokens.cloud_access_token.as_deref().filter(|s| !s.trim().is_empty()),
+        tokens.cloud_expires_at,
+    ) {
+        if exp - now_ts2 > 60 && (!force_refresh || prev_cloud_tok.as_deref() != Some(tok)) {
+            return Ok(tok.to_string());
+        }
+    }
+
+    let cloud_base = cloud_url.trim_end_matches('/');
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(95))
+        .build()?;
+
+    let has_google_creds = !tokens.access_token.trim().is_empty()
+        || tokens.id_token.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || tokens.refresh_token.as_deref().is_some_and(|s| !s.trim().is_empty());
+
+    // 1. Try Cloud refresh_token rotation via /v1/auth/pkce/token
+    if let Some(cloud_rt) = tokens
+        .cloud_refresh_token
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let resp = client
+            .post(format!("{cloud_base}/v1/auth/pkce/token"))
+            .json(&json!({
+                "refresh_token": cloud_rt,
+                "device_name": "Gemini Bots Desktop"
+            }))
+            .send()
+            .await
+            .context("Failed to connect to Gemini Bots Cloud auth refresh endpoint")?;
+        let st = resp.status();
+        let raw = resp.text().await.unwrap_or_default();
+        let val: Value = serde_json::from_str(&raw).unwrap_or_default();
+        if st.is_success() {
+            if let Some(access_tok) = val["access_token"].as_str().filter(|s| !s.trim().is_empty()) {
+                let next_rt = val["refresh_token"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+                    .or(tokens.cloud_refresh_token.clone());
+                let expires_in = val["expires_in"].as_i64().unwrap_or(900);
+                tokens.cloud_access_token = Some(access_tok.to_string());
+                tokens.cloud_refresh_token = next_rt;
+                tokens.cloud_expires_at = Some(Utc::now().timestamp() + expires_in);
+                if !save_tokens_if_session_unchanged(
+                    db,
+                    &session_access,
+                    session_refresh.as_deref(),
+                    &tokens,
+                )? {
+                    return Err(anyhow!(
+                        "Sign in with Google to use Gemini Bots Cloud models and voice."
+                    ));
+                }
+                return Ok(access_tok.to_string());
+            }
+        }
+        let code_u16 = st.as_u16();
+        if !(has_google_creds && matches!(code_u16, 400 | 401 | 403)) {
+            let msg = extract_auth_error(&val, &raw);
+            return Err(anyhow!("Cloud token refresh failed ({st}): {msg}"));
+        }
+        // Cloud refresh token was rejected/expired; clear stale Cloud tokens and fall back to Google token exchange.
+        tokens.cloud_access_token = None;
+        tokens.cloud_refresh_token = None;
+        tokens.cloud_expires_at = None;
+    }
+
+    // 2. Exchange Google id_token / access_token with Cloud /v1/auth/google
+    if !has_google_creds {
+        return Err(anyhow!(
+            "Sign in with Google to use Gemini Bots Cloud models and voice."
+        ));
+    }
+
+    let mut google_refreshed = false;
+    if is_google_token_expiring(&tokens)
+        && tokens.refresh_token.as_deref().is_some_and(|s| !s.trim().is_empty())
+    {
+        if let Ok(updated) = refresh_google_tokens_with_url(db, google_token_url).await {
+            session_access = updated.access_token.clone();
+            session_refresh = updated.refresh_token.clone();
+            tokens = updated;
+            google_refreshed = true;
+        }
+    }
+
+    for attempt in 0..2 {
+        let id_tok_opt = tokens.id_token.as_deref().filter(|s| !s.trim().is_empty());
+        let acc_tok_opt = {
+            let t = tokens.access_token.trim();
+            if t.is_empty() { None } else { Some(t) }
+        };
+        let resp = client
+            .post(format!("{cloud_base}/v1/auth/google"))
+            .json(&json!({
+                "id_token": id_tok_opt,
+                "access_token": acc_tok_opt,
+                "device_name": "Gemini Bots Desktop"
+            }))
+            .send()
+            .await
+            .context("Failed to connect to Gemini Bots Cloud Google auth endpoint")?;
+        let st = resp.status();
+        let raw = resp.text().await.unwrap_or_default();
+        let val: Value = serde_json::from_str(&raw).unwrap_or_default();
+
+        if st.is_success() {
+            let access_tok = val["access_token"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| anyhow!("Cloud auth response missing access_token"))?
+                .to_string();
+            let cloud_rt = val["refresh_token"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string);
+            let expires_in = val["expires_in"].as_i64().unwrap_or(900);
+            tokens.cloud_access_token = Some(access_tok.clone());
+            if cloud_rt.is_some() {
+                tokens.cloud_refresh_token = cloud_rt;
+            }
+            tokens.cloud_expires_at = Some(Utc::now().timestamp() + expires_in);
+            if !save_tokens_if_session_unchanged(
+                db,
+                &session_access,
+                session_refresh.as_deref(),
+                &tokens,
+            )? {
+                return Err(anyhow!(
+                    "Sign in with Google to use Gemini Bots Cloud models and voice."
+                ));
+            }
+            return Ok(access_tok);
+        }
+
+        if attempt == 0
+            && st.as_u16() == 401
+            && !google_refreshed
+            && tokens.refresh_token.as_deref().is_some_and(|s| !s.trim().is_empty())
+        {
+            google_refreshed = true;
+            if let Ok(updated) = refresh_google_tokens_with_url(db, google_token_url).await {
+                session_access = updated.access_token.clone();
+                session_refresh = updated.refresh_token.clone();
+                tokens = updated;
+                continue;
+            }
+        }
+
+        let msg = extract_auth_error(&val, &raw);
+        return Err(anyhow!("Cloud Google authentication failed ({st}): {msg}"));
+    }
+
+    Err(anyhow!("Cloud Google authentication failed after retry"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -665,7 +1124,9 @@ mod tests {
         let db = Arc::new(Database::open_with_migrations(&dir.path().join("studio.db")).unwrap());
         let mgr = GoogleAuthManager::new();
 
-        // Mock Google OAuth token + userinfo endpoints on localhost
+        // Mock Google OAuth token + userinfo + Cloud /v1/auth/google endpoints on localhost
+        let cloud_warmup_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cloud_warmup_c = cloud_warmup_hits.clone();
         let app = Router::new()
             .route(
                 "/token",
@@ -673,6 +1134,7 @@ mod tests {
                     Json(json!({
                         "access_token": "ya29.mock_access_token_xyz",
                         "refresh_token": "1//0g_mock_refresh_xyz",
+                        "id_token": "eyJ.mock_loopback_id_token",
                         "expires_in": 3600,
                         "scope": "openid email profile"
                     }))
@@ -688,6 +1150,21 @@ mod tests {
                         "picture": "https://example.invalid/avatar.png",
                         "email_verified": true
                     }))
+                }),
+            )
+            .route(
+                "/v1/auth/google",
+                post(move |Json(body): Json<Value>| {
+                    let hits = cloud_warmup_c.clone();
+                    async move {
+                        hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        assert_eq!(body["id_token"], "eyJ.mock_loopback_id_token");
+                        Json(json!({
+                            "access_token": "cloud.jwt.eager",
+                            "refresh_token": "rt_cloud_eager",
+                            "expires_in": 900
+                        }))
+                    }
                 }),
             );
         let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -716,6 +1193,7 @@ mod tests {
                     auth_base_url: Some(format!("http://{mock_addr}/auth")),
                     token_url: Some(format!("http://{mock_addr}/token")),
                     userinfo_url: Some(format!("http://{mock_addr}/userinfo")),
+                    cloud_base_url: Some(format!("http://{mock_addr}")),
                 },
             )
             .await
@@ -748,6 +1226,28 @@ mod tests {
             signed_status.user.as_ref().unwrap().email,
             "kai@geminibots.local"
         );
+
+        // Wait briefly for eager background Cloud exchange to persist Cloud JWT
+        for _ in 0..30 {
+            if load_stored_tokens(&db)
+                .ok()
+                .flatten()
+                .and_then(|t| t.cloud_access_token)
+                .as_deref()
+                == Some("cloud.jwt.eager")
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+        assert_eq!(
+            cloud_warmup_hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "Loopback callback must eagerly warm Cloud session via POST /v1/auth/google"
+        );
+        let warmed = load_stored_tokens(&db).unwrap().unwrap();
+        assert_eq!(warmed.id_token.as_deref(), Some("eyJ.mock_loopback_id_token"));
+        assert_eq!(warmed.cloud_access_token.as_deref(), Some("cloud.jwt.eager"));
 
         // Verify stored token blob is encrypted (not plaintext ya29.)
         let raw_tok = read_global_setting(&db, "google_oauth_tokens").unwrap().unwrap();
@@ -786,5 +1286,153 @@ mod tests {
             .await
             .expect("Expected inlined avatar data URI");
         assert!(data_uri.starts_with("data:image/png;base64,"));
+    }
+
+    #[tokio::test]
+    async fn cloud_token_acquisition_refresh_and_logout() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open_with_migrations(&dir.path().join("studio.db")).unwrap());
+        let mgr = GoogleAuthManager::new();
+        mgr.save_config(&db, "1234567890-abc.apps.googleusercontent.com", Some("sec-123"))
+            .unwrap();
+
+        // Signed out error message
+        let err = ensure_cloud_access_token(&db).await.unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "Sign in with Google to use Gemini Bots Cloud models and voice."
+        );
+
+        let google_refresh_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let google_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pkce_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let gr_calls_c = google_refresh_calls.clone();
+        let g_calls_c = google_calls.clone();
+        let p_calls_c = pkce_calls.clone();
+
+        let app = Router::new()
+            .route(
+                "/google/token",
+                post(move || {
+                    let c = gr_calls_c.clone();
+                    async move {
+                        let n = c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if n == 0 {
+                            Json(json!({
+                                "access_token": "ya29.refreshed_google",
+                                "id_token": "eyJ.refreshed_id_token",
+                                "expires_in": 3600
+                            }))
+                        } else {
+                            // Refresh response without id_token must clear stale id_token
+                            Json(json!({
+                                "access_token": "ya29.refreshed_no_id",
+                                "expires_in": 3600
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/auth/google",
+                post(move |Json(body): Json<Value>| {
+                    let c = g_calls_c.clone();
+                    async move {
+                        c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        assert_eq!(body["device_name"], "Gemini Bots Desktop");
+                        Json(json!({
+                            "access_token": "cloud.jwt.v1",
+                            "refresh_token": "rt_cloud_v1",
+                            "expires_in": 900
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/auth/pkce/token",
+                post(move |Json(body): Json<Value>| {
+                    let c = p_calls_c.clone();
+                    async move {
+                        c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        assert_eq!(body["refresh_token"], "rt_cloud_v1");
+                        Json(json!({
+                            "access_token": "cloud.jwt.v2",
+                            "refresh_token": "rt_cloud_v2",
+                            "expires_in": 900
+                        }))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cloud_url = format!("http://{addr}");
+        let google_tok_url = format!("http://{addr}/google/token");
+
+        // Save initial Google tokens (with id_token, no Cloud tokens yet)
+        save_stored_tokens(
+            &db,
+            &GoogleTokenBundle {
+                access_token: "ya29.initial".into(),
+                refresh_token: Some("1//google_rt".into()),
+                expires_at: Some((Utc::now() + ChronoDuration::seconds(3600)).to_rfc3339()),
+                scope: Some("openid email profile".into()),
+                id_token: Some("eyJ.initial_id_token".into()),
+                cloud_access_token: None,
+                cloud_refresh_token: None,
+                cloud_expires_at: None,
+            },
+        )
+        .unwrap();
+
+        // 1. Exchanges Google tokens for Cloud JWT
+        let t1 = ensure_cloud_access_token_with_urls(&db, &cloud_url, &google_tok_url, false)
+            .await
+            .unwrap();
+        assert_eq!(t1, "cloud.jwt.v1");
+        assert_eq!(google_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 2. Cached Cloud JWT (>60s left) returns without network call
+        let t1_cached =
+            ensure_cloud_access_token_with_urls(&db, &cloud_url, &google_tok_url, false)
+                .await
+                .unwrap();
+        assert_eq!(t1_cached, "cloud.jwt.v1");
+        assert_eq!(google_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(pkce_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 3. Expired Cloud JWT uses /v1/auth/pkce/token refresh rotation
+        let mut stored = load_stored_tokens(&db).unwrap().unwrap();
+        stored.cloud_expires_at = Some(Utc::now().timestamp() + 10);
+        save_stored_tokens(&db, &stored).unwrap();
+
+        let t2 = ensure_cloud_access_token_with_urls(&db, &cloud_url, &google_tok_url, false)
+            .await
+            .unwrap();
+        assert_eq!(t2, "cloud.jwt.v2");
+        assert_eq!(pkce_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 4. Refresh Google tokens directly (with and without id_token in response)
+        let refreshed_g = refresh_google_tokens_with_url(&db, &google_tok_url)
+            .await
+            .unwrap();
+        assert_eq!(refreshed_g.access_token, "ya29.refreshed_google");
+        assert_eq!(refreshed_g.id_token.as_deref(), Some("eyJ.refreshed_id_token"));
+
+        let refreshed_no_id = refresh_google_tokens_with_url(&db, &google_tok_url)
+            .await
+            .unwrap();
+        assert_eq!(refreshed_no_id.access_token, "ya29.refreshed_no_id");
+        assert!(
+            refreshed_no_id.id_token.is_none(),
+            "Stale id_token must be cleared when refresh endpoint omits id_token"
+        );
+
+        // 5. Logout clears both Google and Cloud tokens cleanly
+        mgr.logout(&db).unwrap();
+        assert!(load_stored_tokens(&db).unwrap().is_none());
     }
 }

@@ -1,5 +1,7 @@
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
+import http from 'node:http';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -7,6 +9,14 @@ import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { startDemoServer } from '../../fixtures/checkout-bug-demo/src/server.js';
 import { startMcpHttpFixture } from '../../fixtures/mcp-http-fixture/server.mjs';
+import { renderSafeMarkdown, splitBotMentions } from '../../apps/desktop/src/lib/markdown.ts';
+import { buildMinimapGroups } from '../../apps/desktop/src/components/ChatMinimapRail.tsx';
+import { formatModelDisplayName } from '../../apps/desktop/src/lib/runtime.ts';
+import {
+  BOT_FINISHES,
+  BOT_SHAPES,
+  getDefaultAvatarForBot,
+} from '../../apps/desktop/src/components/GeminiBot3D.tsx';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..', '..');
@@ -35,13 +45,212 @@ async function waitForHealth(url: string, timeoutMs = 20000) {
 describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', () => {
   let runtimeProc: ChildProcess;
   let viteProc: ChildProcess;
+  let cloudMockServer: http.Server;
+  let cloudMockUrl = '';
   let runtimePort = 43188;
   let runtimeToken = 'e2e-runtime-token-local';
   let dataDir = '';
   let runtimeExe = '';
 
+  const CLOUD_PLANS = [
+    { code: 'basic', name: 'Basic', price_label: 'Tekin', price_uzs: 0, daily_token_limit: 5_000_000, multiplier_label: '5M tokens/day' },
+    { code: 'pro', name: 'Pro', price_label: '20k UZS / mo', price_uzs: 20_000, daily_token_limit: 25_000_000, multiplier_label: '25M tokens/day (1x)' },
+    { code: 'max', name: 'Max', price_label: '100k UZS / mo', price_uzs: 100_000, daily_token_limit: 125_000_000, multiplier_label: '125M tokens/day (5x Pro)' },
+    { code: 'ultra', name: 'Ultra', price_label: '200k UZS / mo', price_uzs: 200_000, daily_token_limit: 500_000_000, multiplier_label: '500M tokens/day (20x Pro)' },
+  ];
+
+  const cloudState = {
+    currentEmail: 'user@gmail.com',
+    accounts: new Map<string, {
+      signed_in: boolean;
+      email: string;
+      display_name: string;
+      is_admin: boolean;
+      is_unlimited: boolean;
+      plan_code: string;
+      tokens_used_today: number;
+      plan_expires_at: string | null;
+    }>([
+      ['user@gmail.com', {
+        signed_in: true,
+        email: 'user@gmail.com',
+        display_name: 'Regular Tester',
+        is_admin: false,
+        is_unlimited: false,
+        plan_code: 'basic',
+        tokens_used_today: 1_200_000,
+        plan_expires_at: null,
+      }],
+      ['admin@gmail.com', {
+        signed_in: true,
+        email: 'admin@gmail.com',
+        display_name: 'Studio Admin',
+        is_admin: true,
+        is_unlimited: true,
+        plan_code: 'ultra',
+        tokens_used_today: 42_000,
+        plan_expires_at: null,
+      }],
+    ]),
+    codes: [] as Array<{
+      id: string;
+      code: string;
+      code_preview: string;
+      plan_code: string;
+      duration_days: number;
+      target_email: string | null;
+      redeemed_by_email: string | null;
+      redeemed_at: string | null;
+      created_at: string;
+    }>,
+  };
+
+  function buildAccountPayload(email = cloudState.currentEmail) {
+    const acc = cloudState.accounts.get(email) || {
+      signed_in: true,
+      email,
+      display_name: email.split('@')[0],
+      is_admin: false,
+      is_unlimited: false,
+      plan_code: 'basic',
+      tokens_used_today: 0,
+      plan_expires_at: null,
+    };
+    const plan = CLOUD_PLANS.find((p) => p.code === acc.plan_code) || CLOUD_PLANS[0];
+    const limit = acc.is_unlimited ? null : plan.daily_token_limit;
+    const percent_used = limit && limit > 0 ? Number(((acc.tokens_used_today / limit) * 100).toFixed(2)) : 0;
+    return {
+      signed_in: acc.signed_in,
+      email: acc.email,
+      display_name: acc.display_name,
+      is_admin: acc.is_admin,
+      is_unlimited: acc.is_unlimited,
+      plan_code: plan.code,
+      plan_name: plan.name,
+      price_uzs: plan.price_uzs,
+      tokens_used_today: acc.tokens_used_today,
+      daily_token_limit: limit,
+      percent_used,
+      plan_expires_at: acc.plan_expires_at,
+      cloud_url: cloudMockUrl,
+      plans: CLOUD_PLANS,
+    };
+  }
+
+  function handleCloudAction(method: string, urlPath: string, body: any): { status: number; json: any } {
+    const cleanPath = urlPath.split('?')[0];
+    if (method === 'GET' && (cleanPath === '/healthz' || cleanPath === '/readyz')) {
+      return { status: 200, json: { ok: true, ready: true } };
+    }
+    if (method === 'GET' && (cleanPath === '/api/cloud/account' || cleanPath === '/v1/account' || cleanPath === '/v1/billing/account')) {
+      return { status: 200, json: buildAccountPayload(cloudState.currentEmail) };
+    }
+    if (method === 'POST' && (cleanPath === '/api/cloud/redeem' || cleanPath === '/v1/billing/redeem' || cleanPath === '/v1/redeem')) {
+      const code = String(body?.code || '').trim();
+      const entry = cloudState.codes.find((c) => c.code === code);
+      if (!entry) return { status: 404, json: { error: 'Activation code not found.' } };
+      if (entry.redeemed_by_email) return { status: 409, json: { error: 'Activation code was already redeemed.' } };
+      if (entry.target_email && entry.target_email.toLowerCase() !== cloudState.currentEmail.toLowerCase()) {
+        return { status: 403, json: { error: 'This activation code is locked to another Gmail.' } };
+      }
+      entry.redeemed_by_email = cloudState.currentEmail;
+      entry.redeemed_at = new Date().toISOString();
+      const acc = cloudState.accounts.get(cloudState.currentEmail)!;
+      acc.plan_code = entry.plan_code;
+      acc.plan_expires_at = new Date(Date.now() + entry.duration_days * 86400_000).toISOString();
+      return { status: 200, json: { ok: true, account: buildAccountPayload(cloudState.currentEmail) } };
+    }
+    if (method === 'POST' && (cleanPath === '/api/cloud/admin/grant-plan' || cleanPath === '/v1/admin/grant-plan')) {
+      const curr = cloudState.accounts.get(cloudState.currentEmail);
+      if (!curr?.is_admin) return { status: 403, json: { error: 'Admin role required.' } };
+      const email = String(body?.email || '').trim().toLowerCase();
+      const planCode = String(body?.plan_code || 'pro');
+      const days = Number(body?.duration_days || 30);
+      if (!email) return { status: 400, json: { error: 'Email required' } };
+      const existing = cloudState.accounts.get(email) || {
+        signed_in: true,
+        email,
+        display_name: email.split('@')[0],
+        is_admin: false,
+        is_unlimited: false,
+        plan_code: planCode,
+        tokens_used_today: 0,
+        plan_expires_at: null,
+      };
+      existing.plan_code = planCode;
+      existing.plan_expires_at = new Date(Date.now() + days * 86400_000).toISOString();
+      cloudState.accounts.set(email, existing);
+      return { status: 200, json: { ok: true, email, plan_code: planCode, status: 'granted' } };
+    }
+    if (method === 'POST' && (cleanPath === '/api/cloud/admin/codes' || cleanPath === '/v1/admin/codes')) {
+      const curr = cloudState.accounts.get(cloudState.currentEmail);
+      if (!curr?.is_admin) return { status: 403, json: { error: 'Admin role required.' } };
+      const planCode = String(body?.plan_code || 'pro');
+      const days = Number(body?.duration_days || 30);
+      const targetEmail = body?.target_email ? String(body.target_email).trim() : null;
+      const rawCode = `GB-${planCode.toUpperCase()}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+      const record = {
+        id: `code_${crypto.randomUUID()}`,
+        code: rawCode,
+        code_preview: `${rawCode.slice(0, 10)}...${rawCode.slice(-3)}`,
+        plan_code: planCode,
+        duration_days: days,
+        target_email: targetEmail || null,
+        redeemed_by_email: null,
+        redeemed_at: null,
+        created_at: new Date().toISOString(),
+      };
+      cloudState.codes.unshift(record);
+      return {
+        status: 200,
+        json: {
+          ok: true,
+          code: record.code,
+          code_preview: record.code_preview,
+          plan_code: record.plan_code,
+          duration_days: record.duration_days,
+          target_email: record.target_email,
+        },
+      };
+    }
+    if (method === 'GET' && (cleanPath === '/api/cloud/admin/codes' || cleanPath === '/v1/admin/codes')) {
+      const curr = cloudState.accounts.get(cloudState.currentEmail);
+      if (!curr?.is_admin) return { status: 403, json: { error: 'Admin role required.' } };
+      return {
+        status: 200,
+        json: {
+          codes: cloudState.codes.map(({ code: _secret, ...rest }) => rest),
+        },
+      };
+    }
+    return { status: 404, json: { error: `Unknown mock cloud endpoint: ${method} ${cleanPath}` } };
+  }
+
   beforeAll(async () => {
     dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'geminibots-e2e-data-'));
+
+    cloudMockServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        let parsed: any = {};
+        const raw = Buffer.concat(chunks).toString('utf8');
+        if (raw) {
+          try { parsed = JSON.parse(raw); } catch {}
+        }
+        const out = handleCloudAction(req.method || 'GET', req.url || '/', parsed);
+        res.writeHead(out.status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(out.json));
+      });
+    });
+    await new Promise<void>((resolve) => {
+      cloudMockServer.listen(0, '127.0.0.1', () => resolve());
+    });
+    const cloudAddr = cloudMockServer.address();
+    if (cloudAddr && typeof cloudAddr === 'object') {
+      cloudMockUrl = `http://127.0.0.1:${cloudAddr.port}`;
+    }
+
     // Select freshest compiled runtime binary (release or debug)
     const releaseExe = path.join(rootDir, 'services', 'runtime', 'target', 'release', 'gemini-bots-runtime.exe');
     const debugExe = path.join(rootDir, 'services', 'runtime', 'target', 'debug', 'gemini-bots-runtime.exe');
@@ -64,6 +273,7 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
         GEMINI_BOTS_RUNTIME_TOKEN: runtimeToken,
         GEMINI_BOTS_DATA_DIR: dataDir,
         GEMINI_BOTS_RUNTIME_DIR: path.join(rootDir, 'services', 'runtime'),
+        GEMINI_BOTS_CLOUD_URL: cloudMockUrl,
       },
       windowsHide: true,
     });
@@ -85,6 +295,7 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
   afterAll(async () => {
     try { runtimeProc?.kill(); } catch {}
     try { viteProc?.kill(); } catch {}
+    try { cloudMockServer?.close(); } catch {}
     await new Promise((r) => setTimeout(r, 400));
     try { fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 }); } catch {}
   });
@@ -615,21 +826,45 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
       await page.getByTestId('slash-command-menu').getByRole('option', { name: /\/plan/i }).click();
       expect(await page.getByTestId('execution-mode-select').innerText()).toContain('Plan Only');
 
-      // 2. Composer Skills Popover ("Installed Skills")
-      await page.getByTestId('composer-skills-status-btn').click();
-      await page.waitForSelector('[data-testid="composer-skills-popover"]');
-      const skillsPopText = await page.getByTestId('composer-skills-popover').innerText();
-      expect(skillsPopText).toContain('Installed Skills');
-      expect(skillsPopText).toContain('Connectors active:');
-      await page.getByTestId('composer-skills-status-btn').click();
+      // 2. Removed composer-skills-status-btn; @ mention autocomplete shows installed skills & bots (up to 20)
+      expect(await page.locator('[data-testid="composer-skills-status-btn"]').count()).toBe(0);
+      expect(await page.locator('[data-testid="composer-skills-popover"]').count()).toBe(0);
 
-      // 3. Scroll Up/Down buttons sit cleanly above .composer-shell without overlap when chat has messages
+      const mentionSkillRes = await api('/api/skills/install', {
+        method: 'POST',
+        body: JSON.stringify({
+          scope: 'global',
+          name: 'e2e-mention-skill',
+          description: 'E2E mention autocomplete verification skill',
+          instructions: '# E2E Mention Skill\n\nVerify @ autocomplete.',
+        }),
+      });
+      const mentionSkillPath = mentionSkillRes.json?.skill?.source_path;
+      try {
+        await page.getByRole('button', { name: /^Models$/i }).click();
+        await page.getByRole('button', { name: 'New Chat' }).first().click();
+        await composer.fill('@');
+        await page.waitForSelector('[data-testid="slash-command-menu"]');
+        const mentionText = await page.getByTestId('slash-command-menu').innerText();
+        expect(mentionText).toContain('@Gemini');
+        expect(mentionText).toContain('@e2e-mention-skill');
+        await page.keyboard.press('Escape');
+      } finally {
+        if (mentionSkillPath) {
+          await api('/api/skills/delete', {
+            method: 'POST',
+            body: JSON.stringify({ source_path: mentionSkillPath }),
+          }).catch(() => {});
+        }
+      }
+
+      // 3. Scroll Up/Down buttons are removed; Right-edge vertically-centered 2-turn ChatMinimapRail works cleanly
       await page.route(`**/api/conversations/${conv.json.id}/messages`, async (route) => {
         const items = Array.from({ length: 12 }, (_, i) => ({
           id: `e2e_scroll_msg_${i}`,
           conversation_id: conv.json.id,
           role: i % 2 === 0 ? 'user' : 'assistant',
-          content: `Message #${i + 1}: verifying scroll gutter placement cleanly above composer box.`,
+          content: `Message #${i + 1}: verifying minimap rail jump and clean layout above composer box.`,
           created_at: new Date(Date.now() - (12 - i) * 1000).toISOString(),
         }));
         await route.fulfill({
@@ -639,12 +874,30 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
         });
       });
       await page.getByTestId(`conv-row-${conv.json.id}`).click();
-      await page.waitForSelector('[data-testid="scroll-bottom-btn"]');
-      const scrollBtnBox = await page.getByTestId('scroll-bottom-btn').boundingBox();
-      const composerBox = await page.locator('.composer-shell').boundingBox();
-      expect(scrollBtnBox).not.toBeNull();
-      expect(composerBox).not.toBeNull();
-      expect((scrollBtnBox?.y || 0) + (scrollBtnBox?.height || 0)).toBeLessThanOrEqual((composerBox?.y || 0) + 1);
+      await page.waitForSelector('[data-testid="chat-minimap-rail"]');
+      expect(await page.locator('[data-testid="scroll-top-btn"]').count()).toBe(0);
+      expect(await page.locator('[data-testid="scroll-bottom-btn"]').count()).toBe(0);
+      expect(await page.locator('.chat-scroll-controls').count()).toBe(0);
+      expect(await page.locator('[data-testid^="minimap-item-"]').count()).toBe(3);
+
+      const railBox = await page.getByTestId('chat-minimap-rail').boundingBox();
+      const stageBox = await page.locator('.chat-stage').boundingBox();
+      expect(railBox).not.toBeNull();
+      expect(stageBox).not.toBeNull();
+      // Right-edge & vertically centered on .chat-stage
+      expect((railBox?.x || 0) + (railBox?.width || 0)).toBeGreaterThan((stageBox?.x || 0) + (stageBox?.width || 0) - 40);
+
+      await page.getByTestId('minimap-item-1-2').hover();
+      await page.waitForSelector('[data-testid="minimap-preview-1-2"]');
+      expect(await page.getByTestId('minimap-preview-1-2').innerText()).toContain('Message #1:');
+      const hoverScale = await page.getByTestId('minimap-item-1-2').evaluate(
+        (el) => getComputedStyle(el).transform,
+      );
+      expect(hoverScale).not.toBe('none');
+      await page.getByTestId('minimap-item-1-2').click();
+      await page.waitForTimeout(250);
+      const scrolledTop = await page.locator('.messages-scroll').evaluate((el) => el.scrollTop);
+      expect(scrolledTop).toBeLessThan(120);
 
       // 4. Installed badge on Connector Presets (isolated inside temp E2E DB) and Models Studio
       await page.getByRole('button', { name: /Skills & MCP/i }).click();
@@ -709,14 +962,22 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
       const skipBtn = page.getByRole('button', { name: /Continue|Offline|Skip/i });
       if (await skipBtn.isVisible().catch(() => false)) await skipBtn.click();
 
-      // 1. No starter chips under composer
+      // 1. No starter chips under composer + removed Select Bot footer / Hero Rename & Customize / Sidebar pencil / voice-autospeak
       expect(await page.locator('.starter-chips').count()).toBe(0);
+      expect(await page.locator('.composer-footer [aria-label="Select Bot"]').count()).toBe(0);
+      expect(await page.locator('[data-testid="hero-rename-bot-btn"]').count()).toBe(0);
+      expect(await page.locator('.hero-bot-stage button', { hasText: 'Customize' }).count()).toBe(0);
+      expect(await page.locator('[data-testid^="rename-bot-btn-"]').count()).toBe(0);
+      expect(await page.locator('[data-testid="voice-autospeak-btn"]').count()).toBe(0);
+      expect(await page.locator('[data-testid="composer-skills-status-btn"]').count()).toBe(0);
 
-      // 2. Model selector sits inside .composer-footer and opens upward with solid opaque surface; no upstream names in Models Studio
+      // 2. Model selector sits inside .composer-footer and opens upward with solid opaque surface; Gemini 4 Kripton (Leaked) shown; no upstream names
       const modBtn = page.getByTestId('composer-model-btn');
+      expect(await modBtn.innerText()).toContain('Gemini 4 Kripton (Leaked)');
       await modBtn.click();
       const modPop = page.getByTestId('model-quick-popover');
       await modPop.waitFor();
+      expect(await modPop.innerText()).toContain('Gemini 4 Kripton (Leaked)');
       const popBox = await modPop.boundingBox();
       const btnBox = await modBtn.boundingBox();
       expect(popBox).not.toBeNull();
@@ -733,7 +994,9 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
 
       await page.getByRole('button', { name: /^Models$/i }).click();
       await page.waitForSelector('[data-testid="model-search-input"]');
-      const modelsBody = (await page.locator('.main-area').innerText()).toLowerCase();
+      const modelsRawText = await page.locator('.main-area').innerText();
+      expect(modelsRawText).toContain('Gemini 4 Kripton (Leaked)');
+      const modelsBody = modelsRawText.toLowerCase();
       for (const forbidden of ['kimi', 'mistral', 'nemotron', 'minimax', 'nvidia nim']) {
         expect(modelsBody).not.toContain(forbidden);
       }
@@ -859,4 +1122,599 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
       await browser.close();
     }
   }, 45000);
+
+  it('v0.7.x UI/UX: Markdown @Mentions & Minimap Unit Helpers, New Chat Isolation, Multi-Bot @Planner Ping + Joined + Table Wrap, OpenRouter-Only Voice & Settings Quota/UZS Plans/Admin Console', async () => {
+    // 1. Verify frontend pure helpers directly
+    const mentionHtml = renderSafeMarkdown(
+      'Ask **@Planner** and @Atlas Architect, not user@example.com or `@Ignored` or https://x.com/@Handle.',
+      false,
+      ['Atlas Architect', 'Planner'],
+    );
+    expect(mentionHtml).toContain('<span class="mention-bot-blue">@Planner</span>');
+    expect(mentionHtml).toContain('<span class="mention-bot-blue">@Atlas Architect</span>');
+    expect(mentionHtml).not.toContain('<span class="mention-bot-blue">@example');
+    expect(mentionHtml).not.toContain('<span class="mention-bot-blue">@Ignored');
+    expect(mentionHtml).not.toContain('<span class="mention-bot-blue">@Handle');
+    expect(mentionHtml).not.toContain('<code><span class="mention-bot-blue">');
+
+    const shapeSet = new Set(BOT_SHAPES.map((s) => s.id));
+    const finishSet = new Set(BOT_FINISHES.map((f) => f.id));
+    for (const id of ['planner', 'atlas', 'executor', 'bot_koordinator', '']) {
+      const av = getDefaultAvatarForBot(id);
+      expect(shapeSet.has(av.shape)).toBe(true);
+      expect(finishSet.has(av.finish)).toBe(true);
+    }
+
+    const splitParts = splitBotMentions('Ping @Planner about @Atlas Architect', ['Atlas Architect', 'Planner']);
+    expect(splitParts.filter((p) => p.isMention).map((p) => p.text)).toEqual(['@Planner', '@Atlas Architect']);
+
+    const minimapGroups = buildMinimapGroups([
+      { id: 'u1', role: 'user', content: 'One two three four five six' },
+      { id: 'a1', role: 'assistant', content: 'ok' },
+      { id: 'u2', role: 'user', content: 'Second prompt' },
+      { id: 'a2', role: 'assistant', content: 'ok' },
+      { id: 'u3', role: 'user', content: 'Third prompt' },
+    ]);
+    expect(minimapGroups.map((g) => g.turnLabel)).toEqual(['1-2', '3']);
+    expect(minimapGroups[0].barWidth).toBeGreaterThanOrEqual(12);
+    expect(minimapGroups[0].barWidth).toBeLessThanOrEqual(34);
+    expect(formatModelDisplayName('gemini-4-ultra', { id: 'gemini-4-ultra', name: 'Gemini 4 Ultra' } as any)).toBe(
+      'Gemini 4 Kripton (Leaked)',
+    );
+
+    const cloudProbe = await api('/api/cloud/account');
+    expect(cloudProbe.ok).toBe(true);
+    expect(Array.isArray(cloudProbe.json?.plans)).toBe(true);
+    expect(cloudProbe.json.plans.length).toBe(4);
+    const hasRuntimeCloud = cloudProbe.status !== 404 && Boolean(cloudProbe.json?.signed_in);
+
+    // Verify real Rust runtime synchronous user_message + conversation persistence on POST /api/runs
+    const syncConvId = `conv_sync_${Date.now()}`;
+    const syncRunRes = await api('/api/runs', {
+      method: 'POST',
+      body: JSON.stringify({
+        conversation_id: syncConvId,
+        workspace_root: null,
+        bot_id: 'bot_koordinator',
+        execution_mode: 'plan_only',
+        permission_profile: 'ask_every_time',
+        provider_id: 'ollama',
+        model_id: 'local-model',
+        user_prompt: 'Immediate SQLite persistence verification prompt',
+        async_mode: true,
+      }),
+    });
+    expect(syncRunRes.ok).toBe(true);
+    expect(syncRunRes.json.conversation_id).toBe(syncConvId);
+    expect(syncRunRes.json.user_message?.content).toBe('Immediate SQLite persistence verification prompt');
+    expect(syncRunRes.json.conversation?.title).toContain('Immediate SQLite');
+    const syncMsgs = await api(`/api/conversations/${syncConvId}/messages`);
+    expect(syncMsgs.ok).toBe(true);
+    expect(syncMsgs.json.messages.some((m: any) => m.role === 'user' && m.content.includes('Immediate SQLite'))).toBe(true);
+    if (syncRunRes.json.run_id) {
+      await api(`/api/runs/${syncRunRes.json.run_id}/cancel`, { method: 'POST' }).catch(() => {});
+    }
+    await api(`/api/conversations/${syncConvId}`, { method: 'DELETE' }).catch(() => {});
+
+    // Create 6 extra bots (total >= 7) including Planner so sidebar MY BOTS scroll & >6 bots are verified
+    for (const botName of ['Planner', 'Architect', 'SecurityAudit', 'PerfBot', 'DocsBot', 'ReleaseBot']) {
+      await api('/api/bots', {
+        method: 'POST',
+        body: JSON.stringify({ name: botName, role: 'specialist' }),
+      });
+    }
+
+    const exe = findBrowserExe();
+    const browser = await chromium.launch({ headless: true, executablePath: exe });
+    try {
+      const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+      const page = await ctx.newPage();
+
+      // Spy on window.speechSynthesis.speak to guarantee zero Web Speech API fallback
+      await page.addInitScript(() => {
+        (window as any).__ttsSpeakCalls = 0;
+        if ('speechSynthesis' in window) {
+          window.speechSynthesis.speak = () => {
+            (window as any).__ttsSpeakCalls += 1;
+          };
+        }
+      });
+
+      let authSignedInMock = true;
+      await page.route('**/api/auth/google/status', async (route) => {
+        const acc = cloudState.accounts.get(cloudState.currentEmail);
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            auth: {
+              configured: true,
+              builtin: true,
+              client_id_masked: 'e2e...apps',
+              has_client_secret: true,
+              signed_in: authSignedInMock,
+              user: authSignedInMock
+                ? {
+                    sub: 'sub_e2e_1',
+                    email: cloudState.currentEmail,
+                    name: acc?.display_name || 'Tester',
+                    picture: null,
+                    email_verified: true,
+                  }
+                : null,
+              pending: false,
+              last_error: null,
+            },
+          }),
+        });
+      });
+
+      // If running against a pre-Agent-2 runtime binary or mocked Google auth, route /api/cloud/* to local cloudState handler;
+      // otherwise test directly against the real Rust runtime proxy -> cloudMockServer.
+      if (!hasRuntimeCloud) {
+        await page.route('**/api/cloud/**', async (route) => {
+          const req = route.request();
+          const u = new URL(req.url());
+          if (!authSignedInMock && u.pathname === '/api/cloud/account') {
+            await route.fulfill({
+              status: 200,
+              contentType: 'application/json',
+              body: JSON.stringify({
+                signed_in: false,
+                is_admin: false,
+                is_unlimited: false,
+                plan_code: 'basic',
+                plan_name: 'Basic',
+                price_uzs: 0,
+                tokens_used_today: 0,
+                daily_token_limit: 5_000_000,
+                percent_used: 0,
+                plans: CLOUD_PLANS,
+              }),
+            });
+            return;
+          }
+          const bodyText = req.postData();
+          let body: any = {};
+          if (bodyText) {
+            try { body = JSON.parse(bodyText); } catch {}
+          }
+          const out = handleCloudAction(req.method(), u.pathname, body);
+          await route.fulfill({
+            status: out.status,
+            contentType: 'application/json',
+            body: JSON.stringify(out.json),
+          });
+        });
+      }
+
+      // Deterministic run + SSE + Multi-Bot @Planner report + OpenRouter voice error/playback
+      const fakeConvId = 'conv_e2e_instant_1';
+      const fakeRunId = 'run_e2e_instant_1';
+      let persistedFirstConv = false;
+      let runIsStillActive = true;
+      const plannerReportMd = [
+        '### Planner Audit',
+        '',
+        '| Component | Risk | Unbreakable Target URL | Status |',
+        '|---|---|---|---|',
+        '| Checkout | Low | https://example.com/very/long/path/without/spaces/that/must/wrap/downward/cleanly/1234567890 | **Verified** |',
+      ].join('\n');
+
+      await page.route('**/api/conversations', async (route) => {
+        if (route.request().method() === 'GET') {
+          const upstream = await route.fetch();
+          const data = await upstream.json();
+          const list = Array.isArray(data.conversations) ? data.conversations : [];
+          if (persistedFirstConv && !list.some((c: any) => c.id === fakeConvId)) {
+            list.unshift({
+              id: fakeConvId,
+              title: 'Please ask @Planner to audit checkout',
+              bot_id: 'bot_koordinator',
+              provider_id: 'gemini_studio',
+              model_id: 'gemini-4-ultra',
+              message_count: runIsStillActive ? 1 : 2,
+              updated_at: new Date().toISOString(),
+            });
+          }
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({ conversations: list }),
+          });
+          return;
+        }
+        await route.continue();
+      });
+
+      await page.route(`**/api/conversations/${fakeConvId}/runs`, async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            runs: runIsStillActive
+              ? [{ id: fakeRunId, conversation_id: fakeConvId, bot_id: 'bot_koordinator', status: 'running' }]
+              : [{ id: fakeRunId, conversation_id: fakeConvId, bot_id: 'bot_koordinator', status: 'completed' }],
+          }),
+        });
+      });
+
+      await page.route(`**/api/conversations/${fakeConvId}/messages`, async (route) => {
+        const msgs: any[] = [
+          { id: 'u_instant_1', role: 'user', content: 'Please ask @Planner to audit checkout' },
+        ];
+        if (!runIsStillActive) {
+          msgs.push({
+            id: 'a_instant_1',
+            role: 'assistant',
+            content: 'Delegated audit to **@Planner** and verified the layout.',
+            bot_id: 'bot_koordinator',
+            bot_name: 'Gemini',
+            worker_reports: [
+              {
+                task_id: 'task_planner_1',
+                bot_slug: 'planner',
+                bot_name: 'Planner',
+                caller_bot_id: 'bot_koordinator',
+                caller_bot_name: 'Gemini',
+                delegated_goal: 'Audit checkout and verify long unbreakable URL table wrapping cleanly',
+                joined_notice: 'Planner joined the conversation',
+                status: 'completed',
+                report: plannerReportMd,
+              },
+            ],
+          });
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ messages: msgs }),
+        });
+      });
+
+      await page.route('**/api/runs', async (route) => {
+        persistedFirstConv = true;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            run_id: fakeRunId,
+            conversation_id: fakeConvId,
+            status: 'running',
+            conversation: {
+              id: fakeConvId,
+              title: 'Please ask @Planner to audit checkout',
+              bot_id: 'bot_koordinator',
+              provider_id: 'gemini_studio',
+              model_id: 'gemini-4-ultra',
+              message_count: 1,
+              updated_at: new Date().toISOString(),
+            },
+          }),
+        });
+      });
+
+      let sseVisitCount = 0;
+      await page.route(`**/api/runs/${fakeRunId}/events*`, async (route) => {
+        sseVisitCount += 1;
+        const evDelta = JSON.stringify({
+          run_id: fakeRunId,
+          seq: 1,
+          timestamp: new Date().toISOString(),
+          kind: 'token_delta',
+          agent_id: 'Gemini',
+          tool_call_id: null,
+          summary: 'Streaming',
+          artifact_id: null,
+          payload: { delta: 'Leaked_SSE_Token_Should_Never_Appear_In_New_Chat ' },
+        });
+        if (sseVisitCount === 1) {
+          await new Promise((r) => setTimeout(r, 150));
+          await route.fulfill({
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' },
+            body: `id: 1\ndata: ${evDelta}\n\n`,
+          });
+          return;
+        }
+        runIsStillActive = false;
+        const evSubStart = JSON.stringify({
+          run_id: fakeRunId,
+          seq: 2,
+          timestamp: new Date().toISOString(),
+          kind: 'subagent_started',
+          agent_id: 'Planner',
+          tool_call_id: 'tc_1',
+          summary: 'Planner started',
+          artifact_id: null,
+          payload: {
+            task_id: 'task_planner_1',
+            bot_slug: 'planner',
+            bot_name: 'Planner',
+            caller_bot_id: 'bot_koordinator',
+            caller_bot_name: 'Gemini',
+            delegated_goal: 'Audit checkout and verify long unbreakable URL table wrapping cleanly',
+            joined_notice: 'Planner joined the conversation',
+          },
+        });
+        const evSubDone = JSON.stringify({
+          run_id: fakeRunId,
+          seq: 3,
+          timestamp: new Date().toISOString(),
+          kind: 'subagent_completed',
+          agent_id: 'Planner',
+          tool_call_id: 'tc_1',
+          summary: 'Planner reported',
+          artifact_id: null,
+          payload: {
+            task_id: 'task_planner_1',
+            bot_slug: 'planner',
+            bot_name: 'Planner',
+            caller_bot_id: 'bot_koordinator',
+            caller_bot_name: 'Gemini',
+            delegated_goal: 'Audit checkout and verify long unbreakable URL table wrapping cleanly',
+            joined_notice: 'Planner joined the conversation',
+            evidence_count: 1,
+            report: plannerReportMd,
+          },
+        });
+        const evDone = JSON.stringify({
+          run_id: fakeRunId,
+          seq: 4,
+          timestamp: new Date().toISOString(),
+          kind: 'run_completed',
+          agent_id: 'Gemini',
+          tool_call_id: null,
+          summary: 'Done',
+          artifact_id: null,
+          payload: {
+            content: 'Delegated audit to **@Planner** and verified the layout.',
+            worker_reports: [
+              {
+                task_id: 'task_planner_1',
+                bot_slug: 'planner',
+                bot_name: 'Planner',
+                caller_bot_id: 'bot_koordinator',
+                caller_bot_name: 'Gemini',
+                delegated_goal: 'Audit checkout and verify long unbreakable URL table wrapping cleanly',
+                joined_notice: 'Planner joined the conversation',
+                status: 'completed',
+                report: plannerReportMd,
+              },
+            ],
+          },
+        });
+        await route.fulfill({
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' },
+          body: `id: 1\ndata: ${evDelta}\n\nid: 2\ndata: ${evSubStart}\n\nid: 3\ndata: ${evSubDone}\n\nid: 4\ndata: ${evDone}\n\n`,
+        });
+      });
+
+      let voiceTtsMode: 'error' | 'audio' = 'error';
+      // Valid tiny 1-sample silent PCM WAV data URL
+      const tinyWavBase64 = 'UklGRiYAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQIAAAAAAA==';
+      await page.route('**/api/voice/tts', async (route) => {
+        if (voiceTtsMode === 'error') {
+          await route.fulfill({
+            status: 401,
+            contentType: 'application/json',
+            body: JSON.stringify({ error: 'OpenRouter TTS auth required — no browser fallback.' }),
+          });
+          return;
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            tts: {
+              model: 'heygen/heygen-voice-1-turbo',
+              voice: 'nadine',
+              mime_type: 'audio/wav',
+              audio_base64: tinyWavBase64,
+              data_url: `data:audio/wav;base64,${tinyWavBase64}`,
+              byte_len: 44,
+              upstream: 'openrouter',
+            },
+          }),
+        });
+      });
+
+      await page.goto('http://127.0.0.1:4173', { waitUntil: 'networkidle' });
+      const skipBtn = page.getByRole('button', { name: /Continue|Offline|Skip/i });
+      if (await skipBtn.isVisible().catch(() => false)) await skipBtn.click();
+
+      // Verify MY BOTS sidebar has all >= 7 bots (no .slice(0, 6) cap) and @Planner appears in autocomplete
+      expect(await page.locator('.bot-roster-row').count()).toBeGreaterThanOrEqual(7);
+      const composer = page.getByTestId('composer-input');
+      await composer.fill('@Pl');
+      await page.waitForSelector('[data-testid="slash-command-menu"]');
+      expect(await page.getByTestId('slash-command-menu').innerText()).toContain('@Planner');
+      await page.keyboard.press('Escape');
+
+      // 2. Attach file on initial chat, type prompt, click Send -> sidebar updates immediately, then click New Chat
+      await page.locator('input[type="file"]').setInputFiles({
+        name: 'spec.txt',
+        mimeType: 'text/plain',
+        buffer: Buffer.from('Attachment belongs only to first chat'),
+      });
+      await page.waitForSelector('.attachment-pill');
+
+      await composer.fill('Please ask @Planner to audit checkout');
+      await page.getByTestId('send-prompt-btn').click();
+
+      // First chat appears in sidebar immediately without refresh delay
+      await page.waitForSelector(`[data-testid="conv-row-${fakeConvId}"]`);
+      expect(await page.getByTestId(`conv-row-${fakeConvId}`).innerText()).toContain('Please ask @Planner');
+
+      // Click New Chat right away -> verify clean empty state, zero attachment leak, zero SSE bleed
+      await page.getByRole('button', { name: 'New Chat' }).first().click();
+      await page.waitForTimeout(300);
+      expect(await page.locator('.attachment-pill').count()).toBe(0);
+      expect(await composer.inputValue()).toBe('');
+      expect(await page.locator('.msg-assistant').count()).toBe(0);
+      expect(await page.locator('.main-area').innerText()).not.toContain('Leaked_SSE_Token_Should_Never_Appear_In_New_Chat');
+      // First chat stays persisted in sidebar
+      expect(await page.getByTestId(`conv-row-${fakeConvId}`).isVisible()).toBe(true);
+
+      // Verify per-conversation draft & attachment isolation when switching chats
+      await composer.fill('Draft exclusively for second chat');
+      await page.locator('input[type="file"]').setInputFiles({
+        name: 'second_chat_only.txt',
+        mimeType: 'text/plain',
+        buffer: Buffer.from('Second chat file'),
+      });
+      await page.waitForSelector('.attachment-pill');
+
+      // 3. Switch back to first chat while running -> reattaches cleanly via /runs -> completes with ZERO duplicate report panel!
+      await page.getByTestId(`conv-row-${fakeConvId}`).locator('button.nav-btn').click();
+      await page.waitForSelector('[data-testid="bot-ping-header"]');
+      await page.waitForSelector('[data-testid="bot-join-banner"]');
+      // After run_completed, live subagent lane must clear so only Team Bot Reports renders (no duplicate)
+      expect(await page.locator('[data-testid="subagent-lanes-card"]').count()).toBe(0);
+      expect(await page.locator('[data-testid="worker-reports-panel"]').count()).toBe(1);
+      // Draft & attachment from second chat did not bleed into first chat
+      expect(await composer.inputValue()).toBe('');
+      expect(await page.locator('.attachment-pill').count()).toBe(0);
+
+      const pingHeader = page.getByTestId('bot-ping-header');
+      expect(await pingHeader.innerText()).toContain('Gemini');
+      expect(await pingHeader.innerText()).toContain('@Planner');
+      expect(await pingHeader.innerText()).toContain('Audit checkout');
+
+      const pingMentionColor = await page.locator('[data-testid="bot-ping-header"] .mention-bot-blue').evaluate(
+        (el) => getComputedStyle(el).color,
+      );
+      expect(pingMentionColor).toBe('rgb(96, 165, 250)');
+
+      const userMentionColor = await page.locator('.msg-user .mention-bot-blue').evaluate(
+        (el) => getComputedStyle(el).color,
+      );
+      expect(userMentionColor).toBe('rgb(96, 165, 250)');
+
+      expect(await page.getByTestId('bot-join-banner').innerText()).toContain('Planner joined the conversation');
+      expect(await page.locator('[data-testid="worker-report-markdown"] table').count()).toBe(1);
+      expect(await page.locator('[data-testid="worker-report-markdown"] strong').innerText()).toBe('Verified');
+
+      // Check zero horizontal overflow at both 1280x800 and 640x800
+      for (const vp of [{ width: 1280, height: 800 }, { width: 640, height: 800 }]) {
+        await page.setViewportSize(vp);
+        await page.waitForTimeout(80);
+        const overflow = await page.evaluate(() => {
+          const ms = document.querySelector('.messages-scroll') as HTMLElement | null;
+          const cs = document.querySelector('.chat-stage') as HTMLElement | null;
+          return {
+            msScroll: ms ? ms.scrollWidth : 0,
+            msClient: ms ? ms.clientWidth : 0,
+            csScroll: cs ? cs.scrollWidth : 0,
+            csClient: cs ? cs.clientWidth : 0,
+          };
+        });
+        expect(overflow.msScroll).toBeLessThanOrEqual(overflow.msClient + 1);
+        expect(overflow.csScroll).toBeLessThanOrEqual(overflow.csClient + 1);
+      }
+      await page.setViewportSize({ width: 1280, height: 800 });
+
+      // Switch back to second chat -> verify its draft & attachment were preserved cleanly!
+      await page.getByRole('button', { name: 'New Chat' }).first().click();
+      await page.waitForTimeout(150);
+      expect(await composer.inputValue()).toBe('Draft exclusively for second chat');
+      expect(await page.locator('.attachment-pill').innerText()).toContain('second_chat_only.txt');
+
+      // Return to first chat for OpenRouter-only Voice checks
+      await page.getByTestId(`conv-row-${fakeConvId}`).locator('button.nav-btn').click();
+      await page.waitForSelector('[data-testid^="speak-msg-"]');
+
+      // 4. OpenRouter-only Voice check:
+      // 4a. Error path: clicking Listen shows error and NEVER calls window.speechSynthesis.speak
+      const speakBtn = page.locator('[data-testid^="speak-msg-"]').first();
+      await speakBtn.click();
+      await page.waitForSelector('[data-testid^="voice-error-"]');
+      expect(await page.locator('[data-testid^="voice-error-"]').first().innerText()).toContain('OpenRouter');
+      expect(await page.evaluate(() => (window as any).__ttsSpeakCalls || 0)).toBe(0);
+
+      // 4b. Success path: valid OpenRouter WAV audio plays without calling window.speechSynthesis.speak
+      voiceTtsMode = 'audio';
+      await speakBtn.click();
+      await page.waitForTimeout(150);
+      expect(await page.locator('[data-testid^="voice-error-"]').count()).toBe(0);
+      expect(await page.evaluate(() => (window as any).__ttsSpeakCalls || 0)).toBe(0);
+
+      // 5. SettingsView: Signed-out prompt, Quota %, UZS Plans (Basic/Pro/Max/Ultra without duplicate tokens/day), Redeem & Admin Console
+      authSignedInMock = false;
+      await page.getByTestId('nav-settings-btn').click();
+      await page.waitForSelector('[data-testid="quota-signed-out-prompt"]');
+
+      authSignedInMock = true;
+      cloudState.currentEmail = 'user@gmail.com';
+      await page.getByTestId('cloud-account-refresh-btn').click();
+      await page.waitForSelector('[data-testid="quota-percent-text"]');
+      expect(await page.locator('select').count()).toBe(0);
+      expect(await page.getByRole('button', { name: /Auto-Speak/i }).count()).toBe(0);
+
+      expect(await page.getByTestId('quota-percent-text').innerText()).toBe('24.0%');
+      expect(await page.getByTestId('quota-progress-bar').isVisible()).toBe(true);
+      expect(await page.locator('[data-testid="admin-plan-manager-card"]').count()).toBe(0);
+
+      const plansCardText = await page.getByTestId('settings-upgrade-plans-card').innerText();
+      expect(plansCardText).toContain('Basic');
+      expect(plansCardText).toContain('Tekin');
+      expect(plansCardText).toContain('5M tokens/kun');
+      expect(plansCardText).toContain('Pro');
+      expect(plansCardText).toContain('20k UZS / mo');
+      expect(plansCardText).toContain('25M tokens/kun');
+      expect(plansCardText).toContain('Max');
+      expect(plansCardText).toContain('100k UZS / mo');
+      expect(plansCardText).toContain('125M tokens/kun · 5x Pro');
+      expect(plansCardText).toContain('Ultra');
+      expect(plansCardText).toContain('200k UZS / mo');
+      expect(plansCardText).toContain('500M tokens/kun · 20x Pro');
+      expect(plansCardText).not.toContain('tokens/day');
+
+      // Switch to Admin account -> Admin Plan Manager & Unlimited (Admin) badge appear
+      cloudState.currentEmail = 'admin@gmail.com';
+      await page.getByTestId('cloud-account-refresh-btn').click();
+      await page.waitForSelector('[data-testid="admin-plan-manager-card"]');
+      expect(await page.getByTestId('cloud-unlimited-badge').innerText()).toContain('Unlimited (Admin)');
+      expect(await page.locator('select').count()).toBe(0);
+
+      // Admin generates a 1-time Max code
+      await page.getByTestId('admin-code-plan-select').click();
+      await page.locator('.studio-select-menu').getByRole('option', { name: /Max/i }).click();
+      await page.getByTestId('admin-generate-code-btn').click();
+      await page.waitForSelector('[data-testid="admin-generated-code"]');
+      const generatedCode = (await page.getByTestId('admin-generated-code').innerText()).trim();
+      expect(generatedCode).toContain('GB-MAX-');
+
+      // Admin grants Ultra directly to teammate@gmail.com
+      await page.getByTestId('admin-grant-email-input').fill('teammate@gmail.com');
+      await page.getByTestId('admin-grant-plan-select').click();
+      await page.locator('.studio-select-menu').getByRole('option', { name: /Ultra/i }).click();
+      await page.getByTestId('admin-grant-plan-btn').click();
+      await page.waitForSelector('[data-testid="admin-grant-status"]');
+      expect(await page.getByTestId('admin-grant-status').innerText()).toContain('teammate@gmail.com');
+
+      // Switch back to regular user and redeem the 1-time code -> succeeds once, fails 2nd time
+      cloudState.currentEmail = 'user@gmail.com';
+      await page.getByTestId('cloud-account-refresh-btn').click();
+      await page.waitForSelector('[data-testid="quota-percent-text"]');
+      await page.getByTestId('redeem-code-input').fill(generatedCode);
+      await page.getByTestId('redeem-code-btn').click();
+      await page.waitForSelector('[data-testid="redeem-code-status"]');
+      expect(await page.getByTestId('cloud-plan-badge').innerText()).toBe('Max');
+
+      // Second redeem of the same 1-time code must fail cleanly
+      await page.getByTestId('redeem-code-input').fill(generatedCode);
+      await page.getByTestId('redeem-code-btn').click();
+      await page.waitForFunction(() => {
+        const el = document.querySelector('[data-testid="redeem-code-status"]');
+        return Boolean(el && /already redeemed/i.test(el.textContent || ''));
+      });
+      expect(await page.getByTestId('redeem-code-status').innerText()).toMatch(/already redeemed/i);
+
+      await ctx.close();
+    } finally {
+      await browser.close();
+    }
+  }, 60000);
 });

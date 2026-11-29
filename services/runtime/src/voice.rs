@@ -1,6 +1,9 @@
 use crate::db::Database;
+use crate::google_auth::{
+    ensure_cloud_access_token, force_refresh_cloud_access_token, has_cloud_or_google_auth,
+};
 use crate::providers::{
-    builtin_studio_nim_key, builtin_studio_openrouter_key, load_provider_key,
+    cloud_base_url, extract_cloud_error_message, format_cloud_429_message, load_provider_key,
 };
 use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -72,11 +75,12 @@ pub fn list_voice_catalog() -> Vec<VoiceModelOption> {
     ]
 }
 
-fn resolve_openrouter_key(db: &Database) -> Option<String> {
+fn resolve_custom_openrouter_key(db: &Database) -> Option<String> {
     load_provider_key(db, "openrouter")
         .ok()
         .flatten()
-        .or_else(builtin_studio_openrouter_key)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 /// Wraps raw signed 16-bit little-endian mono PCM audio in a standard 44-byte RIFF/WAVE container.
@@ -117,9 +121,13 @@ pub async fn synthesize_speech(
         return Err(anyhow!("Speech input text cannot be empty"));
     }
 
-    let or_key = resolve_openrouter_key(db).ok_or_else(|| {
-        anyhow!("OpenRouter studio key is not configured for server-side TTS; falling back to local browser speech")
-    })?;
+    let cloud_signed_in = has_cloud_or_google_auth(db);
+    let custom_or_key = resolve_custom_openrouter_key(db);
+    if !cloud_signed_in && custom_or_key.is_none() {
+        return Err(anyhow!(
+            "Sign in with Google to use Gemini Bots Cloud voice, or add a custom OpenRouter API key in Settings."
+        ));
+    }
 
     let primary_model = model_id
         .map(|s| s.trim())
@@ -143,79 +151,219 @@ pub async fn synthesize_speech(
     };
 
     let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(45))
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(95))
         .build()?;
 
     let mut last_err = String::new();
-    for (m_id, v_name, fmt) in candidates {
-        let mut payload = json!({
-            "model": m_id,
-            "input": clean_text,
-            "response_format": fmt,
-        });
-        if !m_id.contains("fish-audio") || v_name != "default" {
-            payload["voice"] = json!(v_name);
-        }
-        if m_id.contains("fish-audio") {
-            if let Some(sp) = speed {
-                payload["speed"] = json!(sp.clamp(0.5, 2.0));
-            }
-        }
 
-        match client
-            .post("https://openrouter.ai/api/v1/audio/speech")
-            .header(AUTHORIZATION, format!("Bearer {or_key}"))
-            .header("X-Title", "Gemini Bots Studio")
-            .json(&payload)
-            .send()
-            .await
-        {
-            Ok(resp) => {
-                let st = resp.status();
-                let ct = resp
-                    .headers()
-                    .get(CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if !st.is_success() {
-                    let err_txt = resp.text().await.unwrap_or_default();
-                    last_err = format!("{m_id} HTTP {st}: {err_txt}");
-                    continue;
-                }
-                let raw_bytes = resp.bytes().await?.to_vec();
-                if raw_bytes.is_empty() {
-                    last_err = format!("{m_id} returned empty audio payload");
-                    continue;
-                }
-                let (mime, final_bytes) = if ct.contains("mpeg") || ct.contains("mp3") || fmt == "mp3" {
-                    ("audio/mpeg".to_string(), raw_bytes)
-                } else if ct.contains("wav") || raw_bytes.starts_with(b"RIFF") {
-                    ("audio/wav".to_string(), raw_bytes)
-                } else {
-                    ("audio/wav".to_string(), wrap_pcm16_as_wav(&raw_bytes, 44_100, 1))
-                };
+    if cloud_signed_in {
+        match ensure_cloud_access_token(db).await {
+            Ok(mut jwt) => {
+                let cloud_tts_url = format!("{}/v1/voice/tts", cloud_base_url());
+                for (m_id, v_name, fmt) in &candidates {
+                    let mut payload = json!({
+                        "model": m_id,
+                        "input": clean_text,
+                        "response_format": fmt,
+                    });
+                    if !m_id.contains("fish-audio") || *v_name != "default" {
+                        payload["voice"] = json!(v_name);
+                    }
+                    if m_id.contains("fish-audio") {
+                        if let Some(sp) = speed {
+                            payload["speed"] = json!(sp.clamp(0.5, 2.0));
+                        }
+                    }
 
-                let encoded = B64.encode(&final_bytes);
-                let data_url = format!("data:{mime};base64,{encoded}");
-                return Ok(TtsSynthesisResult {
-                    model: m_id.to_string(),
-                    voice: v_name.to_string(),
-                    mime_type: mime,
-                    byte_len: final_bytes.len(),
-                    audio_base64: encoded,
-                    data_url,
-                    upstream: "openrouter".into(),
-                });
+                    let mut resp_res = client
+                        .post(&cloud_tts_url)
+                        .header(AUTHORIZATION, format!("Bearer {jwt}"))
+                        .json(&payload)
+                        .send()
+                        .await;
+                    if let Ok(ref r) = resp_res {
+                        if r.status().as_u16() == 401 {
+                            if let Ok(new_jwt) = force_refresh_cloud_access_token(db).await {
+                                jwt = new_jwt;
+                                resp_res = client
+                                    .post(&cloud_tts_url)
+                                    .header(AUTHORIZATION, format!("Bearer {jwt}"))
+                                    .json(&payload)
+                                    .send()
+                                    .await;
+                            }
+                        }
+                    }
+
+                    match resp_res {
+                        Ok(resp) => {
+                            let st = resp.status();
+                            let ct = resp
+                                .headers()
+                                .get(CONTENT_TYPE)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_ascii_lowercase();
+                            if !st.is_success() {
+                                let err_txt = resp.text().await.unwrap_or_default();
+                                if st.as_u16() == 429 {
+                                    let (is_quota, msg) = format_cloud_429_message(&err_txt);
+                                    if is_quota {
+                                        return Err(anyhow!("{msg}"));
+                                    }
+                                    last_err = format!("{m_id} HTTP {st}: {msg}");
+                                    continue;
+                                }
+                                let cleaned = extract_cloud_error_message(&err_txt);
+                                last_err = format!(
+                                    "{m_id} HTTP {st}: {}",
+                                    if cleaned.is_empty() { err_txt } else { cleaned }
+                                );
+                                continue;
+                            }
+
+                            if ct.contains("application/json") {
+                                let v: Value = resp.json().await.unwrap_or_default();
+                                if let Some(b64_str) = v["audio_base64"].as_str().filter(|s| !s.is_empty()) {
+                                    let mime = v["mime_type"]
+                                        .as_str()
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or(if *fmt == "mp3" { "audio/mpeg" } else { "audio/wav" })
+                                        .to_string();
+                                    let raw_len = B64.decode(b64_str).map(|b| b.len()).unwrap_or(0);
+                                    let data_url = v["data_url"]
+                                        .as_str()
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| format!("data:{mime};base64,{b64_str}"));
+                                    return Ok(TtsSynthesisResult {
+                                        model: (*m_id).to_string(),
+                                        voice: (*v_name).to_string(),
+                                        mime_type: mime,
+                                        audio_base64: b64_str.to_string(),
+                                        data_url,
+                                        byte_len: v["byte_len"].as_u64().map(|n| n as usize).unwrap_or(raw_len),
+                                        upstream: "gemini_cloud".into(),
+                                    });
+                                }
+                                last_err = format!("{m_id} returned invalid JSON audio payload");
+                                continue;
+                            }
+
+                            let raw_bytes = resp.bytes().await?.to_vec();
+                            if raw_bytes.is_empty() {
+                                last_err = format!("{m_id} returned empty audio payload");
+                                continue;
+                            }
+                            let (mime, final_bytes) =
+                                if ct.contains("mpeg") || ct.contains("mp3") {
+                                    ("audio/mpeg".to_string(), raw_bytes)
+                                } else if ct.contains("wav") || raw_bytes.starts_with(b"RIFF") {
+                                    ("audio/wav".to_string(), raw_bytes)
+                                } else if *fmt == "mp3" {
+                                    ("audio/mpeg".to_string(), raw_bytes)
+                                } else {
+                                    ("audio/wav".to_string(), wrap_pcm16_as_wav(&raw_bytes, 44_100, 1))
+                                };
+
+                            let encoded = B64.encode(&final_bytes);
+                            let data_url = format!("data:{mime};base64,{encoded}");
+                            return Ok(TtsSynthesisResult {
+                                model: (*m_id).to_string(),
+                                voice: (*v_name).to_string(),
+                                mime_type: mime,
+                                byte_len: final_bytes.len(),
+                                audio_base64: encoded,
+                                data_url,
+                                upstream: "gemini_cloud".into(),
+                            });
+                        }
+                        Err(err) => {
+                            last_err = format!("{m_id} network error: {err}");
+                        }
+                    }
+                }
             }
             Err(err) => {
-                last_err = format!("{m_id} network error: {err}");
+                last_err = err.to_string();
             }
         }
     }
 
-    Err(anyhow!("OpenRouter Speech synthesis failed: {last_err}"))
+    if let Some(or_key) = custom_or_key {
+        for (m_id, v_name, fmt) in &candidates {
+            let mut payload = json!({
+                "model": m_id,
+                "input": clean_text,
+                "response_format": fmt,
+            });
+            if !m_id.contains("fish-audio") || *v_name != "default" {
+                payload["voice"] = json!(v_name);
+            }
+            if m_id.contains("fish-audio") {
+                if let Some(sp) = speed {
+                    payload["speed"] = json!(sp.clamp(0.5, 2.0));
+                }
+            }
+
+            match client
+                .post("https://openrouter.ai/api/v1/audio/speech")
+                .header(AUTHORIZATION, format!("Bearer {or_key}"))
+                .header("X-Title", "Gemini Bots Studio")
+                .json(&payload)
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let st = resp.status();
+                    let ct = resp
+                        .headers()
+                        .get(CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if !st.is_success() {
+                        let err_txt = resp.text().await.unwrap_or_default();
+                        last_err = format!("{m_id} HTTP {st}: {err_txt}");
+                        continue;
+                    }
+                    let raw_bytes = resp.bytes().await?.to_vec();
+                    if raw_bytes.is_empty() {
+                        last_err = format!("{m_id} returned empty audio payload");
+                        continue;
+                    }
+                    let (mime, final_bytes) =
+                        if ct.contains("mpeg") || ct.contains("mp3") {
+                            ("audio/mpeg".to_string(), raw_bytes)
+                        } else if ct.contains("wav") || raw_bytes.starts_with(b"RIFF") {
+                            ("audio/wav".to_string(), raw_bytes)
+                        } else if *fmt == "mp3" {
+                            ("audio/mpeg".to_string(), raw_bytes)
+                        } else {
+                            ("audio/wav".to_string(), wrap_pcm16_as_wav(&raw_bytes, 44_100, 1))
+                        };
+
+                    let encoded = B64.encode(&final_bytes);
+                    let data_url = format!("data:{mime};base64,{encoded}");
+                    return Ok(TtsSynthesisResult {
+                        model: (*m_id).to_string(),
+                        voice: (*v_name).to_string(),
+                        mime_type: mime,
+                        byte_len: final_bytes.len(),
+                        audio_base64: encoded,
+                        data_url,
+                        upstream: "openrouter".into(),
+                    });
+                }
+                Err(err) => {
+                    last_err = format!("{m_id} network error: {err}");
+                }
+            }
+        }
+    }
+
+    Err(anyhow!("Speech synthesis failed: {last_err}"))
 }
 
 pub async fn transcribe_audio(
@@ -232,37 +380,122 @@ pub async fn transcribe_audio(
     if cleaned_b64.is_empty() {
         return Err(anyhow!("Recorded audio payload is empty"));
     }
+
+    let cloud_signed_in = has_cloud_or_google_auth(db);
+    let custom_or_key = resolve_custom_openrouter_key(db);
+    if !cloud_signed_in && custom_or_key.is_none() {
+        return Err(anyhow!(
+            "Sign in with Google to use Gemini Bots Cloud voice transcription, or add a custom OpenRouter API key in Settings."
+        ));
+    }
+
     let fmt = format_hint.unwrap_or("wav").trim();
     let lang_note = hint_lang
         .filter(|s| !s.trim().is_empty())
         .map(|l| format!(" Language hint: {l}."))
         .unwrap_or_default();
 
-    let messages = json!([{
-        "role": "user",
-        "content": [
-            {
-                "type": "text",
-                "text": format!("Transcribe the spoken audio accurately verbatim. Return ONLY the transcript text without commentary or quotes.{lang_note}")
-            },
-            {
-                "type": "input_audio",
-                "input_audio": {
-                    "data": cleaned_b64,
-                    "format": fmt
-                }
-            }
-        ]
-    }]);
-
     let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(45))
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(95))
         .build()?;
 
     let mut last_err = String::new();
 
-    if let Some(or_key) = resolve_openrouter_key(db) {
+    if cloud_signed_in {
+        match ensure_cloud_access_token(db).await {
+            Ok(mut jwt) => {
+                let cloud_stt_url = format!("{}/v1/voice/transcribe", cloud_base_url());
+                let body = json!({
+                    "audio_base64": cleaned_b64,
+                    "format_hint": fmt,
+                    "mime_format": fmt,
+                    "hint_lang": hint_lang,
+                });
+                let mut resp_res = client
+                    .post(&cloud_stt_url)
+                    .header(AUTHORIZATION, format!("Bearer {jwt}"))
+                    .json(&body)
+                    .send()
+                    .await;
+                if let Ok(ref r) = resp_res {
+                    if r.status().as_u16() == 401 {
+                        if let Ok(new_jwt) = force_refresh_cloud_access_token(db).await {
+                            jwt = new_jwt;
+                            resp_res = client
+                                .post(&cloud_stt_url)
+                                .header(AUTHORIZATION, format!("Bearer {jwt}"))
+                                .json(&body)
+                                .send()
+                                .await;
+                        }
+                    }
+                }
+                match resp_res {
+                    Ok(r) => {
+                        if r.status().is_success() {
+                            if let Ok(v) = r.json::<Value>().await {
+                                if let Some(t) = extract_cloud_transcript_text(&v) {
+                                    return Ok(SttTranscriptionResult {
+                                        text: t,
+                                        model_used: v["model_used"]
+                                            .as_str()
+                                            .or_else(|| v["model"].as_str())
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or("gemini-4-voice-stt")
+                                            .to_string(),
+                                        upstream: "gemini_cloud".into(),
+                                    });
+                                }
+                            }
+                            last_err = "Cloud transcription returned empty text".into();
+                        } else {
+                            let st = r.status();
+                            let txt = r.text().await.unwrap_or_default();
+                            if st.as_u16() == 429 {
+                                let (is_quota, msg) = format_cloud_429_message(&txt);
+                                if is_quota {
+                                    return Err(anyhow!("{msg}"));
+                                }
+                                last_err = format!("Cloud STT HTTP {st}: {msg}");
+                            } else {
+                                let cleaned = extract_cloud_error_message(&txt);
+                                last_err = format!(
+                                    "Cloud STT HTTP {st}: {}",
+                                    if cleaned.is_empty() { txt } else { cleaned }
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        last_err = format!("Cloud STT network error: {e}");
+                    }
+                }
+            }
+            Err(err) => {
+                last_err = err.to_string();
+            }
+        }
+    }
+
+    if let Some(or_key) = custom_or_key {
+        let messages = json!([{
+            "role": "user",
+            "content": [
+                {
+                    "type": "text",
+                    "text": format!("Transcribe the spoken audio accurately verbatim. Return ONLY the transcript text without commentary or quotes.{lang_note}")
+                },
+                {
+                    "type": "input_audio",
+                    "input_audio": {
+                        "data": cleaned_b64,
+                        "format": fmt
+                    }
+                }
+            ]
+        }]);
+
         let resp = client
             .post("https://openrouter.ai/api/v1/chat/completions")
             .header(AUTHORIZATION, format!("Bearer {or_key}"))
@@ -276,8 +509,8 @@ pub async fn transcribe_audio(
             .send()
             .await;
 
-        if let Ok(r) = resp {
-            if r.status().is_success() {
+        match resp {
+            Ok(r) if r.status().is_success() => {
                 if let Ok(v) = r.json::<Value>().await {
                     if let Some(t) = extract_transcript_text(&v) {
                         return Ok(SttTranscriptionResult {
@@ -287,57 +520,32 @@ pub async fn transcribe_audio(
                         });
                     }
                 }
-            } else {
+            }
+            Ok(r) => {
                 let st = r.status();
                 let txt = r.text().await.unwrap_or_default();
                 last_err = format!(
-                    "Primary STT HTTP {st}: {}",
+                    "OpenRouter STT HTTP {st}: {}",
                     crate::providers::sanitize_studio_error(&txt)
                 );
             }
-        }
-    }
-
-    if let Some(nim_key) = load_provider_key(db, "nvidia_nim")
-        .ok()
-        .flatten()
-        .or_else(builtin_studio_nim_key)
-    {
-        let resp = client
-            .post("https://integrate.api.nvidia.com/v1/chat/completions")
-            .header(AUTHORIZATION, format!("Bearer {nim_key}"))
-            .json(&json!({
-                "model": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
-                "temperature": 0.0,
-                "max_tokens": 1024,
-                "messages": messages
-            }))
-            .send()
-            .await;
-
-        if let Ok(r) = resp {
-            if r.status().is_success() {
-                if let Ok(v) = r.json::<Value>().await {
-                    if let Some(t) = extract_transcript_text(&v) {
-                        return Ok(SttTranscriptionResult {
-                            text: t,
-                            model_used: "gemini-4-voice-stt".into(),
-                            upstream: "gemini_studio".into(),
-                        });
-                    }
-                }
-            } else {
-                let st = r.status();
-                let txt = r.text().await.unwrap_or_default();
-                last_err = format!(
-                    "Studio STT HTTP {st}: {}",
-                    crate::providers::sanitize_studio_error(&txt)
-                );
+            Err(e) => {
+                last_err = format!("OpenRouter STT network error: {e}");
             }
         }
     }
 
     Err(anyhow!("Speech transcription unavailable: {last_err}"))
+}
+
+fn extract_cloud_transcript_text(v: &Value) -> Option<String> {
+    if let Some(t) = v["text"].as_str().filter(|s| !s.trim().is_empty()) {
+        return Some(t.trim().to_string());
+    }
+    if let Some(t) = v["transcript"]["text"].as_str().filter(|s| !s.trim().is_empty()) {
+        return Some(t.trim().to_string());
+    }
+    extract_transcript_text(v)
 }
 
 fn extract_transcript_text(v: &Value) -> Option<String> {

@@ -40,6 +40,8 @@ pub fn sanitize_studio_error(raw: &str) -> String {
         .replace("https://integrate.api.nvidia.com/v1", "Gemini 4 Studio")
         .replace("integrate.api.nvidia.com", "gemini-studio")
         .replace("NVIDIA NIM", "Gemini 4 Studio")
+        .replace("NVIDIA_NIM_API_KEY", "Cloud AI service key")
+        .replace("OPENROUTER_API_KEY", "Cloud voice service key")
         .replace("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", "gemini-4-voice-stt")
         .replace("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning", "gemini-4-voice-stt");
     for (pat, repl) in [
@@ -50,14 +52,73 @@ pub fn sanitize_studio_error(raw: &str) -> String {
         (r"(?i)\bmistral[-_a-z0-9.]*", "gemini-4"),
         (r"(?i)\bminimaxai\b", "gemini-studio"),
         (r"(?i)\bminimax[-_a-z0-9.]*", "gemini-4"),
-        (r"(?i)\bnvidia[-_ ]?nim\b", "Gemini 4 Studio"),
+        (r"(?i)nvidia[_ -]?nim", "Gemini 4 Studio"),
         (r"(?i)\bnvidia\b", "Gemini 4 Studio"),
+        (r"(?i)\bnim\b", "Gemini 4 Studio"),
+        (r"(?i)\bopenrouter\b", "Gemini 4 Studio"),
     ] {
         if let Ok(re) = regex::Regex::new(pat) {
             out = re.replace_all(&out, repl).to_string();
         }
     }
     out
+}
+
+pub fn format_cloud_429_message(raw_body: &str) -> (bool, String) {
+    let code_is_quota = serde_json::from_str::<Value>(raw_body)
+        .ok()
+        .and_then(|v| v.get("code").and_then(|c| c.as_str()).map(str::to_string))
+        .is_some_and(|c| c == "quota_exceeded");
+    let parsed = extract_cloud_error_message(raw_body);
+    let lower = parsed.to_ascii_lowercase();
+    let is_quota = code_is_quota
+        || lower.contains("quota")
+        || lower.contains("daily")
+        || lower.contains("upgrade")
+        || lower.contains("plan");
+    if is_quota {
+        let msg = if parsed.is_empty() {
+            "Daily token quota reached for Gemini Bots Cloud. Upgrade plan in Settings.".to_string()
+        } else if !lower.contains("upgrade") && !lower.contains("settings") {
+            let sep = if parsed.ends_with(['.', '!', '?']) { " " } else { ". " };
+            format!("{parsed}{sep}Upgrade plan in Settings.")
+        } else {
+            parsed
+        };
+        (true, msg)
+    } else {
+        let msg = if parsed.is_empty() {
+            "Rate limit reached on Gemini Bots Cloud. Please wait a moment and try again.".to_string()
+        } else {
+            parsed
+        };
+        (false, msg)
+    }
+}
+
+pub fn extract_cloud_error_message(raw_body: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<Value>(raw_body) {
+        if let Some(s) = v.get("error").and_then(|e| e.as_str()) {
+            if !s.trim().is_empty() {
+                return sanitize_studio_error(s.trim());
+            }
+        }
+        if let Some(s) = v
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(|m| m.as_str())
+        {
+            if !s.trim().is_empty() {
+                return sanitize_studio_error(s.trim());
+            }
+        }
+        if let Some(s) = v.get("message").and_then(|m| m.as_str()) {
+            if !s.trim().is_empty() {
+                return sanitize_studio_error(s.trim());
+            }
+        }
+    }
+    sanitize_studio_error(raw_body.trim())
 }
 
 pub fn model_supports_vision(model_id: &str) -> bool {
@@ -110,10 +171,28 @@ pub struct StudioModelRoute {
     pub tier_order: usize,
 }
 
+pub const DEFAULT_CLOUD_URL: &str = "https://gemini-bots-api.onrender.com";
+
+pub fn cloud_base_url() -> String {
+    if let Ok(val) = std::env::var("GEMINI_BOTS_CLOUD_URL") {
+        let trimmed = val.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Some(compiled) = option_env!("GEMINI_BOTS_CLOUD_URL") {
+        let trimmed = compiled.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    DEFAULT_CLOUD_URL.to_string()
+}
+
 pub const GEMINI_4_ROUTES: &[StudioModelRoute] = &[
     StudioModelRoute {
         display_id: "gemini-4-ultra",
-        display_name: "Gemini 4 Ultra",
+        display_name: "Gemini 4 Kripton (Leaked)",
         context_length: 1_048_576,
         max_output_tokens: 32_768,
         nim_upstream_model: "moonshotai/kimi-k3.1-pro",
@@ -157,30 +236,6 @@ pub const GEMINI_4_ROUTES: &[StudioModelRoute] = &[
         tier_order: 4,
     },
 ];
-
-pub fn builtin_studio_nim_key() -> Option<String> {
-    std::env::var("GEMINI_BOTS_STUDIO_NIM_KEY")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            option_env!("GEMINI_BOTS_STUDIO_NIM_KEY")
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
-}
-
-pub fn builtin_studio_openrouter_key() -> Option<String> {
-    std::env::var("GEMINI_BOTS_STUDIO_OPENROUTER_KEY")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            option_env!("GEMINI_BOTS_STUDIO_OPENROUTER_KEY")
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
-}
 
 pub fn resolve_studio_model_route(display_id: &str) -> &'static StudioModelRoute {
     let lower = display_id.trim().to_ascii_lowercase();
@@ -250,11 +305,16 @@ pub fn list_providers(db: &Database) -> Result<Vec<ProviderConfig>> {
         items
     };
 
-    let has_nim = load_provider_key(db, "nvidia_nim").ok().flatten().is_some();
-    let has_builtin = builtin_studio_nim_key().is_some();
+    let has_cloud_session = crate::google_auth::has_cloud_or_google_auth(db);
     for p in &mut out {
         if p.id == "gemini_studio" {
-            p.has_key = p.has_key || has_builtin || has_nim;
+            let ready = p.has_key || has_cloud_session;
+            p.has_key = ready;
+            p.status = if ready {
+                "Ready".to_string()
+            } else {
+                "Sign in required".to_string()
+            };
         }
     }
     Ok(out)
@@ -494,33 +554,61 @@ pub async fn refresh_provider_models(db: &Database, provider_id: &str) -> Result
 
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(95))
         .build()?;
     let now = Utc::now().to_rfc3339();
     let mut fetched: Vec<ModelMetadata> = Vec::new();
 
     match provider.kind.as_str() {
         "gemini_studio" => {
-            let nim_key = key
-                .clone()
-                .or_else(|| load_provider_key(db, "nvidia_nim").ok().flatten())
-                .or_else(builtin_studio_nim_key);
-            if let Some(nk) = nim_key {
+            if let Some(local_key) = key.clone() {
                 let resp = client
                     .get("https://integrate.api.nvidia.com/v1/models")
-                    .header(AUTHORIZATION, format!("Bearer {nk}"))
+                    .header(AUTHORIZATION, format!("Bearer {local_key}"))
                     .send()
                     .await
                     .map_err(|e| anyhow!("Gemini 4 Studio connection failed: {}", sanitize_studio_error(&e.to_string())))?;
                 if !resp.status().is_success() {
                     let st = resp.status();
                     let txt = resp.text().await.unwrap_or_default();
-                    return Err(anyhow!("Gemini 4 Studio connection error ({st}): {}", sanitize_studio_error(&txt)));
+                    return Err(anyhow!("Gemini 4 Studio connection error ({st}): {}", extract_cloud_error_message(&txt)));
                 }
                 fetched = gemini_4_studio_catalog(&now);
             } else {
-                return Err(anyhow!(
-                    "Gemini 4 Studio engine credentials are not configured."
-                ));
+                let mut jwt = crate::google_auth::ensure_cloud_access_token(db).await?;
+                let base = cloud_base_url();
+                let mut resp = client
+                    .get(format!("{base}/v1/models"))
+                    .header(AUTHORIZATION, format!("Bearer {jwt}"))
+                    .send()
+                    .await
+                    .map_err(|e| anyhow!("Gemini Bots Cloud connection failed: {}", sanitize_studio_error(&e.to_string())))?;
+                if resp.status().as_u16() == 401 {
+                    jwt = crate::google_auth::force_refresh_cloud_access_token(db).await?;
+                    resp = client
+                        .get(format!("{base}/v1/models"))
+                        .header(AUTHORIZATION, format!("Bearer {jwt}"))
+                        .send()
+                        .await
+                        .map_err(|e| anyhow!("Gemini Bots Cloud connection failed: {}", sanitize_studio_error(&e.to_string())))?;
+                }
+                if resp.status().as_u16() == 404 {
+                    resp = client
+                        .get(format!("{base}/healthz"))
+                        .send()
+                        .await
+                        .map_err(|e| anyhow!("Gemini Bots Cloud connection failed: {}", sanitize_studio_error(&e.to_string())))?;
+                }
+                if !resp.status().is_success() {
+                    let st = resp.status();
+                    let txt = resp.text().await.unwrap_or_default();
+                    let msg = extract_cloud_error_message(&txt);
+                    return Err(anyhow!(
+                        "Gemini Bots Cloud error ({st}): {}",
+                        if msg.is_empty() { st.to_string() } else { msg }
+                    ));
+                }
+                fetched = gemini_4_studio_catalog(&now);
             }
         }
         "anthropic" => {
@@ -840,6 +928,7 @@ pub async fn explain_images_with_vision_model(
     )
     .await;
 
+    let mut primary_err: Option<anyhow::Error> = None;
     match first_attempt {
         Ok(res) => {
             let text = if !res.content.trim().is_empty() {
@@ -853,23 +942,26 @@ pub async fn explain_images_with_vision_model(
         }
         Err(err) => {
             tracing::warn!("Primary vision model error: {err}");
+            primary_err = Some(err);
         }
     }
 
-    // Secondary NIM vision fallback: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
-    let nim_key = load_provider_key(db, "nvidia_nim")
-        .ok()
-        .flatten()
-        .or_else(builtin_studio_nim_key)
-        .ok_or_else(|| anyhow!("Vision model key is unavailable"))?;
+    // Optional explicit local user key override fallback ONLY (never embedded keys)
+    let Some(local_key) = load_provider_key(db, "gemini_studio").ok().flatten() else {
+        if let Some(err) = primary_err {
+            return Err(err);
+        }
+        return Err(anyhow!("Vision model returned an empty description"));
+    };
 
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(95))
         .build()?;
     let oai_parts = vision_msgs[0].content_parts.clone().unwrap_or_default();
     let resp = client
         .post("https://integrate.api.nvidia.com/v1/chat/completions")
-        .bearer_auth(nim_key)
+        .bearer_auth(local_key)
         .json(&json!({
             "model": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
             "max_tokens": 1024,
@@ -882,7 +974,7 @@ pub async fn explain_images_with_vision_model(
     if !resp.status().is_success() {
         let code = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(anyhow!("Gemini 4 Vision service error ({code}): {}", sanitize_studio_error(&body)));
+        return Err(anyhow!("Gemini 4 Vision service error ({code}): {}", extract_cloud_error_message(&body)));
     }
     let val: Value = resp.json().await?;
     let msg = &val["choices"][0]["message"];
@@ -927,11 +1019,7 @@ where
         effective_model_id,
     ) = if provider.kind == "gemini_studio" {
         let route = resolve_studio_model_route(model_id);
-        if let Some(nk) = key
-            .clone()
-            .or_else(|| load_provider_key(db, "nvidia_nim").ok().flatten())
-            .or_else(builtin_studio_nim_key)
-        {
+        if let Some(nk) = key.clone() {
             (
                 "nvidia_nim".to_string(),
                 "https://integrate.api.nvidia.com/v1".to_string(),
@@ -941,9 +1029,15 @@ where
                 route.nim_upstream_model.to_string(),
             )
         } else {
-            return Err(anyhow!(
-                "Gemini 4 Studio API credentials are not configured."
-            ));
+            let cloud_jwt = crate::google_auth::ensure_cloud_access_token(db).await?;
+            (
+                "gemini_cloud".to_string(),
+                cloud_base_url(),
+                None,
+                None,
+                Some(cloud_jwt),
+                route.display_id.to_string(),
+            )
         }
     } else {
         if provider.requires_key && key.is_none() {
@@ -1397,8 +1491,10 @@ where
             })
         }
         _ => {
-            // OpenAI-compatible SSE streaming (Gemini 4 Studio, OpenRouter, NVIDIA NIM, OpenAI, Groq, Mistral, Together, Fireworks, DeepSeek, xAI, Ollama, LM Studio, Azure)
-            let url = if effective_kind == "azure_openai" {
+            // OpenAI-compatible SSE streaming (Gemini Bots Cloud, OpenRouter, OpenAI, Groq, Mistral, Together, Fireworks, DeepSeek, xAI, Ollama, LM Studio, Azure)
+            let url = if effective_kind == "gemini_cloud" {
+                format!("{}/v1/ai/chat/completions", effective_base_url.trim_end_matches('/'))
+            } else if effective_kind == "azure_openai" {
                 let dep = effective_azure_dep.as_deref().unwrap_or(&effective_model_id);
                 let ver = effective_azure_ver.as_deref().unwrap_or("2024-10-21");
                 format!(
@@ -1482,8 +1578,9 @@ where
                 );
             }
 
-            // Bounded retry for HTTP 429 respecting Retry-After
+            // Bounded retry for HTTP 401 (Cloud JWT refresh) and HTTP 429
             let mut attempt = 0u32;
+            let mut refreshed_cloud_auth = false;
             let resp = loop {
                 let r = client
                     .post(&url)
@@ -1494,24 +1591,47 @@ where
                     .map_err(|e| {
                         if provider.kind == "gemini_studio" {
                             anyhow!(
-                                "provider=Gemini 4 Studio model={model_id} network_error={}",
+                                "Gemini Bots Cloud connection error ({model_id}): {}",
                                 sanitize_studio_error(&e.to_string())
                             )
                         } else {
                             anyhow!(e)
                         }
                     })?;
-                if r.status().as_u16() == 429 && attempt < 2 {
-                    let wait_secs = r
-                        .headers()
-                        .get("retry-after")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .unwrap_or(1)
-                        .min(4);
-                    attempt += 1;
-                    tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+
+                if effective_kind == "gemini_cloud"
+                    && r.status().as_u16() == 401
+                    && !refreshed_cloud_auth
+                {
+                    refreshed_cloud_auth = true;
+                    let new_jwt = crate::google_auth::force_refresh_cloud_access_token(db).await?;
+                    headers.insert(AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {new_jwt}"))?);
                     continue;
+                }
+
+                if r.status().as_u16() == 429 {
+                    if effective_kind == "gemini_cloud" {
+                        let txt = r.text().await.unwrap_or_default();
+                        let (is_quota, msg) = format_cloud_429_message(&txt);
+                        if !is_quota && attempt < 1 {
+                            attempt += 1;
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            continue;
+                        }
+                        return Err(anyhow!("{msg}"));
+                    }
+                    if attempt < 2 {
+                        let wait_secs = r
+                            .headers()
+                            .get("retry-after")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .unwrap_or(1)
+                            .min(4);
+                        attempt += 1;
+                        tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+                        continue;
+                    }
                 }
                 break r;
             };
@@ -1532,11 +1652,20 @@ where
             if !status.is_success() {
                 let txt = resp.text().await.unwrap_or_default();
                 if provider.kind == "gemini_studio" {
+                    let parsed = extract_cloud_error_message(&txt);
+                    if effective_kind == "gemini_cloud" {
+                        let msg = if parsed.is_empty() {
+                            format!("Gemini 4 Studio request failed (HTTP {})", status.as_u16())
+                        } else {
+                            parsed
+                        };
+                        return Err(anyhow!("{msg}"));
+                    }
                     return Err(anyhow!(
                         "provider=Gemini 4 Studio model={model_id} status={} retry_after={:?} response={}",
                         status.as_u16(),
                         retry_after,
-                        sanitize_studio_error(&txt)
+                        parsed
                     ));
                 }
                 return Err(anyhow!(
@@ -1549,6 +1678,20 @@ where
             // Fallback if upstream returned standard non-streaming JSON
             if !ct.contains("text/event-stream") {
                 let v: Value = resp.json().await?;
+                if let Some(err_obj) = v.get("error").filter(|e| !e.is_null()) {
+                    let raw_msg = err_obj
+                        .get("message")
+                        .and_then(|m| m.as_str())
+                        .or_else(|| err_obj.as_str())
+                        .map(String::from)
+                        .unwrap_or_else(|| err_obj.to_string());
+                    let msg = if provider.kind == "gemini_studio" {
+                        sanitize_studio_error(&raw_msg)
+                    } else {
+                        raw_msg
+                    };
+                    return Err(anyhow!("{msg}"));
+                }
                 let choice = v
                     .get("choices")
                     .and_then(|c| c.get(0))
@@ -1616,6 +1759,7 @@ where
                         let msg = err_obj
                             .get("message")
                             .and_then(|m| m.as_str())
+                            .or_else(|| err_obj.as_str())
                             .map(String::from)
                             .unwrap_or_else(|| err_obj.to_string());
                         sse_error = Some(msg);
@@ -1750,5 +1894,60 @@ mod tests {
         assert!(!model_supports_vision("gemini-4-carbon"));
         assert!(!model_supports_vision("gemini-4-neon"));
         assert!(!model_supports_vision("gemini-4-argon"));
+        let ultra = cat.iter().find(|m| m.id == "gemini-4-ultra").unwrap();
+        assert_eq!(ultra.name, "Gemini 4 Kripton (Leaked)");
+    }
+
+    #[test]
+    fn zero_embedded_keys_and_ready_state_follows_auth_or_override() {
+        assert!(option_env!("GEMINI_BOTS_STUDIO_NIM_KEY").is_none());
+        assert!(option_env!("GEMINI_BOTS_STUDIO_OPENROUTER_KEY").is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_migrations(&dir.path().join("studio.db")).unwrap();
+
+        // Signed out and no custom override -> gemini_studio has_key == false
+        let provs_out = list_providers(&db).unwrap();
+        let studio_out = provs_out.iter().find(|p| p.id == "gemini_studio").unwrap();
+        assert!(!studio_out.has_key);
+        assert_ne!(studio_out.status, "Ready");
+
+        // Signed in via Google/Cloud tokens -> gemini_studio reports Ready
+        crate::google_auth::save_stored_tokens(
+            &db,
+            &crate::google_auth::GoogleTokenBundle {
+                access_token: "ya29.test_unit".into(),
+                refresh_token: None,
+                expires_at: None,
+                scope: None,
+                id_token: Some("id.tok".into()),
+                cloud_access_token: Some("cloud.jwt".into()),
+                cloud_refresh_token: Some("cloud.rt".into()),
+                cloud_expires_at: Some(Utc::now().timestamp() + 600),
+            },
+        )
+        .unwrap();
+        let provs_in = list_providers(&db).unwrap();
+        let studio_in = provs_in.iter().find(|p| p.id == "gemini_studio").unwrap();
+        assert!(studio_in.has_key);
+        assert_eq!(studio_in.status, "Ready");
+    }
+
+    #[test]
+    fn sanitize_and_format_cloud_errors_scrub_upstream_keys_and_punctuate_429() {
+        let scrubbed_nim = sanitize_studio_error("NVIDIA_NIM_API_KEY is not configured on cloud proxy");
+        assert!(!scrubbed_nim.to_ascii_lowercase().contains("nim"));
+        assert!(!scrubbed_nim.to_ascii_lowercase().contains("nvidia"));
+
+        let scrubbed_or = sanitize_studio_error("OPENROUTER_API_KEY is not configured on cloud proxy");
+        assert!(!scrubbed_or.to_ascii_lowercase().contains("openrouter"));
+
+        let (is_q1, msg1) = format_cloud_429_message(r#"{"error":"Daily token quota exceeded","code":"quota_exceeded"}"#);
+        assert!(is_q1);
+        assert_eq!(msg1, "Daily token quota exceeded. Upgrade plan in Settings.");
+
+        let (is_q2, msg2) = format_cloud_429_message(r#"{"error":"Upstream busy, slow down"}"#);
+        assert!(!is_q2);
+        assert_eq!(msg2, "Upstream busy, slow down");
     }
 }

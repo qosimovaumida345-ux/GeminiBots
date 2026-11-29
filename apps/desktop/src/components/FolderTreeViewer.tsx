@@ -13,7 +13,7 @@ export const FolderTreeViewer: React.FC<Props> = ({ tree, onOpenFile }) => {
   if (showRaw) {
     return (
       <div className="panel-card">
-        <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 8 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
           <strong>Project Structure (Raw JSON)</strong>
           <button type="button" className="pill-btn" onClick={() => setShowRaw(false)}>
             Tree View
@@ -26,8 +26,8 @@ export const FolderTreeViewer: React.FC<Props> = ({ tree, onOpenFile }) => {
 
   return (
     <div className="panel-card" data-testid="folder-tree-viewer">
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
-        <strong style={{ fontSize: 13 }}>Project Structure: {tree.name}</strong>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
+        <strong style={{ fontSize: 13, minWidth: 0, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>Project Structure: {tree.name}</strong>
         <button type="button" className="pill-btn" onClick={() => setShowRaw(true)}>
           <Code size={13} /> Raw JSON
         </button>
@@ -60,16 +60,20 @@ const TreeNodeRow: React.FC<{ node: FolderTreeNode; depth: number; onOpenFile?: 
         style={{ paddingLeft: depth * 14 + 6, cursor: isDir ? 'pointer' : 'default' }}
         onClick={() => isDir && setExpanded(!expanded)}
       >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: 1 }}>
           {isDir ? (
-            expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />
+            expanded ? <ChevronDown size={14} style={{ flexShrink: 0 }} /> : <ChevronRight size={14} style={{ flexShrink: 0 }} />
           ) : (
-            <span style={{ width: 14 }} />
+            <span style={{ width: 14, flexShrink: 0 }} />
           )}
-          {isDir ? <Folder size={14} color="var(--accent-blue)" /> : <FileText size={14} color="var(--text-muted)" />}
-          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{node.name}</span>
+          {isDir ? (
+            <Folder size={14} color="var(--accent-blue)" style={{ flexShrink: 0 }} />
+          ) : (
+            <FileText size={14} color="var(--text-muted)" style={{ flexShrink: 0 }} />
+          )}
+          <span style={{ minWidth: 0, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>{node.name}</span>
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
           {!isDir && node.size_bytes !== null && (
             <span style={{ fontSize: 11, color: 'var(--text-subtle)' }}>{node.size_bytes} B</span>
           )}

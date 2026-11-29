@@ -2,29 +2,132 @@ import crypto from 'node:crypto';
 import Fastify from 'fastify';
 import cors from '@fastify/cors';
 import { z } from 'zod';
-import { createDatabase, type DbAdapter } from './db.js';
-import { createPkceCode, exchangePkceCode, rotateRefreshToken, verifyAccessToken } from './auth.js';
+import { type DbAdapter } from './db.js';
+import {
+  createPkceCode,
+  exchangePkceCode,
+  isAdminEmail,
+  rotateRefreshToken,
+  sha256Hex,
+  signAccessToken,
+  verifyAccessToken,
+  verifyGoogleToken,
+  type GoogleTokenInput,
+  type VerifiedGoogleIdentity,
+} from './auth.js';
 import {
   PLAN_CATALOG,
+  QUOTA_PLANS,
   applyStripeWebhookEvent,
+  getAccountQuotaStatus,
+  recordDailyTokens,
   reserveCreditsForRun,
+  resolveQuotaPlanSpec,
   settleCreditsForRun,
   verifyStripeWebhookSignature,
+  type QuotaPlanCode,
 } from './billing.js';
 
-export async function buildCloudApp(db: DbAdapter) {
-  const app = Fastify({ logger: false });
+export interface CloudAppDeps {
+  verifyGoogleToken?: (input: GoogleTokenInput) => Promise<VerifiedGoogleIdentity>;
+  fetchFn?: typeof fetch;
+}
+
+export const GEMINI_4_NIM_MODEL_MAP: Record<string, string> = {
+  'gemini-4-ultra': 'moonshotai/kimi-k3.1-pro',
+  'gemini-4-carbon': 'mistralai/mistral-large-4-1t-a52b',
+  'gemini-4-neon': 'nvidia/nemotron-3-ultra-550b-a55b',
+  'gemini-4-argon': 'minimaxai/minimax-m3.1-flash',
+  'gemini-4-hydrogen': 'nvidia/nemotron-3.5-super-vl-120b-a12b',
+};
+
+export function resolveNimUpstreamModel(requestedModel: string): string {
+  const trimmed = requestedModel.trim();
+  const lower = trimmed.toLowerCase();
+  const stripped = lower.startsWith('google/') ? lower.slice('google/'.length) : lower;
+  return GEMINI_4_NIM_MODEL_MAP[stripped] ?? trimmed;
+}
+
+const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+function randomCodeGroup(length: number): string {
+  let out = '';
+  for (let i = 0; i < length; i++) {
+    out += CODE_ALPHABET[crypto.randomInt(0, CODE_ALPHABET.length)];
+  }
+  return out;
+}
+
+function measureInputChars(messages: unknown[]): number {
+  let total = 0;
+  for (const msg of messages) {
+    if (!msg || typeof msg !== 'object') continue;
+    const content = (msg as Record<string, unknown>).content;
+    if (typeof content === 'string') {
+      total += content.length;
+    } else if (Array.isArray(content)) {
+      for (const part of content) {
+        if (part && typeof part === 'object') {
+          const text = (part as Record<string, unknown>).text;
+          if (typeof text === 'string') {
+            total += text.length;
+          } else if ((part as Record<string, unknown>).type === 'image_url') {
+            total += 1024;
+          }
+        }
+      }
+    }
+  }
+  return total;
+}
+
+function extractTranscriptText(payload: any): string | null {
+  const msg = payload?.choices?.[0]?.message;
+  if (!msg || typeof msg !== 'object') return null;
+  const raw =
+    typeof msg.content === 'string' && msg.content.trim().length > 0
+      ? msg.content
+      : typeof msg.reasoning_content === 'string'
+        ? msg.reasoning_content
+        : typeof msg.reasoning === 'string'
+          ? msg.reasoning
+          : '';
+  const cleaned = raw.trim().replace(/^"+|"+$/g, '').trim();
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
+  const app = Fastify({ logger: false, bodyLimit: 16 * 1024 * 1024 });
   await app.register(cors, { origin: true });
 
+  const fetchImpl: typeof fetch = deps.fetchFn ?? fetch;
+  const googleVerifier =
+    deps.verifyGoogleToken ?? ((input: GoogleTokenInput) => verifyGoogleToken(input, fetchImpl));
+
   // Capture raw body for Stripe webhook HMAC verification.
-  app.addContentTypeParser('application/json', { parseAs: 'buffer' }, (req, body, done) => {
-    (req as any).rawBody = body;
-    try {
-      const json = JSON.parse(body.toString('utf8') || '{}');
-      done(null, json);
-    } catch (err: any) {
-      done(err, undefined);
+  app.addContentTypeParser(
+    'application/json',
+    { parseAs: 'buffer', bodyLimit: 16 * 1024 * 1024 },
+    (req, body, done) => {
+      (req as any).rawBody = body;
+      try {
+        const json = JSON.parse(body.toString('utf8') || '{}');
+        done(null, json);
+      } catch (err: any) {
+        if (err && typeof err === 'object' && typeof err.statusCode !== 'number') {
+          err.statusCode = 400;
+        }
+        done(err, undefined);
+      }
+    },
+  );
+
+  app.setErrorHandler((err: any, _req, reply) => {
+    if (err instanceof z.ZodError) {
+      return reply.code(400).send({ error: 'Invalid request payload', issues: err.issues });
     }
+    const statusCode = typeof err?.statusCode === 'number' ? err.statusCode : 500;
+    return reply.code(statusCode).send({ error: err?.message || 'Internal server error' });
   });
 
   function requireUser(req: any): { userId: string; email: string } {
@@ -37,6 +140,27 @@ export async function buildCloudApp(db: DbAdapter) {
     return { userId: decoded.sub, email: decoded.email };
   }
 
+  async function requireAdmin(req: any): Promise<{ userId: string; email: string }> {
+    const { userId, email: tokenEmail } = requireUser(req);
+    const userRes = await db.query<{ email: string }>(
+      'SELECT email FROM users WHERE id = $1 LIMIT 1',
+      [userId],
+    );
+    if (userRes.rows.length === 0) {
+      throw Object.assign(new Error('Forbidden: admin account not found'), { statusCode: 403 });
+    }
+    const dbEmail = userRes.rows[0].email.trim().toLowerCase();
+    const normalizedTokenEmail = tokenEmail.trim().toLowerCase();
+    if (
+      dbEmail !== normalizedTokenEmail ||
+      !isAdminEmail(normalizedTokenEmail) ||
+      !isAdminEmail(dbEmail)
+    ) {
+      throw Object.assign(new Error('Forbidden: admin privileges required'), { statusCode: 403 });
+    }
+    return { userId, email: dbEmail };
+  }
+
   app.get('/healthz', async () => ({ ok: true, service: 'gemini-bots-cloud', version: '0.1.0' }));
 
   app.get('/readyz', async (_req, reply) => {
@@ -46,6 +170,893 @@ export async function buildCloudApp(db: DbAdapter) {
     } catch (err: any) {
       return reply.code(503).send({ ready: false, database: 'disconnected', error: err.message });
     }
+  });
+
+  // Google OAuth token exchange -> Cloud JWT session + pending grant activation
+  app.post('/v1/auth/google', async (req, reply) => {
+    const body = z
+      .object({
+        id_token: z.string().nullable().optional(),
+        access_token: z.string().nullable().optional(),
+        device_name: z.string().nullable().optional(),
+      })
+      .parse(req.body ?? {});
+
+    const idToken = body.id_token?.trim() || undefined;
+    const accessToken = body.access_token?.trim() || undefined;
+    const deviceName = body.device_name?.trim() || 'Gemini Bots Desktop';
+
+    if (!idToken && !accessToken) {
+      return reply.code(400).send({ error: 'id_token or access_token is required' });
+    }
+
+    let identity: VerifiedGoogleIdentity;
+    try {
+      identity = await googleVerifier({
+        id_token: idToken,
+        access_token: accessToken,
+      });
+    } catch (err: any) {
+      return reply.code(401).send({ error: err?.message || 'Google token verification failed' });
+    }
+
+    const email = identity.email.trim().toLowerCase();
+    if (!email) {
+      return reply.code(401).send({ error: 'Google account email missing' });
+    }
+    const displayName = identity.name?.trim() || email.split('@')[0];
+
+    const session = await db.withTransaction(async (tx) => {
+      const existing = await tx.query<{ id: string; display_name: string }>(
+        'SELECT id, display_name FROM users WHERE LOWER(email) = $1 LIMIT 1',
+        [email],
+      );
+
+      let userId: string;
+      if (existing.rows.length > 0) {
+        userId = existing.rows[0].id;
+        await tx.query('UPDATE users SET display_name = $2 WHERE id = $1', [userId, displayName]);
+      } else {
+        const inserted = await tx.query<{ id: string }>(
+          `INSERT INTO users(id, email, display_name)
+           VALUES ($1, $2, $3)
+           ON CONFLICT(email) DO UPDATE SET display_name = EXCLUDED.display_name
+           RETURNING id`,
+          [`usr_${crypto.randomUUID()}`, email, displayName],
+        );
+        userId = inserted.rows[0].id;
+      }
+
+      await tx.query(
+        `INSERT INTO entitlements(user_id, plan_code, monthly_credit_cents, sandbox_minutes_remaining, allowed_models_json)
+         VALUES ($1, 'basic', 0, 0, $2)
+         ON CONFLICT(user_id) DO NOTHING`,
+        [userId, JSON.stringify(QUOTA_PLANS.basic.allowedModels)],
+      );
+
+      const pendingRes = await tx.query<{
+        email: string;
+        plan_code: string;
+        duration_days: number | null;
+      }>('SELECT email, plan_code, duration_days FROM pending_plan_grants WHERE LOWER(email) = $1 LIMIT 1', [
+        email,
+      ]);
+
+      if (pendingRes.rows.length > 0) {
+        const grant = pendingRes.rows[0];
+        const planSpec = resolveQuotaPlanSpec(grant.plan_code);
+        const durationDays =
+          grant.duration_days !== null && grant.duration_days !== undefined
+            ? Number(grant.duration_days)
+            : null;
+        const planExpiresAt =
+          planSpec.code === 'basic'
+            ? null
+            : durationDays && durationDays > 0
+              ? new Date(Date.now() + durationDays * 86_400_000).toISOString()
+              : null;
+
+        await tx.query(
+          `INSERT INTO entitlements(user_id, plan_code, monthly_credit_cents, sandbox_minutes_remaining, allowed_models_json, plan_expires_at, updated_at)
+           VALUES ($1, $2, 0, 0, $3, $4, NOW())
+           ON CONFLICT(user_id) DO UPDATE SET
+             plan_code = EXCLUDED.plan_code,
+             allowed_models_json = EXCLUDED.allowed_models_json,
+             plan_expires_at = EXCLUDED.plan_expires_at,
+             updated_at = NOW()`,
+          [userId, planSpec.code, JSON.stringify(planSpec.allowedModels), planExpiresAt],
+        );
+
+        await tx.query('DELETE FROM pending_plan_grants WHERE LOWER(email) = $1', [email]);
+      }
+
+      const refreshToken = `rt_${crypto.randomBytes(24).toString('hex')}`;
+      await tx.query(
+        'INSERT INTO devices(id, user_id, device_name, refresh_token_hash) VALUES ($1,$2,$3,$4)',
+        [`dev_${crypto.randomUUID()}`, userId, deviceName, sha256Hex(refreshToken)],
+      );
+
+      return {
+        userId,
+        refreshToken,
+        accessToken: signAccessToken(userId, email, 900),
+      };
+    });
+
+    const account = await getAccountQuotaStatus(db, session.userId);
+    return reply.send({
+      access_token: session.accessToken,
+      refresh_token: session.refreshToken,
+      expires_in: 900,
+      user: {
+        id: session.userId,
+        email,
+        display_name: displayName,
+        is_admin: isAdminEmail(email),
+      },
+      account,
+    });
+  });
+
+  app.post('/v1/auth/logout', async (req, reply) => {
+    const body = z
+      .object({
+        refresh_token: z.string().nullable().optional(),
+      })
+      .optional()
+      .parse(req.body ?? {});
+    const auth = req.headers.authorization || '';
+    const bearer = auth.startsWith('Bearer ') ? auth.slice(7) : '';
+    const decoded = bearer ? verifyAccessToken(bearer) : null;
+    const refreshToken = body?.refresh_token?.trim() || '';
+
+    if (refreshToken) {
+      const hash = sha256Hex(refreshToken);
+      if (decoded) {
+        await db.query(
+          'UPDATE devices SET revoked_at = NOW() WHERE user_id = $1 AND refresh_token_hash = $2 AND revoked_at IS NULL',
+          [decoded.sub, hash],
+        );
+      } else {
+        await db.query(
+          'UPDATE devices SET revoked_at = NOW() WHERE refresh_token_hash = $1 AND revoked_at IS NULL',
+          [hash],
+        );
+      }
+    } else if (decoded) {
+      await db.query(
+        'UPDATE devices SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL',
+        [decoded.sub],
+      );
+    }
+
+    return reply.send({ ok: true });
+  });
+
+  // Current account quota & UZS plan status (exposed on /v1/account/quota + /v1/account + /v1/billing/account for runtime compatibility)
+  const handleGetAccountQuota = async (req: any, reply: any) => {
+    const { userId } = requireUser(req);
+    const quota = await getAccountQuotaStatus(db, userId);
+    return reply.send(quota);
+  };
+  app.get('/v1/account/quota', handleGetAccountQuota);
+  app.get('/v1/account', handleGetAccountQuota);
+  app.get('/v1/billing/account', handleGetAccountQuota);
+
+  // Cloud AI Chat Completions Proxy (NVIDIA NIM upstream + daily token quota enforcement)
+  app.post('/v1/ai/chat/completions', async (req, reply) => {
+    const { userId } = requireUser(req);
+    const body = z
+      .object({
+        model: z.string().trim().min(1),
+        messages: z.array(z.any()).min(1),
+        stream: z.boolean().nullable().optional(),
+        stream_options: z.record(z.any()).nullable().optional(),
+      })
+      .passthrough()
+      .parse(req.body);
+
+    const account = await getAccountQuotaStatus(db, userId);
+    if (
+      !account.is_unlimited &&
+      account.daily_token_limit !== null &&
+      account.tokens_used_today >= account.daily_token_limit
+    ) {
+      return reply.code(429).send({
+        error: 'Daily token quota exceeded. Upgrade your plan or wait until tomorrow UTC.',
+        code: 'quota_exceeded',
+        quota: account,
+      });
+    }
+
+    const nimKey = process.env.NVIDIA_NIM_API_KEY?.trim();
+    if (!nimKey) {
+      return reply.code(503).send({ error: 'NVIDIA_NIM_API_KEY is not configured on cloud proxy' });
+    }
+
+    const upstreamModel = resolveNimUpstreamModel(body.model);
+    const inputChars = measureInputChars(body.messages);
+    const upstreamPayload: Record<string, unknown> = {
+      ...body,
+      model: upstreamModel,
+    };
+    if (body.stream === true) {
+      upstreamPayload.stream_options = {
+        ...(body.stream_options || {}),
+        include_usage: true,
+      };
+    } else {
+      delete upstreamPayload.stream_options;
+      if (body.stream === null) {
+        delete upstreamPayload.stream;
+      }
+    }
+
+    const abortController = new AbortController();
+    reply.raw.on('close', () => {
+      if (!reply.raw.writableEnded) {
+        abortController.abort();
+      }
+    });
+
+    let upstreamResp: Response;
+    try {
+      upstreamResp = await fetchImpl('https://integrate.api.nvidia.com/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${nimKey}`,
+        },
+        body: JSON.stringify(upstreamPayload),
+        signal: abortController.signal,
+      });
+    } catch (err: any) {
+      return reply.code(502).send({ error: `Upstream AI request failed: ${err?.message || err}` });
+    }
+
+    if (!upstreamResp.ok) {
+      const errText = await upstreamResp.text().catch(() => '');
+      let parsedErr: any = null;
+      try {
+        parsedErr = JSON.parse(errText);
+      } catch {
+        parsedErr = null;
+      }
+      return reply
+        .code(upstreamResp.status)
+        .send(parsedErr || { error: errText || `Upstream AI error (${upstreamResp.status})` });
+    }
+
+    const contentType = (upstreamResp.headers.get('content-type') || '').toLowerCase();
+    const shouldStream =
+      body.stream === true &&
+      upstreamResp.body !== null &&
+      (contentType.includes('text/event-stream') || !contentType.includes('application/json'));
+
+    if (shouldStream && upstreamResp.body) {
+      const passthroughHeaders: Record<string, string | string[] | number> = {};
+      for (const [k, v] of Object.entries(reply.getHeaders())) {
+        if (v !== undefined) {
+          passthroughHeaders[k] = v;
+        }
+      }
+      reply.hijack();
+      reply.raw.writeHead(upstreamResp.status, {
+        ...passthroughHeaders,
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+      });
+
+      const reader = upstreamResp.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let lineBuffer = '';
+      let observedUsageTokens = 0;
+      let outputChars = 0;
+
+      const processSseLine = (rawLine: string) => {
+        const line = rawLine.trim();
+        if (!line.startsWith('data:')) return;
+        const data = line.slice(5).trim();
+        if (!data || data === '[DONE]') return;
+        try {
+          const parsed = JSON.parse(data) as any;
+          if (parsed?.usage && typeof parsed.usage === 'object') {
+            const total = Number(parsed.usage.total_tokens ?? 0);
+            const sum =
+              Number(parsed.usage.prompt_tokens ?? 0) +
+              Number(parsed.usage.completion_tokens ?? 0);
+            const candidate = total > 0 ? total : sum;
+            if (candidate > observedUsageTokens) {
+              observedUsageTokens = candidate;
+            }
+          }
+          const delta = parsed?.choices?.[0]?.delta;
+          if (delta && typeof delta === 'object') {
+            if (typeof delta.content === 'string') outputChars += delta.content.length;
+            if (typeof delta.reasoning_content === 'string')
+              outputChars += delta.reasoning_content.length;
+            if (typeof delta.reasoning === 'string') outputChars += delta.reasoning.length;
+            if (Array.isArray(delta.tool_calls)) {
+              outputChars += JSON.stringify(delta.tool_calls).length;
+            }
+          }
+        } catch {
+          // Ignore partial or non-JSON SSE keepalive payloads
+        }
+      };
+
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            if (!reply.raw.destroyed && !reply.raw.writableEnded) {
+              reply.raw.write(Buffer.from(value));
+            }
+            lineBuffer += decoder.decode(value, { stream: true });
+            let nlIdx = lineBuffer.indexOf('\n');
+            while (nlIdx !== -1) {
+              const line = lineBuffer.slice(0, nlIdx);
+              lineBuffer = lineBuffer.slice(nlIdx + 1);
+              processSseLine(line);
+              nlIdx = lineBuffer.indexOf('\n');
+            }
+          }
+        }
+        lineBuffer += decoder.decode();
+        if (lineBuffer.trim().length > 0) {
+          processSseLine(lineBuffer);
+        }
+      } catch {
+        // Record partial tokens even if upstream/client stream ended prematurely
+      } finally {
+        const usedTokens =
+          observedUsageTokens > 0
+            ? observedUsageTokens
+            : Math.max(1, Math.ceil((inputChars + outputChars) / 4));
+        try {
+          await recordDailyTokens(db, userId, usedTokens);
+        } catch {
+          // Do not prevent closing SSE response
+        }
+        if (!reply.raw.writableEnded) {
+          reply.raw.end();
+        }
+      }
+      return;
+    }
+
+    const jsonResp = (await upstreamResp.json().catch(() => ({}))) as any;
+    const totalFromUsage = Number(jsonResp?.usage?.total_tokens ?? 0);
+    const sumFromUsage =
+      Number(jsonResp?.usage?.prompt_tokens ?? 0) +
+      Number(jsonResp?.usage?.completion_tokens ?? 0);
+    const explicitTokens = totalFromUsage > 0 ? totalFromUsage : sumFromUsage;
+
+    let outputChars = 0;
+    const msg = jsonResp?.choices?.[0]?.message;
+    if (msg && typeof msg === 'object') {
+      if (typeof msg.content === 'string') outputChars += msg.content.length;
+      if (typeof msg.reasoning_content === 'string') outputChars += msg.reasoning_content.length;
+      if (typeof msg.reasoning === 'string') outputChars += msg.reasoning.length;
+      if (Array.isArray(msg.tool_calls)) outputChars += JSON.stringify(msg.tool_calls).length;
+    }
+
+    const usedTokens =
+      explicitTokens > 0
+        ? explicitTokens
+        : Math.max(1, Math.ceil((inputChars + outputChars) / 4));
+    await recordDailyTokens(db, userId, usedTokens);
+
+    return reply.code(upstreamResp.status).send(jsonResp);
+  });
+
+  // Cloud Voice TTS Proxy (OpenRouter Speech)
+  app.post('/v1/voice/tts', async (req, reply) => {
+    const { userId } = requireUser(req);
+    const body = z
+      .object({
+        model: z.string().nullable().optional(),
+        model_id: z.string().nullable().optional(),
+        input: z.string().nullable().optional(),
+        text: z.string().nullable().optional(),
+        voice: z.string().nullable().optional(),
+        response_format: z.string().nullable().optional(),
+        speed: z.number().finite().nullable().optional(),
+      })
+      .parse(req.body);
+
+    const account = await getAccountQuotaStatus(db, userId);
+    if (
+      !account.is_unlimited &&
+      account.daily_token_limit !== null &&
+      account.tokens_used_today >= account.daily_token_limit
+    ) {
+      return reply.code(429).send({
+        error: 'Daily token quota exceeded',
+        code: 'quota_exceeded',
+        quota: account,
+      });
+    }
+
+    const cleanText = (body.input ?? body.text ?? '').trim().slice(0, 4800);
+    if (!cleanText) {
+      return reply.code(400).send({ error: 'Speech input text cannot be empty' });
+    }
+
+    const openrouterKey = process.env.OPENROUTER_API_KEY?.trim();
+    if (!openrouterKey) {
+      return reply.code(503).send({ error: 'OPENROUTER_API_KEY is not configured on cloud proxy' });
+    }
+
+    const model = body.model?.trim() || body.model_id?.trim() || 'heygen/heygen-voice-1-turbo';
+    const responseFormat =
+      body.response_format?.trim() || (model.includes('fish-audio') ? 'mp3' : 'pcm');
+    const voice =
+      body.voice?.trim() || (model.includes('heygen') ? 'noelle' : undefined);
+
+    const payload: Record<string, unknown> = {
+      model,
+      input: cleanText,
+      response_format: responseFormat,
+    };
+    if (voice && (!model.includes('fish-audio') || voice !== 'default')) {
+      payload.voice = voice;
+    }
+    if (model.includes('fish-audio') && typeof body.speed === 'number' && Number.isFinite(body.speed)) {
+      payload.speed = Math.min(2.0, Math.max(0.5, body.speed));
+    }
+
+    let upstreamResp: Response;
+    try {
+      upstreamResp = await fetchImpl('https://openrouter.ai/api/v1/audio/speech', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${openrouterKey}`,
+          'Content-Type': 'application/json',
+          'X-Title': 'Gemini Bots Studio',
+        },
+        body: JSON.stringify(payload),
+      });
+    } catch (err: any) {
+      return reply.code(502).send({ error: `TTS upstream error: ${err?.message || err}` });
+    }
+
+    if (!upstreamResp.ok) {
+      const errTxt = await upstreamResp.text().catch(() => '');
+      return reply
+        .code(upstreamResp.status)
+        .send({ error: errTxt || `TTS upstream returned ${upstreamResp.status}` });
+    }
+
+    const rawCt = upstreamResp.headers.get('content-type')?.trim();
+    const audioBytes = Buffer.from(await upstreamResp.arrayBuffer());
+    if (audioBytes.length === 0) {
+      return reply.code(502).send({ error: 'TTS upstream returned empty audio payload' });
+    }
+    if (rawCt && rawCt.toLowerCase().includes('application/json')) {
+      let jsonPayload: any = null;
+      try {
+        jsonPayload = JSON.parse(audioBytes.toString('utf8'));
+      } catch {
+        jsonPayload = null;
+      }
+      if (!jsonPayload || jsonPayload.error || (!jsonPayload.audio_base64 && !jsonPayload.audio)) {
+        const msg =
+          typeof jsonPayload?.error === 'string'
+            ? jsonPayload.error
+            : jsonPayload?.error?.message || 'TTS upstream returned invalid JSON audio payload';
+        return reply.code(502).send({ error: msg });
+      }
+    }
+
+    const ttsTokens = Math.max(50, Math.ceil(cleanText.length / 2));
+    await recordDailyTokens(db, userId, ttsTokens);
+
+    const contentType =
+      rawCt && rawCt.length > 0
+        ? rawCt
+        : responseFormat === 'mp3'
+          ? 'audio/mpeg'
+          : 'audio/pcm';
+
+    return reply.code(upstreamResp.status).header('Content-Type', contentType).send(audioBytes);
+  });
+
+  // Cloud Voice STT Proxy (OpenRouter primary + NVIDIA NIM fallback)
+  app.post('/v1/voice/transcribe', async (req, reply) => {
+    const { userId } = requireUser(req);
+    const body = z
+      .object({
+        audio_base64: z.string().min(1),
+        format: z.string().nullable().optional(),
+        mime_format: z.string().nullable().optional(),
+        format_hint: z.string().nullable().optional(),
+        prompt: z.string().nullable().optional(),
+        hint_lang: z.string().nullable().optional(),
+      })
+      .parse(req.body);
+
+    const account = await getAccountQuotaStatus(db, userId);
+    if (
+      !account.is_unlimited &&
+      account.daily_token_limit !== null &&
+      account.tokens_used_today >= account.daily_token_limit
+    ) {
+      return reply.code(429).send({
+        error: 'Daily token quota exceeded',
+        code: 'quota_exceeded',
+        quota: account,
+      });
+    }
+
+    const rawB64 = body.audio_base64.trim();
+    const dataUrlMatch = /^data:audio\/([a-z0-9.+-]+)(?:;[^,]*)?;base64,/i.exec(rawB64);
+    const inferredFmt = dataUrlMatch ? dataUrlMatch[1].toLowerCase().replace(/^x-/, '') : '';
+    const b64Marker = rawB64.indexOf('base64,');
+    const cleanedB64 = b64Marker >= 0 ? rawB64.slice(b64Marker + 7).trim() : rawB64;
+    if (!cleanedB64) {
+      return reply.code(400).send({ error: 'Recorded audio payload is empty' });
+    }
+
+    const fmt = (
+      body.format?.trim() ||
+      body.mime_format?.trim() ||
+      body.format_hint?.trim() ||
+      (inferredFmt === 'mpeg' ? 'mp3' : inferredFmt) ||
+      'wav'
+    ).trim();
+    const langNote =
+      body.hint_lang && body.hint_lang.trim().length > 0
+        ? ` Language hint: ${body.hint_lang.trim()}.`
+        : '';
+    const promptText =
+      body.prompt && body.prompt.trim().length > 0
+        ? body.prompt.trim()
+        : `Transcribe the spoken audio accurately verbatim. Return ONLY the transcript text without commentary or quotes.${langNote}`;
+
+    const messages = [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: promptText },
+          { type: 'input_audio', input_audio: { data: cleanedB64, format: fmt } },
+        ],
+      },
+    ];
+
+    const openrouterKey = process.env.OPENROUTER_API_KEY?.trim();
+    const nimKey = process.env.NVIDIA_NIM_API_KEY?.trim();
+    if (!openrouterKey && !nimKey) {
+      return reply.code(503).send({ error: 'Speech transcription API keys are not configured' });
+    }
+
+    let lastErr = '';
+
+    if (openrouterKey) {
+      try {
+        const resp = await fetchImpl('https://openrouter.ai/api/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${openrouterKey}`,
+            'Content-Type': 'application/json',
+            'X-Title': 'Gemini Bots Studio',
+          },
+          body: JSON.stringify({
+            model: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free',
+            temperature: 0,
+            max_tokens: 1024,
+            messages,
+          }),
+        });
+        if (resp.ok) {
+          const jsonResp = (await resp.json()) as any;
+          const text = extractTranscriptText(jsonResp);
+          if (text) {
+            const total = Number(jsonResp?.usage?.total_tokens ?? 0);
+            const usedTokens =
+              total > 0
+                ? total
+                : Math.max(100, Math.ceil(cleanedB64.length / 100 + text.length / 4));
+            await recordDailyTokens(db, userId, usedTokens);
+            return reply.send({ text, model: 'gemini-4-voice-stt', model_used: 'gemini-4-voice-stt' });
+          }
+          lastErr = 'OpenRouter STT returned empty transcript';
+        } else {
+          const errTxt = await resp.text().catch(() => '');
+          lastErr = `OpenRouter STT HTTP ${resp.status}: ${errTxt}`;
+        }
+      } catch (err: any) {
+        lastErr = `OpenRouter STT network error: ${err?.message || err}`;
+      }
+    }
+
+    if (nimKey) {
+      try {
+        const resp = await fetchImpl('https://integrate.api.nvidia.com/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${nimKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            model: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+            temperature: 0,
+            max_tokens: 1024,
+            messages,
+          }),
+        });
+        if (resp.ok) {
+          const jsonResp = (await resp.json()) as any;
+          const text = extractTranscriptText(jsonResp);
+          if (text) {
+            const total = Number(jsonResp?.usage?.total_tokens ?? 0);
+            const usedTokens =
+              total > 0
+                ? total
+                : Math.max(100, Math.ceil(cleanedB64.length / 100 + text.length / 4));
+            await recordDailyTokens(db, userId, usedTokens);
+            return reply.send({ text, model: 'gemini-4-voice-stt', model_used: 'gemini-4-voice-stt' });
+          }
+          lastErr = 'Studio STT returned empty transcript';
+        } else {
+          const errTxt = await resp.text().catch(() => '');
+          lastErr = `Studio STT HTTP ${resp.status}: ${errTxt}`;
+        }
+      } catch (err: any) {
+        lastErr = `Studio STT network error: ${err?.message || err}`;
+      }
+    }
+
+    return reply.code(502).send({ error: `Speech transcription unavailable: ${lastErr}` });
+  });
+
+  // Single-use activation code redemption
+  app.post('/v1/billing/redeem', async (req, reply) => {
+    const { userId } = requireUser(req);
+    const body = z.object({ code: z.string().trim().min(3) }).parse(req.body);
+    const normalizedCode = body.code.toUpperCase();
+    const codeHash = sha256Hex(normalizedCode);
+
+    await db.withTransaction(async (tx) => {
+      const userRes = await tx.query<{ email: string }>(
+        'SELECT email FROM users WHERE id = $1 LIMIT 1',
+        [userId],
+      );
+      if (userRes.rows.length === 0) {
+        throw Object.assign(new Error('Account not found'), { statusCode: 404 });
+      }
+      const userEmail = userRes.rows[0].email.trim().toLowerCase();
+
+      const codeRes = await tx.query<{
+        id: string;
+        plan_code: string;
+        duration_days: number;
+        target_email: string | null;
+        redeemed_at: string | Date | null;
+        expires_at: string | Date | null;
+      }>('SELECT id, plan_code, duration_days, target_email, redeemed_at, expires_at FROM activation_codes WHERE code_hash = $1 LIMIT 1', [
+        codeHash,
+      ]);
+
+      if (codeRes.rows.length === 0) {
+        throw Object.assign(new Error('Invalid activation code'), { statusCode: 404 });
+      }
+      const codeRow = codeRes.rows[0];
+
+      if (codeRow.redeemed_at) {
+        throw Object.assign(new Error('Activation code has already been redeemed'), {
+          statusCode: 409,
+        });
+      }
+      if (codeRow.expires_at && new Date(codeRow.expires_at).getTime() < Date.now()) {
+        throw Object.assign(new Error('Activation code has expired'), { statusCode: 410 });
+      }
+      if (codeRow.target_email && codeRow.target_email.trim().toLowerCase() !== userEmail) {
+        throw Object.assign(new Error('Activation code is bound to another email address'), {
+          statusCode: 403,
+        });
+      }
+
+      const claimed = await tx.query<{ id: string }>(
+        `UPDATE activation_codes
+         SET redeemed_by_user_id = $2,
+             redeemed_by_email = $3,
+             redeemed_at = NOW()
+         WHERE id = $1 AND redeemed_at IS NULL
+         RETURNING id`,
+        [codeRow.id, userId, userEmail],
+      );
+      if (claimed.rows.length === 0) {
+        throw Object.assign(new Error('Activation code has already been redeemed'), {
+          statusCode: 409,
+        });
+      }
+
+      const planSpec = resolveQuotaPlanSpec(codeRow.plan_code);
+      const durationDays = Number(codeRow.duration_days ?? 30);
+      const planExpiresAt =
+        planSpec.code === 'basic'
+          ? null
+          : durationDays > 0
+            ? new Date(Date.now() + durationDays * 86_400_000).toISOString()
+            : null;
+
+      await tx.query(
+        `INSERT INTO entitlements(user_id, plan_code, monthly_credit_cents, sandbox_minutes_remaining, allowed_models_json, plan_expires_at, updated_at)
+         VALUES ($1, $2, 0, 0, $3, $4, NOW())
+         ON CONFLICT(user_id) DO UPDATE SET
+           plan_code = EXCLUDED.plan_code,
+           allowed_models_json = EXCLUDED.allowed_models_json,
+           plan_expires_at = EXCLUDED.plan_expires_at,
+           updated_at = NOW()`,
+        [userId, planSpec.code, JSON.stringify(planSpec.allowedModels), planExpiresAt],
+      );
+    });
+
+    const account = await getAccountQuotaStatus(db, userId);
+    return reply.send({ ok: true, account });
+  });
+
+  // Admin: direct plan assignment by Gmail (immediate or pending before first login)
+  app.post('/v1/admin/grant-plan', async (req, reply) => {
+    const admin = await requireAdmin(req);
+    const body = z
+      .object({
+        email: z.string().trim().email(),
+        plan_code: z
+          .string()
+          .transform((s) => s.trim().toLowerCase())
+          .pipe(z.enum(['basic', 'pro', 'max', 'ultra'])),
+        duration_days: z.number().int().positive().max(3650).nullable().optional(),
+      })
+      .parse(req.body);
+
+    const targetEmail = body.email.trim().toLowerCase();
+    const planSpec = QUOTA_PLANS[body.plan_code as QuotaPlanCode];
+    const durationDays =
+      planSpec.code === 'basic'
+        ? null
+        : body.duration_days !== undefined && body.duration_days !== null
+          ? body.duration_days
+          : null;
+
+    const status = await db.withTransaction(async (tx) => {
+      const existing = await tx.query<{ id: string }>(
+        'SELECT id FROM users WHERE LOWER(email) = $1 LIMIT 1',
+        [targetEmail],
+      );
+
+      if (existing.rows.length > 0) {
+        const targetUserId = existing.rows[0].id;
+        const planExpiresAt =
+          durationDays && durationDays > 0
+            ? new Date(Date.now() + durationDays * 86_400_000).toISOString()
+            : null;
+
+        await tx.query(
+          `INSERT INTO entitlements(user_id, plan_code, monthly_credit_cents, sandbox_minutes_remaining, allowed_models_json, plan_expires_at, updated_at)
+           VALUES ($1, $2, 0, 0, $3, $4, NOW())
+           ON CONFLICT(user_id) DO UPDATE SET
+             plan_code = EXCLUDED.plan_code,
+             allowed_models_json = EXCLUDED.allowed_models_json,
+             plan_expires_at = EXCLUDED.plan_expires_at,
+             updated_at = NOW()`,
+          [targetUserId, planSpec.code, JSON.stringify(planSpec.allowedModels), planExpiresAt],
+        );
+
+        await tx.query('DELETE FROM pending_plan_grants WHERE LOWER(email) = $1', [targetEmail]);
+        return 'applied' as const;
+      }
+
+      await tx.query(
+        `INSERT INTO pending_plan_grants(email, plan_code, duration_days, granted_by_email, updated_at)
+         VALUES ($1, $2, $3, $4, NOW())
+         ON CONFLICT(email) DO UPDATE SET
+           plan_code = EXCLUDED.plan_code,
+           duration_days = EXCLUDED.duration_days,
+           granted_by_email = EXCLUDED.granted_by_email,
+           updated_at = NOW()`,
+        [targetEmail, planSpec.code, durationDays, admin.email],
+      );
+      return 'pending' as const;
+    });
+
+    return reply.send({
+      ok: true,
+      email: targetEmail,
+      plan_code: planSpec.code,
+      status,
+    });
+  });
+
+  // Admin: generate cryptographically random single-use activation code
+  app.post('/v1/admin/codes', async (req, reply) => {
+    const admin = await requireAdmin(req);
+    const body = z
+      .object({
+        plan_code: z
+          .string()
+          .transform((s) => s.trim().toLowerCase())
+          .pipe(z.enum(['basic', 'pro', 'max', 'ultra'])),
+        duration_days: z.number().int().positive().max(3650).nullable().optional(),
+        target_email: z.preprocess(
+          (val) => (typeof val === 'string' && val.trim() === '' ? undefined : val),
+          z.string().trim().email().optional().nullable(),
+        ),
+        expires_in_days: z.number().int().positive().max(3650).optional().nullable(),
+      })
+      .parse(req.body);
+
+    const durationDays = body.duration_days ?? 30;
+    const planPrefix = body.plan_code.toUpperCase();
+    const rand1 = randomCodeGroup(6);
+    const rand2 = randomCodeGroup(6);
+    const code = `GB-${planPrefix}-${rand1}-${rand2}`;
+    const codePreview = `GB-${planPrefix}-...${rand2.slice(-4)}`;
+    const codeHash = sha256Hex(code);
+    const targetEmail = body.target_email ? body.target_email.trim().toLowerCase() : null;
+    const expiresAt =
+      body.expires_in_days && body.expires_in_days > 0
+        ? new Date(Date.now() + body.expires_in_days * 86_400_000).toISOString()
+        : null;
+
+    await db.query(
+      `INSERT INTO activation_codes(id, code_hash, code_preview, plan_code, duration_days, target_email, created_by_user_id, expires_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+      [
+        `act_${crypto.randomUUID()}`,
+        codeHash,
+        codePreview,
+        body.plan_code,
+        durationDays,
+        targetEmail,
+        admin.userId,
+        expiresAt,
+      ],
+    );
+
+    return reply.code(201).send({
+      ok: true,
+      code,
+      code_preview: codePreview,
+      plan_code: body.plan_code,
+      duration_days: durationDays,
+      target_email: targetEmail,
+    });
+  });
+
+  // Admin: list last 50 created activation codes with redemption status
+  app.get('/v1/admin/codes', async (req, reply) => {
+    await requireAdmin(req);
+    const res = await db.query<{
+      id: string;
+      code_preview: string;
+      plan_code: string;
+      duration_days: number;
+      target_email: string | null;
+      created_by_user_id: string | null;
+      redeemed_by_user_id: string | null;
+      redeemed_by_email: string | null;
+      redeemed_at: string | Date | null;
+      expires_at: string | Date | null;
+      created_at: string | Date;
+    }>(
+      `SELECT id, code_preview, plan_code, duration_days, target_email,
+              created_by_user_id, redeemed_by_user_id, redeemed_by_email,
+              redeemed_at, expires_at, created_at
+       FROM activation_codes
+       ORDER BY created_at DESC
+       LIMIT 50`,
+    );
+
+    return reply.send({
+      codes: res.rows.map((row) => ({
+        ...row,
+        is_redeemed: Boolean(row.redeemed_at),
+      })),
+    });
   });
 
   // Auth PKCE endpoints
@@ -193,6 +1204,7 @@ export async function buildCloudApp(db: DbAdapter) {
       'SELECT run_id, seq, kind, summary, payload_json, created_at FROM run_events WHERE run_id = $1 AND seq > $2 ORDER BY seq ASC',
       [id, lastSeq],
     );
+    reply.hijack();
     reply.raw.writeHead(200, {
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache',

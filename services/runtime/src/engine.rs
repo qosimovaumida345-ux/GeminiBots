@@ -82,6 +82,29 @@ pub struct StartRunRequest {
     pub browser_mode: bool,
     #[serde(default)]
     pub computer_mode: bool,
+    #[serde(default)]
+    pub existing_user_msg_id: Option<String>,
+}
+
+pub fn build_attachments_meta(attachments: &[AttachmentInput]) -> Vec<Value> {
+    attachments
+        .iter()
+        .map(|a| {
+            let is_img = a.kind.as_deref() == Some("image")
+                || a.mime_type.as_deref().is_some_and(|m| m.starts_with("image/"))
+                || a.content.starts_with("data:image/");
+            let mut obj = json!({
+                "name": a.name,
+                "size": a.size,
+                "kind": if is_img { "image" } else { "file" },
+                "mime_type": a.mime_type,
+            });
+            if is_img && a.content.starts_with("data:image/") && a.content.len() <= 500_000 {
+                obj["preview_url"] = json!(a.content);
+            }
+            obj
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Default)]
@@ -95,6 +118,7 @@ pub struct RunTelemetry {
     pub provider_id: String,
     pub model_id: String,
     pub bot_id: String,
+    pub bot_name: String,
     pub workspace_root: PathBuf,
 }
 
@@ -1168,6 +1192,7 @@ impl RunManager {
         provider_id: String,
         model_id: String,
         caller_bot_id: String,
+        caller_bot_name: String,
         worker_bot: Option<BotProfile>,
         spec: WorkerTaskSpec,
     ) -> Value {
@@ -1200,10 +1225,24 @@ impl RunManager {
 
         let mut report_text = String::new();
         if let Some(ref bot) = worker_bot {
-            if !provider_id.trim().is_empty() && bot.id != caller_bot_id {
+            let worker_provider = bot
+                .preferred_provider_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&provider_id)
+                .to_string();
+            let worker_model = bot
+                .preferred_model_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&model_id)
+                .to_string();
+            if !worker_provider.trim().is_empty() && bot.id != caller_bot_id {
                 let sys = format!(
-                    "{}\n\nYou are '{}' working collaboratively as a teammate bot inside Gemini Bots Studio.\nFocus solely on the delegated sub-task and return a clear, factual engineering report back to the coordinator bot.",
-                    bot.system_prompt, bot.name
+                    "{}\n\nYou are '{}' working collaboratively as a teammate bot inside Gemini Bots Studio (pinged by '{}').\nFocus solely on the delegated sub-task and return a clear, factual engineering report back to the coordinator bot.",
+                    bot.system_prompt, bot.name, caller_bot_name
                 );
                 let mut user_msg = format!("Delegated task: {}\n", spec.goal);
                 if !spec.target_files.is_empty() {
@@ -1212,7 +1251,6 @@ impl RunManager {
                 if !evidence_notes.is_empty() {
                     user_msg.push_str(&format!("\nWorkspace snippets:\n{}\n", evidence_notes.join("\n---\n")));
                 }
-                let worker_model = model_id.clone();
                 let worker_msgs = vec![
                     ChatMessagePayload {
                         role: "system".into(),
@@ -1285,7 +1323,7 @@ impl RunManager {
                 for _wstep in 0..5 {
                     let resp = chat_completion_stream(
                         &db,
-                        &provider_id,
+                        &worker_provider,
                         &worker_model,
                         &w_msgs,
                         &worker_tools,
@@ -1389,7 +1427,7 @@ impl RunManager {
                         tool_call_id: None,
                         tool_calls: None,
                     });
-                    if let Ok(syn) = chat_completion_stream(&db, &provider_id, &worker_model, &w_msgs, &[], 8_192, None, |_| {}).await {
+                    if let Ok(syn) = chat_completion_stream(&db, &worker_provider, &worker_model, &w_msgs, &[], 8_192, None, |_| {}).await {
                         if !syn.content.trim().is_empty() {
                             report_text = syn.content.trim().to_string();
                         }
@@ -1419,16 +1457,21 @@ impl RunManager {
             };
         }
 
+        let joined_notice = format!("{} joined this chat (pinged by {})", display_name, caller_bot_name);
         json!({
             "task_id": spec.id,
             "bot_id": bot_id_opt,
             "bot_slug": spec.bot_slug,
             "bot_name": display_name,
+            "caller_bot_id": caller_bot_id,
+            "caller_bot_name": caller_bot_name,
             "status": "completed",
             "goal": spec.goal,
+            "delegated_goal": spec.goal,
             "report": report_text,
             "evidence_count": evidence_notes.len(),
             "evidence": evidence_notes,
+            "joined_notice": joined_notice,
         })
     }
 
@@ -1950,7 +1993,7 @@ impl RunManager {
                         });
                     }
 
-                    let (provider_id, model_id, caller_bot_id) = self
+                    let (provider_id, model_id, caller_bot_id, caller_bot_name) = self
                         .run_telemetry
                         .lock()
                         .ok()
@@ -1960,10 +2003,15 @@ impl RunManager {
                                     t.provider_id.clone(),
                                     t.model_id.clone(),
                                     t.bot_id.clone(),
+                                    if t.bot_name.trim().is_empty() {
+                                        bot_name.to_string()
+                                    } else {
+                                        t.bot_name.clone()
+                                    },
                                 )
                             })
                         })
-                        .unwrap_or_default();
+                        .unwrap_or_else(|| (String::new(), String::new(), String::new(), bot_name.to_string()));
 
                     let mut completed_ids = HashSet::new();
                     let mut results = Vec::new();
@@ -1986,6 +2034,7 @@ impl RunManager {
                                 .map(|b| b.name.clone())
                                 .unwrap_or_else(|| w.bot_slug.clone());
                             let w_bot_id = worker_bot.as_ref().map(|b| b.id.clone());
+                            let joined_notice = format!("{} joined this chat (pinged by {})", w_name, caller_bot_name);
                             let _ = self.emit_event(
                                 run_id,
                                 "subagent_started",
@@ -1998,8 +2047,12 @@ impl RunManager {
                                     "bot_id": w_bot_id,
                                     "bot_slug": w.bot_slug,
                                     "bot_name": w_name,
+                                    "caller_bot_id": caller_bot_id,
+                                    "caller_bot_name": caller_bot_name,
                                     "goal": w.goal,
+                                    "delegated_goal": w.goal,
                                     "files": w.target_files,
+                                    "joined_notice": joined_notice,
                                 }),
                             );
                             let db_c = self.db.clone();
@@ -2007,6 +2060,7 @@ impl RunManager {
                             let prov_c = provider_id.clone();
                             let mod_c = model_id.clone();
                             let caller_c = caller_bot_id.clone();
+                            let caller_name_c = caller_bot_name.clone();
                             join_set.spawn(async move {
                                 let out = Self::execute_worker_bot_task(
                                     db_c,
@@ -2014,6 +2068,7 @@ impl RunManager {
                                     prov_c,
                                     mod_c,
                                     caller_c,
+                                    caller_name_c,
                                     worker_bot,
                                     w.clone(),
                                 )
@@ -2128,7 +2183,10 @@ impl RunManager {
             req.permission_profile.clone()
         };
 
-        self.set_live_policy(&run_id, effective_exec_mode.clone(), effective_perm_profile.clone());
+        if let Ok(mut map) = self.live_policies.lock() {
+            map.entry(run_id.clone())
+                .or_insert_with(|| (effective_exec_mode.clone(), effective_perm_profile.clone()));
+        }
 
         let (resolved_bot_id, bot_name, bot_prompt, bot_version): (String, String, String, i64) = {
             let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
@@ -2162,6 +2220,7 @@ impl RunManager {
                     provider_id: req.provider_id.clone(),
                     model_id: req.model_id.clone(),
                     bot_id: resolved_bot_id.clone(),
+                    bot_name: bot_name.clone(),
                     workspace_root: ws_path_init,
                     saw_computer_use: computer_active,
                     ..Default::default()
@@ -2210,14 +2269,14 @@ impl RunManager {
                 });
             }
             if let Ok(mut stmt) = conn.prepare(
-                "SELECT role, content FROM messages WHERE conversation_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 14",
+                "SELECT id, role, content FROM messages WHERE conversation_id = ?1 AND id != COALESCE(?2, '') ORDER BY created_at DESC, rowid DESC LIMIT 14",
             ) {
-                if let Ok(rows) = stmt.query_map(params![req.conversation_id], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                if let Ok(rows) = stmt.query_map(params![req.conversation_id, req.existing_user_msg_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
                 }) {
                     let mut recent: Vec<_> = rows.filter_map(|x| x.ok()).collect();
                     recent.reverse();
-                    for (role, content) in recent {
+                    for (_msg_id, role, content) in recent {
                         if !content.trim().is_empty() && (role == "user" || role == "assistant") {
                             history_msgs.push(ChatMessagePayload {
                                 role,
@@ -2301,12 +2360,13 @@ impl RunManager {
             }
         }
 
+        let (init_live_mode, _) = self.get_live_policy(&run_id, &effective_exec_mode, &effective_perm_profile);
         if goal_active {
             harness_context_parts.push(
                 "AUTONOMOUS GOAL MODE ACTIVE: Break the user's goal into 3-8 actionable milestones via update_plan immediately, execute step by step without stopping halfway, verify every claim or change using real tools/tests, and finish cleanly once all plan steps are done."
                     .into(),
             );
-        } else if matches!(effective_exec_mode, ExecutionMode::PlanOnly) {
+        } else if matches!(init_live_mode, ExecutionMode::PlanOnly) {
             harness_context_parts.push(
                 "PLAN ONLY MODE ACTIVE: Do NOT modify files or execute destructive commands. Analyze carefully, call update_plan with concrete numbered steps, and present a clear step-by-step plan waiting for confirmation."
                     .into(),
@@ -2377,25 +2437,7 @@ impl RunManager {
             );
         }
 
-        let att_meta: Vec<Value> = req
-            .attachments
-            .iter()
-            .map(|a| {
-                let is_img = a.kind.as_deref() == Some("image")
-                    || a.mime_type.as_deref().is_some_and(|m| m.starts_with("image/"))
-                    || a.content.starts_with("data:image/");
-                let mut obj = json!({
-                    "name": a.name,
-                    "size": a.size,
-                    "kind": if is_img { "image" } else { "file" },
-                    "mime_type": a.mime_type,
-                });
-                if is_img && a.content.starts_with("data:image/") && a.content.len() <= 500_000 {
-                    obj["preview_url"] = json!(a.content);
-                }
-                obj
-            })
-            .collect();
+        let att_meta = build_attachments_meta(&req.attachments);
 
         let default_max_steps = if boost_active || goal_active || swarm_active || teamwork_active || computer_active {
             28
@@ -2441,16 +2483,18 @@ impl RunManager {
                     ],
                 )?;
             }
-            conn.execute(
-                "INSERT INTO messages(id, conversation_id, role, content, attachments_json, created_at) VALUES (?1,?2,'user',?3,?4,?5)",
-                params![
-                    format!("msg_{}", uuid::Uuid::new_v4().simple()),
-                    req.conversation_id,
-                    req.user_prompt,
-                    serde_json::to_string(&att_meta)?,
-                    now
-                ],
-            )?;
+            if req.existing_user_msg_id.is_none() {
+                conn.execute(
+                    "INSERT INTO messages(id, conversation_id, role, content, attachments_json, created_at) VALUES (?1,?2,'user',?3,?4,?5)",
+                    params![
+                        format!("msg_{}", uuid::Uuid::new_v4().simple()),
+                        req.conversation_id,
+                        req.user_prompt,
+                        serde_json::to_string(&att_meta)?,
+                        now
+                    ],
+                )?;
+            }
             conn.execute(
                 "INSERT OR IGNORE INTO runs(id, conversation_id, workspace_root, bot_id, bot_version, execution_mode, permission_profile, provider_id, model_id, goal, success_criteria, max_cost_usd, max_steps, status, started_at)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'running',?14)",
@@ -2921,11 +2965,12 @@ impl RunManager {
                     });
                     continue;
                 }
+                let (step_live_mode, _) = self.get_live_policy(&run_id, &effective_exec_mode, &effective_perm_profile);
                 if computer_active
                     && step == 0
                     && !computer_plan_transitioned
                     && executed_tool_count == 0
-                    && !matches!(effective_exec_mode, ExecutionMode::PlanOnly)
+                    && !matches!(step_live_mode, ExecutionMode::PlanOnly)
                     && !res.content.trim().is_empty()
                 {
                     computer_plan_transitioned = true;
@@ -2990,7 +3035,7 @@ impl RunManager {
                     || content_l.contains("step 1")
                     || content_l.contains("1. ");
                 if req.workspace_root.is_some()
-                    && !matches!(effective_exec_mode, ExecutionMode::PlanOnly)
+                    && !matches!(step_live_mode, ExecutionMode::PlanOnly)
                     && !executed_action_or_write
                     && plan_nudge_count == 0
                     && empty_recovery_count == 0

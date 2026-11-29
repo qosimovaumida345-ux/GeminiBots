@@ -1,19 +1,23 @@
 use axum::{
     extract::State,
-    response::sse::{Event, Sse},
-    routing::post,
+    http::{HeaderMap, StatusCode},
+    response::{
+        sse::{Event, Sse},
+        IntoResponse, Response,
+    },
+    routing::{get, post},
     Json, Router,
 };
 use gemini_bots_runtime::db::Database;
 use gemini_bots_runtime::engine::RunManager;
-use gemini_bots_runtime::google_auth::GoogleAuthManager;
+use gemini_bots_runtime::google_auth::{save_stored_tokens, GoogleAuthManager, GoogleTokenBundle};
 use gemini_bots_runtime::models::{ExecutionMode, PermissionProfile};
 use gemini_bots_runtime::providers::upsert_custom_provider;
 use gemini_bots_runtime::server::{build_router, AppState};
 use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 use tempfile::tempdir;
@@ -791,4 +795,908 @@ async fn v070_workspace_plan_stall_nudges_and_completes_write() {
         std::fs::read_to_string(ws.join("hello.txt")).unwrap(),
         "verified-write"
     );
+}
+
+#[tokio::test]
+async fn sync_user_message_persistence_and_worker_caller_metadata() {
+    #[derive(Clone)]
+    struct DelayedMockState {
+        turn: Arc<AtomicUsize>,
+        requested_models: Arc<Mutex<Vec<String>>>,
+    }
+
+    async fn mock_delayed_completions(
+        State(st): State<DelayedMockState>,
+        Json(body): Json<Value>,
+    ) -> Sse<impl futures::stream::Stream<Item = Result<Event, Infallible>>> {
+        let model = body["model"].as_str().unwrap_or("").to_string();
+        st.requested_models.lock().unwrap().push(model.clone());
+        let body_str = body.to_string();
+        let is_worker = body_str.contains("working collaboratively as a teammate bot");
+        let chunks: Vec<String> = if is_worker {
+            vec![
+                json!({"choices":[{"delta":{"content":"[WorkerBot] Checked with preferred model."}}]}).to_string(),
+                json!({"choices":[{"delta":{},"finish_reason":"stop"}]}).to_string(),
+            ]
+        } else {
+            let idx = st.turn.fetch_add(1, Ordering::SeqCst);
+            if idx == 0 {
+                // Delay 350ms so async caller checks DB immediately before LLM completes
+                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                vec![
+                    json!({"choices":[{"delta":{"tool_calls":[
+                        {"index":0,"id":"d_1","function":{"name":"delegate_subagents","arguments":"{\"tasks\":[{\"bot_slug\":\"atlas\",\"goal\":\"Audit config\",\"target_files\":[\"cfg.json\"]}]}"}}
+                    ]}}]}).to_string(),
+                    json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}).to_string(),
+                ]
+            } else {
+                vec![
+                    json!({"choices":[{"delta":{"content":"Done delegating to Atlas."}}]}).to_string(),
+                    json!({"choices":[{"delta":{},"finish_reason":"stop"}]}).to_string(),
+                ]
+            }
+        };
+        let s = async_stream::stream! {
+            for c in chunks {
+                yield Ok(Event::default().data(c));
+            }
+            yield Ok(Event::default().data("[DONE]"));
+        };
+        Sse::new(s)
+    }
+
+    let mock_state = DelayedMockState {
+        turn: Arc::new(AtomicUsize::new(0)),
+        requested_models: Arc::new(Mutex::new(Vec::new())),
+    };
+    let mock_app = Router::new()
+        .route("/v1/chat/completions", post(mock_delayed_completions))
+        .with_state(mock_state.clone());
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_app).await;
+    });
+
+    let dir = tempdir().unwrap();
+    let db = Arc::new(Database::open_with_migrations(&dir.path().join("studio.db")).unwrap());
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("cfg.json"), "{\"ok\":true}\n").unwrap();
+
+    upsert_custom_provider(
+        &db,
+        Some("mock_oai".into()),
+        "Mock OpenAI".into(),
+        "openai_compat".into(),
+        format!("http://{mock_addr}/v1"),
+        Some("mock-coordinator".into()),
+        None,
+        None,
+        Some("sk-mock-local".into()),
+    )
+    .unwrap();
+
+    // Create Atlas bot with explicit preferred_model_id = "gemini-4-argon"
+    let worker_bot = gemini_bots_runtime::orchestrator::create_bot_profile(
+        &db,
+        "Atlas",
+        "reviewer",
+        "Inspect config files carefully.",
+        "fast",
+        &[],
+    )
+    .unwrap();
+    {
+        let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE bots SET preferred_model_id = 'gemini-4-argon' WHERE id = ?1",
+            rusqlite::params![worker_bot.id],
+        )
+        .unwrap();
+    }
+
+    let skills_dir = dir.path().join("skills");
+    let runs = Arc::new(RunManager::with_dirs(
+        db.clone(),
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        skills_dir.clone(),
+    ));
+    let state = AppState {
+        db: db.clone(),
+        runs: runs.clone(),
+        google_auth: Arc::new(GoogleAuthManager::new()),
+        auth_token: None,
+        runtime_dir: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        global_skills_dir: skills_dir,
+        scope_nonce: Arc::new(Mutex::new("nonce-sync".into())),
+    };
+    let app = build_router(state);
+    let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rt_addr = rt_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(rt_listener, app).await;
+    });
+    let client = reqwest::Client::new();
+    let base = format!("http://{rt_addr}");
+
+    // 1. Create an empty "New Chat"
+    let conv: Value = client
+        .post(format!("{base}/api/conversations"))
+        .json(&json!({ "title": "New Chat", "workspace_root": ws.to_string_lossy() }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let conv_id = conv["id"].as_str().unwrap().to_string();
+
+    // 2. Start async run -> response immediately returns conversation + user_message synchronously!
+    let start_res: Value = client
+        .post(format!("{base}/api/runs"))
+        .json(&json!({
+            "conversation_id": conv_id,
+            "workspace_root": ws.to_string_lossy(),
+            "bot_id": "bot_koordinator",
+            "execution_mode": ExecutionMode::Execute,
+            "permission_profile": PermissionProfile::AutoApprove,
+            "provider_id": "mock_oai",
+            "model_id": "mock-coordinator",
+            "user_prompt": "Salom @Atlas cfg.json ni tekshir",
+            "teamwork_mode": true,
+            "async_mode": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let run_id = start_res["run_id"].as_str().unwrap().to_string();
+    assert_eq!(start_res["conversation_id"], conv_id);
+    assert_eq!(start_res["conversation"]["title"], "Salom @Atlas cfg.json ni tekshir");
+    assert_eq!(start_res["conversation"]["message_count"], 1);
+    assert_eq!(start_res["user_message"]["role"], "user");
+    assert_eq!(start_res["user_message"]["content"], "Salom @Atlas cfg.json ni tekshir");
+    assert!(start_res["user_message"]["id"].as_str().unwrap().starts_with("msg_"));
+
+    // 3. Immediately query messages (before delayed LLM finishes) -> user message is already persisted!
+    let immediate_msgs: Value = client
+        .get(format!("{base}/api/conversations/{conv_id}/messages"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let msg_arr = immediate_msgs["messages"].as_array().unwrap();
+    assert_eq!(msg_arr.len(), 1);
+    assert_eq!(msg_arr[0]["role"], "user");
+    assert_eq!(msg_arr[0]["content"], "Salom @Atlas cfg.json ni tekshir");
+
+    // 4. Immediately clicking "New Chat" must NOT reuse or collide with the just-sent chat!
+    let next_conv: Value = client
+        .post(format!("{base}/api/conversations"))
+        .json(&json!({ "title": "New Chat", "workspace_root": ws.to_string_lossy() }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(next_conv["id"], conv_id);
+    assert_eq!(next_conv["reused"], false);
+
+    // 5. Wait for async run completion
+    let mut status = String::new();
+    for _ in 0..60 {
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        let r: Value = client
+            .get(format!("{base}/api/runs/{run_id}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        status = r["run"]["status"].as_str().unwrap_or("").to_string();
+        if status == "completed" {
+            break;
+        }
+    }
+    assert_eq!(status, "completed");
+
+    // 6. Verify NO duplicate user message was inserted, and assistant worker_reports carry caller metadata + joined_notice
+    let final_msgs: Value = client
+        .get(format!("{base}/api/conversations/{conv_id}/messages"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let final_arr = final_msgs["messages"].as_array().unwrap();
+    let user_count = final_arr.iter().filter(|m| m["role"] == "user").count();
+    assert_eq!(user_count, 1, "User message must not be duplicated");
+    let assistant = final_arr.iter().find(|m| m["role"] == "assistant").unwrap();
+    let rep = &assistant["worker_reports"][0];
+    assert_eq!(rep["bot_name"], "Atlas");
+    assert_eq!(rep["caller_bot_id"], "bot_koordinator");
+    assert_eq!(rep["caller_bot_name"], "Gemini");
+    assert_eq!(rep["delegated_goal"], rep["goal"]);
+    assert!(!rep["delegated_goal"].as_str().unwrap_or("").is_empty());
+    assert!(rep["joined_notice"].as_str().unwrap().contains("Atlas"));
+    assert!(rep["joined_notice"].as_str().unwrap().contains("Gemini"));
+
+    let conv_runs: Value = client
+        .get(format!("{base}/api/conversations/{conv_id}/runs"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let runs_arr = conv_runs["runs"].as_array().unwrap();
+    assert_eq!(runs_arr[0]["id"], run_id);
+    assert_eq!(runs_arr[0]["status"], "completed");
+
+    // Verify subagent_started and subagent_completed events also record caller metadata
+    let (started_payload, completed_payload): (Value, Value) = {
+        let conn = db.conn.lock().unwrap();
+        let s: String = conn
+            .query_row(
+                "SELECT payload_json FROM run_events WHERE run_id = ?1 AND kind = 'subagent_started' LIMIT 1",
+                rusqlite::params![run_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let c: String = conn
+            .query_row(
+                "SELECT payload_json FROM run_events WHERE run_id = ?1 AND kind = 'subagent_completed' LIMIT 1",
+                rusqlite::params![run_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (serde_json::from_str(&s).unwrap(), serde_json::from_str(&c).unwrap())
+    };
+    assert_eq!(started_payload["caller_bot_id"], "bot_koordinator");
+    assert_eq!(started_payload["caller_bot_name"], "Gemini");
+    assert_eq!(started_payload["delegated_goal"], started_payload["goal"]);
+    assert_eq!(completed_payload["caller_bot_id"], "bot_koordinator");
+    assert_eq!(completed_payload["caller_bot_name"], "Gemini");
+    assert_eq!(completed_payload["delegated_goal"], completed_payload["goal"]);
+
+    // Verify Atlas respected its preferred_model_id ("gemini-4-argon") instead of coordinator's "mock-coordinator"
+    let models_seen = mock_state.requested_models.lock().unwrap().clone();
+    assert!(
+        models_seen.iter().any(|m| m == "mock-coordinator"),
+        "Coordinator must use its model; got {models_seen:?}"
+    );
+    assert!(
+        models_seen.iter().any(|m| m == "gemini-4-argon"),
+        "Worker bot must respect preferred_model_id='gemini-4-argon'; got {models_seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn cloud_proxy_auth_retry_quota_voice_account_admin_and_zero_keys() {
+    static CLOUD_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _env_guard = CLOUD_ENV_LOCK.lock().await;
+
+    struct EnvRestore {
+        prev_cloud: Option<String>,
+    }
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            if let Some(v) = &self.prev_cloud {
+                std::env::set_var("GEMINI_BOTS_CLOUD_URL", v);
+            } else {
+                std::env::remove_var("GEMINI_BOTS_CLOUD_URL");
+            }
+        }
+    }
+    let _restore = EnvRestore {
+        prev_cloud: std::env::var("GEMINI_BOTS_CLOUD_URL").ok(),
+    };
+
+    #[derive(Clone)]
+    struct MockCloudState {
+        warmup_hits: Arc<AtomicUsize>,
+        cloud_logout_hits: Arc<AtomicUsize>,
+        force_401_once: Arc<AtomicBool>,
+        force_429_quota: Arc<AtomicBool>,
+        force_voice_401_once: Arc<AtomicBool>,
+        force_voice_429: Arc<AtomicBool>,
+        force_account_503: Arc<AtomicBool>,
+        seen_ai_models: Arc<Mutex<Vec<String>>>,
+        seen_tts_auth: Arc<Mutex<Vec<String>>>,
+        seen_stt_auth: Arc<Mutex<Vec<String>>>,
+    }
+
+    async fn mock_cloud_healthz(State(st): State<MockCloudState>) -> Json<Value> {
+        st.warmup_hits.fetch_add(1, Ordering::SeqCst);
+        Json(json!({ "ok": true, "service": "mock-cloud" }))
+    }
+
+    async fn mock_cloud_google_auth(Json(body): Json<Value>) -> Response {
+        if body["id_token"].is_null() && body["access_token"].is_null() {
+            return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Missing Google token" }))).into_response();
+        }
+        Json(json!({
+            "access_token": "cloud_jwt_initial",
+            "refresh_token": "cloud_rt_initial",
+            "expires_in": 900
+        }))
+        .into_response()
+    }
+
+    async fn mock_cloud_pkce_token(Json(body): Json<Value>) -> Response {
+        if body["refresh_token"].as_str() == Some("cloud_rt_initial") {
+            return Json(json!({
+                "access_token": "cloud_jwt_refreshed",
+                "refresh_token": "cloud_rt_rotated",
+                "expires_in": 900
+            }))
+            .into_response();
+        }
+        if body["refresh_token"].as_str() == Some("cloud_rt_rotated") {
+            return Json(json!({
+                "access_token": "cloud_jwt_refreshed_2",
+                "refresh_token": "cloud_rt_rotated_2",
+                "expires_in": 900
+            }))
+            .into_response();
+        }
+        (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Invalid refresh token" }))).into_response()
+    }
+
+    async fn mock_cloud_logout(State(st): State<MockCloudState>) -> Json<Value> {
+        st.cloud_logout_hits.fetch_add(1, Ordering::SeqCst);
+        Json(json!({ "ok": true }))
+    }
+
+    async fn mock_cloud_models() -> Json<Value> {
+        Json(json!({ "plan": "pro", "models": [{ "id": "gemini-4-ultra" }] }))
+    }
+
+    async fn mock_cloud_ai_completions(
+        State(st): State<MockCloudState>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Response {
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if st.force_401_once.swap(false, Ordering::SeqCst) {
+            return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "JWT expired" }))).into_response();
+        }
+        if st.force_429_quota.load(Ordering::SeqCst) {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({
+                    "error": "Daily token quota reached (5,000,000 / 5,000,000). Upgrade plan in Settings.",
+                    "code": "quota_exceeded"
+                })),
+            )
+                .into_response();
+        }
+        assert!(
+            auth.starts_with("Bearer cloud_jwt_"),
+            "Expected Cloud Bearer JWT, got: {auth}"
+        );
+        st.seen_ai_models
+            .lock()
+            .unwrap()
+            .push(body["model"].as_str().unwrap_or("").to_string());
+
+        let chunks = vec![
+            json!({"choices":[{"delta":{"content":"Cloud response OK via Kripton."}}]}).to_string(),
+            json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":8,"total_tokens":18}}).to_string(),
+        ];
+        let s = async_stream::stream! {
+            for c in chunks {
+                yield Ok::<Event, Infallible>(Event::default().data(c));
+            }
+            yield Ok(Event::default().data("[DONE]"));
+        };
+        Sse::new(s).into_response()
+    }
+
+    async fn mock_cloud_voice_tts(
+        State(st): State<MockCloudState>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Response {
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        st.seen_tts_auth.lock().unwrap().push(auth);
+        if st.force_voice_401_once.swap(false, Ordering::SeqCst) {
+            return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "JWT expired" }))).into_response();
+        }
+        if st.force_voice_429.load(Ordering::SeqCst) {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({ "error": "Daily token quota exceeded", "code": "quota_exceeded" })),
+            )
+                .into_response();
+        }
+        assert_eq!(body["input"], "Salom dunyo");
+        let pcm = vec![0u8; 440];
+        ([(axum::http::header::CONTENT_TYPE, "audio/pcm")], pcm).into_response()
+    }
+
+    async fn mock_cloud_voice_stt(
+        State(st): State<MockCloudState>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        st.seen_stt_auth.lock().unwrap().push(auth);
+        assert!(!body["audio_base64"].as_str().unwrap_or("").is_empty());
+        assert_eq!(body["format_hint"], "wav");
+        assert_eq!(body["mime_format"], "wav");
+        Json(json!({ "text": "Transcribed via Cloud", "model": "gemini-4-voice-stt" }))
+    }
+
+    async fn mock_cloud_account(State(st): State<MockCloudState>) -> Response {
+        if st.force_account_503.load(Ordering::SeqCst) {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "NVIDIA_NIM_API_KEY is not configured on cloud proxy" })),
+            )
+                .into_response();
+        }
+        Json(json!({
+            "email": "kai@geminibots.local",
+            "is_admin": true,
+            "is_unlimited": false,
+            "plan_code": "pro",
+            "plan_name": "Pro",
+            "price_label": "20k UZS / mo",
+            "price_uzs": 20000,
+            "tokens_used_today": 1200,
+            "daily_token_limit": 25000000,
+            "multiplier_label": "25M tokens/day (1x)",
+            "percent_used": 0.01
+        }))
+        .into_response()
+    }
+
+    async fn mock_cloud_redeem(Json(body): Json<Value>) -> Json<Value> {
+        Json(json!({ "ok": true, "redeemed_code": body["code"], "plan_code": "ultra" }))
+    }
+
+    async fn mock_cloud_admin_grant(Json(body): Json<Value>) -> Json<Value> {
+        Json(json!({ "ok": true, "email": body["email"], "plan_code": body["plan_code"] }))
+    }
+
+    async fn mock_cloud_admin_create_code(Json(body): Json<Value>) -> Json<Value> {
+        Json(json!({ "ok": true, "code": "GB-ULTRA-999", "plan_code": body["plan_code"] }))
+    }
+
+    async fn mock_cloud_admin_list_codes() -> Json<Value> {
+        Json(json!({ "codes": [{ "code": "GB-ULTRA-999", "plan_code": "ultra" }] }))
+    }
+
+    let cloud_state = MockCloudState {
+        warmup_hits: Arc::new(AtomicUsize::new(0)),
+        cloud_logout_hits: Arc::new(AtomicUsize::new(0)),
+        force_401_once: Arc::new(AtomicBool::new(true)),
+        force_429_quota: Arc::new(AtomicBool::new(false)),
+        force_voice_401_once: Arc::new(AtomicBool::new(false)),
+        force_voice_429: Arc::new(AtomicBool::new(false)),
+        force_account_503: Arc::new(AtomicBool::new(false)),
+        seen_ai_models: Arc::new(Mutex::new(Vec::new())),
+        seen_tts_auth: Arc::new(Mutex::new(Vec::new())),
+        seen_stt_auth: Arc::new(Mutex::new(Vec::new())),
+    };
+    let cloud_app = Router::new()
+        .route("/healthz", get(mock_cloud_healthz))
+        .route("/v1/auth/google", post(mock_cloud_google_auth))
+        .route("/v1/auth/pkce/token", post(mock_cloud_pkce_token))
+        .route("/v1/auth/logout", post(mock_cloud_logout))
+        .route("/v1/models", get(mock_cloud_models))
+        .route("/v1/ai/chat/completions", post(mock_cloud_ai_completions))
+        .route("/v1/voice/tts", post(mock_cloud_voice_tts))
+        .route("/v1/voice/transcribe", post(mock_cloud_voice_stt))
+        .route("/v1/account/quota", get(mock_cloud_account))
+        .route("/v1/billing/redeem", post(mock_cloud_redeem))
+        .route("/v1/admin/grant-plan", post(mock_cloud_admin_grant))
+        .route("/v1/admin/codes", get(mock_cloud_admin_list_codes).post(mock_cloud_admin_create_code))
+        .with_state(cloud_state.clone());
+    let cloud_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cloud_addr = cloud_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(cloud_listener, cloud_app).await;
+    });
+
+    let cloud_url = format!("http://{cloud_addr}");
+    std::env::set_var("GEMINI_BOTS_CLOUD_URL", &cloud_url);
+    assert_eq!(gemini_bots_runtime::providers::cloud_base_url(), cloud_url);
+
+    let dir = tempdir().unwrap();
+    let db = Arc::new(Database::open_with_migrations(&dir.path().join("studio.db")).unwrap());
+    let skills_dir = dir.path().join("skills");
+    let runs = Arc::new(RunManager::with_dirs(
+        db.clone(),
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        skills_dir.clone(),
+    ));
+    let state = AppState {
+        db: db.clone(),
+        runs: runs.clone(),
+        google_auth: Arc::new(GoogleAuthManager::new()),
+        auth_token: None,
+        runtime_dir: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        global_skills_dir: skills_dir,
+        scope_nonce: Arc::new(Mutex::new("nonce-cloud".into())),
+    };
+    let app = build_router(state);
+    let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rt_addr = rt_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(rt_listener, app).await;
+    });
+    let client = reqwest::Client::new();
+    let base = format!("http://{rt_addr}");
+
+    // Wait briefly for non-blocking startup warm-up /healthz ping
+    for _ in 0..20 {
+        if cloud_state.warmup_hits.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+    assert!(
+        cloud_state.warmup_hits.load(Ordering::SeqCst) >= 1,
+        "Startup must spawn non-blocking GET <cloud_base_url>/healthz warm-up ping"
+    );
+
+    // 1. Verify Gemini 4 Kripton (Leaked) rename + zero built-in keys when signed out
+    let models_res: Value = client
+        .get(format!("{base}/api/models?provider_id=gemini_studio"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ultra = models_res["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "gemini-4-ultra")
+        .unwrap();
+    assert_eq!(ultra["name"], "Gemini 4 Kripton (Leaked)");
+
+    let prov_out: Value = client
+        .get(format!("{base}/api/providers"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let studio_out = prov_out["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "gemini_studio")
+        .unwrap();
+    assert_eq!(studio_out["has_key"], false);
+
+    let voice_out: Value = client
+        .get(format!("{base}/api/voice/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(voice_out["has_openrouter_key"], false);
+
+    let settings_out: Value = client
+        .get(format!("{base}/api/settings?scope=global"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(settings_out["settings"]["voice_auto_speak"]["value"], "false");
+
+    // Signed-out GET /api/cloud/account returns safe defaults
+    let acct_out: Value = client
+        .get(format!("{base}/api/cloud/account"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(acct_out["signed_in"], false);
+    assert_eq!(acct_out["plan_code"], "basic");
+    assert_eq!(acct_out["price_label"], "Tekin");
+    assert_eq!(acct_out["daily_token_limit"], 5_000_000);
+    assert_eq!(acct_out["plans"].as_array().unwrap().len(), 4);
+    assert_eq!(acct_out["cloud_url"], cloud_url);
+
+    // 2. Simulate Google sign-in stored via DPAPI
+    save_stored_tokens(
+        &db,
+        &GoogleTokenBundle {
+            access_token: "ya29.cloud_test_access".into(),
+            refresh_token: Some("1//cloud_test_refresh".into()),
+            expires_at: Some((chrono::Utc::now() + chrono::Duration::seconds(3600)).to_rfc3339()),
+            scope: Some("openid email profile".into()),
+            id_token: Some("eyJ.cloud_test_id".into()),
+            cloud_access_token: None,
+            cloud_refresh_token: None,
+            cloud_expires_at: None,
+        },
+    )
+    .unwrap();
+    {
+        let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO settings(scope, key, value, updated_at) VALUES ('global', 'google_oauth_profile', ?1, ?2)",
+            rusqlite::params![
+                json!({ "sub": "u1", "email": "kai@geminibots.local", "name": "Kai" }).to_string(),
+                chrono::Utc::now().to_rfc3339()
+            ],
+        )
+        .unwrap();
+    }
+
+    // Signed in -> gemini_studio reports Ready & voice reports has_openrouter_key == true
+    let prov_in: Value = client
+        .get(format!("{base}/api/providers"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let studio_in = prov_in["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "gemini_studio")
+        .unwrap();
+    assert_eq!(studio_in["has_key"], true);
+    assert_eq!(studio_in["status"], "Ready");
+
+    let voice_in: Value = client
+        .get(format!("{base}/api/voice/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(voice_in["has_openrouter_key"], true);
+
+    // 3. Cloud Account + Redeem + Admin bridge endpoints
+    let acct_in: Value = client
+        .get(format!("{base}/api/cloud/account"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(acct_in["signed_in"], true);
+    assert_eq!(acct_in["plan_code"], "pro");
+    assert_eq!(acct_in["is_admin"], true);
+
+    // 3b. Cloud Account fallback when Cloud returns 503 scrubs upstream env vars
+    cloud_state.force_account_503.store(true, Ordering::SeqCst);
+    let acct_503 = client
+        .get(format!("{base}/api/cloud/account"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(acct_503.status(), StatusCode::OK);
+    let acct_503_json: Value = acct_503.json().await.unwrap();
+    assert_eq!(acct_503_json["signed_in"], true);
+    assert_eq!(acct_503_json["display_name"], "Kai");
+    assert_eq!(acct_503_json["plan_code"], "basic");
+    let cloud_err = acct_503_json["cloud_error"].as_str().unwrap_or("");
+    assert!(!cloud_err.is_empty());
+    assert!(!cloud_err.contains("NVIDIA_NIM"), "Leaked upstream env key: {cloud_err}");
+    cloud_state.force_account_503.store(false, Ordering::SeqCst);
+
+    let redeem_res: Value = client
+        .post(format!("{base}/api/cloud/redeem"))
+        .json(&json!({ "code": "GB-ULTRA-999" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(redeem_res["ok"], true);
+    assert_eq!(redeem_res["plan_code"], "ultra");
+
+    let grant_res: Value = client
+        .post(format!("{base}/api/cloud/admin/grant-plan"))
+        .json(&json!({ "email": "dev@example.com", "plan_code": "pro", "duration_days": 30 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(grant_res["ok"], true);
+
+    let create_code_res: Value = client
+        .post(format!("{base}/api/cloud/admin/codes"))
+        .json(&json!({ "plan_code": "ultra", "duration_days": 30 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(create_code_res["code"], "GB-ULTRA-999");
+
+    let list_codes_res: Value = client
+        .get(format!("{base}/api/cloud/admin/codes"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_codes_res["codes"][0]["code"], "GB-ULTRA-999");
+
+    // 4. Diagnostics export redacts Google & Cloud tokens
+    let diag: Value = client
+        .get(format!("{base}/api/diagnostics/export"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let diag_str = diag["diagnostics_json"].as_str().unwrap();
+    assert!(!diag_str.contains("ya29.cloud_test_access"));
+    assert!(!diag_str.contains("cloud_jwt_initial"));
+    assert!(!diag_str.contains("cloud_rt_initial"));
+
+    // 5. Cloud AI completion with 401 JWT refresh retry!
+    let run_ok: Value = client
+        .post(format!("{base}/api/runs"))
+        .json(&json!({
+            "conversation_id": "conv_cloud_1",
+            "workspace_root": null,
+            "bot_id": "bot_koordinator",
+            "execution_mode": ExecutionMode::Execute,
+            "permission_profile": PermissionProfile::AutoApprove,
+            "provider_id": "gemini_studio",
+            "model_id": "gemini-4-ultra",
+            "user_prompt": "Salom",
+            "async_mode": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(run_ok["status"], "completed");
+    assert_eq!(run_ok["content"], "Cloud response OK via Kripton.");
+    assert_eq!(
+        cloud_state.seen_ai_models.lock().unwrap().as_slice(),
+        &["gemini-4-ultra".to_string()]
+    );
+
+    // 6. Cloud 429 quota exceeded returns clean user-facing error without NIM branding
+    cloud_state.force_429_quota.store(true, Ordering::SeqCst);
+    let run_quota = client
+        .post(format!("{base}/api/runs"))
+        .json(&json!({
+            "conversation_id": "conv_cloud_1",
+            "workspace_root": null,
+            "bot_id": "bot_koordinator",
+            "execution_mode": ExecutionMode::Execute,
+            "permission_profile": PermissionProfile::AutoApprove,
+            "provider_id": "gemini_studio",
+            "model_id": "gemini-4-ultra",
+            "user_prompt": "Quota check",
+            "async_mode": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(!run_quota.status().is_success());
+    let quota_json: Value = run_quota.json().await.unwrap();
+    let err_msg = quota_json["error"].as_str().unwrap();
+    assert!(err_msg.contains("Daily token quota reached"));
+    assert!(err_msg.contains("Upgrade plan in Settings"));
+    assert!(!err_msg.to_ascii_lowercase().contains("nim"));
+
+    // 7. Cloud Voice TTS (401 refresh retry + 429 quota formatting) & STT proxy
+    cloud_state.force_voice_401_once.store(true, Ordering::SeqCst);
+    let tts_res: Value = client
+        .post(format!("{base}/api/voice/tts"))
+        .json(&json!({ "text": "Salom dunyo", "model": "heygen/heygen-voice-1-turbo", "voice": "noelle" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tts_res["tts"]["upstream"], "gemini_cloud");
+    assert!(tts_res["tts"]["data_url"].as_str().unwrap().starts_with("data:audio/wav;base64,"));
+    assert_eq!(
+        cloud_state.seen_tts_auth.lock().unwrap().as_slice(),
+        &[
+            "Bearer cloud_jwt_refreshed".to_string(),
+            "Bearer cloud_jwt_refreshed_2".to_string()
+        ]
+    );
+
+    cloud_state.force_voice_429.store(true, Ordering::SeqCst);
+    let tts_quota = client
+        .post(format!("{base}/api/voice/tts"))
+        .json(&json!({ "text": "Salom dunyo", "model": "heygen/heygen-voice-1-turbo", "voice": "noelle" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(!tts_quota.status().is_success());
+    let tts_quota_json: Value = tts_quota.json().await.unwrap();
+    let tts_err = tts_quota_json["error"].as_str().unwrap();
+    assert!(tts_err.contains("Daily token quota exceeded. Upgrade plan in Settings."), "Unexpected TTS 429 msg: {tts_err}");
+    assert!(!tts_err.to_ascii_lowercase().contains("nim"));
+    assert!(!tts_err.to_ascii_lowercase().contains("openrouter"));
+    cloud_state.force_voice_429.store(false, Ordering::SeqCst);
+
+    let stt_res: Value = client
+        .post(format!("{base}/api/voice/transcribe"))
+        .json(&json!({ "audio_base64": "UklGRg==", "format": "wav", "hint_lang": "en" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stt_res["transcript"]["text"], "Transcribed via Cloud");
+    assert_eq!(stt_res["transcript"]["upstream"], "gemini_cloud");
+    assert_eq!(cloud_state.seen_stt_auth.lock().unwrap()[0], "Bearer cloud_jwt_refreshed_2");
+
+    // 8. Logout clears Google & Cloud tokens cleanly
+    client
+        .post(format!("{base}/api/auth/google/logout"))
+        .send()
+        .await
+        .unwrap();
+    for _ in 0..30 {
+        if cloud_state.cloud_logout_hits.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        cloud_state.cloud_logout_hits.load(Ordering::SeqCst) >= 1,
+        "Logout must call Cloud /v1/auth/logout"
+    );
+    let voice_after: Value = client
+        .get(format!("{base}/api/voice/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(voice_after["has_openrouter_key"], false);
 }

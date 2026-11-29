@@ -11,13 +11,53 @@ export interface DbAdapter {
   close(): Promise<void>;
 }
 
+export function shouldUsePostgresSsl(
+  databaseUrl: string,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const normalized = databaseUrl.trim().toLowerCase();
+  if (!normalized || normalized.includes('sslmode=disable') || normalized.includes('ssl=false')) {
+    return false;
+  }
+  return (
+    normalized.includes('.render.com') ||
+    normalized.includes('sslmode=require') ||
+    normalized.includes('sslmode=no-verify') ||
+    normalized.includes('sslmode=verify-') ||
+    normalized.includes('ssl=true') ||
+    env.RENDER === 'true'
+  );
+}
+
+export function loadSortedMigrations(migrationsDir: string): Array<{ file: string; sql: string }> {
+  const files = fs
+    .readdirSync(migrationsDir)
+    .filter((file) => file.endsWith('.sql'))
+    .sort((a, b) => a.localeCompare(b));
+  return files.map((file) => ({
+    file,
+    sql: fs.readFileSync(path.join(migrationsDir, file), 'utf8'),
+  }));
+}
+
 export async function createDatabase(databaseUrl?: string): Promise<DbAdapter> {
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
-  const migrationSql = fs.readFileSync(path.join(__dirname, '..', 'migrations', '001_init.sql'), 'utf8');
+  const migrations = loadSortedMigrations(path.join(__dirname, '..', 'migrations'));
 
   if (databaseUrl && databaseUrl.trim().length > 0) {
-    const pool = new pg.Pool({ connectionString: databaseUrl });
-    await pool.query(migrationSql);
+    const useSsl = shouldUsePostgresSsl(databaseUrl);
+    const pool = new pg.Pool({
+      connectionString: databaseUrl,
+      ...(useSsl ? { ssl: { rejectUnauthorized: false } } : {}),
+    });
+    try {
+      for (const migration of migrations) {
+        await pool.query(migration.sql);
+      }
+    } catch (err) {
+      await pool.end().catch(() => {});
+      throw err;
+    }
     return {
       query: (sql, params = []) => pool.query(sql, params) as any,
       withTransaction: async (fn) => {
@@ -51,7 +91,9 @@ export async function createDatabase(databaseUrl?: string): Promise<DbAdapter> {
   // In-memory PostgreSQL fallback for local tests without external PG server.
   const mem = newDb({ autoCreateForeignKeyIndices: true });
   // pg-mem strips unsupported NOW() defaults slightly only if custom, standard PG DDL works cleanly:
-  mem.public.none(migrationSql);
+  for (const migration of migrations) {
+    mem.public.none(migration.sql);
+  }
   const { Pool } = mem.adapters.createPg();
   const pool = new Pool();
   let lockChain = Promise.resolve();

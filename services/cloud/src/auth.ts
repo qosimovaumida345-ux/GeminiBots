@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
 import type { DbAdapter } from './db.js';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'dev-local-jwt-secret-change-in-render';
+function getJwtSecret(): string {
+  return process.env.JWT_SECRET || 'dev-local-jwt-secret-change-in-render';
+}
 
 function b64url(buf: Buffer | string): string {
   return Buffer.from(buf).toString('base64url');
@@ -17,25 +19,133 @@ export function signAccessToken(userId: string, email: string, ttlSeconds = 900)
     }),
   );
   const sig = crypto
-    .createHmac('sha256', JWT_SECRET)
+    .createHmac('sha256', getJwtSecret())
     .update(`${header}.${payload}`)
     .digest('base64url');
   return `${header}.${payload}.${sig}`;
 }
 
 export function verifyAccessToken(token: string): { sub: string; email: string } | null {
+  if (!token || typeof token !== 'string') return null;
   const parts = token.split('.');
   if (parts.length !== 3) return null;
   const [h, p, s] = parts;
-  const expected = crypto.createHmac('sha256', JWT_SECRET).update(`${h}.${p}`).digest('base64url');
-  if (s.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(s), Buffer.from(expected))) {
+  if (!h || !p || !s) return null;
+  const expected = crypto.createHmac('sha256', getJwtSecret()).update(`${h}.${p}`).digest('base64url');
+  const sigBuf = Buffer.from(s);
+  const expectedBuf = Buffer.from(expected);
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
     return null;
   }
-  const decoded = JSON.parse(Buffer.from(p, 'base64url').toString('utf8'));
-  if (!decoded.exp || decoded.exp < Math.floor(Date.now() / 1000)) {
+  try {
+    const decoded = JSON.parse(Buffer.from(p, 'base64url').toString('utf8'));
+    if (
+      !decoded ||
+      typeof decoded !== 'object' ||
+      typeof decoded.exp !== 'number' ||
+      typeof decoded.sub !== 'string' ||
+      decoded.sub.length === 0 ||
+      typeof decoded.email !== 'string' ||
+      decoded.email.length === 0
+    ) {
+      return null;
+    }
+    if (decoded.exp < Math.floor(Date.now() / 1000)) {
+      return null;
+    }
+    return { sub: decoded.sub, email: decoded.email };
+  } catch {
     return null;
   }
-  return { sub: decoded.sub, email: decoded.email };
+}
+
+export function isAdminEmail(email: string): boolean {
+  const normalized = typeof email === 'string' ? email.trim().toLowerCase() : '';
+  if (!normalized) return false;
+  const rawAdmins = process.env.ADMIN_EMAILS?.trim() || 'qosimovaumida345@gmail.com';
+  const adminSet = new Set(
+    rawAdmins
+      .split(',')
+      .map((entry) => entry.trim().toLowerCase())
+      .filter(Boolean),
+  );
+  return adminSet.has(normalized);
+}
+
+export interface GoogleTokenInput {
+  id_token?: string;
+  access_token?: string;
+}
+
+export interface VerifiedGoogleIdentity {
+  email: string;
+  name: string;
+}
+
+export async function verifyGoogleToken(
+  input: GoogleTokenInput,
+  fetchFn: typeof fetch = fetch,
+): Promise<VerifiedGoogleIdentity> {
+  const idToken = input.id_token?.trim();
+  const accessToken = input.access_token?.trim();
+
+  if (idToken) {
+    const url = `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`;
+    const resp = await fetchFn(url, { method: 'GET' });
+    if (!resp.ok) {
+      throw new Error(`Invalid Google id_token (HTTP ${resp.status})`);
+    }
+    const data = (await resp.json()) as Record<string, unknown> | null;
+    if (!data || typeof data !== 'object') {
+      throw new Error('Invalid Google tokeninfo response');
+    }
+    const verified = data.email_verified === true || data.email_verified === 'true';
+    if (!verified) {
+      throw new Error('Google email is not verified');
+    }
+    const expectedClientId = process.env.GOOGLE_CLIENT_ID?.trim();
+    if (expectedClientId && data.aud !== expectedClientId) {
+      throw new Error('Google id_token audience mismatch');
+    }
+    const email = typeof data.email === 'string' ? data.email.trim().toLowerCase() : '';
+    if (!email || !email.includes('@')) {
+      throw new Error('Google id_token missing email');
+    }
+    const name =
+      typeof data.name === 'string' && data.name.trim().length > 0
+        ? data.name.trim()
+        : email.split('@')[0];
+    return { email, name };
+  }
+
+  if (accessToken) {
+    const resp = await fetchFn('https://openidconnect.googleapis.com/v1/userinfo', {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!resp.ok) {
+      throw new Error(`Invalid Google access_token (HTTP ${resp.status})`);
+    }
+    const data = (await resp.json()) as Record<string, unknown> | null;
+    if (!data || typeof data !== 'object') {
+      throw new Error('Invalid Google userinfo response');
+    }
+    const verified = data.email_verified === true || data.email_verified === 'true';
+    if (!verified) {
+      throw new Error('Google email is not verified');
+    }
+    const email = typeof data.email === 'string' ? data.email.trim().toLowerCase() : '';
+    if (!email || !email.includes('@')) {
+      throw new Error('Google userinfo missing email');
+    }
+    const name =
+      typeof data.name === 'string' && data.name.trim().length > 0
+        ? data.name.trim()
+        : email.split('@')[0];
+    return { email, name };
+  }
+
+  throw new Error('Google id_token or access_token is required');
 }
 
 export function sha256Hex(raw: string): string {

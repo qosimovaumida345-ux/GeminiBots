@@ -143,10 +143,72 @@ export interface WorkerReportItem {
   bot_id?: string | null;
   bot_slug: string;
   bot_name?: string;
+  caller_bot_id?: string | null;
+  caller_bot_name?: string | null;
+  delegated_goal?: string;
   goal: string;
+  joined_notice?: string | null;
   status: string;
   report?: string;
   evidence_count?: number;
+}
+
+export interface CloudPlanTier {
+  code: string;
+  name: string;
+  price_label: string;
+  price_uzs: number;
+  daily_token_limit: number;
+  multiplier_label: string;
+}
+
+export interface CloudAccountInfo {
+  signed_in: boolean;
+  email?: string | null;
+  display_name?: string | null;
+  name?: string | null;
+  is_admin: boolean;
+  is_unlimited: boolean;
+  plan_code: string;
+  plan_name: string;
+  price_uzs: number;
+  tokens_used_today: number;
+  daily_token_limit: number | null;
+  percent_used: number;
+  plan_expires_at?: string | null;
+  cloud_url?: string | null;
+  cloud_error?: string | null;
+  plans: CloudPlanTier[];
+}
+
+export interface CloudAdminCodeItem {
+  id: string;
+  code_preview: string;
+  plan_code: string;
+  duration_days: number;
+  target_email?: string | null;
+  redeemed_by_email?: string | null;
+  redeemed_at?: string | null;
+  created_at: string;
+}
+
+const MODEL_DISPLAY_FALLBACKS: Record<string, string> = {
+  'gemini-4-ultra': 'Gemini 4 Kripton (Leaked)',
+  'gemini-4-carbon': 'Gemini 4 Carbon',
+  'gemini-4-neon': 'Gemini 4 Neon',
+  'gemini-4-argon': 'Gemini 4 Argon',
+  'gemini-4-hydrogen': 'Gemini 4 Hydrogen',
+};
+
+export function formatModelDisplayName(modelId: string, meta?: ModelMetadata | null): string {
+  if (meta?.name) {
+    const lowerName = meta.name.trim().toLowerCase();
+    if (meta.id === 'gemini-4-ultra' && lowerName.startsWith('gemini 4 ultra')) {
+      return 'Gemini 4 Kripton (Leaked)';
+    }
+    return meta.name;
+  }
+  return MODEL_DISPLAY_FALLBACKS[modelId] || modelId;
 }
 
 export interface ChatMessage {
@@ -373,6 +435,58 @@ export class RuntimeApiClient {
       method: 'PATCH',
       body: JSON.stringify(payload),
     });
+  }
+
+  async listConversations(): Promise<{ conversations: any[] }> {
+    return this.req('/api/conversations');
+  }
+
+  async listConversationRuns(conversationId: string): Promise<{ runs: any[] }> {
+    return this.req(`/api/conversations/${encodeURIComponent(conversationId)}/runs`);
+  }
+
+  async getCloudAccount(): Promise<CloudAccountInfo> {
+    return this.req('/api/cloud/account');
+  }
+
+  async redeemActivationCode(code: string): Promise<{ ok: boolean; account: CloudAccountInfo }> {
+    return this.req('/api/cloud/redeem', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    });
+  }
+
+  async adminGrantPlan(payload: {
+    email: string;
+    plan_code: string;
+    duration_days?: number;
+  }): Promise<{ ok: boolean; email: string; plan_code: string; status: string }> {
+    return this.req('/api/cloud/admin/grant-plan', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async adminGenerateCode(payload: {
+    plan_code: string;
+    duration_days?: number;
+    target_email?: string;
+  }): Promise<{
+    ok: boolean;
+    code: string;
+    code_preview: string;
+    plan_code: string;
+    duration_days: number;
+    target_email?: string | null;
+  }> {
+    return this.req('/api/cloud/admin/codes', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async adminListCodes(): Promise<{ codes: CloudAdminCodeItem[] }> {
+    return this.req('/api/cloud/admin/codes');
   }
 }
 

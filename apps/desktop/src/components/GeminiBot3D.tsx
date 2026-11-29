@@ -412,13 +412,14 @@ export function getDefaultAvatarForBot(botId: string, role?: string): BotAvatarC
   if (botId === 'bot_release' || role === 'release') {
     return { shape: 'star', finish: 'ceramic_pearl' };
   }
+  const safeId = String(botId || 'bot');
   let hash = 0;
-  for (let i = 0; i < botId.length; i++) {
-    hash = (hash * 31 + botId.charCodeAt(i)) >>> 0;
+  for (let i = 0; i < safeId.length; i++) {
+    hash = (Math.imul(hash, 31) + safeId.charCodeAt(i)) >>> 0;
   }
   return {
     shape: BOT_SHAPES[hash % BOT_SHAPES.length].id,
-    finish: BOT_FINISHES[(hash >> 3) % BOT_FINISHES.length].id,
+    finish: BOT_FINISHES[(hash >>> 3) % BOT_FINISHES.length].id,
   };
 }
 

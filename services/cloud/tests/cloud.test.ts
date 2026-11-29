@@ -1,9 +1,22 @@
-import { describe, expect, it, beforeAll, afterAll } from 'vitest';
+import crypto from 'node:crypto';
+import { describe, expect, it, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
 import Stripe from 'stripe';
-import { createDatabase, type DbAdapter } from '../src/db.js';
-import { buildCloudApp } from '../src/app.js';
-import { applyStripeWebhookEvent, reserveCreditsForRun } from '../src/billing.js';
-import { computePkceChallenge } from '../src/auth.js';
+import { createDatabase, shouldUsePostgresSsl, type DbAdapter } from '../src/db.js';
+import { buildCloudApp, resolveNimUpstreamModel } from '../src/app.js';
+import {
+  QUOTA_PLANS,
+  applyStripeWebhookEvent,
+  getAccountQuotaStatus,
+  recordDailyTokens,
+  reserveCreditsForRun,
+} from '../src/billing.js';
+import {
+  computePkceChallenge,
+  isAdminEmail,
+  signAccessToken,
+  verifyAccessToken,
+  verifyGoogleToken,
+} from '../src/auth.js';
 import { claimScheduleSlot } from '../src/worker.js';
 
 describe('Cloud API: Auth, Tenant Isolation, Stripe Billing & Durable Scheduler', () => {
@@ -239,5 +252,1005 @@ describe('Cloud API: Auth, Tenant Isolation, Stripe Billing & Durable Scheduler'
       claimScheduleSlot(db, schId, userAId, '2026-11-29T04:00:00.000Z', 'worker-2', false),
     ]);
     expect([c1.claimed, c2.claimed].filter(Boolean).length).toBe(1);
+  });
+});
+
+describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice Proxy & Activation Codes', () => {
+  const prevEnv = { ...process.env };
+
+  afterEach(() => {
+    process.env = { ...prevEnv };
+  });
+
+  beforeEach(() => {
+    process.env.JWT_SECRET = 'test-cloud-jwt-secret-xyz';
+    process.env.NVIDIA_NIM_API_KEY = 'nvapi-test-key-123';
+    process.env.OPENROUTER_API_KEY = 'sk-or-test-key-456';
+    process.env.ADMIN_EMAILS = 'qosimovaumida345@gmail.com';
+    delete process.env.GOOGLE_CLIENT_ID;
+  });
+
+  it('handles JWT malformed JSON safely, Render SSL detection, admin emails, and Google token verification', async () => {
+    // Malformed JSON payload inside an otherwise validly signed JWT must return null (not throw)
+    const secret = process.env.JWT_SECRET!;
+    const h = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+    const p = Buffer.from('{not-valid-json').toString('base64url');
+    const sig = crypto.createHmac('sha256', secret).update(`${h}.${p}`).digest('base64url');
+    expect(verifyAccessToken(`${h}.${p}.${sig}`)).toBeNull();
+
+    // SSL helper checks
+    expect(shouldUsePostgresSsl('postgres://user:pass@dpg-123.oregon-postgres.render.com/db', {})).toBe(true);
+    expect(shouldUsePostgresSsl('postgres://user:pass@localhost:5432/db?sslmode=require', {})).toBe(true);
+    expect(shouldUsePostgresSsl('postgres://user:pass@dpg-123-a/db', { RENDER: 'true' })).toBe(true);
+    expect(shouldUsePostgresSsl('postgres://user:pass@localhost:5432/db', {})).toBe(false);
+    expect(shouldUsePostgresSsl('postgres://user:pass@dpg-123.render.com/db?sslmode=disable', { RENDER: 'true' })).toBe(false);
+
+    // Admin check
+    expect(isAdminEmail('  QOSIMOVAUMIDA345@GMAIL.COM  ')).toBe(true);
+    expect(isAdminEmail('regular@gmail.com')).toBe(false);
+
+    // Google id_token + access_token verification via mock fetchFn
+    process.env.GOOGLE_CLIENT_ID = 'google-client-id-123';
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.includes('tokeninfo?id_token=good_id')) {
+        return new Response(
+          JSON.stringify({
+            email: 'DevUser@Gmail.com',
+            name: 'Dev User',
+            email_verified: true,
+            aud: 'google-client-id-123',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('tokeninfo?id_token=wrong_aud')) {
+        return new Response(
+          JSON.stringify({
+            email: 'DevUser@Gmail.com',
+            email_verified: true,
+            aud: 'other-client-id',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('userinfo')) {
+        return new Response(
+          JSON.stringify({ email: 'voice@gmail.com', name: 'Voice User', email_verified: true }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ error: 'invalid_token' }), { status: 401 });
+    };
+
+    await expect(verifyGoogleToken({ id_token: 'good_id' }, mockFetch)).resolves.toEqual({
+      email: 'devuser@gmail.com',
+      name: 'Dev User',
+    });
+    await expect(verifyGoogleToken({ id_token: 'wrong_aud' }, mockFetch)).rejects.toThrow(/audience/i);
+    await expect(verifyGoogleToken({ access_token: 'good_acc' }, mockFetch)).resolves.toEqual({
+      email: 'voice@gmail.com',
+      name: 'Voice User',
+    });
+    await expect(verifyGoogleToken({ id_token: 'bad' }, mockFetch)).rejects.toThrow();
+  });
+
+  it('authenticates via /v1/auth/google, enforces Basic 5M/day 429 limit, and grants Admin unlimited quota', async () => {
+    const db = await createDatabase();
+    const upstreamCalls: Array<{ url: string; body: any }> = [];
+
+    const app = await buildCloudApp(db, {
+      verifyGoogleToken: async ({ id_token, access_token }) => {
+        if (id_token === 'admin-google-token') {
+          return { email: 'QosimovaUmida345@gmail.com', name: 'Umida Admin' };
+        }
+        if (access_token === 'user-google-token') {
+          return { email: 'Student@Gmail.com', name: 'Student User' };
+        }
+        throw new Error('Invalid Google credentials');
+      },
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        upstreamCalls.push({ url, body });
+
+        if (url.includes('integrate.api.nvidia.com/v1/chat/completions')) {
+          if (body?.stream) {
+            const encoder = new TextEncoder();
+            const stream = new ReadableStream({
+              start(controller) {
+                controller.enqueue(
+                  encoder.encode(
+                    'data: {"id":"1","choices":[{"delta":{"content":"Salom "}}]}\n\n',
+                  ),
+                );
+                controller.enqueue(
+                  encoder.encode(
+                    'data: {"id":"1","choices":[{"delta":{"content":"dunyo!"}}],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}}\n\n',
+                  ),
+                );
+                controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+                controller.close();
+              },
+            });
+            return new Response(stream, {
+              status: 200,
+              headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              id: 'chat-1',
+              choices: [{ message: { role: 'assistant', content: 'OK' } }],
+              usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        return new Response(JSON.stringify({ error: 'unexpected url' }), { status: 500 });
+      },
+    });
+
+    try {
+      // Invalid Google token -> 401
+      const badLogin = await app.inject({
+        method: 'POST',
+        url: '/v1/auth/google',
+        payload: { id_token: 'fake-token' },
+      });
+      expect(badLogin.statusCode).toBe(401);
+
+      // Admin Google sign-in
+      const adminLogin = await app.inject({
+        method: 'POST',
+        url: '/v1/auth/google',
+        payload: { id_token: 'admin-google-token' },
+      });
+      expect(adminLogin.statusCode).toBe(200);
+      const adminJson = adminLogin.json();
+      expect(adminJson.user.email).toBe('qosimovaumida345@gmail.com');
+      expect(adminJson.user.is_admin).toBe(true);
+      expect(adminJson.account.is_unlimited).toBe(true);
+      expect(adminJson.account.daily_token_limit).toBeNull();
+      expect(adminJson.account.percent_used).toBe(0);
+
+      // Admin still passes even after > 5M tokens recorded
+      await recordDailyTokens(db, adminJson.user.id, 6_500_000);
+      const adminQuota = await app.inject({
+        method: 'GET',
+        url: '/v1/account/quota',
+        headers: { authorization: `Bearer ${adminJson.access_token}` },
+      });
+      expect(adminQuota.statusCode).toBe(200);
+      expect(adminQuota.json().is_unlimited).toBe(true);
+      expect(adminQuota.json().percent_used).toBe(0);
+      expect(adminQuota.json().tokens_used_today).toBe(6_500_000);
+
+      const adminChat = await app.inject({
+        method: 'POST',
+        url: '/v1/ai/chat/completions',
+        headers: { authorization: `Bearer ${adminJson.access_token}` },
+        payload: {
+          model: 'gemini-4-ultra',
+          messages: [{ role: 'user', content: 'Hello admin' }],
+          stream: false,
+        },
+      });
+      expect(adminChat.statusCode).toBe(200);
+      expect(upstreamCalls[0].body.model).toBe('moonshotai/kimi-k3.1-pro');
+
+      // Regular student sign-in (Basic: 5M tokens/day)
+      const userLogin = await app.inject({
+        method: 'POST',
+        url: '/v1/auth/google',
+        payload: { access_token: 'user-google-token' },
+      });
+      expect(userLogin.statusCode).toBe(200);
+      const userJson = userLogin.json();
+      expect(userJson.user.email).toBe('student@gmail.com');
+      expect(userJson.user.is_admin).toBe(false);
+      expect(userJson.account.plan_code).toBe('basic');
+      expect(userJson.account.daily_token_limit).toBe(QUOTA_PLANS.basic.dailyTokenLimit);
+
+      // Stream completion relays SSE & records explicit usage.total_tokens (120)
+      const streamResp = await app.inject({
+        method: 'POST',
+        url: '/v1/ai/chat/completions',
+        headers: { authorization: `Bearer ${userJson.access_token}` },
+        payload: {
+          model: 'gemini-4-neon',
+          messages: [{ role: 'user', content: 'Say hi' }],
+          stream: true,
+        },
+      });
+      expect(streamResp.statusCode).toBe(200);
+      expect(streamResp.headers['content-type']).toContain('text/event-stream');
+      expect(streamResp.body).toContain('Salom ');
+      expect(streamResp.body).toContain('dunyo!');
+      expect(upstreamCalls[1].body.model).toBe('nvidia/nemotron-3-ultra-550b-a55b');
+      expect(upstreamCalls[1].body.stream_options).toEqual({ include_usage: true });
+
+      const quotaAfterStream = await app.inject({
+        method: 'GET',
+        url: '/v1/account/quota',
+        headers: { authorization: `Bearer ${userJson.access_token}` },
+      });
+      expect(quotaAfterStream.json().tokens_used_today).toBe(120);
+
+      // Exhaust Basic 5M/day cap -> 429 quota_exceeded across chat, TTS, and STT
+      await recordDailyTokens(db, userJson.user.id, 5_000_000);
+      const blockedChat = await app.inject({
+        method: 'POST',
+        url: '/v1/ai/chat/completions',
+        headers: { authorization: `Bearer ${userJson.access_token}` },
+        payload: {
+          model: 'gemini-4-carbon',
+          messages: [{ role: 'user', content: 'Should fail' }],
+        },
+      });
+      expect(blockedChat.statusCode).toBe(429);
+      expect(blockedChat.json().code).toBe('quota_exceeded');
+      expect(blockedChat.json().quota.percent_used).toBe(100);
+
+      const blockedTts = await app.inject({
+        method: 'POST',
+        url: '/v1/voice/tts',
+        headers: { authorization: `Bearer ${userJson.access_token}` },
+        payload: { input: 'Should fail TTS' },
+      });
+      expect(blockedTts.statusCode).toBe(429);
+      expect(blockedTts.json().code).toBe('quota_exceeded');
+
+      const blockedStt = await app.inject({
+        method: 'POST',
+        url: '/v1/voice/transcribe',
+        headers: { authorization: `Bearer ${userJson.access_token}` },
+        payload: { audio_base64: 'UklGRg==' },
+      });
+      expect(blockedStt.statusCode).toBe(429);
+      expect(blockedStt.json().code).toBe('quota_exceeded');
+
+      // Refresh token from /v1/auth/google works via /v1/auth/pkce/token rotation
+      const rotated = await app.inject({
+        method: 'POST',
+        url: '/v1/auth/pkce/token',
+        payload: { refresh_token: userJson.refresh_token },
+      });
+      expect(rotated.statusCode).toBe(200);
+      expect(rotated.json().access_token).toBeTruthy();
+      expect(rotated.json().refresh_token).not.toBe(userJson.refresh_token);
+
+      // Legacy 'free' plan row resolves seamlessly to Basic (5M/day)
+      await db.query(`UPDATE entitlements SET plan_code = 'free' WHERE user_id = $1`, [userJson.user.id]);
+      const legacyQuota = await getAccountQuotaStatus(db, userJson.user.id);
+      expect(legacyQuota.plan_code).toBe('basic');
+      expect(legacyQuota.daily_token_limit).toBe(5_000_000);
+    } finally {
+      await app.close();
+      await db.close();
+    }
+  });
+
+  it('handles split SSE chunks, >1MiB vision chat payloads, and 503 when upstream API keys are missing', async () => {
+    const db = await createDatabase();
+    const app = await buildCloudApp(db, {
+      verifyGoogleToken: async () => ({ email: 'streamuser@gmail.com', name: 'Stream User' }),
+      fetchFn: async () => {
+        const encoder = new TextEncoder();
+        const part1 = 'data: {"id":"1","choices":[{"delta":{"content":"Hel';
+        const part2 = 'lo"}}]}\n\ndata: {"choices":[],"usage":{"total_tokens":321}}\n\ndata: [DONE]\n\n';
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(encoder.encode(part1));
+            controller.enqueue(encoder.encode(part2));
+            controller.close();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      },
+    });
+
+    try {
+      const login = (
+        await app.inject({ method: 'POST', url: '/v1/auth/google', payload: { id_token: 'ok' } })
+      ).json();
+      const token = login.access_token;
+
+      // Split SSE chunk across reads + >1.5 MiB vision payload
+      const bigVisionUrl = `data:image/png;base64,${'B'.repeat(1_600_000)}`;
+      const visionStreamRes = await app.inject({
+        method: 'POST',
+        url: '/v1/ai/chat/completions',
+        headers: { authorization: `Bearer ${token}` },
+        payload: {
+          model: 'gemini-4-hydrogen',
+          stream: true,
+          messages: [
+            {
+              role: 'user',
+              content: [
+                { type: 'text', text: 'Inspect screenshot' },
+                { type: 'image_url', image_url: { url: bigVisionUrl } },
+              ],
+            },
+          ],
+        },
+      });
+      expect(visionStreamRes.statusCode).toBe(200);
+      const q = await getAccountQuotaStatus(db, login.user.id);
+      expect(q.tokens_used_today).toBe(321);
+
+      // Missing keys return 503 cleanly without recording tokens
+      delete process.env.NVIDIA_NIM_API_KEY;
+      delete process.env.OPENROUTER_API_KEY;
+      const missingNim = await app.inject({
+        method: 'POST',
+        url: '/v1/ai/chat/completions',
+        headers: { authorization: `Bearer ${token}` },
+        payload: { model: 'gemini-4-ultra', messages: [{ role: 'user', content: 'hi' }] },
+      });
+      expect(missingNim.statusCode).toBe(503);
+
+      const missingOr = await app.inject({
+        method: 'POST',
+        url: '/v1/voice/tts',
+        headers: { authorization: `Bearer ${token}` },
+        payload: { input: 'hi' },
+      });
+      expect(missingOr.statusCode).toBe(503);
+
+      const missingStt = await app.inject({
+        method: 'POST',
+        url: '/v1/voice/transcribe',
+        headers: { authorization: `Bearer ${token}` },
+        payload: { audio_base64: 'UklGRg==' },
+      });
+      expect(missingStt.statusCode).toBe(503);
+    } finally {
+      await app.close();
+      await db.close();
+    }
+  });
+
+  it('estimates fallback SSE tokens when usage is omitted, resolves all Gemini 4 models, and handles voice TTS/STT + >1MiB bodies', async () => {
+    const db = await createDatabase();
+    let openrouterSttFailOnce = true;
+
+    // Verify 1:1 parity with services/runtime/src/providers.rs GEMINI_4_ROUTES
+    expect(resolveNimUpstreamModel('gemini-4-ultra')).toBe('moonshotai/kimi-k3.1-pro');
+    expect(resolveNimUpstreamModel('gemini-4-carbon')).toBe('mistralai/mistral-large-4-1t-a52b');
+    expect(resolveNimUpstreamModel('gemini-4-neon')).toBe('nvidia/nemotron-3-ultra-550b-a55b');
+    expect(resolveNimUpstreamModel('gemini-4-argon')).toBe('minimaxai/minimax-m3.1-flash');
+    expect(resolveNimUpstreamModel('gemini-4-hydrogen')).toBe('nvidia/nemotron-3.5-super-vl-120b-a12b');
+    expect(resolveNimUpstreamModel('google/gemini-4-hydrogen')).toBe('nvidia/nemotron-3.5-super-vl-120b-a12b');
+    expect(resolveNimUpstreamModel('custom/model-id')).toBe('custom/model-id');
+
+    const app = await buildCloudApp(db, {
+      verifyGoogleToken: async () => ({ email: 'voiceuser@gmail.com', name: 'Voice User' }),
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+
+        if (url === 'https://integrate.api.nvidia.com/v1/chat/completions') {
+          if (body?.model === 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning') {
+            return new Response(
+              JSON.stringify({
+                choices: [{ message: { content: '"Fallback transcript ok"' } }],
+                usage: { total_tokens: 77 },
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+
+          // Stream WITHOUT usage object to test deterministic fallback estimation
+          const encoder = new TextEncoder();
+          const stream = new ReadableStream({
+            start(controller) {
+              controller.enqueue(
+                encoder.encode('data: {"choices":[{"delta":{"content":"12345678"}}]}\n\n'),
+              );
+              controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+              controller.close();
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' },
+          });
+        }
+
+        if (url === 'https://openrouter.ai/api/v1/audio/speech') {
+          return new Response(Uint8Array.from([0x49, 0x44, 0x33, 0x01, 0x02]), {
+            status: 200,
+            headers: { 'Content-Type': 'audio/mpeg' },
+          });
+        }
+
+        if (url === 'https://openrouter.ai/api/v1/chat/completions') {
+          if (openrouterSttFailOnce) {
+            openrouterSttFailOnce = false;
+            return new Response(JSON.stringify({ error: 'rate_limit' }), { status: 429 });
+          }
+          return new Response(
+            JSON.stringify({
+              choices: [{ message: { content: 'Salom OpenRouter' } }],
+              usage: { total_tokens: 88 },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        return new Response('not found', { status: 404 });
+      },
+    });
+
+    try {
+      const login = await app.inject({
+        method: 'POST',
+        url: '/v1/auth/google',
+        payload: { id_token: 'tok' },
+      });
+      const token = login.json().access_token;
+
+      // 1. SSE fallback token estimation: 8 input chars + 8 output chars = 16 / 4 = 4 tokens
+      const sseRes = await app.inject({
+        method: 'POST',
+        url: '/v1/ai/chat/completions',
+        headers: { authorization: `Bearer ${token}` },
+        payload: {
+          model: 'gemini-4-argon',
+          messages: [{ role: 'user', content: 'abcdefgh' }],
+          stream: true,
+        },
+      });
+      expect(sseRes.statusCode).toBe(200);
+      expect(sseRes.body).toContain('12345678');
+
+      const q1 = await app.inject({
+        method: 'GET',
+        url: '/v1/account/quota',
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(q1.json().tokens_used_today).toBe(4);
+
+      // 2. TTS relay
+      const ttsRes = await app.inject({
+        method: 'POST',
+        url: '/v1/voice/tts',
+        headers: { authorization: `Bearer ${token}` },
+        payload: {
+          model: 'fish-audio/s2.1-pro',
+          input: 'Salom Gemini Bots',
+          response_format: 'mp3',
+        },
+      });
+      expect(ttsRes.statusCode).toBe(200);
+      expect(ttsRes.headers['content-type']).toContain('audio/mpeg');
+      expect(ttsRes.rawPayload).toEqual(Buffer.from([0x49, 0x44, 0x33, 0x01, 0x02]));
+
+      // 3. STT with OpenRouter failure -> NIM fallback, plus >1.5 MiB body check (no 413!)
+      const largeAudioB64 = 'A'.repeat(1_600_000);
+      const sttFallback = await app.inject({
+        method: 'POST',
+        url: '/v1/voice/transcribe',
+        headers: { authorization: `Bearer ${token}` },
+        payload: {
+          audio_base64: `data:audio/wav;base64,${largeAudioB64}`,
+          mime_format: 'wav',
+        },
+      });
+      expect(sttFallback.statusCode).toBe(200);
+      expect(sttFallback.json().text).toBe('Fallback transcript ok');
+
+      // 4. STT via OpenRouter primary
+      const sttPrimary = await app.inject({
+        method: 'POST',
+        url: '/v1/voice/transcribe',
+        headers: { authorization: `Bearer ${token}` },
+        payload: { audio_base64: 'UklGRg==' },
+      });
+      expect(sttPrimary.statusCode).toBe(200);
+      expect(sttPrimary.json().text).toBe('Salom OpenRouter');
+
+      const q2 = await app.inject({
+        method: 'GET',
+        url: '/v1/account/quota',
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(q2.json().tokens_used_today).toBe(4 + 50 + 77 + 88);
+    } finally {
+      await app.close();
+      await db.close();
+    }
+  });
+
+  it('supports single-use activation codes, admin grant-plan (existing & pre-login), expiry revert, and 403 non-admin guard', async () => {
+    const db = await createDatabase();
+    const app = await buildCloudApp(db, {
+      verifyGoogleToken: async ({ id_token }) => {
+        if (id_token === 'admin') return { email: 'qosimovaumida345@gmail.com', name: 'Admin' };
+        if (id_token === 'alice') return { email: 'alice@gmail.com', name: 'Alice' };
+        if (id_token === 'bob') return { email: 'bob@gmail.com', name: 'Bob' };
+        if (id_token === 'prelogin') return { email: 'future.vip@gmail.com', name: 'Future VIP' };
+        throw new Error('Unknown token');
+      },
+    });
+
+    try {
+      const adminTok = (
+        await app.inject({ method: 'POST', url: '/v1/auth/google', payload: { id_token: 'admin' } })
+      ).json().access_token;
+      const aliceLogin = (
+        await app.inject({ method: 'POST', url: '/v1/auth/google', payload: { id_token: 'alice' } })
+      ).json();
+      const aliceTok = aliceLogin.access_token;
+      const bobTok = (
+        await app.inject({ method: 'POST', url: '/v1/auth/google', payload: { id_token: 'bob' } })
+      ).json().access_token;
+
+      // Non-admin must get 403 on all /v1/admin/* endpoints
+      for (const req of [
+        { method: 'POST' as const, url: '/v1/admin/grant-plan', payload: { email: 'alice@gmail.com', plan_code: 'pro' } },
+        { method: 'POST' as const, url: '/v1/admin/codes', payload: { plan_code: 'pro' } },
+        { method: 'GET' as const, url: '/v1/admin/codes' },
+      ]) {
+        const res = await app.inject({
+          ...req,
+          headers: { authorization: `Bearer ${aliceTok}` },
+        });
+        expect(res.statusCode).toBe(403);
+      }
+
+      // Spoofed JWT claiming admin email for Alice's user ID must STILL be rejected 403 via DB lookup
+      const spoofedTok = signAccessToken(aliceLogin.user.id, 'qosimovaumida345@gmail.com');
+      const spoofRes = await app.inject({
+        method: 'GET',
+        url: '/v1/admin/codes',
+        headers: { authorization: `Bearer ${spoofedTok}` },
+      });
+      expect(spoofRes.statusCode).toBe(403);
+
+      // Admin generates a single-use Pro code
+      const genRes = await app.inject({
+        method: 'POST',
+        url: '/v1/admin/codes',
+        headers: { authorization: `Bearer ${adminTok}` },
+        payload: { plan_code: 'pro', duration_days: 30 },
+      });
+      expect(genRes.statusCode).toBe(201);
+      const genJson = genRes.json();
+      expect(genJson.code).toMatch(/^GB-PRO-[A-Z0-9]{6}-[A-Z0-9]{6}$/);
+      expect(genJson.code_preview).toMatch(/^GB-PRO-\.\.\.[A-Z0-9]{4}$/);
+
+      // Admin lists codes -> unredeemed
+      const listBefore = await app.inject({
+        method: 'GET',
+        url: '/v1/admin/codes',
+        headers: { authorization: `Bearer ${adminTok}` },
+      });
+      expect(listBefore.statusCode).toBe(200);
+      expect(listBefore.json().codes.length).toBe(1);
+      expect(listBefore.json().codes[0].is_redeemed).toBe(false);
+
+      // Alice redeems code (lowercase + whitespace normalized!) -> upgrades to Pro (25M/day)
+      const redeem1 = await app.inject({
+        method: 'POST',
+        url: '/v1/billing/redeem',
+        headers: { authorization: `Bearer ${aliceTok}` },
+        payload: { code: `  ${genJson.code.toLowerCase()}  ` },
+      });
+      expect(redeem1.statusCode).toBe(200);
+      expect(redeem1.json().ok).toBe(true);
+      expect(redeem1.json().account.plan_code).toBe('pro');
+      expect(redeem1.json().account.daily_token_limit).toBe(25_000_000);
+
+      // Second attempt by Bob or Alice -> 409 Conflict!
+      const redeem2 = await app.inject({
+        method: 'POST',
+        url: '/v1/billing/redeem',
+        headers: { authorization: `Bearer ${bobTok}` },
+        payload: { code: genJson.code },
+      });
+      expect(redeem2.statusCode).toBe(409);
+
+      // Concurrent double redemption of a fresh code -> exactly 1 succeeds (200), 1 conflicts (409)
+      const raceCode = (
+        await app.inject({
+          method: 'POST',
+          url: '/v1/admin/codes',
+          headers: { authorization: `Bearer ${adminTok}` },
+          payload: { plan_code: 'pro', duration_days: 30 },
+        })
+      ).json().code;
+      const [raceA, raceB] = await Promise.all([
+        app.inject({
+          method: 'POST',
+          url: '/v1/billing/redeem',
+          headers: { authorization: `Bearer ${aliceTok}` },
+          payload: { code: raceCode },
+        }),
+        app.inject({
+          method: 'POST',
+          url: '/v1/billing/redeem',
+          headers: { authorization: `Bearer ${bobTok}` },
+          payload: { code: raceCode },
+        }),
+      ]);
+      expect([raceA.statusCode, raceB.statusCode].sort()).toEqual([200, 409]);
+
+      // Expired activation code -> 410 Gone
+      const expCode = (
+        await app.inject({
+          method: 'POST',
+          url: '/v1/admin/codes',
+          headers: { authorization: `Bearer ${adminTok}` },
+          payload: { plan_code: 'ultra', duration_days: 30, expires_in_days: 1 },
+        })
+      ).json().code;
+      await db.query(
+        `UPDATE activation_codes SET expires_at = $1 WHERE code_preview LIKE 'GB-ULTRA-%'`,
+        [new Date(Date.now() - 10_000).toISOString()],
+      );
+      const expRes = await app.inject({
+        method: 'POST',
+        url: '/v1/billing/redeem',
+        headers: { authorization: `Bearer ${aliceTok}` },
+        payload: { code: expCode },
+      });
+      expect(expRes.statusCode).toBe(410);
+
+      // Admin lists codes -> redeemed by alice@gmail.com, never leaks code_hash
+      const listAfter = await app.inject({
+        method: 'GET',
+        url: '/v1/admin/codes',
+        headers: { authorization: `Bearer ${adminTok}` },
+      });
+      expect(listAfter.json().codes[0].code_hash).toBeUndefined();
+      const firstGenRow = listAfter.json().codes.find((c: any) => c.code_preview === genJson.code_preview);
+      expect(firstGenRow.is_redeemed).toBe(true);
+      expect(firstGenRow.redeemed_by_email).toBe('alice@gmail.com');
+
+      // Target-email restricted code blocks wrong user (403) and permits target user
+      const targetedCodeRes = await app.inject({
+        method: 'POST',
+        url: '/v1/admin/codes',
+        headers: { authorization: `Bearer ${adminTok}` },
+        payload: { plan_code: 'max', target_email: 'Bob@Gmail.com', duration_days: 15 },
+      });
+      const targetedCode = targetedCodeRes.json().code;
+      const wrongUserRedeem = await app.inject({
+        method: 'POST',
+        url: '/v1/billing/redeem',
+        headers: { authorization: `Bearer ${aliceTok}` },
+        payload: { code: targetedCode },
+      });
+      expect(wrongUserRedeem.statusCode).toBe(403);
+
+      const bobRedeem = await app.inject({
+        method: 'POST',
+        url: '/v1/billing/redeem',
+        headers: { authorization: `Bearer ${bobTok}` },
+        payload: { code: targetedCode },
+      });
+      expect(bobRedeem.statusCode).toBe(200);
+      expect(bobRedeem.json().account.plan_code).toBe('max');
+      expect(bobRedeem.json().account.daily_token_limit).toBe(125_000_000);
+
+      // Admin direct grant-plan for existing user (Alice -> Max)
+      const grantExisting = await app.inject({
+        method: 'POST',
+        url: '/v1/admin/grant-plan',
+        headers: { authorization: `Bearer ${adminTok}` },
+        payload: { email: 'ALICE@gmail.com', plan_code: 'max', duration_days: 60 },
+      });
+      expect(grantExisting.statusCode).toBe(200);
+      expect(grantExisting.json().status).toBe('applied');
+
+      const aliceQuota = await app.inject({
+        method: 'GET',
+        url: '/v1/account/quota',
+        headers: { authorization: `Bearer ${aliceTok}` },
+      });
+      expect(aliceQuota.json().plan_code).toBe('max');
+      expect(aliceQuota.json().daily_token_limit).toBe(125_000_000);
+
+      // Expired plan auto-reverts to basic on quota check
+      await db.query(
+        `UPDATE entitlements SET plan_expires_at = $2 WHERE user_id = $1`,
+        [aliceLogin.user.id, new Date(Date.now() - 60_000).toISOString()],
+      );
+      const aliceExpiredQuota = await getAccountQuotaStatus(db, aliceLogin.user.id);
+      expect(aliceExpiredQuota.plan_code).toBe('basic');
+      expect(aliceExpiredQuota.daily_token_limit).toBe(5_000_000);
+      expect(aliceExpiredQuota.plan_expires_at).toBeNull();
+
+      // Admin direct grant-plan for NOT-YET-REGISTERED user (future.vip@gmail.com -> Ultra)
+      const grantPending = await app.inject({
+        method: 'POST',
+        url: '/v1/admin/grant-plan',
+        headers: { authorization: `Bearer ${adminTok}` },
+        payload: { email: 'Future.VIP@gmail.com', plan_code: 'ultra', duration_days: 30 },
+      });
+      expect(grantPending.statusCode).toBe(200);
+      expect(grantPending.json().status).toBe('pending');
+
+      // When future.vip@gmail.com logs in for the first time, pending grant is applied & deleted!
+      const vipLogin = await app.inject({
+        method: 'POST',
+        url: '/v1/auth/google',
+        payload: { id_token: 'prelogin' },
+      });
+      expect(vipLogin.statusCode).toBe(200);
+      expect(vipLogin.json().account.plan_code).toBe('ultra');
+      expect(vipLogin.json().account.daily_token_limit).toBe(500_000_000);
+
+      const pendingLeft = await db.query(
+        'SELECT email FROM pending_plan_grants WHERE email = $1',
+        ['future.vip@gmail.com'],
+      );
+      expect(pendingLeft.rows.length).toBe(0);
+    } finally {
+      await app.close();
+      await db.close();
+    }
+  });
+
+  it('matches Rust runtime/desktop client contracts, handles Unicode JWT signatures, malformed JSON, logout revocation, and live HTTP SSE', async () => {
+    // 1. Unicode JWT signature with same JS string length as base64url HMAC must return null (not throw RangeError)
+    expect(verifyAccessToken(`a.b.${'é'.repeat(43)}`)).toBeNull();
+
+    // 2. Whitespace-only ADMIN_EMAILS falls back to default admin
+    process.env.ADMIN_EMAILS = '   ';
+    expect(isAdminEmail('qosimovaumida345@gmail.com')).toBe(true);
+    process.env.ADMIN_EMAILS = 'qosimovaumida345@gmail.com';
+
+    const db = await createDatabase();
+    let lastSttPayload: any = null;
+    let ttsMode: 'normal' | 'empty' | 'json_err' = 'normal';
+
+    const app = await buildCloudApp(db, {
+      verifyGoogleToken: async ({ id_token, access_token }) => {
+        if (id_token === 'admin-tok') return { email: 'qosimovaumida345@gmail.com', name: 'Admin' };
+        if (access_token === 'runtime-access-tok') return { email: 'runtime.user@gmail.com', name: 'Runtime User' };
+        if (id_token === 'race-tok') return { email: 'race.user@gmail.com', name: 'Race User' };
+        throw new Error('Bad Google token');
+      },
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+
+        if (url === 'https://openrouter.ai/api/v1/chat/completions') {
+          lastSttPayload = body;
+          return new Response(
+            JSON.stringify({
+              choices: [{ message: { content: 'Runtime voice ok' } }],
+              usage: { total_tokens: 42 },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        if (url === 'https://openrouter.ai/api/v1/audio/speech') {
+          if (ttsMode === 'empty') {
+            return new Response(new Uint8Array(0), { status: 200, headers: { 'Content-Type': 'audio/mpeg' } });
+          }
+          if (ttsMode === 'json_err') {
+            return new Response(JSON.stringify({ error: { message: 'Voice synth error' } }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          return new Response(Uint8Array.from([1, 2, 3, 4]), {
+            status: 200,
+            headers: { 'Content-Type': 'audio/mpeg' },
+          });
+        }
+
+        if (url === 'https://integrate.api.nvidia.com/v1/chat/completions') {
+          const encoder = new TextEncoder();
+          const stream = new ReadableStream({
+            start(controller) {
+              controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"Live "}}]}\n\n'));
+              controller.enqueue(
+                encoder.encode(
+                  'data: {"choices":[{"delta":{"content":"SSE"}}],"usage":{"prompt_tokens":30,"completion_tokens":15,"total_tokens":45}}\n\n',
+                ),
+              );
+              controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+              controller.close();
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+          });
+        }
+
+        return new Response('Not found', { status: 404 });
+      },
+    });
+
+    try {
+      // Malformed JSON returns 400 (never 500)
+      const badJsonRes = await app.inject({
+        method: 'POST',
+        url: '/v1/auth/google',
+        headers: { 'content-type': 'application/json' },
+        payload: '{bad',
+      });
+      expect(badJsonRes.statusCode).toBe(400);
+
+      // Runtime google_auth.rs sends explicit null for id_token when only access_token exists
+      const runtimeLogin = await app.inject({
+        method: 'POST',
+        url: '/v1/auth/google',
+        payload: {
+          id_token: null,
+          access_token: 'runtime-access-tok',
+          device_name: 'Gemini Bots Desktop',
+        },
+      });
+      expect(runtimeLogin.statusCode).toBe(200);
+      const userJson = runtimeLogin.json();
+      expect(userJson.user.email).toBe('runtime.user@gmail.com');
+
+      // Concurrent first-time login for the same email shares the same user ID without conflict
+      const [race1, race2] = await Promise.all([
+        app.inject({ method: 'POST', url: '/v1/auth/google', payload: { id_token: 'race-tok', access_token: null } }),
+        app.inject({ method: 'POST', url: '/v1/auth/google', payload: { id_token: 'race-tok', access_token: null } }),
+      ]);
+      expect(race1.statusCode).toBe(200);
+      expect(race2.statusCode).toBe(200);
+      expect(race1.json().user.id).toBe(race2.json().user.id);
+
+      // Runtime server.rs calls /v1/account (and /v1/billing/account fallback)
+      for (const accUrl of ['/v1/account', '/v1/billing/account', '/v1/account/quota']) {
+        const accRes = await app.inject({
+          method: 'GET',
+          url: accUrl,
+          headers: { authorization: `Bearer ${userJson.access_token}` },
+        });
+        expect(accRes.statusCode).toBe(200);
+        expect(accRes.json().signed_in).toBe(true);
+        expect(accRes.json().plan_code).toBe('basic');
+      }
+
+      // Runtime voice.rs sends { audio_base64, format, hint_lang: null }
+      const sttRes = await app.inject({
+        method: 'POST',
+        url: '/v1/voice/transcribe',
+        headers: { authorization: `Bearer ${userJson.access_token}` },
+        payload: {
+          audio_base64: 'UklGRg==',
+          format: 'webm',
+          hint_lang: null,
+        },
+      });
+      expect(sttRes.statusCode).toBe(200);
+      expect(sttRes.json().text).toBe('Runtime voice ok');
+      expect(sttRes.json().model_used).toBe('gemini-4-voice-stt');
+      expect(lastSttPayload.messages[0].content[1].input_audio.format).toBe('webm');
+
+      // TTS rejects empty bytes or JSON error payload with 502 without charging extra tokens
+      ttsMode = 'empty';
+      const emptyTts = await app.inject({
+        method: 'POST',
+        url: '/v1/voice/tts',
+        headers: { authorization: `Bearer ${userJson.access_token}` },
+        payload: { input: 'hello', voice: null, speed: null },
+      });
+      expect(emptyTts.statusCode).toBe(502);
+
+      ttsMode = 'json_err';
+      const jsonErrTts = await app.inject({
+        method: 'POST',
+        url: '/v1/voice/tts',
+        headers: { authorization: `Bearer ${userJson.access_token}` },
+        payload: { input: 'hello' },
+      });
+      expect(jsonErrTts.statusCode).toBe(502);
+      expect(jsonErrTts.json().error).toBe('Voice synth error');
+
+      const quotaAfterFailedTts = await getAccountQuotaStatus(db, userJson.user.id);
+      expect(quotaAfterFailedTts.tokens_used_today).toBe(42);
+
+      // Whitespace-only redeem code -> 400
+      const blankRedeem = await app.inject({
+        method: 'POST',
+        url: '/v1/billing/redeem',
+        headers: { authorization: `Bearer ${userJson.access_token}` },
+        payload: { code: '   ' },
+      });
+      expect(blankRedeem.statusCode).toBe(400);
+
+      // Admin endpoints accept target_email: "" and clearing basic plan_expires_at
+      const adminLogin = (
+        await app.inject({ method: 'POST', url: '/v1/auth/google', payload: { id_token: 'admin-tok' } })
+      ).json();
+      const emptyTargetCode = await app.inject({
+        method: 'POST',
+        url: '/v1/admin/codes',
+        headers: { authorization: `Bearer ${adminLogin.access_token}` },
+        payload: { plan_code: 'PRO', duration_days: null, target_email: '' },
+      });
+      expect(emptyTargetCode.statusCode).toBe(201);
+      expect(emptyTargetCode.json().target_email).toBeNull();
+      expect(emptyTargetCode.json().duration_days).toBe(30);
+
+      await app.inject({
+        method: 'POST',
+        url: '/v1/admin/grant-plan',
+        headers: { authorization: `Bearer ${adminLogin.access_token}` },
+        payload: { email: 'runtime.user@gmail.com', plan_code: 'pro', duration_days: 30 },
+      });
+      const downgradeBasic = await app.inject({
+        method: 'POST',
+        url: '/v1/admin/grant-plan',
+        headers: { authorization: `Bearer ${adminLogin.access_token}` },
+        payload: { email: 'runtime.user@gmail.com', plan_code: 'basic', duration_days: 30 },
+      });
+      expect(downgradeBasic.statusCode).toBe(200);
+      const afterBasic = await getAccountQuotaStatus(db, userJson.user.id);
+      expect(afterBasic.plan_code).toBe('basic');
+      expect(afterBasic.plan_expires_at).toBeNull();
+
+      // Concurrent token recording never drops updates
+      await Promise.all([
+        recordDailyTokens(db, userJson.user.id, 100),
+        recordDailyTokens(db, userJson.user.id, 250),
+        recordDailyTokens(db, userJson.user.id, 150),
+      ]);
+      const afterConcurrent = await getAccountQuotaStatus(db, userJson.user.id);
+      expect(afterConcurrent.tokens_used_today).toBe(42 + 500);
+      expect(afterConcurrent.requests_today).toBe(4);
+
+      // Real HTTP listener SSE streaming preserves CORS headers and records usage
+      const baseUrl = await app.listen({ port: 0, host: '127.0.0.1' });
+      const liveResp = await fetch(`${baseUrl}/v1/ai/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'http://localhost:5173',
+          Authorization: `Bearer ${userJson.access_token}`,
+        },
+        body: JSON.stringify({
+          model: 'gemini-4-ultra',
+          stream: true,
+          messages: [{ role: 'user', content: 'Stream live' }],
+        }),
+      });
+      expect(liveResp.status).toBe(200);
+      expect(liveResp.headers.get('access-control-allow-origin')).toBe('http://localhost:5173');
+      expect(liveResp.headers.get('content-type')).toContain('text/event-stream');
+      const liveText = await liveResp.text();
+      expect(liveText).toContain('Live ');
+      expect(liveText).toContain('SSE');
+
+      const afterLiveSse = await getAccountQuotaStatus(db, userJson.user.id);
+      expect(afterLiveSse.tokens_used_today).toBe(42 + 500 + 45);
+
+      // Logout revokes refresh token so subsequent rotation fails with 401
+      const logoutRes = await app.inject({
+        method: 'POST',
+        url: '/v1/auth/logout',
+        headers: { authorization: `Bearer ${userJson.access_token}` },
+        payload: { refresh_token: userJson.refresh_token },
+      });
+      expect(logoutRes.statusCode).toBe(200);
+
+      const postLogoutRefresh = await app.inject({
+        method: 'POST',
+        url: '/v1/auth/pkce/token',
+        payload: { refresh_token: userJson.refresh_token },
+      });
+      expect(postLogoutRefresh.statusCode).toBe(401);
+    } finally {
+      await app.close();
+      await db.close();
+    }
   });
 });

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import Stripe from 'stripe';
 import type { DbAdapter } from './db.js';
+import { isAdminEmail } from './auth.js';
 
 export interface PlanSpec {
   code: string;
@@ -33,6 +34,217 @@ export const PLAN_CATALOG: Record<string, PlanSpec> = {
     stripePriceEnvKey: 'STRIPE_PRICE_STUDIO_MONTHLY',
   },
 };
+
+export const GEMINI_4_MODEL_IDS = [
+  'gemini-4-ultra',
+  'gemini-4-carbon',
+  'gemini-4-neon',
+  'gemini-4-argon',
+  'gemini-4-hydrogen',
+] as const;
+
+export type QuotaPlanCode = 'basic' | 'pro' | 'max' | 'ultra';
+
+export interface QuotaPlanSpec {
+  code: QuotaPlanCode;
+  name: string;
+  priceLabel: string;
+  priceUzs: number;
+  dailyTokenLimit: number;
+  multiplierLabel: string;
+  allowedModels: string[];
+}
+
+export const QUOTA_PLANS: Record<QuotaPlanCode, QuotaPlanSpec> = {
+  basic: {
+    code: 'basic',
+    name: 'Basic',
+    priceLabel: 'Tekin',
+    priceUzs: 0,
+    dailyTokenLimit: 5_000_000,
+    multiplierLabel: '5M tokens/day',
+    allowedModels: [...GEMINI_4_MODEL_IDS],
+  },
+  pro: {
+    code: 'pro',
+    name: 'Pro',
+    priceLabel: '20k UZS / mo',
+    priceUzs: 20_000,
+    dailyTokenLimit: 25_000_000,
+    multiplierLabel: '25M tokens/day (1x)',
+    allowedModels: [...GEMINI_4_MODEL_IDS],
+  },
+  max: {
+    code: 'max',
+    name: 'Max',
+    priceLabel: '100k UZS / mo',
+    priceUzs: 100_000,
+    dailyTokenLimit: 125_000_000,
+    multiplierLabel: '125M tokens/day (5x Pro)',
+    allowedModels: [...GEMINI_4_MODEL_IDS],
+  },
+  ultra: {
+    code: 'ultra',
+    name: 'Ultra',
+    priceLabel: '200k UZS / mo',
+    priceUzs: 200_000,
+    dailyTokenLimit: 500_000_000,
+    multiplierLabel: '500M tokens/day (20x Pro)',
+    allowedModels: [...GEMINI_4_MODEL_IDS],
+  },
+};
+
+export interface QuotaStatusPayload {
+  signed_in: true;
+  user_id: string;
+  email: string;
+  display_name: string;
+  is_admin: boolean;
+  is_unlimited: boolean;
+  plan_code: QuotaPlanCode;
+  plan_name: string;
+  price_label: string;
+  price_uzs: number;
+  multiplier_label: string;
+  plan_expires_at: string | null;
+  daily_token_limit: number | null;
+  tokens_used_today: number;
+  tokens_remaining_today: number | null;
+  requests_today: number;
+  percent_used: number;
+  usage_date: string;
+  allowed_models: string[];
+  plans: Array<{
+    code: QuotaPlanCode;
+    name: string;
+    price_label: string;
+    price_uzs: number;
+    daily_token_limit: number;
+    multiplier_label: string;
+  }>;
+}
+
+export function resolveQuotaPlanSpec(rawPlanCode?: string | null): QuotaPlanSpec {
+  const normalized = (rawPlanCode || '').trim().toLowerCase();
+  if (normalized === 'pro' || normalized === 'studio') return QUOTA_PLANS.pro;
+  if (normalized === 'max') return QUOTA_PLANS.max;
+  if (normalized === 'ultra') return QUOTA_PLANS.ultra;
+  return QUOTA_PLANS.basic;
+}
+
+export async function getAccountQuotaStatus(
+  db: DbAdapter,
+  userId: string,
+): Promise<QuotaStatusPayload> {
+  const userRes = await db.query<{ id: string; email: string; display_name: string }>(
+    'SELECT id, email, display_name FROM users WHERE id = $1 LIMIT 1',
+    [userId],
+  );
+  if (userRes.rows.length === 0) {
+    throw Object.assign(new Error('Account not found'), { statusCode: 404 });
+  }
+  const user = userRes.rows[0];
+  const email = user.email.trim().toLowerCase();
+  const isAdmin = isAdminEmail(email);
+  const isUnlimited = isAdmin;
+
+  const entRes = await db.query<{
+    plan_code: string;
+    plan_expires_at: string | Date | null;
+  }>('SELECT plan_code, plan_expires_at FROM entitlements WHERE user_id = $1 LIMIT 1', [userId]);
+
+  let rawPlanCode = entRes.rows[0]?.plan_code || 'basic';
+  let planExpiresAt: string | null = entRes.rows[0]?.plan_expires_at
+    ? new Date(entRes.rows[0].plan_expires_at).toISOString()
+    : null;
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  if (planExpiresAt && new Date(planExpiresAt).getTime() <= nowMs) {
+    await db.query(
+      `UPDATE entitlements
+       SET plan_code = 'basic',
+           plan_expires_at = NULL,
+           allowed_models_json = $2,
+           updated_at = NOW()
+       WHERE user_id = $1 AND plan_expires_at IS NOT NULL AND plan_expires_at <= $3::timestamptz`,
+      [userId, JSON.stringify(QUOTA_PLANS.basic.allowedModels), nowIso],
+    );
+    rawPlanCode = 'basic';
+    planExpiresAt = null;
+  }
+
+  const planSpec = resolveQuotaPlanSpec(rawPlanCode);
+
+  const usageDate = new Date().toISOString().slice(0, 10);
+  const usageRes = await db.query<{
+    tokens_used: string | number;
+    requests_count: string | number;
+  }>(
+    'SELECT tokens_used, requests_count FROM daily_token_usage WHERE user_id = $1 AND usage_date = $2::date LIMIT 1',
+    [userId, usageDate],
+  );
+  const tokensUsedToday = Math.max(0, Number(usageRes.rows[0]?.tokens_used ?? 0));
+  const requestsToday = Math.max(0, Number(usageRes.rows[0]?.requests_count ?? 0));
+
+  const dailyTokenLimit = isUnlimited ? null : planSpec.dailyTokenLimit;
+  const tokensRemainingToday =
+    dailyTokenLimit === null ? null : Math.max(0, dailyTokenLimit - tokensUsedToday);
+
+  let percentUsed = 0;
+  if (!isUnlimited && dailyTokenLimit !== null && dailyTokenLimit > 0) {
+    const rawPct = (tokensUsedToday / dailyTokenLimit) * 100;
+    percentUsed = Math.min(100, Math.round(rawPct * 100) / 100);
+  }
+
+  return {
+    signed_in: true,
+    user_id: user.id,
+    email,
+    display_name: user.display_name,
+    is_admin: isAdmin,
+    is_unlimited: isUnlimited,
+    plan_code: planSpec.code,
+    plan_name: isUnlimited ? 'Admin Unlimited' : planSpec.name,
+    price_label: isUnlimited ? 'Unlimited' : planSpec.priceLabel,
+    price_uzs: isUnlimited ? 0 : planSpec.priceUzs,
+    multiplier_label: isUnlimited ? 'Unlimited tokens/day' : planSpec.multiplierLabel,
+    plan_expires_at: planExpiresAt,
+    daily_token_limit: dailyTokenLimit,
+    tokens_used_today: tokensUsedToday,
+    tokens_remaining_today: tokensRemainingToday,
+    requests_today: requestsToday,
+    percent_used: percentUsed,
+    usage_date: usageDate,
+    allowed_models: [...planSpec.allowedModels],
+    plans: Object.values(QUOTA_PLANS).map((p) => ({
+      code: p.code,
+      name: p.name,
+      price_label: p.priceLabel,
+      price_uzs: p.priceUzs,
+      daily_token_limit: p.dailyTokenLimit,
+      multiplier_label: p.multiplierLabel,
+    })),
+  };
+}
+
+export async function recordDailyTokens(
+  db: DbAdapter,
+  userId: string,
+  deltaTokens: number,
+): Promise<void> {
+  const safeDelta = Math.max(0, Math.trunc(Number.isFinite(deltaTokens) ? deltaTokens : 0));
+  const usageDate = new Date().toISOString().slice(0, 10);
+  await db.query(
+    `INSERT INTO daily_token_usage(user_id, usage_date, tokens_used, requests_count, updated_at)
+     VALUES ($1, $2::date, $3, 1, NOW())
+     ON CONFLICT (user_id, usage_date) DO UPDATE SET
+       tokens_used = daily_token_usage.tokens_used + EXCLUDED.tokens_used,
+       requests_count = daily_token_usage.requests_count + 1,
+       updated_at = NOW()`,
+    [userId, usageDate, safeDelta],
+  );
+}
 
 export function verifyStripeWebhookSignature(
   rawBody: Buffer | string,

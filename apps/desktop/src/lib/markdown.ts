@@ -2,6 +2,61 @@ import MarkdownIt from 'markdown-it';
 import DOMPurify from 'dompurify';
 import hljs from 'highlight.js';
 
+const MENTION_PATTERN_BASE = '[A-Za-z][A-Za-z0-9_-]{0,48}';
+
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function buildMentionRegex(knownBotNames: string[] = []): RegExp {
+  const cleanedNames = Array.from(
+    new Set(
+      knownBotNames
+        .map((n) => n.trim())
+        .filter((n) => n.length > 0 && !/[<>]/.test(n)),
+    ),
+  ).sort((a, b) => b.length - a.length);
+
+  const nameBranch = cleanedNames.length > 0 ? `${cleanedNames.map(escapeRegex).join('|')}|` : '';
+  return new RegExp(
+    `(^|[\\s(\\[\\"'“‘])(@(?:${nameBranch}${MENTION_PATTERN_BASE}))(?=$|[\\s,:;!?\\)\\]\\"'”’]|\\.(?=\\s|$))`,
+    'g',
+  );
+}
+
+export interface MentionSegment {
+  text: string;
+  isMention: boolean;
+}
+
+/**
+ * Splits plain text into literal segments and highlighted @BotName mention tokens
+ * without matching email addresses or partial word suffixes.
+ */
+export function splitBotMentions(text: string, knownBotNames: string[] = []): MentionSegment[] {
+  if (!text) return [];
+  const regex = buildMentionRegex(knownBotNames);
+
+  const segments: MentionSegment[] = [];
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(text)) !== null) {
+    const prefix = match[1] || '';
+    const mention = match[2];
+    const matchStart = match.index;
+    const mentionStart = matchStart + prefix.length;
+    if (mentionStart > lastIndex) {
+      segments.push({ text: text.slice(lastIndex, mentionStart), isMention: false });
+    }
+    segments.push({ text: mention, isMention: true });
+    lastIndex = mentionStart + mention.length;
+  }
+  if (lastIndex < text.length) {
+    segments.push({ text: text.slice(lastIndex), isMention: false });
+  }
+  return segments;
+}
+
 const md: MarkdownIt = new MarkdownIt({
   html: false,
   linkify: true,
@@ -14,6 +69,69 @@ const md: MarkdownIt = new MarkdownIt({
     }
     return `<pre class="hljs"><code>${md.utils.escapeHtml(str)}</code></pre>`;
   },
+});
+
+md.core.ruler.after('linkify', 'bot_mentions', (state) => {
+  const TokenCtor = state.Token;
+  const knownBotNames: string[] = Array.isArray(state.env?.knownBotNames)
+    ? state.env.knownBotNames
+    : [];
+  const mentionRegex = buildMentionRegex(knownBotNames);
+
+  for (const blockToken of state.tokens) {
+    if (blockToken.type !== 'inline' || !blockToken.children) continue;
+    const nextChildren: any[] = [];
+    let linkDepth = 0;
+
+    for (const child of blockToken.children) {
+      if (child.type === 'link_open') {
+        linkDepth += 1;
+        nextChildren.push(child);
+        continue;
+      }
+      if (child.type === 'link_close') {
+        linkDepth = Math.max(0, linkDepth - 1);
+        nextChildren.push(child);
+        continue;
+      }
+      if (child.type !== 'text' || linkDepth > 0 || !child.content.includes('@')) {
+        nextChildren.push(child);
+        continue;
+      }
+
+      const content = child.content;
+      mentionRegex.lastIndex = 0;
+      let cursor = 0;
+      let m: RegExpExecArray | null;
+      let matchedAny = false;
+
+      while ((m = mentionRegex.exec(content)) !== null) {
+        matchedAny = true;
+        const prefix = m[1] || '';
+        const mention = m[2];
+        const mentionStart = m.index + prefix.length;
+        if (mentionStart > cursor) {
+          const t = new TokenCtor('text', '', 0);
+          t.content = content.slice(cursor, mentionStart);
+          nextChildren.push(t);
+        }
+        const span = new TokenCtor('html_inline', '', 0);
+        span.content = `<span class="mention-bot-blue">${md.utils.escapeHtml(mention)}</span>`;
+        nextChildren.push(span);
+        cursor = mentionStart + mention.length;
+      }
+
+      if (!matchedAny) {
+        nextChildren.push(child);
+      } else if (cursor < content.length) {
+        const tail = new TokenCtor('text', '', 0);
+        tail.content = content.slice(cursor);
+        nextChildren.push(tail);
+      }
+    }
+
+    blockToken.children = nextChildren;
+  }
 });
 
 const defaultLinkOpen =
@@ -46,7 +164,6 @@ export function stabilizeStreamingMarkdown(raw: string, isStreaming: boolean): s
   if (fenceMatches && fenceMatches.length % 2 === 1) {
     out += '\n```';
   }
-  // Balance unclosed ** bold marker on the last line if odd
   const lastLine = out.split('\n').pop() || '';
   const boldCount = (lastLine.match(/\*\*/g) || []).length;
   if (boldCount % 2 === 1) {
@@ -59,9 +176,13 @@ export function stabilizeStreamingMarkdown(raw: string, isStreaming: boolean): s
  * Renders untrusted model Markdown strictly into sanitized HTML.
  * Never turns model output into native interactive buttons or approval cards.
  */
-export function renderSafeMarkdown(raw: string, isStreaming = false): string {
+export function renderSafeMarkdown(
+  raw: string,
+  isStreaming = false,
+  knownBotNames: string[] = [],
+): string {
   const stabilized = stabilizeStreamingMarkdown(raw, isStreaming);
-  const rendered = md.render(stabilized);
+  const rendered = md.render(stabilized, { knownBotNames });
   if (typeof window !== 'undefined' && typeof DOMPurify?.sanitize === 'function') {
     return DOMPurify.sanitize(rendered, {
       ALLOWED_TAGS: [
@@ -75,7 +196,6 @@ export function renderSafeMarkdown(raw: string, isStreaming = false): string {
       FORBID_TAGS: ['script', 'style', 'iframe', 'object', 'embed', 'form', 'button', 'textarea', 'select'],
     });
   }
-  // Safe fallback in pure Node unit-test environment (markdown-it already sets html: false, escaping raw tags)
   return rendered
     .replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, '')
     .replace(/<\/?(button|form|iframe|object|embed|style|textarea|select)[^>]*>/gi, '');

@@ -24,26 +24,26 @@ export const ApprovalCard: React.FC<Props> = ({ approval, onDecide }) => {
 
   return (
     <div className="approval-card" data-testid="approval-card" role="region" aria-label="Approval Request Card">
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <ShieldAlert size={18} color="var(--text)" />
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10, flexWrap: 'wrap', gap: 8 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
+          <ShieldAlert size={18} color="var(--text)" style={{ flexShrink: 0 }} />
           <strong>Approval Required: {approval.tool_name}</strong>
           <span className="badge">{approval.bot_name}</span>
         </div>
         {approval.stale && <span className="badge danger">Stale (File modified externally)</span>}
       </div>
 
-      <div style={{ fontSize: 12.5, color: 'var(--text-muted)', marginBottom: 10, display: 'grid', gap: 4 }}>
-        <div><strong>Goal:</strong> {approval.goal}</div>
-        <div><strong>Workspace:</strong> <code>{approval.workspace_root}</code></div>
+      <div style={{ fontSize: 12.5, color: 'var(--text-muted)', marginBottom: 10, display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 4, minWidth: 0 }}>
+        <div style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}><strong>Goal:</strong> {approval.goal}</div>
+        <div style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}><strong>Workspace:</strong> <code>{approval.workspace_root}</code></div>
         {approval.files.length > 0 && (
-          <div><strong>Files:</strong> {approval.files.map((f) => <code key={f} style={{ marginRight: 6 }}>{f}</code>)}</div>
+          <div style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}><strong>Files:</strong> {approval.files.map((f) => <code key={f} style={{ marginRight: 6 }}>{f}</code>)}</div>
         )}
-        {approval.external_target && <div><strong>External target:</strong> {approval.external_target}</div>}
+        {approval.external_target && <div style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}><strong>External target:</strong> {approval.external_target}</div>}
         {approval.estimated_cost_usd !== null && (
           <div><strong>Estimated cost:</strong> ${approval.estimated_cost_usd.toFixed(4)}</div>
         )}
-        <div><strong>Parameter hash:</strong> <code>{approval.approval_hash.slice(0, 16)}...</code></div>
+        <div style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}><strong>Parameter hash:</strong> <code>{approval.approval_hash.slice(0, 16)}...</code></div>
       </div>
 
       {approval.command_preview && (
