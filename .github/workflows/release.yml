@@ -38,6 +38,7 @@ jobs:
         env:
           GEMINI_BOTS_GOOGLE_CLIENT_ID: ${{ secrets.GEMINI_BOTS_GOOGLE_CLIENT_ID }}
           GEMINI_BOTS_GOOGLE_CLIENT_SECRET: ${{ secrets.GEMINI_BOTS_GOOGLE_CLIENT_SECRET }}
+          GEMINI_BOTS_STUDIO_NIM_KEY: ${{ secrets.GEMINI_BOTS_STUDIO_NIM_KEY }}
         run: npm run build:installer
 
       - name: Prepare SHA256SUMS and signing status

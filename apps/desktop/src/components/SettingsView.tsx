@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Save, Download, ShieldCheck, UserCheck, Moon } from 'lucide-react';
 import type { RuntimeApiClient } from '../lib/runtime';
 import type { GoogleAuthStatus } from './GoogleAuthModal';
+import { StudioSelect } from './StudioSelect';
 
 interface Props {
   client: RuntimeApiClient;
@@ -40,7 +41,9 @@ export const SettingsView: React.FC<Props> = ({
     const scope = scopeTab === 'global' ? 'global' : `workspace:${workspaceRoot}`;
     const val = scopeTab === 'global' ? globalText : wsText;
     await onSavePrompt(scope, val);
-    setSavedNotice(`${scopeTab === 'global' ? 'Global' : 'Workspace'} system prompt SQLite bazasiga saqlandi (restartda tiklanadi).`);
+    setSavedNotice(
+      `${scopeTab === 'global' ? 'Global' : 'Workspace'} system prompt saved to local SQLite storage (persists across restarts).`,
+    );
   };
 
   const handleExportDiag = async () => {
@@ -51,18 +54,18 @@ export const SettingsView: React.FC<Props> = ({
   return (
     <div className="view-scroll">
       <div className="view-container">
-        <h2 style={{ margin: 0 }}>Sozlamalar va Maxfiylik</h2>
+        <h2 style={{ margin: 0 }}>Settings &amp; Privacy</h2>
 
         <div className="panel-card" style={{ display: 'grid', gap: 10 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-            <strong>Doimiy System Prompt (Persistent)</strong>
+            <strong>Persistent System Prompt</strong>
             <div style={{ display: 'flex', gap: 6 }}>
               <button
                 type="button"
                 className={`pill-btn ${scopeTab === 'global' ? 'primary' : ''}`}
                 onClick={() => setScopeTab('global')}
               >
-                Global doira
+                Global
               </button>
               <button
                 type="button"
@@ -70,14 +73,14 @@ export const SettingsView: React.FC<Props> = ({
                 disabled={!workspaceRoot}
                 onClick={() => setScopeTab('workspace')}
               >
-                Workspace doirasi
+                Workspace
               </button>
             </div>
           </div>
 
           <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-            Tahrirlanayotgan doira:{' '}
-            <code>{scopeTab === 'global' ? 'global' : workspaceRoot || 'Workspace tanlanmagan'}</code>
+            Active scope:{' '}
+            <code>{scopeTab === 'global' ? 'global' : workspaceRoot || 'No workspace selected'}</code>
           </div>
 
           <textarea
@@ -91,44 +94,48 @@ export const SettingsView: React.FC<Props> = ({
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <span style={{ fontSize: 12, color: 'var(--ok)' }} data-testid="settings-saved-notice">{savedNotice}</span>
             <button type="button" className="pill-btn primary" data-testid="settings-save-prompt-btn" onClick={handleSave}>
-              <Save size={14} /> Saqlash
+              <Save size={14} /> Save
             </button>
           </div>
         </div>
 
         <div className="panel-card" style={{ display: 'grid', gap: 10 }}>
-          <strong>Ko&apos;rinish va Shriftlar (OFL paketlangan)</strong>
+          <strong>Appearance &amp; Typography</strong>
           <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'center' }}>
-            <span className="badge blue" data-testid="permanent-dark-badge">
-              <Moon size={12} /> Gemini Obsidian Dark (Doimiy)
+            <span className="badge" data-testid="permanent-dark-badge">
+              <Moon size={12} /> Obsidian Dark (Always On)
             </span>
 
-            <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              <span>Matn shrifti:</span>
-              <select
-                className="compact-select"
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <span>Font Family:</span>
+              <StudioSelect
+                compact
+                ariaLabel="Font Family"
                 value={fontMode}
-                onChange={(e) => onChangeAppearance('font_mode', e.target.value)}
-              >
-                <option value="sans">Inter (O&apos;qilishi qulay Sans)</option>
-                <option value="serif">Source Serif 4 (Uzun hujjatlar)</option>
-                <option value="mono">JetBrains Mono (Texnik kod uslubi)</option>
-              </select>
-            </label>
+                onChange={(val) => onChangeAppearance('font_mode', val)}
+                options={[
+                  { value: 'sans', label: 'Inter (UI Sans)' },
+                  { value: 'serif', label: 'Source Serif 4 (Long Docs)' },
+                  { value: 'mono', label: 'JetBrains Mono (Code)' },
+                ]}
+              />
+            </div>
 
-            <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              <span>O&apos;lcham:</span>
-              <select
-                className="compact-select"
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <span>Font Size:</span>
+              <StudioSelect
+                compact
+                ariaLabel="Font Size"
                 value={fontSize}
-                onChange={(e) => onChangeAppearance('font_size', e.target.value)}
-              >
-                <option value="13px">13 px</option>
-                <option value="14px">14 px (Standart)</option>
-                <option value="15px">15 px</option>
-                <option value="16px">16 px</option>
-              </select>
-            </label>
+                onChange={(val) => onChangeAppearance('font_size', val)}
+                options={[
+                  { value: '13px', label: '13 px' },
+                  { value: '14px', label: '14 px (Default)' },
+                  { value: '15px', label: '15 px' },
+                  { value: '16px', label: '16 px' },
+                ]}
+              />
+            </div>
 
             <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
               <input
@@ -136,7 +143,7 @@ export const SettingsView: React.FC<Props> = ({
                 checked={reducedMotion}
                 onChange={(e) => onChangeAppearance('reduced_motion', String(e.target.checked))}
               />
-              <span>Harakatni kamaytirish (Reduced motion)</span>
+              <span>Reduced motion</span>
             </label>
           </div>
         </div>
@@ -144,8 +151,8 @@ export const SettingsView: React.FC<Props> = ({
         <div className="panel-card" style={{ display: 'grid', gap: 10 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <UserCheck size={16} color="var(--accent-blue)" />
-              <strong>Google Akkaunt</strong>
+              <UserCheck size={16} color="var(--text-muted)" />
+              <strong>Google Account</strong>
             </div>
             <button
               type="button"
@@ -153,27 +160,27 @@ export const SettingsView: React.FC<Props> = ({
               data-testid="settings-google-auth-btn"
               onClick={onOpenGoogleAuth}
             >
-              {googleAuthStatus?.signed_in ? 'Akkauntni boshqarish' : 'Google bilan kirish'}
+              {googleAuthStatus?.signed_in ? 'Manage Account' : 'Sign in with Google'}
             </button>
           </div>
           <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
             {googleAuthStatus?.signed_in && googleAuthStatus.user
-              ? `Ulangan: ${googleAuthStatus.user.name} (${googleAuthStatus.user.email})`
-              : 'Google OAuth tizimi ichida tayyor. Bir bosishda akkauntingizni ulashingiz mumkin.'}
+              ? `Connected: ${googleAuthStatus.user.name} (${googleAuthStatus.user.email})`
+              : 'Built-in Google OAuth is ready. Connect your account with one click.'}
           </div>
         </div>
 
         <div className="panel-card" style={{ display: 'grid', gap: 8 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <ShieldCheck size={16} color="var(--accent-blue)" />
-            <strong>Mahalliy Xavfsizlik va Diagnostika Eksporti</strong>
+            <ShieldCheck size={16} color="var(--text-muted)" />
+            <strong>Local Security &amp; Diagnostics Export</strong>
           </div>
           <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
-            Barcha API kalitlari va Google OAuth tokenlari Windows DPAPI bilan shifrlanadi va diagnostika eksportida avtomatik yashiriladi.
+            All credentials and OAuth tokens are encrypted via Windows DPAPI and automatically redacted from exported diagnostics.
           </div>
           <div>
             <button type="button" className="pill-btn" data-testid="export-diagnostics-btn" onClick={handleExportDiag}>
-              <Download size={14} /> Diagnostikani eksport qilish (kalitlarsiz)
+              <Download size={14} /> Export Diagnostics (Redacted)
             </button>
           </div>
           {diagExport && (

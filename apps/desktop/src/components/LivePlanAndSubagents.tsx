@@ -24,7 +24,7 @@ export const LivePlanAndSubagents: React.FC<{
     <div style={{ display: 'grid', gap: 10 }}>
       {planSteps.length > 0 && (
         <div className="plan-card" data-testid="live-plan-card">
-          <strong style={{ fontSize: 12.5 }}>Bajarish rejasi</strong>
+          <strong style={{ fontSize: 12.5 }}>Execution Plan</strong>
           <div style={{ display: 'grid', gap: 5 }}>
             {planSteps.map((s, idx) => (
               <div key={idx} style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5 }}>
@@ -33,7 +33,7 @@ export const LivePlanAndSubagents: React.FC<{
                 ) : s.status === 'failed' ? (
                   <XCircle size={14} color="var(--danger)" />
                 ) : s.status === 'in_progress' ? (
-                  <Loader2 size={14} color="var(--accent-blue)" />
+                  <Loader2 size={14} className="studio-spin" color="var(--text)" />
                 ) : (
                   <Circle size={14} color="var(--text-subtle)" />
                 )}
@@ -47,18 +47,18 @@ export const LivePlanAndSubagents: React.FC<{
       {subagents.length > 0 && (
         <div className="subagent-card" data-testid="subagent-lanes-card">
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5 }}>
-            <Users size={14} color="var(--accent-violet)" />
-            <strong>Parallel Subagentlar ({subagents.length})</strong>
+            <Users size={14} color="var(--text-muted)" />
+            <strong>Parallel Subagents ({subagents.length})</strong>
           </div>
           {subagents.map((sa) => (
             <div key={sa.task_id} className="subagent-lane">
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
                 {sa.status === 'running' ? <span className="pulse-dot" /> : <CheckCircle2 size={14} color="var(--ok)" />}
-                <span className="badge violet">{sa.bot_slug}</span>
+                <span className="badge">{sa.bot_slug}</span>
                 <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{sa.goal}</span>
               </div>
-              <span className={`badge ${sa.status === 'completed' ? 'ok' : 'blue'}`}>
-                {sa.status === 'completed' ? `Tayyor (${sa.evidence_count ?? 0} dalil)` : 'Ishlamoqda'}
+              <span className={`badge ${sa.status === 'completed' ? 'ok' : ''}`}>
+                {sa.status === 'completed' ? `Done (${sa.evidence_count ?? 0} evidence)` : 'Running'}
               </span>
             </div>
           ))}

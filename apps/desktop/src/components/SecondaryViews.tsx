@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { CalendarClock, Pause, Play, Plus, Puzzle } from 'lucide-react';
 import type { RuntimeApiClient } from '../lib/runtime';
+import { StudioSelect } from './StudioSelect';
 
 export const ExtensionsView: React.FC<{
   client: RuntimeApiClient;
@@ -49,7 +50,7 @@ export const ExtensionsView: React.FC<{
           .filter(Boolean),
       }),
     });
-    setNotice(`MCP server qo‘shildi: ${mcpName.trim()}`);
+    setNotice(`MCP server added: ${mcpName.trim()}`);
     setMcpName('');
     setMcpCmdUrl('');
     setMcpArgs('');
@@ -62,9 +63,9 @@ export const ExtensionsView: React.FC<{
       <div className="view-container">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
           <div>
-            <h2 style={{ margin: 0 }}>Skills, MCP va Plaginlar</h2>
+            <h2 style={{ margin: 0 }}>Skills, MCP &amp; Plugins</h2>
             <p style={{ margin: '4px 0 0', color: 'var(--text-muted)' }}>
-              Workspace va global kengaytmalar, Model Context Protocol serverlari va deklarativ plaginlar.
+              Workspace and global skills, Model Context Protocol servers, and declarative plugins.
             </p>
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
@@ -94,11 +95,11 @@ export const ExtensionsView: React.FC<{
                 className={`tab-btn ${tab === 'plugins' ? 'active' : ''}`}
                 onClick={() => setTab('plugins')}
               >
-                Plaginlar ({plugins.length})
+                Plugins ({plugins.length})
               </button>
             </div>
             <button type="button" className="pill-btn" onClick={() => loadAll()}>
-              <Puzzle size={14} /> Yangilash
+              <Puzzle size={14} /> Refresh
             </button>
           </div>
         </div>
@@ -107,10 +108,10 @@ export const ExtensionsView: React.FC<{
 
         {tab === 'skills' && (
           <div className="panel-card" style={{ display: 'grid', gap: 8 }}>
-            <h3 style={{ margin: 0 }}>SKILL.md Ro&apos;yxati ({skills.length})</h3>
+            <h3 style={{ margin: 0 }}>SKILL.md Catalog ({skills.length})</h3>
             {skills.length === 0 ? (
               <div style={{ color: 'var(--text-muted)' }}>
-                Workspace (<code>.gemini/skills/</code>) yoki global papkada <code>SKILL.md</code> topilmadi.
+                No <code>SKILL.md</code> found in workspace (<code>.gemini/skills/</code>) or global skills directory.
               </div>
             ) : (
               skills.map((s) => (
@@ -119,9 +120,9 @@ export const ExtensionsView: React.FC<{
                     <strong>{s.name}</strong>
                     <span className="badge">{s.source_scope}</span>
                     {s.active_winner ? (
-                      <span className="badge ok">Faol</span>
+                      <span className="badge ok">Active</span>
                     ) : (
-                      <span className="badge warn">Qaytarilgan nusxa</span>
+                      <span className="badge warn">Shadowed</span>
                     )}
                   </div>
                   <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 3 }}>{s.description}</div>
@@ -135,59 +136,60 @@ export const ExtensionsView: React.FC<{
           <div style={{ display: 'grid', gap: 12 }}>
             <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
               <button type="button" className="pill-btn primary" onClick={() => setShowAddMcp(!showAddMcp)}>
-                <Plus size={14} /> MCP server qo&apos;shish
+                <Plus size={14} /> Add MCP Server
               </button>
             </div>
 
             {showAddMcp && (
               <form className="panel-card" onSubmit={addMcpServer} style={{ display: 'grid', gap: 10 }}>
-                <strong>Yangi MCP Server (stdio / Streamable HTTP)</strong>
+                <strong>New MCP Server (stdio / Streamable HTTP)</strong>
                 <div className="grid-2">
                   <input
                     className="studio-input"
-                    placeholder="Server nomi (masalan: postgres-local)"
+                    placeholder="Server name (e.g. postgres-local)"
                     value={mcpName}
                     onChange={(e) => setMcpName(e.target.value)}
                     required
                   />
-                  <select
-                    className="studio-input"
+                  <StudioSelect
+                    ariaLabel="MCP Transport"
                     value={mcpTransport}
-                    onChange={(e) => setMcpTransport(e.target.value)}
-                  >
-                    <option value="stdio">stdio (mahalliy buyruq)</option>
-                    <option value="streamable_http">Streamable HTTP URL</option>
-                  </select>
+                    onChange={setMcpTransport}
+                    options={[
+                      { value: 'stdio', label: 'stdio (local command)' },
+                      { value: 'streamable_http', label: 'Streamable HTTP URL' },
+                    ]}
+                  />
                   <input
                     className="studio-input"
-                    placeholder={mcpTransport === 'stdio' ? 'Buyruq (masalan: npx)' : 'https://.../mcp'}
+                    placeholder={mcpTransport === 'stdio' ? 'Command (e.g. npx)' : 'https://.../mcp'}
                     value={mcpCmdUrl}
                     onChange={(e) => setMcpCmdUrl(e.target.value)}
                     required
                   />
                   <input
                     className="studio-input"
-                    placeholder="Argumentlar (bo'sh joy bilan, ixtiyoriy)"
+                    placeholder="Arguments (space-separated, optional)"
                     value={mcpArgs}
                     onChange={(e) => setMcpArgs(e.target.value)}
                   />
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
                   <button type="button" className="pill-btn" onClick={() => setShowAddMcp(false)}>
-                    Bekor qilish
+                    Cancel
                   </button>
                   <button type="submit" className="pill-btn primary">
-                    Saqlash
+                    Save
                   </button>
                 </div>
               </form>
             )}
 
             <div className="panel-card" style={{ display: 'grid', gap: 8 }}>
-              <h3 style={{ margin: 0 }}>Ulangan MCP Serverlar ({mcpServers.length})</h3>
+              <h3 style={{ margin: 0 }}>Connected MCP Servers ({mcpServers.length})</h3>
               {mcpServers.length === 0 ? (
                 <div style={{ color: 'var(--text-muted)' }}>
-                  Hali MCP server ulanmagan (stdio va Streamable HTTP qo&apos;llab-quvvatlanadi).
+                  No MCP servers configured yet (supports stdio and Streamable HTTP).
                 </div>
               ) : (
                 mcpServers.map((m) => (
@@ -207,7 +209,7 @@ export const ExtensionsView: React.FC<{
                         <code>{m.command_or_url}</code>
                       </div>
                     </div>
-                    <span className={`badge ${m.enabled ? 'ok' : 'warn'}`}>{m.enabled ? 'Faol' : 'O‘chiq'}</span>
+                    <span className={`badge ${m.enabled ? 'ok' : 'warn'}`}>{m.enabled ? 'Enabled' : 'Disabled'}</span>
                   </div>
                 ))
               )}
@@ -217,9 +219,9 @@ export const ExtensionsView: React.FC<{
 
         {tab === 'plugins' && (
           <div className="panel-card" style={{ display: 'grid', gap: 8 }}>
-            <h3 style={{ margin: 0 }}>Deklarativ Plaginlar ({plugins.length})</h3>
+            <h3 style={{ margin: 0 }}>Declarative Plugins ({plugins.length})</h3>
             {plugins.length === 0 ? (
-              <div style={{ color: 'var(--text-muted)' }}>Deklarativ plaginlar o&apos;rnatilmagan.</div>
+              <div style={{ color: 'var(--text-muted)' }}>No plugins installed yet.</div>
             ) : (
               plugins.map((p) => (
                 <div key={p.manifest.id} style={{ padding: '6px 0', borderBottom: '1px solid var(--border)' }}>
@@ -239,10 +241,10 @@ export const SchedulesView: React.FC<{ client: RuntimeApiClient; workspaceRoot: 
   workspaceRoot,
 }) => {
   const [items, setItems] = useState<any[]>([]);
-  const [name, setName] = useState('Tonggi tekshiruv');
+  const [name, setName] = useState('Morning Check');
   const [cron, setCron] = useState('0 9 * * 1-5');
-  const [tz, setTz] = useState('Asia/Tashkent');
-  const [prompt, setPrompt] = useState('Loyiha testlarini ishga tushir va hisobot ber');
+  const [tz, setTz] = useState('UTC');
+  const [prompt, setPrompt] = useState('Run project test suite and summarize any failures');
   const [misfire, setMisfire] = useState('skip');
 
   const reload = async () => {
@@ -279,23 +281,28 @@ export const SchedulesView: React.FC<{ client: RuntimeApiClient; workspaceRoot: 
   return (
     <div className="view-scroll">
       <div className="view-container">
-        <h2 style={{ margin: 0 }}>Jadval (Lokal Avtomatizatsiya)</h2>
+        <h2 style={{ margin: 0 }}>Schedules (Local Automation)</h2>
         <form className="panel-card" onSubmit={create} style={{ display: 'grid', gap: 10 }}>
-          <strong>Yangi lokal jadval yaratish</strong>
+          <strong>Create Local Schedule</strong>
           <div className="grid-2">
-            <input className="studio-input" value={name} onChange={(e) => setName(e.target.value)} placeholder="Nomi" />
+            <input className="studio-input" value={name} onChange={(e) => setName(e.target.value)} placeholder="Name" />
             <input className="studio-input" value={cron} onChange={(e) => setCron(e.target.value)} placeholder="Cron (0 9 * * 1-5)" />
             <input className="studio-input" value={tz} onChange={(e) => setTz(e.target.value)} placeholder="IANA Timezone" />
-            <select className="studio-input" value={misfire} onChange={(e) => setMisfire(e.target.value)}>
-              <option value="skip">Noutbuk o&apos;chiq bo&apos;lsa: O&apos;tkazib yuborish</option>
-              <option value="run_once">Noutbuk uyg&apos;onganda: Bir marta ishga tushirish</option>
-            </select>
+            <StudioSelect
+              ariaLabel="Misfire Policy"
+              value={misfire}
+              onChange={setMisfire}
+              options={[
+                { value: 'skip', label: 'When asleep: Skip missed slot' },
+                { value: 'run_once', label: 'When awake: Run once' },
+              ]}
+            />
           </div>
-          <input className="studio-input" value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder="Vazifa" />
+          <input className="studio-input" value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder="Task prompt" />
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-            <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>Lokal jadvallar Studio ochiq bo&apos;lganda bajariladi.</span>
+            <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>Local schedules execute while Studio is running.</span>
             <button type="submit" className="pill-btn primary">
-              <CalendarClock size={14} /> Qo&apos;shish
+              <CalendarClock size={14} /> Create Schedule
             </button>
           </div>
         </form>
@@ -310,17 +317,17 @@ export const SchedulesView: React.FC<{ client: RuntimeApiClient; workspaceRoot: 
                 </span>
               </div>
               <div style={{ fontSize: 12.5, color: 'var(--text-muted)', marginTop: 4 }}>
-                Keyingi 3 ta vaqt: {(s.next_three_local || []).join(' • ') || 'Noma‘lum'}
+                Next 3 runs: {(s.next_three_local || []).join(' • ') || 'Unknown'}
               </div>
             </div>
             <button type="button" className="pill-btn" onClick={() => togglePause(s.id)}>
               {s.status === 'active' ? (
                 <>
-                  <Pause size={13} /> Pauza
+                  <Pause size={13} /> Pause
                 </>
               ) : (
                 <>
-                  <Play size={13} /> Davom etish
+                  <Play size={13} /> Resume
                 </>
               )}
             </button>

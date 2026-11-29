@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0] - 2026-11-29
+### Complete English Studio Redesign, Fluid 2D Bot & Pure Gemini 4 Engine
+- **100% Clean English UI & Monochrome Antigravity Dark Aesthetic**: Removed all rainbow gradient headings, spinning rainbow composer borders, purple neon buttons, and mixed Uzbek chrome across the entire desktop app and runtime event stream.
+- **Upgraded Fluid 2D SVG Vector Companion (`GeminiBot3D`, `svg-2d`)**: Replaced blurred WebGL shaders with a tactile layered 2D SVG companion featuring glass face visor, studio catchlight sheen, critically-damped click squish-and-bounce spring physics, smooth pointer head-tilt/eye-gaze, natural double-blinks, and mood animations across 12 shapes and 7 finishes.
+- **Single Flagship Default Bot & Zero BYOK Clutter**: Initial launch now starts cleanly with 1 flagship bot (`Gemini`); users can create custom bots on demand via `Bot Studio`. Removed BYOK / external API key clutter from `Models`, showcasing purely the **Gemini 4** family (`Gemini 4 Ultra`, `Gemini 4 Carbon`, `Gemini 4 Neon`, `Gemini 4 Argon`, `Gemini 4 Hydrogen`) routed to live-verified coding upstreams with full tool calling and streaming.
+- **Responsive Split IDE Code Panel Fix**: Resolved narrow-viewport (`862x746`) stacked layout clipping so the chat composer and send control always remain accessible.
+
 ## [0.4.0] - 2026-11-29
 ### Qo'shildi va Qayta Loyihalandi
 - **Ichki O'rnatilgan Bir-Bosishli Google Akkaunt (Zero-Setup OAuth 2.0 PKCE)**: Google Desktop OAuth ilovaning compile-time qismiga kiritildi; endi foydalanuvchidan Client ID yoki Secret so'ralmaydi — "Google bilan kirish" bir bosishda ishlaydi.

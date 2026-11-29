@@ -114,12 +114,20 @@ export interface ContextBreakdown {
   note: string;
 }
 
+export interface ChatAttachmentMeta {
+  name: string;
+  size: number;
+  kind?: 'image' | 'file';
+  mime_type?: string;
+  preview_url?: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
   reasoning_summary?: string | null;
-  attachments?: { name: string; size: number }[];
+  attachments?: ChatAttachmentMeta[];
   streaming?: boolean;
   diff_preview?: string | null;
   folder_tree?: FolderTreeNode | null;

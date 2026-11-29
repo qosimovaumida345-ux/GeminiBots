@@ -103,6 +103,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/bots", get(get_bots).post(create_bot))
         .route("/api/bots/:id", put(edit_bot))
         .route("/api/conversations", get(list_conversations).post(create_conversation))
+        .route("/api/conversations/:id", axum::routing::patch(update_conversation_meta))
         .route("/api/conversations/:id/messages", get(list_messages))
         .route("/api/context/breakdown", post(context_breakdown))
         .route("/api/context/compact", post(compact_conv))
@@ -131,7 +132,7 @@ pub fn build_router(state: AppState) -> Router {
 }
 
 async fn healthz() -> Json<Value> {
-    Json(json!({ "ok": true, "service": "gemini-bots-runtime", "version": "0.4.0" }))
+    Json(json!({ "ok": true, "service": "gemini-bots-runtime", "version": "0.5.0" }))
 }
 
 async fn readyz(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
@@ -240,6 +241,9 @@ async fn export_diagnostics(
                 known_secrets.push(plain);
             }
         }
+    }
+    if let Some(studio_k) = crate::providers::builtin_studio_nim_key() {
+        known_secrets.push(studio_k);
     }
     let providers = list_providers(&state.db).map_err(err_resp)?;
     let raw_dump = serde_json::to_string_pretty(&json!({
@@ -511,7 +515,7 @@ async fn list_conversations(State(state): State<AppState>, headers: HeaderMap) -
     check_auth(&state, &headers)?;
     let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
     let mut stmt = conn
-        .prepare("SELECT id, title, workspace_id, bot_id, bot_version, created_at, updated_at FROM conversations ORDER BY updated_at DESC")
+        .prepare("SELECT id, title, workspace_id, bot_id, bot_version, workspace_root, provider_id, model_id, created_at, updated_at FROM conversations ORDER BY updated_at DESC")
         .map_err(|e| err_resp(e.into()))?;
     let rows = stmt
         .query_map([], |r| {
@@ -521,8 +525,11 @@ async fn list_conversations(State(state): State<AppState>, headers: HeaderMap) -
                 "workspace_id": r.get::<_, Option<String>>(2)?,
                 "bot_id": r.get::<_, Option<String>>(3)?,
                 "bot_version": r.get::<_, Option<i64>>(4)?,
-                "created_at": r.get::<_, String>(5)?,
-                "updated_at": r.get::<_, String>(6)?,
+                "workspace_root": r.get::<_, Option<String>>(5)?,
+                "provider_id": r.get::<_, Option<String>>(6)?,
+                "model_id": r.get::<_, Option<String>>(7)?,
+                "created_at": r.get::<_, String>(8)?,
+                "updated_at": r.get::<_, String>(9)?,
             }))
         })
         .map_err(|e| err_resp(e.into()))?;
@@ -534,6 +541,9 @@ struct NewConvBody {
     title: Option<String>,
     workspace_id: Option<String>,
     bot_id: Option<String>,
+    workspace_root: Option<String>,
+    provider_id: Option<String>,
+    model_id: Option<String>,
 }
 
 async fn create_conversation(
@@ -544,14 +554,74 @@ async fn create_conversation(
     check_auth(&state, &headers)?;
     let id = format!("conv_{}", uuid::Uuid::new_v4().simple());
     let now = Utc::now().to_rfc3339();
-    let title = body.title.unwrap_or_else(|| "Yangi suhbat".into());
+    let title = body.title.unwrap_or_else(|| "New Chat".into());
     let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
     conn.execute(
-        "INSERT INTO conversations(id,title,workspace_id,bot_id,bot_version,created_at,updated_at) VALUES (?1,?2,?3,?4,1,?5,?5)",
-        params![id, title, body.workspace_id, body.bot_id, now],
+        "INSERT INTO conversations(id,title,workspace_id,bot_id,bot_version,workspace_root,provider_id,model_id,created_at,updated_at) VALUES (?1,?2,?3,?4,1,?5,?6,?7,?8,?8)",
+        params![id, title, body.workspace_id, body.bot_id, body.workspace_root, body.provider_id, body.model_id, now],
     )
     .map_err(|e| err_resp(e.into()))?;
-    Ok(Json(json!({ "id": id, "title": title, "created_at": now })))
+    Ok(Json(json!({
+        "id": id,
+        "title": title,
+        "workspace_root": body.workspace_root,
+        "provider_id": body.provider_id,
+        "model_id": body.model_id,
+        "created_at": now
+    })))
+}
+
+#[derive(Deserialize)]
+struct UpdateConvMetaBody {
+    workspace_root: Option<Option<String>>,
+    provider_id: Option<String>,
+    model_id: Option<String>,
+    bot_id: Option<String>,
+}
+
+async fn update_conversation_meta(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+    Json(body): Json<UpdateConvMetaBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let now = Utc::now().to_rfc3339();
+    let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+    conn.execute(
+        "INSERT OR IGNORE INTO conversations(id,title,bot_version,created_at,updated_at) VALUES (?1,'New Chat',1,?2,?2)",
+        params![id, now],
+    )
+    .map_err(|e| err_resp(e.into()))?;
+    if let Some(ws) = body.workspace_root {
+        conn.execute(
+            "UPDATE conversations SET workspace_root = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, ws, now],
+        )
+        .map_err(|e| err_resp(e.into()))?;
+    }
+    if let Some(pid) = body.provider_id {
+        conn.execute(
+            "UPDATE conversations SET provider_id = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, pid, now],
+        )
+        .map_err(|e| err_resp(e.into()))?;
+    }
+    if let Some(mid) = body.model_id {
+        conn.execute(
+            "UPDATE conversations SET model_id = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, mid, now],
+        )
+        .map_err(|e| err_resp(e.into()))?;
+    }
+    if let Some(bid) = body.bot_id {
+        conn.execute(
+            "UPDATE conversations SET bot_id = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, bid, now],
+        )
+        .map_err(|e| err_resp(e.into()))?;
+    }
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn list_messages(
@@ -658,6 +728,18 @@ async fn start_run(
     Json(body): Json<ApiStartRunBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
+    if body.provider_id == "gemini_studio" {
+        let auth_st = state.google_auth.get_status(&state.db).map_err(err_resp)?;
+        if !auth_st.signed_in {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(json!({
+                    "error": "Please sign in with Google before using Gemini 4 models.",
+                    "code": "google_auth_required"
+                })),
+            ));
+        }
+    }
     let nonce = state.scope_nonce.lock().unwrap().clone();
     let req = StartRunRequest {
         conversation_id: body.conversation_id,
@@ -684,12 +766,24 @@ async fn start_run(
             let now = Utc::now().to_rfc3339();
             let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
             conn.execute(
-                "INSERT OR IGNORE INTO conversations(id, title, bot_id, bot_version, created_at, updated_at) VALUES (?1,?2,?3,1,?4,?4)",
-                params![req.conversation_id, req.user_prompt.chars().take(60).collect::<String>(), req.bot_id, now],
+                "INSERT OR IGNORE INTO conversations(id, title, bot_id, bot_version, workspace_root, provider_id, model_id, created_at, updated_at) VALUES (?1,?2,?3,1,?4,?5,?6,?7,?7)",
+                params![
+                    req.conversation_id,
+                    req.user_prompt.chars().take(60).collect::<String>(),
+                    req.bot_id,
+                    req.workspace_root,
+                    req.provider_id,
+                    req.model_id,
+                    now
+                ],
+            ).map_err(|e| err_resp(e.into()))?;
+            conn.execute(
+                "UPDATE conversations SET workspace_root=COALESCE(?2, workspace_root), provider_id=?3, model_id=?4, updated_at=?5 WHERE id=?1",
+                params![req.conversation_id, req.workspace_root, req.provider_id, req.model_id, now],
             ).map_err(|e| err_resp(e.into()))?;
             conn.execute(
                 "INSERT INTO runs(id, conversation_id, workspace_root, bot_id, bot_version, execution_mode, permission_profile, provider_id, model_id, goal, success_criteria, max_cost_usd, max_steps, status, started_at)
-                 VALUES (?1,?2,?3,?4,1,?5,?6,?7,?8,?9,'Dalil bilan yakunlash',?10,?11,'running',?12)",
+                 VALUES (?1,?2,?3,?4,1,?5,?6,?7,?8,?9,'Verify with evidence',?10,?11,'running',?12)",
                 params![
                     run_id,
                     req.conversation_id,
@@ -1333,6 +1427,7 @@ async fn api_google_auth_status(
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
+    state.google_auth.refresh_cached_avatar_if_remote(&state.db).await;
     let status = state.google_auth.get_status(&state.db).map_err(err_resp)?;
     Ok(Json(json!({ "auth": status })))
 }

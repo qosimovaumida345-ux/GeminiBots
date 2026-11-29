@@ -50,7 +50,7 @@ pub struct ProviderConfig {
     pub name: String,
     pub kind: String, // openrouter, nvidia_nim, openai_compat, anthropic, gemini_native, azure_openai
     pub base_url: String,
-    pub status: String, // "Sinovdan o‘tgan" | "Mos endpoint sifatida sozlanadi" | "Kalit kerak"
+    pub status: String, // "Ready" | "Verified" | "Configurable endpoint" | "Key required"
     pub is_custom: bool,
     pub requires_key: bool,
     pub has_key: bool,

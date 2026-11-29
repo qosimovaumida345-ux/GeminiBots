@@ -1,11 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, Save, Sparkles, RotateCcw, MessageSquare } from 'lucide-react';
 import type { BotProfile, RuntimeApiClient } from '../lib/runtime';
+import { StudioSelect } from './StudioSelect';
 import {
   BOT_FINISHES,
   BOT_SHAPES,
   GeminiBot3D,
   getDefaultAvatarForBot,
+  normalizeBotFinish,
   type BotAvatarConfig,
   type BotFinish,
   type BotMood,
@@ -13,13 +15,13 @@ import {
 } from './GeminiBot3D';
 
 const MOOD_LIST: { id: BotMood; label: string }[] = [
-  { id: 'idle', label: 'Tayyor' },
-  { id: 'listening', label: 'Tinglamoqda' },
-  { id: 'thinking', label: 'Fikrlamoqda' },
-  { id: 'working', label: 'Bajarilmoqda' },
-  { id: 'happy', label: 'Muvaffaqiyat' },
-  { id: 'waiting', label: 'Tasdiq kutmoqda' },
-  { id: 'error', label: 'Xato holati' },
+  { id: 'idle', label: 'Ready' },
+  { id: 'listening', label: 'Listening' },
+  { id: 'thinking', label: 'Thinking' },
+  { id: 'working', label: 'Working' },
+  { id: 'happy', label: 'Success' },
+  { id: 'waiting', label: 'Waiting' },
+  { id: 'error', label: 'Error' },
 ];
 
 interface Props {
@@ -51,8 +53,8 @@ export const BotStudioView: React.FC<Props> = ({
   const [roleInput, setRoleInput] = useState('coordinator');
   const [policyInput, setPolicyInput] = useState('balanced');
   const [promptInput, setPromptInput] = useState('');
-  const [shapeInput, setShapeInput] = useState<BotShape>('orb');
-  const [finishInput, setFinishInput] = useState<BotFinish>('gemini_rainbow');
+  const [shapeInput, setShapeInput] = useState<BotShape>('squircle');
+  const [finishInput, setFinishInput] = useState<BotFinish>('studio_obsidian');
 
   const focusedBot = bots.find((b) => b.id === focusedId) || bots[0] || null;
 
@@ -65,7 +67,7 @@ export const BotStudioView: React.FC<Props> = ({
     setPromptInput(focusedBot.system_prompt);
     const av = avatarMap[focusedBot.id] || getDefaultAvatarForBot(focusedBot.id, focusedBot.role);
     setShapeInput(av.shape);
-    setFinishInput(av.finish);
+    setFinishInput(normalizeBotFinish(av.finish));
   }, [focusedBot, creating, avatarMap]);
 
   const startNewBot = () => {
@@ -75,10 +77,10 @@ export const BotStudioView: React.FC<Props> = ({
     setRoleInput('specialist');
     setPolicyInput('coding_strong');
     setPromptInput(
-      "Siz Gemini Bots studiyasining maxsus mutaxassis botisiz. Vazifani dalillar va testlar bilan tekshirib bajaring.",
+      'You are a specialized coding bot inside Gemini Bots Studio. Inspect files first, make minimal verified patches, and prove results with tests.',
     );
     setShapeInput('gem');
-    setFinishInput('gemini_rainbow');
+    setFinishInput('cobalt_glass');
   };
 
   const handleSaveAvatarImmediate = async (shape: BotShape, finish: BotFinish) => {
@@ -86,7 +88,7 @@ export const BotStudioView: React.FC<Props> = ({
     setFinishInput(finish);
     if (!creating && focusedBot) {
       await onAvatarChange(focusedBot.id, { shape, finish });
-      setNotice('3D ko‘rinish SQLite bazasiga saqlandi.');
+      setNotice('Bot appearance saved locally.');
     }
   };
 
@@ -110,7 +112,7 @@ export const BotStudioView: React.FC<Props> = ({
         await onAvatarChange(res.bot.id, { shape: shapeInput, finish: finishInput });
         setCreating(false);
         setFocusedId(res.bot.id);
-        setNotice(`Yangi bot yaratildi: ${res.bot.name}`);
+        setNotice(`Created new bot: ${res.bot.name}`);
       } else if (focusedBot) {
         await client.req(`/api/bots/${focusedBot.id}`, {
           method: 'PUT',
@@ -123,11 +125,11 @@ export const BotStudioView: React.FC<Props> = ({
           }),
         });
         await onAvatarChange(focusedBot.id, { shape: shapeInput, finish: finishInput });
-        setNotice(`Bot yangilandi (yangi v${focusedBot.version + 1} versiya).`);
+        setNotice(`Bot updated (version v${focusedBot.version + 1}).`);
       }
       await onReload();
     } catch (err: any) {
-      setNotice(`Xato: ${err.message}`);
+      setNotice(`Error: ${err.message}`);
     } finally {
       setSaving(false);
     }
@@ -146,9 +148,9 @@ export const BotStudioView: React.FC<Props> = ({
           }}
         >
           <div>
-            <h2 style={{ margin: 0, textWrap: 'balance' }}>Bot Studiyasi (3D)</h2>
+            <h2 style={{ margin: 0, textWrap: 'balance' }}>Bot Studio</h2>
             <p style={{ margin: '4px 0 0', color: 'var(--text-muted)' }}>
-              Har bir bot uchun real vaqtdagi 3D shakl, material, kayfiyat va versiyalangan yo‘riqnomani sozlang.
+              Customize silhouette, surface palette, mood animations, and versioned instructions.
             </p>
           </div>
           <button
@@ -157,14 +159,14 @@ export const BotStudioView: React.FC<Props> = ({
             data-testid="create-bot-btn"
             onClick={startNewBot}
           >
-            <Plus size={14} /> Yangi bot yaratish
+            <Plus size={14} /> New Bot
           </button>
         </div>
 
         <div className="bot-studio-grid">
           <div className="panel-card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             <strong style={{ fontSize: 13, color: 'var(--text-muted)' }}>
-              Barcha botlar ({bots.length})
+              Your Bots ({bots.length})
             </strong>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               {bots.map((b) => {
@@ -181,7 +183,7 @@ export const BotStudioView: React.FC<Props> = ({
                       setNotice('');
                     }}
                   >
-                    <GeminiBot3D shape={av.shape} finish={av.finish} mood="idle" size={44} />
+                    <GeminiBot3D shape={av.shape} finish={normalizeBotFinish(av.finish)} mood="idle" size={40} />
                     <div style={{ minWidth: 0, flex: 1, textAlign: 'left' }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                         <strong style={{ fontSize: 13.5 }}>{b.name}</strong>
@@ -203,15 +205,15 @@ export const BotStudioView: React.FC<Props> = ({
                 shape={shapeInput}
                 finish={finishInput}
                 mood={previewMood}
-                size={196}
-                turntable
-                label="3D Bot aylantirish sahnasi"
+                size={136}
+                interactive
+                label="Bot appearance preview"
               />
-              <div style={{ textAlign: 'center', fontSize: 12, color: 'var(--text-muted)' }}>
-                3D modelni aylantirish uchun bosing va suring
+              <div style={{ fontSize: 11.5, color: 'var(--text-subtle)' }}>
+                Click bot to test spring bounce and expressions
               </div>
 
-              <div className="mood-strip" role="group" aria-label="3D kayfiyat ko‘rinishi">
+              <div className="mood-strip" role="group" aria-label="Bot mood preview">
                 {MOOD_LIST.map((m) => (
                   <button
                     key={m.id}
@@ -227,7 +229,7 @@ export const BotStudioView: React.FC<Props> = ({
 
             <div>
               <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 6 }}>
-                3D Shakl (12 ta)
+                Shape (12)
               </div>
               <div className="shape-grid">
                 {BOT_SHAPES.map((s) => (
@@ -246,7 +248,7 @@ export const BotStudioView: React.FC<Props> = ({
 
             <div>
               <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 6 }}>
-                Material va Prizma qoplamasi
+                Surface Palette
               </div>
               <div className="finish-row">
                 {BOT_FINISHES.map((f) => (
@@ -266,50 +268,52 @@ export const BotStudioView: React.FC<Props> = ({
 
             <div className="grid-2">
               <label style={{ display: 'grid', gap: 4 }}>
-                <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>Bot nomi</span>
+                <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>Bot Name</span>
                 <input
                   required
                   value={nameInput}
                   onChange={(e) => setNameInput(e.target.value)}
-                  placeholder="Masalan: Frontend Ustasi"
+                  placeholder="e.g. Frontend Architect"
                   className="studio-input"
                 />
               </label>
 
-              <label style={{ display: 'grid', gap: 4 }}>
-                <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>Rol / Mutaxassislik</span>
-                <select
+              <div style={{ display: 'grid', gap: 4 }}>
+                <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>Role / Specialty</span>
+                <StudioSelect
+                  ariaLabel="Role / Specialty"
                   value={roleInput}
-                  onChange={(e) => setRoleInput(e.target.value)}
-                  className="studio-input"
-                >
-                  <option value="coordinator">coordinator (Reja va muvofiqlashtirish)</option>
-                  <option value="builder">builder (Kodlash va patch)</option>
-                  <option value="reviewer">reviewer (Tekshiruv va sifat)</option>
-                  <option value="researcher">researcher (Tadqiqot va qidiruv)</option>
-                  <option value="release">release (Build va chiqarish)</option>
-                  <option value="specialist">specialist (Maxsus bot)</option>
-                </select>
-              </label>
+                  onChange={setRoleInput}
+                  options={[
+                    { value: 'coordinator', label: 'coordinator (Plan & orchestrate)' },
+                    { value: 'builder', label: 'builder (Code & patch)' },
+                    { value: 'reviewer', label: 'reviewer (Audit & quality)' },
+                    { value: 'researcher', label: 'researcher (Docs & web search)' },
+                    { value: 'release', label: 'release (Build & verification)' },
+                    { value: 'specialist', label: 'specialist (Custom bot)' },
+                  ]}
+                />
+              </div>
+            </div>
+
+            <div style={{ display: 'grid', gap: 4 }}>
+              <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>Model Policy</span>
+              <StudioSelect
+                ariaLabel="Model Policy"
+                value={policyInput}
+                onChange={setPolicyInput}
+                options={[
+                  { value: 'balanced', label: 'balanced' },
+                  { value: 'coding_strong', label: 'coding_strong' },
+                  { value: 'fast_low_cost', label: 'fast_low_cost' },
+                  { value: 'reasoning', label: 'reasoning' },
+                ]}
+              />
             </div>
 
             <label style={{ display: 'grid', gap: 4 }}>
-              <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>Model siyosati</span>
-              <select
-                value={policyInput}
-                onChange={(e) => setPolicyInput(e.target.value)}
-                className="studio-input"
-              >
-                <option value="balanced">balanced (Muvozanatli)</option>
-                <option value="coding_strong">coding_strong (Kuchli kodlash modeli)</option>
-                <option value="fast_low_cost">fast_low_cost (Tez va arzon)</option>
-                <option value="reasoning">reasoning (Chuqur tahlil)</option>
-              </select>
-            </label>
-
-            <label style={{ display: 'grid', gap: 4 }}>
               <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                System Prompt (har saqlash yangi versiya yaratadi)
+                System Prompt (versioned on save)
               </span>
               <textarea
                 rows={4}
@@ -334,7 +338,7 @@ export const BotStudioView: React.FC<Props> = ({
                     className="pill-btn"
                     onClick={() => onSelectForChat(focusedBot.id)}
                   >
-                    <MessageSquare size={14} /> Chatda ishlatish
+                    <MessageSquare size={14} /> Use in Chat
                   </button>
                 )}
                 {creating && (
@@ -343,7 +347,7 @@ export const BotStudioView: React.FC<Props> = ({
                     className="pill-btn"
                     onClick={() => setCreating(false)}
                   >
-                    <RotateCcw size={14} /> Bekor qilish
+                    <RotateCcw size={14} /> Cancel
                   </button>
                 )}
               </div>
@@ -353,7 +357,7 @@ export const BotStudioView: React.FC<Props> = ({
                 className="pill-btn primary"
                 disabled={saving || !nameInput.trim()}
               >
-                <Save size={14} /> {creating ? 'Botni yaratish' : 'Versiya va 3D ko‘rinishni saqlash'}
+                <Save size={14} /> {creating ? 'Create Bot' : 'Save Bot'}
               </button>
             </div>
           </form>

@@ -1,20 +1,25 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
   CalendarClock,
   ChevronDown,
   Code2,
   Cpu,
   FolderOpen,
   Gauge,
+  Image as ImageIcon,
+  Lock,
   MessageSquarePlus,
   PanelLeftClose,
   PanelLeftOpen,
   Paperclip,
+  Plus,
   Puzzle,
-  Send,
   Settings,
   SlidersHorizontal,
   Square,
+  X,
 } from 'lucide-react';
 import {
   detectRuntimeConnection,
@@ -39,6 +44,7 @@ import { LivePlanAndSubagents, type PlanStepItem, type SubagentLaneItem } from '
 import {
   GeminiBot3D,
   getDefaultAvatarForBot,
+  normalizeBotFinish,
   type BotAvatarConfig,
   type BotMood,
 } from './components/GeminiBot3D';
@@ -48,14 +54,25 @@ import { ModelsStudioView, type ModelPreference } from './components/ModelsStudi
 import { WorkspaceCodePanel, type ChangedFileEntry } from './components/WorkspaceCodePanel';
 import { ExtensionsView, SchedulesView } from './components/SecondaryViews';
 import { SettingsView } from './components/SettingsView';
+import { StudioSelect } from './components/StudioSelect';
+import { ProjectFolderModal } from './components/ProjectFolderModal';
+import { WindowTitleBar } from './components/WindowTitleBar';
 
 type ActiveView = 'chat' | 'bots' | 'models' | 'extensions' | 'schedules' | 'settings';
 
+interface DraftAttachment {
+  name: string;
+  size: number;
+  content: string;
+  kind: 'image' | 'file';
+  mime_type: string;
+}
+
 const STARTER_PROMPTS = [
-  'Loyiha arxitekturasini qisqa tushuntir',
-  'Oxirgi xatoni top va unit test yoz',
-  'Papka tuzilmasini ko‘rsat',
-  'Kodning kerakli qatorini o‘zgartir va tekshir',
+  'Explain project architecture',
+  'Find bugs and add unit tests',
+  'Inspect folder structure',
+  'Edit specific lines and verify',
 ];
 
 export function App() {
@@ -70,19 +87,23 @@ export function App() {
   const [models, setModels] = useState<ModelMetadata[]>([]);
   const [modelPrefs, setModelPrefs] = useState<Record<string, ModelPreference>>({});
   const [showModelPopover, setShowModelPopover] = useState(false);
+  const modelPopoverRef = useRef<HTMLDivElement | null>(null);
 
   const [bots, setBots] = useState<BotProfile[]>([]);
   const [avatarMap, setAvatarMap] = useState<Record<string, BotAvatarConfig>>({});
   const [googleAuthStatus, setGoogleAuthStatus] = useState<GoogleAuthStatus | null>(null);
   const [showGoogleAuthModal, setShowGoogleAuthModal] = useState(false);
+  const [sidebarAvatarFailed, setSidebarAvatarFailed] = useState(false);
 
   const [conversations, setConversations] = useState<any[]>([]);
   const [activeConvId, setActiveConvId] = useState<string>('conv_default');
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [draftByConv, setDraftByConv] = useState<Record<string, string>>({});
-  const [attachments, setAttachments] = useState<{ name: string; size: number; content: string }[]>([]);
+  const [attachments, setAttachments] = useState<DraftAttachment[]>([]);
 
   const [workspaceRoot, setWorkspaceRoot] = useState<string | null>(null);
+  const [recentWorkspaces, setRecentWorkspaces] = useState<{ id?: string; name?: string; root_path: string }[]>([]);
+  const [showProjectModal, setShowProjectModal] = useState(false);
   const [workspaceTree, setWorkspaceTree] = useState<FolderTreeNode | null>(null);
   const [codePanelOpen, setCodePanelOpen] = useState(false);
   const [activeCodeFile, setActiveCodeFile] = useState<string | null>(null);
@@ -90,8 +111,8 @@ export function App() {
   const [aiHighlightRange, setAiHighlightRange] = useState<{ start: number; end: number } | null>(null);
 
   const [selectedBotId, setSelectedBotId] = useState<string>('bot_koordinator');
-  const [selectedProviderId, setSelectedProviderId] = useState<string>('openrouter');
-  const [selectedModelId, setSelectedModelId] = useState<string>('google/gemini-2.5-flash');
+  const [selectedProviderId, setSelectedProviderId] = useState<string>('gemini_studio');
+  const [selectedModelId, setSelectedModelId] = useState<string>('gemini-4-ultra');
   const [executionMode, setExecutionMode] = useState<ExecutionMode>('execute');
   const [permissionProfile, setPermissionProfile] = useState<PermissionProfile>('ask_every_time');
 
@@ -111,11 +132,13 @@ export function App() {
   const [showContextModal, setShowContextModal] = useState(false);
   const [contextBreakdown, setContextBreakdown] = useState<ContextBreakdown | null>(null);
   const [isComposingIme, setIsComposingIme] = useState(false);
+  const [dragOverComposer, setDragOverComposer] = useState(false);
 
   const unsubSseRef = useRef<(() => void) | null>(null);
   const happyTimerRef = useRef<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const messagesScrollRef = useRef<HTMLDivElement | null>(null);
 
   const currentDraft = draftByConv[activeConvId] ?? '';
   const setCurrentDraft = (val: string) =>
@@ -146,27 +169,36 @@ export function App() {
   };
 
   const loadInitialData = async (api: RuntimeApiClient) => {
-    const [provRes, modRes, botRes, convRes, setRes, authRes] = await Promise.all([
+    const [provRes, modRes, botRes, convRes, setRes, authRes, wsRes] = await Promise.all([
       api.req<{ providers: ProviderConfig[] }>('/api/providers'),
       api.req<{ models: ModelMetadata[] }>('/api/models'),
       api.req<{ bots: BotProfile[] }>('/api/bots'),
       api.req<{ conversations: any[] }>('/api/conversations'),
       api.req<{ settings: Record<string, { value: string }> }>('/api/settings?scope=global'),
       api.req<{ auth: GoogleAuthStatus }>('/api/auth/google/status').catch(() => ({ auth: null })),
+      api.req<{ workspaces: { id?: string; name?: string; root_path: string }[] }>('/api/workspaces').catch(() => ({ workspaces: [] })),
     ]);
 
     setProviders(provRes.providers);
     setModels(modRes.models);
     setBots(botRes.bots);
     setConversations(convRes.conversations);
-    if (authRes?.auth) setGoogleAuthStatus(authRes.auth);
+    setRecentWorkspaces(wsRes.workspaces || []);
+    if (authRes?.auth) {
+      setGoogleAuthStatus(authRes.auth);
+      setSidebarAvatarFailed(false);
+    }
 
     const parsedAvatars: Record<string, BotAvatarConfig> = {};
     const parsedModelPrefs: Record<string, ModelPreference> = {};
     for (const [k, entry] of Object.entries(setRes.settings || {})) {
       if (k.startsWith('bot_avatar:') && entry?.value) {
         try {
-          parsedAvatars[k.slice('bot_avatar:'.length)] = JSON.parse(entry.value);
+          const raw = JSON.parse(entry.value);
+          parsedAvatars[k.slice('bot_avatar:'.length)] = {
+            shape: raw.shape,
+            finish: normalizeBotFinish(raw.finish),
+          };
         } catch {}
       } else if (k.startsWith('model_prefs:') && entry?.value) {
         try {
@@ -186,21 +218,46 @@ export function App() {
     setFontSize(fs);
     setReducedMotion(rm);
 
-    if (modRes.models.length > 0) {
-      setSelectedProviderId(modRes.models[0].provider_id);
-      setSelectedModelId(modRes.models[0].id);
+    const studioDefault =
+      modRes.models.find((m) => m.provider_id === 'gemini_studio' && m.id === 'gemini-4-ultra') ||
+      modRes.models.find((m) => m.provider_id === 'gemini_studio') ||
+      modRes.models[0];
+    if (studioDefault) {
+      setSelectedProviderId(studioDefault.provider_id);
+      setSelectedModelId(studioDefault.id);
     }
 
-    const hasAnyConfiguredKey = provRes.providers.some((p) => p.has_key);
     const isGoogleSignedIn = Boolean(authRes?.auth?.signed_in);
-    if (!hasAnyConfiguredKey && !isGoogleSignedIn && !localStorage.getItem('gemini_bots_onboarding_dismissed')) {
+    if (!isGoogleSignedIn && !localStorage.getItem('gemini_bots_onboarding_dismissed')) {
       setShowOnboarding(true);
     }
   };
 
   useEffect(() => {
+    setSidebarAvatarFailed(false);
+  }, [googleAuthStatus?.user?.picture]);
+
+  useEffect(() => {
+    if (!showModelPopover) return;
+    const onDown = (e: MouseEvent) => {
+      if (modelPopoverRef.current && !modelPopoverRef.current.contains(e.target as Node)) {
+        setShowModelPopover(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowModelPopover(false);
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [showModelPopover]);
+
+  useEffect(() => {
     document.documentElement.setAttribute('data-theme', 'dark');
-    bootStudio().catch((e) => setRunStatusText(`Runtime ulanish xatosi: ${e.message}`));
+    bootStudio().catch((e) => setRunStatusText(`Runtime connection error: ${e.message}`));
     return () => {
       unsubSseRef.current?.();
       if (happyTimerRef.current) window.clearTimeout(happyTimerRef.current);
@@ -223,6 +280,11 @@ export function App() {
     [models, selectedModelId, selectedProviderId],
   );
 
+  const gemini4Models = useMemo(
+    () => models.filter((m) => m.provider_id === 'gemini_studio'),
+    [models],
+  );
+
   const activeBot = useMemo(
     () => bots.find((b) => b.id === selectedBotId) || bots[0] || null,
     [bots, selectedBotId],
@@ -241,7 +303,7 @@ export function App() {
     if (pendingApproval) return 'waiting';
     if (activeRunId) {
       const last = runEvents[runEvents.length - 1];
-      if (last && (last.kind === 'tool_started' || last.kind === 'subagent_started')) {
+      if (last && (last.kind === 'tool_started' || last.kind === 'subagent_started' || last.kind === 'vision_analyzing')) {
         return 'working';
       }
       return 'thinking';
@@ -254,13 +316,15 @@ export function App() {
   useEffect(() => {
     if (!client) return;
     const convText = messages.map((m) => m.content).join('\n');
-    const attText = attachments.map((a) => a.content).join('\n');
+    const attText = attachments
+      .map((a) => (a.kind === 'image' ? `[Image: ${a.name}]` : a.content.slice(0, 6000)))
+      .join('\n');
     client
       .req<{ breakdown: ContextBreakdown }>('/api/context/breakdown', {
         method: 'POST',
         body: JSON.stringify({
           model_id: selectedModelId,
-          context_limit: activeModelMeta?.context_length ?? null,
+          context_limit: activeModelMeta?.context_length ?? 1048576,
           reserved_output_tokens: 8000,
           system_prompt: `${globalSystemPrompt}\n${workspaceSystemPrompt}`,
           conversation_text: convText,
@@ -273,6 +337,22 @@ export function App() {
       .then((r) => setContextBreakdown(r.breakdown))
       .catch(() => {});
   }, [client, messages, attachments, selectedModelId, activeModelMeta, globalSystemPrompt, workspaceSystemPrompt]);
+
+  const syncConvMeta = async (
+    api: RuntimeApiClient,
+    convId: string,
+    patch: { workspace_root?: string | null; provider_id?: string; model_id?: string; bot_id?: string },
+  ) => {
+    await api
+      .req(`/api/conversations/${convId}`, {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      })
+      .catch(() => {});
+    setConversations((prev) =>
+      prev.map((c) => (c.id === convId ? { ...c, ...patch } : c)),
+    );
+  };
 
   const handleAvatarChange = async (botId: string, next: BotAvatarConfig) => {
     setAvatarMap((prev) => ({ ...prev, [botId]: next }));
@@ -300,60 +380,98 @@ export function App() {
     });
   };
 
-  const handlePickWorkspace = async () => {
+  const applyWorkspacePath = async (chosenPath: string) => {
     if (!client) return;
-    let chosenPath: string | null = null;
-    if ((window as any).__TAURI_INTERNALS__) {
-      try {
-        const { open } = await import('@tauri-apps/plugin-dialog');
-        const dir = await open({ directory: true, multiple: false, title: 'Loyiha papkasini tanlang' });
-        if (typeof dir === 'string') chosenPath = dir;
-      } catch {}
-    }
-    if (!chosenPath) {
-      chosenPath = window.prompt(
-        'Loyiha papkasining to‘liq yo‘lini kiriting:',
-        workspaceRoot || 'C:\\Users\\user\\Desktop\\Gemini Bots',
-      );
-    }
-    if (!chosenPath) return;
-    const res = await client.req<{ root_path: string }>('/api/workspaces', {
+    const res = await client.req<{ root_path: string; name: string }>('/api/workspaces', {
       method: 'POST',
       body: JSON.stringify({ root_path: chosenPath }),
     });
     setWorkspaceRoot(res.root_path);
+    setRecentWorkspaces((prev) => [
+      { name: res.name, root_path: res.root_path },
+      ...prev.filter((w) => w.root_path !== res.root_path),
+    ]);
     const [wsSet] = await Promise.all([
       client.req<{ settings: Record<string, { value: string }> }>(
         `/api/settings?scope=${encodeURIComponent(`workspace:${res.root_path}`)}`,
       ),
       refreshWorkspaceTree(client, res.root_path),
+      syncConvMeta(client, activeConvId, { workspace_root: res.root_path }),
     ]);
     setWorkspaceSystemPrompt(wsSet.settings?.system_prompt?.value || '');
     setCodePanelOpen(true);
     setView('chat');
   };
 
-  const handleAttachFile = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    if (!files) return;
+  const handlePickWorkspace = () => {
+    if (!client) return;
+    setShowProjectModal(true);
+  };
+
+  const processAttachedFiles = (files: FileList | File[]) => {
     Array.from(files).forEach((f) => {
+      const isImage =
+        f.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp)$/i.test(f.name);
       const reader = new FileReader();
       reader.onload = () => {
         setAttachments((prev) => [
           ...prev,
-          { name: f.name, size: f.size, content: String(reader.result || '') },
+          {
+            name: f.name || `image-${Date.now()}.png`,
+            size: f.size,
+            kind: isImage ? 'image' : 'file',
+            mime_type: f.type || (isImage ? 'image/png' : 'text/plain'),
+            content: String(reader.result || ''),
+          },
         ]);
       };
-      reader.readAsText(f);
+      if (isImage) {
+        reader.readAsDataURL(f);
+      } else {
+        reader.readAsText(f);
+      }
     });
+  };
+
+  const handleAttachFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (e.target.files) processAttachedFiles(e.target.files);
     e.target.value = '';
   };
 
+  const handleComposerPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    const pastedImages: File[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (it.kind === 'file' && it.type.startsWith('image/')) {
+        const f = it.getAsFile();
+        if (f) pastedImages.push(f);
+      }
+    }
+    if (pastedImages.length > 0) {
+      e.preventDefault();
+      processAttachedFiles(pastedImages);
+    }
+  };
+
   const handleSend = async () => {
-    if (!client || !currentDraft.trim() || activeRunId) return;
-    const promptText = currentDraft.trim();
+    if (!client || (!currentDraft.trim() && attachments.length === 0) || activeRunId) return;
+    if (selectedProviderId === 'gemini_studio' && !googleAuthStatus?.signed_in) {
+      setRunStatusState('error');
+      setRunStatusText('Sign in with Google before running Gemini 4 models.');
+      setShowGoogleAuthModal(true);
+      return;
+    }
+    const promptText = currentDraft.trim() || 'Explain the attached image(s) and help me with them.';
     setCurrentDraft('');
-    const sentAtts = attachments.map((a) => ({ name: a.name, size: a.size, content: a.content }));
+    const sentAtts = attachments.map((a) => ({
+      name: a.name,
+      size: a.size,
+      kind: a.kind,
+      mime_type: a.mime_type,
+      content: a.content,
+    }));
     setAttachments([]);
 
     const streamMsgId = `a_stream_${Date.now()}`;
@@ -361,7 +479,13 @@ export function App() {
       id: `u_${Date.now()}`,
       role: 'user',
       content: promptText,
-      attachments: sentAtts.map((a) => ({ name: a.name, size: a.size })),
+      attachments: sentAtts.map((a) => ({
+        name: a.name,
+        size: a.size,
+        kind: a.kind,
+        mime_type: a.mime_type,
+        preview_url: a.kind === 'image' ? a.content : undefined,
+      })),
     };
     const placeholderAssistant: ChatMessage = {
       id: streamMsgId,
@@ -377,7 +501,7 @@ export function App() {
     setLiveSubagents([]);
     setPendingApproval(null);
     setRunStatusState('running');
-    setRunStatusText('So‘rov yuborilmoqda...');
+    setRunStatusText('Sending request...');
 
     const pref = modelPrefs[selectedModelId];
 
@@ -497,7 +621,7 @@ export function App() {
             ),
           );
           setRunStatusState('idle');
-          setRunStatusText('Vazifa yakunlandi');
+          setRunStatusText('Task completed');
           setActiveRunId(null);
           setJustFinishedHappy(true);
           if (happyTimerRef.current) window.clearTimeout(happyTimerRef.current);
@@ -515,7 +639,7 @@ export function App() {
     } catch (err: any) {
       setMessages((prev) => prev.map((m) => (m.id === streamMsgId ? { ...m, streaming: false } : m)));
       setRunStatusState('error');
-      setRunStatusText(`Xato: ${err.message}`);
+      setRunStatusText(`Error: ${err.message}`);
       setActiveRunId(null);
     }
   };
@@ -526,7 +650,7 @@ export function App() {
     setActiveRunId(null);
     setPendingApproval(null);
     setRunStatusState('idle');
-    setRunStatusText('Bekor qilindi');
+    setRunStatusText('Canceled');
   };
 
   const handleApprovalDecision = async (approve: boolean) => {
@@ -534,7 +658,7 @@ export function App() {
     const current = pendingApproval;
     setPendingApproval(null);
     setRunStatusState('running');
-    setRunStatusText(approve ? 'Tasdiqlandi — bajarilmoqda...' : 'Rad etildi — agent xabardor qilindi...');
+    setRunStatusText(approve ? 'Approved — executing...' : 'Rejected — notified agent...');
     try {
       const res = await client.req<{ resumed_loop?: boolean; execution_output?: string }>(`/api/approvals/${current.id}`, {
         method: 'POST',
@@ -553,8 +677,8 @@ export function App() {
             id: `appr_${Date.now()}`,
             role: 'assistant',
             content: approve
-              ? `Tasdiqlandi va bajarildi:\n\`\`\`\n${res.execution_output || 'Bajarildi'}\n\`\`\``
-              : 'Foydalanuvchi tomonidan rad etildi. Diskdagi fayl o‘zgartirilmadi.',
+              ? `Approved and executed:\n\`\`\`\n${res.execution_output || 'Completed'}\n\`\`\``
+              : 'Rejected by user. No files were modified on disk.',
           },
         ]);
       }
@@ -568,36 +692,78 @@ export function App() {
     if (!client) return;
     const conv = await client.req<{ id: string }>('/api/conversations', {
       method: 'POST',
-      body: JSON.stringify({ title: 'Yangi suhbat', bot_id: selectedBotId }),
+      body: JSON.stringify({
+        title: 'New Chat',
+        bot_id: selectedBotId,
+        workspace_root: null,
+        provider_id: selectedProviderId,
+        model_id: selectedModelId,
+      }),
     });
     setActiveConvId(conv.id);
+    setConversations((prev) => [
+      {
+        id: conv.id,
+        title: 'New Chat',
+        bot_id: selectedBotId,
+        workspace_root: null,
+        provider_id: selectedProviderId,
+        model_id: selectedModelId,
+      },
+      ...prev,
+    ]);
     setMessages([]);
+    setAttachments([]);
+    setWorkspaceRoot(null);
+    setWorkspaceTree(null);
+    setWorkspaceSystemPrompt('');
+    setCodePanelOpen(false);
     setRunEvents([]);
     setLivePlanSteps([]);
     setLiveSubagents([]);
     setChangedFiles({});
     setRunStatusText('');
+    setRunStatusState('idle');
     setView('chat');
   };
 
   const isHomeEmpty = view === 'chat' && messages.length === 0 && !pendingApproval;
   const changedCount = Object.keys(changedFiles).length;
+  const isSignedIn = Boolean(googleAuthStatus?.signed_in);
 
   return (
-    <div className="studio-shell">
-      <aside className={`sidebar ${sidebarOpen ? '' : 'collapsed'}`} aria-label="Asosiy navigatsiya">
+    <div className="studio-root">
+      <WindowTitleBar
+        subtitle={
+          view === 'chat'
+            ? workspaceRoot
+              ? workspaceRoot.split(/[/\\]/).pop()
+              : undefined
+            : view === 'bots'
+              ? 'Bot Studio'
+              : view === 'models'
+                ? 'Models'
+                : view === 'extensions'
+                  ? 'Skills & MCP'
+                  : view === 'schedules'
+                    ? 'Schedules'
+                    : 'Settings'
+        }
+      />
+      <div className="studio-shell">
+      <aside className={`sidebar ${sidebarOpen ? '' : 'collapsed'}`} aria-label="Main Navigation">
         <div className="brand-row">
           {sidebarOpen && (
             <div className="brand-id">
               <img src="/brand/gemini-bots-logo.png" alt="Gemini Bots" className="brand-logo" />
-              <span className="gemini-gradient-text">Gemini Bots</span>
+              <span>Gemini Bots</span>
             </div>
           )}
           <button
             type="button"
             className="pill-btn"
             style={{ padding: '0 8px' }}
-            aria-label="Yon panelni yig'ish"
+            aria-label="Toggle sidebar"
             onClick={() => setSidebarOpen(!sidebarOpen)}
           >
             {sidebarOpen ? <PanelLeftClose size={16} /> : <PanelLeftOpen size={16} />}
@@ -606,10 +772,24 @@ export function App() {
 
         <button type="button" className={`nav-btn ${view === 'chat' ? 'active' : ''}`} onClick={handleNewChat}>
           <MessageSquarePlus size={16} />
-          {sidebarOpen && <span>Yangi suhbat</span>}
+          {sidebarOpen && <span>New Chat</span>}
         </button>
 
-        {sidebarOpen && <div className="sidebar-section-label">Botlarim (3D)</div>}
+        {sidebarOpen && (
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingRight: 4 }}>
+            <div className="sidebar-section-label">My Bots</div>
+            <button
+              type="button"
+              className="pill-btn"
+              style={{ minHeight: 22, padding: '0 6px', fontSize: 11, border: 'none', background: 'transparent' }}
+              title="Open Bot Studio"
+              aria-label="Open Bot Studio"
+              onClick={() => setView('bots')}
+            >
+              <Plus size={13} />
+            </button>
+          </div>
+        )}
         <div className="bot-roster">
           {bots.slice(0, 6).map((b) => {
             const av = avatarMap[b.id] || getDefaultAvatarForBot(b.id, b.role);
@@ -627,9 +807,9 @@ export function App() {
               >
                 <GeminiBot3D
                   shape={av.shape}
-                  finish={av.finish}
+                  finish={normalizeBotFinish(av.finish)}
                   mood={b.id === selectedBotId ? activeBotMood : 'idle'}
-                  size={28}
+                  size={26}
                 />
                 {sidebarOpen && (
                   <>
@@ -646,24 +826,24 @@ export function App() {
 
         <button type="button" className={`nav-btn ${view === 'bots' ? 'active' : ''}`} onClick={() => setView('bots')}>
           <SlidersHorizontal size={16} />
-          {sidebarOpen && <span>Bot Studiyasi</span>}
+          {sidebarOpen && <span>Bot Studio</span>}
         </button>
         <button type="button" className={`nav-btn ${view === 'models' ? 'active' : ''}`} onClick={() => setView('models')}>
           <Cpu size={16} />
-          {sidebarOpen && <span>Modellar</span>}
+          {sidebarOpen && <span>Models</span>}
         </button>
         <button type="button" className={`nav-btn ${view === 'extensions' ? 'active' : ''}`} onClick={() => setView('extensions')}>
           <Puzzle size={16} />
-          {sidebarOpen && <span>Skills / MCP</span>}
+          {sidebarOpen && <span>Skills &amp; MCP</span>}
         </button>
         <button type="button" className={`nav-btn ${view === 'schedules' ? 'active' : ''}`} onClick={() => setView('schedules')}>
           <CalendarClock size={16} />
-          {sidebarOpen && <span>Jadval</span>}
+          {sidebarOpen && <span>Schedules</span>}
         </button>
 
         {sidebarOpen && conversations.length > 0 && (
           <div style={{ flex: 1, minHeight: 60, overflowY: 'auto', marginTop: 4, borderTop: '1px solid var(--border)', paddingTop: 6 }}>
-            <div style={{ fontSize: 11, color: 'var(--text-subtle)', padding: '0 8px 4px' }}>So&apos;nggi suhbatlar</div>
+            <div style={{ fontSize: 11, color: 'var(--text-subtle)', padding: '0 8px 4px' }}>Recent Chats</div>
             {conversations.slice(0, 12).map((c) => (
               <button
                 key={c.id}
@@ -672,9 +852,22 @@ export function App() {
                 onClick={async () => {
                   setActiveConvId(c.id);
                   setView('chat');
+                  setRunEvents([]);
+                  setRunStatusText('');
+                  setRunStatusState('idle');
+                  const nextWs = c.workspace_root || null;
+                  setWorkspaceRoot(nextWs);
+                  setWorkspaceTree(null);
+                  setChangedFiles({});
+                  if (c.provider_id) setSelectedProviderId(c.provider_id);
+                  if (c.model_id) setSelectedModelId(c.model_id);
+                  if (c.bot_id) setSelectedBotId(c.bot_id);
                   if (client) {
                     const r = await client.req<{ messages: ChatMessage[] }>(`/api/conversations/${c.id}/messages`);
                     setMessages(r.messages);
+                    if (nextWs) {
+                      await refreshWorkspaceTree(client, nextWs);
+                    }
                   }
                 }}
               >
@@ -690,14 +883,16 @@ export function App() {
             className="account-dock"
             data-testid="google-auth-btn"
             onClick={() => setShowGoogleAuthModal(true)}
-            title="Google bilan kirish"
+            title="Sign in with Google"
           >
             {googleAuthStatus?.signed_in && googleAuthStatus.user ? (
-              googleAuthStatus.user.picture ? (
+              googleAuthStatus.user.picture && !sidebarAvatarFailed ? (
                 <img
                   src={googleAuthStatus.user.picture}
                   alt={googleAuthStatus.user.name}
-                  style={{ width: 28, height: 28, borderRadius: '50%' }}
+                  referrerPolicy="no-referrer"
+                  onError={() => setSidebarAvatarFailed(true)}
+                  style={{ width: 26, height: 26, borderRadius: '50%', objectFit: 'cover', flexShrink: 0 }}
                 />
               ) : (
                 <span className="avatar-fallback">
@@ -712,12 +907,12 @@ export function App() {
                 <div style={{ fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                   {googleAuthStatus?.signed_in && googleAuthStatus.user
                     ? googleAuthStatus.user.name
-                    : 'Google bilan kirish'}
+                    : 'Sign in with Google'}
                 </div>
                 <div style={{ fontSize: 11, color: 'var(--text-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                   {googleAuthStatus?.signed_in && googleAuthStatus.user
                     ? googleAuthStatus.user.email
-                    : 'Bir bosishda ulanish'}
+                    : 'One-click desktop sign-in'}
                 </div>
               </div>
             )}
@@ -730,211 +925,313 @@ export function App() {
             onClick={() => setView('settings')}
           >
             <Settings size={16} />
-            {sidebarOpen && <span>Sozlamalar</span>}
+            {sidebarOpen && <span>Settings</span>}
           </button>
         </div>
       </aside>
 
       <main className="main-area">
-        <header className="topbar">
-          <div className="topbar-group" style={{ position: 'relative' }}>
-            <button type="button" className="pill-btn" data-testid="pick-workspace-btn" onClick={handlePickWorkspace}>
-              <FolderOpen size={14} />
-              <span>{workspaceRoot ? workspaceRoot.split(/[/\\]/).pop() : 'Loyiha tanlash'}</span>
-            </button>
+        {view === 'chat' && (
+          <>
+            <header className="topbar" data-testid="chat-topbar">
+              <div className="topbar-group" style={{ position: 'relative' }}>
+                <button type="button" className="pill-btn" data-testid="pick-workspace-btn" onClick={handlePickWorkspace}>
+                  <FolderOpen size={14} />
+                  <span>{workspaceRoot ? workspaceRoot.split(/[/\\]/).pop() : 'Select Project'}</span>
+                </button>
 
-            <button
-              type="button"
-              className={`pill-btn ${codePanelOpen ? 'primary' : ''}`}
-              data-testid="toggle-code-panel-btn"
-              onClick={async () => {
-                setView('chat');
-                const next = !codePanelOpen;
-                setCodePanelOpen(next);
-                if (next && client && workspaceRoot) {
-                  await refreshWorkspaceTree(client, workspaceRoot);
-                }
-              }}
-            >
-              <Code2 size={14} />
-              <span>Kod / Fayllar</span>
-              {changedCount > 0 && (
-                <span className="badge ok" style={{ marginLeft: 2 }}>
-                  {changedCount}
-                </span>
-              )}
-            </button>
+                <button
+                  type="button"
+                  className={`pill-btn ${codePanelOpen ? 'primary' : ''}`}
+                  data-testid="toggle-code-panel-btn"
+                  onClick={async () => {
+                    setView('chat');
+                    const next = !codePanelOpen;
+                    setCodePanelOpen(next);
+                    if (next && client && workspaceRoot) {
+                      await refreshWorkspaceTree(client, workspaceRoot);
+                    }
+                  }}
+                >
+                  <Code2 size={14} />
+                  <span>Code / Files</span>
+                  {changedCount > 0 && (
+                    <span className="badge ok" style={{ marginLeft: 2 }}>
+                      {changedCount}
+                    </span>
+                  )}
+                </button>
 
-            <div style={{ position: 'relative' }}>
-              <button
-                type="button"
-                className="pill-btn"
-                data-testid="topbar-model-btn"
-                onClick={() => setShowModelPopover(!showModelPopover)}
-              >
-                <Cpu size={14} />
-                <span>{selectedModelId}</span>
-                <ChevronDown size={12} />
-              </button>
-
-              {showModelPopover && (
-                <div className="model-popover" data-testid="model-quick-popover">
-                  <div style={{ fontSize: 11.5, color: 'var(--text-muted)', padding: '2px 4px' }}>
-                    Tezkor model tanlash
-                  </div>
-                  {models.slice(0, 12).map((m) => {
-                    const isSel = m.id === selectedModelId && m.provider_id === selectedProviderId;
-                    return (
-                      <button
-                        key={`${m.provider_id}:${m.id}`}
-                        type="button"
-                        className={`nav-btn ${isSel ? 'active' : ''}`}
-                        style={{ minHeight: 32, padding: '5px 8px', fontSize: 12.5 }}
-                        onClick={() => {
-                          setSelectedProviderId(m.provider_id);
-                          setSelectedModelId(m.id);
-                          setShowModelPopover(false);
-                        }}
-                      >
-                        <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                          {m.name}
-                        </span>
-                        <span className="badge">{m.provider_id}</span>
-                      </button>
-                    );
-                  })}
+                <div ref={modelPopoverRef} style={{ position: 'relative' }}>
                   <button
                     type="button"
-                    className="pill-btn primary"
-                    style={{ justifyContent: 'center', marginTop: 4 }}
-                    onClick={() => {
-                      setShowModelPopover(false);
-                      setView('models');
-                    }}
+                    className="pill-btn"
+                    data-testid="topbar-model-btn"
+                    onClick={() => setShowModelPopover(!showModelPopover)}
                   >
-                    Modellar va parametrlarni sozlash...
+                    <Cpu size={14} />
+                    <span>{activeModelMeta?.name || selectedModelId}</span>
+                    <ChevronDown size={12} />
                   </button>
-                </div>
-              )}
-            </div>
-          </div>
 
-          <div className="topbar-group">
-            <button
-              type="button"
-              className="pill-btn num-tabular"
-              data-testid="context-meter-btn"
-              onClick={() => setShowContextModal(true)}
-            >
-              <Gauge size={14} />
-              <span>
-                {contextBreakdown?.context_limit
-                  ? `${contextBreakdown.usage_percent}% kontekst`
-                  : `${contextBreakdown?.next_request_total || 0} tok (Taxminiy)`}
-              </span>
-            </button>
-          </div>
-        </header>
-
-        {view === 'chat' && (
-          <div className="workspace-split">
-            <div className="chat-column">
-              <div className={`chat-stage ${isHomeEmpty ? 'empty-stage' : ''}`}>
-                <div className="reading-column">
-                  {isHomeEmpty ? (
-                    <div className="hero-bot-stage">
-                      <div className="hero-bot-backdrop">
-                        <GeminiBot3D
-                          shape={activeBotAvatar.shape}
-                          finish={activeBotAvatar.finish}
-                          mood={activeBotMood}
-                          size={136}
-                          interactive
-                          label={`${activeBot?.name || 'Koordinator'} 3D`}
-                        />
+                  {showModelPopover && (
+                    <div className="model-popover" data-testid="model-quick-popover">
+                      <div style={{ fontSize: 11.5, color: 'var(--text-muted)', padding: '2px 6px' }}>
+                        Gemini 4 Models
                       </div>
-                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, marginTop: 4 }}>
-                        <span className="badge blue">
-                          {activeBot?.name || 'Koordinator'} &middot; {activeBot?.role || 'coordinator'}
-                        </span>
-                        <button
-                          type="button"
-                          className="pill-btn"
-                          style={{ minHeight: 24, padding: '0 9px', fontSize: 11.5 }}
-                          onClick={() => setView('bots')}
-                        >
-                          3D Studiya
-                        </button>
-                      </div>
-                      <h1 className="gemini-gradient-text">Salom, nima quramiz?</h1>
-                      <p>Oddiy savol bering yoki loyiha papkasini tanlab agentli vazifa yuklang.</p>
-                    </div>
-                  ) : (
-                    <div className="messages-scroll">
-                      {messages.map((m) =>
-                        m.role === 'user' ? (
-                          <div key={m.id} className="msg-user">
-                            <div>{m.content}</div>
-                            {m.attachments && m.attachments.length > 0 && (
-                              <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 6 }}>
-                                Biriktirilgan: {m.attachments.map((a) => `${a.name} (${Math.ceil(a.size / 1024)} KB)`).join(', ')}
-                              </div>
-                            )}
-                          </div>
-                        ) : (
-                          <div key={m.id} className="msg-assistant">
-                            {m.reasoning_summary && (
-                              <ThinkingDrawer reasoning={m.reasoning_summary} isStreaming={Boolean(m.streaming)} />
-                            )}
-                            {m.content && (
-                              <div
-                                className="reading-prose"
-                                dangerouslySetInnerHTML={{ __html: renderSafeMarkdown(m.content, Boolean(m.streaming)) }}
-                              />
-                            )}
-                            {m.folder_tree && (
-                              <FolderTreeViewer
-                                tree={m.folder_tree}
-                                onOpenFile={(rel) => {
-                                  setActiveCodeFile(rel);
-                                  setCodePanelOpen(true);
-                                }}
-                              />
-                            )}
-                          </div>
-                        ),
-                      )}
-
-                      <LivePlanAndSubagents planSteps={livePlanSteps} subagents={liveSubagents} />
-
-                      {pendingApproval && (
-                        <ApprovalCard approval={pendingApproval} onDecide={handleApprovalDecision} />
-                      )}
-
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                        {(runStatusState !== 'idle' || runStatusText) && (
-                          <GeminiBot3D
-                            shape={activeBotAvatar.shape}
-                            finish={activeBotAvatar.finish}
-                            mood={activeBotMood}
-                            size={36}
-                          />
-                        )}
-                        <div style={{ flex: 1 }}>
-                          <ActivityVisualizer state={runStatusState} statusText={runStatusText} recentEvents={runEvents} />
-                        </div>
-                      </div>
-                      <div ref={messagesEndRef} />
+                      {gemini4Models.map((m) => {
+                        const isSel = m.id === selectedModelId && m.provider_id === selectedProviderId;
+                        return (
+                          <button
+                            key={`${m.provider_id}:${m.id}`}
+                            type="button"
+                            className={`nav-btn ${isSel ? 'active' : ''}`}
+                            style={{ minHeight: 32, padding: '5px 8px', fontSize: 12.5 }}
+                            onClick={() => {
+                              setSelectedProviderId(m.provider_id);
+                              setSelectedModelId(m.id);
+                              setShowModelPopover(false);
+                              if (client) {
+                                syncConvMeta(client, activeConvId, {
+                                  provider_id: m.provider_id,
+                                  model_id: m.id,
+                                });
+                              }
+                            }}
+                          >
+                            <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              {m.name}
+                            </span>
+                            <span className="badge">Gemini 4</span>
+                          </button>
+                        );
+                      })}
+                      <button
+                        type="button"
+                        className="pill-btn"
+                        style={{ justifyContent: 'center', marginTop: 4 }}
+                        onClick={() => {
+                          setShowModelPopover(false);
+                          setView('models');
+                        }}
+                      >
+                        Configure models...
+                      </button>
                     </div>
                   )}
+                </div>
+              </div>
 
-                  <div className="composer-rainbow-wrap" data-active={activeRunId !== null ? 'true' : 'false'}>
-                    <div className="composer-card">
+              <div className="topbar-group">
+                <button
+                  type="button"
+                  className="pill-btn num-tabular"
+                  data-testid="context-meter-btn"
+                  onClick={() => setShowContextModal(true)}
+                >
+                  <Gauge size={14} />
+                  <span>
+                    {contextBreakdown?.context_limit
+                      ? `${contextBreakdown.usage_percent}% context`
+                      : `${contextBreakdown?.next_request_total || 0} tok (Est.)`}
+                  </span>
+                </button>
+              </div>
+            </header>
+
+            <div className="workspace-split">
+              <div className="chat-column">
+                <div className={`chat-stage ${isHomeEmpty ? 'empty-stage' : ''}`}>
+                  <div className="reading-column">
+                    {isHomeEmpty ? (
+                      <div className="hero-bot-stage">
+                        <div className="hero-bot-backdrop">
+                          <GeminiBot3D
+                            shape={activeBotAvatar.shape}
+                            finish={normalizeBotFinish(activeBotAvatar.finish)}
+                            mood={activeBotMood}
+                            size={128}
+                            interactive
+                            label={`${activeBot?.name || 'Gemini'}`}
+                          />
+                        </div>
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, marginTop: 6 }}>
+                          <span className="badge">{activeBot?.name || 'Gemini'}</span>
+                          <button
+                            type="button"
+                            className="pill-btn"
+                            style={{ minHeight: 24, padding: '0 9px', fontSize: 11.5 }}
+                            onClick={() => setView('bots')}
+                          >
+                            Customize
+                          </button>
+                        </div>
+                        <h1>What are we building?</h1>
+                        <p>Ask anything or open a project folder to run an autonomous coding agent.</p>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="messages-scroll" ref={messagesScrollRef}>
+                          {messages.map((m) =>
+                            m.role === 'user' ? (
+                              <div key={m.id} className="msg-user">
+                                <div>{m.content}</div>
+                                {m.attachments && m.attachments.length > 0 && (
+                                  <>
+                                    <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 6 }}>
+                                      Attached: {m.attachments.map((a) => `${a.name} (${Math.max(1, Math.ceil(a.size / 1024))} KB)`).join(', ')}
+                                    </div>
+                                    {m.attachments.some((a) => a.preview_url) && (
+                                      <div className="msg-image-grid">
+                                        {m.attachments.map(
+                                          (a, idx) =>
+                                            a.preview_url && (
+                                              <img
+                                                key={idx}
+                                                src={a.preview_url}
+                                                alt={a.name}
+                                                className="msg-image-preview"
+                                              />
+                                            ),
+                                        )}
+                                      </div>
+                                    )}
+                                  </>
+                                )}
+                              </div>
+                            ) : (
+                              <div key={m.id} className="msg-assistant">
+                                {m.reasoning_summary && (
+                                  <ThinkingDrawer reasoning={m.reasoning_summary} isStreaming={Boolean(m.streaming)} />
+                                )}
+                                {m.content && (
+                                  <div
+                                    className="reading-prose"
+                                    dangerouslySetInnerHTML={{ __html: renderSafeMarkdown(m.content, Boolean(m.streaming)) }}
+                                  />
+                                )}
+                                {m.folder_tree && (
+                                  <FolderTreeViewer
+                                    tree={m.folder_tree}
+                                    onOpenFile={(rel) => {
+                                      setActiveCodeFile(rel);
+                                      setCodePanelOpen(true);
+                                    }}
+                                  />
+                                )}
+                              </div>
+                            ),
+                          )}
+
+                          <LivePlanAndSubagents planSteps={livePlanSteps} subagents={liveSubagents} />
+
+                          {pendingApproval && (
+                            <ApprovalCard approval={pendingApproval} onDecide={handleApprovalDecision} />
+                          )}
+
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                            {(runStatusState !== 'idle' || runStatusText) && (
+                              <GeminiBot3D
+                                shape={activeBotAvatar.shape}
+                                finish={normalizeBotFinish(activeBotAvatar.finish)}
+                                mood={activeBotMood}
+                                size={36}
+                              />
+                            )}
+                            <div style={{ flex: 1 }}>
+                              <ActivityVisualizer state={runStatusState} statusText={runStatusText} recentEvents={runEvents} />
+                            </div>
+                          </div>
+                          <div ref={messagesEndRef} />
+                        </div>
+
+                        <div className="chat-scroll-controls" aria-label="Scroll controls">
+                          <button
+                            type="button"
+                            className="scroll-jump-btn"
+                            data-testid="scroll-top-btn"
+                            title="Scroll to top"
+                            aria-label="Scroll to top"
+                            onClick={() =>
+                              messagesScrollRef.current?.scrollTo({
+                                top: 0,
+                                behavior: reducedMotion ? 'auto' : 'smooth',
+                              })
+                            }
+                          >
+                            <ArrowUp size={15} />
+                          </button>
+                          <button
+                            type="button"
+                            className="scroll-jump-btn"
+                            data-testid="scroll-bottom-btn"
+                            title="Scroll to bottom"
+                            aria-label="Scroll to bottom"
+                            onClick={() =>
+                              messagesScrollRef.current?.scrollTo({
+                                top: messagesScrollRef.current.scrollHeight,
+                                behavior: reducedMotion ? 'auto' : 'smooth',
+                              })
+                            }
+                          >
+                            <ArrowDown size={15} />
+                          </button>
+                        </div>
+                      </>
+                    )}
+
+                    <div
+                      className={`composer-shell ${dragOverComposer ? 'drag-active' : ''}`}
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        setDragOverComposer(true);
+                      }}
+                      onDragLeave={() => setDragOverComposer(false)}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        setDragOverComposer(false);
+                        if (e.dataTransfer?.files?.length) {
+                          processAttachedFiles(e.dataTransfer.files);
+                        }
+                      }}
+                    >
+                      {!isSignedIn && selectedProviderId === 'gemini_studio' && (
+                        <div className="auth-gate-bar" data-testid="auth-required-banner">
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                            <Lock size={13} />
+                            <span>Sign in with Google to run Gemini 4 AI models.</span>
+                          </span>
+                          <button
+                            type="button"
+                            className="pill-btn primary"
+                            style={{ minHeight: 26, fontSize: 11.5, padding: '0 10px' }}
+                            onClick={() => setShowGoogleAuthModal(true)}
+                          >
+                            Sign in
+                          </button>
+                        </div>
+                      )}
+
                       {attachments.length > 0 && (
                         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
                           {attachments.map((a, idx) => (
-                            <span key={idx} className="badge blue">
-                              {a.name} ({Math.max(1, Math.ceil(a.size / 1024))} KB)
+                            <span key={idx} className="attachment-pill">
+                              {a.kind === 'image' ? (
+                                <img src={a.content} alt={a.name} className="attachment-thumb" />
+                              ) : (
+                                <ImageIcon size={12} style={{ color: 'var(--text-muted)', display: 'none' }} />
+                              )}
+                              <span>
+                                {a.name} ({Math.max(1, Math.ceil(a.size / 1024))} KB)
+                              </span>
+                              <button
+                                type="button"
+                                className="attachment-remove-btn"
+                                aria-label={`Remove ${a.name}`}
+                                onClick={() => setAttachments((prev) => prev.filter((_, i) => i !== idx))}
+                              >
+                                <X size={12} />
+                              </button>
                             </span>
                           ))}
                         </div>
@@ -943,9 +1240,10 @@ export function App() {
                       <textarea
                         data-testid="composer-input"
                         className="composer-textarea"
-                        placeholder="Vazifa yoki savolingizni yozing... (Enter — yuborish, Shift+Enter — yangi qator)"
+                        placeholder="Ask anything, paste/drop an image, or describe a coding task... (Enter to send, Shift+Enter for newline)"
                         value={currentDraft}
                         onChange={(e) => setCurrentDraft(e.target.value)}
+                        onPaste={handleComposerPaste}
                         onCompositionStart={() => setIsComposingIme(true)}
                         onCompositionEnd={() => setIsComposingIme(false)}
                         onKeyDown={(e) => {
@@ -962,116 +1260,124 @@ export function App() {
                             ref={fileInputRef}
                             type="file"
                             multiple
+                            accept="image/*,.txt,.md,.json,.ts,.tsx,.js,.jsx,.py,.rs,.html,.css,.scss,.yml,.yaml,.toml,.xml,.csv,.sql,.sh,.ps1,.log,.env,.c,.cpp,.h,.go,.java"
                             style={{ display: 'none' }}
                             onChange={handleAttachFile}
                           />
                           <button
                             type="button"
                             className="pill-btn"
-                            style={{ minHeight: 30, fontSize: 12 }}
-                            aria-label="Fayl biriktirish"
+                            style={{ minHeight: 29, fontSize: 12 }}
+                            aria-label="Attach files or images"
+                            data-testid="attach-file-btn"
                             onClick={() => fileInputRef.current?.click()}
                           >
-                            <Paperclip size={13} /> Fayl
+                            <Paperclip size={13} /> Attach
                           </button>
 
-                          <select
-                            className="compact-select"
-                            aria-label="Bot tanlash"
-                            value={selectedBotId}
-                            onChange={(e) => setSelectedBotId(e.target.value)}
-                          >
-                            {bots.map((b) => (
-                              <option key={b.id} value={b.id}>
-                                {b.name}
-                              </option>
-                            ))}
-                          </select>
+                          {bots.length > 1 && (
+                            <StudioSelect
+                              compact
+                              placement="up"
+                              ariaLabel="Select Bot"
+                              value={selectedBotId}
+                              onChange={setSelectedBotId}
+                              options={bots.map((b) => ({ value: b.id, label: b.name }))}
+                            />
+                          )}
 
-                          <select
-                            className="compact-select"
-                            aria-label="Bajarish usuli"
+                          <StudioSelect
+                            compact
+                            placement="up"
+                            ariaLabel="Execution Mode"
+                            testId="execution-mode-select"
                             value={executionMode}
-                            onChange={(e) => setExecutionMode(e.target.value as ExecutionMode)}
-                          >
-                            <option value="execute">Bajarish</option>
-                            <option value="plan_only">Plan only</option>
-                          </select>
+                            onChange={(val) => setExecutionMode(val as ExecutionMode)}
+                            options={[
+                              { value: 'execute', label: 'Execute' },
+                              { value: 'plan_only', label: 'Plan Only' },
+                            ]}
+                          />
 
-                          <select
-                            className="compact-select"
-                            aria-label="Ruxsat profili"
+                          <StudioSelect
+                            compact
+                            placement="up"
+                            ariaLabel="Permission Profile"
+                            testId="permission-profile-select"
                             value={permissionProfile}
-                            onChange={(e) => setPermissionProfile(e.target.value as PermissionProfile)}
-                          >
-                            <option value="ask_every_time">Ask every time</option>
-                            <option value="auto_approve">Auto approve</option>
-                            <option value="full_access">Full access</option>
-                          </select>
+                            onChange={(val) => setPermissionProfile(val as PermissionProfile)}
+                            options={[
+                              { value: 'ask_every_time', label: 'Ask Every Time' },
+                              { value: 'auto_approve', label: 'Auto Approve' },
+                              { value: 'full_access', label: 'Full Access' },
+                            ]}
+                          />
                         </div>
 
                         <div>
                           {activeRunId ? (
                             <button type="button" className="pill-btn" data-testid="stop-run-btn" onClick={handleStop}>
-                              <Square size={13} /> To&apos;xtatish
+                              <Square size={12} /> Stop
                             </button>
                           ) : (
                             <button
                               type="button"
-                              className="pill-btn primary"
+                              className="send-circle-btn"
                               data-testid="send-prompt-btn"
-                              disabled={!currentDraft.trim()}
+                              aria-label="Send"
+                              title="Send"
+                              disabled={!currentDraft.trim() && attachments.length === 0}
                               onClick={handleSend}
                             >
-                              <Send size={13} /> Yuborish
+                              <ArrowUp size={16} strokeWidth={2.2} />
                             </button>
                           )}
                         </div>
                       </div>
                     </div>
-                  </div>
 
-                  {isHomeEmpty && (
-                    <div className="starter-chips">
-                      {STARTER_PROMPTS.map((sample) => (
-                        <button
-                          key={sample}
-                          type="button"
-                          className="starter-chip"
-                          onClick={() => setCurrentDraft(sample)}
-                        >
-                          {sample}
-                        </button>
-                      ))}
-                    </div>
-                  )}
+                    {isHomeEmpty && (
+                      <div className="starter-chips">
+                        {STARTER_PROMPTS.map((sample) => (
+                          <button
+                            key={sample}
+                            type="button"
+                            className="starter-chip"
+                            onClick={() => setCurrentDraft(sample)}
+                          >
+                            {sample}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
-            </div>
 
-            {codePanelOpen && client && (
-              <WorkspaceCodePanel
-                client={client}
-                workspaceRoot={workspaceRoot}
-                tree={workspaceTree}
-                activeFilePath={activeCodeFile}
-                changedFiles={changedFiles}
-                highlightRange={aiHighlightRange}
-                onSelectFile={(p) => {
-                  setActiveCodeFile(p);
-                  setAiHighlightRange(null);
-                }}
-                onRefreshTree={async () => {
-                  if (workspaceRoot) await refreshWorkspaceTree(client, workspaceRoot);
-                }}
-                onSendSnippetToChat={(snippetPrompt) => {
-                  setCurrentDraft(snippetPrompt);
-                }}
-                onPickWorkspace={handlePickWorkspace}
-                onClose={() => setCodePanelOpen(false)}
-              />
-            )}
-          </div>
+              {codePanelOpen && client && (
+                <WorkspaceCodePanel
+                  client={client}
+                  workspaceRoot={workspaceRoot}
+                  tree={workspaceTree}
+                  activeFilePath={activeCodeFile}
+                  changedFiles={changedFiles}
+                  highlightRange={aiHighlightRange}
+                  onSelectFile={(p) => {
+                    setActiveCodeFile(p);
+                    setAiHighlightRange(null);
+                  }}
+                  onRefreshTree={async () => {
+                    if (workspaceRoot) await refreshWorkspaceTree(client, workspaceRoot);
+                  }}
+                  onSendSnippetToChat={(snippetPrompt) => {
+                    setCurrentDraft(snippetPrompt);
+                  }}
+                  onPickWorkspace={handlePickWorkspace}
+                  onClose={() => setCodePanelOpen(false)}
+                />
+              )}
+            </div>
+          </>
         )}
 
         {view === 'models' && client && (
@@ -1086,6 +1392,7 @@ export function App() {
             onSelectModel={(pid, mid) => {
               setSelectedProviderId(pid);
               setSelectedModelId(mid);
+              syncConvMeta(client, activeConvId, { provider_id: pid, model_id: mid });
               setView('chat');
             }}
             onReload={() => loadInitialData(client)}
@@ -1156,6 +1463,15 @@ export function App() {
         )}
       </main>
 
+      {showProjectModal && client && (
+        <ProjectFolderModal
+          currentRoot={workspaceRoot}
+          recentWorkspaces={recentWorkspaces}
+          onSelectPath={applyWorkspacePath}
+          onClose={() => setShowProjectModal(false)}
+        />
+      )}
+
       {showGoogleAuthModal && client && (
         <GoogleAuthModal
           client={client}
@@ -1166,52 +1482,27 @@ export function App() {
       )}
 
       {showOnboarding && (
-        <div className="modal-backdrop" role="dialog" aria-label="Birinchi ochilish">
-          <div className="modal-dialog">
+        <div className="modal-backdrop" role="dialog" aria-label="Welcome">
+          <div className="modal-dialog" style={{ maxWidth: 460 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 10 }}>
               <img src="/brand/gemini-bots-logo.png" alt="Gemini Bots" className="brand-logo" />
-              <h2 style={{ margin: 0 }}>Gemini Bots studiyasiga xush kelibsiz</h2>
+              <h2 style={{ margin: 0 }}>Welcome to Gemini Bots</h2>
             </div>
             <p style={{ color: 'var(--text-muted)' }}>
-              Ishlash uchun ikki yo&apos;ldan birini tanlang. Loyiha papkasini keyinroq ham tanlashingiz mumkin.
+              Sign in with Google to unlock Gemini 4 coding and vision models in your desktop workspace.
             </p>
-            <div className="grid-2" style={{ marginTop: 14 }}>
-              <div className="panel-card">
-                <strong>1. Google bilan kirish</strong>
-                <p style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
-                  Bir bosishda Google akkauntingizni ulang.
-                </p>
-                <button
-                  type="button"
-                  className="pill-btn"
-                  onClick={() => {
-                    localStorage.setItem('gemini_bots_onboarding_dismissed', '1');
-                    setShowOnboarding(false);
-                    setShowGoogleAuthModal(true);
-                  }}
-                >
-                  Google bilan kirish
-                </button>
-              </div>
-              <div className="panel-card">
-                <strong>2. O&apos;z API kalitim (BYOK)</strong>
-                <p style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
-                  OpenRouter, NVIDIA NIM, mahalliy Ollama yoki shaxsiy endpoint qo&apos;shish.
-                </p>
-                <button
-                  type="button"
-                  className="pill-btn primary"
-                  onClick={() => {
-                    localStorage.setItem('gemini_bots_onboarding_dismissed', '1');
-                    setShowOnboarding(false);
-                    setView('models');
-                  }}
-                >
-                  Provider sozlash
-                </button>
-              </div>
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 14 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, marginTop: 18, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="pill-btn primary"
+                onClick={() => {
+                  localStorage.setItem('gemini_bots_onboarding_dismissed', '1');
+                  setShowOnboarding(false);
+                  setShowGoogleAuthModal(true);
+                }}
+              >
+                Sign in with Google
+              </button>
               <button
                 type="button"
                 className="pill-btn"
@@ -1220,7 +1511,7 @@ export function App() {
                   setShowOnboarding(false);
                 }}
               >
-                Oflayn / keyinroq
+                Skip for offline view
               </button>
             </div>
           </div>
@@ -1228,19 +1519,19 @@ export function App() {
       )}
 
       {showContextModal && contextBreakdown && (
-        <div className="modal-backdrop" role="dialog" aria-label="Kontekst tafsilotlari">
+        <div className="modal-backdrop" role="dialog" aria-label="Context Window Breakdown">
           <div className="modal-dialog">
-            <h3 style={{ marginTop: 0 }}>Kontekst o&apos;lchagich tafsilotlari</h3>
+            <h3 style={{ marginTop: 0 }}>Context Window Breakdown</h3>
             <p style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>{contextBreakdown.note}</p>
             <div className="num-tabular" style={{ display: 'grid', gap: 6, fontSize: 13 }}>
               <div>System prompt: <strong>{contextBreakdown.system_prompt_tokens}</strong></div>
-              <div>Suhbat tarixi: <strong>{contextBreakdown.conversation_tokens}</strong></div>
+              <div>Conversation: <strong>{contextBreakdown.conversation_tokens}</strong></div>
               <div>Skill metadata: <strong>{contextBreakdown.skill_metadata_tokens}</strong></div>
-              <div>Tool sxemalari: <strong>{contextBreakdown.tool_schema_tokens}</strong></div>
-              <div>Biriktirilgan fayllar: <strong>{contextBreakdown.attachment_tokens}</strong></div>
-              <div>Jami keyingi so&apos;rov: <strong>{contextBreakdown.next_request_total}</strong></div>
+              <div>Tool schemas: <strong>{contextBreakdown.tool_schema_tokens}</strong></div>
+              <div>Attachments: <strong>{contextBreakdown.attachment_tokens}</strong></div>
+              <div>Next request total: <strong>{contextBreakdown.next_request_total}</strong></div>
               {contextBreakdown.remaining_tokens !== null && (
-                <div>Qolgan bo&apos;sh joy: <strong>{contextBreakdown.remaining_tokens.toLocaleString()}</strong></div>
+                <div>Remaining budget: <strong>{contextBreakdown.remaining_tokens.toLocaleString()}</strong></div>
               )}
             </div>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 16 }}>
@@ -1267,15 +1558,16 @@ export function App() {
                   setShowContextModal(false);
                 }}
               >
-                Kontekstni ixchamlash (Compact)
+                Compact Context
               </button>
               <button type="button" className="pill-btn primary" onClick={() => setShowContextModal(false)}>
-                Yopish
+                Close
               </button>
             </div>
           </div>
         </div>
       )}
+      </div>
     </div>
   );
 }

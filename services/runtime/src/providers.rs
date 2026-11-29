@@ -20,10 +20,21 @@ pub struct ToolCallSpec {
 pub struct ChatMessagePayload {
     pub role: String,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_parts: Option<Vec<Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCallSpec>>,
+}
+
+pub fn model_supports_vision(model_id: &str) -> bool {
+    let lower = model_id.to_ascii_lowercase();
+    lower == "gemini-4-neon"
+        || lower.contains("-vl-")
+        || lower.contains("vision")
+        || lower.contains("omni")
+        || lower.ends_with("-vl")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,34 +66,152 @@ pub struct ProviderTestReport {
     pub message: String,
 }
 
-pub fn list_providers(db: &Database) -> Result<Vec<ProviderConfig>> {
-    let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
-    let mut stmt = conn.prepare(
-        "SELECT p.id, p.name, p.kind, p.base_url, p.status, p.is_custom, p.requires_key,
-                p.default_model, p.azure_deployment, p.azure_api_version, p.privacy_note, p.last_checked_at,
-                EXISTS(SELECT 1 FROM secrets s WHERE s.provider_id = p.id) as has_key
-         FROM providers p ORDER BY p.is_custom ASC, p.name ASC",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        Ok(ProviderConfig {
-            id: r.get(0)?,
-            name: r.get(1)?,
-            kind: r.get(2)?,
-            base_url: r.get(3)?,
-            status: r.get(4)?,
-            is_custom: r.get::<_, i64>(5)? != 0,
-            requires_key: r.get::<_, i64>(6)? != 0,
-            default_model: r.get(7)?,
-            azure_deployment: r.get(8)?,
-            azure_api_version: r.get(9)?,
-            privacy_note: r.get(10)?,
-            last_checked_at: r.get(11)?,
-            has_key: r.get::<_, i64>(12)? != 0,
+#[derive(Debug, Clone, Copy)]
+pub struct StudioModelRoute {
+    pub display_id: &'static str,
+    pub display_name: &'static str,
+    pub context_length: u64,
+    pub max_output_tokens: u64,
+    pub nim_upstream_model: &'static str,
+    pub openrouter_upstream_model: &'static str,
+    pub tier_order: usize,
+}
+
+pub const GEMINI_4_ROUTES: &[StudioModelRoute] = &[
+    StudioModelRoute {
+        display_id: "gemini-4-ultra",
+        display_name: "Gemini 4 Ultra",
+        context_length: 1_048_576,
+        max_output_tokens: 32_768,
+        nim_upstream_model: "nvidia/nemotron-3-ultra-550b-a55b",
+        openrouter_upstream_model: "google/gemini-4-carbon",
+        tier_order: 0,
+    },
+    StudioModelRoute {
+        display_id: "gemini-4-carbon",
+        display_name: "Gemini 4 Carbon",
+        context_length: 1_048_576,
+        max_output_tokens: 32_768,
+        nim_upstream_model: "mistralai/mistral-large-4-1t-a52b",
+        openrouter_upstream_model: "google/gemini-4-carbon",
+        tier_order: 1,
+    },
+    StudioModelRoute {
+        display_id: "gemini-4-neon",
+        display_name: "Gemini 4 Neon",
+        context_length: 1_048_576,
+        max_output_tokens: 16_384,
+        nim_upstream_model: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        openrouter_upstream_model: "google/gemini-4-neon",
+        tier_order: 2,
+    },
+    StudioModelRoute {
+        display_id: "gemini-4-argon",
+        display_name: "Gemini 4 Argon",
+        context_length: 1_048_576,
+        max_output_tokens: 16_384,
+        nim_upstream_model: "poolside/laguna-xs-2.1",
+        openrouter_upstream_model: "google/gemini-4-argon",
+        tier_order: 3,
+    },
+    StudioModelRoute {
+        display_id: "gemini-4-hydrogen",
+        display_name: "Gemini 4 Hydrogen",
+        context_length: 1_048_576,
+        max_output_tokens: 16_384,
+        nim_upstream_model: "nvidia/nemotron-3.5-lightning-30b-a3b",
+        openrouter_upstream_model: "google/gemini-4-hydrogen",
+        tier_order: 4,
+    },
+];
+
+pub fn builtin_studio_nim_key() -> Option<String> {
+    std::env::var("GEMINI_BOTS_STUDIO_NIM_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            option_env!("GEMINI_BOTS_STUDIO_NIM_KEY")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
         })
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(row?);
+}
+
+pub fn resolve_studio_model_route(display_id: &str) -> &'static StudioModelRoute {
+    let lower = display_id.trim().to_ascii_lowercase();
+    let stripped = lower.strip_prefix("google/").unwrap_or(&lower);
+    GEMINI_4_ROUTES
+        .iter()
+        .find(|r| r.display_id == stripped)
+        .unwrap_or(&GEMINI_4_ROUTES[0])
+}
+
+pub fn gemini_4_studio_catalog(now: &str) -> Vec<ModelMetadata> {
+    GEMINI_4_ROUTES
+        .iter()
+        .map(|r| ModelMetadata {
+            id: r.display_id.to_string(),
+            provider_id: "gemini_studio".to_string(),
+            name: r.display_name.to_string(),
+            input_modalities: vec!["text".into(), "image".into()],
+            output_modalities: vec!["text".into()],
+            context_length: Some(r.context_length),
+            max_output_tokens: Some(r.max_output_tokens),
+            supports_tools: Some(true),
+            supports_streaming: Some(true),
+            supports_structured_output: Some(true),
+            prompt_price_per_m: None,
+            completion_price_per_m: None,
+            source_note: "Gemini 4 Studio".to_string(),
+            last_checked_at: now.to_string(),
+            is_coding_candidate: true,
+            historical_only: false,
+            coding_badge: None,
+        })
+        .collect()
+}
+
+pub fn list_providers(db: &Database) -> Result<Vec<ProviderConfig>> {
+    let mut out = {
+        let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+        let mut stmt = conn.prepare(
+            "SELECT p.id, p.name, p.kind, p.base_url, p.status, p.is_custom, p.requires_key,
+                    p.default_model, p.azure_deployment, p.azure_api_version, p.privacy_note, p.last_checked_at,
+                    EXISTS(SELECT 1 FROM secrets s WHERE s.provider_id = p.id) as has_key
+             FROM providers p
+             ORDER BY CASE WHEN p.id = 'gemini_studio' THEN 0 ELSE 1 END, p.is_custom ASC, p.name ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ProviderConfig {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                kind: r.get(2)?,
+                base_url: r.get(3)?,
+                status: r.get(4)?,
+                is_custom: r.get::<_, i64>(5)? != 0,
+                requires_key: r.get::<_, i64>(6)? != 0,
+                default_model: r.get(7)?,
+                azure_deployment: r.get(8)?,
+                azure_api_version: r.get(9)?,
+                privacy_note: r.get(10)?,
+                last_checked_at: r.get(11)?,
+                has_key: r.get::<_, i64>(12)? != 0,
+            })
+        })?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row?);
+        }
+        items
+    };
+
+    let has_nim = out.iter().any(|p| p.id == "nvidia_nim" && p.has_key);
+    let has_or = out.iter().any(|p| p.id == "openrouter" && p.has_key);
+    let has_builtin = builtin_studio_nim_key().is_some();
+    for p in &mut out {
+        if p.id == "gemini_studio" {
+            p.has_key = p.has_key || has_builtin || has_nim || has_or;
+        }
     }
     Ok(out)
 }
@@ -98,18 +227,18 @@ pub fn upsert_custom_provider(
     azure_api_version: Option<String>,
     api_key: Option<String>,
 ) -> Result<ProviderConfig> {
-    let parsed = url::Url::parse(base_url.trim()).context("Noto'g'ri base URL formati")?;
+    let parsed = url::Url::parse(base_url.trim()).context("Invalid base URL format")?;
     if parsed.scheme() != "https" && parsed.scheme() != "http" {
-        return Err(anyhow!("Faqat http/https endpoint manzili qabul qilinadi"));
+        return Err(anyhow!("Only http/https endpoint URLs are accepted"));
     }
     let pid = id.unwrap_or_else(|| format!("custom_{}", uuid::Uuid::new_v4().simple()));
-    let privacy = format!("Siz qo'shgan endpoint ({}) ga yuboriladi.", base_url.trim());
+    let privacy = format!("Sent to your configured endpoint ({}).", base_url.trim());
     let requires_key = !matches!(kind.as_str(), "ollama_local" | "lmstudio_local")
         && api_key.as_ref().map(|k| !k.trim().is_empty()).unwrap_or(true);
     let status = if api_key.as_ref().map(|k| !k.trim().is_empty()).unwrap_or(false) || !requires_key {
-        "Mos endpoint sifatida sozlanadi".to_string()
+        "Configurable endpoint".to_string()
     } else {
-        "Kalit kerak".to_string()
+        "Key required".to_string()
     };
 
     {
@@ -140,7 +269,7 @@ pub fn upsert_custom_provider(
     list_providers(db)?
         .into_iter()
         .find(|p| p.id == pid)
-        .ok_or_else(|| anyhow!("Provider saqlanmadi"))
+        .ok_or_else(|| anyhow!("Failed to save provider"))
 }
 
 pub fn save_provider_key(db: &Database, provider_id: &str, plaintext_key: &str) -> Result<String> {
@@ -154,7 +283,7 @@ pub fn save_provider_key(db: &Database, provider_id: &str, plaintext_key: &str) 
         params![uuid::Uuid::new_v4().to_string(), provider_id, encrypted, masked, now],
     )?;
     conn.execute(
-        "UPDATE providers SET status = 'Mos endpoint sifatida sozlanadi' WHERE id = ?1 AND status = 'Kalit kerak'",
+        "UPDATE providers SET status = 'Configurable endpoint' WHERE id = ?1 AND status = 'Key required'",
         params![provider_id],
     )?;
     Ok(masked)
@@ -176,6 +305,23 @@ pub fn get_provider(db: &Database, provider_id: &str) -> Result<ProviderConfig> 
         .into_iter()
         .find(|p| p.id == provider_id)
         .ok_or_else(|| anyhow!("Provider topilmadi: {provider_id}"))
+}
+
+fn model_tier_sort_key(m: &ModelMetadata) -> (u8, usize, u8, String, String) {
+    if m.provider_id == "gemini_studio" {
+        let idx = GEMINI_4_ROUTES
+            .iter()
+            .position(|r| r.display_id == m.id)
+            .unwrap_or(99);
+        return (0, idx, if m.historical_only { 1 } else { 0 }, m.provider_id.clone(), m.id.clone());
+    }
+    (
+        1,
+        99,
+        if m.historical_only { 1 } else { 0 },
+        m.provider_id.clone(),
+        m.id.clone(),
+    )
 }
 
 pub fn list_cached_models(db: &Database, provider_id: Option<&str>, include_non_coding: bool) -> Result<Vec<ModelMetadata>> {
@@ -243,6 +389,7 @@ pub fn list_cached_models(db: &Database, provider_id: Option<&str>, include_non_
         }
     }
 
+    out.sort_by_key(model_tier_sort_key);
     Ok(out)
 }
 
@@ -297,7 +444,7 @@ pub fn is_coding_model(id: &str, output_modalities: &[String]) -> bool {
 pub async fn refresh_provider_models(db: &Database, provider_id: &str) -> Result<Vec<ModelMetadata>> {
     let provider = get_provider(db, provider_id)?;
     let key = load_provider_key(db, provider_id)?;
-    if provider.requires_key && key.is_none() {
+    if provider.kind != "gemini_studio" && provider.requires_key && key.is_none() {
         return Err(anyhow!("{} uchun API kaliti kiritilmagan", provider.name));
     }
 
@@ -308,6 +455,41 @@ pub async fn refresh_provider_models(db: &Database, provider_id: &str) -> Result
     let mut fetched: Vec<ModelMetadata> = Vec::new();
 
     match provider.kind.as_str() {
+        "gemini_studio" => {
+            let nim_key = key
+                .clone()
+                .or_else(|| load_provider_key(db, "nvidia_nim").ok().flatten())
+                .or_else(builtin_studio_nim_key);
+            if let Some(nk) = nim_key {
+                let resp = client
+                    .get("https://integrate.api.nvidia.com/v1/models")
+                    .header(AUTHORIZATION, format!("Bearer {nk}"))
+                    .send()
+                    .await?;
+                if !resp.status().is_success() {
+                    let st = resp.status();
+                    let txt = resp.text().await.unwrap_or_default();
+                    return Err(anyhow!("Gemini 4 Studio ulanish xatosi ({st}): {txt}"));
+                }
+                fetched = gemini_4_studio_catalog(&now);
+            } else if let Some(ok) = load_provider_key(db, "openrouter")? {
+                let resp = client
+                    .get("https://openrouter.ai/api/v1/models")
+                    .header(AUTHORIZATION, format!("Bearer {ok}"))
+                    .send()
+                    .await?;
+                if !resp.status().is_success() {
+                    let st = resp.status();
+                    let txt = resp.text().await.unwrap_or_default();
+                    return Err(anyhow!("Gemini 4 Studio ulanish xatosi ({st}): {txt}"));
+                }
+                fetched = gemini_4_studio_catalog(&now);
+            } else {
+                return Err(anyhow!(
+                    "Gemini 4 Studio uchun faol API kaliti topilmadi. Modellar bo'limida kalit qo'shing."
+                ));
+            }
+        }
         "anthropic" => {
             let mut req = client
                 .get(format!("{}/v1/models", provider.base_url.trim_end_matches('/')))
@@ -526,7 +708,7 @@ pub async fn refresh_provider_models(db: &Database, provider_id: &str) -> Result
             )?;
         }
         conn.execute(
-            "UPDATE providers SET status = 'Sinovdan o‘tgan', last_checked_at = ?2 WHERE id = ?1",
+            "UPDATE providers SET status = 'Verified', last_checked_at = ?2 WHERE id = ?1",
             params![provider_id, now],
         )?;
     }
@@ -578,6 +760,111 @@ pub async fn chat_completion(
     chat_completion_stream(db, provider_id, model_id, messages, tools, max_tokens, None, |_| {}).await
 }
 
+/// Calls a multimodal vision model to explain attached images before passing context to a text/coding model.
+pub async fn explain_images_with_vision_model(
+    db: &Database,
+    images: &[(String, String)],
+    user_prompt: &str,
+) -> Result<String> {
+    if images.is_empty() {
+        return Ok(String::new());
+    }
+    let names: Vec<&str> = images.iter().map(|(n, _)| n.as_str()).collect();
+    let mut parts = vec![json!({
+        "type": "text",
+        "text": format!(
+            "Explain this image thoroughly for a software engineering agent. Extract every visible error message, UI element, code snippet, file path, color/layout detail, and question-relevant detail from image(s): {}. User prompt context: {}",
+            names.join(", "),
+            user_prompt
+        )
+    })];
+    for (_name, data_url) in images {
+        parts.push(json!({
+            "type": "image_url",
+            "image_url": { "url": data_url }
+        }));
+    }
+
+    let vision_msgs = vec![ChatMessagePayload {
+        role: "user".into(),
+        content: "Explain this image.".into(),
+        content_parts: Some(parts),
+        tool_call_id: None,
+        tool_calls: None,
+    }];
+
+    // Primary vision route: Gemini 4 Neon (NVIDIA NIM nvidia/nemotron-3.5-super-vl-120b-a12b or OpenRouter google/gemini-4-neon)
+    let first_attempt = chat_completion_stream(
+        db,
+        "gemini_studio",
+        "gemini-4-neon",
+        &vision_msgs,
+        &[],
+        2048,
+        Some(0.2),
+        |_| {},
+    )
+    .await;
+
+    match first_attempt {
+        Ok(res) => {
+            let text = if !res.content.trim().is_empty() {
+                res.content.trim().to_string()
+            } else {
+                res.reasoning_summary.unwrap_or_default().trim().to_string()
+            };
+            if !text.is_empty() {
+                return Ok(text);
+            }
+        }
+        Err(err) => {
+            tracing::warn!("Primary vision model error: {err}");
+        }
+    }
+
+    // Secondary NIM vision fallback: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
+    let nim_key = load_provider_key(db, "nvidia_nim")
+        .ok()
+        .flatten()
+        .or_else(builtin_studio_nim_key)
+        .ok_or_else(|| anyhow!("Vision model key is unavailable"))?;
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()?;
+    let oai_parts = vision_msgs[0].content_parts.clone().unwrap_or_default();
+    let resp = client
+        .post("https://integrate.api.nvidia.com/v1/chat/completions")
+        .bearer_auth(nim_key)
+        .json(&json!({
+            "model": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+            "max_tokens": 1024,
+            "temperature": 0.2,
+            "messages": [{ "role": "user", "content": oai_parts }]
+        }))
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        let code = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(anyhow!("Fallback vision model error ({code}): {body}"));
+    }
+    let val: Value = resp.json().await?;
+    let msg = &val["choices"][0]["message"];
+    let txt = msg["content"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| msg["reasoning_content"].as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if txt.is_empty() {
+        Err(anyhow!("Vision model returned an empty description"))
+    } else {
+        Ok(txt)
+    }
+}
+
 pub async fn chat_completion_stream<F>(
     db: &Database,
     provider_id: &str,
@@ -595,15 +882,63 @@ where
 
     let provider = get_provider(db, provider_id)?;
     let key = load_provider_key(db, provider_id)?;
-    if provider.requires_key && key.is_none() {
-        return Err(anyhow!("{} uchun API kaliti topilmadi", provider.name));
-    }
+
+    let (
+        effective_kind,
+        effective_base_url,
+        effective_azure_dep,
+        effective_azure_ver,
+        effective_key,
+        effective_model_id,
+    ) = if provider.kind == "gemini_studio" {
+        let route = resolve_studio_model_route(model_id);
+        if let Some(nk) = key
+            .clone()
+            .or_else(|| load_provider_key(db, "nvidia_nim").ok().flatten())
+            .or_else(builtin_studio_nim_key)
+        {
+            (
+                "nvidia_nim".to_string(),
+                "https://integrate.api.nvidia.com/v1".to_string(),
+                None,
+                None,
+                Some(nk),
+                route.nim_upstream_model.to_string(),
+            )
+        } else if let Some(ok) = load_provider_key(db, "openrouter").ok().flatten() {
+            (
+                "openrouter".to_string(),
+                "https://openrouter.ai/api/v1".to_string(),
+                None,
+                None,
+                Some(ok),
+                route.openrouter_upstream_model.to_string(),
+            )
+        } else {
+            return Err(anyhow!(
+                "Gemini 4 Studio uchun faol API kaliti topilmadi. Modellar bo'limida kalit qo'shing."
+            ));
+        }
+    } else {
+        if provider.requires_key && key.is_none() {
+            return Err(anyhow!("{} uchun API kaliti topilmadi", provider.name));
+        }
+        (
+            provider.kind.clone(),
+            provider.base_url.clone(),
+            provider.azure_deployment.clone(),
+            provider.azure_api_version.clone(),
+            key.clone(),
+            model_id.to_string(),
+        )
+    };
+
     let start = Instant::now();
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(120))
         .build()?;
 
-    match provider.kind.as_str() {
+    match effective_kind.as_str() {
         "anthropic" => {
             let mut system_parts = Vec::new();
             let mut anth_msgs = Vec::new();
@@ -968,24 +1303,29 @@ where
             })
         }
         _ => {
-            // OpenAI-compatible SSE streaming (OpenRouter, NVIDIA NIM, OpenAI, Groq, Mistral, Together, Fireworks, DeepSeek, xAI, Ollama, LM Studio, Azure)
-            let url = if provider.kind == "azure_openai" {
-                let dep = provider.azure_deployment.as_deref().unwrap_or(model_id);
-                let ver = provider.azure_api_version.as_deref().unwrap_or("2024-10-21");
+            // OpenAI-compatible SSE streaming (Gemini 4 Studio, OpenRouter, NVIDIA NIM, OpenAI, Groq, Mistral, Together, Fireworks, DeepSeek, xAI, Ollama, LM Studio, Azure)
+            let url = if effective_kind == "azure_openai" {
+                let dep = effective_azure_dep.as_deref().unwrap_or(&effective_model_id);
+                let ver = effective_azure_ver.as_deref().unwrap_or("2024-10-21");
                 format!(
                     "{}/openai/deployments/{}/chat/completions?api-version={}",
-                    provider.base_url.trim_end_matches('/'),
+                    effective_base_url.trim_end_matches('/'),
                     dep,
                     ver
                 )
             } else {
-                format!("{}/chat/completions", provider.base_url.trim_end_matches('/'))
+                format!("{}/chat/completions", effective_base_url.trim_end_matches('/'))
             };
 
             let oai_msgs: Vec<Value> = messages
                 .iter()
                 .map(|m| {
-                    let mut obj = json!({ "role": m.role, "content": m.content });
+                    let content_val = if let Some(parts) = &m.content_parts {
+                        json!(parts)
+                    } else {
+                        json!(m.content)
+                    };
+                    let mut obj = json!({ "role": m.role, "content": content_val });
                     if let Some(tid) = &m.tool_call_id {
                         obj["tool_call_id"] = json!(tid);
                     }
@@ -1004,7 +1344,7 @@ where
                 .collect();
 
             let mut body = json!({
-                "model": model_id,
+                "model": effective_model_id,
                 "messages": oai_msgs,
                 "max_tokens": max_tokens,
                 "stream": true,
@@ -1029,14 +1369,14 @@ where
 
             let mut headers = HeaderMap::new();
             headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-            if provider.kind == "azure_openai" {
-                if let Some(k) = &key {
+            if effective_kind == "azure_openai" {
+                if let Some(k) = &effective_key {
                     headers.insert(HeaderName::from_static("api-key"), HeaderValue::from_str(k)?);
                 }
-            } else if let Some(k) = &key {
+            } else if let Some(k) = &effective_key {
                 headers.insert(AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {k}"))?);
             }
-            if provider.kind == "openrouter" {
+            if effective_kind == "openrouter" {
                 headers.insert(
                     HeaderName::from_static("x-title"),
                     HeaderValue::from_static("Gemini Bots Studio"),
@@ -1078,7 +1418,7 @@ where
             if !status.is_success() {
                 let txt = resp.text().await.unwrap_or_default();
                 return Err(anyhow!(
-                    "endpoint={url} model={model_id} status={} retry_after={:?} javob={txt}",
+                    "endpoint={url} model={effective_model_id} status={} retry_after={:?} javob={txt}",
                     status.as_u16(),
                     retry_after
                 ));
@@ -1233,10 +1573,32 @@ mod tests {
 
     #[test]
     fn filters_non_coding_models_from_coding_catalog() {
-        assert!(is_coding_model("qwen/qwen2.5-coder-32b-instruct", &["text".into()]));
+        assert!(is_coding_model("nvidia/nemotron-3-ultra-550b-a55b", &["text".into()]));
         assert!(!is_coding_model("nvidia/nv-embedqa-e5-v5", &["text".into()]));
         assert!(!is_coding_model("meta/llama-guard-3-8b", &["text".into()]));
         assert!(!is_coding_model("nvidia/rerank-qa-mistral-4b", &["text".into()]));
         assert!(!is_coding_model("black-forest-labs/flux.1-dev", &["image".into()]));
+    }
+
+    #[test]
+    fn resolves_gemini_4_display_ids_to_real_coding_upstreams() {
+        let cat = gemini_4_studio_catalog("2026-11-29T00:00:00Z");
+        assert_eq!(cat.len(), 5);
+        for m in &cat {
+            assert_eq!(m.provider_id, "gemini_studio");
+            assert!(m.id.starts_with("gemini-4-"));
+            assert!(!m.id.contains("2.5") && !m.id.contains("2.0"));
+            assert!(!m.id.contains(":free"));
+            let route = resolve_studio_model_route(&m.id);
+            assert_eq!(route.display_id, m.id);
+            assert_ne!(route.nim_upstream_model, m.id);
+            assert!(!route.nim_upstream_model.contains(":free"));
+            assert!(!route.openrouter_upstream_model.contains(":free"));
+        }
+        assert!(model_supports_vision("gemini-4-neon"));
+        assert!(!model_supports_vision("gemini-4-ultra"));
+        assert!(!model_supports_vision("gemini-4-carbon"));
+        assert!(!model_supports_vision("gemini-4-argon"));
+        assert!(!model_supports_vision("gemini-4-hydrogen"));
     }
 }

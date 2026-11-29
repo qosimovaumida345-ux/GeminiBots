@@ -392,12 +392,12 @@ mod tests {
     fn updating_bot_preserves_old_version_snapshot() {
         let dir = tempdir().unwrap();
         let db = Database::open_with_migrations(&dir.path().join("studio.db")).unwrap();
-        let v2 = update_bot_profile(&db, "bot_builder", "Builder", "builder", "Yangi prompt v2", "fast", &[]).unwrap();
+        let v2 = update_bot_profile(&db, "bot_koordinator", "Gemini", "coordinator", "Updated prompt v2", "fast", &[]).unwrap();
         assert_eq!(v2, 2);
         let conn = db.conn.lock().unwrap();
         let v1_prompt: String = conn
-            .query_row("SELECT system_prompt FROM bot_versions WHERE bot_id='bot_builder' AND version=1", [], |r| r.get(0))
+            .query_row("SELECT system_prompt FROM bot_versions WHERE bot_id='bot_koordinator' AND version=1", [], |r| r.get(0))
             .unwrap();
-        assert!(v1_prompt.contains("Minimal, tushunarli patch"));
+        assert!(v1_prompt.contains("Gemini"));
     }
 }

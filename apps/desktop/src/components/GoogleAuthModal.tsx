@@ -58,6 +58,11 @@ export const GoogleAuthModal: React.FC<Props> = ({
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const [fallbackAuthUrl, setFallbackAuthUrl] = useState('');
+  const [avatarFailed, setAvatarFailed] = useState(false);
+
+  useEffect(() => {
+    setAvatarFailed(false);
+  }, [status?.user?.picture]);
 
   useEffect(() => {
     if (!status?.pending) return;
@@ -68,7 +73,7 @@ export const GoogleAuthModal: React.FC<Props> = ({
         if (res.auth.signed_in || !res.auth.pending) {
           window.clearInterval(timer);
           if (res.auth.signed_in) {
-            setMessage('Google akkaunt muvaffaqiyatli ulandi.');
+            setMessage('Google account connected successfully.');
             setFallbackAuthUrl('');
           } else if (res.auth.last_error) {
             setMessage(res.auth.last_error);
@@ -94,7 +99,7 @@ export const GoogleAuthModal: React.FC<Props> = ({
       });
       onStatusChange(res.auth);
       setClientSecret('');
-      setMessage('Maxsus Desktop OAuth kalitlari saqlandi.');
+      setMessage('Desktop OAuth credentials saved.');
     } catch (err: any) {
       setMessage(err.message);
     } finally {
@@ -112,7 +117,7 @@ export const GoogleAuthModal: React.FC<Props> = ({
       setFallbackAuthUrl(res.started.auth_url);
       const st = await client.req<{ auth: GoogleAuthStatus }>('/api/auth/google/status');
       onStatusChange(st.auth);
-      setMessage('Brauzeringizda Google kirish oynasi ochildi. Tasdiqlashdan so‘ng bu oyna avtomatik yangilanadi.');
+      setMessage('Google sign-in opened in your browser. This window will update automatically once approved.');
     } catch (err: any) {
       setMessage(err.message);
     } finally {
@@ -127,7 +132,7 @@ export const GoogleAuthModal: React.FC<Props> = ({
         method: 'POST',
       });
       onStatusChange(res.auth);
-      setMessage('Google sessiyasi lokal bazadan o‘chirildi.');
+      setMessage('Signed out and local session cleared.');
     } catch (err: any) {
       setMessage(err.message);
     } finally {
@@ -136,14 +141,14 @@ export const GoogleAuthModal: React.FC<Props> = ({
   };
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Google bilan kirish">
+    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Sign in with Google">
       <div className="modal-dialog" style={{ display: 'grid', gap: 16, maxWidth: 460 }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <GoogleMark />
-            <h3 style={{ margin: 0 }}>Gemini Bots Akkaunti</h3>
+            <h3 style={{ margin: 0 }}>Gemini Bots Account</h3>
           </div>
-          <button type="button" className="pill-btn" aria-label="Yopish" onClick={onClose}>
+          <button type="button" className="pill-btn" aria-label="Close" onClick={onClose}>
             <X size={14} />
           </button>
         </div>
@@ -151,11 +156,13 @@ export const GoogleAuthModal: React.FC<Props> = ({
         {status?.signed_in && status.user ? (
           <div className="panel-card" style={{ display: 'grid', gap: 14 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-              {status.user.picture ? (
+              {status.user.picture && !avatarFailed ? (
                 <img
                   src={status.user.picture}
                   alt={status.user.name}
-                  style={{ width: 44, height: 44, borderRadius: '50%' }}
+                  referrerPolicy="no-referrer"
+                  onError={() => setAvatarFailed(true)}
+                  style={{ width: 44, height: 44, borderRadius: '50%', objectFit: 'cover' }}
                 />
               ) : (
                 <div className="avatar-fallback" style={{ width: 44, height: 44, fontSize: 16 }}>
@@ -172,18 +179,18 @@ export const GoogleAuthModal: React.FC<Props> = ({
             </div>
             <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
               <ShieldCheck size={13} style={{ verticalAlign: 'middle', marginRight: 5, color: 'var(--ok)' }} />
-              Sessiya tokenlari kompyuteringizda Windows DPAPI bilan shifrlangan.
+              Session tokens are encrypted on your machine via Windows DPAPI.
             </div>
             <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
               <button type="button" className="pill-btn" onClick={handleLogout} disabled={busy}>
-                <LogOut size={14} /> Akkauntdan chiqish
+                <LogOut size={14} /> Sign Out
               </button>
             </div>
           </div>
         ) : (
           <div style={{ display: 'grid', gap: 14 }}>
             <p style={{ margin: 0, fontSize: 13.5, color: 'var(--text-muted)' }}>
-              Bir bosishda Google akkauntingiz orqali tizimga kiring. Barcha kalit va tokenlar Windows DPAPI bilan himoyalanadi.
+              Sign in with one click using your Google account. Credentials and tokens stay encrypted locally via Windows DPAPI.
             </p>
 
             <button
@@ -195,12 +202,12 @@ export const GoogleAuthModal: React.FC<Props> = ({
               onClick={handleOneClickSignIn}
             >
               <GoogleMark />
-              <span>{status?.pending ? 'Brauzerda tasdiqlanmoqda...' : 'Google bilan kirish'}</span>
+              <span>{status?.pending ? 'Waiting for browser confirmation...' : 'Sign in with Google'}</span>
             </button>
 
             {!status?.configured && (
               <details style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
-                <summary style={{ cursor: 'pointer' }}>Ishlab chiquvchi build: custom Client ID ulash</summary>
+                <summary style={{ cursor: 'pointer' }}>Developer build: configure OAuth client</summary>
                 <form onSubmit={handleSaveCustomConfig} style={{ display: 'grid', gap: 8, marginTop: 10 }}>
                   <input
                     data-testid="google-client-id-input"
@@ -214,11 +221,11 @@ export const GoogleAuthModal: React.FC<Props> = ({
                     data-testid="google-client-secret-input"
                     value={clientSecret}
                     onChange={(e) => setClientSecret(e.target.value)}
-                    placeholder="Client Secret (ixtiyoriy)"
+                    placeholder="Client Secret (optional)"
                     className="studio-input"
                   />
                   <button type="submit" className="pill-btn" disabled={busy || !clientId.trim()}>
-                    Saqlash
+                    Save
                   </button>
                 </form>
               </details>
@@ -239,7 +246,7 @@ export const GoogleAuthModal: React.FC<Props> = ({
             rel="noreferrer"
             style={{ fontSize: 12, color: 'var(--accent-blue)', display: 'inline-flex', alignItems: 'center', gap: 4 }}
           >
-            <ExternalLink size={12} /> Brauzer avtomatik ochilmasa, bu yerni bosing
+            <ExternalLink size={12} /> Click here if browser did not open automatically
           </a>
         )}
       </div>

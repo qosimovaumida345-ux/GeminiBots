@@ -180,7 +180,7 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
       });
       setContent(draft);
       setEditing(false);
-      setStatusMsg('Fayl diskga saqlandi.');
+      setStatusMsg('File saved to disk.');
       await onRefreshTree();
     } catch (e: any) {
       setErrMsg(e.message);
@@ -233,17 +233,17 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
     const e = selEnd ?? Math.min(lines.length, s + 25);
     const snippet = lines.slice(Math.max(0, s - 1), e).join('\n');
     onSendSnippetToChat(
-      `\`${activeFilePath}\` (${s}–${e}-qatorlar) bo'yicha o'zgartirish kiriting:\n\`\`\`\n${snippet}\n\`\`\`\n`,
+      `Update \`${activeFilePath}\` (lines ${s}-${e}):\n\`\`\`\n${snippet}\n\`\`\`\n`,
     );
   };
 
   return (
-    <aside className="code-panel-drawer" data-testid="workspace-code-panel" aria-label="Kod va Fayl oynasi">
+    <aside className="code-panel-drawer" data-testid="workspace-code-panel" aria-label="Code and Files Panel">
       <div className="code-panel-header">
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
           <FileCode2 size={15} color="var(--accent-blue)" />
           <strong style={{ fontSize: 13, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-            {activeFilePath || 'Kod / Fayllar'}
+            {activeFilePath || 'Code / Files'}
           </strong>
           {lang && <span className="badge">{lang}</span>}
         </div>
@@ -258,7 +258,7 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
                   style={{ minHeight: 26, padding: '0 9px', fontSize: 11.5 }}
                   onClick={() => setViewMode(viewMode === 'diff' ? 'code' : 'diff')}
                 >
-                  <GitCompareArrows size={12} /> {viewMode === 'diff' ? 'Kod' : 'Diff'}
+                  <GitCompareArrows size={12} /> {viewMode === 'diff' ? 'Code' : 'Diff'}
                 </button>
               )}
 
@@ -273,7 +273,7 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
                     setEditing(true);
                   }}
                 >
-                  <Edit3 size={12} /> Tahrirlash
+                  <Edit3 size={12} /> Edit
                 </button>
               )}
 
@@ -286,7 +286,7 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
                   disabled={saving}
                   onClick={handleSave}
                 >
-                  <Save size={12} /> Saqlash
+                  <Save size={12} /> Save
                 </button>
               )}
 
@@ -294,7 +294,7 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
                 type="button"
                 className="pill-btn"
                 style={{ minHeight: 26, padding: '0 8px', fontSize: 11.5 }}
-                title="Yangi fayl yaratish"
+                title="Create new file"
                 onClick={() => setShowNewFile(!showNewFile)}
               >
                 <FilePlus2 size={12} />
@@ -304,7 +304,7 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
                 type="button"
                 className="pill-btn"
                 style={{ minHeight: 26, padding: '0 8px', fontSize: 11.5 }}
-                title="Fayl daraxtini yangilash"
+                title="Refresh file tree"
                 onClick={onRefreshTree}
               >
                 <RefreshCw size={12} />
@@ -312,7 +312,7 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
             </>
           )}
 
-          <button type="button" className="pill-btn" style={{ minHeight: 26, padding: '0 8px' }} aria-label="Kod panelini yopish" onClick={onClose}>
+          <button type="button" className="pill-btn" style={{ minHeight: 26, padding: '0 8px' }} aria-label="Close code panel" onClick={onClose}>
             <X size={13} />
           </button>
         </div>
@@ -351,10 +351,10 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
             className="studio-input"
             value={newFilePath}
             onChange={(e) => setNewFilePath(e.target.value)}
-            placeholder="Nisbiy yo'l (masalan: src/helper.ts)"
+            placeholder="New file path (e.g. src/helper.ts)"
           />
           <button type="submit" className="pill-btn primary" style={{ minHeight: 30 }} disabled={!newFilePath.trim()}>
-            Yaratish
+            Create
           </button>
         </form>
       )}
@@ -362,10 +362,10 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
       {!workspaceRoot ? (
         <div style={{ flex: 1, display: 'grid', placeItems: 'center', padding: 24, textAlign: 'center', color: 'var(--text-muted)' }}>
           <div style={{ display: 'grid', gap: 10, justifyItems: 'center' }}>
-            <FolderOpen size={28} color="var(--accent-blue)" />
-            <div>Loyiha papkasi tanlanganda AI yozayotgan fayllar, qatorlar va diff shu yerda jonli ko&apos;rinadi.</div>
+            <FolderOpen size={28} color="var(--text-muted)" />
+            <div>Select a project folder to inspect live edits, line selections, and diffs.</div>
             <button type="button" className="pill-btn primary" onClick={onPickWorkspace}>
-              Loyiha papkasini tanlash
+              Select Project Folder
             </button>
           </div>
         </div>
@@ -375,7 +375,7 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
             {tree ? (
               <MiniTreeNode node={tree} depth={0} activePath={activeFilePath} onSelect={onSelectFile} />
             ) : (
-              <div style={{ padding: 10, fontSize: 12, color: 'var(--text-muted)' }}>Fayllar yuklanmoqda...</div>
+              <div style={{ padding: 10, fontSize: 12, color: 'var(--text-muted)' }}>Loading files...</div>
             )}
           </div>
 
@@ -385,10 +385,10 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
 
             {!activeFilePath ? (
               <div style={{ padding: 24, color: 'var(--text-muted)', fontSize: 13, display: 'flex', alignItems: 'center', gap: 8 }}>
-                <Code2 size={16} /> Chap daraxtdan faylni tanlang yoki agent kod yozishini kuting.
+                <Code2 size={16} /> Select a file on the left or ask the agent to edit code.
               </div>
             ) : loading ? (
-              <div style={{ padding: 16, color: 'var(--text-muted)', fontSize: 12.5 }}>Fayl o&apos;qilmoqda...</div>
+              <div style={{ padding: 16, color: 'var(--text-muted)', fontSize: 12.5 }}>Loading file...</div>
             ) : viewMode === 'diff' && activeChanged?.unifiedDiff ? (
               <pre className="diff-view" style={{ border: 'none', maxHeight: 'none', margin: 0, height: '100%' }}>
                 {activeChanged.unifiedDiff.split('\n').map((l, i) => (
@@ -419,7 +419,7 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
                 {selStart !== null && (
                   <div className="line-action-bar">
                     <span className="num-tabular" style={{ fontSize: 12 }}>
-                      Tanlangan: {selStart}{selEnd && selEnd !== selStart ? `–${selEnd}` : ''}-qator
+                      Selected: lines {selStart}{selEnd && selEnd !== selStart ? `–${selEnd}` : ''}
                     </span>
                     <button
                       type="button"
@@ -427,7 +427,7 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
                       style={{ minHeight: 24, padding: '0 10px', fontSize: 11.5 }}
                       onClick={sendRangeToAi}
                     >
-                      <Sparkles size={12} /> AI ga yuborish
+                      <Sparkles size={12} /> Send to AI
                     </button>
                   </div>
                 )}

@@ -1,8 +1,8 @@
 {
   "name": "gemini-bots-monorepo",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
-  "description": "Gemini Bots — Windows uchun o'zbek tilidagi agentli dasturlash studiyasi",
+  "description": "Gemini Bots — Agentic coding studio for Windows",
   "workspaces": [
     "apps/desktop",
     "services/cloud",
@@ -26,5 +26,9 @@
     "test:e2e": "npm --prefix tests/e2e run test",
     "build:sidecar": "node tools/build-sidecar.mjs",
     "build:installer": "npm run build:sidecar && npm --prefix apps/desktop run tauri:build"
+  },
+  "overrides": {
+    "@tauri-apps/api": "~2.12.0",
+    "@tauri-apps/cli": "~2.12.0"
   }
 }

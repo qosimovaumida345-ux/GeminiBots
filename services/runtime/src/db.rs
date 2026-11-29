@@ -365,6 +365,18 @@ impl Database {
 
     fn apply_migrations(conn: &Connection, simulate_failure: bool) -> Result<()> {
         conn.execute_batch(MIGRATION_V1)?;
+        // Idempotent column upgrades for per-conversation workspace & model scoping
+        let conv_cols: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(conversations)")?;
+            let mapped = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            mapped.filter_map(|x| x.ok()).collect()
+        };
+        for col in ["workspace_root", "provider_id", "model_id"] {
+            if !conv_cols.iter().any(|c| c == col) {
+                let sql = format!("ALTER TABLE conversations ADD COLUMN {col} TEXT");
+                conn.execute_batch(&sql)?;
+            }
+        }
         let current: i64 = conn
             .query_row("SELECT COALESCE(MAX(version), 0) FROM schema_version", [], |r| r.get(0))
             .unwrap_or(0);
@@ -387,172 +399,184 @@ impl Database {
         // Seed built-in model providers (no hardcoded private keys).
         let providers = [
             (
+                "gemini_studio",
+                "Gemini 4 Studio",
+                "gemini_studio",
+                "https://integrate.api.nvidia.com/v1",
+                "Ready",
+                0i64,
+                Some("gemini-4-ultra"),
+                None::<&str>,
+                None::<&str>,
+                "Gemini 4 Studio autonomous coding engine.",
+            ),
+            (
                 "openrouter",
                 "OpenRouter",
                 "openrouter",
                 "https://openrouter.ai/api/v1",
-                "Kalit kerak",
+                "Key required",
                 1i64,
-                Some("google/gemini-2.5-pro-exp-03-25"),
+                Some("google/gemini-4-neon"),
                 None::<&str>,
                 None::<&str>,
-                "So'rovlar to'g'ridan-to'g'ri OpenRouter API (openrouter.ai) ga yuboriladi.",
+                "Sent directly to OpenRouter API (openrouter.ai).",
             ),
             (
                 "nvidia_nim",
                 "NVIDIA NIM",
                 "nvidia_nim",
                 "https://integrate.api.nvidia.com/v1",
-                "Kalit kerak",
+                "Key required",
                 1,
-                Some("qwen/qwen2.5-coder-32b-instruct"),
+                Some("nvidia/nemotron-3-ultra-550b-a55b"),
                 None,
                 None,
-                "So'rovlar NVIDIA Build/NIM (integrate.api.nvidia.com) ga yuboriladi.",
+                "Sent to NVIDIA Build/NIM (integrate.api.nvidia.com).",
             ),
             (
                 "openai",
                 "OpenAI",
                 "openai_compat",
                 "https://api.openai.com/v1",
-                "Kalit kerak",
+                "Key required",
                 1,
-                Some("gpt-4.1"),
+                Some("gpt-6.2-sol"),
                 None,
                 None,
-                "OpenAI rasmiy API endpointiga yuboriladi.",
+                "Sent directly to the OpenAI API endpoint.",
             ),
             (
                 "anthropic",
                 "Anthropic (Claude)",
                 "anthropic",
                 "https://api.anthropic.com",
-                "Kalit kerak",
+                "Key required",
                 1,
-                Some("claude-sonnet-4-20250514"),
+                Some("claude-sonnet-5.5"),
                 None,
                 None,
-                "Anthropic Messages API (x-api-key + anthropic-version) ga yuboriladi.",
+                "Sent to Anthropic Messages API (x-api-key + anthropic-version).",
             ),
             (
                 "google_gemini",
                 "Google Gemini Native",
                 "gemini_native",
                 "https://generativelanguage.googleapis.com/v1beta",
-                "Kalit kerak",
+                "Key required",
                 1,
-                Some("gemini-2.5-flash"),
+                Some("gemini-4-neon"),
                 None,
                 None,
-                "Google Generative Language API ga yuboriladi.",
+                "Sent to Google Generative Language API.",
             ),
             (
                 "groq",
                 "Groq",
                 "openai_compat",
                 "https://api.groq.com/openai/v1",
-                "Mos endpoint sifatida sozlanadi",
+                "Configurable endpoint",
                 1,
                 Some("llama-3.3-70b-versatile"),
                 None,
                 None,
-                "Groq OpenAI-compatible endpointiga yuboriladi.",
+                "Sent to Groq OpenAI-compatible endpoint.",
             ),
             (
                 "mistral",
                 "Mistral AI",
                 "openai_compat",
                 "https://api.mistral.ai/v1",
-                "Mos endpoint sifatida sozlanadi",
+                "Configurable endpoint",
                 1,
                 Some("codestral-latest"),
                 None,
                 None,
-                "Mistral AI API ga yuboriladi.",
+                "Sent to Mistral AI API.",
             ),
             (
                 "together",
                 "Together AI",
                 "openai_compat",
                 "https://api.together.xyz/v1",
-                "Mos endpoint sifatida sozlanadi",
+                "Configurable endpoint",
                 1,
-                Some("Qwen/Qwen2.5-Coder-32B-Instruct"),
+                Some("qwen/qwen4-max"),
                 None,
                 None,
-                "Together AI endpointiga yuboriladi.",
+                "Sent to Together AI endpoint.",
             ),
             (
                 "fireworks",
                 "Fireworks AI",
                 "openai_compat",
                 "https://api.fireworks.ai/inference/v1",
-                "Mos endpoint sifatida sozlanadi",
+                "Configurable endpoint",
                 1,
-                Some("accounts/fireworks/models/deepseek-v3"),
+                Some("accounts/fireworks/models/deepseek-v4"),
                 None,
                 None,
-                "Fireworks AI endpointiga yuboriladi.",
+                "Sent to Fireworks AI endpoint.",
             ),
             (
                 "deepseek",
                 "DeepSeek",
                 "openai_compat",
                 "https://api.deepseek.com/v1",
-                "Mos endpoint sifatida sozlanadi",
+                "Configurable endpoint",
                 1,
-                Some("deepseek-chat"),
+                Some("deepseek-v4.1-flash"),
                 None,
                 None,
-                "DeepSeek API endpointiga yuboriladi.",
+                "Sent to DeepSeek API endpoint.",
             ),
             (
                 "xai",
                 "xAI",
                 "openai_compat",
                 "https://api.x.ai/v1",
-                "Mos endpoint sifatida sozlanadi",
+                "Configurable endpoint",
                 1,
-                Some("grok-3-mini"),
+                Some("grok-4"),
                 None,
                 None,
-                "xAI OpenAI-compatible endpointiga yuboriladi.",
+                "Sent to xAI OpenAI-compatible endpoint.",
             ),
             (
                 "azure_openai",
                 "Azure OpenAI",
                 "azure_openai",
                 "https://YOUR-RESOURCE.openai.azure.com",
-                "Kalit kerak",
+                "Key required",
                 1,
-                Some("gpt-4o"),
-                Some("gpt-4o"),
+                Some("gpt-6.2-sol"),
+                Some("gpt-6.2-sol"),
                 Some("2024-10-21"),
-                "Azure OpenAI deployment (api-key header + api-version) ga yuboriladi.",
+                "Sent to Azure OpenAI deployment (api-key header + api-version).",
             ),
             (
                 "ollama",
-                "Ollama (Mahalliy)",
+                "Ollama (Local)",
                 "openai_compat",
                 "http://127.0.0.1:11434/v1",
-                "Mos endpoint sifatida sozlanadi",
+                "Configurable endpoint",
                 0,
-                Some("qwen2.5-coder:7b"),
                 None,
                 None,
-                "Faqat kompyuteringizdagi mahalliy Ollama serveriga yuboriladi (bulutga chiqmaydi).",
+                None,
+                "Sent only to your local Ollama server (stays off the cloud).",
             ),
             (
                 "lmstudio",
-                "LM Studio (Mahalliy)",
+                "LM Studio (Local)",
                 "openai_compat",
                 "http://127.0.0.1:1234/v1",
-                "Mos endpoint sifatida sozlanadi",
+                "Configurable endpoint",
                 0,
                 Some("local-model"),
                 None,
                 None,
-                "Faqat kompyuteringizdagi mahalliy LM Studio serveriga yuboriladi.",
+                "Sent only to your local LM Studio server.",
             ),
         ];
 
@@ -563,57 +587,25 @@ impl Database {
             )?;
         }
 
-        // Seed Section 19 built-in bot profiles with immutable initial version 1.
-        let bots = [
-            (
-                "bot_koordinator",
-                "koordinator",
-                "Koordinator",
-                "coordinator",
-                "Foydalanuvchining so'rovini tekshiriladigan natijaga aylantir. Mavjud artefakt va cheklovlarni o'qi. Eng kichik mazmunli keyingi amalni tanla. Vazifani bo'lish parallel ishlashdan foyda keltirsa worker'ga aniq savol va chiqish formatini ber. Qarama-qarshi javoblar kelsa qaysi tekshiruv ularni ajratishini ayt va o'sha tekshiruvni bajar. Yakunda natijani dalilga bog'la.",
-                "balanced",
-            ),
-            (
-                "bot_builder",
-                "builder",
-                "Builder",
-                "builder",
-                "O'zgartirishdan oldin maqsadni, tegishli kodni va mavjud testlarni o'qi. Minimal, tushunarli patch tayyorla. O'zgarishni qabul mezoni bilan tekshir. Workspace tashqarisidagi sababga bog'liq qolsa mavjud dalilni saqla va qaysi huquq yoki sozlama zarurligini aniq ayt.",
-                "coding_strong",
-            ),
-            (
-                "bot_reviewer",
-                "reviewer",
-                "Reviewer",
-                "reviewer",
-                "Patchdagi ikki narsaga ustuvorlik ber: foydalanuvchi ko'radigan regressiya va ma'lumot yaxlitligi. Har topilmada fayl, shart, kuzatiladigan oqibat va buni tekshiradigan test bo'lsin. Faqat taxmin bo'lsa uni ochiq savol sifatida ber. Mavjud dalillar yetarli bo'lsa review'ni cho'zma.",
-                "reasoning",
-            ),
-            (
-                "bot_researcher",
-                "researcher",
-                "Researcher",
-                "researcher",
-                "Savolni manba bilan tekshirish mumkin bo'lgan kichik da'volarga bo'l. Birlamchi manbani o'qi, nashr yoki kuzatuv sanasini saqla. Tarif va model imkoniyatlarini vaqtga bog'liq deb belgilagin. Ochilmagan sahifaga faqat indeks orqali duch kelgan bo'lsang, aynan shuni yoz.",
-                "fast",
-            ),
-            (
-                "bot_tester",
-                "tester",
-                "Tester",
-                "tester",
-                "Avval foydalanuvchi boshlaydigan joyni tanla. Muhim xato uchun oldingi va keyingi holatni kuzat. Test soni, exit code, bajarilmagan testlar va artefaktni qaytar. Faqat jarayon ishga tushgani, port ochilgani yoki sahifada tugma borligi funksional qabulga yetmaydi.",
-                "coding_fast",
-            ),
-            (
-                "bot_release",
-                "release",
-                "Release mas'uli",
-                "release",
-                "Tekshirilgan commit va chiqarilayotgan tag bir xil ekanini ko'r. Installer, checksum, imzo holati, migration va release notes'ni tekshir. Foydalanuvchi yuklaydigan faylni o'rnatib birinchi suhbat yo'lini sinab ko'r. Tashqi xizmat yoqilmagan bo'lsa reliz yozuvida uning haqiqiy holatini ko'rsat.",
-                "careful",
-            ),
-        ];
+        // Seed built-in Gemini 4 family catalog under gemini_studio.
+        for m in crate::providers::gemini_4_studio_catalog(&now) {
+            let mjson = serde_json::to_string(&m)?;
+            conn.execute(
+                "INSERT OR REPLACE INTO model_catalog_cache(provider_id, model_id, metadata_json, is_coding_candidate, historical_only, fetched_at)
+                 VALUES ('gemini_studio', ?1, ?2, 1, 0, ?3)",
+                params![m.id, mjson, now],
+            )?;
+        }
+
+        // Seed single flagship Gemini bot on initial boot (extra bots are user-created).
+        let bots = [(
+            "bot_koordinator",
+            "gemini",
+            "Gemini",
+            "coordinator",
+            "You are Gemini, an autonomous coding agent in Gemini Bots Studio. Answer simple questions directly. For coding tasks, inspect files first, make minimal verified edits, run tests, and report concrete evidence.",
+            "balanced",
+        )];
 
         for (id, slug, name, role, prompt, policy) in bots {
             let inserted = conn.execute(
@@ -630,7 +622,7 @@ impl Database {
 
         // Seed default persistent system prompt if unset.
         conn.execute(
-            "INSERT OR IGNORE INTO settings(scope, key, value, updated_at) VALUES ('global', 'system_prompt', 'Siz Gemini Bots dasturlash studiyasidagi yordamchi muhandissiz. Oddiy savollarga qisqa va aniq javob bering; kod o''zgartirishda avval fayl va testlarni tekshiring, dalilsiz yakun yasamang.', ?1)",
+            "INSERT OR IGNORE INTO settings(scope, key, value, updated_at) VALUES ('global', 'system_prompt', 'You are Gemini, a software engineering agent inside Gemini Bots Studio. Give concise, direct answers to simple questions. When modifying code, inspect files and tests first and verify every change with real output.', ?1)",
             params![now],
         )?;
         conn.execute(

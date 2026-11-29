@@ -14,9 +14,9 @@ export const FolderTreeViewer: React.FC<Props> = ({ tree, onOpenFile }) => {
     return (
       <div className="panel-card">
         <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 8 }}>
-          <strong>Papka tuzilmasi (Asl JSON)</strong>
+          <strong>Project Structure (Raw JSON)</strong>
           <button type="button" className="pill-btn" onClick={() => setShowRaw(false)}>
-            Daraxtga qaytish
+            Tree View
           </button>
         </div>
         <pre className="diff-view">{JSON.stringify(tree, null, 2)}</pre>
@@ -27,9 +27,9 @@ export const FolderTreeViewer: React.FC<Props> = ({ tree, onOpenFile }) => {
   return (
     <div className="panel-card" data-testid="folder-tree-viewer">
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
-        <strong style={{ fontSize: 13 }}>Loyiha tuzilmasi: {tree.name}</strong>
+        <strong style={{ fontSize: 13 }}>Project Structure: {tree.name}</strong>
         <button type="button" className="pill-btn" onClick={() => setShowRaw(true)}>
-          <Code size={13} /> Asl kodni ko&apos;rish
+          <Code size={13} /> Raw JSON
         </button>
       </div>
       <TreeNodeRow node={tree} depth={0} onOpenFile={onOpenFile} />
@@ -74,7 +74,7 @@ const TreeNodeRow: React.FC<{ node: FolderTreeNode; depth: number; onOpenFile?: 
             <span style={{ fontSize: 11, color: 'var(--text-subtle)' }}>{node.size_bytes} B</span>
           )}
           <button type="button" className="pill-btn" style={{ height: 22, padding: '0 6px', fontSize: 11 }} onClick={copyPath}>
-            <Copy size={11} /> {copied ? 'Nusxalandi' : 'Yo‘l'}
+            <Copy size={11} /> {copied ? 'Copied' : 'Copy Path'}
           </button>
           {!isDir && onOpenFile && (
             <button
@@ -83,7 +83,7 @@ const TreeNodeRow: React.FC<{ node: FolderTreeNode; depth: number; onOpenFile?: 
               style={{ height: 22, padding: '0 6px', fontSize: 11 }}
               onClick={() => onOpenFile(node.relative_path)}
             >
-              Ochish
+              Open
             </button>
           )}
         </div>

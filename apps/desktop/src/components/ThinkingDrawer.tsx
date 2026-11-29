@@ -1,6 +1,5 @@
 import React, { useState } from 'react';
-import { ChevronDown, ChevronRight } from 'lucide-react';
-import { GeminiPrismIcon } from './ActivityVisualizer';
+import { ChevronDown, ChevronRight, Loader2 } from 'lucide-react';
 
 export const ThinkingDrawer: React.FC<{
   reasoning: string;
@@ -31,8 +30,8 @@ export const ThinkingDrawer: React.FC<{
         }}
       >
         <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <GeminiPrismIcon active={isStreaming} size={15} />
-          <span>{isStreaming ? 'Model fikrlash jarayoni (jonli oqim)...' : 'Model fikrlash xulosasi'}</span>
+          {isStreaming && <Loader2 size={13} className="studio-spin" style={{ color: 'var(--text-muted)' }} />}
+          <span>{isStreaming ? 'Model reasoning (live stream)...' : 'Model reasoning summary'}</span>
         </span>
         {open ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
       </button>

@@ -74,10 +74,10 @@ pub fn compute_context_breakdown(
     };
 
     let note = if context_limit.is_none() {
-        "Model kontekst limiti noma'lum; foiz chizilmaydi. Bu hisoblagich akkaunt kreditidan alohida."
+        "Model context limit unknown; showing estimated token count only. Separate from billing credits."
             .to_string()
     } else {
-        "Taxminiy keyingi so'rov o'lchovi (oldingi aniq provider usage bilan birga). Billing kreditidan alohida."
+        "Estimated next request budget (paired with prior provider usage). Separate from billing credits."
             .to_string()
     };
 
@@ -239,7 +239,7 @@ mod tests {
     #[test]
     fn context_breakdown_separates_budget_and_warns_at_75_pct() {
         let b = compute_context_breakdown(
-            "qwen/qwen2.5-coder-32b-instruct",
+            "nvidia/nemotron-3-ultra-550b-a55b",
             Some(128_000),
             8_000,
             &"s".repeat(14_000),

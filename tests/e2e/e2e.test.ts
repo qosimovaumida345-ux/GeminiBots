@@ -115,6 +115,38 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
     expect(gStatus.ok).toBe(true);
     expect(gStatus.json.auth).toBeDefined();
     expect(JSON.stringify(gStatus.json)).not.toContain('GOCSPX-');
+
+    const modelsRes = await api('/api/models');
+    expect(modelsRes.ok).toBe(true);
+    const modelIds: string[] = (modelsRes.json.models || []).map((m: any) => m.id);
+    expect(modelIds).toEqual(
+      expect.arrayContaining(['gemini-4-ultra', 'gemini-4-carbon', 'gemini-4-neon', 'gemini-4-argon', 'gemini-4-hydrogen']),
+    );
+    expect(JSON.stringify(modelsRes.json)).not.toContain('gemini-2.5');
+    expect(JSON.stringify(modelsRes.json)).not.toContain('gemini-2.0');
+
+    const botsRes = await api('/api/bots');
+    expect(botsRes.ok).toBe(true);
+    expect(botsRes.json.bots.length).toBe(1);
+    expect(botsRes.json.bots[0].id).toBe('bot_koordinator');
+    expect(botsRes.json.bots[0].name).toBe('Gemini');
+
+    // Enforce Google Auth requirement on gemini_studio runs
+    const unauthRun = await api('/api/runs', {
+      method: 'POST',
+      body: JSON.stringify({
+        conversation_id: 'conv_unauth_gate',
+        workspace_root: null,
+        bot_id: 'bot_koordinator',
+        execution_mode: 'execute',
+        permission_profile: 'ask_every_time',
+        provider_id: 'gemini_studio',
+        model_id: 'gemini-4-ultra',
+        user_prompt: 'Hello',
+      }),
+    });
+    expect(unauthRun.status).toBe(401);
+    expect(unauthRun.json.code).toBe('google_auth_required');
   });
 
   it('Scenario 3 + End-to-End Checkout Bug: Before Fail -> Approval Rejected -> Approval Accepted -> Patch Applied -> Tests Pass + Isolated Browser Verification', async () => {
@@ -164,12 +196,12 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
       body: JSON.stringify({
         conversation_id: conv.json.id,
         workspace_root: tempWs,
-        bot_id: 'bot_builder',
+        bot_id: 'bot_koordinator',
         execution_mode: 'execute',
         permission_profile: 'ask_every_time',
         provider_id: 'ollama',
-        model_id: 'qwen2.5-coder:7b',
-        user_prompt: 'Oddiy savol',
+        model_id: 'local-model',
+        user_prompt: 'Quick check',
       }),
     }).catch(() => null);
     const runId = runInit?.json?.run_id || 'run_manual_gate';
@@ -335,17 +367,30 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
       await page.goto('http://127.0.0.1:4173', { waitUntil: 'networkidle' });
 
       // Dismiss onboarding if shown
-      const offlineBtn = page.getByRole('button', { name: /Oflayn/i });
+      const offlineBtn = page.getByRole('button', { name: /Continue|Offline|Skip/i });
       if (await offlineBtn.isVisible().catch(() => false)) {
         await offlineBtn.click();
       }
 
-      // Verify Dark Mode is active by default!
+      // Verify Dark Mode & crisp 2D SVG Bot Engine!
       const initialTheme = await page.evaluate(() => document.documentElement.getAttribute('data-theme'));
       expect(initialTheme).toBe('dark');
+      const botEngine = await page.getByTestId('gemini-bot-3d').first().getAttribute('data-engine');
+      expect(botEngine).toBe('svg-2d');
 
-      // Check Uzbek O', G', no emojis/slop, greeting present
+      // Verify composer ready, auth gate banner, custom dropdowns, custom project modal & chat-scoped topbar
       await page.waitForSelector('[data-testid="composer-input"]');
+      expect(await page.locator('select').count()).toBe(0);
+      expect(await page.getByTestId('auth-required-banner').isVisible()).toBe(true);
+      expect(await page.getByTestId('chat-topbar').isVisible()).toBe(true);
+
+      await page.getByTestId('execution-mode-select').click();
+      expect(await page.locator('.studio-select-menu').isVisible()).toBe(true);
+      await page.keyboard.press('Escape');
+
+      await page.getByTestId('pick-workspace-btn').click();
+      await page.waitForSelector('[data-testid="project-folder-modal"]');
+      await page.getByTestId('project-folder-modal').getByRole('button', { name: 'Cancel' }).click();
       await page.screenshot({ path: path.join(shotsDir, 'home_1280x800_150dpi.png') });
 
       // Open workspace tree in UI & verify FolderTreeViewer renders + toggle raw view
@@ -360,22 +405,24 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
       });
       expect(treeRes.json.tree.children.length).toBeGreaterThan(0);
 
-      // Navigate to Settings -> save persistent system prompt -> toggle reduced motion -> reload page -> verify persisted!
+      // Navigate to Settings -> confirm chat topbar is hidden -> save persistent system prompt -> toggle reduced motion
       await page.getByTestId('nav-settings-btn').click();
+      expect(await page.getByTestId('chat-topbar').count()).toBe(0);
+      expect(await page.locator('select').count()).toBe(0);
       const promptBox = page.getByTestId('settings-system-prompt-input');
-      await promptBox.fill('O‘zbekcha doimiy qoida: Har doim G‘ va O‘ harflarini to‘g‘ri yoz.');
+      await promptBox.fill('Persistent rule: always verify diffs with tests.');
       await page.getByTestId('settings-save-prompt-btn').click();
       await page.waitForSelector('[data-testid="settings-saved-notice"]');
       await page.getByRole('checkbox').check();
 
       await page.reload({ waitUntil: 'networkidle' });
-      const offlineBtn2 = page.getByRole('button', { name: /Oflayn/i });
+      const offlineBtn2 = page.getByRole('button', { name: /Continue|Offline|Skip/i });
       if (await offlineBtn2.isVisible().catch(() => false)) {
         await offlineBtn2.click();
       }
       await page.getByTestId('nav-settings-btn').click();
       const persistedVal = await page.getByTestId('settings-system-prompt-input').inputValue();
-      expect(persistedVal).toContain('O‘zbekcha doimiy qoida');
+      expect(persistedVal).toContain('Persistent rule');
       const reducedAttr = await page.evaluate(() => document.documentElement.getAttribute('data-reduced-motion'));
       expect(reducedAttr).toBe('true');
 

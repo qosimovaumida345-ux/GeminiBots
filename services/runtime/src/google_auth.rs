@@ -225,6 +225,25 @@ impl GoogleAuthManager {
         })
     }
 
+    pub async fn refresh_cached_avatar_if_remote(&self, db: &Database) {
+        let Ok(Some(raw)) = read_global_setting(db, "google_oauth_profile") else {
+            return;
+        };
+        let Ok(mut profile) = serde_json::from_str::<GoogleUserProfile>(&raw) else {
+            return;
+        };
+        if let Some(ref url) = profile.picture {
+            if url.starts_with("http://") || url.starts_with("https://") {
+                if let Some(data_uri) = inline_google_avatar_data_uri(url).await {
+                    profile.picture = Some(data_uri);
+                    if let Ok(json_str) = serde_json::to_string(&profile) {
+                        let _ = write_global_setting(db, "google_oauth_profile", &json_str);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn logout(&self, db: &Database) -> Result<GoogleAuthStatus> {
         delete_global_setting(db, "google_oauth_tokens")?;
         delete_global_setting(db, "google_oauth_profile")?;
@@ -429,7 +448,13 @@ async fn exchange_code_and_fetch_profile(
         .filter(|s| !s.is_empty())
         .unwrap_or(&email)
         .to_string();
-    let picture = info_json["picture"].as_str().map(str::to_string);
+    let raw_picture = info_json["picture"].as_str().map(str::to_string);
+    let picture = match raw_picture {
+        Some(ref url) if url.starts_with("http://") || url.starts_with("https://") => {
+            Some(inline_google_avatar_data_uri(url).await.unwrap_or_else(|| url.clone()))
+        }
+        other => other,
+    };
     let email_verified = info_json["email_verified"].as_bool();
 
     Ok((
@@ -447,6 +472,45 @@ async fn exchange_code_and_fetch_profile(
             email_verified,
         },
     ))
+}
+
+pub async fn inline_google_avatar_data_uri(url: &str) -> Option<String> {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return None;
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(6))
+        .build()
+        .ok()?;
+    let resp = client
+        .get(url)
+        .header("User-Agent", "Gemini-Bots-Desktop/0.5")
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("image/png")
+        .split(';')
+        .next()
+        .unwrap_or("image/png")
+        .trim()
+        .to_string();
+    if !content_type.starts_with("image/") {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    if bytes.is_empty() || bytes.len() > 512 * 1024 {
+        return None;
+    }
+    use base64::engine::general_purpose::STANDARD;
+    let encoded = STANDARD.encode(&bytes);
+    Some(format!("data:{content_type};base64,{encoded}"))
 }
 
 fn generate_pkce_verifier() -> String {
@@ -693,5 +757,34 @@ mod tests {
         assert!(!after_logout.signed_in);
         assert!(after_logout.user.is_none());
         assert!(after_logout.configured);
+    }
+
+    #[tokio::test]
+    async fn inlines_avatar_png_as_data_uri() {
+        let png_bytes = base64::engine::general_purpose::STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAYAAACNMs+9AAAAFUlEQVR42mP8z8BQz0AEYBxVSF+FABJADveWkH6oAAAAAElFTkSuQmCC")
+            .unwrap();
+        let app = Router::new().route(
+            "/avatar.png",
+            get(move || {
+                let bytes = png_bytes.clone();
+                async move {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "image/png")],
+                        bytes,
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let data_uri = inline_google_avatar_data_uri(&format!("http://{addr}/avatar.png"))
+            .await
+            .expect("Expected inlined avatar data URI");
+        assert!(data_uri.starts_with("data:image/png;base64,"));
     }
 }
