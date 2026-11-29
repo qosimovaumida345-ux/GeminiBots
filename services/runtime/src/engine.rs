@@ -62,6 +62,14 @@ pub struct StartRunRequest {
     pub temperature: Option<f32>,
     #[serde(default)]
     pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub goal_mode: bool,
+}
+
+pub struct ApprovalWaiter {
+    pub run_id: String,
+    pub tool_call_id: String,
+    pub tx: oneshot::Sender<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,7 +85,8 @@ pub struct RunManager {
     pub db: Arc<Database>,
     pub event_bus: broadcast::Sender<RunEvent>,
     pub cancel_flags: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
-    pub approval_waiters: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
+    pub approval_waiters: Arc<Mutex<HashMap<String, ApprovalWaiter>>>,
+    pub live_policies: Arc<Mutex<HashMap<String, (ExecutionMode, PermissionProfile)>>>,
     pub runtime_dir: PathBuf,
     pub global_skills_dir: PathBuf,
     pub desktop: Arc<BotDesktopManager>,
@@ -101,6 +110,7 @@ impl RunManager {
             event_bus: tx,
             cancel_flags: Arc::new(Mutex::new(HashMap::new())),
             approval_waiters: Arc::new(Mutex::new(HashMap::new())),
+            live_policies: Arc::new(Mutex::new(HashMap::new())),
             runtime_dir,
             global_skills_dir,
             desktop,
@@ -109,11 +119,112 @@ impl RunManager {
 
     pub fn notify_approval_waiter(&self, approval_id: &str, approved: bool) -> bool {
         if let Ok(mut map) = self.approval_waiters.lock() {
-            if let Some(tx) = map.remove(approval_id) {
-                return tx.send(approved).is_ok();
+            if let Some(waiter) = map.remove(approval_id) {
+                return waiter.tx.send(approved).is_ok();
             }
         }
         false
+    }
+
+    pub fn set_live_policy(&self, run_id: &str, mode: ExecutionMode, profile: PermissionProfile) {
+        if let Ok(mut map) = self.live_policies.lock() {
+            map.insert(run_id.to_string(), (mode, profile));
+        }
+    }
+
+    pub fn get_live_policy(
+        &self,
+        run_id: &str,
+        fallback_mode: &ExecutionMode,
+        fallback_profile: &PermissionProfile,
+    ) -> (ExecutionMode, PermissionProfile) {
+        if let Ok(map) = self.live_policies.lock() {
+            if let Some((m, p)) = map.get(run_id) {
+                return (m.clone(), p.clone());
+            }
+        }
+        (fallback_mode.clone(), fallback_profile.clone())
+    }
+
+    pub fn update_run_policy(
+        &self,
+        run_id: &str,
+        execution_mode: Option<ExecutionMode>,
+        permission_profile: Option<PermissionProfile>,
+    ) -> Result<(ExecutionMode, PermissionProfile)> {
+        let (cur_mode, cur_perm) = {
+            let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+            let row: (String, String) = conn
+                .query_row(
+                    "SELECT execution_mode, permission_profile FROM runs WHERE id = ?1",
+                    params![run_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(|_| anyhow!("Run not found"))?;
+            let m: ExecutionMode = serde_json::from_str(&format!("\"{}\"", row.0))
+                .unwrap_or(ExecutionMode::Execute);
+            let p: PermissionProfile = serde_json::from_str(&format!("\"{}\"", row.1))
+                .unwrap_or(PermissionProfile::AskEveryTime);
+            let next_m = execution_mode.unwrap_or(m);
+            let next_p = permission_profile.unwrap_or(p);
+            let next_m_str = serde_json::to_string(&next_m)?.trim_matches('"').to_string();
+            let next_p_str = serde_json::to_string(&next_p)?.trim_matches('"').to_string();
+            conn.execute(
+                "UPDATE runs SET execution_mode = ?2, permission_profile = ?3 WHERE id = ?1",
+                params![run_id, next_m_str, next_p_str],
+            )?;
+            (next_m, next_p)
+        };
+
+        self.set_live_policy(run_id, cur_mode.clone(), cur_perm.clone());
+        let mode_label = serde_json::to_string(&cur_mode)?.trim_matches('"').to_string();
+        let perm_label = serde_json::to_string(&cur_perm)?.trim_matches('"').to_string();
+        let _ = self.emit_event(
+            run_id,
+            "policy_updated",
+            None,
+            None,
+            &format!("Live policy switched: {mode_label} / {perm_label}"),
+            None,
+            json!({ "execution_mode": mode_label, "permission_profile": perm_label }),
+        );
+
+        // If user granted AutoApprove or FullAccess mid-run, unblock any waiting approval immediately
+        if matches!(cur_perm, PermissionProfile::AutoApprove | PermissionProfile::FullAccess) {
+            let waiters_to_wake: Vec<(String, ApprovalWaiter)> = {
+                let mut map = self.approval_waiters.lock().unwrap();
+                let matching_ids: Vec<String> = map
+                    .iter()
+                    .filter(|(_, w)| w.run_id == run_id)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                matching_ids
+                    .into_iter()
+                    .filter_map(|id| map.remove(&id).map(|w| (id, w)))
+                    .collect()
+            };
+            if !waiters_to_wake.is_empty() {
+                if let Ok(conn) = self.db.conn.lock() {
+                    let now = Utc::now().to_rfc3339();
+                    let _ = conn.execute("UPDATE runs SET status = 'running' WHERE id = ?1", params![run_id]);
+                    for (appr_id, waiter) in &waiters_to_wake {
+                        let _ = conn.execute(
+                            "UPDATE approvals SET decision = 'approved', decided_at = ?2 WHERE id = ?1 AND (decision IS NULL OR decision = 'pending')",
+                            params![appr_id, now],
+                        );
+                        let _ = conn.execute(
+                            "UPDATE tool_calls SET side_effect_state = 'approved', updated_at = ?2 WHERE id = ?1",
+                            params![waiter.tool_call_id, now],
+                        );
+                    }
+                }
+                for (_id, waiter) in waiters_to_wake {
+                    let _ = waiter.tx.send(true);
+                }
+            }
+        }
+
+        Ok((cur_mode, cur_perm))
     }
 
     pub fn emit_event(
@@ -1292,6 +1403,7 @@ impl RunManager {
         {
             self.cancel_flags.lock().unwrap().insert(run_id.clone(), cancel_tx);
         }
+        self.set_live_policy(&run_id, req.execution_mode.clone(), req.permission_profile.clone());
 
         let (bot_name, bot_prompt, bot_version): (String, String, i64) = {
             let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
@@ -1367,16 +1479,29 @@ impl RunManager {
 
         // Inject compact repo map + Level 1 skills (global + workspace) + project memory into system prompt
         let mut harness_context_parts = vec![global_sys, ws_sys, bot_prompt];
+        let mut active_skill_names: Vec<String> = Vec::new();
         let ws_path_opt = req.workspace_root.as_deref().map(Path::new);
         if let Ok(skills) = scan_skills(&self.db, ws_path_opt, &self.global_skills_dir) {
-            let l1: Vec<String> = skills
-                .into_iter()
-                .filter(|s| s.active_winner)
+            let winners: Vec<_> = skills.into_iter().filter(|s| s.active_winner).collect();
+            let l1: Vec<String> = winners
+                .iter()
                 .map(|s| format!("- {}: {}", s.name, s.description))
                 .collect();
+            active_skill_names = winners.iter().map(|s| s.name.clone()).collect();
             if !l1.is_empty() {
                 harness_context_parts.push(format!("Available Skills (Level 1 metadata — call load_skill before using):\n{}", l1.join("\n")));
             }
+        }
+        if req.goal_mode || req.user_prompt.trim_start().to_lowercase().starts_with("/goal") {
+            harness_context_parts.push(
+                "AUTONOMOUS GOAL MODE ACTIVE: Break the user's goal into 3-8 actionable milestones via update_plan immediately, execute step by step without stopping halfway, verify every claim or change using real tools/tests, and finish cleanly once all plan steps are done."
+                    .into(),
+            );
+        } else if matches!(req.execution_mode, ExecutionMode::PlanOnly) || req.user_prompt.trim_start().to_lowercase().starts_with("/plan") {
+            harness_context_parts.push(
+                "PLAN ONLY MODE ACTIVE: Do NOT modify files or execute destructive commands. Analyze carefully, call update_plan with concrete numbered steps, and present a clear step-by-step plan waiting for confirmation."
+                    .into(),
+            );
         }
         if let Some(ws) = &req.workspace_root {
             if let Ok(tree) = build_folder_tree(Path::new(ws), 2, 80) {
@@ -1481,8 +1606,19 @@ impl RunManager {
             None,
             &format!("{bot_name} started task"),
             None,
-            json!({ "model": req.model_id, "provider": req.provider_id }),
+            json!({ "model": req.model_id, "provider": req.provider_id, "skills": active_skill_names }),
         );
+        if !active_skill_names.is_empty() {
+            let _ = self.emit_event(
+                &run_id,
+                "skills_loaded",
+                Some(&bot_name),
+                None,
+                &format!("Installed Skills Active ({}): {}", active_skill_names.len(), active_skill_names.join(", ")),
+                None,
+                json!({ "skills": active_skill_names }),
+            );
+        }
 
         let full_system = harness_context_parts
             .into_iter()
@@ -1763,7 +1899,8 @@ impl RunManager {
                 Ok(r) => r,
                 Err(e) => {
                     let err_str = e.to_string();
-                    let end = Utc::now().to_rfc3339();
+                    self.live_policies.lock().unwrap().remove(&run_id);
+        let end = Utc::now().to_rfc3339();
                     let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
                     conn.execute(
                         "UPDATE runs SET status='failed', error_message=?2, ended_at=?3 WHERE id=?1",
@@ -1828,6 +1965,11 @@ impl RunManager {
                     json!({ "tool": tc.name }),
                 );
 
+                let (live_mode, live_perm) = self.get_live_policy(
+                    &run_id,
+                    &req.execution_mode,
+                    &req.permission_profile,
+                );
                 let args_val: Value = serde_json::from_str(&tc.arguments_json).unwrap_or(json!({}));
                 match self
                     .execute_tool_call_gated(
@@ -1835,8 +1977,8 @@ impl RunManager {
                         &bot_name,
                         &req.user_prompt,
                         &ws_path,
-                        &req.execution_mode,
-                        &req.permission_profile,
+                        &live_mode,
+                        &live_perm,
                         &req.scope_nonce,
                         &tc.name,
                         &args_val,
@@ -1847,7 +1989,14 @@ impl RunManager {
                     Ok((_out, Some(appr))) => {
                         let (w_tx, w_rx) = oneshot::channel::<bool>();
                         {
-                            self.approval_waiters.lock().unwrap().insert(appr.id.clone(), w_tx);
+                            self.approval_waiters.lock().unwrap().insert(
+                                appr.id.clone(),
+                                ApprovalWaiter {
+                                    run_id: run_id.clone(),
+                                    tool_call_id: appr.tool_call_id.clone(),
+                                    tx: w_tx,
+                                },
+                            );
                         }
                         let mut rx_cancel = cancel_rx.clone();
                         let approved_opt = tokio::select! {
@@ -1949,6 +2098,7 @@ impl RunManager {
             }
         }
 
+        self.live_policies.lock().unwrap().remove(&run_id);
         let end = Utc::now().to_rfc3339();
         if pending_approval.is_none() && !*cancel_rx.borrow() {
             let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;

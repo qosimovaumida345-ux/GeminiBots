@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.6.2] - 2026-11-29
+### Live Policy Switching, Slash & Mention Palette, Installed Badges, Scroll Fix & Clean Desktop Pet
+- **Non-Overlapping Chat Scroll Controls (`App.tsx`, `studio.css`)**: Anchored `Scroll to top` and `Scroll to bottom` buttons inside `.messages-viewport-wrap` with dedicated right gutter spacing so they sit cleanly above `.composer-shell` without colliding with the composer border.
+- **Transparent Draggable Desktop Pet & Markdown Rendering (`PetCompanion.tsx`, `lib.rs`, `studio.css`)**: Disabled Windows DWM rectangular window shadow on `"pet"` (`.shadow(false)`), removed glow halo filters on transparent backgrounds, wired explicit `getCurrentWindow().startDragging()` across the character and bubble header so the companion drags anywhere smoothly, and rendered speech bubbles through `renderSafeMarkdown` instead of plain unparsed `**` text.
+- **Real-Time Live Access & Mode Switching Mid-Run (`engine.rs`, `server.rs`, `runtime.ts`, `App.tsx`)**: Added `PATCH /api/runs/:id/policy` and live `live_policies` state in `RunManager`; switching between `Execute` / `Plan Only` or `Ask Every Time` / `Auto Approve` / `Full Access` updates the running loop immediately and unblocks waiting approval gates on upgrade.
+- **Slash Commands (`/plan`, `/goal`, `/execute`, `/full`, `/auto`, `/ask`, `/computer`) & `@` Mentions (`App.tsx`, `engine.rs`)**: Added keyboard-navigable composer autocomplete for slash modes, installed skills, and bots plus `goal_mode` prompt support.
+- **Installed Status Badges & Chat Skills Popover (`App.tsx`, `SecondaryViews.tsx`, `ModelsStudioView.tsx`)**: Added explicit `Installed` badges on Starter Skills, 1-Click Connector Presets, Plugins, and built-in Models (`Installed · Ready`), plus a live `Skills (N)` popover inside the chat composer footer.
+
 ## [0.6.1] - 2026-11-29
 ### Embedded Production Keys in Local & CI Installers + Clean 1-Click Google Auth UI
 - **Compile-Time Secret Tracking (`services/runtime/build.rs`, `tools/build-sidecar.mjs`)**: Added `cargo:rerun-if-env-changed` tracking for `GEMINI_BOTS_GOOGLE_CLIENT_ID`, `GEMINI_BOTS_GOOGLE_CLIENT_SECRET`, `GEMINI_BOTS_STUDIO_NIM_KEY`, and `GEMINI_BOTS_STUDIO_OPENROUTER_KEY` plus gitignored `.env.build.local` support so local NSIS installer builds always bake all built-in credentials identically to GitHub Actions releases.

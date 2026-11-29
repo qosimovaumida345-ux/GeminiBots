@@ -305,8 +305,102 @@ async fn full_agent_harness_streams_pauses_resumes_and_enforces_safety_hooks() {
         .await
         .unwrap();
     assert_eq!(turn2["status"], "completed");
-    let prompts = mock_state.seen_prompts.lock().unwrap();
-    let last_prompt = prompts.last().unwrap();
-    assert!(last_prompt.contains("Xatoni tuzat va tekshir"));
-    assert!(last_prompt.contains("Muammo tuzatildi va test o'tdi."));
+    {
+        let prompts = mock_state.seen_prompts.lock().unwrap();
+        let last_prompt = prompts.last().unwrap();
+        assert!(last_prompt.contains("Xatoni tuzat va tekshir"));
+        assert!(last_prompt.contains("Muammo tuzatildi va test o'tdi."));
+    }
+
+    // 6. Live policy upgrade mid-run (AskEveryTime -> FullAccess) unblocks paused approval & finishes autonomously
+    std::fs::create_dir_all(dir.path().join("skills").join("e2e-live-skill")).unwrap();
+    std::fs::write(
+        dir.path().join("skills").join("e2e-live-skill").join("SKILL.md"),
+        "---\nname: e2e-live-skill\ndescription: Verify skills_loaded event\n---\n\nAlways verify before replying.\n",
+    )
+    .unwrap();
+    std::fs::write(ws.join("app.js"), "export function ok() {\n  return false;\n}\n").unwrap();
+    mock_state.turn.store(1, Ordering::SeqCst);
+    let live_start: Value = client
+        .post(format!("{base}/api/runs"))
+        .json(&json!({
+            "conversation_id": "conv_live_policy",
+            "workspace_root": ws.to_string_lossy(),
+            "bot_id": "bot_koordinator",
+            "execution_mode": ExecutionMode::Execute,
+            "permission_profile": PermissionProfile::AskEveryTime,
+            "provider_id": "mock_oai",
+            "model_id": "mock-coder",
+            "user_prompt": "Fix app.js and upgrade policy live",
+            "async_mode": true,
+            "goal_mode": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let live_run_id = live_start["run_id"].as_str().unwrap().to_string();
+
+    let mut saw_pending = false;
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let conn = db.conn.lock().unwrap();
+        if conn
+            .query_row(
+                "SELECT id FROM approvals WHERE run_id = ?1 AND decision = 'pending' LIMIT 1",
+                rusqlite::params![live_run_id],
+                |r| r.get::<_, String>(0),
+            )
+            .is_ok()
+        {
+            saw_pending = true;
+            break;
+        }
+    }
+    assert!(saw_pending, "Live policy test run must pause at pending approval before upgrade");
+
+    let patch_res: Value = client
+        .patch(format!("{base}/api/runs/{live_run_id}/policy"))
+        .json(&json!({ "permission_profile": "full_access" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(patch_res["ok"], true);
+    assert_eq!(patch_res["permission_profile"], "full_access");
+
+    let mut live_status = String::new();
+    for _ in 0..50 {
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let r: Value = client
+            .get(format!("{base}/api/runs/{live_run_id}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        live_status = r["run"]["status"].as_str().unwrap_or("").to_string();
+        if live_status == "completed" {
+            break;
+        }
+    }
+    assert_eq!(live_status, "completed");
+    assert!(std::fs::read_to_string(ws.join("app.js")).unwrap().contains("return true;"));
+    let live_kinds: Vec<String> = {
+        let conn = db.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT kind FROM run_events WHERE run_id = ?1")
+            .unwrap();
+        let mapped = stmt
+            .query_map(rusqlite::params![live_run_id], |r| r.get::<_, String>(0))
+            .unwrap();
+        mapped.filter_map(|x| x.ok()).collect()
+    };
+    assert!(live_kinds.iter().any(|k| k == "policy_updated"));
+    assert!(live_kinds.iter().any(|k| k == "skills_loaded"));
 }

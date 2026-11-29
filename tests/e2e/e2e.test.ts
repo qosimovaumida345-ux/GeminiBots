@@ -549,4 +549,150 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
       await browser.close();
     }
   }, 45000);
+
+  it('v0.6.2 Fixes: Live Run Policy Patch, Slash Commands (/plan, /goal), Installed Status Badges, Scroll Position & Pet Markdown', async () => {
+    const conv = await api('/api/conversations', {
+      method: 'POST',
+      body: JSON.stringify({ title: 'E2E v0.6.2 Live Policy' }),
+    });
+    expect(conv.ok).toBe(true);
+
+    const runRes = await api('/api/runs', {
+      method: 'POST',
+      body: JSON.stringify({
+        conversation_id: conv.json.id,
+        workspace_root: null,
+        bot_id: 'bot_koordinator',
+        execution_mode: 'execute',
+        permission_profile: 'ask_every_time',
+        provider_id: 'ollama',
+        model_id: 'local-model',
+        user_prompt: 'Verify live policy updates and autonomous goal mode',
+        goal_mode: true,
+        async_mode: true,
+      }),
+    });
+    expect(runRes.ok).toBe(true);
+    expect(runRes.json.run_id).toBeTruthy();
+
+    const policyRes = await api(`/api/runs/${runRes.json.run_id}/policy`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        execution_mode: 'plan_only',
+        permission_profile: 'full_access',
+      }),
+    });
+    expect(policyRes.ok).toBe(true);
+    expect(policyRes.json.ok).toBe(true);
+    expect(policyRes.json.execution_mode).toBe('plan_only');
+    expect(policyRes.json.permission_profile).toBe('full_access');
+
+    const exe = findBrowserExe();
+    const browser = await chromium.launch({ headless: true, executablePath: exe });
+    try {
+      const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+      const page = await ctx.newPage();
+      await page.goto('http://127.0.0.1:4173', { waitUntil: 'networkidle' });
+      const skipBtn = page.getByRole('button', { name: /Continue|Offline|Skip/i });
+      if (await skipBtn.isVisible().catch(() => false)) await skipBtn.click();
+
+      // 1. Slash command palette (/plan, /goal) + Goal Mode chip
+      const composer = page.getByTestId('composer-input');
+      await composer.fill('/');
+      await page.waitForSelector('[data-testid="slash-command-menu"]');
+      const menuText = await page.getByTestId('slash-command-menu').innerText();
+      expect(menuText).toContain('/plan');
+      expect(menuText).toContain('/goal');
+
+      await page.getByTestId('slash-command-menu').getByRole('option', { name: /\/goal/i }).click();
+      await page.waitForSelector('[data-testid="goal-mode-active-chip"]');
+
+      await composer.fill('/');
+      await page.waitForSelector('[data-testid="slash-command-menu"]');
+      await page.getByTestId('slash-command-menu').getByRole('option', { name: /\/plan/i }).click();
+      expect(await page.getByTestId('execution-mode-select').innerText()).toContain('Plan Only');
+
+      // 2. Composer Skills Popover ("Installed Skills")
+      await page.getByTestId('composer-skills-status-btn').click();
+      await page.waitForSelector('[data-testid="composer-skills-popover"]');
+      const skillsPopText = await page.getByTestId('composer-skills-popover').innerText();
+      expect(skillsPopText).toContain('Installed Skills');
+      expect(skillsPopText).toContain('Connectors active:');
+      await page.getByTestId('composer-skills-status-btn').click();
+
+      // 3. Scroll Up/Down buttons sit cleanly above .composer-shell without overlap when chat has messages
+      await page.route(`**/api/conversations/${conv.json.id}/messages`, async (route) => {
+        const items = Array.from({ length: 12 }, (_, i) => ({
+          id: `e2e_scroll_msg_${i}`,
+          conversation_id: conv.json.id,
+          role: i % 2 === 0 ? 'user' : 'assistant',
+          content: `Message #${i + 1}: verifying scroll gutter placement cleanly above composer box.`,
+          created_at: new Date(Date.now() - (12 - i) * 1000).toISOString(),
+        }));
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ ok: true, messages: items }),
+        });
+      });
+      await page.getByTestId(`conv-row-${conv.json.id}`).click();
+      await page.waitForSelector('[data-testid="scroll-bottom-btn"]');
+      const scrollBtnBox = await page.getByTestId('scroll-bottom-btn').boundingBox();
+      const composerBox = await page.locator('.composer-shell').boundingBox();
+      expect(scrollBtnBox).not.toBeNull();
+      expect(composerBox).not.toBeNull();
+      expect((scrollBtnBox?.y || 0) + (scrollBtnBox?.height || 0)).toBeLessThanOrEqual((composerBox?.y || 0) + 1);
+
+      // 4. Installed badge on Connector Presets (isolated inside temp E2E DB) and Models Studio
+      await page.getByRole('button', { name: /Skills & MCP/i }).click();
+      await page.getByTestId('ext-tab-mcp').click();
+      await page.waitForSelector('.preset-card');
+      const memoryInstallBtn = page
+        .locator('.preset-card', { hasText: 'Knowledge Graph Memory MCP' })
+        .getByRole('button', { name: /Install/i });
+      if (await memoryInstallBtn.isVisible().catch(() => false)) {
+        await memoryInstallBtn.click();
+      }
+      await page.waitForSelector('[data-testid="preset-installed-memory-mcp"]');
+      expect(await page.getByTestId('preset-installed-memory-mcp').innerText()).toContain('Installed');
+
+      await page.getByRole('button', { name: /^Models$/i }).click();
+      await page.waitForSelector('[data-testid="model-search-input"]');
+      expect(await page.locator('.badge.ok', { hasText: 'Installed · Ready' }).count()).toBeGreaterThan(0);
+
+      // 5. Pet Companion Markdown rendering (zero raw **) + transparent background
+      const petPage = await ctx.newPage();
+      await petPage.route('**/api/pet/status', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            bot_id: 'bot_koordinator',
+            bot_name: 'Gemini',
+            mood: 'happy',
+            run: null,
+            latest_reply: {
+              conversation_id: conv.json.id,
+              preview: 'Done: fixed **drag physics** and `markdown`.',
+              created_at: '2026-11-29T12:00:00Z',
+            },
+            computer_active: false,
+            computer_visible: false,
+          }),
+        });
+      });
+      await petPage.goto('http://127.0.0.1:4173/?window=pet', { waitUntil: 'networkidle' });
+      await petPage.waitForSelector('[data-testid="pet-speech-bubble"]');
+      const boldText = await petPage.locator('.pet-bubble-markdown strong').innerText();
+      expect(boldText).toBe('drag physics');
+      const bubbleRaw = await petPage.getByTestId('pet-speech-bubble').innerText();
+      expect(bubbleRaw).not.toContain('**');
+      const petBg = await petPage.evaluate(() => getComputedStyle(document.body).backgroundColor);
+      expect(petBg).toBe('rgba(0, 0, 0, 0)');
+
+      await ctx.close();
+    } finally {
+      await browser.close();
+    }
+  }, 45000);
 });

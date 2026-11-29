@@ -309,21 +309,38 @@ export const ExtensionsView: React.FC<{
                 </button>
               </div>
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 8 }}>
-                {CODEX_SKILL_STARTERS.map((st) => (
-                  <div key={st.name} className="preset-card">
-                    <div>
-                      <strong>{st.name}</strong>
-                      <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 3 }}>{st.description}</div>
+                {CODEX_SKILL_STARTERS.map((st) => {
+                  const matched = skills.find(
+                    (s) => s.name?.toLowerCase() === st.name.toLowerCase() && s.active_winner
+                  );
+                  return (
+                    <div key={st.name} className="preset-card">
+                      <div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <strong>{st.name}</strong>
+                          {matched && (
+                            <span className="badge ok" data-testid={`starter-skill-installed-${st.name}`}>
+                              Installed
+                            </span>
+                          )}
+                        </div>
+                        <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 3 }}>{st.description}</div>
+                      </div>
+                      <button
+                        type="button"
+                        className="pill-btn"
+                        disabled={Boolean(matched)}
+                        onClick={() => void installStarterSkill(st)}
+                      >
+                        {matched ? 'Installed' : (
+                          <>
+                            <Plus size={12} /> Install
+                          </>
+                        )}
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      className="pill-btn"
-                      onClick={() => void installStarterSkill(st)}
-                    >
-                      <Plus size={12} /> Install
-                    </button>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
 
@@ -428,20 +445,42 @@ export const ExtensionsView: React.FC<{
                   </button>
                 </div>
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 8 }}>
-                  {presets.map((p) => (
-                    <div key={p.id} className="preset-card">
-                      <div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                          <strong>{p.name}</strong>
-                          <span className="badge">{p.transport}</span>
+                  {presets.map((p) => {
+                    const installedServer = mcpServers.find(
+                      (m) =>
+                        m.name?.toLowerCase() === p.name.toLowerCase() ||
+                        (m.command_or_url === p.command_or_url &&
+                          JSON.stringify(m.args || []) === JSON.stringify(p.args || []))
+                    );
+                    return (
+                      <div key={p.id} className="preset-card">
+                        <div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                            <strong>{p.name}</strong>
+                            <span className="badge">{p.transport}</span>
+                            {installedServer && (
+                              <span className="badge ok" data-testid={`preset-installed-${p.id}`}>
+                                Installed
+                              </span>
+                            )}
+                          </div>
+                          <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 3 }}>{p.description}</div>
                         </div>
-                        <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 3 }}>{p.description}</div>
+                        <button
+                          type="button"
+                          className="pill-btn"
+                          disabled={Boolean(installedServer)}
+                          onClick={() => void installPresetConnector(p)}
+                        >
+                          {installedServer ? 'Installed' : (
+                            <>
+                              <Plus size={12} /> Install
+                            </>
+                          )}
+                        </button>
                       </div>
-                      <button type="button" className="pill-btn" onClick={() => void installPresetConnector(p)}>
-                        <Plus size={12} /> Install
-                      </button>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             )}
@@ -658,8 +697,22 @@ export const ExtensionsView: React.FC<{
               <div style={{ color: 'var(--text-muted)' }}>No plugins installed yet.</div>
             ) : (
               plugins.map((p) => (
-                <div key={p.manifest.id} style={{ padding: '6px 0', borderBottom: '1px solid var(--border)' }}>
-                  <strong>{p.manifest.id}</strong> <span className="badge">v{p.manifest.version}</span>
+                <div
+                  key={p.manifest.id}
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    padding: '6px 0',
+                    borderBottom: '1px solid var(--border)',
+                  }}
+                >
+                  <div>
+                    <strong>{p.manifest.id}</strong> <span className="badge">v{p.manifest.version}</span>
+                  </div>
+                  <span className={`badge ${p.enabled ? 'ok' : 'warn'}`}>
+                    {p.enabled ? 'Installed · Enabled' : 'Installed · Disabled'}
+                  </span>
                 </div>
               ))
             )}

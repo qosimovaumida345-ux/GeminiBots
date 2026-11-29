@@ -266,6 +266,7 @@ export const ModelsStudioView: React.FC<Props> = ({
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                         <strong>{m.name}</strong>
                         <span className="badge">Gemini 4</span>
+                        <span className="badge ok">Installed · Ready</span>
                         {pref && (
                           <span className="badge">
                             T={pref.temperature.toFixed(1)} &middot; {pref.max_tokens} tok

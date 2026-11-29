@@ -88,6 +88,16 @@ interface DraftAttachment {
   mime_type: string;
 }
 
+const SLASH_COMMANDS = [
+  { cmd: '/plan', title: 'Plan Mode', desc: 'Switch to Plan Only (no edits, structured step plan)' },
+  { cmd: '/goal', title: 'Goal Mode', desc: 'Autonomous multi-step goal loop with live checklist & verification' },
+  { cmd: '/execute', title: 'Execute Mode', desc: 'Switch execution mode back to Execute' },
+  { cmd: '/full', title: 'Full Access', desc: 'Grant Full Access permission profile immediately' },
+  { cmd: '/auto', title: 'Auto Approve', desc: 'Grant Auto Approve permission profile immediately' },
+  { cmd: '/ask', title: 'Ask Every Time', desc: 'Require explicit approval before tool mutations' },
+  { cmd: '/computer', title: 'Bot Computer', desc: 'Open or hide isolated Bot Computer viewer' },
+];
+
 const STARTER_PROMPTS = [
   'Explain project architecture',
   'Find bugs and add unit tests',
@@ -160,6 +170,15 @@ export function App() {
   const [computerDrawerOpen, setComputerDrawerOpen] = useState(false);
   const [botDesktopBusy, setBotDesktopBusy] = useState(false);
   const [petVisible, setPetVisible] = useState(false);
+  const [goalMode, setGoalMode] = useState(false);
+  const [installedSkills, setInstalledSkills] = useState<
+    { id: string; name: string; description: string; source_scope: string; active_winner: boolean }[]
+  >([]);
+  const [installedMcpServers, setInstalledMcpServers] = useState<any[]>([]);
+  const [showSkillsPopover, setShowSkillsPopover] = useState(false);
+  const [paletteIndex, setPaletteIndex] = useState(0);
+  const skillsPopoverRef = useRef<HTMLDivElement | null>(null);
+  const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
 
   const [voiceModel, setVoiceModel] = useState('heygen/heygen-voice-1-turbo');
   const [voiceName, setVoiceName] = useState('nadine');
@@ -209,7 +228,7 @@ export function App() {
   };
 
   const loadInitialData = async (api: RuntimeApiClient) => {
-    const [provRes, modRes, botRes, convRes, setRes, authRes, wsRes, compRes] = await Promise.all([
+    const [provRes, modRes, botRes, convRes, setRes, authRes, wsRes, compRes, skRes, mcpRes] = await Promise.all([
       api.req<{ providers: ProviderConfig[] }>('/api/providers'),
       api.req<{ models: ModelMetadata[] }>('/api/models'),
       api.req<{ bots: BotProfile[] }>('/api/bots'),
@@ -218,6 +237,8 @@ export function App() {
       api.req<{ auth: GoogleAuthStatus }>('/api/auth/google/status').catch(() => ({ auth: null })),
       api.req<{ workspaces: { id?: string; name?: string; root_path: string }[] }>('/api/workspaces').catch(() => ({ workspaces: [] })),
       api.getComputerState().catch(() => ({ state: null })),
+      api.req<{ skills: any[] }>('/api/skills').catch(() => ({ skills: [] })),
+      api.req<{ servers: any[] }>('/api/mcp/servers').catch(() => ({ servers: [] })),
     ]);
 
     setProviders(provRes.providers);
@@ -225,6 +246,8 @@ export function App() {
     setBots(botRes.bots);
     setConversations(convRes.conversations);
     setRecentWorkspaces(wsRes.workspaces || []);
+    setInstalledSkills((skRes.skills || []).filter((s) => s.active_winner));
+    setInstalledMcpServers(mcpRes.servers || []);
     if (compRes?.state) {
       setBotComputerState(compRes.state);
       if (compRes.state.active) {
@@ -292,6 +315,29 @@ export function App() {
   useEffect(() => {
     setSidebarAvatarFailed(false);
   }, [googleAuthStatus?.user?.picture]);
+
+  useEffect(() => {
+    if (!client || view !== 'chat') return;
+    const q = workspaceRoot ? `?workspace_root=${encodeURIComponent(workspaceRoot)}` : '';
+    Promise.all([
+      client.req<{ skills: any[] }>(`/api/skills${q}`).catch(() => ({ skills: [] })),
+      client.req<{ servers: any[] }>('/api/mcp/servers').catch(() => ({ servers: [] })),
+    ]).then(([skRes, mcpRes]) => {
+      setInstalledSkills((skRes.skills || []).filter((s) => s.active_winner));
+      setInstalledMcpServers(mcpRes.servers || []);
+    });
+  }, [client, view, workspaceRoot]);
+
+  useEffect(() => {
+    if (!showSkillsPopover) return;
+    const onDown = (e: MouseEvent) => {
+      if (skillsPopoverRef.current && !skillsPopoverRef.current.contains(e.target as Node)) {
+        setShowSkillsPopover(false);
+      }
+    };
+    window.addEventListener('mousedown', onDown);
+    return () => window.removeEventListener('mousedown', onDown);
+  }, [showSkillsPopover]);
 
   useEffect(() => {
     if (!showModelPopover) return;
@@ -545,7 +591,69 @@ export function App() {
       setShowGoogleAuthModal(true);
       return;
     }
-    const promptText = currentDraft.trim() || 'Explain the attached image(s) and help me with them.';
+    let rawPromptText = currentDraft.trim() || 'Explain the attached image(s) and help me with them.';
+    let effectiveMode: ExecutionMode = executionMode;
+    let effectiveGoalMode = goalMode;
+    let effectivePerm: PermissionProfile = permissionProfile;
+
+    const lowerTrim = rawPromptText.toLowerCase();
+    if (lowerTrim === '/computer') {
+      setCurrentDraft('');
+      await handleToggleBotComputer();
+      return;
+    }
+    if (lowerTrim === '/full') {
+      setCurrentDraft('');
+      handleChangePermissionProfile('full_access');
+      return;
+    }
+    if (lowerTrim === '/auto') {
+      setCurrentDraft('');
+      handleChangePermissionProfile('auto_approve');
+      return;
+    }
+    if (lowerTrim === '/ask') {
+      setCurrentDraft('');
+      handleChangePermissionProfile('ask_every_time');
+      return;
+    }
+    if (/^\/plan(?:\s+|$)/i.test(rawPromptText)) {
+      effectiveMode = 'plan_only';
+      effectiveGoalMode = false;
+      setExecutionMode('plan_only');
+      setGoalMode(false);
+      const rest = rawPromptText.replace(/^\/plan\s*/i, '').trim();
+      if (!rest) {
+        setCurrentDraft('');
+        setRunStatusText('Switched to Plan Only mode');
+        return;
+      }
+      rawPromptText = rest;
+    } else if (/^\/goal(?:\s+|$)/i.test(rawPromptText)) {
+      effectiveMode = 'execute';
+      effectiveGoalMode = true;
+      setExecutionMode('execute');
+      setGoalMode(true);
+      const rest = rawPromptText.replace(/^\/goal\s*/i, '').trim();
+      if (!rest) {
+        setCurrentDraft('');
+        setRunStatusText('Goal Mode active — enter your goal');
+        return;
+      }
+      rawPromptText = rest;
+    } else if (/^\/execute(?:\s+|$)/i.test(rawPromptText)) {
+      effectiveMode = 'execute';
+      setExecutionMode('execute');
+      const rest = rawPromptText.replace(/^\/execute\s*/i, '').trim();
+      if (!rest) {
+        setCurrentDraft('');
+        setRunStatusText('Switched to Execute mode');
+        return;
+      }
+      rawPromptText = rest;
+    }
+
+    const promptText = rawPromptText;
     setCurrentDraft('');
     const sentAtts = attachments.map((a) => ({
       name: a.name,
@@ -583,7 +691,7 @@ export function App() {
     setLiveSubagents([]);
     setPendingApproval(null);
     setRunStatusState('running');
-    setRunStatusText('Sending request...');
+    setRunStatusText(effectiveGoalMode ? 'Goal Mode started...' : 'Sending request...');
 
     const pref = modelPrefs[selectedModelId];
 
@@ -594,8 +702,8 @@ export function App() {
           conversation_id: activeConvId,
           workspace_root: workspaceRoot,
           bot_id: selectedBotId,
-          execution_mode: executionMode,
-          permission_profile: permissionProfile,
+          execution_mode: effectiveMode,
+          permission_profile: effectivePerm,
           provider_id: selectedProviderId,
           model_id: selectedModelId,
           user_prompt: promptText,
@@ -603,6 +711,7 @@ export function App() {
           async_mode: true,
           temperature: pref?.temperature ?? null,
           max_tokens: pref?.max_tokens ?? null,
+          goal_mode: effectiveGoalMode,
         }),
       });
 
@@ -687,6 +796,10 @@ export function App() {
         } else if (ev.kind === 'computer_updated') {
           setComputerDrawerOpen(true);
           void client.getComputerState().then((r) => setBotComputerState(r.state)).catch(() => {});
+        } else if (ev.kind === 'policy_updated') {
+          setRunStatusText(ev.summary);
+        } else if (ev.kind === 'skills_loaded') {
+          setRunStatusText(ev.summary);
         } else if (ev.kind === 'approval_required') {
           setPendingApproval(ev.payload as unknown as ApprovalRequestPayload);
           setRunStatusState('waiting');
@@ -1027,6 +1140,126 @@ export function App() {
   const handleTogglePet = async () => {
     const next = await setPetWindowVisible(!petVisible);
     setPetVisible(next);
+  };
+
+  const handleChangeExecutionMode = (nextMode: ExecutionMode) => {
+    setExecutionMode(nextMode);
+    if (nextMode === 'plan_only') {
+      setGoalMode(false);
+    }
+    if (client && activeRunId) {
+      void client
+        .updateRunPolicy(activeRunId, { execution_mode: nextMode })
+        .then(() => {
+          setRunStatusText(`Live mode updated: ${nextMode === 'plan_only' ? 'Plan Only' : 'Execute'}`);
+        })
+        .catch(() => {});
+    }
+  };
+
+  const handleChangePermissionProfile = (nextPerm: PermissionProfile) => {
+    setPermissionProfile(nextPerm);
+    if (client && activeRunId) {
+      if (nextPerm === 'auto_approve' || nextPerm === 'full_access') {
+        if (pendingApproval) {
+          setPendingApproval(null);
+          setRunStatusState('running');
+          setRunStatusText('Access upgraded live — resuming agent...');
+        }
+      }
+      void client
+        .updateRunPolicy(activeRunId, { permission_profile: nextPerm })
+        .then(() => {
+          setRunStatusText(
+            `Access updated live: ${
+              nextPerm === 'full_access'
+                ? 'Full Access'
+                : nextPerm === 'auto_approve'
+                  ? 'Auto Approve'
+                  : 'Ask Every Time'
+            }`
+          );
+        })
+        .catch(() => {});
+    }
+  };
+
+  const paletteState = useMemo(() => {
+    const slashMatch = currentDraft.match(/(?:^|\s)(\/[a-z]*)$/i);
+    if (slashMatch) {
+      const q = slashMatch[1].toLowerCase();
+      const items = SLASH_COMMANDS.filter((c) => c.cmd.startsWith(q)).map((c) => ({
+        kind: 'slash' as const,
+        key: c.cmd,
+        label: c.cmd,
+        subtitle: c.desc,
+      }));
+      return { token: slashMatch[1], items };
+    }
+    const mentionMatch = currentDraft.match(/(?:^|\s)(@[a-z0-9_-]*)$/i);
+    if (mentionMatch) {
+      const q = mentionMatch[1].slice(1).toLowerCase();
+      const skillItems = installedSkills
+        .filter((s) => s.name.toLowerCase().includes(q))
+        .map((s) => ({
+          kind: 'skill' as const,
+          key: `skill:${s.name}`,
+          label: `@${s.name}`,
+          subtitle: `Installed skill (${s.source_scope}): ${s.description}`,
+        }));
+      const botItems = bots
+        .filter((b) => b.name.toLowerCase().includes(q))
+        .map((b) => ({
+          kind: 'bot' as const,
+          key: `bot:${b.id}`,
+          label: `@${b.name}`,
+          subtitle: `Bot (${b.role})`,
+        }));
+      return { token: mentionMatch[1], items: [...skillItems, ...botItems].slice(0, 8) };
+    }
+    return { token: '', items: [] as { kind: 'slash' | 'skill' | 'bot'; key: string; label: string; subtitle: string }[] };
+  }, [currentDraft, installedSkills, bots]);
+
+  useEffect(() => {
+    setPaletteIndex(0);
+  }, [paletteState.token]);
+
+  const applyPaletteSelection = (item: { kind: 'slash' | 'skill' | 'bot'; key: string; label: string }) => {
+    const suffixStrip = (draft: string, token: string) =>
+      token ? draft.slice(0, draft.length - token.length) : draft;
+
+    if (item.kind === 'slash') {
+      const cleaned = suffixStrip(currentDraft, paletteState.token).trimStart();
+      if (item.label === '/plan') {
+        handleChangeExecutionMode('plan_only');
+        setCurrentDraft(cleaned);
+        setRunStatusText('Plan Mode active — describe what to plan');
+      } else if (item.label === '/goal') {
+        setGoalMode(true);
+        handleChangeExecutionMode('execute');
+        setCurrentDraft(cleaned);
+        setRunStatusText('Goal Mode active — autonomous checklist & verification');
+      } else if (item.label === '/execute') {
+        handleChangeExecutionMode('execute');
+        setCurrentDraft(cleaned);
+      } else if (item.label === '/full') {
+        handleChangePermissionProfile('full_access');
+        setCurrentDraft(cleaned);
+      } else if (item.label === '/auto') {
+        handleChangePermissionProfile('auto_approve');
+        setCurrentDraft(cleaned);
+      } else if (item.label === '/ask') {
+        handleChangePermissionProfile('ask_every_time');
+        setCurrentDraft(cleaned);
+      } else if (item.label === '/computer') {
+        setCurrentDraft(cleaned);
+        void handleToggleBotComputer();
+      }
+    } else {
+      const base = suffixStrip(currentDraft, paletteState.token);
+      setCurrentDraft(`${base}${item.label} `);
+    }
+    composerInputRef.current?.focus();
   };
 
   const filteredConversations = useMemo(() => {
@@ -1445,7 +1678,7 @@ export function App() {
                         <p>Ask anything or open a project folder to run an autonomous coding agent.</p>
                       </div>
                     ) : (
-                      <>
+                      <div className="messages-viewport-wrap">
                         <div className="messages-scroll" ref={messagesScrollRef}>
                           {messages.map((m) =>
                             m.role === 'user' ? (
@@ -1572,7 +1805,7 @@ export function App() {
                             <ArrowDown size={15} />
                           </button>
                         </div>
-                      </>
+                      </div>
                     )}
 
                     <div
@@ -1632,16 +1865,73 @@ export function App() {
                         </div>
                       )}
 
+                      {goalMode && (
+                        <div style={{ display: 'flex', gap: 6, marginBottom: 8 }}>
+                          <span className="composer-mode-chip" data-testid="goal-mode-active-chip">
+                            Goal Mode Active
+                            <button
+                              type="button"
+                              className="attachment-remove-btn"
+                              aria-label="Exit Goal Mode"
+                              onClick={() => setGoalMode(false)}
+                            >
+                              <X size={11} />
+                            </button>
+                          </span>
+                        </div>
+                      )}
+
+                      {paletteState.items.length > 0 && (
+                        <div className="slash-menu" role="listbox" data-testid="slash-command-menu">
+                          {paletteState.items.map((item, idx) => (
+                            <button
+                              key={item.key}
+                              type="button"
+                              role="option"
+                              aria-selected={idx === paletteIndex}
+                              className={`slash-menu-item ${idx === paletteIndex ? 'active' : ''}`}
+                              onClick={() => applyPaletteSelection(item)}
+                            >
+                              <strong>{item.label}</strong>
+                              <span className="slash-menu-desc">{item.subtitle}</span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
                       <textarea
+                        ref={composerInputRef}
                         data-testid="composer-input"
                         className="composer-textarea"
-                        placeholder="Ask anything, paste/drop an image, or describe a coding task... (Enter to send, Shift+Enter for newline)"
+                        placeholder="Ask anything, type /plan or /goal, paste/drop an image... (Enter to send)"
                         value={currentDraft}
                         onChange={(e) => setCurrentDraft(e.target.value)}
                         onPaste={handleComposerPaste}
                         onCompositionStart={() => setIsComposingIme(true)}
                         onCompositionEnd={() => setIsComposingIme(false)}
                         onKeyDown={(e) => {
+                          if (paletteState.items.length > 0) {
+                            if (e.key === 'ArrowDown') {
+                              e.preventDefault();
+                              setPaletteIndex((prev) => (prev + 1) % paletteState.items.length);
+                              return;
+                            }
+                            if (e.key === 'ArrowUp') {
+                              e.preventDefault();
+                              setPaletteIndex((prev) => (prev - 1 + paletteState.items.length) % paletteState.items.length);
+                              return;
+                            }
+                            if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && !isComposingIme)) {
+                              e.preventDefault();
+                              applyPaletteSelection(paletteState.items[paletteIndex] || paletteState.items[0]);
+                              return;
+                            }
+                            if (e.key === 'Escape') {
+                              e.preventDefault();
+                              setCurrentDraft(currentDraft.slice(0, currentDraft.length - paletteState.token.length));
+                              return;
+                            }
+                          }
                           if (e.key === 'Enter' && !e.shiftKey && !isComposingIme) {
                             e.preventDefault();
                             handleSend();
@@ -1687,7 +1977,7 @@ export function App() {
                             ariaLabel="Execution Mode"
                             testId="execution-mode-select"
                             value={executionMode}
-                            onChange={(val) => setExecutionMode(val as ExecutionMode)}
+                            onChange={(val) => handleChangeExecutionMode(val as ExecutionMode)}
                             options={[
                               { value: 'execute', label: 'Execute' },
                               { value: 'plan_only', label: 'Plan Only' },
@@ -1700,13 +1990,76 @@ export function App() {
                             ariaLabel="Permission Profile"
                             testId="permission-profile-select"
                             value={permissionProfile}
-                            onChange={(val) => setPermissionProfile(val as PermissionProfile)}
+                            onChange={(val) => handleChangePermissionProfile(val as PermissionProfile)}
                             options={[
                               { value: 'ask_every_time', label: 'Ask Every Time' },
                               { value: 'auto_approve', label: 'Auto Approve' },
                               { value: 'full_access', label: 'Full Access' },
                             ]}
                           />
+
+                          <div ref={skillsPopoverRef} style={{ position: 'relative' }}>
+                            <button
+                              type="button"
+                              className="pill-btn"
+                              style={{ minHeight: 29, fontSize: 12 }}
+                              data-testid="composer-skills-status-btn"
+                              onClick={() => setShowSkillsPopover(!showSkillsPopover)}
+                              title="View active installed Skills & Connectors"
+                            >
+                              <Puzzle size={13} />
+                              <span>Skills ({installedSkills.length})</span>
+                            </button>
+
+                            {showSkillsPopover && (
+                              <div className="skills-popover" data-testid="composer-skills-popover">
+                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                  <strong style={{ fontSize: 12.5 }}>
+                                    Installed Skills ({installedSkills.length})
+                                  </strong>
+                                  <button
+                                    type="button"
+                                    className="pill-btn"
+                                    style={{ minHeight: 22, padding: '0 8px', fontSize: 11 }}
+                                    onClick={() => {
+                                      setShowSkillsPopover(false);
+                                      setView('extensions');
+                                    }}
+                                  >
+                                    Manage
+                                  </button>
+                                </div>
+                                {installedSkills.length === 0 ? (
+                                  <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                                    No skills installed yet. Click Manage to install starter or custom skills.
+                                  </div>
+                                ) : (
+                                  <div style={{ display: 'grid', gap: 6 }}>
+                                    {installedSkills.map((sk) => (
+                                      <div
+                                        key={sk.id}
+                                        style={{
+                                          fontSize: 12,
+                                          paddingBottom: 5,
+                                          borderBottom: '1px solid var(--border)',
+                                        }}
+                                      >
+                                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                          <strong>@{sk.name}</strong>
+                                          <span className="badge ok">Installed · {sk.source_scope}</span>
+                                        </div>
+                                        <div style={{ color: 'var(--text-muted)', marginTop: 2 }}>{sk.description}</div>
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+                                <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                                  Connectors active: {installedMcpServers.filter((m) => m.enabled).length} /{' '}
+                                  {installedMcpServers.length}
+                                </div>
+                              </div>
+                            )}
+                          </div>
                         </div>
 
                         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>

@@ -139,6 +139,7 @@ pub fn run() {
             .inner_size(pet_w, pet_h)
             .decorations(false)
             .transparent(true)
+            .shadow(false)
             .always_on_top(true)
             .skip_taskbar(true)
             .resizable(false)

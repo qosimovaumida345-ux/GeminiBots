@@ -113,6 +113,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/runs", post(start_run))
         .route("/api/runs/:id", get(get_run))
         .route("/api/runs/:id/events", get(stream_run_events))
+        .route("/api/runs/:id/policy", patch(update_run_policy))
         .route("/api/runs/:id/cancel", post(cancel_run))
         .route("/api/runs/:id/tool", post(run_direct_tool))
         .route("/api/approvals/:id", post(decide_approval))
@@ -149,7 +150,7 @@ pub fn build_router(state: AppState) -> Router {
 }
 
 async fn healthz() -> Json<Value> {
-    Json(json!({ "ok": true, "service": "gemini-bots-runtime", "version": "0.6.1" }))
+    Json(json!({ "ok": true, "service": "gemini-bots-runtime", "version": "0.6.2" }))
 }
 
 async fn readyz(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
@@ -772,6 +773,8 @@ struct ApiStartRunBody {
     async_mode: Option<bool>,
     temperature: Option<f32>,
     max_tokens: Option<u32>,
+    #[serde(default)]
+    goal_mode: bool,
 }
 
 async fn start_run(
@@ -809,6 +812,7 @@ async fn start_run(
         attachments: body.attachments,
         temperature: body.temperature,
         max_tokens: body.max_tokens,
+        goal_mode: body.goal_mode,
     };
 
     if body.async_mode.unwrap_or(false) {
@@ -862,6 +866,30 @@ async fn start_run(
 
     let out = state.runs.run_prompt(req).await.map_err(err_resp)?;
     Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct UpdateRunPolicyBody {
+    execution_mode: Option<ExecutionMode>,
+    permission_profile: Option<PermissionProfile>,
+}
+
+async fn update_run_policy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+    Json(body): Json<UpdateRunPolicyBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let (next_mode, next_perm) = state
+        .runs
+        .update_run_policy(&id, body.execution_mode, body.permission_profile)
+        .map_err(err_resp)?;
+    Ok(Json(json!({
+        "ok": true,
+        "execution_mode": next_mode,
+        "permission_profile": next_perm,
+    })))
 }
 
 async fn get_run(

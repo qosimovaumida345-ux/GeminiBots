@@ -333,6 +333,16 @@ export class RuntimeApiClient {
   async getPetStatus(): Promise<PetStatusInfo> {
     return this.req('/api/pet/status');
   }
+
+  async updateRunPolicy(
+    runId: string,
+    payload: { execution_mode?: ExecutionMode; permission_profile?: PermissionProfile }
+  ): Promise<{ ok: boolean; execution_mode: ExecutionMode; permission_profile: PermissionProfile }> {
+    return this.req(`/api/runs/${encodeURIComponent(runId)}/policy`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  }
 }
 
 export interface SkillInstallPayload {

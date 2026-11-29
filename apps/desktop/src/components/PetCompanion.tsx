@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { EyeOff, ExternalLink, Sparkles, X } from 'lucide-react';
+import { CheckCircle2, EyeOff, ExternalLink, GripHorizontal, Sparkles, X } from 'lucide-react';
 import {
   BotAvatarConfig,
   BotMood,
@@ -7,10 +7,12 @@ import {
   getDefaultAvatarForBot,
   normalizeBotFinish,
 } from './GeminiBot3D';
+import { renderSafeMarkdown } from '../lib/markdown';
 import {
   PetStatusInfo,
   RuntimeApiClient,
   detectRuntimeConnection,
+  isTauriEnvironment,
   openMainWindowFromPet,
   setPetWindowVisible,
 } from '../lib/runtime';
@@ -41,6 +43,14 @@ function mapPetMood(status?: PetStatusInfo | null): BotMood {
   return 'idle';
 }
 
+async function startPetWindowDrag() {
+  if (!isTauriEnvironment()) return;
+  try {
+    const { getCurrentWindow } = await import('@tauri-apps/api/window');
+    await getCurrentWindow().startDragging();
+  } catch {}
+}
+
 export const PetCompanion: React.FC = () => {
   const clientRef = useRef<RuntimeApiClient | null>(null);
   const [pet, setPet] = useState<PetStatusInfo | null>(null);
@@ -63,7 +73,7 @@ export const PetCompanion: React.FC = () => {
         }
       } catch {}
       if (active) {
-        timer = window.setTimeout(poll, 1800);
+        timer = window.setTimeout(poll, 1600);
       }
     };
 
@@ -89,6 +99,12 @@ export const PetCompanion: React.FC = () => {
     pet?.latest_reply?.preview && replyStamp && replyStamp !== dismissedStamp
   );
 
+  const renderedReplyHtml = useMemo(() => {
+    const preview = pet?.latest_reply?.preview?.trim();
+    if (!preview) return '';
+    return renderSafeMarkdown(preview, false);
+  }, [pet?.latest_reply?.preview]);
+
   const handleOpenChat = async () => {
     const convId = pet?.run?.conversation_id || pet?.latest_reply?.conversation_id || null;
     await openMainWindowFromPet(convId);
@@ -106,27 +122,29 @@ export const PetCompanion: React.FC = () => {
     }
   };
 
+  const handleDragMouseDown = (e: React.MouseEvent) => {
+    if (e.button !== 0) return;
+    if ((e.target as HTMLElement)?.closest('button, a')) return;
+    e.preventDefault();
+    void startPetWindowDrag();
+  };
+
   return (
     <div
       className="pet-stage"
       data-testid="pet-companion-stage"
       onMouseEnter={() => setHovering(true)}
       onMouseLeave={() => setHovering(false)}
+      onMouseDown={handleDragMouseDown}
     >
       {(showWorking || showReplyBubble) && (
         <div
           className={`pet-bubble ${showWorking ? 'working' : 'completed'}`}
           data-testid="pet-speech-bubble"
-          onClick={handleOpenChat}
-          role="button"
-          tabIndex={0}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') void handleOpenChat();
-          }}
         >
-          <div className="pet-bubble-header">
+          <div className="pet-bubble-header" onMouseDown={handleDragMouseDown} title="Drag to move pet">
             <span className="pet-bubble-title">
-              <Sparkles size={11} />
+              {showWorking ? <Sparkles size={11} /> : <CheckCircle2 size={11} />}
               {showWorking ? `${pet?.bot_name || 'Gemini'} is working` : `${pet?.bot_name || 'Gemini'} replied`}
             </span>
             {!showWorking && (
@@ -140,20 +158,29 @@ export const PetCompanion: React.FC = () => {
               </button>
             )}
           </div>
-          <div className="pet-bubble-body">
-            {showWorking
-              ? pet?.computer_active
-                ? 'Using isolated bot desktop...'
-                : 'Executing current task...'
-              : pet?.latest_reply?.preview}
-          </div>
-          <div className="pet-bubble-foot">
-            <ExternalLink size={10} /> Click to open Studio
+          {showWorking ? (
+            <div className="pet-bubble-body">
+              {pet?.computer_active ? 'Using isolated bot desktop...' : 'Executing current task...'}
+            </div>
+          ) : (
+            <div
+              className="pet-bubble-body pet-bubble-markdown reading-prose"
+              dangerouslySetInnerHTML={{ __html: renderedReplyHtml }}
+            />
+          )}
+          <div className="pet-bubble-actions">
+            <button type="button" className="pet-bubble-open-btn" onClick={handleOpenChat}>
+              <ExternalLink size={10} /> Open Chat
+            </button>
           </div>
         </div>
       )}
 
-      <div className="pet-character-wrap" data-tauri-drag-region>
+      <div
+        className="pet-character-wrap"
+        onMouseDown={handleDragMouseDown}
+        title="Drag to move Gemini companion anywhere on your desktop"
+      >
         <div className={`pet-float-motion ${mood}`}>
           <GeminiBot3D
             shape={avatar.shape}
@@ -167,6 +194,14 @@ export const PetCompanion: React.FC = () => {
       </div>
 
       <div className={`pet-dock-bar ${hovering || !showReplyBubble ? 'visible' : ''}`}>
+        <span
+          className="pet-drag-grip"
+          onMouseDown={handleDragMouseDown}
+          title="Drag desktop companion"
+          aria-label="Drag desktop companion"
+        >
+          <GripHorizontal size={12} />
+        </span>
         <button
           type="button"
           className="pet-dock-btn"
