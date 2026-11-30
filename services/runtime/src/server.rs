@@ -1129,6 +1129,8 @@ struct ApiStartRunBody {
     temperature: Option<f32>,
     max_tokens: Option<u32>,
     #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
     goal_mode: bool,
     #[serde(default)]
     boost_mode: bool,
@@ -1433,6 +1435,7 @@ async fn start_run(
         attachments: body.attachments,
         temperature: body.temperature,
         max_tokens: body.max_tokens,
+        reasoning_effort: body.reasoning_effort,
         goal_mode: body.goal_mode,
         boost_mode: body.boost_mode,
         teamwork_mode: body.teamwork_mode,
@@ -5066,6 +5069,7 @@ pub async fn run_due_schedules_once(state: &AppState) -> usize {
             attachments: Vec::new(),
             temperature: Some(0.2),
             max_tokens: None,
+            reasoning_effort: None,
             goal_mode: false,
             boost_mode: false,
             teamwork_mode: false,

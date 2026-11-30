@@ -103,7 +103,7 @@ import {
 } from './components/GeminiBot3D';
 import { BotStudioView } from './components/BotStudioView';
 import { GoogleAuthModal, type GoogleAuthStatus } from './components/GoogleAuthModal';
-import { ModelsStudioView, type ModelPreference } from './components/ModelsStudioView';
+import { ModelsStudioView, type ModelPreference, type ReasoningEffort } from './components/ModelsStudioView';
 import { WorkspaceCodePanel, type ChangedFileEntry } from './components/WorkspaceCodePanel';
 import type { WorkbenchTabId } from './components/WorkbenchToolsDrawer';
 import { ExtensionsView, SchedulesView } from './components/SecondaryViews';
@@ -472,6 +472,10 @@ export function App() {
   const [selectedBotId, setSelectedBotId] = useState<string>('bot_koordinator');
   const [selectedProviderId, setSelectedProviderId] = useState<string>('gemini_studio');
   const [selectedModelId, setSelectedModelId] = useState<string>('gemini-4-ultra');
+  const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>(() => {
+    const saved = localStorage.getItem('gemini_bots_reasoning_effort');
+    return saved === 'medium' || saved === 'high' ? saved : 'low';
+  });
   const [executionMode, setExecutionMode] = useState<ExecutionMode>('execute');
   const [permissionProfile, setPermissionProfile] = useState<PermissionProfile>('ask_every_time');
 
@@ -1447,6 +1451,10 @@ export function App() {
 
   const handleSaveModelPref = async (modelId: string, pref: ModelPreference) => {
     setModelPrefs((prev) => ({ ...prev, [modelId]: pref }));
+    if (modelId === selectedModelId && pref.reasoning_effort) {
+      setReasoningEffort(pref.reasoning_effort);
+      localStorage.setItem('gemini_bots_reasoning_effort', pref.reasoning_effort);
+    }
     if (!client) return;
     await client.req('/api/settings', {
       method: 'PUT',
@@ -2700,6 +2708,7 @@ export function App() {
             async_mode: true,
             temperature: pref?.temperature ?? null,
             max_tokens: pref?.max_tokens ?? null,
+            reasoning_effort: reasoningEffort,
             goal_mode: parsed.goalMode,
             boost_mode: parsed.boostMode,
             teamwork_mode: parsed.teamworkMode,
@@ -3678,6 +3687,11 @@ export function App() {
   const handleTogglePet = async () => {
     const next = await setPetWindowVisible(!petVisible);
     setPetVisible(next);
+  };
+
+  const handleChangeReasoningEffort = (nextEffort: ReasoningEffort) => {
+    setReasoningEffort(nextEffort);
+    localStorage.setItem('gemini_bots_reasoning_effort', nextEffort);
   };
 
   const handleChangeExecutionMode = (nextMode: ExecutionMode) => {
@@ -5432,6 +5446,10 @@ export function App() {
                                       onClick={() => {
                                         setSelectedProviderId(m.provider_id);
                                         setSelectedModelId(m.id);
+                                        const prefEffort = modelPrefs[m.id]?.reasoning_effort;
+                                        if (prefEffort) {
+                                          handleChangeReasoningEffort(prefEffort);
+                                        }
                                         setShowModelPopover(false);
                                         if (client) {
                                           syncConvMeta(client, activeConvId, {
@@ -5462,6 +5480,20 @@ export function App() {
                               </div>
                             )}
                           </div>
+
+                          <StudioSelect
+                            compact
+                            placement="up"
+                            ariaLabel="Reasoning Level"
+                            testId="reasoning-effort-select"
+                            value={reasoningEffort}
+                            onChange={(val) => handleChangeReasoningEffort(val as ReasoningEffort)}
+                            options={[
+                              { value: 'low', label: 'Low (Fast)' },
+                              { value: 'medium', label: 'Medium' },
+                              { value: 'high', label: 'High' },
+                            ]}
+                          />
                         </div>
 
                         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>

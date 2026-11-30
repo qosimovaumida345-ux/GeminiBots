@@ -438,7 +438,8 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
         },
       });
       expect(adminChat.statusCode).toBe(200);
-      expect(upstreamCalls[0].body.model).toBe('moonshotai/kimi-k3.1-pro');
+      expect(upstreamCalls[0].body.model).toBe('stepfun-ai/step-5-preview');
+      expect(upstreamCalls[0].body.reasoning_effort).toBe('low');
 
       // Regular student sign-in (Basic: 5M tokens/day)
       const userLogin = await app.inject({
@@ -468,7 +469,8 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       expect(streamResp.headers['content-type']).toContain('text/event-stream');
       expect(streamResp.body).toContain('Salom ');
       expect(streamResp.body).toContain('dunyo!');
-      expect(upstreamCalls[1].body.model).toBe('nvidia/nemotron-3-ultra-550b-a55b');
+      expect(upstreamCalls[1].body.model).toBe('minimaxai/minimax-m3.1-flash');
+      expect(upstreamCalls[1].body.chat_template_kwargs).toEqual({ enable_thinking: false });
       expect(upstreamCalls[1].body.stream_options).toEqual({ include_usage: true });
 
       const quotaAfterStream = await app.inject({
@@ -486,6 +488,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
         headers: { authorization: `Bearer ${userJson.access_token}` },
         payload: {
           model: 'gemini-4-carbon',
+          reasoning_effort: 'high',
           messages: [{ role: 'user', content: 'Should fail' }],
         },
       });
@@ -621,12 +624,12 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
     let openrouterSttFailOnce = true;
 
     // Verify 1:1 parity with services/runtime/src/providers.rs GEMINI_4_ROUTES
-    expect(resolveNimUpstreamModel('gemini-4-ultra')).toBe('moonshotai/kimi-k3.1-pro');
-    expect(resolveNimUpstreamModel('gemini-4-carbon')).toBe('mistralai/mistral-large-4-1t-a52b');
-    expect(resolveNimUpstreamModel('gemini-4-neon')).toBe('nvidia/nemotron-3-ultra-550b-a55b');
-    expect(resolveNimUpstreamModel('gemini-4-argon')).toBe('minimaxai/minimax-m3.1-flash');
-    expect(resolveNimUpstreamModel('gemini-4-hydrogen')).toBe('nvidia/nemotron-3.5-super-vl-120b-a12b');
-    expect(resolveNimUpstreamModel('google/gemini-4-hydrogen')).toBe('nvidia/nemotron-3.5-super-vl-120b-a12b');
+    expect(resolveNimUpstreamModel('gemini-4-ultra')).toBe('stepfun-ai/step-5-preview');
+    expect(resolveNimUpstreamModel('gemini-4-carbon')).toBe('nvidia/nemotron-3-ultra-550b-a55b');
+    expect(resolveNimUpstreamModel('gemini-4-neon')).toBe('minimaxai/minimax-m3.1-flash');
+    expect(resolveNimUpstreamModel('gemini-4-argon')).toBe('poolside/laguna-xs-2.1');
+    expect(resolveNimUpstreamModel('gemini-4-hydrogen')).toBe('z-ai/glm-5.3-flash');
+    expect(resolveNimUpstreamModel('google/gemini-4-hydrogen')).toBe('z-ai/glm-5.3-flash');
     expect(resolveNimUpstreamModel('custom/model-id')).toBe('custom/model-id');
 
     const app = await buildCloudApp(db, {

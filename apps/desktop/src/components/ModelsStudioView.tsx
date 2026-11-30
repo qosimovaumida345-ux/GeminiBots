@@ -1,10 +1,14 @@
 import React, { useMemo, useState } from 'react';
 import { CheckCircle2, RefreshCw, Search, Sliders } from 'lucide-react';
 import { formatModelDisplayName, type ModelMetadata, type ProviderConfig, type RuntimeApiClient } from '../lib/runtime';
+import { StudioSelect } from './StudioSelect';
+
+export type ReasoningEffort = 'low' | 'medium' | 'high';
 
 export interface ModelPreference {
   temperature: number;
   max_tokens: number;
+  reasoning_effort?: ReasoningEffort;
   note?: string;
 }
 
@@ -21,11 +25,11 @@ interface Props {
 }
 
 const GEMINI_4_DESCRIPTIONS: Record<string, string> = {
-  'gemini-4-ultra': 'Flagship 1M-context reasoning & deep software engineering engine for full-repo builds.',
-  'gemini-4-carbon': 'High-precision systems and multi-file refactoring engine tuned for complex architectures.',
-  'gemini-4-neon': 'Deep reasoning & planning engine built for multi-step tool harnesses and Computer Use.',
-  'gemini-4-argon': 'Ultra-fast execution & coding engine for rapid diffs, terminal verification, and instant UI actions.',
-  'gemini-4-hydrogen': 'Native vision & screen-understanding engine for screenshots, UI inspection, and Vision Bridge.',
+  'gemini-4-ultra': 'Flagship 1M-context reasoning & software engineering engine (43–55 tok/s, adjustable reasoning).',
+  'gemini-4-carbon': 'High-precision 550B systems & SWE-bench engine tuned for complex architectures (42–49 tok/s).',
+  'gemini-4-neon': 'High-throughput 428B MoE agentic & DeepSWE engine (79–97 tok/s, adjustable reasoning).',
+  'gemini-4-argon': 'Ultra-fast coding specialist for rapid diffs, repo edits, and tool harnesses (110–150 tok/s).',
+  'gemini-4-hydrogen': 'Fast 320B MoE coding & native Vision engine for screenshots and Vision Bridge (43–54 tok/s).',
 };
 
 export const ModelsStudioView: React.FC<Props> = ({
@@ -52,6 +56,7 @@ export const ModelsStudioView: React.FC<Props> = ({
   const [customizingModel, setCustomizingModel] = useState<ModelMetadata | null>(null);
   const [tempDraft, setTempDraft] = useState<number>(0.4);
   const [maxTokDraft, setMaxTokDraft] = useState<number>(8192);
+  const [reasoningDraft, setReasoningDraft] = useState<ReasoningEffort>('low');
   const [noteDraft, setNoteDraft] = useState<string>('');
 
   const verifyConnection = async () => {
@@ -82,6 +87,7 @@ export const ModelsStudioView: React.FC<Props> = ({
     setCustomizingModel(m);
     setTempDraft(existing?.temperature ?? 0.4);
     setMaxTokDraft(existing?.max_tokens ?? Math.min(16384, m.max_output_tokens || 8192));
+    setReasoningDraft(existing?.reasoning_effort ?? 'low');
     setNoteDraft(existing?.note || '');
   };
 
@@ -91,10 +97,11 @@ export const ModelsStudioView: React.FC<Props> = ({
     await onSaveModelPref(customizingModel.id, {
       temperature: tempDraft,
       max_tokens: maxTokDraft,
+      reasoning_effort: reasoningDraft,
       note: noteDraft.trim() || undefined,
     });
     setStatusMsg(
-      `Saved parameters for ${formatModelDisplayName(customizingModel.id, customizingModel)} (temperature=${tempDraft}, max_tokens=${maxTokDraft}).`,
+      `Saved parameters for ${formatModelDisplayName(customizingModel.id, customizingModel)} (temperature=${tempDraft}, max_tokens=${maxTokDraft}, reasoning=${reasoningDraft}).`,
     );
     setCustomizingModel(null);
   };
@@ -185,15 +192,32 @@ export const ModelsStudioView: React.FC<Props> = ({
               </label>
             </div>
 
-            <label style={{ display: 'grid', gap: 4 }}>
-              <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>Role Note (optional)</span>
-              <input
-                className="studio-input"
-                value={noteDraft}
-                onChange={(e) => setNoteDraft(e.target.value)}
-                placeholder="e.g. Primary TypeScript and Rust refactoring model"
-              />
-            </label>
+            <div className="grid-2">
+              <label style={{ display: 'grid', gap: 4 }}>
+                <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>Reasoning Level</span>
+                <StudioSelect
+                  ariaLabel="Reasoning Level"
+                  testId="model-tune-reasoning-select"
+                  value={reasoningDraft}
+                  onChange={(val) => setReasoningDraft(val as ReasoningEffort)}
+                  options={[
+                    { value: 'low', label: 'Low (Fast, >40 tok/s)' },
+                    { value: 'medium', label: 'Medium (Balanced)' },
+                    { value: 'high', label: 'High (Deep Thinking)' },
+                  ]}
+                />
+              </label>
+
+              <label style={{ display: 'grid', gap: 4 }}>
+                <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>Role Note (optional)</span>
+                <input
+                  className="studio-input"
+                  value={noteDraft}
+                  onChange={(e) => setNoteDraft(e.target.value)}
+                  placeholder="e.g. Primary TypeScript and Rust refactoring model"
+                />
+              </label>
+            </div>
 
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
               <button type="button" className="pill-btn" onClick={() => setCustomizingModel(null)}>
@@ -272,6 +296,7 @@ export const ModelsStudioView: React.FC<Props> = ({
                         {pref && (
                           <span className="badge">
                             T={pref.temperature.toFixed(1)} &middot; {pref.max_tokens} tok
+                            {pref.reasoning_effort ? ` · ${pref.reasoning_effort}` : ''}
                           </span>
                         )}
                       </div>

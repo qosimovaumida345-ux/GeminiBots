@@ -34,12 +34,22 @@ export interface CloudAppDeps {
 }
 
 export const GEMINI_4_NIM_MODEL_MAP: Record<string, string> = {
-  'gemini-4-ultra': 'moonshotai/kimi-k3.1-pro',
-  'gemini-4-carbon': 'mistralai/mistral-large-4-1t-a52b',
-  'gemini-4-neon': 'nvidia/nemotron-3-ultra-550b-a55b',
-  'gemini-4-argon': 'minimaxai/minimax-m3.1-flash',
-  'gemini-4-hydrogen': 'nvidia/nemotron-3.5-super-vl-120b-a12b',
+  'gemini-4-ultra': 'stepfun-ai/step-5-preview',
+  'gemini-4-carbon': 'nvidia/nemotron-3-ultra-550b-a55b',
+  'gemini-4-neon': 'minimaxai/minimax-m3.1-flash',
+  'gemini-4-argon': 'poolside/laguna-xs-2.1',
+  'gemini-4-hydrogen': 'z-ai/glm-5.3-flash',
 };
+
+const LOW_LATENCY_REASONING_MODELS = new Set([
+  'stepfun-ai/step-5-preview',
+  'nvidia/nemotron-3-ultra-550b-a55b',
+  'z-ai/glm-5.3-flash',
+]);
+
+const DISABLE_THINKING_TEMPLATE_MODELS = new Set([
+  'minimaxai/minimax-m3.1-flash',
+]);
 
 export function resolveNimUpstreamModel(requestedModel: string): string {
   const trimmed = requestedModel.trim();
@@ -380,6 +390,23 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       ...body,
       model: upstreamModel,
     };
+    const requestedEffort =
+      typeof upstreamPayload.reasoning_effort === 'string'
+        ? upstreamPayload.reasoning_effort.trim().toLowerCase()
+        : '';
+    if (
+      LOW_LATENCY_REASONING_MODELS.has(upstreamModel) &&
+      upstreamPayload.reasoning_effort === undefined
+    ) {
+      upstreamPayload.reasoning_effort = 'low';
+    }
+    if (
+      DISABLE_THINKING_TEMPLATE_MODELS.has(upstreamModel) &&
+      upstreamPayload.chat_template_kwargs === undefined
+    ) {
+      const enableThinking = requestedEffort === 'medium' || requestedEffort === 'high';
+      upstreamPayload.chat_template_kwargs = { enable_thinking: enableThinking };
+    }
     if (body.stream === true) {
       upstreamPayload.stream_options = {
         ...(body.stream_options || {}),

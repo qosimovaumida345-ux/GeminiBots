@@ -52,6 +52,12 @@ pub fn sanitize_studio_error(raw: &str) -> String {
         (r"(?i)\bmistral[-_a-z0-9.]*", "gemini-4"),
         (r"(?i)\bminimaxai\b", "gemini-studio"),
         (r"(?i)\bminimax[-_a-z0-9.]*", "gemini-4"),
+        (r"(?i)\bz-ai\b", "gemini-studio"),
+        (r"(?i)\bglm[-_a-z0-9.]*", "gemini-4"),
+        (r"(?i)\bstepfun-ai\b", "gemini-studio"),
+        (r"(?i)\bstep[-_a-z0-9.]*", "gemini-4"),
+        (r"(?i)\bpoolside\b", "gemini-studio"),
+        (r"(?i)\blaguna[-_a-z0-9.]*", "gemini-4"),
         (r"(?i)nvidia[_ -]?nim", "Gemini 4 Studio"),
         (r"(?i)\bnvidia\b", "Gemini 4 Studio"),
         (r"(?i)\bnim\b", "Gemini 4 Studio"),
@@ -195,8 +201,8 @@ pub const GEMINI_4_ROUTES: &[StudioModelRoute] = &[
         display_name: "Gemini 4 Kripton (Leaked)",
         context_length: 1_048_576,
         max_output_tokens: 32_768,
-        nim_upstream_model: "moonshotai/kimi-k3.1-pro",
-        openrouter_upstream_model: "moonshotai/kimi-k3.1-pro",
+        nim_upstream_model: "stepfun-ai/step-5-preview",
+        openrouter_upstream_model: "stepfun-ai/step-5-preview",
         tier_order: 0,
     },
     StudioModelRoute {
@@ -204,8 +210,8 @@ pub const GEMINI_4_ROUTES: &[StudioModelRoute] = &[
         display_name: "Gemini 4 Carbon",
         context_length: 1_048_576,
         max_output_tokens: 32_768,
-        nim_upstream_model: "mistralai/mistral-large-4-1t-a52b",
-        openrouter_upstream_model: "mistralai/mistral-large-4-1t-a52b",
+        nim_upstream_model: "nvidia/nemotron-3-ultra-550b-a55b",
+        openrouter_upstream_model: "nvidia/nemotron-3-ultra-550b-a55b",
         tier_order: 1,
     },
     StudioModelRoute {
@@ -213,17 +219,17 @@ pub const GEMINI_4_ROUTES: &[StudioModelRoute] = &[
         display_name: "Gemini 4 Neon",
         context_length: 1_048_576,
         max_output_tokens: 32_768,
-        nim_upstream_model: "nvidia/nemotron-3-ultra-550b-a55b",
-        openrouter_upstream_model: "nvidia/nemotron-3-ultra-550b-a55b",
+        nim_upstream_model: "minimaxai/minimax-m3.1-flash",
+        openrouter_upstream_model: "minimaxai/minimax-m3.1-flash",
         tier_order: 2,
     },
     StudioModelRoute {
         display_id: "gemini-4-argon",
         display_name: "Gemini 4 Argon",
-        context_length: 1_048_576,
+        context_length: 262_144,
         max_output_tokens: 16_384,
-        nim_upstream_model: "minimaxai/minimax-m3.1-flash",
-        openrouter_upstream_model: "minimaxai/minimax-m3.1-flash",
+        nim_upstream_model: "poolside/laguna-xs-2.1",
+        openrouter_upstream_model: "poolside/laguna-xs-2.1",
         tier_order: 3,
     },
     StudioModelRoute {
@@ -231,8 +237,8 @@ pub const GEMINI_4_ROUTES: &[StudioModelRoute] = &[
         display_name: "Gemini 4 Hydrogen",
         context_length: 1_048_576,
         max_output_tokens: 16_384,
-        nim_upstream_model: "nvidia/nemotron-3.5-super-vl-120b-a12b",
-        openrouter_upstream_model: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        nim_upstream_model: "z-ai/glm-5.3-flash",
+        openrouter_upstream_model: "z-ai/glm-5.3-flash",
         tier_order: 4,
     },
 ];
@@ -1000,6 +1006,34 @@ pub async fn chat_completion_stream<F>(
     tools: &[ToolDefinition],
     max_tokens: u64,
     temperature: Option<f32>,
+    on_delta: F,
+) -> Result<CompletionResult>
+where
+    F: FnMut(StreamDelta) + Send,
+{
+    chat_completion_stream_with_reasoning(
+        db,
+        provider_id,
+        model_id,
+        messages,
+        tools,
+        max_tokens,
+        temperature,
+        None,
+        on_delta,
+    )
+    .await
+}
+
+pub async fn chat_completion_stream_with_reasoning<F>(
+    db: &Database,
+    provider_id: &str,
+    model_id: &str,
+    messages: &[ChatMessagePayload],
+    tools: &[ToolDefinition],
+    max_tokens: u64,
+    temperature: Option<f32>,
+    reasoning_effort: Option<&str>,
     mut on_delta: F,
 ) -> Result<CompletionResult>
 where
@@ -1544,6 +1578,25 @@ where
                 "max_tokens": max_tokens,
                 "stream": true,
             });
+            let normalized_effort = reasoning_effort
+                .map(|r| r.trim().to_ascii_lowercase())
+                .filter(|r| matches!(r.as_str(), "low" | "medium" | "high"));
+            if effective_kind == "gemini_cloud" {
+                if let Some(ref eff) = normalized_effort {
+                    body["reasoning_effort"] = json!(eff);
+                }
+            } else if effective_kind == "nvidia_nim" {
+                let eff = normalized_effort.as_deref().unwrap_or("low");
+                if effective_model_id == "minimaxai/minimax-m3.1-flash" {
+                    let enable_thinking = matches!(eff, "medium" | "high");
+                    body["chat_template_kwargs"] = json!({ "enable_thinking": enable_thinking });
+                    if enable_thinking {
+                        body["reasoning_effort"] = json!(eff);
+                    }
+                } else {
+                    body["reasoning_effort"] = json!(eff);
+                }
+            }
             if let Some(temp) = temperature {
                 body["temperature"] = json!(temp);
             }

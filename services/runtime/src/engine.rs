@@ -20,8 +20,9 @@ use crate::models::{
 };
 use crate::orchestrator::{list_all_bots, resolve_bot_for_target, TaskScheduler, WorkerTaskSpec};
 use crate::providers::{
-    chat_completion_stream, explain_images_with_vision_model, model_supports_vision,
-    resolve_studio_model_route, ChatMessagePayload, StreamDelta, ToolDefinition,
+    chat_completion_stream, chat_completion_stream_with_reasoning,
+    explain_images_with_vision_model, model_supports_vision, resolve_studio_model_route,
+    ChatMessagePayload, StreamDelta, ToolDefinition,
 };
 use crate::search::search_and_verify;
 use crate::security::{dunce_canonicalize, resolve_within_workspace, sha256_bytes, sha256_file};
@@ -74,6 +75,8 @@ pub struct StartRunRequest {
     pub temperature: Option<f32>,
     #[serde(default)]
     pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub goal_mode: bool,
     #[serde(default)]
@@ -5793,7 +5796,7 @@ impl RunManager {
             let run_id_ref = run_id.clone();
             let bot_ref = bot_name.clone();
             let mut cancel_watch = cancel_rx.clone();
-            let stream_fut = chat_completion_stream(
+            let stream_fut = chat_completion_stream_with_reasoning(
                 &self.db,
                 &req.provider_id,
                 &step_model_id,
@@ -5801,6 +5804,7 @@ impl RunManager {
                 &tools,
                 step_max_tokens,
                 req.temperature,
+                req.reasoning_effort.as_deref(),
                 |delta| match delta {
                     StreamDelta::Content(tok) => {
                         let _ = self.emit_event(
@@ -5857,7 +5861,7 @@ impl RunManager {
                             ));
                             let run_id_ref2 = run_id.clone();
                             let bot_ref2 = bot_name.clone();
-                            comp = chat_completion_stream(
+                            comp = chat_completion_stream_with_reasoning(
                                 &self.db,
                                 &req.provider_id,
                                 &step_model_id,
@@ -5865,6 +5869,7 @@ impl RunManager {
                                 &tools,
                                 step_max_tokens,
                                 req.temperature,
+                                req.reasoning_effort.as_deref(),
                                 |delta| match delta {
                                     StreamDelta::Content(tok) => {
                                         let _ = self.emit_event(&run_id_ref2, "token_delta", Some(&bot_ref2), None, "Response stream", None, json!({ "delta": tok }));
@@ -6920,6 +6925,7 @@ mod tests {
                     attachments: Vec::new(),
                     temperature: None,
                     max_tokens: None,
+                    reasoning_effort: None,
                     goal_mode: false,
                     boost_mode: false,
                     teamwork_mode: false,
@@ -6971,6 +6977,7 @@ mod tests {
                     attachments: Vec::new(),
                     temperature: None,
                     max_tokens: None,
+                    reasoning_effort: None,
                     goal_mode: false,
                     boost_mode: false,
                     teamwork_mode: false,

@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.0.2] - 2026-12-01
+### High-Speed (>40 tok/s) Frontier Coding Models & Reasoning Level Selector
+- **Upgraded Gemini 4 Model Routing (`services/cloud/src/app.ts`, `services/runtime/src/providers.rs`)**: Replaced timed-out / sub-40 tok/s upstreams (`kimi-k3.1-pro`, `mistral-large-4-1t`, `nemotron-3-ultra` default) with live-benchmarked >40 tok/s coding models: `stepfun-ai/step-5-preview` (Kripton), `nvidia/nemotron-3-ultra-550b-a55b` (Carbon), `minimaxai/minimax-m3.1-flash` (Neon), `poolside/laguna-xs-2.1` (Argon), and `z-ai/glm-5.3-flash` (Hydrogen with Vision).
+- **Reasoning Level Selector (`App.tsx`, `ModelsStudioView.tsx`, `server.rs`, `engine.rs`, `providers.rs`, `cloud/src/app.ts`)**: Added a `Low (Fast)` / `Medium` / `High` Reasoning Level selector directly in the chat composer toolbar and Model Tune drawer, wired end-to-end through `reasoning_effort` and `enable_thinking` controls.
+
 ## [1.0.1] - 2026-11-30
 ### Persistent MCP Bridge, Paste JSON Importer & Live Tool Discovery
 - **Persistent MCP Session Manager (`extensions.rs`, `main.rs`, `server.rs`)**: Replaced one-shot spawn-and-kill stdio calls with a persistent `McpManager` that connects enabled MCP servers on startup, keeps bridges like Roblox `StudioMCP.exe` (`localhost:13469`) alive across calls, waits once on initial Studio handshake, and cleans up process trees via Windows Job Objects on disable/delete.
