@@ -2757,11 +2757,28 @@ async fn test_wave1_multi_slash_rules_diff_safe_undo_and_preview_scrub() {
             .send()
             .await
             .unwrap();
+        std::env::remove_var("GEMINI_BOTS_RUNTIME_TOKEN");
         assert_eq!(prev_resp.status(), StatusCode::OK);
-        let env_seen = std::fs::read_to_string(ws.join("env_out.txt")).unwrap();
+        let prev_json: Value = prev_resp.json().await.unwrap_or_else(|_| json!({}));
+
+        // Cold Node.js startup on loaded Windows CI runners can exceed api_preview_start's
+        // initial 450ms wait before probe_server.mjs flushes env_out.txt to disk.
+        let env_out_path = ws.join("env_out.txt");
+        let mut env_seen = None;
+        for _ in 0..100 {
+            if let Ok(contents) = std::fs::read_to_string(&env_out_path) {
+                if !contents.is_empty() {
+                    env_seen = Some(contents);
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let env_seen = env_seen.unwrap_or_else(|| {
+            panic!("Timed out waiting for probe_server.mjs to write env_out.txt; preview={prev_json}")
+        });
         assert_eq!(env_seen, "SCRUBBED_OK");
         let _ = client.post(format!("{base}/api/preview/stop")).json(&json!({})).send().await;
-        std::env::remove_var("GEMINI_BOTS_RUNTIME_TOKEN");
     }
 }
 
