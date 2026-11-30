@@ -343,10 +343,14 @@ mod tests {
 
     #[test]
     fn child_env_scrubs_app_secrets() {
-        std::env::set_var("GEMINI_BOTS_RUNTIME_TOKEN", "secret-token-xyz");
+        // scrub_child_env only copies explicit safe_keys from process env —
+        // GEMINI_BOTS_* is never in safe_keys, so no need to set_var (which is
+        // UB when other tests read env concurrently).  We verify the extra_allowed
+        // filter rejects STRIPE_SECRET_KEY and passes NODE_ENV through.
         let mut extra = BTreeMap::new();
         extra.insert("NODE_ENV".to_string(), "test".to_string());
         extra.insert("STRIPE_SECRET_KEY".to_string(), "sk_test_123".to_string());
+        extra.insert("GEMINI_BOTS_RUNTIME_TOKEN".to_string(), "secret-token-xyz".to_string());
         let env = scrub_child_env(&extra);
         assert!(!env.contains_key("GEMINI_BOTS_RUNTIME_TOKEN"));
         assert!(!env.contains_key("STRIPE_SECRET_KEY"));

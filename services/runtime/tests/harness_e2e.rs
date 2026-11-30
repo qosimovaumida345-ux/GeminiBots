@@ -22,6 +22,10 @@ use std::sync::{
 };
 use tempfile::tempdir;
 
+/// Serializes tests that call `std::env::set_var` / `remove_var` to avoid
+/// undefined behavior from concurrent env mutation across parallel tests.
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[derive(Clone)]
 struct MockLlmState {
     turn: Arc<AtomicUsize>,
@@ -1085,8 +1089,7 @@ async fn sync_user_message_persistence_and_worker_caller_metadata() {
 
 #[tokio::test]
 async fn cloud_proxy_auth_retry_quota_voice_account_admin_and_zero_keys() {
-    static CLOUD_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _env_guard = CLOUD_ENV_LOCK.lock().await;
+    let _env_guard = ENV_LOCK.lock().await;
 
     struct EnvRestore {
         prev_cloud: Option<String>,
@@ -2735,27 +2738,31 @@ async fn test_wave1_multi_slash_rules_diff_safe_undo_and_preview_scrub() {
     assert_eq!(msg_count_before, msg_count_after, "Safe undo must never delete chat messages");
 
     // 3. Preview env scrub check: GEMINI_BOTS_RUNTIME_TOKEN must NOT reach child preview process
-    std::env::set_var("GEMINI_BOTS_RUNTIME_TOKEN", "runtime_secret_leak_check_999");
-    let leak_probe_js = ws.join("probe_server.mjs");
-    std::fs::write(
-        &leak_probe_js,
-        "import fs from 'node:fs'; import http from 'node:http'; fs.writeFileSync('env_out.txt', process.env.GEMINI_BOTS_RUNTIME_TOKEN || 'SCRUBBED_OK'); const s = http.createServer((q,r)=>r.end('ok')); s.listen(Number(process.env.PORT||0), '127.0.0.1', ()=>console.log('http://127.0.0.1:'+s.address().port));",
-    )
-    .unwrap();
-    let prev_resp = client
-        .post(format!("{base}/api/preview/start"))
-        .json(&json!({
-            "workspace_root": ws.to_string_lossy(),
-            "command": "node probe_server.mjs"
-        }))
-        .send()
-        .await
+    //    Guard with ENV_LOCK so concurrent tests don't race on set_var/remove_var (UB on Windows).
+    {
+        let _env_guard = ENV_LOCK.lock().await;
+        std::env::set_var("GEMINI_BOTS_RUNTIME_TOKEN", "runtime_secret_leak_check_999");
+        let leak_probe_js = ws.join("probe_server.mjs");
+        std::fs::write(
+            &leak_probe_js,
+            "import fs from 'node:fs'; import http from 'node:http'; fs.writeFileSync('env_out.txt', process.env.GEMINI_BOTS_RUNTIME_TOKEN || 'SCRUBBED_OK'); const s = http.createServer((q,r)=>r.end('ok')); s.listen(Number(process.env.PORT||0), '127.0.0.1', ()=>console.log('http://127.0.0.1:'+s.address().port));",
+        )
         .unwrap();
-    assert_eq!(prev_resp.status(), StatusCode::OK);
-    let env_seen = std::fs::read_to_string(ws.join("env_out.txt")).unwrap();
-    assert_eq!(env_seen, "SCRUBBED_OK");
-    let _ = client.post(format!("{base}/api/preview/stop")).json(&json!({})).send().await;
-    std::env::remove_var("GEMINI_BOTS_RUNTIME_TOKEN");
+        let prev_resp = client
+            .post(format!("{base}/api/preview/start"))
+            .json(&json!({
+                "workspace_root": ws.to_string_lossy(),
+                "command": "node probe_server.mjs"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(prev_resp.status(), StatusCode::OK);
+        let env_seen = std::fs::read_to_string(ws.join("env_out.txt")).unwrap();
+        assert_eq!(env_seen, "SCRUBBED_OK");
+        let _ = client.post(format!("{base}/api/preview/stop")).json(&json!({})).send().await;
+        std::env::remove_var("GEMINI_BOTS_RUNTIME_TOKEN");
+    }
 }
 
 #[derive(Clone)]
@@ -3089,7 +3096,8 @@ async fn mock_wave2_prep_llm(
     let saw_auto_verify_nudge = user_prompts.iter().any(|u| u.contains("AUTO-VERIFY CHECK"));
 
     let chunks = if last_user.contains("SLOW_OWNER") {
-        tokio::time::sleep(std::time::Duration::from_millis(320)).await;
+        // 1200ms gives 2-vCPU CI runners enough headroom so bypass_end <= owner_end never races.
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
         vec![
             json!({"choices":[{"delta":{"content":"Slow owner done"}}]}).to_string(),
             json!({"choices":[{"delta":{},"finish_reason":"stop"}]}).to_string(),
