@@ -1,4 +1,4 @@
-export const APP_VERSION = '1.0.0';
+export const APP_VERSION = '1.0.1';
 
 export type ExecutionMode = 'plan_only' | 'execute';
 export type PermissionProfile = 'ask_every_time' | 'auto_approve' | 'full_access';
@@ -506,6 +506,40 @@ export class RuntimeApiClient {
 
   async getConnectorPresets(): Promise<{ presets: ConnectorPreset[] }> {
     return this.req('/api/connectors/presets');
+  }
+
+  async importMcpJson(rawJson: string): Promise<{
+    ok: boolean;
+    imported: {
+      id: string;
+      name: string;
+      transport: string;
+      connected: boolean;
+      tools_count: number;
+      status: string;
+      error?: string;
+    }[];
+  }> {
+    return this.req('/api/mcp/import-json', {
+      method: 'POST',
+      body: JSON.stringify({ raw_json: rawJson }),
+    });
+  }
+
+  async reconnectMcpServer(id: string): Promise<{
+    ok: boolean;
+    id: string;
+    name: string;
+    connected: boolean;
+    tools_count: number;
+    tools: { name: string; description?: string }[];
+    last_status?: string;
+    error?: string;
+  }> {
+    return this.req(`/api/mcp/servers/${encodeURIComponent(id)}/reconnect`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
   }
 
   async toggleMcpServer(id: string, enabled: boolean): Promise<{ ok: boolean }> {

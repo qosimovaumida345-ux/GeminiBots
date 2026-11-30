@@ -400,4 +400,33 @@ describe('Wave 2 WorkspaceCodePanel, SecondaryViews API tester & DOM invariants'
     );
     expect(qaFollowupHtml).toContain('data-testid="visual-diff-panel"');
   });
+
+  it('renders Paste JSON button on MCP tab and exposes importMcpJson & reconnectMcpServer client helpers', async () => {
+    const mockClient = makeMockClient();
+    const calls: { url: string; method?: string; body?: string }[] = [];
+    mockClient.req = (async (url: string, init?: RequestInit) => {
+      calls.push({ url, method: init?.method, body: typeof init?.body === 'string' ? init.body : undefined });
+      return { ok: true, imported: [{ id: 'mcp_1', name: 'Roblox_Studio', transport: 'stdio', connected: true, tools_count: 41, status: 'Connected (41 tools)' }] };
+    }) as RuntimeApiClient['req'];
+
+    const mcpHtml = renderToStaticMarkup(
+      React.createElement(ExtensionsView, {
+        client: mockClient,
+        workspaceRoot: null,
+        initialTab: 'mcp',
+      }),
+    );
+    expect(mcpHtml).toContain('data-testid="mcp-paste-json-btn"');
+    expect(mcpHtml).toContain('Paste JSON');
+
+    const res = await mockClient.importMcpJson('{"mcpServers":{"Roblox_Studio":{"command":"cmd.exe","args":["/c","echo ok"]}}}');
+    expect(res.ok).toBe(true);
+    expect(res.imported[0].tools_count).toBe(41);
+    expect(calls[0].url).toBe('/api/mcp/import-json');
+    expect(calls[0].method).toBe('POST');
+
+    await mockClient.reconnectMcpServer('mcp_1');
+    expect(calls[1].url).toBe('/api/mcp/servers/mcp_1/reconnect');
+    expect(calls[1].method).toBe('POST');
+  });
 });

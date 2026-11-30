@@ -11,8 +11,8 @@ use crate::context::{
 };
 use crate::db::Database;
 use crate::extensions::{
-    ensure_starter_skills, load_skill_detail, scan_skills, search_skills_ranked, McpClient,
-    SkillMetadata,
+    ensure_starter_skills, find_mcp_record, load_mcp_records, load_skill_detail, scan_skills,
+    search_skills_ranked, McpManager, SkillMetadata,
 };
 use crate::free_apis::{call_public_api, search_free_apis};
 use crate::models::{
@@ -799,6 +799,7 @@ pub struct RunManager {
     pub scope_nonces: Arc<Mutex<HashMap<String, String>>>,
     pub workspace_errors: Arc<Mutex<HashMap<String, VecDeque<WorkspaceErrorEntry>>>>,
     pub browser_cdp: Arc<browser_cdp::BrowserCdpManager>,
+    pub mcp: Arc<McpManager>,
     pub runtime_dir: PathBuf,
     pub global_skills_dir: PathBuf,
     pub desktop: Arc<BotDesktopManager>,
@@ -831,6 +832,7 @@ impl RunManager {
             scope_nonces: Arc::new(Mutex::new(HashMap::new())),
             workspace_errors: Arc::new(Mutex::new(HashMap::new())),
             browser_cdp: Arc::new(browser_cdp::BrowserCdpManager::new()),
+            mcp: Arc::new(McpManager::new()),
             runtime_dir,
             global_skills_dir,
             desktop,
@@ -1680,8 +1682,20 @@ impl RunManager {
                 }),
             },
             ToolDefinition {
+                name: "mcp_list_tools".into(),
+                description: "List connected MCP servers, their connection status, and available tool schemas (use server_name and optional query filter to inspect inputSchema before calling mcp_call)".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "server_name": { "type": "string", "description": "Optional MCP server name or ID (omit to list all enabled MCP servers)" },
+                        "query": { "type": "string", "description": "Optional keyword filter for tool names/descriptions" },
+                        "reconnect": { "type": "boolean", "default": false, "description": "Set true to force reconnecting/probing the MCP server" }
+                    }
+                }),
+            },
+            ToolDefinition {
                 name: "mcp_call".into(),
-                description: "Invoke a tool on a connected local stdio or remote Streamable HTTP MCP server".into(),
+                description: "Invoke a tool on a connected local stdio (persistent bridge, e.g. Roblox Studio) or remote Streamable HTTP MCP server".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -2091,10 +2105,37 @@ impl RunManager {
             is_git_push_command(exe, &joined)
         };
 
+        let is_read_only_mcp_call = tool_name == "mcp_call" && {
+            let tn = args
+                .get("tool_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            tn.starts_with("get_")
+                || tn.starts_with("list_")
+                || tn.starts_with("search_")
+                || tn.starts_with("inspect_")
+                || tn.starts_with("read_")
+                || matches!(
+                    tn.as_str(),
+                    "script_read" | "script_search" | "script_grep" | "get_studio_state" | "get_console_output"
+                )
+        };
+        let is_local_stdio_mcp = tool_name == "mcp_call" && {
+            let sn = args.get("server_name").and_then(|v| v.as_str()).unwrap_or("");
+            find_mcp_record(&self.db, sn)
+                .ok()
+                .flatten()
+                .is_some_and(|r| r.transport == "stdio")
+        };
+
         let class = match tool_name {
             "folder_tree" | "glob_files" | "grep_text" | "read_file_range" | "git_inspect"
             | "web_search" | "free_api_search" | "search_skills" | "load_skill" | "update_plan"
-            | "memory_read" | "memory_save" | "delegate_subagents" => ToolActionClass::WorkspaceRead,
+            | "memory_read" | "memory_save" | "delegate_subagents" | "mcp_list_tools" => {
+                ToolActionClass::WorkspaceRead
+            }
             "process_document" if is_doc_extract => ToolActionClass::WorkspaceRead,
             "process_document" => ToolActionClass::WorkspacePatch,
             "free_api_request" if is_read_only_api => ToolActionClass::WorkspaceRead,
@@ -2114,6 +2155,8 @@ impl RunManager {
                     ToolActionClass::BrowserLocalTest
                 }
             }
+            "mcp_call" if is_read_only_mcp_call => ToolActionClass::WorkspaceRead,
+            "mcp_call" if is_local_stdio_mcp => ToolActionClass::BrowserLocalTest,
             "mcp_call" => ToolActionClass::ExternalPaidOrRelease,
             _ => ToolActionClass::ExternalPaidOrRelease,
         };
@@ -3616,37 +3659,105 @@ impl RunManager {
                     );
                     (serde_json::to_string_pretty(&detail)?, None, None)
                 }
+                "mcp_list_tools" => {
+                    let target = args
+                        .get("server_name")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let query = args
+                        .get("query")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty());
+                    let reconnect = args
+                        .get("reconnect")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+
+                    let records = if let Some(srv) = target {
+                        match find_mcp_record(&self.db, srv)? {
+                            Some(rec) => vec![rec],
+                            None => return Err(anyhow!("MCP server not found: {srv}")),
+                        }
+                    } else {
+                        load_mcp_records(&self.db, true)?
+                    };
+
+                    let mut out_servers = Vec::new();
+                    for rec in records {
+                        let snap_res = if reconnect {
+                            self.mcp.reconnect_server(Some(&self.db), &rec, 12_000).await
+                        } else {
+                            self.mcp.ensure_connected(Some(&self.db), &rec, 12_000).await
+                        };
+                        match snap_res {
+                            Ok(snap) => {
+                                let filtered_tools: Vec<Value> = snap
+                                    .tools
+                                    .iter()
+                                    .filter(|t| {
+                                        if let Some(ref q) = query {
+                                            t.name.to_ascii_lowercase().contains(q)
+                                                || t.description
+                                                    .as_deref()
+                                                    .unwrap_or("")
+                                                    .to_ascii_lowercase()
+                                                    .contains(q)
+                                        } else {
+                                            true
+                                        }
+                                    })
+                                    .take(60)
+                                    .map(|t| {
+                                        json!({
+                                            "name": t.name,
+                                            "description": t.description,
+                                            "inputSchema": t.input_schema,
+                                        })
+                                    })
+                                    .collect();
+                                out_servers.push(json!({
+                                    "id": rec.id,
+                                    "name": rec.name,
+                                    "transport": rec.transport,
+                                    "enabled": rec.enabled,
+                                    "connected": snap.connected,
+                                    "status": snap.status,
+                                    "total_tools": snap.tools_count,
+                                    "tools": filtered_tools,
+                                }));
+                            }
+                            Err(err) => {
+                                out_servers.push(json!({
+                                    "id": rec.id,
+                                    "name": rec.name,
+                                    "transport": rec.transport,
+                                    "enabled": rec.enabled,
+                                    "connected": false,
+                                    "status": format!("Error: {err}"),
+                                    "error": err.to_string(),
+                                    "tools": [],
+                                }));
+                            }
+                        }
+                    }
+                    (
+                        serde_json::to_string_pretty(&json!({ "servers": out_servers }))?,
+                        None,
+                        None,
+                    )
+                }
                 "mcp_call" => {
                     let srv_name = args.get("server_name").and_then(|v| v.as_str()).unwrap_or("");
                     let mcp_tool = args.get("tool_name").and_then(|v| v.as_str()).unwrap_or("");
                     let mcp_args = args.get("arguments").cloned().unwrap_or(json!({}));
-                    let (transport, cmd_or_url, srv_args_json): (String, String, String) = {
-                        let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
-                        conn.query_row(
-                            "SELECT transport, command_or_url, args_json FROM mcp_servers WHERE name = ?1 OR id = ?1 LIMIT 1",
-                            params![srv_name],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                        )?
-                    };
-                    let srv_args: Vec<String> = serde_json::from_str(&srv_args_json).unwrap_or_default();
-                    let (_tools, res) = if transport == "stdio" {
-                        McpClient::stdio_list_and_call(
-                            &cmd_or_url,
-                            &srv_args,
-                            &BTreeMap::new(),
-                            Some((mcp_tool, mcp_args)),
-                            15_000,
-                        )
-                        .await?
-                    } else {
-                        McpClient::streamable_http_list_and_call(
-                            &cmd_or_url,
-                            None,
-                            Some((mcp_tool, mcp_args)),
-                            15_000,
-                        )
-                        .await?
-                    };
+                    let record = find_mcp_record(&self.db, srv_name)?
+                        .ok_or_else(|| anyhow!("MCP server not found: '{srv_name}'. Call mcp_list_tools to see configured server names."))?;
+                    let res = self
+                        .mcp
+                        .call_tool(Some(&self.db), &record, mcp_tool, mcp_args, 45_000)
+                        .await?;
                     (serde_json::to_string_pretty(&res)?, None, None)
                 }
                 "update_plan" => {
@@ -5057,6 +5168,49 @@ impl RunManager {
         for mem_section in load_memory_brain_sections(&self.db, req.workspace_root.as_deref()) {
             harness_context_parts.push(mem_section);
         }
+        if let Ok(enabled_mcp) = load_mcp_records(&self.db, true) {
+            if !enabled_mcp.is_empty() {
+                let mut mcp_lines = Vec::new();
+                for rec in &enabled_mcp {
+                    let snap_opt = match self.mcp.get_snapshot(&rec.id) {
+                        Some(s) if s.connected => Some(s),
+                        _ => self.mcp.ensure_connected(Some(&self.db), rec, 6_000).await.ok(),
+                    };
+                    if let Some(snap) = snap_opt {
+                        let tool_names: Vec<&str> = snap.tools.iter().take(45).map(|t| t.name.as_str()).collect();
+                        let more = if snap.tools.len() > 45 {
+                            format!(" (+{} more)", snap.tools.len() - 45)
+                        } else {
+                            String::new()
+                        };
+                        mcp_lines.push(format!(
+                            "- {} (transport: {}, status: {}): tools = [{}]{}",
+                            rec.name,
+                            rec.transport,
+                            snap.status,
+                            tool_names.join(", "),
+                            more
+                        ));
+                    } else {
+                        let status = self
+                            .mcp
+                            .get_snapshot(&rec.id)
+                            .and_then(|s| s.last_error)
+                            .or_else(|| rec.last_status.clone())
+                            .unwrap_or_else(|| "Pending/Disconnected".into());
+                        mcp_lines.push(format!(
+                            "- {} (transport: {}, status: {})",
+                            rec.name, rec.transport, status
+                        ));
+                    }
+                }
+                harness_context_parts.push(format!(
+                    "Connected MCP Connectors ({} enabled):\n{}\nTo inspect parameter schemas or live status for any MCP server, call mcp_list_tools(server_name, query). To execute any MCP tool, call mcp_call(server_name, tool_name, arguments).",
+                    enabled_mcp.len(),
+                    mcp_lines.join("\n")
+                ));
+            }
+        }
         if let Some(ws) = &req.workspace_root {
             if let Ok(tree) = build_folder_tree(Path::new(ws), 2, 80) {
                 harness_context_parts.push(format!(
@@ -5067,8 +5221,8 @@ impl RunManager {
         } else {
             harness_context_parts.push(
                 "Workspace status: You are running inside Gemini Bots Studio on the user's Windows desktop with no project folder attached yet. \
-                 You STILL have full access to web_search, free_api_search (1,151+ keyless REST APIs), free_api_request, browser_run, computer_use (real Windows desktop / visible browser), terminal_exec, and skills. \
-                 Never claim you run on a remote sandbox or lack internet/tools — only ask the user to click 'Select Project' if they want you to read/edit files inside a specific local codebase."
+                 You STILL have full access to web_search, free_api_search (1,151+ keyless REST APIs), free_api_request, browser_run, computer_use (real Windows desktop / visible browser), terminal_exec, skills, and MCP connectors (mcp_list_tools / mcp_call). \
+                 Never claim you are 'just an AI model with no tools' or lack internet/tools — inspect your function declarations and call the appropriate tool directly."
                     .into(),
             );
         }
@@ -5977,6 +6131,7 @@ impl RunManager {
                         | "search_skills"
                         | "load_skill"
                         | "memory_read"
+                        | "mcp_list_tools"
                 ) {
                     executed_action_or_write = true;
                 }

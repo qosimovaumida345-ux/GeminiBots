@@ -11,8 +11,10 @@ use crate::engine::{
     RunManager, StartRunRequest,
 };
 use crate::extensions::{
-    delete_skill_file, ensure_starter_skills, install_or_upgrade_plugin, install_skill_markdown,
-    list_connector_presets, list_plugins, load_skill_detail, scan_skills, McpClient, PluginManifest,
+    delete_skill_file, ensure_starter_skills, find_mcp_record, install_or_upgrade_plugin,
+    install_skill_markdown, list_connector_presets, list_plugins, load_mcp_records,
+    load_skill_detail, normalize_mcp_lookup_key, parse_mcp_json_config, scan_skills, McpClient,
+    McpServerRecord, PluginManifest,
 };
 use crate::free_apis::{call_public_api, search_free_apis};
 use crate::google_auth::{
@@ -237,7 +239,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/skills/delete", post(api_delete_skill))
         .route("/api/connectors/presets", get(api_connector_presets))
         .route("/api/mcp/servers", get(api_list_mcp).post(api_add_mcp))
+        .route("/api/mcp/import-json", post(api_import_mcp_json))
         .route("/api/mcp/servers/:id", patch(api_toggle_mcp).delete(api_delete_mcp))
+        .route("/api/mcp/servers/:id/reconnect", post(api_reconnect_mcp))
         .route("/api/mcp/probe", post(api_probe_mcp))
         .route("/api/plugins", get(api_list_plugins).post(api_install_plugin))
         .route("/api/free-apis", get(api_list_free_apis))
@@ -2148,25 +2152,43 @@ async fn api_skill_detail(
 
 async fn api_list_mcp(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
-    let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
-    let mut stmt = conn
-        .prepare("SELECT id, name, transport, command_or_url, args_json, env_allowlist_json, enabled, last_status FROM mcp_servers")
-        .map_err(|e| err_resp(e.into()))?;
-    let rows = stmt
-        .query_map([], |r| {
-            Ok(json!({
-                "id": r.get::<_, String>(0)?,
-                "name": r.get::<_, String>(1)?,
-                "transport": r.get::<_, String>(2)?,
-                "command_or_url": r.get::<_, String>(3)?,
-                "args": serde_json::from_str::<Value>(&r.get::<_, String>(4)?).unwrap_or(json!([])),
-                "env_allowlist": serde_json::from_str::<Value>(&r.get::<_, String>(5)?).unwrap_or(json!([])),
-                "enabled": r.get::<_, i64>(6)? != 0,
-                "last_status": r.get::<_, Option<String>>(7)?,
-            }))
+    let records = load_mcp_records(&state.db, false).map_err(err_resp)?;
+    let snapshots = state.runs.mcp.list_snapshots();
+    let servers: Vec<Value> = records
+        .into_iter()
+        .map(|rec| {
+            let snap = snapshots.get(&rec.id);
+            let connected = snap.map(|s| s.connected).unwrap_or(false);
+            let tools_count = snap.map(|s| s.tools_count).unwrap_or(0);
+            let tools_preview: Vec<Value> = snap
+                .map(|s| {
+                    s.tools
+                        .iter()
+                        .map(|t| json!({ "name": t.name, "description": t.description }))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let last_error = snap.and_then(|s| s.last_error.clone());
+            let last_status = snap
+                .map(|s| s.status.clone())
+                .or(rec.last_status.clone());
+            json!({
+                "id": rec.id,
+                "name": rec.name,
+                "transport": rec.transport,
+                "command_or_url": rec.command_or_url,
+                "args": rec.args,
+                "env_allowlist": rec.env.keys().cloned().collect::<Vec<_>>(),
+                "enabled": rec.enabled,
+                "connected": connected,
+                "tools_count": tools_count,
+                "tools": tools_preview,
+                "last_error": last_error,
+                "last_status": last_status,
+            })
         })
-        .map_err(|e| err_resp(e.into()))?;
-    Ok(Json(json!({ "servers": rows.filter_map(|x| x.ok()).collect::<Vec<_>>() })))
+        .collect();
+    Ok(Json(json!({ "servers": servers })))
 }
 
 #[derive(Deserialize)]
@@ -2176,6 +2198,62 @@ struct AddMcpBody {
     command_or_url: String,
     args: Option<Vec<String>>,
     env_allowlist: Option<Vec<String>>,
+    env: Option<BTreeMap<String, String>>,
+}
+
+fn upsert_mcp_record_db(
+    db: &Database,
+    name: &str,
+    transport: &str,
+    command_or_url: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    enabled: bool,
+) -> anyhow::Result<McpServerRecord> {
+    let existing = load_mcp_records(db, false)?;
+    let target_norm = normalize_mcp_lookup_key(name);
+    let existing_id = existing
+        .iter()
+        .find(|r| r.name == name || (!target_norm.is_empty() && normalize_mcp_lookup_key(&r.name) == target_norm))
+        .map(|r| r.id.clone());
+
+    let id = existing_id.unwrap_or_else(|| format!("mcp_{}", uuid::Uuid::new_v4().simple()));
+    let now = Utc::now().to_rfc3339();
+    let args_json = serde_json::to_string(args)?;
+    let env_json = serde_json::to_string(env)?;
+    let conn = db.conn.lock().map_err(|_| anyhow::anyhow!("DB lock"))?;
+    conn.execute(
+        "INSERT INTO mcp_servers(id,name,transport,command_or_url,args_json,env_allowlist_json,enabled,updated_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+         ON CONFLICT(id) DO UPDATE SET
+           name=excluded.name,
+           transport=excluded.transport,
+           command_or_url=excluded.command_or_url,
+           args_json=excluded.args_json,
+           env_allowlist_json=excluded.env_allowlist_json,
+           enabled=excluded.enabled,
+           updated_at=excluded.updated_at",
+        params![
+            id,
+            name,
+            transport,
+            command_or_url,
+            args_json,
+            env_json,
+            if enabled { 1 } else { 0 },
+            now
+        ],
+    )?;
+    Ok(McpServerRecord {
+        id,
+        name: name.to_string(),
+        transport: transport.to_string(),
+        command_or_url: command_or_url.to_string(),
+        args: args.to_vec(),
+        env: env.clone(),
+        enabled,
+        last_status: None,
+    })
 }
 
 async fn api_add_mcp(
@@ -2184,23 +2262,116 @@ async fn api_add_mcp(
     Json(b): Json<AddMcpBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
-    let id = format!("mcp_{}", uuid::Uuid::new_v4().simple());
-    let now = Utc::now().to_rfc3339();
-    let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
-    conn.execute(
-        "INSERT INTO mcp_servers(id,name,transport,command_or_url,args_json,env_allowlist_json,enabled,updated_at) VALUES (?1,?2,?3,?4,?5,?6,1,?7)",
-        params![
-            id,
-            b.name,
-            b.transport,
-            b.command_or_url,
-            serde_json::to_string(&b.args.unwrap_or_default()).unwrap(),
-            serde_json::to_string(&b.env_allowlist.unwrap_or_default()).unwrap(),
-            now
-        ],
+    let args = b.args.unwrap_or_default();
+    let mut env_map = b.env.unwrap_or_default();
+    if let Some(allow) = b.env_allowlist {
+        for item in allow {
+            if let Some((k, v)) = item.split_once('=') {
+                if !k.trim().is_empty() {
+                    env_map.insert(k.trim().to_string(), v.to_string());
+                }
+            } else if let Ok(v) = std::env::var(item.trim()) {
+                env_map.insert(item.trim().to_string(), v);
+            }
+        }
+    }
+    let rec = upsert_mcp_record_db(
+        &state.db,
+        b.name.trim(),
+        b.transport.trim(),
+        b.command_or_url.trim(),
+        &args,
+        &env_map,
+        true,
     )
-    .map_err(|e| err_resp(e.into()))?;
-    Ok(Json(json!({ "id": id, "ok": true })))
+    .map_err(err_resp)?;
+
+    match state.runs.mcp.reconnect_server(Some(&state.db), &rec, 12_000).await {
+        Ok(snap) => Ok(Json(json!({
+            "id": rec.id,
+            "ok": true,
+            "connected": snap.connected,
+            "tools_count": snap.tools_count,
+            "last_status": snap.status,
+        }))),
+        Err(err) => Ok(Json(json!({
+            "id": rec.id,
+            "ok": true,
+            "connected": false,
+            "tools_count": 0,
+            "last_status": format!("Error: {err}"),
+            "error": err.to_string(),
+        }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct ImportMcpJsonBody {
+    raw_json: Option<String>,
+    json: Option<String>,
+    config: Option<Value>,
+}
+
+async fn api_import_mcp_json(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<ImportMcpJsonBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let raw = if let Some(s) = b.raw_json.or(b.json) {
+        s
+    } else if let Some(v) = b.config {
+        v.to_string()
+    } else {
+        return Err(err_resp(anyhow::anyhow!("Missing JSON config payload")));
+    };
+
+    let parsed = parse_mcp_json_config(&raw).map_err(err_resp)?;
+    let mut imported = Vec::new();
+    for item in parsed {
+        let rec = upsert_mcp_record_db(
+            &state.db,
+            &item.name,
+            &item.transport,
+            &item.command_or_url,
+            &item.args,
+            &item.env,
+            item.enabled,
+        )
+        .map_err(err_resp)?;
+        if rec.enabled {
+            match state.runs.mcp.reconnect_server(Some(&state.db), &rec, 12_000).await {
+                Ok(snap) => imported.push(json!({
+                    "id": rec.id,
+                    "name": rec.name,
+                    "transport": rec.transport,
+                    "connected": snap.connected,
+                    "tools_count": snap.tools_count,
+                    "status": snap.status,
+                })),
+                Err(err) => imported.push(json!({
+                    "id": rec.id,
+                    "name": rec.name,
+                    "transport": rec.transport,
+                    "connected": false,
+                    "tools_count": 0,
+                    "status": format!("Error: {err}"),
+                    "error": err.to_string(),
+                })),
+            }
+        } else {
+            state.runs.mcp.disconnect_server(&rec.id, Some(&state.db), Some("Disabled")).await;
+            imported.push(json!({
+                "id": rec.id,
+                "name": rec.name,
+                "transport": rec.transport,
+                "connected": false,
+                "tools_count": 0,
+                "status": "Disabled",
+            }));
+        }
+    }
+    Ok(Json(json!({ "ok": true, "imported": imported })))
 }
 
 #[derive(Deserialize)]
@@ -2627,13 +2798,58 @@ async fn api_toggle_mcp(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
     let now = Utc::now().to_rfc3339();
-    let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
-    conn.execute(
-        "UPDATE mcp_servers SET enabled = ?2, updated_at = ?3 WHERE id = ?1",
-        params![id, if body.enabled { 1 } else { 0 }, now],
-    )
-    .map_err(|e| err_resp(e.into()))?;
+    {
+        let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+        conn.execute(
+            "UPDATE mcp_servers SET enabled = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, if body.enabled { 1 } else { 0 }, now],
+        )
+        .map_err(|e| err_resp(e.into()))?;
+    }
+    if body.enabled {
+        if let Ok(Some(rec)) = find_mcp_record(&state.db, &id) {
+            let _ = state.runs.mcp.reconnect_server(Some(&state.db), &rec, 12_000).await;
+        }
+    } else {
+        state
+            .runs
+            .mcp
+            .disconnect_server(&id, Some(&state.db), Some("Disabled"))
+            .await;
+    }
     Ok(Json(json!({ "ok": true })))
+}
+
+async fn api_reconnect_mcp(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let rec = find_mcp_record(&state.db, &id)
+        .map_err(err_resp)?
+        .ok_or_else(|| err_resp(anyhow::anyhow!("MCP server not found: {id}")))?;
+    match state.runs.mcp.reconnect_server(Some(&state.db), &rec, 15_000).await {
+        Ok(snap) => Ok(Json(json!({
+            "ok": true,
+            "id": rec.id,
+            "name": rec.name,
+            "connected": snap.connected,
+            "tools_count": snap.tools_count,
+            "tools": snap.tools.iter().map(|t| json!({ "name": t.name, "description": t.description })).collect::<Vec<_>>(),
+            "last_status": snap.status,
+        }))),
+        Err(err) => Ok(Json(json!({
+            "ok": false,
+            "id": rec.id,
+            "name": rec.name,
+            "connected": false,
+            "tools_count": 0,
+            "tools": [],
+            "last_status": format!("Error: {err}"),
+            "error": err.to_string(),
+        }))),
+    }
 }
 
 async fn api_delete_mcp(
@@ -2642,6 +2858,7 @@ async fn api_delete_mcp(
     AxPath(id): AxPath<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
+    state.runs.mcp.disconnect_server(&id, None, None).await;
     let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
     conn.execute("DELETE FROM mcp_servers WHERE id = ?1", params![id])
         .map_err(|e| err_resp(e.into()))?;
@@ -7458,5 +7675,164 @@ Active Connections\n\
         let cleaned = std::fs::read_to_string(&hook_path).unwrap();
         assert!(!cleaned.contains("Gemini Bots Pre-Push Leak Guard"));
         assert!(cleaned.contains("npm run lint"));
+    }
+
+    #[tokio::test]
+    async fn mcp_json_import_keeps_persistent_stdio_session_and_engine_calls_tools() {
+        let dir = tempdir().unwrap();
+        let mcp_script = dir.path().join("mock_mcp.mjs");
+        std::fs::write(
+            &mcp_script,
+            r#"import readline from 'node:readline';
+let calls = 0;
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'MockRoblox', version: '1.0' } }
+    }) + '\n');
+  } else if (msg.method === 'tools/list') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        tools: [
+          { name: 'get_studio_state', description: 'Check studio state', inputSchema: { type: 'object', properties: {} } },
+          { name: 'execute_luau', description: 'Run Luau', inputSchema: { type: 'object', properties: { code: { type: 'string' } } } }
+        ]
+      }
+    }) + '\n');
+  } else if (msg.method === 'tools/call') {
+    calls += 1;
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { content: [{ type: 'text', text: JSON.stringify({ pid: process.pid, calls, tool: msg.params.name }) }] }
+    }) + '\n');
+  }
+});
+"#,
+        )
+        .unwrap();
+
+        let state = test_app_state(dir.path());
+        let app = build_router(state.clone());
+
+        let raw_json = serde_json::json!({
+            "mcpServers": {
+                "Roblox_Studio": {
+                    "command": "node",
+                    "args": [mcp_script.to_string_lossy().to_string()]
+                }
+            }
+        })
+        .to_string();
+
+        let (st, res) = json_req(
+            &app,
+            "POST",
+            "/api/mcp/import-json",
+            Some(json!({ "raw_json": raw_json })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "import-json failed: {res}");
+        assert_eq!(res["ok"], true);
+        let imp = &res["imported"][0];
+        assert_eq!(imp["name"], "Roblox_Studio");
+        assert_eq!(imp["connected"], true);
+        assert_eq!(imp["tools_count"], 2);
+        let srv_id = imp["id"].as_str().unwrap().to_string();
+
+        let (st_l, list_res) = json_req(&app, "GET", "/api/mcp/servers", None).await;
+        assert_eq!(st_l, StatusCode::OK);
+        assert_eq!(list_res["servers"][0]["connected"], true);
+        assert_eq!(list_res["servers"][0]["tools_count"], 2);
+
+        {
+            let conn = state.db.conn.lock().unwrap();
+            let now = chrono::Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO conversations(id,title,bot_id,bot_version,provider_id,model_id,created_at,updated_at) VALUES ('c_mcp','MCP Test','bot_koordinator',1,'gemini_studio','gemini-4-neon',?1,?1)",
+                params![now],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO runs(id,conversation_id,workspace_root,bot_id,bot_version,execution_mode,permission_profile,provider_id,model_id,goal,success_criteria,max_steps,status,started_at) VALUES ('r_mcp','c_mcp',?1,'bot_koordinator',1,'execute','auto_approve','gemini_studio','gemini-4-neon','Check Roblox MCP','ok',5,'running',?2)",
+                params![dir.path().to_string_lossy().to_string(), now],
+            ).unwrap();
+        }
+
+        // Execute mcp_list_tools and two mcp_call invocations via RunManager (using normalized 'Roblox Studio' name!)
+        let (_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let (list_out, appr0) = state
+            .runs
+            .execute_tool_call_gated(
+                "r_mcp",
+                "Planner",
+                "Check Roblox MCP",
+                dir.path(),
+                &crate::models::ExecutionMode::Execute,
+                &crate::models::PermissionProfile::AskEveryTime,
+                "n1",
+                "mcp_list_tools",
+                &json!({ "server_name": "Roblox Studio" }),
+                cancel_rx.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(appr0.is_none());
+        assert!(list_out.contains("get_studio_state"));
+        assert!(list_out.contains("execute_luau"));
+
+        let (c1, a1) = state
+            .runs
+            .execute_tool_call_gated(
+                "r_mcp",
+                "Planner",
+                "Check Roblox MCP",
+                dir.path(),
+                &crate::models::ExecutionMode::Execute,
+                &crate::models::PermissionProfile::AutoApprove,
+                "n1",
+                "mcp_call",
+                &json!({ "server_name": "Roblox Studio", "tool_name": "get_studio_state", "arguments": {} }),
+                cancel_rx.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(a1.is_none());
+        let (c2, a2) = state
+            .runs
+            .execute_tool_call_gated(
+                "r_mcp",
+                "Planner",
+                "Check Roblox MCP",
+                dir.path(),
+                &crate::models::ExecutionMode::Execute,
+                &crate::models::PermissionProfile::AutoApprove,
+                "n1",
+                "mcp_call",
+                &json!({ "server_name": "Roblox_Studio", "tool_name": "get_studio_state", "arguments": {} }),
+                cancel_rx,
+            )
+            .await
+            .unwrap();
+        assert!(a2.is_none());
+
+        // Same persistent PID and incrementing calls=1 -> calls=2 proves process was NOT killed between calls!
+        let p1_val: Value = serde_json::from_str(&c1).unwrap();
+        let p2_val: Value = serde_json::from_str(&c2).unwrap();
+        let t1: Value = serde_json::from_str(p1_val["content"][0]["text"].as_str().unwrap()).unwrap();
+        let t2: Value = serde_json::from_str(p2_val["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(t1["pid"], t2["pid"]);
+        assert_eq!(t1["calls"], 1);
+        assert_eq!(t2["calls"], 2);
+
+        // Cleanup via DELETE shuts down persistent process cleanly
+        let (st_del, _) = json_req(&app, "DELETE", &format!("/api/mcp/servers/{srv_id}"), None).await;
+        assert_eq!(st_del, StatusCode::OK);
     }
 }

@@ -6,13 +6,14 @@ use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, CONTENT_TYPE};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkillMetadata {
@@ -395,6 +396,406 @@ pub struct McpToolSpec {
     pub input_schema: Value,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ParsedMcpServerConfig {
+    pub name: String,
+    pub transport: String,
+    pub command_or_url: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct McpServerRecord {
+    pub id: String,
+    pub name: String,
+    pub transport: String,
+    pub command_or_url: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub enabled: bool,
+    pub last_status: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpServerSnapshot {
+    pub id: String,
+    pub name: String,
+    pub connected: bool,
+    pub status: String,
+    pub tools_count: usize,
+    pub tools: Vec<McpToolSpec>,
+    pub last_error: Option<String>,
+    pub updated_at: String,
+}
+
+pub fn normalize_mcp_lookup_key(s: &str) -> String {
+    s.trim()
+        .to_ascii_lowercase()
+        .replace(['_', '-'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub fn parse_env_allowlist_json(raw: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return out;
+    };
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let key = k.trim();
+                if key.is_empty() {
+                    continue;
+                }
+                let s = match v {
+                    Value::String(s) => s,
+                    Value::Null => continue,
+                    other => other.to_string(),
+                };
+                out.insert(key.to_string(), s);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                let Some(raw_item) = item.as_str() else { continue };
+                let trimmed = raw_item.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some((k, v)) = trimmed.split_once('=') {
+                    if !k.trim().is_empty() {
+                        out.insert(k.trim().to_string(), v.to_string());
+                    }
+                } else if let Ok(v) = std::env::var(trimmed) {
+                    out.insert(trimmed.to_string(), v);
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+pub fn load_mcp_records(db: &Database, only_enabled: bool) -> Result<Vec<McpServerRecord>> {
+    let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+    let sql = if only_enabled {
+        "SELECT id, name, transport, command_or_url, args_json, env_allowlist_json, enabled, last_status FROM mcp_servers WHERE enabled != 0 ORDER BY rowid ASC"
+    } else {
+        "SELECT id, name, transport, command_or_url, args_json, env_allowlist_json, enabled, last_status FROM mcp_servers ORDER BY rowid ASC"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map([], |r| {
+        let args_str: String = r.get(4)?;
+        let env_str: String = r.get(5)?;
+        Ok(McpServerRecord {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            transport: r.get(2)?,
+            command_or_url: r.get(3)?,
+            args: serde_json::from_str(&args_str).unwrap_or_default(),
+            env: parse_env_allowlist_json(&env_str),
+            enabled: r.get::<_, i64>(6)? != 0,
+            last_status: r.get(7)?,
+        })
+    })?;
+    Ok(rows.filter_map(|x| x.ok()).collect())
+}
+
+pub fn find_mcp_record(db: &Database, name_or_id: &str) -> Result<Option<McpServerRecord>> {
+    let records = load_mcp_records(db, false)?;
+    let needle_raw = name_or_id.trim();
+    if needle_raw.is_empty() {
+        return Ok(None);
+    }
+    if let Some(exact) = records.iter().find(|r| r.id == needle_raw || r.name == needle_raw) {
+        return Ok(Some(exact.clone()));
+    }
+    let needle_norm = normalize_mcp_lookup_key(needle_raw);
+    Ok(records
+        .into_iter()
+        .find(|r| r.id.eq_ignore_ascii_case(needle_raw) || normalize_mcp_lookup_key(&r.name) == needle_norm))
+}
+
+fn strip_markdown_json_fences(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        let after_lang = rest
+            .split_once('\n')
+            .map(|(_, body)| body)
+            .unwrap_or(rest);
+        if let Some(body) = after_lang.strip_suffix("```") {
+            return body.trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn parse_single_mcp_entry(default_name: Option<&str>, obj: &serde_json::Map<String, Value>) -> Result<ParsedMcpServerConfig> {
+    let name = obj
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| default_name.map(str::trim).filter(|s| !s.is_empty()).map(String::from));
+
+    let cmd_opt = obj
+        .get("command")
+        .or_else(|| obj.get("command_or_url"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let url_opt = obj
+        .get("url")
+        .or_else(|| obj.get("serverUrl"))
+        .or_else(|| obj.get("httpUrl"))
+        .or_else(|| obj.get("endpoint"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let explicit_transport = obj
+        .get("transport")
+        .or_else(|| obj.get("type"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase());
+
+    let (transport, command_or_url) = if let Some(cmd) = cmd_opt {
+        if cmd.starts_with("http://") || cmd.starts_with("https://") {
+            ("streamable_http".to_string(), cmd.to_string())
+        } else {
+            let t = match explicit_transport.as_deref() {
+                Some("http") | Some("sse") | Some("streamable_http") | Some("streamable-http") => {
+                    "streamable_http"
+                }
+                _ => "stdio",
+            };
+            (t.to_string(), cmd.to_string())
+        }
+    } else if let Some(url) = url_opt {
+        ("streamable_http".to_string(), url.to_string())
+    } else {
+        return Err(anyhow!(
+            "MCP server entry is missing 'command' or 'url'"
+        ));
+    };
+
+    let args: Vec<String> = match obj.get("args") {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| match v {
+                Value::String(s) => Some(s.clone()),
+                Value::Number(n) => Some(n.to_string()),
+                Value::Bool(b) => Some(b.to_string()),
+                _ => None,
+            })
+            .collect(),
+        Some(Value::String(s)) => s
+            .split_whitespace()
+            .map(String::from)
+            .collect(),
+        _ => Vec::new(),
+    };
+
+    let mut env = BTreeMap::new();
+    if let Some(Value::Object(env_obj)) = obj.get("env") {
+        for (k, v) in env_obj {
+            if !k.trim().is_empty() {
+                let val_str = match v {
+                    Value::String(s) => s.clone(),
+                    Value::Null => continue,
+                    other => other.to_string(),
+                };
+                env.insert(k.trim().to_string(), val_str);
+            }
+        }
+    } else if let Some(Value::Array(env_arr)) = obj.get("env_allowlist") {
+        for item in env_arr {
+            if let Some(s) = item.as_str() {
+                if let Some((k, v)) = s.split_once('=') {
+                    env.insert(k.trim().to_string(), v.to_string());
+                } else if let Ok(v) = std::env::var(s.trim()) {
+                    env.insert(s.trim().to_string(), v);
+                }
+            }
+        }
+    }
+
+    let enabled = if obj.get("disabled").and_then(|v| v.as_bool()) == Some(true) {
+        false
+    } else {
+        obj.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true)
+    };
+
+    let resolved_name = name.unwrap_or_else(|| {
+        Path::new(&command_or_url)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("custom-mcp")
+            .to_string()
+    });
+
+    Ok(ParsedMcpServerConfig {
+        name: resolved_name,
+        transport,
+        command_or_url,
+        args,
+        env,
+        enabled,
+    })
+}
+
+/// Parses standard Claude/Cursor/Antigravity/VS Code MCP JSON configs into server definitions.
+pub fn parse_mcp_json_config(raw_json: &str) -> Result<Vec<ParsedMcpServerConfig>> {
+    let cleaned = strip_markdown_json_fences(raw_json);
+    if cleaned.is_empty() {
+        return Err(anyhow!("MCP JSON config is empty"));
+    }
+    let val: Value = serde_json::from_str(&cleaned).map_err(|e| anyhow!("Invalid MCP JSON: {e}"))?;
+    let mut out = Vec::new();
+
+    match &val {
+        Value::Object(root) => {
+            if let Some(Value::Object(map)) = root.get("mcpServers").or_else(|| root.get("servers")) {
+                for (name, entry) in map {
+                    let obj = entry
+                        .as_object()
+                        .ok_or_else(|| anyhow!("Server '{name}' must be a JSON object"))?;
+                    out.push(parse_single_mcp_entry(Some(name), obj)?);
+                }
+            } else if root.contains_key("command")
+                || root.contains_key("command_or_url")
+                || root.contains_key("url")
+                || root.contains_key("serverUrl")
+                || root.contains_key("httpUrl")
+            {
+                out.push(parse_single_mcp_entry(None, root)?);
+            } else {
+                // Direct { "Roblox_Studio": { "command": ..., "args": [...] } } map
+                for (name, entry) in root {
+                    if let Some(obj) = entry.as_object() {
+                        if obj.contains_key("command")
+                            || obj.contains_key("command_or_url")
+                            || obj.contains_key("url")
+                            || obj.contains_key("serverUrl")
+                            || obj.contains_key("httpUrl")
+                        {
+                            out.push(parse_single_mcp_entry(Some(name), obj)?);
+                        }
+                    }
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                let obj = item
+                    .as_object()
+                    .ok_or_else(|| anyhow!("Each item in MCP JSON array must be an object"))?;
+                out.push(parse_single_mcp_entry(None, obj)?);
+            }
+        }
+        _ => return Err(anyhow!("MCP JSON must be an object or array")),
+    }
+
+    if out.is_empty() {
+        return Err(anyhow!(
+            "No valid MCP server entries found. Expected {{\"mcpServers\": {{\"name\": {{\"command\": ..., \"args\": [...]}}}}}}"
+        ));
+    }
+    Ok(out)
+}
+
+fn expand_windows_env_vars(input: &str, env_map: &BTreeMap<String, String>) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '%' {
+            if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '%') {
+                let var_name: String = chars[i + 1..i + 1 + rel_end].iter().collect();
+                if !var_name.is_empty() && !var_name.contains(' ') {
+                    if let Some(val) = env_map
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(&var_name))
+                        .map(|(_, v)| v.as_str())
+                        .or_else(|| None)
+                    {
+                        out.push_str(val);
+                        i += rel_end + 2;
+                        continue;
+                    }
+                    if let Ok(val) = std::env::var(&var_name) {
+                        out.push_str(&val);
+                        i += rel_end + 2;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+async fn read_rpc_response_by_id(
+    reader: &mut Lines<BufReader<ChildStdout>>,
+    expected_id: i64,
+    dur: Duration,
+    stderr_tail: Option<&Arc<StdMutex<VecDeque<String>>>>,
+) -> Result<Value> {
+    let deadline = tokio::time::Instant::now() + dur;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            let tail = stderr_tail
+                .and_then(|m| m.lock().ok().map(|q| q.iter().cloned().collect::<Vec<_>>().join(" | ")))
+                .unwrap_or_default();
+            if tail.is_empty() {
+                return Err(anyhow!("MCP request timed out after {}ms", dur.as_millis()));
+            }
+            return Err(anyhow!(
+                "MCP request timed out after {}ms (stderr: {tail})",
+                dur.as_millis()
+            ));
+        }
+        let rem = deadline.saturating_duration_since(now);
+        let line_opt = tokio::time::timeout(rem, reader.next_line())
+            .await
+            .map_err(|_| anyhow!("MCP read timed out after {}ms", dur.as_millis()))?
+            .map_err(|e| anyhow!("MCP read error: {e}"))?;
+
+        let Some(line) = line_opt else {
+            let tail = stderr_tail
+                .and_then(|m| m.lock().ok().map(|q| q.iter().cloned().collect::<Vec<_>>().join(" | ")))
+                .unwrap_or_default();
+            if tail.is_empty() {
+                return Err(anyhow!("MCP server EOF"));
+            }
+            return Err(anyhow!("MCP server EOF (stderr: {tail})"));
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(resp) = serde_json::from_str::<Value>(trimmed) else {
+            // Skip stray non-JSON stdout banner/log lines emitted by batch scripts.
+            continue;
+        };
+        let resp_id = resp.get("id").and_then(|v| v.as_i64());
+        if resp_id == Some(expected_id) {
+            return Ok(resp);
+        }
+        // Otherwise it's a server notification or another message; continue reading.
+    }
+}
+
 /// Real MCP client supporting both local `stdio` subprocesses and remote `Streamable HTTP`.
 pub struct McpClient;
 
@@ -409,7 +810,12 @@ impl McpClient {
         timeout_ms: u64,
     ) -> Result<(Vec<McpToolSpec>, Option<Value>)> {
         let clean_env = scrub_child_env(env_allowlist);
-        let mut cmd = Command::new(command);
+        let resolved_cmd = if command.eq_ignore_ascii_case("cmd") || command.eq_ignore_ascii_case("cmd.exe") {
+            command.to_string()
+        } else {
+            expand_windows_env_vars(command, &clean_env)
+        };
+        let mut cmd = Command::new(&resolved_cmd);
         cmd.args(args)
             .env_clear()
             .envs(&clean_env)
@@ -419,9 +825,29 @@ impl McpClient {
         #[cfg(windows)]
         cmd.creation_flags(0x08000000);
 
-        let mut child = cmd.spawn().with_context(|| format!("Failed to start MCP stdio server: {command}"))?;
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("Failed to start MCP stdio server: {resolved_cmd}"))?;
+        #[cfg(windows)]
+        let _job_guard = child.id().and_then(crate::tools::attach_to_kill_on_close_job);
+
         let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("Missing MCP stdin handle"))?;
         let stdout = child.stdout.take().ok_or_else(|| anyhow!("Missing MCP stdout handle"))?;
+        let stderr_tail = Arc::new(StdMutex::new(VecDeque::with_capacity(12)));
+        if let Some(stderr) = child.stderr.take() {
+            let tail_clone = stderr_tail.clone();
+            tokio::spawn(async move {
+                let mut err_lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = err_lines.next_line().await {
+                    if let Ok(mut q) = tail_clone.lock() {
+                        if q.len() >= 12 {
+                            q.pop_front();
+                        }
+                        q.push_back(line);
+                    }
+                }
+            });
+        }
         let mut reader = BufReader::new(stdout).lines();
 
         let dur = Duration::from_millis(timeout_ms.max(1000));
@@ -435,17 +861,21 @@ impl McpClient {
             "params": {
                 "protocolVersion": "2025-03-26",
                 "capabilities": { "tools": { "listChanged": true } },
-                "clientInfo": { "name": "GeminiBotsRuntime", "version": "0.1.0" }
+                "clientInfo": { "name": "GeminiBotsRuntime", "version": "1.0.0" }
             }
         });
         stdin.write_all(format!("{init_msg}\n").as_bytes()).await?;
-        let _init_resp = tokio::time::timeout(dur, reader.next_line())
-            .await?
-            .map_err(|e| anyhow!("MCP read error: {e}"))?;
+        stdin.flush().await?;
+        let init_resp = read_rpc_response_by_id(&mut reader, init_id, dur, Some(&stderr_tail)).await?;
+        if let Some(err) = init_resp.get("error") {
+            let _ = child.kill().await;
+            return Err(anyhow!("MCP initialize error: {err}"));
+        }
 
         // notifications/initialized
         let notif = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
         stdin.write_all(format!("{notif}\n").as_bytes()).await?;
+        stdin.flush().await?;
 
         // 2. Paginated tools/list
         let mut all_tools = Vec::new();
@@ -458,11 +888,8 @@ impl McpClient {
             };
             let list_msg = json!({ "jsonrpc": "2.0", "id": lid, "method": "tools/list", "params": params });
             stdin.write_all(format!("{list_msg}\n").as_bytes()).await?;
-            let line = tokio::time::timeout(dur, reader.next_line())
-                .await?
-                .map_err(|e| anyhow!("MCP tools/list error: {e}"))?
-                .ok_or_else(|| anyhow!("MCP server EOF"))?;
-            let resp: Value = serde_json::from_str(&line)?;
+            stdin.flush().await?;
+            let resp = read_rpc_response_by_id(&mut reader, lid, dur, Some(&stderr_tail)).await?;
             if let Some(arr) = resp.get("result").and_then(|r| r.get("tools")).and_then(|t| t.as_array()) {
                 for t in arr {
                     all_tools.push(McpToolSpec {
@@ -493,11 +920,8 @@ impl McpClient {
                 "params": { "name": t_name, "arguments": t_args }
             });
             stdin.write_all(format!("{call_msg}\n").as_bytes()).await?;
-            let line = tokio::time::timeout(dur, reader.next_line())
-                .await?
-                .map_err(|e| anyhow!("MCP tools/call error: {e}"))?
-                .ok_or_else(|| anyhow!("MCP call EOF"))?;
-            let resp: Value = serde_json::from_str(&line)?;
+            stdin.flush().await?;
+            let resp = read_rpc_response_by_id(&mut reader, cid, dur, Some(&stderr_tail)).await?;
             if let Some(err) = resp.get("error") {
                 let _ = child.kill().await;
                 return Err(anyhow!("MCP error: {err}"));
@@ -543,7 +967,7 @@ impl McpClient {
             "params": {
                 "protocolVersion": "2025-03-26",
                 "capabilities": { "tools": { "listChanged": true } },
-                "clientInfo": { "name": "GeminiBotsRuntime", "version": "0.1.0" }
+                "clientInfo": { "name": "GeminiBotsRuntime", "version": "1.0.0" }
             }
         });
         let init_resp = client
@@ -617,6 +1041,454 @@ impl McpClient {
         }
 
         Ok((all_tools, call_res))
+    }
+}
+
+struct PersistentStdioInner {
+    child: Child,
+    stdin: ChildStdin,
+    reader: Lines<BufReader<ChildStdout>>,
+    stderr_tail: Arc<StdMutex<VecDeque<String>>>,
+    #[cfg(windows)]
+    _job_guard: Option<crate::tools::JobGuard>,
+}
+
+struct PersistentStdioSession {
+    signature: String,
+    started_at: Instant,
+    tools: Vec<McpToolSpec>,
+    inner: tokio::sync::Mutex<PersistentStdioInner>,
+}
+
+impl PersistentStdioSession {
+    async fn spawn_and_init(record: &McpServerRecord, timeout_ms: u64) -> Result<Self> {
+        let clean_env = scrub_child_env(&record.env);
+        let resolved_cmd = if record.command_or_url.eq_ignore_ascii_case("cmd")
+            || record.command_or_url.eq_ignore_ascii_case("cmd.exe")
+        {
+            record.command_or_url.clone()
+        } else {
+            expand_windows_env_vars(&record.command_or_url, &clean_env)
+        };
+        let mut cmd = Command::new(&resolved_cmd);
+        cmd.args(&record.args)
+            .env_clear()
+            .envs(&clean_env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        cmd.creation_flags(0x08000000);
+
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("Failed to start MCP stdio server '{}': {resolved_cmd}", record.name))?;
+        #[cfg(windows)]
+        let job_guard = child.id().and_then(crate::tools::attach_to_kill_on_close_job);
+
+        let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("Missing MCP stdin handle"))?;
+        let stdout = child.stdout.take().ok_or_else(|| anyhow!("Missing MCP stdout handle"))?;
+        let stderr_tail = Arc::new(StdMutex::new(VecDeque::with_capacity(16)));
+        if let Some(stderr) = child.stderr.take() {
+            let tail_clone = stderr_tail.clone();
+            tokio::spawn(async move {
+                let mut err_lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = err_lines.next_line().await {
+                    if let Ok(mut q) = tail_clone.lock() {
+                        if q.len() >= 16 {
+                            q.pop_front();
+                        }
+                        q.push_back(line);
+                    }
+                }
+            });
+        }
+        let mut reader = BufReader::new(stdout).lines();
+        let dur = Duration::from_millis(timeout_ms.max(2000));
+
+        let init_id = NEXT_RPC_ID.fetch_add(1, Ordering::Relaxed);
+        let init_msg = json!({
+            "jsonrpc": "2.0",
+            "id": init_id,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": { "tools": { "listChanged": true } },
+                "clientInfo": { "name": "GeminiBotsRuntime", "version": "1.0.0" }
+            }
+        });
+        stdin.write_all(format!("{init_msg}\n").as_bytes()).await?;
+        stdin.flush().await?;
+        let init_resp = read_rpc_response_by_id(&mut reader, init_id, dur, Some(&stderr_tail)).await?;
+        if let Some(err) = init_resp.get("error") {
+            let _ = child.kill().await;
+            return Err(anyhow!("MCP initialize error: {err}"));
+        }
+
+        let notif = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        stdin.write_all(format!("{notif}\n").as_bytes()).await?;
+        stdin.flush().await?;
+
+        let mut all_tools = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let lid = NEXT_RPC_ID.fetch_add(1, Ordering::Relaxed);
+            let params = match &cursor {
+                Some(c) => json!({ "cursor": c }),
+                None => json!({}),
+            };
+            let list_msg = json!({ "jsonrpc": "2.0", "id": lid, "method": "tools/list", "params": params });
+            stdin.write_all(format!("{list_msg}\n").as_bytes()).await?;
+            stdin.flush().await?;
+            let resp = read_rpc_response_by_id(&mut reader, lid, dur, Some(&stderr_tail)).await?;
+            if let Some(arr) = resp.get("result").and_then(|r| r.get("tools")).and_then(|t| t.as_array()) {
+                for t in arr {
+                    all_tools.push(McpToolSpec {
+                        name: t.get("name").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
+                        description: t.get("description").and_then(|x| x.as_str()).map(String::from),
+                        input_schema: t.get("inputSchema").cloned().unwrap_or(json!({"type":"object"})),
+                    });
+                }
+            }
+            cursor = resp
+                .get("result")
+                .and_then(|r| r.get("nextCursor"))
+                .and_then(|c| c.as_str())
+                .map(String::from);
+            if cursor.is_none() {
+                break;
+            }
+        }
+
+        let signature = serde_json::to_string(&(
+            &record.transport,
+            &record.command_or_url,
+            &record.args,
+            &record.env,
+        ))
+        .unwrap_or_default();
+
+        Ok(Self {
+            signature,
+            started_at: Instant::now(),
+            tools: all_tools,
+            inner: tokio::sync::Mutex::new(PersistentStdioInner {
+                child,
+                stdin,
+                reader,
+                stderr_tail,
+                #[cfg(windows)]
+                _job_guard: job_guard,
+            }),
+        })
+    }
+
+    async fn is_alive(&self) -> bool {
+        let mut guard = self.inner.lock().await;
+        matches!(guard.child.try_wait(), Ok(None))
+    }
+
+    async fn call_tool(&self, tool_name: &str, arguments: Value, timeout_ms: u64) -> Result<Option<Value>> {
+        let mut guard = self.inner.lock().await;
+        if let Ok(Some(status)) = guard.child.try_wait() {
+            return Err(anyhow!("MCP stdio process exited ({status})"));
+        }
+        let cid = NEXT_RPC_ID.fetch_add(1, Ordering::Relaxed);
+        let call_msg = json!({
+            "jsonrpc": "2.0",
+            "id": cid,
+            "method": "tools/call",
+            "params": { "name": tool_name, "arguments": arguments }
+        });
+        guard.stdin.write_all(format!("{call_msg}\n").as_bytes()).await?;
+        guard.stdin.flush().await?;
+        let tail = guard.stderr_tail.clone();
+        let dur = Duration::from_millis(timeout_ms.max(2000));
+        let resp = read_rpc_response_by_id(&mut guard.reader, cid, dur, Some(&tail)).await?;
+        if let Some(err) = resp.get("error") {
+            return Err(anyhow!("MCP tool error: {err}"));
+        }
+        Ok(resp.get("result").cloned())
+    }
+}
+
+/// Persistent MCP session manager keeping local stdio MCP bridges (such as Roblox StudioMCP.exe)
+/// alive across calls and caching discovered tool schemas per server.
+#[derive(Default)]
+pub struct McpManager {
+    stdio_sessions: tokio::sync::Mutex<HashMap<String, Arc<PersistentStdioSession>>>,
+    snapshots: StdMutex<HashMap<String, McpServerSnapshot>>,
+}
+
+impl McpManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn record_signature(r: &McpServerRecord) -> String {
+        serde_json::to_string(&(&r.transport, &r.command_or_url, &r.args, &r.env)).unwrap_or_default()
+    }
+
+    fn persist_status_db(db: &Database, server_id: &str, status: &str) {
+        if let Ok(conn) = db.conn.lock() {
+            let _ = conn.execute(
+                "UPDATE mcp_servers SET last_status = ?2, updated_at = ?3 WHERE id = ?1",
+                params![server_id, status, Utc::now().to_rfc3339()],
+            );
+        }
+    }
+
+    fn update_snapshot(&self, snap: McpServerSnapshot) {
+        if let Ok(mut map) = self.snapshots.lock() {
+            map.insert(snap.id.clone(), snap);
+        }
+    }
+
+    pub fn get_snapshot(&self, server_id: &str) -> Option<McpServerSnapshot> {
+        self.snapshots.lock().ok().and_then(|m| m.get(server_id).cloned())
+    }
+
+    pub fn list_snapshots(&self) -> HashMap<String, McpServerSnapshot> {
+        self.snapshots
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default()
+    }
+
+    pub async fn disconnect_server(&self, server_id: &str, db: Option<&Database>, status_msg: Option<&str>) {
+        let removed = {
+            let mut map = self.stdio_sessions.lock().await;
+            map.remove(server_id)
+        };
+        if let Some(sess) = removed {
+            let mut inner = sess.inner.lock().await;
+            let _ = inner.child.start_kill();
+            drop(inner);
+        }
+        if let Some(status) = status_msg {
+            if let Some(d) = db {
+                Self::persist_status_db(d, server_id, status);
+            }
+            if let Ok(mut snaps) = self.snapshots.lock() {
+                if let Some(existing) = snaps.get_mut(server_id) {
+                    existing.connected = false;
+                    existing.status = status.to_string();
+                    existing.updated_at = Utc::now().to_rfc3339();
+                }
+            }
+        }
+    }
+
+    pub async fn ensure_connected(&self, db: Option<&Database>, record: &McpServerRecord, timeout_ms: u64) -> Result<McpServerSnapshot> {
+        if !record.enabled {
+            self.disconnect_server(&record.id, db, Some("Disabled")).await;
+            let snap = McpServerSnapshot {
+                id: record.id.clone(),
+                name: record.name.clone(),
+                connected: false,
+                status: "Disabled".into(),
+                tools_count: 0,
+                tools: Vec::new(),
+                last_error: None,
+                updated_at: Utc::now().to_rfc3339(),
+            };
+            self.update_snapshot(snap.clone());
+            return Ok(snap);
+        }
+
+        if record.transport == "stdio" {
+            let expected_sig = Self::record_signature(record);
+            let existing_opt = {
+                let map = self.stdio_sessions.lock().await;
+                map.get(&record.id).cloned()
+            };
+            if let Some(sess) = existing_opt {
+                if sess.signature == expected_sig && sess.is_alive().await {
+                    let status = format!("Connected ({} tools)", sess.tools.len());
+                    let snap = McpServerSnapshot {
+                        id: record.id.clone(),
+                        name: record.name.clone(),
+                        connected: true,
+                        status: status.clone(),
+                        tools_count: sess.tools.len(),
+                        tools: sess.tools.clone(),
+                        last_error: None,
+                        updated_at: Utc::now().to_rfc3339(),
+                    };
+                    self.update_snapshot(snap.clone());
+                    return Ok(snap);
+                }
+                self.disconnect_server(&record.id, None, None).await;
+            }
+
+            match PersistentStdioSession::spawn_and_init(record, timeout_ms).await {
+                Ok(sess) => {
+                    let sess_arc = Arc::new(sess);
+                    let status = format!("Connected ({} tools)", sess_arc.tools.len());
+                    let snap = McpServerSnapshot {
+                        id: record.id.clone(),
+                        name: record.name.clone(),
+                        connected: true,
+                        status: status.clone(),
+                        tools_count: sess_arc.tools.len(),
+                        tools: sess_arc.tools.clone(),
+                        last_error: None,
+                        updated_at: Utc::now().to_rfc3339(),
+                    };
+                    {
+                        let mut map = self.stdio_sessions.lock().await;
+                        map.insert(record.id.clone(), sess_arc);
+                    }
+                    if let Some(d) = db {
+                        Self::persist_status_db(d, &record.id, &status);
+                    }
+                    self.update_snapshot(snap.clone());
+                    Ok(snap)
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    let status = format!("Error: {msg}");
+                    let snap = McpServerSnapshot {
+                        id: record.id.clone(),
+                        name: record.name.clone(),
+                        connected: false,
+                        status: status.clone(),
+                        tools_count: 0,
+                        tools: Vec::new(),
+                        last_error: Some(msg),
+                        updated_at: Utc::now().to_rfc3339(),
+                    };
+                    if let Some(d) = db {
+                        Self::persist_status_db(d, &record.id, &status);
+                    }
+                    self.update_snapshot(snap.clone());
+                    Err(err)
+                }
+            }
+        } else {
+            match McpClient::streamable_http_list_and_call(&record.command_or_url, None, None, timeout_ms).await {
+                Ok((tools, _)) => {
+                    let status = format!("Connected ({} tools)", tools.len());
+                    let snap = McpServerSnapshot {
+                        id: record.id.clone(),
+                        name: record.name.clone(),
+                        connected: true,
+                        status: status.clone(),
+                        tools_count: tools.len(),
+                        tools,
+                        last_error: None,
+                        updated_at: Utc::now().to_rfc3339(),
+                    };
+                    if let Some(d) = db {
+                        Self::persist_status_db(d, &record.id, &status);
+                    }
+                    self.update_snapshot(snap.clone());
+                    Ok(snap)
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    let status = format!("Error: {msg}");
+                    let snap = McpServerSnapshot {
+                        id: record.id.clone(),
+                        name: record.name.clone(),
+                        connected: false,
+                        status: status.clone(),
+                        tools_count: 0,
+                        tools: Vec::new(),
+                        last_error: Some(msg),
+                        updated_at: Utc::now().to_rfc3339(),
+                    };
+                    if let Some(d) = db {
+                        Self::persist_status_db(d, &record.id, &status);
+                    }
+                    self.update_snapshot(snap.clone());
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    pub async fn reconnect_server(&self, db: Option<&Database>, record: &McpServerRecord, timeout_ms: u64) -> Result<McpServerSnapshot> {
+        self.disconnect_server(&record.id, None, None).await;
+        self.ensure_connected(db, record, timeout_ms).await
+    }
+
+    pub async fn connect_all_enabled(&self, db: &Database) {
+        let Ok(records) = load_mcp_records(db, true) else {
+            return;
+        };
+        for rec in records {
+            if let Err(err) = self.ensure_connected(Some(db), &rec, 12_000).await {
+                tracing::debug!("MCP startup connect '{}' skipped/failed: {err}", rec.name);
+            } else {
+                tracing::info!("MCP persistent bridge ready: {}", rec.name);
+            }
+        }
+    }
+
+    pub async fn call_tool(
+        &self,
+        db: Option<&Database>,
+        record: &McpServerRecord,
+        tool_name: &str,
+        arguments: Value,
+        timeout_ms: u64,
+    ) -> Result<Option<Value>> {
+        if !record.enabled {
+            return Err(anyhow!(
+                "MCP server '{}' is disabled. Enable it in Skills & MCP first.",
+                record.name
+            ));
+        }
+        if record.transport == "stdio" {
+            let _ = self.ensure_connected(db, record, timeout_ms.min(15_000)).await?;
+            let sess = {
+                let map = self.stdio_sessions.lock().await;
+                map.get(&record.id)
+                    .cloned()
+                    .ok_or_else(|| anyhow!("MCP session missing after connect"))?
+            };
+            match sess.call_tool(tool_name, arguments.clone(), timeout_ms).await {
+                Ok(res) => {
+                    // Roblox Studio's StudioMCP.exe polls/accepts Studio on localhost:13469 every ~5s.
+                    // If the session was just spawned and Studio hasn't finished handshaking yet, wait once and retry.
+                    let needs_studio_handshake_retry = sess.started_at.elapsed() < Duration::from_secs(6)
+                        && res
+                            .as_ref()
+                            .and_then(|v| v.get("isError").and_then(|x| x.as_bool()))
+                            .unwrap_or(false)
+                        && res
+                            .as_ref()
+                            .map(|v| v.to_string().contains("No Roblox Studio instances are connected"))
+                            .unwrap_or(false);
+                    if needs_studio_handshake_retry {
+                        tokio::time::sleep(Duration::from_millis(2800)).await;
+                        return sess.call_tool(tool_name, arguments, timeout_ms).await;
+                    }
+                    Ok(res)
+                }
+                Err(first_err) => {
+                    tracing::warn!("MCP persistent call '{}' failed ({first_err}); respawning session once", record.name);
+                    let _ = self.reconnect_server(db, record, 15_000).await?;
+                    let sess2 = {
+                        let map = self.stdio_sessions.lock().await;
+                        map.get(&record.id)
+                            .cloned()
+                            .ok_or_else(|| anyhow!("MCP session missing after reconnect"))?
+                    };
+                    sess2.call_tool(tool_name, arguments, timeout_ms).await
+                }
+            }
+        } else {
+            let (_tools, res) = McpClient::streamable_http_list_and_call(
+                &record.command_or_url,
+                None,
+                Some((tool_name, arguments)),
+                timeout_ms,
+            )
+            .await?;
+            Ok(res)
+        }
     }
 }
 
@@ -796,5 +1668,42 @@ mod tests {
         v2.requested_permissions.push("exec_terminal".into());
         assert!(install_or_upgrade_plugin(&db, &v2, false).is_err());
         assert!(install_or_upgrade_plugin(&db, &v2, true).is_ok());
+    }
+
+    #[test]
+    fn parse_mcp_json_supports_mcp_servers_roblox_and_http_variants() {
+        let roblox_json = r#"```json
+        {
+          "mcpServers": {
+            "Roblox_Studio": {
+              "command": "cmd.exe",
+              "args": [
+                "/c",
+                "cd /d %LOCALAPPDATA%\\Roblox && .\\mcp.bat"
+              ]
+            },
+            "RemoteDocs": {
+              "url": "https://docs.example.com/mcp",
+              "env": { "TOKEN": "abc" }
+            }
+          }
+        }
+        ```"#;
+        let parsed = parse_mcp_json_config(roblox_json).unwrap();
+        assert_eq!(parsed.len(), 2);
+        let rbx = parsed.iter().find(|s| s.name == "Roblox_Studio").unwrap();
+        assert_eq!(rbx.transport, "stdio");
+        assert_eq!(rbx.command_or_url, "cmd.exe");
+        assert_eq!(rbx.args, vec!["/c", "cd /d %LOCALAPPDATA%\\Roblox && .\\mcp.bat"]);
+        assert!(rbx.enabled);
+
+        let remote = parsed.iter().find(|s| s.name == "RemoteDocs").unwrap();
+        assert_eq!(remote.transport, "streamable_http");
+        assert_eq!(remote.command_or_url, "https://docs.example.com/mcp");
+        assert_eq!(remote.env.get("TOKEN").map(String::as_str), Some("abc"));
+
+        let env_from_obj = parse_env_allowlist_json(r#"{"FOO":"bar","NUM":42}"#);
+        assert_eq!(env_from_obj.get("FOO").map(String::as_str), Some("bar"));
+        assert_eq!(env_from_obj.get("NUM").map(String::as_str), Some("42"));
     }
 }

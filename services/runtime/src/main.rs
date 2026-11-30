@@ -54,8 +54,8 @@ async fn main() -> anyhow::Result<()> {
         .filter(|s| !s.trim().is_empty());
 
     let state = AppState {
-        db,
-        runs,
+        db: db.clone(),
+        runs: runs.clone(),
         google_auth: Arc::new(GoogleAuthManager::new()),
         auth_token,
         runtime_dir,
@@ -63,6 +63,14 @@ async fn main() -> anyhow::Result<()> {
         scope_nonce: Arc::new(Mutex::new(uuid::Uuid::new_v4().to_string())),
         preview: Arc::new(tokio::sync::Mutex::new(PreviewManager::default())),
     };
+
+    {
+        let mcp_runs = runs.clone();
+        let mcp_db = db.clone();
+        tokio::spawn(async move {
+            mcp_runs.mcp.connect_all_enabled(&mcp_db).await;
+        });
+    }
 
     spawn_background_scheduler(state.clone());
     let app = build_router(state);

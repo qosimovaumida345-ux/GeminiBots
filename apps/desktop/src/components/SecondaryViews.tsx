@@ -119,6 +119,11 @@ export const ExtensionsView: React.FC<{
   const [skillInstructions, setSkillInstructions] = useState('');
 
   const [showAddMcp, setShowAddMcp] = useState(false);
+  const [showImportMcpJson, setShowImportMcpJson] = useState(false);
+  const [mcpJsonText, setMcpJsonText] = useState('');
+  const [mcpJsonBusy, setMcpJsonBusy] = useState(false);
+  const [mcpJsonError, setMcpJsonError] = useState('');
+  const [reconnectingMcpId, setReconnectingMcpId] = useState<string | null>(null);
   const [mcpName, setMcpName] = useState('');
   const [mcpTransport, setMcpTransport] = useState('stdio');
   const [mcpCmdUrl, setMcpCmdUrl] = useState('');
@@ -213,7 +218,12 @@ export const ExtensionsView: React.FC<{
   const addMcpServer = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!mcpName.trim() || !mcpCmdUrl.trim()) return;
-    await client.req('/api/mcp/servers', {
+    const res = await client.req<{
+      ok: boolean;
+      connected?: boolean;
+      tools_count?: number;
+      last_status?: string;
+    }>('/api/mcp/servers', {
       method: 'POST',
       body: JSON.stringify({
         name: mcpName.trim(),
@@ -225,13 +235,51 @@ export const ExtensionsView: React.FC<{
           .filter(Boolean),
       }),
     });
-    setNotice(`MCP connector installed: ${mcpName.trim()}`);
-    setNeedsRestart(true);
+    const statusLabel = res.last_status || (res.connected ? `Connected (${res.tools_count ?? 0} tools)` : 'Saved');
+    setNotice(`MCP connector ${mcpName.trim()}: ${statusLabel}`);
     setMcpName('');
     setMcpCmdUrl('');
     setMcpArgs('');
     setShowAddMcp(false);
     await loadAll();
+  };
+
+  const handleImportMcpJson = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!mcpJsonText.trim()) return;
+    setMcpJsonBusy(true);
+    setMcpJsonError('');
+    try {
+      const res = await client.importMcpJson(mcpJsonText);
+      const summary = (res.imported || [])
+        .map((s) => `${s.name}: ${s.status}`)
+        .join(' · ');
+      setNotice(summary ? `Imported MCP JSON — ${summary}` : 'Imported MCP JSON.');
+      setMcpJsonText('');
+      setShowImportMcpJson(false);
+      await loadAll();
+    } catch (err: any) {
+      setMcpJsonError(err?.message || String(err));
+    } finally {
+      setMcpJsonBusy(false);
+    }
+  };
+
+  const handleReconnectMcp = async (id: string, name: string) => {
+    setReconnectingMcpId(id);
+    try {
+      const res = await client.reconnectMcpServer(id);
+      setNotice(
+        res.connected
+          ? `${name}: Connected (${res.tools_count} tools)`
+          : `${name}: ${res.last_status || res.error || 'Connection failed'}`
+      );
+      await loadAll();
+    } catch (err: any) {
+      setNotice(`${name}: ${err?.message || String(err)}`);
+    } finally {
+      setReconnectingMcpId(null);
+    }
   };
 
   const installPresetConnector = async (preset: ConnectorPreset) => {
@@ -245,13 +293,11 @@ export const ExtensionsView: React.FC<{
       }),
     });
     setNotice(`Installed connector: ${preset.name}`);
-    setNeedsRestart(true);
     await loadAll();
   };
 
   const handleToggleMcp = async (id: string, nextEnabled: boolean) => {
     await client.toggleMcpServer(id, nextEnabled);
-    setNeedsRestart(true);
     await loadAll();
   };
 
@@ -536,14 +582,34 @@ export const ExtensionsView: React.FC<{
 
         {tab === 'mcp' && (
           <div style={{ display: 'grid', gap: 12 }}>
-            {presets.length > 0 && (
-              <div className="panel-card" style={{ display: 'grid', gap: 10 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-                  <strong>1-Click Connector Presets</strong>
-                  <button type="button" className="pill-btn primary" onClick={() => setShowAddMcp(!showAddMcp)}>
+            <div className="panel-card" style={{ display: 'grid', gap: 10 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                <strong>{presets.length > 0 ? '1-Click Connector Presets' : 'MCP Connectors'}</strong>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="pill-btn primary"
+                    data-testid="mcp-paste-json-btn"
+                    onClick={() => {
+                      setShowImportMcpJson(!showImportMcpJson);
+                      if (!showImportMcpJson) setShowAddMcp(false);
+                    }}
+                  >
+                    <Plus size={14} /> Paste JSON
+                  </button>
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    onClick={() => {
+                      setShowAddMcp(!showAddMcp);
+                      if (!showAddMcp) setShowImportMcpJson(false);
+                    }}
+                  >
                     <Plus size={14} /> Add Custom Connector
                   </button>
                 </div>
+              </div>
+              {presets.length > 0 && (
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 8 }}>
                   {presets.map((p) => {
                     const installedServer = mcpServers.find(
@@ -582,7 +648,47 @@ export const ExtensionsView: React.FC<{
                     );
                   })}
                 </div>
-              </div>
+              )}
+            </div>
+
+            {showImportMcpJson && (
+              <form className="panel-card" onSubmit={handleImportMcpJson} style={{ display: 'grid', gap: 10 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <strong>Import MCP Servers from JSON</strong>
+                  <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                    Supports <code>{"{\"mcpServers\": {...}}"}</code>, Claude Desktop, Cursor, or single-server JSON
+                  </span>
+                </div>
+                <textarea
+                  className="studio-input"
+                  data-testid="mcp-json-input"
+                  rows={7}
+                  style={{ fontFamily: 'monospace', fontSize: 12 }}
+                  placeholder={`{\n  "mcpServers": {\n    "Roblox_Studio": {\n      "command": "cmd.exe",\n      "args": ["/c", "cd /d %LOCALAPPDATA%\\\\Roblox && .\\\\mcp.bat"]\n    }\n  }\n}`}
+                  value={mcpJsonText}
+                  onChange={(e) => {
+                    setMcpJsonText(e.target.value);
+                    if (mcpJsonError) setMcpJsonError('');
+                  }}
+                  required
+                />
+                {mcpJsonError && (
+                  <div style={{ color: '#ef4444', fontSize: 12 }}>{mcpJsonError}</div>
+                )}
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                  <button type="button" className="pill-btn" onClick={() => setShowImportMcpJson(false)}>
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="pill-btn primary"
+                    data-testid="mcp-json-submit"
+                    disabled={mcpJsonBusy}
+                  >
+                    {mcpJsonBusy ? 'Connecting...' : 'Import & Connect'}
+                  </button>
+                </div>
+              </form>
             )}
 
             {showAddMcp && (
@@ -634,46 +740,76 @@ export const ExtensionsView: React.FC<{
               <h3 style={{ margin: 0 }}>Connected MCP Servers ({mcpServers.length})</h3>
               {mcpServers.length === 0 ? (
                 <div style={{ color: 'var(--text-muted)' }}>
-                  No MCP connectors installed yet. Click Install on any preset above or add a custom connector.
+                  No MCP connectors installed yet. Click Paste JSON or Install on any preset above.
                 </div>
               ) : (
-                mcpServers.map((m) => (
-                  <div
-                    key={m.id}
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      padding: '8px 0',
-                      borderBottom: '1px solid var(--border)',
-                      gap: 10,
-                    }}
-                  >
-                    <div style={{ minWidth: 0 }}>
-                      <strong>{m.name}</strong> <span className="badge">{m.transport}</span>
-                      <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>
-                        <code>{m.command_or_url}</code>
+                mcpServers.map((m) => {
+                  const statusStr = String(m.last_status || (m.connected ? `Connected (${m.tools_count || 0} tools)` : ''));
+                  const hasErr = Boolean(m.last_error) || statusStr.toLowerCase().startsWith('error');
+                  return (
+                    <div
+                      key={m.id}
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        padding: '8px 0',
+                        borderBottom: '1px solid var(--border)',
+                        gap: 10,
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <strong>{m.name}</strong>
+                          <span className="badge">{m.transport}</span>
+                          {m.enabled && m.connected && (
+                            <span className="badge ok">
+                              Connected · {m.tools_count ?? m.tools?.length ?? 0} tools
+                            </span>
+                          )}
+                          {m.enabled && !m.connected && hasErr && (
+                            <span className="badge warn" title={statusStr}>
+                              {statusStr.slice(0, 64)}
+                            </span>
+                          )}
+                        </div>
+                        <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2, wordBreak: 'break-all' }}>
+                          <code>
+                            {m.command_or_url}
+                            {Array.isArray(m.args) && m.args.length > 0 ? ` ${m.args.join(' ')}` : ''}
+                          </code>
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                        <button
+                          type="button"
+                          className="pill-btn"
+                          title="Reconnect / test MCP server"
+                          disabled={!m.enabled || reconnectingMcpId === m.id}
+                          onClick={() => void handleReconnectMcp(m.id, m.name)}
+                        >
+                          <RotateCw size={13} />
+                          {reconnectingMcpId === m.id ? 'Testing...' : 'Test'}
+                        </button>
+                        <button
+                          type="button"
+                          className="pill-btn"
+                          onClick={() => void handleToggleMcp(m.id, !m.enabled)}
+                        >
+                          <span className={`badge ${m.enabled ? 'ok' : 'warn'}`}>{m.enabled ? 'Enabled' : 'Disabled'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="pill-btn"
+                          title="Delete connector"
+                          onClick={() => void handleDeleteMcp(m.id, m.name)}
+                        >
+                          <Trash2 size={13} />
+                        </button>
                       </div>
                     </div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                      <button
-                        type="button"
-                        className="pill-btn"
-                        onClick={() => void handleToggleMcp(m.id, !m.enabled)}
-                      >
-                        <span className={`badge ${m.enabled ? 'ok' : 'warn'}`}>{m.enabled ? 'Enabled' : 'Disabled'}</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="pill-btn"
-                        title="Delete connector"
-                        onClick={() => void handleDeleteMcp(m.id, m.name)}
-                      >
-                        <Trash2 size={13} />
-                      </button>
-                    </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </div>

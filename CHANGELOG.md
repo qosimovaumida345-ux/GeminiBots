@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.0.1] - 2026-11-30
+### Persistent MCP Bridge, Paste JSON Importer & Live Tool Discovery
+- **Persistent MCP Session Manager (`extensions.rs`, `main.rs`, `server.rs`)**: Replaced one-shot spawn-and-kill stdio calls with a persistent `McpManager` that connects enabled MCP servers on startup, keeps bridges like Roblox `StudioMCP.exe` (`localhost:13469`) alive across calls, waits once on initial Studio handshake, and cleans up process trees via Windows Job Objects on disable/delete.
+- **MCP Paste JSON & Live Reconnect (`server.rs`, `SecondaryViews.tsx`, `runtime.ts`)**: Added `POST /api/mcp/import-json` (supporting `mcpServers`, `servers`, HTTP/stdio, and `env`) and `POST /api/mcp/servers/:id/reconnect`, plus the **Paste JSON** importer, live connected/tools badges, and **Test** button in Skills & MCP.
+- **Engine MCP Context & `mcp_list_tools` (`engine.rs`)**: Injected enabled MCP servers and discovered tools into bot run context, added `mcp_list_tools` for on-demand schema inspection, normalized server name lookups (`Roblox_Studio` <-> `Roblox Studio`), and routed local stdio MCP calls cleanly without blocking `Auto` / `Full` runs.
+
 ## [1.0.0] - 2026-11-30
 ### Power Suite: Visible Persistent Browser, Live Handover, Safe Undo & Visual Diff, Parallel Chats and Workbench Pro
 - **Visible Persistent Browser (`browser_cdp.rs`, `computer_use.rs`, `BrowserDockBar.tsx`)**: Work / Personal Chrome and Edge profiles that keep their sessions, opened in a real visible window (no forced headless, no trace or macro recording), with Live Handover for login / 2FA / CAPTCHA (`Resume Bot`), Console and Network error capture, Element Picker, Desktop + Mobile Auto-Verify and an Action Filmstrip. Dangerous actions on external sites always ask for confirmation.

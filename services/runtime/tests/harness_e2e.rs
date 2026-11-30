@@ -527,7 +527,7 @@ async fn v070_lazy_skills_multibot_rename_dedup_chat_and_clean_providers() {
 
     // 1. /healthz version & clean Gemini 4 provider/model/voice catalog (no upstream leaks)
     let hz: Value = client.get(format!("{base}/healthz")).send().await.unwrap().json().await.unwrap();
-    assert_eq!(hz["version"], "1.0.0");
+    assert_eq!(hz["version"], env!("CARGO_PKG_VERSION"));
     let provs_json: Value = client.get(format!("{base}/api/providers")).send().await.unwrap().json().await.unwrap();
     let studio_prov = provs_json["providers"]
         .as_array()
