@@ -1,28 +1,36 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   Bot,
+  Brain,
   Check,
   Copy,
   Crown,
   Download,
   KeyRound,
   Moon,
+  Plus,
   RefreshCw,
   RotateCw,
   Save,
   ShieldCheck,
   Sparkles,
+  Trash2,
   UserCheck,
   Volume2,
 } from 'lucide-react';
 import {
+  APP_VERSION,
   RuntimeApiClient,
   VoiceModelOption,
   restartDesktopApp,
   type CloudAccountInfo,
   type CloudAdminCodeItem,
   type CloudPlanTier,
+  type MemoryEntry,
+  type UpdateCheckInfo,
 } from '../lib/runtime';
+import { scanContentForRisks, type SafetyRiskItem } from '../lib/safetyGuard';
 import type { GoogleAuthStatus } from './GoogleAuthModal';
 import { StudioSelect } from './StudioSelect';
 
@@ -103,6 +111,11 @@ interface Props {
   voiceModel?: string;
   voiceName?: string;
   petVisible?: boolean;
+  updateInfo?: UpdateCheckInfo | null;
+  checkingUpdates?: boolean;
+  installingUpdate?: boolean;
+  onCheckUpdates?: () => Promise<void>;
+  onInstallUpdate?: () => Promise<void>;
   onTogglePet?: () => void;
   onChangeVoice?: (model: string, voice: string) => void;
   onOpenGoogleAuth: () => void;
@@ -125,6 +138,11 @@ export const SettingsView: React.FC<Props> = ({
   voiceModel = 'heygen/heygen-voice-1-turbo',
   voiceName = 'nadine',
   petVisible = false,
+  updateInfo = null,
+  checkingUpdates = false,
+  installingUpdate = false,
+  onCheckUpdates,
+  onInstallUpdate,
   onTogglePet,
   onChangeVoice,
   onOpenGoogleAuth,
@@ -160,12 +178,31 @@ export const SettingsView: React.FC<Props> = ({
   const [codeError, setCodeError] = useState('');
   const [adminCodes, setAdminCodes] = useState<CloudAdminCodeItem[]>([]);
 
+  // Memory Brain state
+  const [memories, setMemories] = useState<MemoryEntry[]>([]);
+  const [memoryFilter, setMemoryFilter] = useState<'all' | 'global' | 'workspace'>('all');
+  const [memoryScope, setMemoryScope] = useState<'global' | 'workspace'>('global');
+  const [memoryTitle, setMemoryTitle] = useState('');
+  const [memoryContent, setMemoryContent] = useState('');
+  const [memoryBusy, setMemoryBusy] = useState(false);
+  const [memoryNotice, setMemoryNotice] = useState('');
+  const [memoryRiskWarning, setMemoryRiskWarning] = useState<SafetyRiskItem[] | null>(null);
+  const [updateCheckDone, setUpdateCheckDone] = useState(false);
+
+  const loadMemories = async () => {
+    try {
+      const res = await client.listMemories(workspaceRoot);
+      setMemories(res.memories || []);
+    } catch {}
+  };
+
   useEffect(() => {
     client
       .getVoiceModels()
       .then((res) => setVoiceModels(res.models || []))
       .catch(() => {});
-  }, [client]);
+    void loadMemories();
+  }, [client, workspaceRoot]);
 
   useEffect(() => {
     void onRefreshCloudAccount();
@@ -296,6 +333,55 @@ export const SettingsView: React.FC<Props> = ({
     window.setTimeout(() => setCopiedCode(false), 1800);
   };
 
+  const persistMemoryEntry = async () => {
+    const isWorkspaceScope = memoryScope === 'workspace' && Boolean(workspaceRoot);
+    setMemoryBusy(true);
+    setMemoryNotice('');
+    try {
+      await client.saveMemory({
+        scope: isWorkspaceScope ? 'workspace' : 'global',
+        workspace_root: isWorkspaceScope && workspaceRoot ? workspaceRoot : undefined,
+        key: memoryTitle.trim() || undefined,
+        title: memoryTitle.trim() || memoryContent.trim().slice(0, 48),
+        value: memoryContent.trim(),
+        content: memoryContent.trim(),
+      });
+      setMemoryTitle('');
+      setMemoryContent('');
+      setMemoryRiskWarning(null);
+      setMemoryNotice('Rule saved to Memory Brain.');
+      await loadMemories();
+    } catch (err: any) {
+      setMemoryNotice(`Error: ${err?.message || 'Failed to save rule'}`);
+    } finally {
+      setMemoryBusy(false);
+    }
+  };
+
+  const handleAddMemory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!memoryContent.trim()) return;
+    const risks = scanContentForRisks(memoryContent);
+    if (risks.length > 0 && !memoryRiskWarning) {
+      setMemoryRiskWarning(risks);
+      return;
+    }
+    await persistMemoryEntry();
+  };
+
+  const handleDeleteMemory = async (id: string) => {
+    try {
+      await client.deleteMemory(id);
+      setMemories((prev) => prev.filter((m) => m.id !== id));
+    } catch {}
+  };
+
+  const visibleMemories = memories.filter((m) => {
+    if (memoryFilter === 'global') return m.scope === 'global';
+    if (memoryFilter === 'workspace') return m.scope.startsWith('workspace');
+    return true;
+  });
+
   const plansList = cloudAccount?.plans && cloudAccount.plans.length > 0 ? cloudAccount.plans : FALLBACK_PLANS;
   const isAccountSignedIn = cloudAccount ? Boolean(cloudAccount.signed_in) : Boolean(googleAuthStatus?.signed_in);
   const displayEmail = cloudAccount?.email || googleAuthStatus?.user?.email || '';
@@ -367,8 +453,8 @@ export const SettingsView: React.FC<Props> = ({
             <div style={{ display: 'grid', gap: 10 }}>
               <div style={{ fontSize: 12.5, color: 'var(--text-muted)', display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
                 <span>
-                  Connected: <strong style={{ color: 'var(--text)' }}>{displayEmail}</strong>
-                  {displayName ? ` (${displayName})` : ''}
+                  Connected: <strong className="privacy-sensitive" style={{ color: 'var(--text)' }}>{displayEmail}</strong>
+                  {displayName ? <span className="privacy-sensitive"> ({displayName})</span> : ''}
                 </span>
                 {cloudAccount?.plan_expires_at && (
                   <span className="badge">
@@ -380,7 +466,7 @@ export const SettingsView: React.FC<Props> = ({
               {cloudAccount?.is_unlimited ? (
                 <div className="quota-meter-block">
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12.5 }}>
-                    <span className="num-tabular">
+                    <span className="num-tabular privacy-sensitive">
                       {tokensUsedToday.toLocaleString()} tokens used today &middot; Unlimited quota active
                     </span>
                     <span className="badge ok">Unlimited (Admin)</span>
@@ -389,11 +475,11 @@ export const SettingsView: React.FC<Props> = ({
               ) : (
                 <div className="quota-meter-block">
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, fontSize: 12.5, flexWrap: 'wrap' }}>
-                    <span className="num-tabular" data-testid="quota-usage-numbers">
+                    <span className="num-tabular privacy-sensitive" data-testid="quota-usage-numbers">
                       {tokensUsedToday.toLocaleString()} / {dailyLimit.toLocaleString()} tokens today
                     </span>
                     <strong
-                      className="num-tabular"
+                      className="num-tabular privacy-sensitive"
                       data-testid="quota-percent-text"
                       style={{
                         color:
@@ -462,7 +548,7 @@ export const SettingsView: React.FC<Props> = ({
                     <strong style={{ fontSize: 14 }}>{tier.name}</strong>
                     {isCurrent && <span className="badge ok">Active</span>}
                   </div>
-                  <div style={{ fontSize: 16, fontWeight: 600, color: 'var(--text)', marginTop: 2 }}>
+                  <div className="privacy-sensitive" style={{ fontSize: 16, fontWeight: 600, color: 'var(--text)', marginTop: 2 }}>
                     {tier.price_label}
                   </div>
                   <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
@@ -488,7 +574,7 @@ export const SettingsView: React.FC<Props> = ({
           >
             <KeyRound size={15} color="var(--text-muted)" style={{ flexShrink: 0 }} />
             <input
-              className="studio-input"
+              className="studio-input privacy-sensitive"
               style={{ flex: 1, minWidth: 210 }}
               data-testid="redeem-code-input"
               placeholder="Paste 1-time activation code (e.g. GB-PRO-XXXX)..."
@@ -543,7 +629,7 @@ export const SettingsView: React.FC<Props> = ({
                 <input
                   type="email"
                   required
-                  className="studio-input"
+                  className="studio-input privacy-sensitive"
                   style={{ flex: 1, minWidth: 200 }}
                   data-testid="admin-grant-email-input"
                   placeholder="user@gmail.com"
@@ -619,7 +705,7 @@ export const SettingsView: React.FC<Props> = ({
                 />
                 <input
                   type="email"
-                  className="studio-input"
+                  className="studio-input privacy-sensitive"
                   style={{ flex: 1, minWidth: 190 }}
                   data-testid="admin-code-target-email-input"
                   placeholder="Optional Gmail lock (leave blank for any user)"
@@ -662,7 +748,7 @@ export const SettingsView: React.FC<Props> = ({
                     flexWrap: 'wrap',
                   }}
                 >
-                  <code data-testid="admin-generated-code" style={{ fontSize: 13, fontWeight: 600 }}>
+                  <code className="privacy-sensitive" data-testid="admin-generated-code" style={{ fontSize: 13, fontWeight: 600 }}>
                     {generatedCode}
                   </code>
                   <button
@@ -699,16 +785,16 @@ export const SettingsView: React.FC<Props> = ({
                   {adminCodes.map((c) => (
                     <div key={c.id} className="admin-code-row" data-testid={`admin-code-row-${c.id}`}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
-                        <code>{c.code_preview}</code>
+                        <code className="privacy-sensitive">{c.code_preview}</code>
                         <span className="badge">{c.plan_code.toUpperCase()}</span>
                         <span className="badge">{c.duration_days}d</span>
                         {c.target_email && (
-                          <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                          <span className="privacy-sensitive" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
                             Lock: {c.target_email}
                           </span>
                         )}
                       </div>
-                      <span className={`badge ${c.redeemed_by_email ? 'warn' : 'ok'}`}>
+                      <span className={`badge ${c.redeemed_by_email ? 'warn' : 'ok'} ${c.redeemed_by_email ? 'privacy-sensitive' : ''}`}>
                         {c.redeemed_by_email ? `Redeemed by ${c.redeemed_by_email}` : 'Unused'}
                       </span>
                     </div>
@@ -718,6 +804,201 @@ export const SettingsView: React.FC<Props> = ({
             </div>
           </div>
         )}
+
+        <div className="panel-card" data-testid="settings-memory-brain-card" style={{ display: 'grid', gap: 12 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <Brain size={16} color="var(--accent-blue)" />
+              <strong>Memory Brain (Global &amp; Workspace Rules)</strong>
+            </div>
+            <div className="tab-bar">
+              {(['all', 'global', 'workspace'] as const).map((f) => (
+                <button
+                  key={f}
+                  type="button"
+                  className={`tab-btn ${memoryFilter === f ? 'active' : ''}`}
+                  data-testid={`memory-filter-${f}`}
+                  onClick={() => setMemoryFilter(f)}
+                >
+                  {f === 'all' ? `All (${memories.length})` : f === 'global' ? 'Global' : 'Workspace'}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <form onSubmit={handleAddMemory} style={{ display: 'grid', gap: 8 }}>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <input
+                className="studio-input"
+                style={{ flex: '1 1 180px' }}
+                data-testid="memory-title-input"
+                placeholder="Rule title (e.g. Strict TypeScript)"
+                value={memoryTitle}
+                onChange={(e) => setMemoryTitle(e.target.value)}
+              />
+              <StudioSelect
+                ariaLabel="Memory Scope"
+                testId="memory-scope-select"
+                value={memoryScope}
+                onChange={(v) => setMemoryScope(v as 'global' | 'workspace')}
+                options={[
+                  { value: 'global', label: 'Global Memory' },
+                  {
+                    value: 'workspace',
+                    label: workspaceRoot ? 'Workspace Memory' : 'Workspace (No folder)',
+                  },
+                ]}
+              />
+            </div>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <input
+                className="studio-input"
+                style={{ flex: 1, minWidth: 220 }}
+                data-testid="memory-content-input"
+                placeholder="Persistent rule or /learn instruction..."
+                value={memoryContent}
+                onChange={(e) => {
+                  setMemoryContent(e.target.value);
+                  setMemoryRiskWarning(null);
+                }}
+              />
+              <button
+                type="submit"
+                className="pill-btn primary"
+                data-testid="memory-add-btn"
+                disabled={memoryBusy || !memoryContent.trim()}
+              >
+                <Plus size={13} /> {memoryBusy ? 'Saving...' : 'Save Rule'}
+              </button>
+            </div>
+          </form>
+
+          {memoryRiskWarning && (
+            <div className="safety-warning-banner" data-testid="memory-safety-warning">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <AlertTriangle size={14} color="var(--warn)" />
+                <strong>Sensitive data detected before saving to Memory Brain</strong>
+              </div>
+              <div style={{ fontSize: 12 }}>
+                {memoryRiskWarning.map((r) => `${r.label} (${r.snippet})`).join(' · ')}
+              </div>
+              <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
+                <button type="button" className="pill-btn" onClick={() => setMemoryRiskWarning(null)}>
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="pill-btn primary"
+                  onClick={() => void persistMemoryEntry()}
+                >
+                  Save Anyway
+                </button>
+              </div>
+            </div>
+          )}
+
+          {memoryNotice && (
+            <div style={{ fontSize: 12, color: memoryNotice.startsWith('Error') ? 'var(--danger)' : 'var(--ok)' }}>
+              {memoryNotice}
+            </div>
+          )}
+
+          <div data-testid="memory-list" style={{ display: 'grid', gap: 6 }}>
+            {visibleMemories.length === 0 ? (
+              <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
+                No rules stored yet. Use <code>/learn &lt;rule&gt;</code> in chat or add one above.
+              </div>
+            ) : (
+              visibleMemories.map((m) => {
+                const memTitle = m.title || m.key || 'Rule';
+                const memContent = m.content ?? m.value ?? '';
+                return (
+                <div key={m.id} className="admin-code-row" data-testid={`memory-row-${m.id}`}>
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <span className={`badge ${m.scope === 'global' ? 'blue' : ''}`}>
+                        {m.scope === 'global' ? 'Global' : 'Workspace'}
+                      </span>
+                      <strong>{memTitle}</strong>
+                    </div>
+                    <div style={{ fontSize: 12.5, color: 'var(--text-muted)', marginTop: 3 }}>
+                      {memContent}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    aria-label={`Delete memory ${memTitle}`}
+                    data-testid={`memory-delete-${m.id}`}
+                    onClick={() => void handleDeleteMemory(m.id)}
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+
+        <div className="panel-card" data-testid="settings-updates-card" style={{ display: 'grid', gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <Download size={16} color="var(--accent-blue)" />
+              <strong>App Updates &amp; Version</strong>
+              <span className="badge blue num-tabular" data-testid="settings-version-badge">
+                v{updateInfo?.current_version || APP_VERSION}
+              </span>
+            </div>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="pill-btn"
+                data-testid="settings-check-updates-btn"
+                disabled={checkingUpdates}
+                onClick={async () => {
+                  setUpdateCheckDone(false);
+                  await onCheckUpdates?.();
+                  setUpdateCheckDone(true);
+                }}
+              >
+                <RefreshCw size={13} className={checkingUpdates ? 'studio-spin' : ''} />{' '}
+                {checkingUpdates ? 'Checking...' : 'Check for Updates'}
+              </button>
+              {updateInfo?.has_update && (
+                <button
+                  type="button"
+                  className="pill-btn primary"
+                  data-testid="settings-install-update-btn"
+                  disabled={installingUpdate}
+                  onClick={() => void onInstallUpdate?.()}
+                >
+                  <RotateCw size={13} className={installingUpdate ? 'studio-spin' : ''} />{' '}
+                  {installingUpdate
+                    ? 'Updating...'
+                    : `Restart & Update (v${updateInfo.latest_version})`}
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }} data-testid="settings-update-status">
+            {updateInfo?.error ? (
+              <span style={{ color: 'var(--danger)' }}>
+                Update check failed: {updateInfo.error}
+              </span>
+            ) : updateInfo?.has_update ? (
+              <span style={{ color: 'var(--ok)' }}>
+                Update <strong>v{updateInfo.latest_version}</strong> is available
+                {updateInfo.notes ? ` — ${updateInfo.notes}` : '.'}
+              </span>
+            ) : updateCheckDone ? (
+              <span>You are on the latest version (v{APP_VERSION}).</span>
+            ) : (
+              <span>Automatic background update checks run cleanly on launch.</span>
+            )}
+          </div>
+        </div>
 
         <div className="panel-card" style={{ display: 'grid', gap: 10 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
@@ -743,7 +1024,9 @@ export const SettingsView: React.FC<Props> = ({
 
           <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
             Active scope:{' '}
-            <code>{scopeTab === 'global' ? 'global' : workspaceRoot || 'No workspace selected'}</code>
+            <code className={scopeTab === 'workspace' && workspaceRoot ? 'privacy-sensitive' : ''}>
+              {scopeTab === 'global' ? 'global' : workspaceRoot || 'No workspace selected'}
+            </code>
           </div>
 
           <textarea
@@ -825,7 +1108,7 @@ export const SettingsView: React.FC<Props> = ({
             </button>
           </div>
           {diagExport && (
-            <pre className="diff-view" data-testid="diagnostics-output">{diagExport}</pre>
+            <pre className="diff-view privacy-sensitive" data-testid="diagnostics-output">{diagExport}</pre>
           )}
         </div>
 

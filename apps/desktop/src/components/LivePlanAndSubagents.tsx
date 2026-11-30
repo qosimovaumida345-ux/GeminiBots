@@ -1,5 +1,5 @@
 import React from 'react';
-import { Bot, CheckCircle2, Circle, Loader2, XCircle, Users } from 'lucide-react';
+import { Bot, CheckCircle2, Circle, Loader2, Scale, Users, XCircle } from 'lucide-react';
 import type { BotProfile } from '../lib/runtime';
 import { renderSafeMarkdown } from '../lib/markdown';
 import {
@@ -17,16 +17,21 @@ export interface PlanStepItem {
 export interface SubagentLaneItem {
   task_id: string;
   bot_id?: string | null;
-  bot_slug: string;
+  bot_slug?: string;
   bot_name?: string;
   caller_bot_id?: string | null;
   caller_bot_name?: string | null;
   delegated_goal?: string;
-  goal: string;
+  goal?: string;
   joined_notice?: string | null;
   status: 'running' | 'completed';
   evidence_count?: number;
   report?: string;
+  summary?: string;
+  phase?: string;
+  round?: number;
+  stance?: string;
+  verdict?: string;
 }
 
 export const LivePlanAndSubagents: React.FC<{
@@ -35,9 +40,23 @@ export const LivePlanAndSubagents: React.FC<{
   bots?: BotProfile[];
   avatarMap?: Record<string, BotAvatarConfig>;
   defaultCallerName?: string;
-}> = ({ planSteps, subagents, bots = [], avatarMap = {}, defaultCallerName = 'Gemini' }) => {
-  if (planSteps.length === 0 && subagents.length === 0) return null;
+  councilMode?: boolean;
+  councilVerdict?: string | null;
+}> = ({
+  planSteps,
+  subagents,
+  bots = [],
+  avatarMap = {},
+  defaultCallerName = 'Gemini',
+  councilMode = false,
+  councilVerdict = null,
+}) => {
+  if (planSteps.length === 0 && subagents.length === 0 && !councilVerdict) return null;
   const knownBotNames = bots.map((b) => b.name);
+  const isCouncil =
+    councilMode ||
+    Boolean(councilVerdict) ||
+    subagents.some((s) => s.round !== undefined || Boolean(s.stance) || Boolean(s.verdict));
 
   return (
     <div style={{ display: 'grid', gap: 10, minWidth: 0, maxWidth: '100%' }}>
@@ -77,23 +96,27 @@ export const LivePlanAndSubagents: React.FC<{
       {subagents.length > 0 && (
         <div className="subagent-card" data-testid="subagent-lanes-card">
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5 }}>
-            <Users size={14} color="var(--text-muted)" />
-            <strong>Team Bots Active ({subagents.length})</strong>
+            {isCouncil ? <Scale size={14} color="var(--accent-blue)" /> : <Users size={14} color="var(--text-muted)" />}
+            <strong>
+              {isCouncil ? `Council Debate (${subagents.length})` : `Team Bots Active (${subagents.length})`}
+            </strong>
           </div>
           {subagents.map((sa) => {
-            const targetName = sa.bot_name || sa.bot_slug || 'Worker';
+            const targetSlug = (sa.bot_slug || '').trim();
+            const targetName = sa.bot_name || targetSlug || 'Worker';
             const callerName = sa.caller_bot_name || defaultCallerName;
             const goalText = sa.delegated_goal || sa.goal || '';
             const joinText = sa.joined_notice || `${targetName} joined the conversation`;
             const matchedBot = bots.find(
               (b) =>
                 (sa.bot_id && b.id === sa.bot_id) ||
-                b.slug.toLowerCase() === sa.bot_slug.toLowerCase() ||
+                (targetSlug && b.slug.toLowerCase() === targetSlug.toLowerCase()) ||
                 b.name.toLowerCase() === targetName.toLowerCase(),
             );
             const av = matchedBot
               ? avatarMap[matchedBot.id] || getDefaultAvatarForBot(matchedBot.id, matchedBot.role)
-              : getDefaultAvatarForBot(sa.bot_id || sa.bot_slug || targetName);
+              : getDefaultAvatarForBot(sa.bot_id || targetSlug || targetName);
+            const reportContent = sa.report || sa.summary;
 
             return (
               <div
@@ -114,7 +137,7 @@ export const LivePlanAndSubagents: React.FC<{
                 </div>
 
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: 1 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: 1, flexWrap: 'wrap' }}>
                     <GeminiBot3D
                       shape={av.shape}
                       finish={normalizeBotFinish(av.finish)}
@@ -127,6 +150,12 @@ export const LivePlanAndSubagents: React.FC<{
                       <CheckCircle2 size={14} color="var(--ok)" style={{ flexShrink: 0 }} />
                     )}
                     <span className="badge">{targetName}</span>
+                    {sa.round !== undefined && (
+                      <span className="badge blue">Round {sa.round}</span>
+                    )}
+                    {sa.stance && (
+                      <span className="badge">{sa.stance}</span>
+                    )}
                     {matchedBot?.role && (
                       <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
                         {matchedBot.role}
@@ -138,18 +167,33 @@ export const LivePlanAndSubagents: React.FC<{
                   </span>
                 </div>
 
-                {sa.report && (
+                {reportContent && (
                   <div
                     className="reading-prose worker-report-markdown"
                     data-testid="live-subagent-report-markdown"
                     dangerouslySetInnerHTML={{
-                      __html: renderSafeMarkdown(sa.report, sa.status === 'running', knownBotNames),
+                      __html: renderSafeMarkdown(reportContent, sa.status === 'running', knownBotNames),
                     }}
                   />
                 )}
               </div>
             );
           })}
+        </div>
+      )}
+
+      {councilVerdict && (
+        <div className="plan-card" data-testid="council-verdict-card">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5 }}>
+            <Scale size={14} color="var(--accent-blue)" />
+            <strong>Council Final Verdict</strong>
+          </div>
+          <div
+            className="reading-prose worker-report-markdown"
+            dangerouslySetInnerHTML={{
+              __html: renderSafeMarkdown(councilVerdict, false, knownBotNames),
+            }}
+          />
         </div>
       )}
     </div>

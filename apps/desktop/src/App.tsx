@@ -5,25 +5,37 @@ import {
   ArrowUp,
   Bot,
   CalendarClock,
+  Camera,
   ChevronDown,
   Code2,
   Cpu,
+  Download,
   ExternalLink,
+  FileDown,
   FolderOpen,
   Gauge,
+  GitBranch,
   Globe,
+  History,
   Image as ImageIcon,
   Lock,
   MessageSquarePlus,
   Mic,
   MicOff,
   Monitor,
+  Moon,
   PanelLeftClose,
   PanelLeftOpen,
   Paperclip,
   Plus,
   Puzzle,
+  RotateCw,
+  Scale,
+  Scissors,
+  Search,
   Settings,
+  Shield,
+  ShieldOff,
   SlidersHorizontal,
   Sparkles,
   Square,
@@ -31,13 +43,18 @@ import {
   Users,
   Volume2,
   VolumeX,
+  Wrench,
   X,
 } from 'lucide-react';
 import {
+  APP_VERSION,
+  checkForUpdateUnified,
   detectRuntimeConnection,
   formatModelDisplayName,
   getPetWindowVisible,
   isTauriEnvironment,
+  openExternalUrl,
+  relaunchAfterUpdate,
   RuntimeApiClient,
   setPetWindowVisible,
   type ApprovalRequestPayload,
@@ -46,6 +63,7 @@ import {
   type ChatMessage,
   type CloudAccountInfo,
   type ContextBreakdown,
+  type DesktopWindowInfo,
   type ExecutionMode,
   type FolderTreeNode,
   type ModelMetadata,
@@ -53,8 +71,11 @@ import {
   type ProviderConfig,
   type RunEvent,
   type SearchCitation,
+  type UpdateCheckInfo,
   type WorkerReportItem,
 } from './lib/runtime';
+import { buildSafeResearchExportHtml } from './lib/exportHtml';
+import { scanContentForRisks } from './lib/safetyGuard';
 import {
   playVoiceDataUrl,
   startVoiceCapture,
@@ -104,8 +125,11 @@ const SLASH_COMMANDS = [
   { cmd: '/boost', title: 'Boost Mode', desc: 'Extended deep reasoning, edge-case audit, and full verification' },
   { cmd: '/teamwork', title: 'Teamwork Mode', desc: 'Ping & assign specialized Studio bots and collect their reports' },
   { cmd: '/swarm', title: 'Swarm Mode', desc: 'Launch parallel worker lanes simultaneously and synthesize findings' },
+  { cmd: '/council', title: 'Council Debate', desc: 'Multi-bot peer debate rounds with synthesized final verdict' },
+  { cmd: '/nightshift', title: 'Nightshift Mode', desc: 'Extended autonomous unattended verification sweep' },
   { cmd: '/browser', title: 'Browser Mode', desc: 'Launch Playwright web automation & DOM inspection workflow' },
-  { cmd: '/computer', title: 'Bot Computer', desc: 'Enable dual-model Computer Use (Blue plan -> Rainbow execute) or toggle viewer' },
+  { cmd: '/computer', title: 'Bot Computer', desc: 'Enable real-desktop Computer Use (Blue glow & real OS cursor)' },
+  { cmd: '/learn', title: 'Learn Memory', desc: 'Save a persistent rule to Memory Brain (e.g. /learn Always run tests)' },
   { cmd: '/execute', title: 'Execute Mode', desc: 'Switch execution mode back to Execute' },
   { cmd: '/full', title: 'Full Access', desc: 'Grant Full Access permission profile immediately' },
   { cmd: '/auto', title: 'Auto Approve', desc: 'Grant Auto Approve permission profile immediately' },
@@ -175,15 +199,53 @@ export function App() {
   const [chatFilter, setChatFilter] = useState<'active' | 'archived'>('active');
   const [confirmDeleteConv, setConfirmDeleteConv] = useState<{ id: string; title: string } | null>(null);
   const [botComputerState, setBotComputerState] = useState<BotComputerState | null>(null);
-  const [computerDrawerOpen, setComputerDrawerOpen] = useState(false);
   const [botDesktopBusy, setBotDesktopBusy] = useState(false);
   const [petVisible, setPetVisible] = useState(false);
   const [goalMode, setGoalMode] = useState(false);
   const [boostMode, setBoostMode] = useState(false);
   const [teamworkMode, setTeamworkMode] = useState(false);
   const [swarmMode, setSwarmMode] = useState(false);
+  const [councilMode, setCouncilMode] = useState(false);
+  const [nightshiftMode, setNightshiftMode] = useState(false);
   const [browserMode, setBrowserMode] = useState(false);
   const [computerMode, setComputerMode] = useState(false);
+  const [councilVerdict, setCouncilVerdict] = useState<string | null>(null);
+  const [failedTerminalOutput, setFailedTerminalOutput] = useState<{
+    exitCode: number;
+    command: string;
+    output: string;
+  } | null>(null);
+
+  // v0.9.0 Auto-Updater, Privacy Blur, Command Palette, Window Snap, Context Trim, Export & Background Run Sync
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckInfo | null>(null);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
+  const [privacyBlur, setPrivacyBlur] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [commandPaletteQuery, setCommandPaletteQuery] = useState('');
+  const [commandPaletteIdx, setCommandPaletteIdx] = useState(0);
+  const commandPaletteInputRef = useRef<HTMLInputElement | null>(null);
+  const [requestedCodeTab, setRequestedCodeTab] = useState<'code' | 'diff' | 'preview' | null>(null);
+  const [codeTabNonce, setCodeTabNonce] = useState(0);
+  const [codeRefreshNonce, setCodeRefreshNonce] = useState(0);
+  const handleRequestedCodeTabConsumed = useMemo(() => () => setRequestedCodeTab(null), []);
+  const [windowSnapOpen, setWindowSnapOpen] = useState(false);
+  const [windowSnapLoading, setWindowSnapLoading] = useState(false);
+  const [desktopWindows, setDesktopWindows] = useState<DesktopWindowInfo[]>([]);
+  const windowSnapRef = useRef<HTMLDivElement | null>(null);
+  const [exportStatusMsg, setExportStatusMsg] = useState('');
+  const [trimBusy, setTrimBusy] = useState(false);
+  const [bgNotifications, setBgNotifications] = useState<
+    { convId: string; title: string; status: 'completed' | 'failed' | 'waiting_approval'; preview?: string }[]
+  >([]);
+  const [convBadgeMap, setConvBadgeMap] = useState<
+    Record<string, 'running' | 'waiting_approval' | 'completed' | 'failed'>
+  >({});
+  const backgroundRunsRef = useRef<
+    Map<string, { runId: string; convId: string; title: string; status: string }>
+  >(new Map());
+  const activeRunIdRef = useRef<string | null>(null);
   const [activeLoadedSkills, setActiveLoadedSkills] = useState<string[]>([]);
   const [activeLoadedSkillsBytes, setActiveLoadedSkillsBytes] = useState(0);
   const [installedSkills, setInstalledSkills] = useState<
@@ -222,6 +284,10 @@ export function App() {
   useEffect(() => {
     activeConvIdRef.current = activeConvId;
   }, [activeConvId]);
+
+  useEffect(() => {
+    activeRunIdRef.current = activeRunId;
+  }, [activeRunId]);
 
   useEffect(() => {
     conversationsRef.current = conversations;
@@ -291,6 +357,46 @@ export function App() {
     } catch {}
   };
 
+  const runUpdateCheck = async (apiClient = clientRef.current) => {
+    if (!apiClient) return;
+    setCheckingUpdates(true);
+    try {
+      const info = await checkForUpdateUnified(apiClient);
+      setUpdateInfo(info);
+      if (info.has_update) {
+        setUpdateBannerDismissed(false);
+      }
+    } catch {
+      // Non-blocking
+    } finally {
+      setCheckingUpdates(false);
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    if (!updateInfo?.has_update) return;
+    setInstallingUpdate(true);
+    try {
+      if (updateInfo.tauri_update) {
+        await updateInfo.tauri_update.downloadAndInstall();
+        await relaunchAfterUpdate();
+        return;
+      }
+      const targetUrl = updateInfo.download_url || updateInfo.release_url;
+      if (targetUrl) {
+        await openExternalUrl(targetUrl);
+        setRunStatusText(`Opened update download: v${updateInfo.latest_version}`);
+      } else {
+        await relaunchAfterUpdate();
+      }
+    } catch (err: any) {
+      setRunStatusState('error');
+      setRunStatusText(`Update error: ${err?.message || 'Failed to apply update'}`);
+    } finally {
+      setInstallingUpdate(false);
+    }
+  };
+
   const bootStudio = async () => {
     const conn = await detectRuntimeConnection();
     for (let i = 0; i < 30; i++) {
@@ -331,10 +437,8 @@ export function App() {
     }
     if (compRes?.state) {
       setBotComputerState(compRes.state);
-      if (compRes.state.active) {
-        setComputerDrawerOpen(true);
-      }
     }
+    void runUpdateCheck(api);
     if (authRes?.auth) {
       setGoogleAuthStatus(authRes.auth);
       setSidebarAvatarFailed(false);
@@ -431,6 +535,122 @@ export function App() {
       window.removeEventListener('keydown', onKey);
     };
   }, [showModelPopover]);
+
+  useEffect(() => {
+    if (!windowSnapOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (windowSnapRef.current && !windowSnapRef.current.contains(e.target as Node)) {
+        setWindowSnapOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onDown);
+    return () => window.removeEventListener('mousedown', onDown);
+  }, [windowSnapOpen]);
+
+  useEffect(() => {
+    const onGlobalKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'p') {
+        e.preventDefault();
+        setCommandPaletteOpen((prev) => {
+          const next = !prev;
+          if (next) {
+            setCommandPaletteQuery('');
+            setCommandPaletteIdx(0);
+          }
+          return next;
+        });
+      }
+    };
+    window.addEventListener('keydown', onGlobalKey);
+    return () => window.removeEventListener('keydown', onGlobalKey);
+  }, []);
+
+  useEffect(() => {
+    if (commandPaletteOpen) {
+      window.setTimeout(() => commandPaletteInputRef.current?.focus(), 20);
+    }
+  }, [commandPaletteOpen]);
+
+  useEffect(() => {
+    if (!client || (!botComputerState?.active && !activeRunId)) return;
+    const timer = window.setInterval(() => {
+      client
+        .getComputerState()
+        .then((r) => setBotComputerState(r.state))
+        .catch(() => {});
+    }, 1200);
+    return () => window.clearInterval(timer);
+  }, [client, botComputerState?.active, activeRunId]);
+
+  useEffect(() => {
+    if (!client) return;
+    const timer = window.setInterval(async () => {
+      const tracked = Array.from(backgroundRunsRef.current.entries());
+      if (tracked.length === 0) return;
+      for (const [convId, entry] of tracked) {
+        if (activeConvIdRef.current === convId) {
+          backgroundRunsRef.current.delete(convId);
+          continue;
+        }
+        try {
+          const snap = await client.getRun(entry.runId);
+          const runObj = snap?.run || snap;
+          const st = String(runObj?.status || '').toLowerCase();
+          if (!st) continue;
+          if (st === 'waiting_approval' || st === 'waiting') {
+            if (entry.status !== 'waiting_approval') {
+              backgroundRunsRef.current.set(convId, { ...entry, status: 'waiting_approval' });
+              setConvBadgeMap((prev) => ({ ...prev, [convId]: 'waiting_approval' }));
+              setBgNotifications((prev) => [
+                ...prev.filter((n) => n.convId !== convId),
+                {
+                  convId,
+                  title: entry.title,
+                  status: 'waiting_approval',
+                  preview: 'Action waiting for your approval',
+                },
+              ]);
+            }
+          } else if (st === 'completed' || st === 'failed' || st === 'canceled') {
+            backgroundRunsRef.current.delete(convId);
+            if (st === 'completed' || st === 'failed') {
+              setConvBadgeMap((prev) => ({ ...prev, [convId]: st }));
+              setBgNotifications((prev) => [
+                ...prev.filter((n) => n.convId !== convId),
+                {
+                  convId,
+                  title: entry.title,
+                  status: st,
+                  preview:
+                    st === 'completed'
+                      ? String(runObj?.partial_response || '').slice(0, 120) || 'Background task completed'
+                      : String(runObj?.error_message || 'Background task failed'),
+                },
+              ]);
+              if (typeof document !== 'undefined' && document.hidden && 'Notification' in window) {
+                if (Notification.permission === 'granted') {
+                  new Notification('Gemini Bots', {
+                    body: `${entry.title}: ${st === 'completed' ? 'Completed' : 'Failed'}`,
+                  });
+                }
+              }
+            } else {
+              setConvBadgeMap((prev) => {
+                const copy = { ...prev };
+                delete copy[convId];
+                return copy;
+              });
+            }
+            void refreshConversations(client);
+            void refreshCloudAccount(client);
+          }
+        } catch {
+          // Run may not exist on mocked tests or network hiccup
+        }
+      }
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [client]);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', 'dark');
@@ -680,6 +900,7 @@ export function App() {
     streamMsgId: string,
     lastSeq = 0,
     wsRootSnapshot: string | null = workspaceRoot,
+    replayIgnoreText = false,
   ) => {
     unsubSseRef.current?.();
     unsubSseRef.current = apiClient.subscribeRunEvents(runId, lastSeq, (ev: RunEvent) => {
@@ -692,11 +913,13 @@ export function App() {
       }
 
       if (ev.kind === 'token_delta') {
+        if (replayIgnoreText) return;
         const delta = String(ev.payload?.delta || '');
         setMessages((prev) =>
           prev.map((m) => (m.id === streamMsgId ? { ...m, content: m.content + delta, streaming: true } : m)),
         );
       } else if (ev.kind === 'reasoning_delta') {
+        if (replayIgnoreText) return;
         const delta = String(ev.payload?.delta || '');
         setMessages((prev) =>
           prev.map((m) =>
@@ -758,11 +981,71 @@ export function App() {
         if (wsRootSnapshot) void refreshWorkspaceTree(apiClient, wsRootSnapshot);
       } else if (ev.kind === 'plan_updated' && Array.isArray(ev.payload?.steps)) {
         setLivePlanSteps(ev.payload.steps as PlanStepItem[]);
+      } else if (ev.kind === 'council_round') {
+        const roundNum = typeof ev.payload?.round === 'number' ? ev.payload.round : undefined;
+        const phaseStr = ev.payload?.phase ? String(ev.payload.phase) : '';
+        const hasMemberCard = Boolean(
+          ev.payload?.task_id ||
+            ev.payload?.bot_name ||
+            ev.payload?.bot_slug ||
+            ev.payload?.report ||
+            ev.payload?.argument,
+        );
+        setCouncilMode(true);
+        if (phaseStr) {
+          setRunStatusText(`Council Round ${roundNum ?? ''}: ${phaseStr}`.trim());
+        }
+        if (hasMemberCard) {
+          const tid = String(ev.payload?.task_id || `council_${ev.seq}`);
+          const bSlug = String(ev.payload?.bot_slug || ev.agent_id || 'council');
+          const bName = String(ev.payload?.bot_name || ev.agent_id || bSlug);
+          const goalStr = String(ev.payload?.goal || ev.payload?.topic || ev.summary || '');
+          const repText =
+            ev.payload?.report || ev.payload?.argument
+              ? String(ev.payload?.report || ev.payload?.argument)
+              : undefined;
+          setLiveSubagents((prev) => [
+            ...prev.filter((s) => s.task_id !== tid),
+            {
+              task_id: tid,
+              bot_id: ev.payload?.bot_id ? String(ev.payload.bot_id) : null,
+              bot_slug: bSlug,
+              bot_name: bName,
+              caller_bot_name: ev.payload?.caller_bot_name ? String(ev.payload.caller_bot_name) : 'Council',
+              delegated_goal: goalStr,
+              goal: goalStr,
+              joined_notice: `${bName} joined Council Debate`,
+              status: repText ? 'completed' : 'running',
+              round: roundNum,
+              stance: ev.payload?.stance ? String(ev.payload.stance) : phaseStr || undefined,
+              report: repText,
+            },
+          ]);
+        }
+      } else if (ev.kind === 'council_verdict') {
+        const verdictText = String(ev.payload?.verdict || ev.payload?.content || ev.summary || '');
+        setCouncilMode(true);
+        if (verdictText) setCouncilVerdict(verdictText);
       } else if (ev.kind === 'subagent_started') {
-        const tid = String(ev.payload?.task_id || ev.seq);
-        const bSlug = String(ev.payload?.bot_slug || 'worker');
-        const bName = ev.payload?.bot_name ? String(ev.payload.bot_name) : bSlug;
-        const goalStr = String(ev.payload?.delegated_goal || ev.payload?.goal || '');
+        const roundVal = typeof ev.payload?.round === 'number' ? ev.payload.round : undefined;
+        const rawName =
+          ev.payload?.bot_name || ev.payload?.member
+            ? String(ev.payload?.bot_name || ev.payload?.member)
+            : undefined;
+        const bSlug = String(
+          ev.payload?.bot_slug ||
+            (rawName ? rawName.toLowerCase().replace(/\s+/g, '_') : 'worker'),
+        );
+        const bName = rawName || bSlug;
+        const tid = String(
+          ev.payload?.task_id ||
+            (ev.payload?.bot_id
+              ? `council_${ev.payload.bot_id}_r${roundVal ?? 1}`
+              : rawName
+                ? `council_${bSlug}_r${roundVal ?? 1}`
+                : ev.seq),
+        );
+        const goalStr = String(ev.payload?.delegated_goal || ev.payload?.goal || ev.summary || '');
         setLiveSubagents((prev) => [
           ...prev.filter((s) => s.task_id !== tid),
           {
@@ -771,45 +1054,101 @@ export function App() {
             bot_slug: bSlug,
             bot_name: bName,
             caller_bot_id: ev.payload?.caller_bot_id ? String(ev.payload.caller_bot_id) : null,
-            caller_bot_name: ev.payload?.caller_bot_name ? String(ev.payload.caller_bot_name) : null,
+            caller_bot_name: ev.payload?.caller_bot_name
+              ? String(ev.payload.caller_bot_name)
+              : roundVal !== undefined
+                ? 'Council'
+                : null,
             delegated_goal: goalStr,
             goal: goalStr,
-            joined_notice: ev.payload?.joined_notice ? String(ev.payload.joined_notice) : `${bName} joined the conversation`,
+            joined_notice: ev.payload?.joined_notice
+              ? String(ev.payload.joined_notice)
+              : `${bName} joined the conversation`,
             status: 'running',
+            round: roundVal,
+            stance: ev.payload?.stance ? String(ev.payload.stance) : undefined,
           },
         ]);
       } else if (ev.kind === 'subagent_completed') {
-        const tid = String(ev.payload?.task_id || '');
-        const repText = ev.payload?.report ? String(ev.payload.report) : undefined;
-        const bSlug = String(ev.payload?.bot_slug || 'worker');
-        const bName = ev.payload?.bot_name ? String(ev.payload.bot_name) : undefined;
+        const roundVal = typeof ev.payload?.round === 'number' ? ev.payload.round : undefined;
+        const rawName =
+          ev.payload?.bot_name || ev.payload?.member
+            ? String(ev.payload?.bot_name || ev.payload?.member)
+            : undefined;
+        const rawBotId = ev.payload?.bot_id ? String(ev.payload.bot_id) : null;
+        const bSlug = String(
+          ev.payload?.bot_slug ||
+            (rawName ? rawName.toLowerCase().replace(/\s+/g, '_') : 'worker'),
+        );
+        const bName = rawName || undefined;
+        const tid = String(
+          ev.payload?.task_id ||
+            (rawBotId
+              ? `council_${rawBotId}_r${roundVal ?? 1}`
+              : rawName
+                ? `council_${bSlug}_r${roundVal ?? 1}`
+                : `subagent_${ev.seq}`),
+        );
+        const repText =
+          ev.payload?.report || ev.payload?.summary || ev.payload?.preview
+            ? String(ev.payload?.report || ev.payload?.summary || ev.payload?.preview)
+            : undefined;
         const goalStr = String(ev.payload?.delegated_goal || ev.payload?.goal || '');
         const callerId = ev.payload?.caller_bot_id ? String(ev.payload.caller_bot_id) : null;
-        const callerName = ev.payload?.caller_bot_name ? String(ev.payload.caller_bot_name) : null;
+        const callerName = ev.payload?.caller_bot_name
+          ? String(ev.payload.caller_bot_name)
+          : roundVal !== undefined
+            ? 'Council'
+            : null;
         const joinedNotice = ev.payload?.joined_notice
           ? String(ev.payload.joined_notice)
           : `${bName || bSlug} joined the conversation`;
-        setLiveSubagents((prev) =>
-          prev.map((s) =>
-            s.task_id === tid
-              ? {
-                  ...s,
-                  status: 'completed',
-                  bot_name: bName || s.bot_name,
-                  caller_bot_id: callerId ?? s.caller_bot_id,
-                  caller_bot_name: callerName ?? s.caller_bot_name,
-                  delegated_goal: goalStr || s.delegated_goal,
-                  goal: goalStr || s.goal,
-                  joined_notice: joinedNotice || s.joined_notice,
-                  evidence_count: Number(ev.payload?.evidence_count ?? 0),
-                  report: repText,
-                }
-              : s,
-          ),
-        );
+        const stanceVal = ev.payload?.stance ? String(ev.payload.stance) : undefined;
+        setLiveSubagents((prev) => {
+          const exists = prev.some((s) => s.task_id === tid);
+          if (exists) {
+            return prev.map((s) =>
+              s.task_id === tid
+                ? {
+                    ...s,
+                    status: 'completed',
+                    bot_name: bName || s.bot_name,
+                    caller_bot_id: callerId ?? s.caller_bot_id,
+                    caller_bot_name: callerName ?? s.caller_bot_name,
+                    delegated_goal: goalStr || s.delegated_goal,
+                    goal: goalStr || s.goal,
+                    joined_notice: joinedNotice || s.joined_notice,
+                    evidence_count: Number(ev.payload?.evidence_count ?? 0),
+                    report: repText ?? s.report,
+                    round: roundVal ?? s.round,
+                    stance: stanceVal ?? s.stance,
+                  }
+                : s,
+            );
+          }
+          return [
+            ...prev,
+            {
+              task_id: tid,
+              bot_id: rawBotId,
+              bot_slug: bSlug,
+              bot_name: bName || bSlug,
+              caller_bot_id: callerId,
+              caller_bot_name: callerName,
+              delegated_goal: goalStr,
+              goal: goalStr,
+              joined_notice: joinedNotice,
+              status: 'completed',
+              evidence_count: Number(ev.payload?.evidence_count ?? 0),
+              report: repText,
+              round: roundVal,
+              stance: stanceVal,
+            },
+          ];
+        });
         const wReport: WorkerReportItem = {
           task_id: tid,
-          bot_id: ev.payload?.bot_id ? String(ev.payload.bot_id) : null,
+          bot_id: rawBotId,
           bot_slug: bSlug,
           bot_name: bName || bSlug,
           caller_bot_id: callerId,
@@ -819,7 +1158,10 @@ export function App() {
           joined_notice: joinedNotice,
           status: 'completed',
           report: repText,
+          summary: repText,
           evidence_count: Number(ev.payload?.evidence_count ?? 0),
+          round: roundVal,
+          stance: stanceVal,
         };
         setMessages((prev) =>
           prev.map((m) =>
@@ -834,16 +1176,79 @@ export function App() {
               : m,
           ),
         );
-      } else if (ev.kind === 'tool_started' || ev.kind === 'tool_completed') {
-        setPendingApproval((curr) =>
-          curr && (!ev.tool_call_id || curr.tool_call_id === ev.tool_call_id) ? null : curr,
-        );
+      } else if (ev.kind === 'turn_thinking' || ev.kind === 'turn_started') {
+        setPendingApproval(null);
         setRunStatusState((curr) => (curr === 'waiting' ? 'running' : curr));
-      } else if (ev.kind === 'computer_updated') {
-        const gm = String(ev.payload?.glow_mode || '');
-        if (gm === 'blue' || gm === 'rainbow') {
-          setComputerDrawerOpen(true);
+      } else if (
+        ev.kind === 'tool_started' ||
+        ev.kind === 'tool_completed' ||
+        ev.kind === 'tool_failed' ||
+        ev.kind === 'terminal_result' ||
+        ev.kind === 'approval_resolved' ||
+        ev.kind === 'approval_decided'
+      ) {
+        if (
+          ev.kind === 'tool_started' ||
+          ev.kind === 'tool_completed' ||
+          ev.kind === 'approval_resolved' ||
+          ev.kind === 'approval_decided'
+        ) {
+          setPendingApproval((curr) =>
+            curr && (!ev.tool_call_id || curr.tool_call_id === ev.tool_call_id) ? null : curr,
+          );
+          setRunStatusState((curr) => (curr === 'waiting' ? 'running' : curr));
         }
+        const rawExit = ev.payload?.exit_code ?? (ev.payload?.result as any)?.exit_code;
+        const exitCode = rawExit !== undefined && rawExit !== null ? Number(rawExit) : NaN;
+        if (Number.isFinite(exitCode) && exitCode !== 0) {
+          const outStr = String(
+            ev.payload?.full_log ||
+              ev.payload?.stderr ||
+              ev.payload?.output ||
+              (ev.payload?.result as any)?.full_log ||
+              (ev.payload?.result as any)?.stderr ||
+              ev.summary ||
+              'Terminal command failed',
+          );
+          const cmdStr = String(ev.payload?.command || ev.payload?.executable || 'command');
+          setFailedTerminalOutput({ exitCode, command: cmdStr, output: outStr });
+        } else if (Number.isFinite(exitCode) && exitCode === 0) {
+          setFailedTerminalOutput(null);
+        } else if (
+          (ev.kind === 'tool_completed' || ev.kind === 'tool_failed') &&
+          ev.payload?.tool === 'terminal_exec' &&
+          ev.artifact_id
+        ) {
+          const artId = ev.artifact_id;
+          const cmdStr = String(ev.payload?.command || ev.summary || 'terminal_exec');
+          void apiClient
+            .req<{ artifact?: { content_text?: string; summary?: string } }>(
+              `/api/artifacts/${encodeURIComponent(artId)}`,
+            )
+            .then((artRes) => {
+              if (activeConvIdRef.current !== targetConvId) return;
+              const txt = String(artRes?.artifact?.content_text || artRes?.artifact?.summary || '');
+              const summaryText = `${ev.summary || ''} ${artRes?.artifact?.summary || ''}`;
+              const exitMatch = /exit(?:\s+code)?[:\s]+(\d+)/i.exec(`${summaryText}\n${txt}`);
+              const parsedExit = exitMatch ? Number(exitMatch[1]) : NaN;
+              const stderrSec = /=== STDERR ===\r?\n([\s\S]*)$/i.exec(txt)?.[1]?.trim() || '';
+              const hasFailure =
+                ev.kind === 'tool_failed' ||
+                (Number.isFinite(parsedExit) && parsedExit !== 0) ||
+                Boolean(stderrSec && /(?:error|fail|exception|traceback|assertion|not found)/i.test(stderrSec));
+              if (hasFailure) {
+                setFailedTerminalOutput({
+                  exitCode: Number.isFinite(parsedExit) && parsedExit !== 0 ? parsedExit : 1,
+                  command: cmdStr,
+                  output: txt || ev.summary || 'Terminal command failed',
+                });
+              } else if (parsedExit === 0) {
+                setFailedTerminalOutput(null);
+              }
+            })
+            .catch(() => {});
+        }
+      } else if (ev.kind === 'computer_updated') {
         void apiClient.getComputerState().then((r) => setBotComputerState(r.state)).catch(() => {});
       } else if (ev.kind === 'policy_updated') {
         setRunStatusText(ev.summary);
@@ -865,8 +1270,11 @@ export function App() {
           setActiveLoadedSkills((prev) => Array.from(new Set([...prev, ...loaded])));
         }
       } else if (ev.kind === 'approval_required') {
-        setPendingApproval(ev.payload as unknown as ApprovalRequestPayload);
-        setRunStatusState('waiting');
+        const appr = ev.payload as unknown as ApprovalRequestPayload;
+        if (!appr?.status || appr.status === 'pending') {
+          setPendingApproval(appr);
+          setRunStatusState('waiting');
+        }
       } else if (ev.kind === 'run_completed') {
         const finalContent = String(ev.payload?.content || '');
         const finalReason = ev.payload?.reasoning_summary ? String(ev.payload.reasoning_summary) : null;
@@ -876,6 +1284,7 @@ export function App() {
         const finalReports = Array.isArray(ev.payload?.worker_reports)
           ? (ev.payload.worker_reports as WorkerReportItem[])
           : undefined;
+        backgroundRunsRef.current.delete(targetConvId);
         setPendingApproval(null);
         setLiveSubagents([]);
         setMessages((prev) =>
@@ -883,6 +1292,7 @@ export function App() {
             m.id === streamMsgId
               ? {
                   ...m,
+                  id: ev.payload?.message_id ? String(ev.payload.message_id) : m.id,
                   content: finalContent || m.content,
                   reasoning_summary: finalReason || m.reasoning_summary || null,
                   citations: finalCitations && finalCitations.length > 0 ? finalCitations : m.citations,
@@ -900,6 +1310,56 @@ export function App() {
         happyTimerRef.current = window.setTimeout(() => setJustFinishedHappy(false), 3200);
         unsubSseRef.current?.();
         unsubSseRef.current = null;
+        if (!ev.payload?.message_id) {
+          void apiClient
+            .req<{ messages: ChatMessage[] }>(`/api/conversations/${targetConvId}/messages`)
+            .then((msgRes) => {
+              if (activeConvIdRef.current !== targetConvId) return;
+              const fetched = msgRes?.messages || [];
+              const lastAsstIdx = (() => {
+                for (let i = fetched.length - 1; i >= 0; i--) {
+                  if (fetched[i].role === 'assistant') return i;
+                }
+                return -1;
+              })();
+              const lastAsst = lastAsstIdx >= 0 ? fetched[lastAsstIdx] : undefined;
+              const prevUser =
+                lastAsstIdx > 0 && fetched[lastAsstIdx - 1]?.role === 'user'
+                  ? fetched[lastAsstIdx - 1]
+                  : undefined;
+              if (lastAsst?.id) {
+                setMessages((prev) => {
+                  const alreadyHasAsstId = prev.some((x) => x.id === lastAsst.id);
+                  const alreadyHasUserId = prevUser?.id ? prev.some((x) => x.id === prevUser.id) : true;
+                  const streamIdx = prev.findIndex((m) => m.id === streamMsgId);
+                  return prev.map((m, idx) => {
+                    if (m.id === streamMsgId) {
+                      return {
+                        ...m,
+                        id: alreadyHasAsstId ? m.id : lastAsst.id,
+                        worker_reports:
+                          lastAsst.worker_reports && lastAsst.worker_reports.length > 0
+                            ? lastAsst.worker_reports
+                            : m.worker_reports,
+                      };
+                    }
+                    if (
+                      prevUser?.id &&
+                      !alreadyHasUserId &&
+                      streamIdx > 0 &&
+                      idx === streamIdx - 1 &&
+                      m.role === 'user' &&
+                      m.id.startsWith('u_')
+                    ) {
+                      return { ...m, id: prevUser.id };
+                    }
+                    return m;
+                  });
+                });
+              }
+            })
+            .catch(() => {});
+        }
         void apiClient.getComputerState().then((r) => setBotComputerState(r.state)).catch(() => {});
         void refreshConversations(apiClient);
         void refreshCloudAccount(apiClient);
@@ -911,6 +1371,7 @@ export function App() {
           }
         }
       } else if (ev.kind === 'run_failed' || ev.kind === 'run_canceled') {
+        backgroundRunsRef.current.delete(targetConvId);
         setPendingApproval(null);
         setLiveSubagents([]);
         setMessages((prev) =>
@@ -949,18 +1410,61 @@ export function App() {
     ) {
       return;
     }
+    const trimmedDraft = currentDraft.trim();
+    if (/^\/learn(?:\s+|$)/i.test(trimmedDraft)) {
+      const rawRule = trimmedDraft.replace(/^\/learn\s*/i, '').trim();
+      if (!rawRule) {
+        setCurrentDraft('/learn ');
+        setRunStatusText('Type a persistent rule after /learn to save to Memory Brain');
+        return;
+      }
+      const globalMatch = /^global\s*:\s*([\s\S]+)$/i.exec(rawRule);
+      const workspaceMatch = /^workspace\s*:\s*([\s\S]+)$/i.exec(rawRule);
+      const useGlobal = Boolean(globalMatch) || (!workspaceMatch && !workspaceRoot);
+      const ruleText = (globalMatch?.[1] || workspaceMatch?.[1] || rawRule).trim();
+      if (!ruleText) {
+        setCurrentDraft('/learn ');
+        setRunStatusText('Type a persistent rule after /learn to save to Memory Brain');
+        return;
+      }
+      const risks = scanContentForRisks(ruleText);
+      if (risks.length > 0) {
+        setRunStatusState('error');
+        setRunStatusText(`Blocked saving secret to Memory Brain (${risks[0].label}).`);
+        return;
+      }
+      try {
+        await client.saveMemory({
+          scope: useGlobal ? 'global' : 'workspace',
+          workspace_root: !useGlobal && workspaceRoot ? workspaceRoot : undefined,
+          key: ruleText.slice(0, 48),
+          title: ruleText.slice(0, 48),
+          value: ruleText,
+          content: ruleText,
+        });
+        setCurrentDraft('');
+        setRunStatusState('idle');
+        setRunStatusText(`Saved rule to Memory Brain: "${ruleText.slice(0, 60)}"`);
+      } catch (err: any) {
+        setRunStatusState('error');
+        setRunStatusText(`Memory save error: ${err?.message || 'Failed'}`);
+      }
+      return;
+    }
     if (selectedProviderId === 'gemini_studio' && !googleAuthStatus?.signed_in) {
       setRunStatusState('error');
       setRunStatusText('Sign in with Google before running Gemini 4 models.');
       setShowGoogleAuthModal(true);
       return;
     }
-    let rawPromptText = currentDraft.trim() || 'Explain the attached image(s) and help me with them.';
+    let rawPromptText = trimmedDraft || 'Explain the attached image(s) and help me with them.';
     let effectiveMode: ExecutionMode = executionMode;
     let effectiveGoalMode = goalMode;
     let effectiveBoostMode = boostMode;
     let effectiveTeamworkMode = teamworkMode;
     let effectiveSwarmMode = swarmMode;
+    let effectiveCouncilMode = councilMode;
+    let effectiveNightshiftMode = nightshiftMode;
     let effectiveBrowserMode = browserMode;
     let effectiveComputerMode = computerMode;
     let effectivePerm: PermissionProfile = permissionProfile;
@@ -1045,6 +1549,30 @@ export function App() {
       if (!rest) {
         setCurrentDraft('');
         setRunStatusText('Swarm Mode active — parallel multi-worker lanes');
+        return;
+      }
+      rawPromptText = rest;
+    } else if (/^\/council(?:\s+|$)/i.test(rawPromptText)) {
+      effectiveMode = 'execute';
+      effectiveCouncilMode = true;
+      setExecutionMode('execute');
+      setCouncilMode(true);
+      const rest = rawPromptText.replace(/^\/council\s*/i, '').trim();
+      if (!rest) {
+        setCurrentDraft('');
+        setRunStatusText('Council Debate active — multi-bot peer debate & verdict');
+        return;
+      }
+      rawPromptText = rest;
+    } else if (/^\/nightshift(?:\s+|$)/i.test(rawPromptText)) {
+      effectiveMode = 'execute';
+      effectiveNightshiftMode = true;
+      setExecutionMode('execute');
+      setNightshiftMode(true);
+      const rest = rawPromptText.replace(/^\/nightshift\s*/i, '').trim();
+      if (!rest) {
+        setCurrentDraft('');
+        setRunStatusText('Nightshift Mode active — extended autonomous verification');
         return;
       }
       rawPromptText = rest;
@@ -1146,9 +1674,17 @@ export function App() {
     setRunEvents([]);
     setLivePlanSteps([]);
     setLiveSubagents([]);
+    setCouncilVerdict(null);
+    setFailedTerminalOutput(null);
     setPendingApproval(null);
     setRunStatusState('running');
-    setRunStatusText(effectiveGoalMode ? 'Goal Mode started...' : 'Sending request...');
+    setRunStatusText(
+      effectiveCouncilMode
+        ? 'Council Debate started...'
+        : effectiveGoalMode
+          ? 'Goal Mode started...'
+          : 'Sending request...',
+    );
 
     const pref = modelPrefs[selectedModelId];
     const wsRootSnapshot = workspaceRoot;
@@ -1182,6 +1718,8 @@ export function App() {
             boost_mode: effectiveBoostMode,
             teamwork_mode: effectiveTeamworkMode,
             swarm_mode: effectiveSwarmMode,
+            council_mode: effectiveCouncilMode,
+            nightshift_mode: effectiveNightshiftMode,
             browser_mode: effectiveBrowserMode,
             computer_mode: effectiveComputerMode,
           }),
@@ -1189,6 +1727,12 @@ export function App() {
 
         const resolvedConvId = res.conversation_id || sendingConvId;
         pendingSendConvIdsRef.current.delete(sendingConvId);
+
+        if (res.user_message?.id && activeConvIdRef.current === sendingConvId) {
+          setMessages((prev) =>
+            prev.map((m) => (m.id === userMsg.id ? { ...m, id: res.user_message!.id } : m)),
+          );
+        }
 
         if (resolvedConvId !== sendingConvId) {
           unpersistedConvsRef.current.delete(sendingConvId);
@@ -1222,6 +1766,13 @@ export function App() {
         await refreshConversations(client);
 
         if (convSelectionSeqRef.current !== sendSeq || activeConvIdRef.current !== resolvedConvId) {
+          backgroundRunsRef.current.set(resolvedConvId, {
+            runId: res.run_id,
+            convId: resolvedConvId,
+            title: res.conversation?.title || immediateTitle,
+            status: 'running',
+          });
+          setConvBadgeMap((prev) => ({ ...prev, [resolvedConvId]: 'running' }));
           return;
         }
 
@@ -1315,21 +1866,44 @@ export function App() {
     setBoostMode(false);
     setTeamworkMode(false);
     setSwarmMode(false);
+    setCouncilMode(false);
+    setNightshiftMode(false);
     setBrowserMode(false);
     setComputerMode(false);
+    setCouncilVerdict(null);
+    setFailedTerminalOutput(null);
     setActiveLoadedSkills([]);
     setActiveLoadedSkillsBytes(0);
+  };
+
+  const moveActiveRunToBackground = (convId: string) => {
+    const runningId = activeRunIdRef.current;
+    if (!runningId || !convId) return;
+    const convObj = conversationsRef.current.find((c) => c.id === convId);
+    const title = convObj?.title || 'Background Task';
+    const nextStatus = pendingApproval ? 'waiting_approval' : 'running';
+    backgroundRunsRef.current.set(convId, {
+      runId: runningId,
+      convId,
+      title,
+      status: nextStatus,
+    });
+    setConvBadgeMap((prev) => ({
+      ...prev,
+      [convId]: nextStatus === 'waiting_approval' ? 'waiting_approval' : 'running',
+    }));
   };
 
   const handleNewChat = async () => {
     if (!client || newChatInFlightRef.current) return;
     convSelectionSeqRef.current += 1;
+    const prevConvId = activeConvIdRef.current;
+    moveActiveRunToBackground(prevConvId);
     unsubSseRef.current?.();
     unsubSseRef.current = null;
     speakReqIdRef.current += 1;
     stopActiveAudio();
     setSpeakingMessageId(null);
-    const prevConvId = activeConvIdRef.current;
     const hadActiveRun = Boolean(activeRunId);
     const hasUnpersistedMessages =
       messages.length > 0 ||
@@ -1433,6 +2007,19 @@ export function App() {
 
   const handleSelectConversation = async (c: any) => {
     const selectSeq = ++convSelectionSeqRef.current;
+    const prevConvId = activeConvIdRef.current;
+    if (prevConvId && prevConvId !== c.id) {
+      moveActiveRunToBackground(prevConvId);
+    }
+    backgroundRunsRef.current.delete(c.id);
+    setConvBadgeMap((prev) => {
+      if (!(c.id in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[c.id];
+      return copy;
+    });
+    setBgNotifications((prev) => prev.filter((n) => n.convId !== c.id));
+
     unsubSseRef.current?.();
     unsubSseRef.current = null;
     speakReqIdRef.current += 1;
@@ -1476,36 +2063,59 @@ export function App() {
         ['running', 'waiting', 'waiting_approval', 'queued', 'retrying'].includes(String(r.status || '').toLowerCase()),
       );
       const lastLoadedMsg = loadedMessages[loadedMessages.length - 1];
-      if (runningRun && lastLoadedMsg?.role !== 'assistant') {
-        const streamMsgId = `a_stream_${runningRun.id}`;
+      if (runningRun) {
+        const runSnap = await client.getRun(runningRun.id).catch(() => null);
+        if (convSelectionSeqRef.current !== selectSeq || activeConvIdRef.current !== c.id) return;
+
+        const runObj = runSnap?.run || runningRun;
+        const runSt = String(runObj?.status || runningRun.status || '').toLowerCase();
+        const snapApproval =
+          runSnap?.pending_approval ||
+          runObj?.pending_approval ||
+          runningRun?.pending_approval ||
+          null;
+        if (snapApproval && (runSt === 'waiting' || runSt === 'waiting_approval')) {
+          setPendingApproval(snapApproval);
+        }
+
+        const hasTrailingAssistant = lastLoadedMsg?.role === 'assistant';
+        const streamMsgId = hasTrailingAssistant ? lastLoadedMsg.id : `a_stream_${runningRun.id}`;
         const activeBotObj = bots.find((b) => b.id === (runningRun.bot_id || selectedBotId)) || bots[0];
         const hasStreamingAlready = loadedMessages.some((m) => m.id === streamMsgId);
-        const withPlaceholder: ChatMessage[] = hasStreamingAlready
-          ? loadedMessages
-          : [
-              ...loadedMessages,
-              {
-                id: streamMsgId,
-                role: 'assistant',
-                content: '',
-                reasoning_summary: '',
-                streaming: true,
-                bot_id: activeBotObj?.id || selectedBotId,
-                bot_name: activeBotObj?.name || 'Gemini',
-                worker_reports: [],
-                citations: [],
-              },
-            ];
+        const withPlaceholder: ChatMessage[] =
+          hasTrailingAssistant || hasStreamingAlready
+            ? loadedMessages
+            : [
+                ...loadedMessages,
+                {
+                  id: streamMsgId,
+                  role: 'assistant',
+                  content: '',
+                  reasoning_summary: '',
+                  streaming: true,
+                  bot_id: activeBotObj?.id || selectedBotId,
+                  bot_name: activeBotObj?.name || 'Gemini',
+                  worker_reports: [],
+                  citations: [],
+                },
+              ];
         setMessages(withPlaceholder);
         setActiveRunId(runningRun.id);
-        const runSt = String(runningRun.status || '').toLowerCase();
         setRunStatusState(runSt === 'waiting' || runSt === 'waiting_approval' ? 'waiting' : 'running');
         setRunStatusText(
           runSt === 'waiting' || runSt === 'waiting_approval'
             ? 'Waiting for approval...'
             : 'Reattached to running task...',
         );
-        attachRunStream(client, runningRun.id, c.id, streamMsgId, 0, nextWs);
+        attachRunStream(
+          client,
+          runningRun.id,
+          c.id,
+          streamMsgId,
+          0,
+          nextWs,
+          hasTrailingAssistant,
+        );
       } else {
         setMessages(loadedMessages);
       }
@@ -1670,43 +2280,268 @@ export function App() {
     }
   };
 
-  const handleComputerAction = async (payload: Parameters<RuntimeApiClient['computerAction']>[0]) => {
+  const handleToggleBotComputer = async () => {
+    setView('chat');
+    setComputerMode((prev) => {
+      const next = !prev;
+      setRunStatusText(
+        next
+          ? 'Computer Use Mode active — bot will control your real Windows desktop (Blue glow & OS cursor)'
+          : 'Computer Use Mode cleared',
+      );
+      return next;
+    });
+    if (client) {
+      void client.getComputerState().then((r) => setBotComputerState(r.state)).catch(() => {});
+    }
+    composerInputRef.current?.focus();
+  };
+
+  const handleCloseBotComputer = async () => {
     if (!client) return;
     setBotDesktopBusy(true);
     try {
-      const res = await client.computerAction(payload);
+      const res = await client.closeComputer();
       setBotComputerState(res.state);
-    } catch (err: any) {
-      setRunStatusText(`Bot Computer note: ${err?.message || 'Action failed'}`);
+      setComputerMode(false);
     } finally {
       setBotDesktopBusy(false);
     }
   };
 
-  const handleToggleBotComputer = async () => {
-    if (!client) return;
-    setView('chat');
-    if (!computerDrawerOpen) {
-      setComputerDrawerOpen(true);
-      const res = await client.setComputerVisibility(true);
-      setBotComputerState(res.state);
-      return;
+  const handleContextTrim = async () => {
+    if (!client || trimBusy) return;
+    setTrimBusy(true);
+    try {
+      const res = await client.req<{
+        compaction?: {
+          summary?: string;
+          summary_markdown?: string;
+          kept_count?: number;
+          tokens_before?: number;
+          tokens_after?: number;
+          checkpoint?: {
+            goal?: string;
+            hard_constraints?: string[];
+            decisions?: string[];
+            open_questions?: string[];
+            changed_files?: string[];
+            last_test?: string | null;
+            next_step?: string;
+          };
+        };
+      }>('/api/context/compact', {
+        method: 'POST',
+        body: JSON.stringify({
+          conversation_id: activeConvId,
+          turns: messages.map((m) => ({
+            id: m.id,
+            role: m.role,
+            content: m.content,
+            tool_call_id: null,
+            has_pending_tool_call: false,
+          })),
+          changed_files: Object.keys(changedFiles),
+          last_test: failedTerminalOutput
+            ? `exit ${failedTerminalOutput.exitCode}: ${failedTerminalOutput.command}`
+            : null,
+        }),
+      });
+      const cp = res.compaction?.checkpoint;
+      const checkpointLines = cp
+        ? [
+            cp.goal ? `- **Goal:** ${cp.goal}` : '',
+            cp.decisions?.length ? `- **Decisions:** ${cp.decisions.join('; ')}` : '',
+            cp.changed_files?.length ? `- **Changed files:** ${cp.changed_files.join(', ')}` : '',
+            cp.last_test ? `- **Last test:** ${cp.last_test}` : '',
+            cp.next_step ? `- **Next step:** ${cp.next_step}` : '',
+          ].filter(Boolean)
+        : [];
+      const summaryText =
+        res.compaction?.summary_markdown ||
+        res.compaction?.summary ||
+        (checkpointLines.length > 0 ? checkpointLines.join('\n') : `Compacted ${messages.length} turns cleanly.`);
+      if (messages.length > 3) {
+        const tail = messages.slice(-2);
+        setMessages([
+          {
+            id: `compact_${Date.now()}`,
+            role: 'assistant',
+            content: `**Compacted Context Summary**\n\n${summaryText}`,
+            bot_id: selectedBotId,
+            bot_name: activeBot?.name || 'Gemini',
+          },
+          ...tail,
+        ]);
+      }
+      setRunStatusState('idle');
+      const tb = res.compaction?.tokens_before;
+      const ta = res.compaction?.tokens_after;
+      setRunStatusText(
+        tb !== undefined && ta !== undefined
+          ? `Context compacted cleanly (${tb} -> ${ta} tok)`
+          : 'Context compacted cleanly',
+      );
+    } catch (err: any) {
+      setRunStatusState('error');
+      setRunStatusText(`Context trim error: ${err?.message || 'Failed'}`);
+    } finally {
+      setTrimBusy(false);
     }
-    if (botComputerState && !botComputerState.visible_in_ui) {
-      const res = await client.setComputerVisibility(true);
-      setBotComputerState(res.state);
-      return;
-    }
-    setComputerDrawerOpen(false);
-    const res = await client.setComputerVisibility(false);
-    setBotComputerState(res.state);
   };
 
-  const handleCloseBotComputer = async () => {
+  const handleRewindToMessage = async (messageId: string) => {
+    if (!client || activeRunId) return;
+    try {
+      const res = await client.rewindConversation(activeConvId, messageId);
+      setPendingApproval(null);
+      setLiveSubagents([]);
+      setChangedFiles({});
+      setAiHighlightRange(null);
+      setFailedTerminalOutput(null);
+      setCouncilVerdict(null);
+      if (Array.isArray(res.messages)) {
+        setMessages(res.messages);
+      } else {
+        const msgRes = await client.req<{ messages: ChatMessage[] }>(
+          `/api/conversations/${activeConvId}/messages`,
+        );
+        setMessages(msgRes.messages || []);
+      }
+      setCodeRefreshNonce((n) => n + 1);
+      if (workspaceRoot) {
+        await refreshWorkspaceTree(client, workspaceRoot);
+      }
+      void refreshConversations(client);
+      const restored = res.restored_files?.length || 0;
+      setRunStatusState('idle');
+      setRunStatusText(
+        restored > 0
+          ? `Rewound turn & restored ${restored} file(s)`
+          : 'Rewound conversation to selected turn',
+      );
+    } catch (err: any) {
+      setRunStatusState('error');
+      setRunStatusText(`Rewind error: ${err?.message || 'Failed'}`);
+    }
+  };
+
+  const handleForkAtMessage = async (messageId: string) => {
     if (!client) return;
-    setComputerDrawerOpen(false);
-    const res = await client.closeComputer();
-    setBotComputerState(res.state);
+    try {
+      const res = await client.forkConversation(activeConvId, messageId);
+      setPendingApproval(null);
+      setLiveSubagents([]);
+      setActiveRunId(null);
+      setFailedTerminalOutput(null);
+      await refreshConversations(client);
+      const newConvId = res.conversation?.id;
+      if (newConvId) {
+        activeConvIdRef.current = newConvId;
+        setActiveConvId(newConvId);
+        setConversations((prev) => [
+          res.conversation,
+          ...prev.filter((c) => c.id !== newConvId),
+        ]);
+      }
+      if (Array.isArray(res.messages)) {
+        setMessages(res.messages);
+      } else if (newConvId) {
+        const msgRes = await client.req<{ messages: ChatMessage[] }>(
+          `/api/conversations/${newConvId}/messages`,
+        );
+        setMessages(msgRes.messages || []);
+      }
+      setView('chat');
+      setRunStatusState('idle');
+      setRunStatusText(`Forked conversation: ${res.conversation?.title || 'Branch'}`);
+    } catch (err: any) {
+      setRunStatusState('error');
+      setRunStatusText(`Fork error: ${err?.message || 'Failed'}`);
+    }
+  };
+
+  const handleExportMessageHtml = async (m: ChatMessage) => {
+    if (!client) return;
+    setExportStatusMsg('');
+    const convObj = conversations.find((c) => c.id === activeConvId);
+    const title = convObj?.title && convObj.title !== 'New Chat' ? convObj.title : 'Gemini Bots Research Report';
+    const htmlContent = buildSafeResearchExportHtml(title, m.content, m.citations || [], botNamesList);
+    const filename = `gemini-bots-report-${Date.now()}.html`;
+    const triggerBrowserDownload = (rawHtml: string, outName: string) => {
+      const blob = new Blob([rawHtml], { type: 'text/html;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = outName;
+      a.click();
+      URL.revokeObjectURL(url);
+    };
+    try {
+      const res = await client.exportHtmlReport({
+        conversation_id: activeConvId,
+        workspace_root: workspaceRoot || undefined,
+        save_to_workspace: false,
+        title,
+        html_content: htmlContent,
+        filename,
+      });
+      if (!res.saved_path && !res.path) {
+        triggerBrowserDownload(res.html || htmlContent, filename);
+      }
+      setExportStatusMsg(`Exported HTML report: ${res.saved_path || res.path || filename}`);
+    } catch {
+      triggerBrowserDownload(htmlContent, filename);
+      setExportStatusMsg(`Downloaded HTML report: ${filename}`);
+    }
+  };
+
+  const handleOpenWindowSnap = async () => {
+    if (!client) return;
+    const nextOpen = !windowSnapOpen;
+    setWindowSnapOpen(nextOpen);
+    if (!nextOpen) return;
+    setWindowSnapLoading(true);
+    try {
+      const res = await client.listComputerWindows();
+      setDesktopWindows(res.windows || []);
+    } catch {
+      setDesktopWindows([]);
+    } finally {
+      setWindowSnapLoading(false);
+    }
+  };
+
+  const handleCaptureWindowSnap = async (winInfo?: DesktopWindowInfo) => {
+    if (!client) return;
+    setWindowSnapOpen(false);
+    setRunStatusText(`Capturing ${winInfo ? winInfo.title : 'active screen'}...`);
+    try {
+      const res = await client.captureComputerWindow(
+        winInfo ? { hwnd: winInfo.hwnd } : {},
+      );
+      const cleanTitle = (res.title || winInfo?.title || 'window-snap')
+        .replace(/[^a-zA-Z0-9._-]+/g, '-')
+        .slice(0, 36);
+      setCurrentAttachments(
+        (prev) => [
+          ...prev,
+          {
+            name: `${cleanTitle || 'window'}.png`,
+            size: Math.max(1024, Math.round((res.data_url?.length || 1024) * 0.75)),
+            kind: 'image',
+            mime_type: 'image/png',
+            content: res.data_url,
+          },
+        ],
+        activeConvIdRef.current,
+      );
+      setRunStatusText(`Attached window snap: ${res.title || winInfo?.title || 'Screen'}`);
+      composerInputRef.current?.focus();
+    } catch (err: any) {
+      setRunStatusState('error');
+      setRunStatusText(`Window capture error: ${err?.message || 'Failed'}`);
+    }
   };
 
   const handleTogglePet = async () => {
@@ -1828,11 +2663,24 @@ export function App() {
         handleChangeExecutionMode('execute');
         setCurrentDraft(cleaned);
         setRunStatusText('Swarm Mode active — parallel worker lanes');
+      } else if (item.label === '/council') {
+        setCouncilMode(true);
+        handleChangeExecutionMode('execute');
+        setCurrentDraft(cleaned);
+        setRunStatusText('Council Mode active — peer bot debate & final verdict');
+      } else if (item.label === '/nightshift') {
+        setNightshiftMode(true);
+        handleChangeExecutionMode('execute');
+        setCurrentDraft(cleaned);
+        setRunStatusText('Nightshift Mode active — unattended verification sweep');
       } else if (item.label === '/browser') {
         setBrowserMode(true);
         handleChangeExecutionMode('execute');
         setCurrentDraft(cleaned);
         setRunStatusText('Browser Mode active — describe URL or web automation task');
+      } else if (item.label === '/learn') {
+        setCurrentDraft('/learn ');
+        setRunStatusText('Enter a persistent rule after /learn to save to Memory Brain');
       } else if (item.label === '/execute') {
         handleChangeExecutionMode('execute');
         setCurrentDraft(cleaned);
@@ -1849,7 +2697,7 @@ export function App() {
         setComputerMode(true);
         handleChangeExecutionMode('execute');
         setCurrentDraft(cleaned);
-        setRunStatusText('Computer Use Mode active — enter desktop task (Blue Plan -> Rainbow Execute)');
+        setRunStatusText('Computer Use Mode active — enter desktop task (Blue glow & real OS cursor)');
       }
     } else {
       const base = suffixStrip(currentDraft, paletteState.token);
@@ -1857,6 +2705,202 @@ export function App() {
     }
     composerInputRef.current?.focus();
   };
+
+  const globalCommandItems = useMemo(() => {
+    const items: {
+      id: string;
+      group: string;
+      label: string;
+      desc: string;
+      keywords: string;
+      action: () => void;
+    }[] = [];
+
+    for (const s of SLASH_COMMANDS) {
+      items.push({
+        id: `slash:${s.cmd}`,
+        group: 'Modes & Commands',
+        label: `${s.cmd} — ${s.title}`,
+        desc: s.desc,
+        keywords: `${s.cmd} ${s.title} ${s.desc}`,
+        action: () => {
+          setView('chat');
+          applyPaletteSelection({ kind: 'slash', key: s.cmd, label: s.cmd });
+        },
+      });
+    }
+
+    items.push(
+      {
+        id: 'action:privacy-blur',
+        group: 'Workspace Actions',
+        label: privacyBlur ? 'Disable Privacy Blur (Streamer Safe Mode)' : 'Enable Privacy Blur (Streamer Safe Mode)',
+        desc: 'Blur emails, workspace paths, quota numbers, and secrets across the UI',
+        keywords: 'privacy blur streamer shield hide redact email path secret',
+        action: () => setPrivacyBlur((prev) => !prev),
+      },
+      {
+        id: 'action:live-preview',
+        group: 'Workspace Actions',
+        label: 'Open Live App Preview Canvas',
+        desc: 'Open WorkspaceCodePanel on the Live Preview tab',
+        keywords: 'preview live app dev server iframe',
+        action: () => {
+          setView('chat');
+          setCodePanelOpen(true);
+          setRequestedCodeTab('preview');
+          setCodeTabNonce((n) => n + 1);
+          if (client && workspaceRoot) {
+            void refreshWorkspaceTree(client, workspaceRoot);
+          }
+        },
+      },
+      {
+        id: 'action:context-trim',
+        group: 'Workspace Actions',
+        label: 'Trim & Compact Context',
+        desc: 'Compress older turns into a dense context summary now',
+        keywords: 'trim compact context tokens summarize',
+        action: () => {
+          void handleContextTrim();
+        },
+      },
+      {
+        id: 'action:check-updates',
+        group: 'Workspace Actions',
+        label: 'Check for App Updates',
+        desc: `Current version v${APP_VERSION}`,
+        keywords: 'update upgrade version release',
+        action: () => {
+          if (client) void runUpdateCheck(client);
+          setView('settings');
+        },
+      },
+      {
+        id: 'action:snap-window',
+        group: 'Workspace Actions',
+        label: 'Snap Desktop Window to Prompt',
+        desc: 'Capture an open Windows desktop window into your next prompt',
+        keywords: 'snap screenshot window vision capture',
+        action: () => {
+          setView('chat');
+          void handleOpenWindowSnap();
+        },
+      },
+      {
+        id: 'action:pick-workspace',
+        group: 'Workspace Actions',
+        label: 'Select Project Workspace Folder',
+        desc: workspaceRoot || 'No folder selected',
+        keywords: 'project folder open workspace',
+        action: () => handlePickWorkspace(),
+      },
+      {
+        id: 'action:new-chat',
+        group: 'Workspace Actions',
+        label: 'Start New Chat',
+        desc: 'Create a fresh conversation thread',
+        keywords: 'new chat conversation reset',
+        action: () => {
+          void handleNewChat();
+        },
+      },
+      {
+        id: 'action:toggle-pet',
+        group: 'Workspace Actions',
+        label: petVisible ? 'Hide Desktop Pet' : 'Show Desktop Pet',
+        desc: 'Toggle animated floating Desktop Pet companion',
+        keywords: 'pet companion clipboard floating',
+        action: () => {
+          void handleTogglePet();
+        },
+      },
+    );
+
+    const viewEntries: { id: ActiveView; label: string; desc: string }[] = [
+      { id: 'chat', label: 'Go to Chat Workspace', desc: 'Main agent conversation & canvas' },
+      { id: 'bots', label: 'Go to Bot Studio & Squads', desc: 'Customize bots and deploy 1-click Squad presets' },
+      { id: 'models', label: 'Go to Models', desc: 'Configure Gemini 4 and cloud models' },
+      { id: 'extensions', label: 'Go to Skills & MCP', desc: 'Manage workspace/global skills and connectors' },
+      { id: 'schedules', label: 'Go to Schedules', desc: 'Scheduled autonomous jobs' },
+      { id: 'settings', label: 'Go to Settings & Memory Brain', desc: 'Memory Brain, updates, voice & cloud account' },
+    ];
+    for (const v of viewEntries) {
+      items.push({
+        id: `view:${v.id}`,
+        group: 'Navigation',
+        label: v.label,
+        desc: v.desc,
+        keywords: `view navigate ${v.id} ${v.label} ${v.desc}`,
+        action: () => setView(v.id),
+      });
+    }
+
+    for (const b of bots) {
+      items.push({
+        id: `bot:${b.id}`,
+        group: 'Studio Bots',
+        label: `Switch Bot: @${b.name}`,
+        desc: b.role,
+        keywords: `bot switch ${b.name} ${b.role}`,
+        action: () => {
+          setSelectedBotId(b.id);
+          setView('chat');
+        },
+      });
+    }
+
+    const modelList = gemini4Models.length > 0 ? gemini4Models : models.slice(0, 12);
+    for (const m of modelList) {
+      const mLabel = formatModelDisplayName(m.id, m);
+      items.push({
+        id: `model:${m.provider_id}:${m.id}`,
+        group: 'Models',
+        label: `Switch Model: ${mLabel}`,
+        desc: m.provider_id,
+        keywords: `model ${mLabel} ${m.id} ${m.provider_id}`,
+        action: () => {
+          setSelectedProviderId(m.provider_id);
+          setSelectedModelId(m.id);
+          if (client) {
+            syncConvMeta(client, activeConvId, {
+              provider_id: m.provider_id,
+              model_id: m.id,
+            });
+          }
+        },
+      });
+    }
+
+    return items;
+  }, [
+    bots,
+    models,
+    gemini4Models,
+    privacyBlur,
+    petVisible,
+    workspaceRoot,
+    client,
+    activeConvId,
+    currentDraft,
+    paletteState.token,
+    messages,
+    changedFiles,
+    failedTerminalOutput,
+    trimBusy,
+    windowSnapOpen,
+  ]);
+
+  const filteredCommandItems = useMemo(() => {
+    const q = commandPaletteQuery.trim().toLowerCase();
+    if (!q) return globalCommandItems;
+    return globalCommandItems.filter(
+      (item) =>
+        item.label.toLowerCase().includes(q) ||
+        item.desc.toLowerCase().includes(q) ||
+        item.keywords.toLowerCase().includes(q),
+    );
+  }, [globalCommandItems, commandPaletteQuery]);
 
   const filteredConversations = useMemo(() => {
     if (chatFilter === 'archived') {
@@ -1870,7 +2914,7 @@ export function App() {
   const isSignedIn = Boolean(googleAuthStatus?.signed_in);
 
   return (
-    <div className="studio-root">
+    <div className="studio-root" data-privacy-blur={privacyBlur ? 'true' : 'false'}>
       <WindowTitleBar
         petVisible={petVisible}
         onTogglePet={() => void handleTogglePet()}
@@ -2006,7 +3050,9 @@ export function App() {
                 </button>
               </div>
             </div>
-            {filteredConversations.slice(0, 20).map((c) => (
+            {filteredConversations.slice(0, 20).map((c) => {
+              const bgBadge = convBadgeMap[c.id];
+              return (
               <div
                 key={c.id}
                 className={`conv-row-wrap ${c.id === activeConvId ? 'active' : ''}`}
@@ -2019,6 +3065,21 @@ export function App() {
                   onClick={() => void handleSelectConversation(c)}
                 >
                   <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.title}</span>
+                  {bgBadge && (
+                    <span
+                      className={`conv-bg-badge ${bgBadge}`}
+                      data-testid={`conv-badge-${c.id}`}
+                      title={`Background status: ${bgBadge}`}
+                    >
+                      {bgBadge === 'waiting_approval'
+                        ? 'Needs Approval'
+                        : bgBadge === 'running'
+                          ? 'Running'
+                          : bgBadge === 'completed'
+                            ? 'Done'
+                            : 'Failed'}
+                    </span>
+                  )}
                 </button>
                 <div className="conv-row-actions">
                   <button
@@ -2043,7 +3104,8 @@ export function App() {
                   </button>
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
 
@@ -2074,12 +3136,18 @@ export function App() {
             )}
             {sidebarOpen && (
               <div style={{ minWidth: 0, flex: 1 }}>
-                <div style={{ fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                <div
+                  className={googleAuthStatus?.signed_in && googleAuthStatus.user ? 'privacy-sensitive' : ''}
+                  style={{ fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                >
                   {googleAuthStatus?.signed_in && googleAuthStatus.user
                     ? googleAuthStatus.user.name
                     : 'Sign in with Google'}
                 </div>
-                <div style={{ fontSize: 11, color: 'var(--text-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                <div
+                  className={googleAuthStatus?.signed_in && googleAuthStatus.user ? 'privacy-sensitive' : ''}
+                  style={{ fontSize: 11, color: 'var(--text-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                >
                   {googleAuthStatus?.signed_in && googleAuthStatus.user
                     ? googleAuthStatus.user.email
                     : 'One-click desktop sign-in'}
@@ -2105,7 +3173,9 @@ export function App() {
           <div className="topbar-group">
             <button type="button" className="pill-btn" data-testid="pick-workspace-btn" onClick={handlePickWorkspace}>
               <FolderOpen size={14} />
-              <span>{workspaceRoot ? workspaceRoot.split(/[/\\]/).pop() : 'Select Project'}</span>
+              <span className={workspaceRoot ? 'privacy-sensitive' : ''}>
+                {workspaceRoot ? workspaceRoot.split(/[/\\]/).pop() : 'Select Project'}
+              </span>
             </button>
 
             <button
@@ -2128,15 +3198,43 @@ export function App() {
                 </span>
               )}
             </button>
+
+            <button
+              type="button"
+              className="pill-btn"
+              data-testid="command-palette-trigger-btn"
+              title="Open Command Palette (Ctrl+P)"
+              onClick={() => {
+                setCommandPaletteQuery('');
+                setCommandPaletteIdx(0);
+                setCommandPaletteOpen(true);
+              }}
+            >
+              <Search size={13} />
+              <span>Commands</span>
+              <kbd className="kbd-hint">Ctrl+P</kbd>
+            </button>
           </div>
 
           <div className="topbar-group">
             <button
               type="button"
-              className={`pill-btn ${computerDrawerOpen ? 'primary' : ''}`}
+              className={`pill-btn ${privacyBlur ? 'primary' : ''}`}
+              data-testid="privacy-blur-toggle-btn"
+              aria-pressed={privacyBlur}
+              onClick={() => setPrivacyBlur((prev) => !prev)}
+              title="Streamer Safe Screen Mode — blur emails, paths, quota numbers & secrets"
+            >
+              {privacyBlur ? <ShieldOff size={14} /> : <Shield size={14} />}
+              <span>{privacyBlur ? 'Privacy On' : 'Privacy'}</span>
+            </button>
+
+            <button
+              type="button"
+              className={`pill-btn ${computerMode || botComputerState?.active ? 'primary' : ''}`}
               data-testid="topbar-computer-btn"
               onClick={() => void handleToggleBotComputer()}
-              title="Show / hide Hybrid Bot Computer (Blue plan -> Rainbow execute)"
+              title="Enable real-desktop Computer Use (Blue glow & real OS cursor)"
             >
               <Monitor size={14} />
               <span>Bot Computer</span>
@@ -2167,26 +3265,114 @@ export function App() {
                   : `${contextBreakdown?.next_request_total || 0} tok (Est.)`}
               </span>
             </button>
+
+            <button
+              type="button"
+              className="pill-btn"
+              data-testid="context-trim-btn"
+              disabled={trimBusy || messages.length === 0}
+              onClick={() => void handleContextTrim()}
+              title="Compress older turns cleanly to free context"
+            >
+              <Scissors size={13} />
+              <span>{trimBusy ? 'Trimming...' : 'Trim'}</span>
+            </button>
           </div>
         </header>
+
+        {updateInfo?.has_update && !updateBannerDismissed && (
+          <div className="update-banner" data-testid="update-available-banner">
+            <Download size={15} />
+            <span>
+              <strong>Update v{updateInfo.latest_version} ready</strong>
+              {updateInfo.notes ? ` — ${updateInfo.notes.slice(0, 120)}` : ' — Restart & apply seamlessly'}
+            </span>
+            <div style={{ display: 'flex', gap: 6, marginLeft: 'auto' }}>
+              <button
+                type="button"
+                className="pill-btn primary"
+                data-testid="update-restart-btn"
+                disabled={installingUpdate}
+                onClick={() => void handleInstallUpdate()}
+              >
+                {installingUpdate ? 'Updating...' : 'Restart & Update'}
+              </button>
+              <button
+                type="button"
+                className="pill-btn"
+                data-testid="update-dismiss-btn"
+                aria-label="Dismiss update notification"
+                onClick={() => setUpdateBannerDismissed(true)}
+              >
+                <X size={13} />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {bgNotifications.map((notif) => (
+          <div
+            key={notif.convId}
+            className={`bg-run-toast ${notif.status}`}
+            data-testid="bg-run-notification"
+          >
+            <span className="badge">{notif.status === 'waiting_approval' ? 'Approval Needed' : notif.status === 'completed' ? 'Completed' : 'Failed'}</span>
+            <span style={{ fontWeight: 600 }}>{notif.title}</span>
+            {notif.preview && <span style={{ color: 'var(--text-muted)', fontSize: 12 }}>{notif.preview}</span>}
+            <div style={{ display: 'flex', gap: 6, marginLeft: 'auto' }}>
+              <button
+                type="button"
+                className="pill-btn primary"
+                data-testid={`bg-notif-open-${notif.convId}`}
+                onClick={() => {
+                  const targetConv = conversations.find((c) => c.id === notif.convId) || {
+                    id: notif.convId,
+                    title: notif.title,
+                  };
+                  setBgNotifications((prev) => prev.filter((n) => n.convId !== notif.convId));
+                  void handleSelectConversation(targetConv);
+                }}
+              >
+                Open Chat
+              </button>
+              <button
+                type="button"
+                className="pill-btn"
+                aria-label="Dismiss background notification"
+                onClick={() => setBgNotifications((prev) => prev.filter((n) => n.convId !== notif.convId))}
+              >
+                <X size={12} />
+              </button>
+            </div>
+          </div>
+        ))}
+
+        {exportStatusMsg && (
+          <div className="bg-run-toast completed" data-testid="export-html-status">
+            <FileDown size={14} />
+            <span className="privacy-sensitive">{exportStatusMsg}</span>
+            <button
+              type="button"
+              className="pill-btn"
+              style={{ marginLeft: 'auto' }}
+              aria-label="Close export notice"
+              onClick={() => setExportStatusMsg('')}
+            >
+              <X size={12} />
+            </button>
+          </div>
+        )}
 
         <div className="workspace-split">
           <div className="chat-column">
             {view === 'chat' && (
               <>
-                {botComputerState && (botComputerState.active || computerDrawerOpen) && (
-                  <BotDesktopPanel
-                    state={botComputerState}
-                    busy={botDesktopBusy}
-                    onAction={handleComputerAction}
-                    onToggleVisibility={async (vis) => {
-                      if (!client) return;
-                      const res = await client.setComputerVisibility(vis);
-                      setBotComputerState(res.state);
-                    }}
-                    onClose={handleCloseBotComputer}
-                  />
-                )}
+                <BotDesktopPanel
+                  state={botComputerState}
+                  busy={botDesktopBusy}
+                  fallbackBotName={activeBot?.name || 'Gemini'}
+                  onClose={handleCloseBotComputer}
+                />
                 <div className={`chat-stage ${isHomeEmpty ? 'empty-stage' : ''}`}>
                   <div className="reading-column">
                     {isHomeEmpty ? (
@@ -2206,6 +3392,23 @@ export function App() {
                         </span>
                         <h1>What are we building?</h1>
                         <p>Ask anything or open a project folder to run an autonomous coding agent.</p>
+                        {runStatusText && (
+                          <div
+                            className={`hero-status-pill ${runStatusState === 'error' ? 'error' : ''}`}
+                            data-testid="hero-status-notice"
+                            style={{
+                              marginTop: 10,
+                              fontSize: 12.5,
+                              padding: '6px 12px',
+                              borderRadius: 999,
+                              border: '1px solid var(--border)',
+                              background: 'var(--chrome)',
+                              color: runStatusState === 'error' ? 'var(--danger)' : 'var(--accent-blue)',
+                            }}
+                          >
+                            {runStatusText}
+                          </div>
+                        )}
                       </div>
                     ) : (
                       <div className="messages-viewport-wrap">
@@ -2246,6 +3449,27 @@ export function App() {
                                     )}
                                   </>
                                 )}
+                                <div className="msg-turn-actions">
+                                  <button
+                                    type="button"
+                                    className="msg-action-chip"
+                                    data-testid={`rewind-msg-${m.id}`}
+                                    disabled={Boolean(activeRunId)}
+                                    title="Rewind code & chat back to this turn"
+                                    onClick={() => void handleRewindToMessage(m.id)}
+                                  >
+                                    <History size={11} /> Rewind here
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="msg-action-chip"
+                                    data-testid={`fork-msg-${m.id}`}
+                                    title="Fork a new conversation branch from here"
+                                    onClick={() => void handleForkAtMessage(m.id)}
+                                  >
+                                    <GitBranch size={11} /> Fork
+                                  </button>
+                                </div>
                               </div>
                             ) : (
                               <div key={m.id} className="msg-assistant">
@@ -2277,14 +3501,16 @@ export function App() {
                                     </summary>
                                     <div className="worker-reports-list">
                                       {m.worker_reports.map((rep, rIdx) => {
-                                        const targetName = rep.bot_name || rep.bot_slug || 'Worker';
+                                        const targetName = rep.bot_name || rep.bot_slug || rep.bot_id || 'Worker';
+                                        const repSlugLower = (rep.bot_slug || '').toLowerCase();
                                         const callerName = rep.caller_bot_name || m.bot_name || activeBot?.name || 'Gemini';
                                         const askedGoal = rep.delegated_goal || rep.goal || '';
                                         const joinText = rep.joined_notice || `${targetName} joined the conversation`;
+                                        const reportBody = rep.report || rep.summary || '';
                                         const matchedBot = bots.find(
                                           (b) =>
                                             (rep.bot_id && b.id === rep.bot_id) ||
-                                            b.slug.toLowerCase() === rep.bot_slug.toLowerCase() ||
+                                            (repSlugLower && b.slug.toLowerCase() === repSlugLower) ||
                                             b.name.toLowerCase() === targetName.toLowerCase(),
                                         );
                                         const repAvatar = matchedBot
@@ -2297,6 +3523,7 @@ export function App() {
                                               <strong>{callerName}</strong>{' '}
                                               <span className="bot-ping-arrow">&rarr;</span>{' '}
                                               <span className="mention-bot-blue">@{targetName}</span>
+                                              {rep.phase && <span className="badge blue" style={{ marginLeft: 6 }}>{rep.phase}</span>}
                                               {askedGoal && <span className="bot-ping-goal">: {askedGoal}</span>}
                                             </div>
                                             <div className="bot-join-banner" data-testid="bot-join-banner">
@@ -2315,12 +3542,12 @@ export function App() {
                                               </div>
                                               <span className="badge ok" style={{ flexShrink: 0 }}>Reported</span>
                                             </div>
-                                            {rep.report && (
+                                            {reportBody && (
                                               <div
                                                 className="reading-prose worker-report-markdown"
                                                 data-testid="worker-report-markdown"
                                                 dangerouslySetInnerHTML={{
-                                                  __html: renderSafeMarkdown(rep.report, false, botNamesList),
+                                                  __html: renderSafeMarkdown(reportBody, false, botNamesList),
                                                 }}
                                               />
                                             )}
@@ -2391,6 +3618,34 @@ export function App() {
                                     )}
                                     <button
                                       type="button"
+                                      className="msg-speak-btn"
+                                      data-testid={`export-html-msg-${m.id}`}
+                                      onClick={() => void handleExportMessageHtml(m)}
+                                      title="Export response as XSS-safe HTML Slides / Report"
+                                    >
+                                      <FileDown size={12} /> Export Slides / HTML
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="msg-speak-btn"
+                                      data-testid={`rewind-msg-${m.id}`}
+                                      disabled={Boolean(activeRunId)}
+                                      onClick={() => void handleRewindToMessage(m.id)}
+                                      title="Rewind code & chat to this turn"
+                                    >
+                                      <History size={12} /> Rewind here
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="msg-speak-btn"
+                                      data-testid={`fork-msg-${m.id}`}
+                                      onClick={() => void handleForkAtMessage(m.id)}
+                                      title="Fork conversation from this turn"
+                                    >
+                                      <GitBranch size={12} /> Fork
+                                    </button>
+                                    <button
+                                      type="button"
                                       className={`msg-speak-btn ${speakingMessageId === m.id ? 'speaking' : ''}`}
                                       data-testid={`speak-msg-${m.id}`}
                                       onClick={() => void speakAssistantText(m.id, m.content)}
@@ -2417,6 +3672,8 @@ export function App() {
                             bots={bots}
                             avatarMap={avatarMap}
                             defaultCallerName={activeBot?.name || 'Gemini'}
+                            councilMode={councilMode}
+                            councilVerdict={councilVerdict}
                           />
 
                           {pendingApproval && (
@@ -2436,6 +3693,30 @@ export function App() {
                               <ActivityVisualizer state={runStatusState} statusText={runStatusText} recentEvents={runEvents} />
                             </div>
                           </div>
+
+                          {failedTerminalOutput && (
+                            <div className="terminal-output-card failed" data-testid="failed-terminal-card">
+                              <div className="terminal-output-head">
+                                <span>
+                                  Command failed (exit {failedTerminalOutput.exitCode}): <code>{failedTerminalOutput.command}</code>
+                                </span>
+                                <button
+                                  type="button"
+                                  className="pill-btn primary"
+                                  data-testid="fix-terminal-error-btn"
+                                  onClick={() => {
+                                    const snippet = `Fix this terminal error (exit code ${failedTerminalOutput.exitCode}) from \`${failedTerminalOutput.command}\`:\n\`\`\`\n${failedTerminalOutput.output.slice(0, 1800)}\n\`\`\``;
+                                    setCurrentDraft(snippet);
+                                    setFailedTerminalOutput(null);
+                                    composerInputRef.current?.focus();
+                                  }}
+                                >
+                                  <Wrench size={12} /> Fix Error with Bot
+                                </button>
+                              </div>
+                              <pre className="terminal-output-pre">{failedTerminalOutput.output.slice(0, 800)}</pre>
+                            </div>
+                          )}
                           <div ref={messagesEndRef} />
                         </div>
                       </div>
@@ -2498,7 +3779,7 @@ export function App() {
                         </div>
                       )}
 
-                      {(goalMode || boostMode || teamworkMode || swarmMode || browserMode || computerMode) && (
+                      {(goalMode || boostMode || teamworkMode || swarmMode || councilMode || nightshiftMode || browserMode || computerMode) && (
                         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
                           {goalMode && (
                             <span className="composer-mode-chip" data-testid="goal-mode-active-chip">
@@ -2532,6 +3813,22 @@ export function App() {
                               </button>
                             </span>
                           )}
+                          {councilMode && (
+                            <span className="composer-mode-chip" data-testid="council-mode-active-chip">
+                              <Scale size={11} /> Council Debate
+                              <button type="button" className="attachment-remove-btn" aria-label="Exit Council" onClick={() => setCouncilMode(false)}>
+                                <X size={11} />
+                              </button>
+                            </span>
+                          )}
+                          {nightshiftMode && (
+                            <span className="composer-mode-chip" data-testid="nightshift-mode-active-chip">
+                              <Moon size={11} /> Nightshift Sweep
+                              <button type="button" className="attachment-remove-btn" aria-label="Exit Nightshift" onClick={() => setNightshiftMode(false)}>
+                                <X size={11} />
+                              </button>
+                            </span>
+                          )}
                           {browserMode && (
                             <span className="composer-mode-chip" data-testid="browser-mode-active-chip">
                               Browser Mode
@@ -2542,7 +3839,7 @@ export function App() {
                           )}
                           {computerMode && (
                             <span className="composer-mode-chip" data-testid="computer-mode-active-chip">
-                              Computer Use (Blue Plan -&gt; Rainbow)
+                              Computer Use (Blue)
                               <button type="button" className="attachment-remove-btn" aria-label="Exit Computer Use" onClick={() => setComputerMode(false)}>
                                 <X size={11} />
                               </button>
@@ -2573,7 +3870,7 @@ export function App() {
                         ref={composerInputRef}
                         data-testid="composer-input"
                         className="composer-textarea"
-                        placeholder="Ask anything, type /plan /goal /boost /swarm /computer, @bot or @skill, paste/drop an image... (Enter to send)"
+                        placeholder="Ask anything, type /plan /goal /boost /swarm /council /nightshift /learn /computer, @bot or @skill... (Enter to send)"
                         value={currentDraft}
                         onChange={(e) => setCurrentDraft(e.target.value)}
                         onPaste={handleComposerPaste}
@@ -2629,6 +3926,64 @@ export function App() {
                           >
                             <Paperclip size={13} /> Attach
                           </button>
+
+                          <div ref={windowSnapRef} style={{ position: 'relative' }}>
+                            <button
+                              type="button"
+                              className={`pill-btn ${windowSnapOpen ? 'primary' : ''}`}
+                              style={{ minHeight: 29, fontSize: 12 }}
+                              aria-label="Snap open desktop window"
+                              data-testid="snap-window-btn"
+                              onClick={() => void handleOpenWindowSnap()}
+                            >
+                              <Camera size={13} /> Snap Window
+                            </button>
+
+                            {windowSnapOpen && (
+                              <div className="window-snap-popover" data-testid="window-snap-picker">
+                                <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-muted)', padding: '2px 6px' }}>
+                                  Capture Open Desktop Window
+                                </div>
+                                <button
+                                  type="button"
+                                  className="nav-btn"
+                                  style={{ minHeight: 30, padding: '4px 8px', fontSize: 12.5 }}
+                                  data-testid="snap-full-screen-btn"
+                                  onClick={() => void handleCaptureWindowSnap()}
+                                >
+                                  <Monitor size={13} />
+                                  <span>Full Desktop Screen</span>
+                                </button>
+                                {windowSnapLoading ? (
+                                  <div style={{ fontSize: 12, padding: '6px 8px', color: 'var(--text-muted)' }}>
+                                    Scanning open windows...
+                                  </div>
+                                ) : desktopWindows.length === 0 ? (
+                                  <div style={{ fontSize: 12, padding: '6px 8px', color: 'var(--text-muted)' }}>
+                                    No open desktop windows reported
+                                  </div>
+                                ) : (
+                                  desktopWindows.map((winItem) => (
+                                    <button
+                                      key={winItem.hwnd}
+                                      type="button"
+                                      className="nav-btn"
+                                      style={{ minHeight: 30, padding: '4px 8px', fontSize: 12.5 }}
+                                      data-testid={`snap-win-${winItem.hwnd}`}
+                                      onClick={() => void handleCaptureWindowSnap(winItem)}
+                                    >
+                                      <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                        {winItem.title || winItem.process_name}
+                                      </span>
+                                      <span className="badge" style={{ fontSize: 10 }}>
+                                        {winItem.process_name}
+                                      </span>
+                                    </button>
+                                  ))
+                                )}
+                              </div>
+                            )}
+                          </div>
 
                           <StudioSelect
                             compact
@@ -2843,6 +4198,11 @@ export function App() {
             onOpenGoogleAuth={() => setShowGoogleAuthModal(true)}
             onRefreshCloudAccount={() => refreshCloudAccount(client)}
             onCloudAccountUpdated={(next) => setCloudAccount(next)}
+            updateInfo={updateInfo}
+            checkingUpdates={checkingUpdates}
+            installingUpdate={installingUpdate}
+            onCheckUpdates={() => runUpdateCheck(client)}
+            onInstallUpdate={handleInstallUpdate}
             onSavePrompt={async (scope, val) => {
               await client.req('/api/settings', {
                 method: 'PUT',
@@ -2881,6 +4241,12 @@ export function App() {
               activeFilePath={activeCodeFile}
               changedFiles={changedFiles}
               highlightRange={aiHighlightRange}
+              selectedModelId={selectedModelId}
+              selectedProviderId={selectedProviderId}
+              requestedTab={requestedCodeTab}
+              tabNonce={codeTabNonce}
+              codeRefreshNonce={codeRefreshNonce}
+              onTabConsumed={handleRequestedCodeTabConsumed}
               onSelectFile={(p) => {
                 setActiveCodeFile(p);
                 setAiHighlightRange(null);
@@ -2891,6 +4257,7 @@ export function App() {
               onSendSnippetToChat={(snippetPrompt) => {
                 setCurrentDraft(snippetPrompt);
                 setView('chat');
+                window.setTimeout(() => composerInputRef.current?.focus(), 20);
               }}
               onPickWorkspace={handlePickWorkspace}
               onClose={() => setCodePanelOpen(false)}
@@ -3002,31 +4369,105 @@ export function App() {
               <button
                 type="button"
                 className="pill-btn"
+                data-testid="modal-compact-context-btn"
+                disabled={trimBusy}
                 onClick={async () => {
-                  if (!client) return;
-                  await client.req('/api/context/compact', {
-                    method: 'POST',
-                    body: JSON.stringify({
-                      conversation_id: activeConvId,
-                      turns: messages.map((m) => ({
-                        id: m.id,
-                        role: m.role,
-                        content: m.content,
-                        tool_call_id: null,
-                        has_pending_tool_call: false,
-                      })),
-                      changed_files: [],
-                      last_test: null,
-                    }),
-                  });
+                  await handleContextTrim();
                   setShowContextModal(false);
                 }}
               >
-                Compact Context
+                {trimBusy ? 'Compacting...' : 'Compact Context'}
               </button>
               <button type="button" className="pill-btn primary" onClick={() => setShowContextModal(false)}>
                 Close
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {commandPaletteOpen && (
+        <div
+          className="modal-backdrop command-palette-backdrop"
+          role="dialog"
+          aria-label="Command Palette"
+          data-testid="global-command-palette"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setCommandPaletteOpen(false);
+          }}
+        >
+          <div className="command-palette-dialog">
+            <div className="command-palette-header">
+              <Search size={16} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
+              <input
+                ref={commandPaletteInputRef}
+                type="text"
+                className="command-palette-input"
+                data-testid="command-palette-input"
+                placeholder="Search modes (/council, /nightshift, /learn), bots, Gemini 4 models, Privacy, Live Preview..."
+                value={commandPaletteQuery}
+                onChange={(e) => {
+                  setCommandPaletteQuery(e.target.value);
+                  setCommandPaletteIdx(0);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setCommandPaletteOpen(false);
+                    return;
+                  }
+                  if (filteredCommandItems.length === 0) return;
+                  if (e.key === 'ArrowDown') {
+                    e.preventDefault();
+                    setCommandPaletteIdx((prev) => (prev + 1) % filteredCommandItems.length);
+                  } else if (e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    setCommandPaletteIdx((prev) => (prev - 1 + filteredCommandItems.length) % filteredCommandItems.length);
+                  } else if (e.key === 'Enter') {
+                    e.preventDefault();
+                    const picked = filteredCommandItems[commandPaletteIdx] || filteredCommandItems[0];
+                    if (picked) {
+                      setCommandPaletteOpen(false);
+                      picked.action();
+                    }
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="pill-btn"
+                style={{ minHeight: 26, padding: '0 8px', fontSize: 11.5 }}
+                onClick={() => setCommandPaletteOpen(false)}
+              >
+                Esc
+              </button>
+            </div>
+            <div className="command-palette-list" data-testid="command-palette-list">
+              {filteredCommandItems.length === 0 ? (
+                <div style={{ padding: 18, textAlign: 'center', fontSize: 13, color: 'var(--text-muted)' }}>
+                  No matching commands found.
+                </div>
+              ) : (
+                filteredCommandItems.map((item, idx) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className={`command-palette-item ${idx === commandPaletteIdx ? 'active' : ''}`}
+                    data-testid={`cmd-item-${item.id}`}
+                    onMouseEnter={() => setCommandPaletteIdx(idx)}
+                    onClick={() => {
+                      setCommandPaletteOpen(false);
+                      item.action();
+                    }}
+                  >
+                    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', minWidth: 0 }}>
+                      <span className="command-palette-label">{item.label}</span>
+                      <span className="command-palette-desc">{item.desc}</span>
+                    </div>
+                    <span className="badge" style={{ flexShrink: 0 }}>{item.group}</span>
+                  </button>
+                ))
+              )}
             </div>
           </div>
         </div>

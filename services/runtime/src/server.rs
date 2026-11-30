@@ -1,8 +1,12 @@
 use crate::approvals::resolve_approval;
 use crate::browser::{run_isolated_browser_session, BrowserRunRequest};
+use crate::computer_use::{capture_desktop_screen, discover_installed_apps, get_visible_windows, read_windows_clipboard_text};
 use crate::context::{compact_conversation, compute_context_breakdown, CompactableTurn};
 use crate::db::Database;
-use crate::engine::{build_attachments_meta, AttachmentInput, RunManager, StartRunRequest};
+use crate::engine::{
+    build_attachments_meta, normalize_memory_scope, record_pre_edit_snapshot, save_learn_rule_with_title,
+    AttachmentInput, RunManager, StartRunRequest,
+};
 use crate::extensions::{
     delete_skill_file, ensure_starter_skills, install_or_upgrade_plugin, install_skill_markdown,
     list_connector_presets, list_plugins, load_skill_detail, scan_skills, McpClient, PluginManifest,
@@ -13,38 +17,87 @@ use crate::google_auth::{
     GoogleAuthManager, StartLoopbackOptions,
 };
 use crate::models::{BotProfile, ExecutionMode, PermissionProfile, RunEvent};
-use crate::orchestrator::{create_bot_profile, rename_bot_profile, update_bot_profile};
-use crate::providers::{
-    cloud_base_url, extract_cloud_error_message, list_cached_models, list_providers,
-    refresh_provider_models, save_provider_key, test_provider_connection, upsert_custom_provider,
+use crate::orchestrator::{
+    create_bot_profile, create_bot_squad, rename_bot_profile, save_bot_avatar, update_bot_profile,
 };
-use crate::scheduler::{create_local_schedule, list_local_schedules};
+use crate::providers::{
+    chat_completion_stream, cloud_base_url, explain_images_with_vision_model,
+    extract_cloud_error_message, list_cached_models, list_providers, load_provider_key,
+    refresh_provider_models, save_provider_key, test_provider_connection, upsert_custom_provider,
+    ChatMessagePayload,
+};
+use crate::scheduler::{
+    claim_due_local_schedules, create_local_schedule, finish_schedule_run, list_local_schedules,
+};
 use crate::search::search_and_verify;
-use crate::security::{redact_sensitive_text, resolve_within_workspace, sha256_bytes};
+use crate::security::{
+    dunce_canonicalize, redact_sensitive_text, resolve_within_workspace, sha256_bytes, DpapiSecretStore,
+};
 use crate::tools::{
-    apply_patch, build_folder_tree, delete_workspace_file, detect_workspace_tasks, prepare_patch,
-    read_workspace_file_full, revert_patch_preserving_user_edits, run_terminal_command,
-    TerminalRunSpec,
+    apply_patch, build_folder_tree, check_secret_write_payload, delete_workspace_file,
+    detect_workspace_tasks, prepare_line_range_edit, prepare_patch, read_workspace_file_full,
+    revert_patch_preserving_user_edits, run_terminal_command, TerminalRunSpec,
 };
 use crate::voice::{list_voice_catalog, synthesize_speech, transcribe_audio};
 use axum::{
     extract::{Path as AxPath, Query, State},
-    http::{HeaderMap, StatusCode},
-    response::sse::{Event, KeepAlive, Sse},
-    routing::{get, patch, post, put},
+    http::{header, HeaderMap, StatusCode},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
+    routing::{delete, get, patch, post, put},
     Json, Router,
 };
 use chrono::Utc;
 use futures::stream::Stream;
 use rusqlite::params;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use tokio::sync::watch;
+use std::sync::{Arc, Mutex as StdMutex};
+use tokio::sync::{oneshot, watch};
 use tower_http::cors::{Any, CorsLayer};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PreviewSessionInfo {
+    pub id: String,
+    pub workspace_root: String,
+    pub command: String,
+    pub url: String,
+    pub port: u16,
+    pub status: String,
+    pub logs: Vec<String>,
+    pub started_at: String,
+}
+
+struct ActivePreviewProcess {
+    info: PreviewSessionInfo,
+    logs: Arc<StdMutex<Vec<String>>>,
+    detected_url: Arc<StdMutex<Option<String>>>,
+    child: Option<tokio::process::Child>,
+    static_shutdown: Option<oneshot::Sender<()>>,
+    #[cfg(windows)]
+    _job: Option<crate::tools::JobGuard>,
+}
+
+impl Drop for ActivePreviewProcess {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+        }
+        if let Some(tx) = self.static_shutdown.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct PreviewManager {
+    sessions: HashMap<String, ActivePreviewProcess>,
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -55,6 +108,7 @@ pub struct AppState {
     pub runtime_dir: PathBuf,
     pub global_skills_dir: PathBuf,
     pub scope_nonce: Arc<std::sync::Mutex<String>>,
+    pub preview: Arc<tokio::sync::Mutex<PreviewManager>>,
 }
 
 fn check_auth(state: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
@@ -131,13 +185,25 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/models", get(get_models))
         .route("/api/models/refresh", post(refresh_models))
         .route("/api/bots", get(get_bots).post(create_bot))
+        .route("/api/bots/squad", post(api_create_bot_squad))
         .route("/api/bots/:id", put(edit_bot).patch(rename_bot_route))
+        .route("/api/bots/:id/avatar", put(api_save_bot_avatar))
         .route("/api/conversations", get(list_conversations).post(create_conversation))
         .route("/api/conversations/:id", patch(update_conversation_meta).delete(delete_conversation))
         .route("/api/conversations/:id/messages", get(list_messages))
         .route("/api/conversations/:id/runs", get(list_conversation_runs))
+        .route("/api/conversations/:id/rewind", post(api_rewind_conversation))
+        .route("/api/conversations/:id/fork", post(api_fork_conversation))
         .route("/api/context/breakdown", post(context_breakdown))
         .route("/api/context/compact", post(compact_conv))
+        .route("/api/patch/inline-ai", post(api_inline_ai_patch))
+        .route("/api/preview/start", post(api_preview_start))
+        .route("/api/preview/stop", post(api_preview_stop))
+        .route("/api/preview/status", get(api_preview_status))
+        .route("/api/memory", get(api_list_memory).post(api_upsert_memory))
+        .route("/api/memory/:id", delete(api_delete_memory))
+        .route("/api/exports/html", post(api_export_conversation_html))
+        .route("/api/updates/check", get(api_check_updates))
         .route("/api/runs", post(start_run))
         .route("/api/runs/:id", get(get_run))
         .route("/api/runs/:id/events", get(stream_run_events))
@@ -167,6 +233,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/computer/action", post(api_computer_action))
         .route("/api/computer/visibility", post(api_computer_visibility))
         .route("/api/computer/close", post(api_computer_close))
+        .route("/api/computer/windows", get(api_computer_windows))
+        .route("/api/computer/apps", get(api_computer_apps))
+        .route("/api/computer/capture", post(api_computer_capture))
+        .route("/api/clipboard/read", post(api_clipboard_read))
         .route("/api/pet/status", get(api_pet_status))
         .route("/api/search", post(api_web_search))
         .route("/api/browser/run", post(api_browser_run))
@@ -178,7 +248,7 @@ pub fn build_router(state: AppState) -> Router {
 }
 
 async fn healthz() -> Json<Value> {
-    Json(json!({ "ok": true, "service": "gemini-bots-runtime", "version": "0.7.0" }))
+    Json(json!({ "ok": true, "service": "gemini-bots-runtime", "version": env!("CARGO_PKG_VERSION") }))
 }
 
 async fn readyz(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
@@ -778,6 +848,39 @@ async fn delete_conversation(
     Ok(Json(json!({ "ok": true, "deleted_id": id })))
 }
 
+fn load_conversation_messages_vec(conn: &rusqlite::Connection, conv_id: &str) -> Result<Vec<Value>, rusqlite::Error> {
+    let mut stmt = conn.prepare(
+        "SELECT id, role, content, reasoning_summary, attachments_json, usage_json, bot_id, bot_name, worker_reports_json, citations_json, created_at FROM messages WHERE conversation_id = ?1 ORDER BY created_at ASC, rowid ASC",
+    )?;
+    let rows = stmt.query_map(params![conv_id], |r| {
+        Ok(json!({
+            "id": r.get::<_, String>(0)?,
+            "role": r.get::<_, String>(1)?,
+            "content": r.get::<_, String>(2)?,
+            "reasoning_summary": r.get::<_, Option<String>>(3)?,
+            "attachments": serde_json::from_str::<Value>(&r.get::<_, String>(4)?).unwrap_or(json!([])),
+            "usage": r.get::<_, Option<String>>(5)?.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
+            "bot_id": r.get::<_, Option<String>>(6)?,
+            "bot_name": r.get::<_, Option<String>>(7)?,
+            "worker_reports": r.get::<_, Option<String>>(8)?.and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or(json!([])),
+            "citations": r.get::<_, Option<String>>(9)?.and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or(json!([])),
+            "created_at": r.get::<_, String>(10)?,
+        }))
+    })?;
+    Ok(rows.filter_map(|x| x.ok()).collect())
+}
+
+fn query_pending_approval_for_run(conn: &rusqlite::Connection, run_id: &str) -> Option<Value> {
+    let payload_str: String = conn
+        .query_row(
+            "SELECT payload_json FROM approvals WHERE run_id = ?1 AND decision = 'pending' ORDER BY rowid DESC LIMIT 1",
+            params![run_id],
+            |r| r.get(0),
+        )
+        .ok()?;
+    serde_json::from_str::<Value>(&payload_str).ok()
+}
+
 async fn list_messages(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -785,27 +888,8 @@ async fn list_messages(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
     let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
-    let mut stmt = conn
-        .prepare("SELECT id, role, content, reasoning_summary, attachments_json, usage_json, bot_id, bot_name, worker_reports_json, citations_json, created_at FROM messages WHERE conversation_id = ?1 ORDER BY created_at ASC, rowid ASC")
-        .map_err(|e| err_resp(e.into()))?;
-    let rows = stmt
-        .query_map(params![id], |r| {
-            Ok(json!({
-                "id": r.get::<_, String>(0)?,
-                "role": r.get::<_, String>(1)?,
-                "content": r.get::<_, String>(2)?,
-                "reasoning_summary": r.get::<_, Option<String>>(3)?,
-                "attachments": serde_json::from_str::<Value>(&r.get::<_, String>(4)?).unwrap_or(json!([])),
-                "usage": r.get::<_, Option<String>>(5)?.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
-                "bot_id": r.get::<_, Option<String>>(6)?,
-                "bot_name": r.get::<_, Option<String>>(7)?,
-                "worker_reports": r.get::<_, Option<String>>(8)?.and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or(json!([])),
-                "citations": r.get::<_, Option<String>>(9)?.and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or(json!([])),
-                "created_at": r.get::<_, String>(10)?,
-            }))
-        })
-        .map_err(|e| err_resp(e.into()))?;
-    Ok(Json(json!({ "messages": rows.filter_map(|x| x.ok()).collect::<Vec<_>>() })))
+    let msgs = load_conversation_messages_vec(&conn, &id).map_err(|e| err_resp(e.into()))?;
+    Ok(Json(json!({ "messages": msgs })))
 }
 
 async fn list_conversation_runs(
@@ -822,26 +906,51 @@ async fn list_conversation_runs(
         .map_err(|e| err_resp(e.into()))?;
     let rows = stmt
         .query_map(params![id], |r| {
-            Ok(json!({
-                "id": r.get::<_, String>(0)?,
-                "conversation_id": r.get::<_, String>(1)?,
-                "workspace_root": r.get::<_, Option<String>>(2)?,
-                "bot_id": r.get::<_, String>(3)?,
-                "bot_version": r.get::<_, i64>(4)?,
-                "execution_mode": r.get::<_, String>(5)?,
-                "permission_profile": r.get::<_, String>(6)?,
-                "provider_id": r.get::<_, String>(7)?,
-                "model_id": r.get::<_, String>(8)?,
-                "status": r.get::<_, String>(9)?,
-                "last_seq": r.get::<_, i64>(10)?,
-                "partial_response": r.get::<_, String>(11)?,
-                "error_message": r.get::<_, Option<String>>(12)?,
-                "started_at": r.get::<_, String>(13)?,
-                "ended_at": r.get::<_, Option<String>>(14)?,
-            }))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, String>(9)?,
+                r.get::<_, i64>(10)?,
+                r.get::<_, String>(11)?,
+                r.get::<_, Option<String>>(12)?,
+                r.get::<_, String>(13)?,
+                r.get::<_, Option<String>>(14)?,
+            ))
         })
         .map_err(|e| err_resp(e.into()))?;
-    Ok(Json(json!({ "runs": rows.filter_map(|x| x.ok()).collect::<Vec<_>>() })))
+    let collected: Vec<_> = rows.filter_map(|x| x.ok()).collect();
+    let runs: Vec<Value> = collected
+        .into_iter()
+        .map(|(rid, cid, ws, bid, bver, emode, pprof, pid, mid, st, lseq, presp, emsg, sat, eat)| {
+            let pending_approval = query_pending_approval_for_run(&conn, &rid);
+            json!({
+                "id": rid,
+                "conversation_id": cid,
+                "workspace_root": ws,
+                "bot_id": bid,
+                "bot_version": bver,
+                "execution_mode": emode,
+                "permission_profile": pprof,
+                "provider_id": pid,
+                "model_id": mid,
+                "status": st,
+                "last_seq": lseq,
+                "partial_response": presp,
+                "error_message": emsg,
+                "started_at": sat,
+                "ended_at": eat,
+                "pending_approval": pending_approval,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "runs": runs })))
 }
 
 #[derive(Deserialize)]
@@ -881,7 +990,9 @@ async fn context_breakdown(
 #[derive(Deserialize)]
 struct CompactBody {
     conversation_id: String,
+    #[serde(default)]
     turns: Vec<CompactableTurn>,
+    #[serde(default)]
     changed_files: Vec<String>,
     last_test: Option<String>,
 }
@@ -889,9 +1000,37 @@ struct CompactBody {
 async fn compact_conv(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(b): Json<CompactBody>,
+    Json(mut b): Json<CompactBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
+    if b.turns.is_empty() {
+        let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+        let mut stmt = conn
+            .prepare("SELECT id, role, content FROM messages WHERE conversation_id = ?1 ORDER BY created_at ASC, rowid ASC")
+            .map_err(|e| err_resp(e.into()))?;
+        b.turns = stmt
+            .query_map(params![b.conversation_id], |r| {
+                Ok(CompactableTurn {
+                    id: r.get(0)?,
+                    role: r.get(1)?,
+                    content: r.get(2)?,
+                    tool_call_id: None,
+                    has_pending_tool_call: false,
+                })
+            })
+            .map_err(|e| err_resp(e.into()))?
+            .filter_map(|x| x.ok())
+            .collect();
+        if b.changed_files.is_empty() {
+            if let Ok(mut art_stmt) = conn.prepare(
+                "SELECT DISTINCT file_path FROM artifacts WHERE conversation_id = ?1 AND file_path IS NOT NULL ORDER BY created_at DESC LIMIT 20",
+            ) {
+                if let Ok(rows) = art_stmt.query_map(params![b.conversation_id], |r| r.get::<_, String>(0)) {
+                    b.changed_files = rows.filter_map(|x| x.ok()).collect();
+                }
+            }
+        }
+    }
     let res = compact_conversation(&state.db, &b.conversation_id, &b.turns, b.changed_files, b.last_test)
         .map_err(err_resp)?;
     Ok(Json(json!({ "compaction": res })))
@@ -926,6 +1065,10 @@ struct ApiStartRunBody {
     browser_mode: bool,
     #[serde(default)]
     computer_mode: bool,
+    #[serde(default)]
+    council_mode: bool,
+    #[serde(default)]
+    nightshift_mode: bool,
 }
 
 fn query_conversation_summary(conn: &rusqlite::Connection, conv_id: &str) -> anyhow::Result<Value> {
@@ -960,10 +1103,12 @@ async fn start_run(
     Json(body): Json<ApiStartRunBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
-    if body.provider_id == "gemini_studio" {
+    let trimmed_prompt_lower = body.user_prompt.trim_start().to_ascii_lowercase();
+    let is_slash_learn = trimmed_prompt_lower == "/learn" || trimmed_prompt_lower.starts_with("/learn ");
+    if body.provider_id == "gemini_studio" && !is_slash_learn {
         let auth_st = state.google_auth.get_status(&state.db).map_err(err_resp)?;
         let has_tokens = has_cloud_or_google_auth(&state.db);
-        let has_local_override = crate::providers::load_provider_key(&state.db, "gemini_studio")
+        let has_local_override = load_provider_key(&state.db, "gemini_studio")
             .ok()
             .flatten()
             .is_some();
@@ -978,7 +1123,14 @@ async fn start_run(
         }
     }
     let nonce = state.scope_nonce.lock().unwrap().clone();
-    let default_steps = if body.boost_mode || body.goal_mode || body.swarm_mode || body.teamwork_mode || body.computer_mode {
+    let default_steps = if body.boost_mode
+        || body.goal_mode
+        || body.swarm_mode
+        || body.teamwork_mode
+        || body.computer_mode
+        || body.council_mode
+        || body.nightshift_mode
+    {
         28
     } else {
         24
@@ -1010,6 +1162,8 @@ async fn start_run(
         swarm_mode: body.swarm_mode,
         browser_mode: body.browser_mode,
         computer_mode: body.computer_mode,
+        council_mode: body.council_mode,
+        nightshift_mode: body.nightshift_mode,
         existing_user_msg_id: Some(user_msg_id.clone()),
     };
 
@@ -1210,6 +1364,7 @@ async fn get_run(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
     let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+    let pending_approval = query_pending_approval_for_run(&conn, &id);
     let run = conn
         .query_row(
             "SELECT id, conversation_id, workspace_root, bot_id, bot_version, execution_mode, permission_profile, provider_id, model_id, status, last_seq, partial_response, error_message, started_at, ended_at FROM runs WHERE id = ?1",
@@ -1231,11 +1386,12 @@ async fn get_run(
                     "error_message": r.get::<_, Option<String>>(12)?,
                     "started_at": r.get::<_, String>(13)?,
                     "ended_at": r.get::<_, Option<String>>(14)?,
+                    "pending_approval": pending_approval,
                 }))
             },
         )
         .map_err(|e| err_resp(e.into()))?;
-    Ok(Json(json!({ "run": run })))
+    Ok(Json(json!({ "run": run, "pending_approval": pending_approval })))
 }
 
 #[derive(Deserialize)]
@@ -1927,6 +2083,8 @@ async fn api_google_auth_logout(
 struct WorkspaceFileReadBody {
     workspace_root: String,
     path: String,
+    conversation_id: Option<String>,
+    message_id: Option<String>,
 }
 
 async fn api_workspace_file_read(
@@ -1950,6 +2108,8 @@ struct WorkspaceFileWriteBody {
     workspace_root: String,
     path: String,
     content: String,
+    conversation_id: Option<String>,
+    message_id: Option<String>,
 }
 
 async fn api_workspace_file_write(
@@ -1960,6 +2120,16 @@ async fn api_workspace_file_write(
     check_auth(&state, &headers)?;
     let ws = Path::new(&body.workspace_root);
     let abs = resolve_within_workspace(ws, &body.path).map_err(err_resp)?;
+    if body.conversation_id.is_some() || body.message_id.is_some() {
+        let _ = record_pre_edit_snapshot(
+            &state.db,
+            None,
+            body.conversation_id.as_deref(),
+            body.message_id.as_deref(),
+            ws,
+            &body.path,
+        );
+    }
     if let Some(parent) = abs.parent() {
         std::fs::create_dir_all(parent).map_err(|e| err_resp(e.into()))?;
     }
@@ -1982,7 +2152,18 @@ async fn api_workspace_file_delete(
     Json(body): Json<WorkspaceFileReadBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
-    let rel = delete_workspace_file(Path::new(&body.workspace_root), &body.path).map_err(err_resp)?;
+    let ws = Path::new(&body.workspace_root);
+    if body.conversation_id.is_some() || body.message_id.is_some() {
+        let _ = record_pre_edit_snapshot(
+            &state.db,
+            None,
+            body.conversation_id.as_deref(),
+            body.message_id.as_deref(),
+            ws,
+            &body.path,
+        );
+    }
+    let rel = delete_workspace_file(ws, &body.path).map_err(err_resp)?;
     Ok(Json(json!({ "ok": true, "path": rel })))
 }
 
@@ -2550,4 +2731,2106 @@ async fn api_cloud_admin_list_codes(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
     proxy_cloud_json(&state.db, reqwest::Method::GET, "/v1/admin/codes", None).await
+}
+
+#[derive(Deserialize)]
+struct SquadBody {
+    #[serde(alias = "preset")]
+    preset_id: String,
+}
+
+async fn api_create_bot_squad(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<SquadBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let items = create_bot_squad(&state.db, &body.preset_id).map_err(err_resp)?;
+    let bots: Vec<_> = items.iter().map(|i| i.bot.clone()).collect();
+    let created_count = items.iter().filter(|i| i.created).count();
+    Ok(Json(json!({
+        "ok": true,
+        "bots": bots,
+        "items": items,
+        "created_count": created_count,
+    })))
+}
+
+#[derive(Deserialize)]
+struct SaveAvatarBody {
+    shape: String,
+    finish: String,
+}
+
+async fn api_save_bot_avatar(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+    Json(body): Json<SaveAvatarBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    save_bot_avatar(&state.db, &id, &body.shape, &body.finish).map_err(err_resp)?;
+    Ok(Json(json!({
+        "ok": true,
+        "bot_id": id,
+        "avatar": { "shape": body.shape, "finish": body.finish }
+    })))
+}
+
+#[derive(Deserialize)]
+struct RewindForkBody {
+    message_id: String,
+}
+
+fn rfc3339_gt(a: &str, b: &str) -> bool {
+    match (
+        chrono::DateTime::parse_from_rfc3339(a),
+        chrono::DateTime::parse_from_rfc3339(b),
+    ) {
+        (Ok(da), Ok(db)) => da > db,
+        _ => a > b,
+    }
+}
+
+fn rfc3339_eq(a: &str, b: &str) -> bool {
+    match (
+        chrono::DateTime::parse_from_rfc3339(a),
+        chrono::DateTime::parse_from_rfc3339(b),
+    ) {
+        (Ok(da), Ok(db)) => da == db,
+        _ => a == b,
+    }
+}
+
+async fn api_rewind_conversation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(conv_id): AxPath<String>,
+    Json(body): Json<RewindForkBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let (target_created_at, target_role, trimmed_ids, snapshot_rows): (
+        String,
+        String,
+        Vec<String>,
+        Vec<(String, Option<String>, String, String)>,
+    ) = {
+        let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+        let (rowid, created_at, role): (i64, String, String) = conn
+            .query_row(
+                "SELECT rowid, created_at, role FROM messages WHERE id = ?1 AND conversation_id = ?2 LIMIT 1",
+                params![body.message_id, conv_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|_| {
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "error": "Target message not found in conversation" })),
+                )
+            })?;
+
+        let mut all_msgs_stmt = conn
+            .prepare("SELECT id, rowid, created_at FROM messages WHERE conversation_id = ?1 ORDER BY created_at ASC, rowid ASC")
+            .map_err(|e| err_resp(e.into()))?;
+        let trimmed_ids: Vec<String> = all_msgs_stmt
+            .query_map(params![conv_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+            })
+            .map_err(|e| err_resp(e.into()))?
+            .filter_map(|x| x.ok())
+            .filter(|(_, r_id, c_at)| {
+                rfc3339_gt(c_at, &created_at) || (rfc3339_eq(c_at, &created_at) && *r_id > rowid)
+            })
+            .map(|(id, _, _)| id)
+            .collect();
+
+        let mut snap_stmt = conn
+            .prepare(
+                "SELECT id, message_id, content_text, created_at FROM artifacts WHERE conversation_id = ?1 AND kind = 'pre_edit_snapshot' ORDER BY created_at ASC, rowid ASC",
+            )
+            .map_err(|e| err_resp(e.into()))?;
+        let snaps: Vec<(String, Option<String>, String, String)> = snap_stmt
+            .query_map(params![conv_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(|e| err_resp(e.into()))?
+            .filter_map(|x| x.ok())
+            .collect();
+        (created_at, role, trimmed_ids, snaps)
+    };
+
+    let trimmed_set: std::collections::HashSet<&str> = trimmed_ids.iter().map(String::as_str).collect();
+    let mut earliest_per_file: std::collections::BTreeMap<(String, String), (bool, String)> =
+        std::collections::BTreeMap::new();
+    let mut consumed_artifact_ids: Vec<String> = Vec::new();
+
+    for (art_id, msg_id_opt, content_json, art_created_at) in &snapshot_rows {
+        let matches_trimmed = msg_id_opt
+            .as_deref()
+            .is_some_and(|mid| trimmed_set.contains(mid));
+        let matches_user_turn =
+            target_role == "user" && msg_id_opt.as_deref() == Some(body.message_id.as_str());
+        let matches_newer_time = rfc3339_gt(art_created_at, &target_created_at);
+        if !(matches_trimmed || matches_user_turn || matches_newer_time) {
+            continue;
+        }
+        consumed_artifact_ids.push(art_id.clone());
+        if let Ok(v) = serde_json::from_str::<Value>(content_json) {
+            let Some(ws_root) = v.get("workspace_root").and_then(|x| x.as_str()) else {
+                continue;
+            };
+            let Some(rel_path) = v.get("relative_path").and_then(|x| x.as_str()) else {
+                continue;
+            };
+            let existed = v.get("existed").and_then(|x| x.as_bool()).unwrap_or(true);
+            let old_content = v.get("content").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            earliest_per_file
+                .entry((ws_root.to_string(), rel_path.to_string()))
+                .or_insert((existed, old_content));
+        }
+    }
+
+    let mut restored_files: Vec<String> = Vec::new();
+    let mut deleted_files: Vec<String> = Vec::new();
+    for ((ws_root, rel_path), (existed, old_content)) in earliest_per_file {
+        let ws = Path::new(&ws_root);
+        let Ok(abs) = resolve_within_workspace(ws, &rel_path) else {
+            continue;
+        };
+        if existed {
+            if let Some(parent) = abs.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(&abs, old_content.as_bytes()).map_err(|e| err_resp(e.into()))?;
+            restored_files.push(rel_path);
+        } else if abs.exists() && abs.is_file() {
+            std::fs::remove_file(&abs).map_err(|e| err_resp(e.into()))?;
+            deleted_files.push(rel_path);
+        }
+    }
+
+    let now = Utc::now().to_rfc3339();
+    let remaining_messages = {
+        let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+        for mid in &trimmed_ids {
+            conn.execute("DELETE FROM messages WHERE id = ?1", params![mid])
+                .map_err(|e| err_resp(e.into()))?;
+        }
+        let mut run_stmt = conn
+            .prepare("SELECT id, started_at FROM runs WHERE conversation_id = ?1")
+            .map_err(|e| err_resp(e.into()))?;
+        let newer_runs: Vec<String> = run_stmt
+            .query_map(params![conv_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| err_resp(e.into()))?
+            .filter_map(|x| x.ok())
+            .filter(|(_, s_at)| rfc3339_gt(s_at, &target_created_at))
+            .map(|(rid, _)| rid)
+            .collect();
+        for rid in newer_runs {
+            let _ = conn.execute("DELETE FROM runs WHERE id = ?1", params![rid]);
+        }
+        for art_id in &consumed_artifact_ids {
+            let _ = conn.execute("DELETE FROM artifacts WHERE id = ?1", params![art_id]);
+        }
+        let mut cp_stmt = conn
+            .prepare("SELECT id, created_at FROM compaction_checkpoints WHERE conversation_id = ?1")
+            .ok();
+        if let Some(ref mut stmt) = cp_stmt {
+            if let Ok(rows) = stmt.query_map(params![conv_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                let cp_ids: Vec<String> = rows
+                    .filter_map(|x| x.ok())
+                    .filter(|(_, c_at)| rfc3339_gt(c_at, &target_created_at))
+                    .map(|(cid, _)| cid)
+                    .collect();
+                for cid in cp_ids {
+                    let _ = conn.execute("DELETE FROM compaction_checkpoints WHERE id = ?1", params![cid]);
+                }
+            }
+        }
+        let _ = conn.execute(
+            "UPDATE conversations SET updated_at = ?2 WHERE id = ?1",
+            params![conv_id, now],
+        );
+        load_conversation_messages_vec(&conn, &conv_id).unwrap_or_default()
+    };
+
+    Ok(Json(json!({
+        "ok": true,
+        "conversation_id": conv_id,
+        "target_message_id": body.message_id,
+        "restored_files": restored_files,
+        "deleted_files": deleted_files,
+        "removed_messages": trimmed_ids.len(),
+        "messages": remaining_messages,
+    })))
+}
+
+async fn api_fork_conversation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(conv_id): AxPath<String>,
+    Json(body): Json<RewindForkBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+    let (target_rowid, target_created_at): (i64, String) = conn
+        .query_row(
+            "SELECT rowid, created_at FROM messages WHERE id = ?1 AND conversation_id = ?2 LIMIT 1",
+            params![body.message_id, conv_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|_| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "Target message not found in conversation" })),
+            )
+        })?;
+
+    let (title, ws_id, bot_id, bot_ver, ws_root, prov_id, model_id): (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = conn
+        .query_row(
+            "SELECT title, workspace_id, bot_id, bot_version, workspace_root, provider_id, model_id FROM conversations WHERE id = ?1 LIMIT 1",
+            params![conv_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+        )
+        .map_err(|e| err_resp(e.into()))?;
+
+    let fork_id = format!("conv_{}", uuid::Uuid::new_v4().simple());
+    let now = Utc::now().to_rfc3339();
+    let base_title: String = title.trim().chars().take(48).collect();
+    let fork_title = if base_title.is_empty() {
+        "Forked Chat".to_string()
+    } else {
+        format!("{base_title} (Fork)")
+    };
+
+    conn.execute(
+        "INSERT INTO conversations(id, title, workspace_id, bot_id, bot_version, workspace_root, provider_id, model_id, created_at, updated_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?9)",
+        params![fork_id, fork_title, ws_id, bot_id, bot_ver, ws_root, prov_id, model_id, now],
+    )
+    .map_err(|e| err_resp(e.into()))?;
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT role, content, reasoning_summary, attachments_json, usage_json, bot_id, bot_name, worker_reports_json, citations_json, created_at
+             FROM messages
+             WHERE conversation_id = ?1 AND (created_at < ?2 OR (created_at = ?2 AND rowid <= ?3))
+             ORDER BY created_at ASC, rowid ASC",
+        )
+        .map_err(|e| err_resp(e.into()))?;
+    let rows: Vec<(
+        String,
+        String,
+        Option<String>,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+    )> = stmt
+        .query_map(params![conv_id, target_created_at, target_rowid], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
+            ))
+        })
+        .map_err(|e| err_resp(e.into()))?
+        .filter_map(|x| x.ok())
+        .collect();
+    drop(stmt);
+
+    let copied_messages = rows.len();
+    for (role, content, reasoning, att_json, usage_json, b_id, b_name, wr_json, cit_json, c_at) in rows {
+        let new_msg_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
+        conn.execute(
+            "INSERT INTO messages(id, conversation_id, role, content, reasoning_summary, attachments_json, usage_json, bot_id, bot_name, worker_reports_json, citations_json, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![
+                new_msg_id,
+                fork_id,
+                role,
+                content,
+                reasoning,
+                att_json,
+                usage_json,
+                b_id,
+                b_name,
+                wr_json,
+                cit_json,
+                c_at
+            ],
+        )
+        .map_err(|e| err_resp(e.into()))?;
+    }
+
+    let summary = query_conversation_summary(&conn, &fork_id).map_err(err_resp)?;
+    let forked_messages = load_conversation_messages_vec(&conn, &fork_id).unwrap_or_default();
+    Ok(Json(json!({
+        "ok": true,
+        "conversation": summary,
+        "copied_messages": copied_messages,
+        "messages": forked_messages,
+    })))
+}
+
+#[derive(Deserialize)]
+struct InlineAiPatchBody {
+    workspace_root: String,
+    path: String,
+    start_line: usize,
+    end_line: usize,
+    instruction: String,
+    current_content: Option<String>,
+    model_id: Option<String>,
+    provider_id: Option<String>,
+}
+
+fn strip_markdown_code_fence(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("```") {
+        let mut lines: Vec<&str> = trimmed.lines().collect();
+        if lines.len() >= 2 && lines.first().is_some_and(|l| l.trim_start().starts_with("```")) {
+            lines.remove(0);
+            if lines.last().is_some_and(|l| l.trim() == "```") {
+                lines.pop();
+            }
+            return lines.join("\n");
+        }
+    }
+    trimmed.to_string()
+}
+
+async fn api_inline_ai_patch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<InlineAiPatchBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let instr = body.instruction.trim();
+    if instr.is_empty() {
+        return Err(err_resp(anyhow::anyhow!("instruction cannot be empty")));
+    }
+    if body.start_line == 0 || body.end_line < body.start_line {
+        return Err(err_resp(anyhow::anyhow!("Invalid line range ({}..{})", body.start_line, body.end_line)));
+    }
+    check_secret_write_payload(instr).map_err(err_resp)?;
+
+    let ws = Path::new(&body.workspace_root);
+    let abs = resolve_within_workspace(ws, &body.path).map_err(err_resp)?;
+    let full_text = if let Some(ref cc) = body.current_content {
+        cc.replace("\r\n", "\n")
+    } else {
+        std::fs::read_to_string(&abs)
+            .map_err(|e| err_resp(e.into()))?
+            .replace("\r\n", "\n")
+    };
+
+    let mut all_lines: Vec<&str> = full_text.lines().collect();
+    if all_lines.is_empty() && body.start_line == 1 {
+        all_lines.push("");
+    }
+    if body.start_line > all_lines.len() || body.end_line > all_lines.len() {
+        return Err(err_resp(anyhow::anyhow!(
+            "Line range {}..{} out of bounds (file has {} lines)",
+            body.start_line,
+            body.end_line,
+            all_lines.len()
+        )));
+    }
+
+    let s_idx = body.start_line - 1;
+    let e_idx = body.end_line;
+    let original_snippet = all_lines[s_idx..e_idx].join("\n");
+    let before_start = s_idx.saturating_sub(30);
+    let after_end = (e_idx + 30).min(all_lines.len());
+    let before_ctx = all_lines[before_start..s_idx].join("\n");
+    let after_ctx = all_lines[e_idx..after_end].join("\n");
+
+    let provider_id = body
+        .provider_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("gemini_studio");
+    let model_id = body
+        .model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("gemini-4-argon");
+
+    let sys = "You are a precision inline code editor (Ctrl+K). Return ONLY the exact replacement code for the target line selection. Do NOT include markdown prose, explanations, line numbers, or surrounding unchanged context.";
+    let user_msg = format!(
+        "File: {}\nTarget lines: {}..{}\nInstruction: {}\n\n--- Context Before ---\n{}\n\n--- Selected Snippet (REPLACE THIS) ---\n{}\n\n--- Context After ---\n{}",
+        body.path, body.start_line, body.end_line, instr, before_ctx, original_snippet, after_ctx
+    );
+    let payload = vec![
+        ChatMessagePayload {
+            role: "system".into(),
+            content: sys.into(),
+            reasoning_content: None,
+            content_parts: None,
+            tool_call_id: None,
+            tool_calls: None,
+        },
+        ChatMessagePayload {
+            role: "user".into(),
+            content: user_msg,
+            reasoning_content: None,
+            content_parts: None,
+            tool_call_id: None,
+            tool_calls: None,
+        },
+    ];
+
+    let comp = chat_completion_stream(&state.db, provider_id, model_id, &payload, &[], 4096, Some(0.15), |_| {})
+        .await
+        .map_err(err_resp)?;
+    let replacement_snippet = strip_markdown_code_fence(&comp.content);
+    check_secret_write_payload(&replacement_snippet).map_err(err_resp)?;
+
+    let (updated_content, diff) = if body.current_content.is_none() {
+        let prop = prepare_line_range_edit(ws, &body.path, body.start_line, body.end_line, &replacement_snippet)
+            .map_err(err_resp)?;
+        (prop.proposed_content, prop.unified_diff)
+    } else {
+        let mut rebuilt: Vec<String> = all_lines[..s_idx].iter().map(|s| (*s).to_string()).collect();
+        rebuilt.extend(replacement_snippet.lines().map(String::from));
+        rebuilt.extend(all_lines[e_idx..].iter().map(|s| (*s).to_string()));
+        let trail = if full_text.ends_with('\n') || rebuilt.is_empty() { "\n" } else { "" };
+        let updated = format!("{}{}", rebuilt.join("\n"), trail);
+        let diff = similar::TextDiff::from_lines(&full_text, &updated)
+            .unified_diff()
+            .context_radius(3)
+            .header(&format!("a/{}", body.path), &format!("b/{}", body.path))
+            .to_string();
+        (updated, diff)
+    };
+
+    Ok(Json(json!({
+        "ok": true,
+        "path": body.path,
+        "start_line": body.start_line,
+        "end_line": body.end_line,
+        "original_snippet": original_snippet,
+        "replacement_snippet": replacement_snippet,
+        "updated_content": updated_content,
+        "diff": diff,
+    })))
+}
+
+#[derive(Deserialize)]
+struct PreviewStartBody {
+    workspace_root: String,
+    command: Option<String>,
+    port: Option<u16>,
+}
+
+#[derive(Deserialize)]
+struct PreviewStopBody {
+    id: Option<String>,
+}
+
+fn guess_static_content_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
+        "mp4" => "video/mp4",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn handle_static_preview_req(
+    root: PathBuf,
+    req_path: String,
+) -> Response {
+    let trimmed = req_path.trim_start_matches('/');
+    let rel = if trimmed.is_empty() { "index.html" } else { trimmed };
+    let candidate = if let Ok(p) = resolve_within_workspace(&root, rel) {
+        if p.is_dir() {
+            p.join("index.html")
+        } else {
+            p
+        }
+    } else {
+        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
+    };
+    let final_path = if candidate.exists() && candidate.is_file() {
+        candidate
+    } else if root.join("index.html").exists() && !rel.contains('.') {
+        root.join("index.html")
+    } else {
+        return (StatusCode::NOT_FOUND, "Not Found").into_response();
+    };
+    match tokio::fs::read(&final_path).await {
+        Ok(bytes) => {
+            let ct = guess_static_content_type(&final_path);
+            ([(header::CONTENT_TYPE, ct)], bytes).into_response()
+        }
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Read Error").into_response(),
+    }
+}
+
+fn allocate_preview_port(preferred: Option<u16>) -> anyhow::Result<u16> {
+    if let Some(p) = preferred {
+        if let Ok(l) = std::net::TcpListener::bind(("127.0.0.1", p)) {
+            return Ok(l.local_addr()?.port());
+        }
+    }
+    let l = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    Ok(l.local_addr()?.port())
+}
+
+fn extract_localhost_url(line: &str) -> Option<String> {
+    let re = regex::Regex::new(r"https?://(?:127\.0\.0\.1|localhost|\[::1\]):\d{2,5}").ok()?;
+    re.find(line).map(|m| {
+        m.as_str()
+            .replace("localhost", "127.0.0.1")
+            .replace("[::1]", "127.0.0.1")
+    })
+}
+
+async fn api_preview_start(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<PreviewStartBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let ws = dunce_canonicalize(Path::new(&body.workspace_root)).map_err(|e| err_resp(e.into()))?;
+    if !ws.is_dir() {
+        return Err(err_resp(anyhow::anyhow!("workspace_root is not a directory")));
+    }
+    let ws_str = ws.to_string_lossy().to_string();
+
+    // Stop any prior preview session for the same workspace before launching
+    {
+        let mut mgr = state.preview.lock().await;
+        let stale_ids: Vec<String> = mgr
+            .sessions
+            .iter()
+            .filter(|(_, s)| s.info.workspace_root == ws_str)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for sid in stale_ids {
+            mgr.sessions.remove(&sid);
+        }
+    }
+
+    let port = allocate_preview_port(body.port).map_err(err_resp)?;
+    let preview_id = format!("prev_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+    let started_at = Utc::now().to_rfc3339();
+    let logs = Arc::new(StdMutex::new(Vec::<String>::new()));
+    let detected_url = Arc::new(StdMutex::new(None::<String>));
+
+    let tasks = detect_workspace_tasks(&ws);
+    let chosen_cmd: Option<String> = match body.command.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some("static") | Some("internal_static") => None,
+        Some(explicit) => Some(explicit.to_string()),
+        None => tasks
+            .iter()
+            .find(|t| t.kind == "preview" && t.executable != "internal_static")
+            .map(|t| format!("{} {}", t.executable, t.args.join(" "))),
+    };
+
+    let mut default_url = format!("http://127.0.0.1:{port}");
+    if let Some(cmd_str) = chosen_cmd {
+        let mut cmd = if cfg!(windows) {
+            let mut c = tokio::process::Command::new("cmd");
+            c.args(["/C", &cmd_str]);
+            c
+        } else {
+            let mut c = tokio::process::Command::new("sh");
+            c.args(["-lc", &cmd_str]);
+            c
+        };
+        cmd.current_dir(&ws)
+            .env("PORT", port.to_string())
+            .env("HOST", "127.0.0.1")
+            .env("BROWSER", "none")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = cmd.spawn().map_err(|e| err_resp(e.into()))?;
+        #[cfg(windows)]
+        let job_guard = child.id().and_then(crate::tools::attach_to_kill_on_close_job);
+
+        if let Some(stdout) = child.stdout.take() {
+            let logs_c = logs.clone();
+            let url_c = detected_url.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncBufReadExt, BufReader};
+                let mut lines = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Some(found) = extract_localhost_url(&line) {
+                        *url_c.lock().unwrap() = Some(found);
+                    }
+                    let mut guard = logs_c.lock().unwrap();
+                    guard.push(line);
+                    if guard.len() > 120 {
+                        let excess = guard.len() - 120;
+                        guard.drain(0..excess);
+                    }
+                }
+            });
+        }
+        if let Some(stderr) = child.stderr.take() {
+            let logs_c = logs.clone();
+            let url_c = detected_url.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncBufReadExt, BufReader};
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Some(found) = extract_localhost_url(&line) {
+                        *url_c.lock().unwrap() = Some(found);
+                    }
+                    let mut guard = logs_c.lock().unwrap();
+                    guard.push(format!("[err] {line}"));
+                    if guard.len() > 120 {
+                        let excess = guard.len() - 120;
+                        guard.drain(0..excess);
+                    }
+                }
+            });
+        }
+
+        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+        if let Ok(Some(status)) = child.try_wait() {
+            let recent = logs.lock().unwrap().join("\n");
+            return Err(err_resp(anyhow::anyhow!(
+                "Preview command `{cmd_str}` exited early ({status}): {recent}"
+            )));
+        }
+        if let Some(found) = detected_url.lock().unwrap().clone() {
+            default_url = found;
+        }
+        let info = PreviewSessionInfo {
+            id: preview_id.clone(),
+            workspace_root: ws_str,
+            command: cmd_str,
+            url: default_url,
+            port,
+            status: "running".into(),
+            logs: logs.lock().unwrap().clone(),
+            started_at,
+        };
+        state.preview.lock().await.sessions.insert(
+            preview_id,
+            ActivePreviewProcess {
+                info: info.clone(),
+                logs,
+                detected_url,
+                child: Some(child),
+                static_shutdown: None,
+                #[cfg(windows)]
+                _job: job_guard,
+            },
+        );
+        return Ok(Json(json!({
+            "ok": true,
+            "active": true,
+            "id": info.id,
+            "url": info.url,
+            "port": info.port,
+            "command": info.command,
+            "logs": info.logs,
+            "preview": info,
+        })));
+    }
+
+    // Built-in pure-Rust static preview server (works with zero Node/npm dependencies)
+    let static_root = tasks
+        .iter()
+        .find(|t| t.kind == "preview" && t.executable == "internal_static")
+        .and_then(|t| t.args.first())
+        .map(|rel| ws.join(rel))
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| ws.clone());
+
+    let root_for_root = static_root.clone();
+    let root_for_path = static_root.clone();
+    let static_app = Router::new()
+        .route(
+            "/",
+            get(move || {
+                let r = root_for_root.clone();
+                async move { handle_static_preview_req(r, String::new()).await }
+            }),
+        )
+        .route(
+            "/*path",
+            get(move |AxPath(p): AxPath<String>| {
+                let r = root_for_path.clone();
+                async move { handle_static_preview_req(r, p).await }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .map_err(|e| err_resp(e.into()))?;
+    let bound_port = listener.local_addr().map_err(|e| err_resp(e.into()))?.port();
+    let (tx, rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, static_app)
+            .with_graceful_shutdown(async move {
+                let _ = rx.await;
+            })
+            .await;
+    });
+
+    let url = format!("http://127.0.0.1:{bound_port}");
+    *logs.lock().unwrap() = vec![format!(
+        "Static preview serving {} on {url}",
+        static_root.to_string_lossy()
+    )];
+    let info = PreviewSessionInfo {
+        id: preview_id.clone(),
+        workspace_root: ws_str,
+        command: format!("static ({})", static_root.to_string_lossy()),
+        url,
+        port: bound_port,
+        status: "running".into(),
+        logs: logs.lock().unwrap().clone(),
+        started_at,
+    };
+    state.preview.lock().await.sessions.insert(
+        preview_id,
+        ActivePreviewProcess {
+            info: info.clone(),
+            logs,
+            detected_url,
+            child: None,
+            static_shutdown: Some(tx),
+            #[cfg(windows)]
+            _job: None,
+        },
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "active": true,
+        "id": info.id,
+        "url": info.url,
+        "port": info.port,
+        "command": info.command,
+        "logs": info.logs,
+        "preview": info,
+    })))
+}
+
+async fn api_preview_stop(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<PreviewStopBody>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let mut mgr = state.preview.lock().await;
+    let id_opt = body.and_then(|Json(b)| b.id);
+    let stopped: Vec<String> = if let Some(id) = id_opt {
+        if mgr.sessions.remove(&id).is_some() {
+            vec![id]
+        } else {
+            vec![]
+        }
+    } else {
+        let ids: Vec<String> = mgr.sessions.keys().cloned().collect();
+        mgr.sessions.clear();
+        ids
+    };
+    let remaining = mgr.sessions.values().next().map(|s| s.info.clone());
+    if let Some(rem) = remaining {
+        Ok(Json(json!({
+            "ok": true,
+            "stopped": stopped,
+            "active": rem.status == "running",
+            "id": rem.id,
+            "url": rem.url,
+            "port": rem.port,
+            "command": rem.command,
+            "logs": rem.logs,
+        })))
+    } else {
+        Ok(Json(json!({
+            "ok": true,
+            "stopped": stopped,
+            "active": false,
+            "id": null,
+            "url": null,
+            "port": null,
+            "command": null,
+            "logs": [],
+        })))
+    }
+}
+
+async fn api_preview_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let mut mgr = state.preview.lock().await;
+    let mut list = Vec::new();
+    for s in mgr.sessions.values_mut() {
+        if let Some(child) = s.child.as_mut() {
+            if let Ok(Some(exit)) = child.try_wait() {
+                s.info.status = format!("stopped ({exit})");
+            }
+        }
+        if let Some(found) = s.detected_url.lock().unwrap().clone() {
+            s.info.url = found;
+        }
+        s.info.logs = s.logs.lock().unwrap().clone();
+        list.push(s.info.clone());
+    }
+    let primary = list
+        .iter()
+        .find(|i| i.status == "running")
+        .or_else(|| list.first())
+        .cloned();
+    if let Some(p) = primary {
+        Ok(Json(json!({
+            "active": p.status == "running",
+            "id": p.id,
+            "url": p.url,
+            "port": p.port,
+            "command": p.command,
+            "logs": p.logs,
+            "sessions": list,
+        })))
+    } else {
+        Ok(Json(json!({
+            "active": false,
+            "id": null,
+            "url": null,
+            "port": null,
+            "command": null,
+            "logs": [],
+            "sessions": list,
+        })))
+    }
+}
+
+#[derive(Deserialize)]
+struct MemoryQuery {
+    workspace_root: Option<String>,
+}
+
+async fn api_list_memory(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<MemoryQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let mut out = Vec::new();
+    let mut seen_keys = std::collections::HashSet::new();
+    let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+
+    if let Some(ws) = q.workspace_root.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let mut scopes = vec![
+            "global".to_string(),
+            normalize_memory_scope(&format!("workspace:{ws}")),
+            format!("workspace:{ws}"),
+        ];
+        if let Ok(can) = dunce_canonicalize(Path::new(ws)) {
+            let can_scope = format!("workspace:{}", can.to_string_lossy());
+            if !scopes.contains(&can_scope) {
+                scopes.push(can_scope);
+            }
+        }
+        for sc in scopes {
+            let sql = if cfg!(windows) {
+                "SELECT COALESCE(id, scope || ':' || key), scope, COALESCE(NULLIF(title, ''), key), key, value, COALESCE(created_at, updated_at), updated_at FROM project_memory WHERE LOWER(scope) = LOWER(?1) ORDER BY updated_at DESC"
+            } else {
+                "SELECT COALESCE(id, scope || ':' || key), scope, COALESCE(NULLIF(title, ''), key), key, value, COALESCE(created_at, updated_at), updated_at FROM project_memory WHERE scope = ?1 ORDER BY updated_at DESC"
+            };
+            let mut stmt = conn.prepare(sql).map_err(|e| err_resp(e.into()))?;
+            let rows = stmt
+                .query_map(params![sc], |r| {
+                    let val: String = r.get(4)?;
+                    Ok(json!({
+                        "id": r.get::<_, String>(0)?,
+                        "scope": r.get::<_, String>(1)?,
+                        "title": r.get::<_, String>(2)?,
+                        "key": r.get::<_, String>(3)?,
+                        "content": val,
+                        "value": val,
+                        "created_at": r.get::<_, String>(5)?,
+                        "updated_at": r.get::<_, String>(6)?,
+                    }))
+                })
+                .map_err(|e| err_resp(e.into()))?;
+            for item in rows.filter_map(|x| x.ok()) {
+                let dedup = format!(
+                    "{}::{}",
+                    item.get("scope").and_then(|v| v.as_str()).unwrap_or(""),
+                    item.get("key").and_then(|v| v.as_str()).unwrap_or("")
+                );
+                if seen_keys.insert(dedup) {
+                    out.push(item);
+                }
+            }
+        }
+    } else {
+        let mut stmt = conn
+            .prepare("SELECT COALESCE(id, scope || ':' || key), scope, COALESCE(NULLIF(title, ''), key), key, value, COALESCE(created_at, updated_at), updated_at FROM project_memory ORDER BY updated_at DESC LIMIT 200")
+            .map_err(|e| err_resp(e.into()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                let val: String = r.get(4)?;
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "scope": r.get::<_, String>(1)?,
+                    "title": r.get::<_, String>(2)?,
+                    "key": r.get::<_, String>(3)?,
+                    "content": val,
+                    "value": val,
+                    "created_at": r.get::<_, String>(5)?,
+                    "updated_at": r.get::<_, String>(6)?,
+                }))
+            })
+            .map_err(|e| err_resp(e.into()))?;
+        for item in rows.filter_map(|x| x.ok()) {
+            out.push(item);
+        }
+    }
+    Ok(Json(json!({ "memories": out })))
+}
+
+#[derive(Deserialize)]
+struct UpsertMemoryBody {
+    scope: Option<String>,
+    workspace_root: Option<String>,
+    title: Option<String>,
+    key: Option<String>,
+    content: Option<String>,
+    value: Option<String>,
+}
+
+async fn api_upsert_memory(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<UpsertMemoryBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let val = body
+        .content
+        .as_deref()
+        .or(body.value.as_deref())
+        .unwrap_or("")
+        .trim();
+    if val.is_empty() {
+        return Err(err_resp(anyhow::anyhow!("Memory content/value cannot be empty")));
+    }
+    let scope = match body.scope.as_deref().map(str::trim) {
+        Some("global") => "global".to_string(),
+        Some(s) if s.starts_with("workspace:") => normalize_memory_scope(s),
+        _ => {
+            if let Some(ws) = body.workspace_root.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                normalize_memory_scope(&format!("workspace:{ws}"))
+            } else {
+                "global".to_string()
+            }
+        }
+    };
+    let title_opt = body
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(explicit_key) = body.key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let title_str = title_opt.unwrap_or(explicit_key);
+        let mem_id = format!("mem_{}", uuid::Uuid::new_v4().simple());
+        let now = Utc::now().to_rfc3339();
+        let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+        conn.execute(
+            "INSERT INTO project_memory(id, scope, key, title, value, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?6)
+             ON CONFLICT(scope, key) DO UPDATE SET title=excluded.title, value=excluded.value, updated_at=excluded.updated_at, id=COALESCE(project_memory.id, excluded.id), created_at=COALESCE(project_memory.created_at, excluded.created_at)",
+            params![mem_id, scope, explicit_key, title_str, val, now],
+        )
+        .map_err(|e| err_resp(e.into()))?;
+        let actual_id: String = conn
+            .query_row(
+                "SELECT id FROM project_memory WHERE scope=?1 AND key=?2 LIMIT 1",
+                params![scope, explicit_key],
+                |r| r.get(0),
+            )
+            .unwrap_or(mem_id);
+        Ok(Json(json!({
+            "ok": true,
+            "memory": {
+                "id": actual_id,
+                "scope": scope,
+                "title": title_str,
+                "key": explicit_key,
+                "content": val,
+                "value": val,
+                "created_at": now,
+                "updated_at": now,
+            }
+        })))
+    } else {
+        let (mem_id, key) = save_learn_rule_with_title(&state.db, &scope, title_opt, val).map_err(err_resp)?;
+        let title_str = title_opt
+            .map(String::from)
+            .unwrap_or_else(|| val.lines().next().unwrap_or(val).chars().take(52).collect());
+        let now = Utc::now().to_rfc3339();
+        Ok(Json(json!({
+            "ok": true,
+            "memory": {
+                "id": mem_id,
+                "scope": scope,
+                "title": title_str,
+                "key": key,
+                "content": val,
+                "value": val,
+                "created_at": now,
+                "updated_at": now,
+            }
+        })))
+    }
+}
+
+async fn api_delete_memory(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+    let deleted = conn
+        .execute("DELETE FROM project_memory WHERE id = ?1", params![id])
+        .map_err(|e| err_resp(e.into()))?;
+    Ok(Json(json!({ "ok": true, "deleted": deleted })))
+}
+
+#[derive(Deserialize)]
+struct ExportHtmlBody {
+    conversation_id: Option<String>,
+    workspace_root: Option<String>,
+    save_to_workspace: Option<bool>,
+    title: Option<String>,
+    html_content: Option<String>,
+    filename: Option<String>,
+}
+
+fn html_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn sanitize_export_html_filename(raw: Option<&str>, fallback: &str) -> String {
+    let base = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| Path::new(s).file_name().and_then(|n| n.to_str()))
+        .unwrap_or(fallback);
+    let mut cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    cleaned = cleaned.trim_matches('.').to_string();
+    if cleaned.is_empty() {
+        cleaned = fallback.to_string();
+    }
+    if !cleaned.to_ascii_lowercase().ends_with(".html") {
+        cleaned.push_str(".html");
+    }
+    cleaned
+}
+
+async fn api_export_conversation_html(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ExportHtmlBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+
+    if let Some(raw_html) = body.html_content.as_deref().filter(|s| !s.trim().is_empty()) {
+        let title_str = body
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Gemini Bots Studio Export")
+            .to_string();
+        let safe_name = sanitize_export_html_filename(body.filename.as_deref(), "gemini-bots-export.html");
+        let saved_path_buf = if let Some(ws) = body.workspace_root.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            resolve_within_workspace(Path::new(ws), &safe_name).map_err(err_resp)?
+        } else {
+            let export_dir = state
+                .db
+                .path
+                .parent()
+                .unwrap_or(&state.runtime_dir)
+                .join("exports");
+            std::fs::create_dir_all(&export_dir).map_err(|e| err_resp(e.into()))?;
+            export_dir.join(&safe_name)
+        };
+        std::fs::write(&saved_path_buf, raw_html.as_bytes()).map_err(|e| err_resp(e.into()))?;
+        let saved_str = saved_path_buf.to_string_lossy().to_string();
+        return Ok(Json(json!({
+            "ok": true,
+            "title": title_str,
+            "filename": safe_name,
+            "path": saved_str,
+            "saved_path": saved_str,
+            "html": raw_html,
+        })));
+    }
+
+    let conv_id = body
+        .conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| err_resp(anyhow::anyhow!("conversation_id or html_content is required")))?
+        .to_string();
+
+    let (title, created_at, ws_opt, messages) = {
+        let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+        let (t, c_at, ws): (String, String, Option<String>) = conn
+            .query_row(
+                "SELECT title, created_at, workspace_root FROM conversations WHERE id = ?1 LIMIT 1",
+                params![conv_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|_| {
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "error": "Conversation not found" })),
+                )
+            })?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT role, content, reasoning_summary, bot_name, created_at FROM messages WHERE conversation_id = ?1 ORDER BY created_at ASC, rowid ASC",
+            )
+            .map_err(|e| err_resp(e.into()))?;
+        let msgs: Vec<(String, String, Option<String>, Option<String>, String)> = stmt
+            .query_map(params![conv_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .map_err(|e| err_resp(e.into()))?
+            .filter_map(|x| x.ok())
+            .collect();
+        (t, c_at, ws, msgs)
+    };
+
+    let mut cards = String::new();
+    for (role, content, reasoning, bot_name, m_at) in messages {
+        let role_label = if role == "user" {
+            "Operator".to_string()
+        } else {
+            bot_name.unwrap_or_else(|| "Gemini".to_string())
+        };
+        let role_cls = if role == "user" { "msg-user" } else { "msg-assistant" };
+        let reason_block = reasoning
+            .as_deref()
+            .filter(|r| !r.trim().is_empty())
+            .map(|r| {
+                format!(
+                    "<details class=\"reasoning\"><summary>Reasoning Trace</summary><pre>{}</pre></details>",
+                    html_escape(r)
+                )
+            })
+            .unwrap_or_default();
+        cards.push_str(&format!(
+            "<article class=\"msg {role_cls}\"><header><span class=\"badge\">{}</span><time>{}</time></header>{reason_block}<pre class=\"body\">{}</pre></article>\n",
+            html_escape(&role_label),
+            html_escape(&m_at),
+            html_escape(&content)
+        ));
+    }
+
+    let safe_title = html_escape(&title);
+    let safe_ws = html_escape(ws_opt.as_deref().unwrap_or("No workspace attached"));
+    let html = format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>{safe_title} — Gemini Bots Studio Session</title>
+<style>
+  :root {{ color-scheme: dark; }}
+  body {{ margin: 0; font-family: Inter, Segoe UI, system-ui, sans-serif; background: #090A0F; color: #E6EDF3; line-height: 1.55; }}
+  .wrap {{ max-width: 920px; margin: 0 auto; padding: 32px 20px 64px; }}
+  .hero {{ border: 1px solid rgba(255,255,255,0.09); background: #0E1117; border-radius: 14px; padding: 20px 24px; margin-bottom: 24px; }}
+  .hero h1 {{ margin: 0 0 8px; font-size: 20px; }}
+  .meta {{ font-size: 12px; color: #8B949E; display: flex; flex-wrap: wrap; gap: 16px; }}
+  .print-btn {{ float: right; background: #1D4ED8; color: #fff; border: 0; border-radius: 8px; padding: 8px 14px; cursor: pointer; font-size: 12px; }}
+  .msg {{ border: 1px solid rgba(255,255,255,0.08); background: #0E1117; border-radius: 12px; padding: 16px 18px; margin-bottom: 14px; }}
+  .msg-user {{ border-left: 3px solid #3B82F6; }}
+  .msg-assistant {{ border-left: 3px solid #10B981; }}
+  .msg header {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; font-size: 12px; }}
+  .badge {{ font-weight: 600; color: #F0F6FC; }}
+  time {{ color: #8B949E; }}
+  pre.body {{ margin: 0; white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, Consolas, monospace; font-size: 13px; }}
+  details.reasoning {{ margin-bottom: 10px; background: rgba(255,255,255,0.03); border-radius: 8px; padding: 8px 12px; font-size: 12px; color: #9CA3AF; }}
+  details.reasoning pre {{ white-space: pre-wrap; margin: 8px 0 0; }}
+  @media print {{ .print-btn {{ display: none; }} body {{ background: #fff; color: #111; }} .hero, .msg {{ background: #fff; border-color: #ddd; }} }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hero">
+    <button class="print-btn" onclick="window.print()">Print / Save PDF</button>
+    <h1>{safe_title}</h1>
+    <div class="meta"><span>Gemini Bots Studio Export</span><span>Workspace: {safe_ws}</span><span>Created: {}</span></div>
+  </div>
+  {cards}
+</div>
+</body>
+</html>"#,
+        html_escape(&created_at)
+    );
+
+    let short_id: String = conv_id.chars().take(12).collect();
+    let filename = sanitize_export_html_filename(body.filename.as_deref(), &format!("gemini-bots-export-{short_id}.html"));
+    let mut saved_path: Option<String> = None;
+    if body.save_to_workspace.unwrap_or(false) {
+        if let Some(ws) = body.workspace_root.as_deref().or(ws_opt.as_deref()) {
+            if let Ok(abs) = resolve_within_workspace(Path::new(ws), &filename) {
+                std::fs::write(&abs, html.as_bytes()).map_err(|e| err_resp(e.into()))?;
+                saved_path = Some(abs.to_string_lossy().to_string());
+            }
+        }
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "title": title,
+        "filename": filename,
+        "path": saved_path,
+        "saved_path": saved_path,
+        "html": html,
+    })))
+}
+
+fn parse_semver_tuple(raw: &str) -> (u64, u64, u64) {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches('v')
+        .split(['-', '+'])
+        .next()
+        .unwrap_or("0.0.0");
+    let mut parts = cleaned.split('.').map(|p| p.parse::<u64>().unwrap_or(0));
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+async fn api_check_updates(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let endpoint = std::env::var("GEMINI_BOTS_UPDATES_URL")
+        .unwrap_or_else(|_| "https://api.github.com/repos/qosimovaumida345-ux/GeminiBots/releases/latest".to_string());
+
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(6))
+        .user_agent(format!("GeminiBotsRuntime/{current}"))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return Ok(Json(json!({
+                "ok": true,
+                "current_version": current,
+                "latest_version": current,
+                "has_update": false,
+                "download_url": Value::Null,
+                "release_url": Value::Null,
+                "notes": Value::Null,
+                "error": e.to_string(),
+            })));
+        }
+    };
+
+    match client.get(&endpoint).send().await {
+        Ok(resp) if resp.status().is_success() => {
+            let v: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+            let tag = v
+                .get("tag_name")
+                .and_then(|x| x.as_str())
+                .unwrap_or(&current)
+                .trim_start_matches('v')
+                .to_string();
+            let has_update = parse_semver_tuple(&tag) > parse_semver_tuple(&current);
+            let release_url = v.get("html_url").cloned().unwrap_or(Value::Null);
+            let notes = v.get("body").cloned().unwrap_or(Value::Null);
+            let download_url = v
+                .get("assets")
+                .and_then(|a| a.as_array())
+                .and_then(|arr| {
+                    arr.iter().find_map(|item| {
+                        let name = item.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                        let lower = name.to_ascii_lowercase();
+                        if lower.ends_with(".exe") || lower.ends_with(".msi") {
+                            item.get("browser_download_url").cloned()
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .unwrap_or_else(|| release_url.clone());
+
+            Ok(Json(json!({
+                "ok": true,
+                "current_version": current,
+                "latest_version": tag,
+                "has_update": has_update,
+                "download_url": download_url,
+                "release_url": release_url,
+                "notes": notes,
+            })))
+        }
+        Ok(resp) => Ok(Json(json!({
+            "ok": true,
+            "current_version": current,
+            "latest_version": current,
+            "has_update": false,
+            "download_url": Value::Null,
+            "release_url": Value::Null,
+            "notes": Value::Null,
+            "error": format!("Release check returned HTTP {}", resp.status().as_u16()),
+        }))),
+        Err(e) => Ok(Json(json!({
+            "ok": true,
+            "current_version": current,
+            "latest_version": current,
+            "has_update": false,
+            "download_url": Value::Null,
+            "release_url": Value::Null,
+            "notes": Value::Null,
+            "error": e.to_string(),
+        }))),
+    }
+}
+
+async fn api_computer_windows(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let windows = get_visible_windows();
+    Ok(Json(json!({ "windows": windows })))
+}
+
+#[derive(Deserialize)]
+struct AppsQuery {
+    q: Option<String>,
+}
+
+async fn api_computer_apps(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<AppsQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let apps = discover_installed_apps(q.q.as_deref());
+    Ok(Json(json!({ "apps": apps })))
+}
+
+#[derive(Deserialize)]
+struct CaptureBody {
+    hwnd: Option<Value>,
+    title: Option<String>,
+    analyze: Option<bool>,
+    prompt: Option<String>,
+}
+
+fn parse_opt_hwnd_val(val: &Option<Value>) -> Option<isize> {
+    match val {
+        Some(Value::Number(n)) => n.as_i64().map(|x| x as isize),
+        Some(Value::String(s)) => s.trim().parse::<isize>().ok(),
+        _ => None,
+    }
+}
+
+async fn api_computer_capture(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<CaptureBody>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let body = body.map(|Json(b)| b).unwrap_or(CaptureBody {
+        hwnd: None,
+        title: None,
+        analyze: None,
+        prompt: None,
+    });
+    let target_hwnd = if let Some(h) = parse_opt_hwnd_val(&body.hwnd) {
+        Some(h)
+    } else if let Some(ref title_q) = body.title {
+        let lower = title_q.trim().to_ascii_lowercase();
+        get_visible_windows()
+            .into_iter()
+            .find(|w| w.title.to_ascii_lowercase().contains(&lower))
+            .map(|w| w.hwnd)
+    } else {
+        None
+    };
+
+    let capture = capture_desktop_screen(target_hwnd, None).map_err(err_resp)?;
+    let analysis = if body.analyze.unwrap_or(false) {
+        let prompt = body
+            .prompt
+            .as_deref()
+            .unwrap_or("Describe what is shown on this screen/window concisely.");
+        explain_images_with_vision_model(
+            &state.db,
+            &[("screen_capture.png".to_string(), capture.data_url.clone())],
+            prompt,
+        )
+        .await
+        .ok()
+    } else {
+        None
+    };
+    Ok(Json(json!({
+        "ok": true,
+        "data_url": capture.data_url,
+        "title": capture.window_title,
+        "width": capture.width,
+        "height": capture.height,
+        "capture": capture,
+        "analysis": analysis,
+    })))
+}
+
+#[derive(Deserialize, Default)]
+struct ClipboardReadBody {
+    redact: Option<bool>,
+}
+
+async fn api_clipboard_read(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<ClipboardReadBody>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let redact = body.and_then(|Json(b)| b.redact).unwrap_or(true);
+    let known_secrets: Vec<String> = if redact {
+        let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = conn.prepare("SELECT encrypted_value FROM secrets") {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                for enc in rows.filter_map(|x| x.ok()) {
+                    if let Ok(plain) = DpapiSecretStore::unprotect(&enc) {
+                        if plain.trim().len() >= 6 {
+                            out.push(plain);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    } else {
+        Vec::new()
+    };
+    let text = read_windows_clipboard_text(&known_secrets, redact).map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "text": text })))
+}
+
+fn select_scheduler_provider_and_model(db: &Database) -> anyhow::Result<(String, String)> {
+    let auth_ok = has_cloud_or_google_auth(db)
+        || load_provider_key(db, "gemini_studio").ok().flatten().is_some();
+    if auth_ok {
+        return Ok(("gemini_studio".to_string(), "gemini-4-argon".to_string()));
+    }
+    let providers = list_providers(db)?;
+    for p in providers {
+        if p.has_key || !p.requires_key {
+            let model = p.default_model.unwrap_or_else(|| "gpt-4o-mini".to_string());
+            return Ok((p.id, model));
+        }
+    }
+    Err(anyhow::anyhow!("No authenticated AI provider configured for Nightshift"))
+}
+
+pub async fn run_due_schedules_once(state: &AppState) -> usize {
+    let due = match claim_due_local_schedules(&state.db, Utc::now()) {
+        Ok(list) => list,
+        Err(e) => {
+            tracing::warn!("Nightshift claim_due_local_schedules failed: {e}");
+            return 0;
+        }
+    };
+    let mut processed = 0usize;
+    for item in due {
+        processed += 1;
+        let (provider_id, model_id) = match select_scheduler_provider_and_model(&state.db) {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = finish_schedule_run(&state.db, &item.id, &item.schedule_run_id, "failed", &e.to_string());
+                continue;
+            }
+        };
+        let conv_id = format!("conv_sched_{}", item.id);
+        let nonce = state.scope_nonce.lock().unwrap().clone();
+        let req = StartRunRequest {
+            conversation_id: conv_id,
+            workspace_root: item.workspace_root.clone(),
+            bot_id: item.bot_id.clone(),
+            execution_mode: ExecutionMode::Execute,
+            permission_profile: PermissionProfile::AutoApprove,
+            provider_id,
+            model_id,
+            user_prompt: format!("/nightshift {}", item.prompt),
+            max_cost_usd: None,
+            max_steps: Some(24),
+            scope_nonce: nonce,
+            explicit_external_grant: None,
+            attachments: Vec::new(),
+            temperature: Some(0.2),
+            max_tokens: None,
+            goal_mode: false,
+            boost_mode: false,
+            teamwork_mode: false,
+            swarm_mode: false,
+            browser_mode: false,
+            computer_mode: false,
+            council_mode: false,
+            nightshift_mode: true,
+            existing_user_msg_id: None,
+        };
+        match state.runs.run_prompt(req).await {
+            Ok(val) => {
+                let summary = val
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Completed")
+                    .chars()
+                    .take(240)
+                    .collect::<String>();
+                let _ = finish_schedule_run(&state.db, &item.id, &item.schedule_run_id, "completed", &summary);
+            }
+            Err(e) => {
+                let _ = finish_schedule_run(&state.db, &item.id, &item.schedule_run_id, "failed", &e.to_string());
+            }
+        }
+    }
+    processed
+}
+
+pub fn spawn_background_scheduler(state: AppState) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(20));
+            loop {
+                interval.tick().await;
+                let _ = run_due_schedules_once(&state).await;
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use tempfile::tempdir;
+    use tower::ServiceExt;
+
+    fn test_app_state(dir: &Path) -> AppState {
+        let db = Arc::new(Database::open_with_migrations(&dir.join("studio.db")).unwrap());
+        let skills_dir = dir.join("skills");
+        std::fs::create_dir_all(&skills_dir).unwrap();
+        let runs = Arc::new(RunManager::with_dirs(db.clone(), dir.to_path_buf(), skills_dir.clone()));
+        AppState {
+            db,
+            runs,
+            google_auth: Arc::new(GoogleAuthManager::new()),
+            auth_token: None,
+            runtime_dir: dir.to_path_buf(),
+            global_skills_dir: skills_dir,
+            scope_nonce: Arc::new(std::sync::Mutex::new("test_nonce".into())),
+            preview: Arc::new(tokio::sync::Mutex::new(PreviewManager::default())),
+        }
+    }
+
+    async fn json_req(app: &Router, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let req_builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json");
+        let req = match body {
+            Some(v) => req_builder.body(Body::from(v.to_string())).unwrap(),
+            None => req_builder.body(Body::empty()).unwrap(),
+        };
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let json_val = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+        (status, json_val)
+    }
+
+    #[tokio::test]
+    async fn healthz_reports_0_9_0_and_squad_memory_export_compact_work() {
+        let dir = tempdir().unwrap();
+        let state = test_app_state(dir.path());
+        let app = build_router(state.clone());
+
+        let (st, hz) = json_req(&app, "GET", "/healthz", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(hz["version"], env!("CARGO_PKG_VERSION"));
+
+        // Squad creation
+        let (st_sq, sq) = json_req(&app, "POST", "/api/bots/squad", Some(json!({ "preset": "web_studio" }))).await;
+        assert_eq!(st_sq, StatusCode::OK);
+        assert_eq!(sq["bots"].as_array().unwrap().len(), 3);
+
+        // /api/memory CRUD + /learn via /api/runs offline
+        let (st_m1, m1) = json_req(
+            &app,
+            "POST",
+            "/api/memory",
+            Some(json!({ "scope": "global", "value": "Always validate inputs before saving" })),
+        )
+        .await;
+        assert_eq!(st_m1, StatusCode::OK);
+        let mem_id = m1["memory"]["id"].as_str().unwrap().to_string();
+
+        let (st_learn, learn_res) = json_req(
+            &app,
+            "POST",
+            "/api/runs",
+            Some(json!({
+                "conversation_id": "conv_learn_test",
+                "bot_id": "bot_koordinator",
+                "execution_mode": "execute",
+                "permission_profile": "auto_approve",
+                "provider_id": "gemini_studio",
+                "model_id": "gemini-4-argon",
+                "user_prompt": "/learn global: Prefer Rust unit tests for backend handlers"
+            })),
+        )
+        .await;
+        assert_eq!(st_learn, StatusCode::OK);
+        assert_eq!(learn_res["status"], "completed");
+
+        let (st_list, list_res) = json_req(&app, "GET", "/api/memory", None).await;
+        assert_eq!(st_list, StatusCode::OK);
+        assert!(list_res["memories"].as_array().unwrap().len() >= 2);
+
+        let (st_del, _) = json_req(&app, "DELETE", &format!("/api/memory/{mem_id}"), None).await;
+        assert_eq!(st_del, StatusCode::OK);
+
+        // Save 3D avatar & verify /api/pet/status returns it, plus windows/apps endpoints
+        let (st_av, av) = json_req(
+            &app,
+            "PUT",
+            "/api/bots/bot_koordinator/avatar",
+            Some(json!({ "shape": "owl", "finish": "cobalt_glass" })),
+        )
+        .await;
+        assert_eq!(st_av, StatusCode::OK);
+        assert_eq!(av["avatar"]["shape"], "owl");
+        let (st_pet, pet) = json_req(&app, "GET", "/api/pet/status", None).await;
+        assert_eq!(st_pet, StatusCode::OK);
+        assert_eq!(pet["avatar"]["finish"], "cobalt_glass");
+
+        let (st_win, win_res) = json_req(&app, "GET", "/api/computer/windows", None).await;
+        assert_eq!(st_win, StatusCode::OK);
+        assert!(win_res["windows"].is_array());
+
+        let (st_apps, apps_res) = json_req(&app, "GET", "/api/computer/apps?q=edge", None).await;
+        assert_eq!(st_apps, StatusCode::OK);
+        assert!(apps_res["apps"].is_array());
+
+        // Compact conversation without supplying turns explicitly + HTML export
+        let (st_cmp, cmp) = json_req(
+            &app,
+            "POST",
+            "/api/context/compact",
+            Some(json!({ "conversation_id": "conv_learn_test" })),
+        )
+        .await;
+        assert_eq!(st_cmp, StatusCode::OK);
+        assert!(cmp["compaction"]["checkpoint"]["goal"].is_string());
+        assert!(!cmp["compaction"]["checkpoint"]["goal"].as_str().unwrap().is_empty());
+
+        let (st_exp, exp) = json_req(
+            &app,
+            "POST",
+            "/api/exports/html",
+            Some(json!({ "conversation_id": "conv_learn_test" })),
+        )
+        .await;
+        assert_eq!(st_exp, StatusCode::OK);
+        let html = exp["html"].as_str().unwrap();
+        assert!(html.contains("<!doctype html>"));
+        assert!(html.contains("Prefer Rust unit tests"));
+    }
+
+    #[tokio::test]
+    async fn time_machine_rewind_and_fork_restore_files_and_branch_messages() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("main.ts"), "export const v = 1;\n").unwrap();
+
+        let state = test_app_state(dir.path());
+        let app = build_router(state.clone());
+
+        {
+            let conn = state.db.conn.lock().unwrap();
+            let t1 = "2026-11-30T00:00:01Z";
+            let t2 = "2026-11-30T00:00:02Z";
+            let t3 = "2026-11-30T00:00:03Z";
+            let t4 = "2026-11-30T00:00:04Z";
+            conn.execute(
+                "INSERT INTO conversations(id,title,workspace_root,created_at,updated_at) VALUES ('c_tm','TM Test',?1,?2,?2)",
+                params![ws.to_string_lossy().to_string(), t1],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO messages(id,conversation_id,role,content,created_at) VALUES ('m1','c_tm','user','init',?1)", params![t1]).unwrap();
+            conn.execute("INSERT INTO messages(id,conversation_id,role,content,created_at) VALUES ('m2','c_tm','assistant','kept v1',?1)", params![t2]).unwrap();
+            conn.execute("INSERT INTO messages(id,conversation_id,role,content,created_at) VALUES ('m3','c_tm','user','break v2',?1)", params![t3]).unwrap();
+            conn.execute("INSERT INTO messages(id,conversation_id,role,content,created_at) VALUES ('m4','c_tm','assistant','wrote v2',?1)", params![t4]).unwrap();
+        }
+
+        // Write via workspace API tagged to m3 so pre_edit_snapshot captures v1 -> v2 AND new.ts creation
+        let (st_w1, _) = json_req(
+            &app,
+            "POST",
+            "/api/workspaces/file/write",
+            Some(json!({
+                "workspace_root": ws.to_string_lossy().to_string(),
+                "path": "main.ts",
+                "content": "export const v = 2;\n",
+                "conversation_id": "c_tm",
+                "message_id": "m3"
+            })),
+        )
+        .await;
+        assert_eq!(st_w1, StatusCode::OK);
+
+        let (st_w2, _) = json_req(
+            &app,
+            "POST",
+            "/api/workspaces/file/write",
+            Some(json!({
+                "workspace_root": ws.to_string_lossy().to_string(),
+                "path": "added.ts",
+                "content": "export const extra = true;\n",
+                "conversation_id": "c_tm",
+                "message_id": "m3"
+            })),
+        )
+        .await;
+        assert_eq!(st_w2, StatusCode::OK);
+        assert!(ws.join("added.ts").exists());
+
+        // Fork at m2 first
+        let (st_fk, fk) = json_req(
+            &app,
+            "POST",
+            "/api/conversations/c_tm/fork",
+            Some(json!({ "message_id": "m2" })),
+        )
+        .await;
+        assert_eq!(st_fk, StatusCode::OK);
+        assert_eq!(fk["copied_messages"], 2);
+        let fork_id = fk["conversation"]["id"].as_str().unwrap().to_string();
+        assert_ne!(fork_id, "c_tm");
+
+        // Rewind original conversation back to m2
+        let (st_rw, rw) = json_req(
+            &app,
+            "POST",
+            "/api/conversations/c_tm/rewind",
+            Some(json!({ "message_id": "m2" })),
+        )
+        .await;
+        assert_eq!(st_rw, StatusCode::OK);
+        assert_eq!(rw["removed_messages"], 2);
+        assert_eq!(std::fs::read_to_string(ws.join("main.ts")).unwrap(), "export const v = 1;\n");
+        assert!(!ws.join("added.ts").exists());
+    }
+
+    #[tokio::test]
+    async fn static_preview_server_starts_serves_html_and_stops() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("web_ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("index.html"), "<h1>Live Preview OK</h1>").unwrap();
+
+        let state = test_app_state(dir.path());
+        let app = build_router(state.clone());
+
+        let (st, started) = json_req(
+            &app,
+            "POST",
+            "/api/preview/start",
+            Some(json!({ "workspace_root": ws.to_string_lossy().to_string() })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let url = started["preview"]["url"].as_str().unwrap().to_string();
+        let body = reqwest::get(&url).await.unwrap().text().await.unwrap();
+        assert!(body.contains("Live Preview OK"));
+
+        let (st_stat, stat) = json_req(&app, "GET", "/api/preview/status", None).await;
+        assert_eq!(st_stat, StatusCode::OK);
+        assert_eq!(stat["sessions"].as_array().unwrap().len(), 1);
+
+        let (st_stop, _) = json_req(&app, "POST", "/api/preview/stop", Some(json!({}))).await;
+        assert_eq!(st_stop, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn updates_check_and_scheduler_due_runner_handle_gracefully() {
+        let dir = tempdir().unwrap();
+        let state = test_app_state(dir.path());
+        let app = build_router(state.clone());
+
+        let (st_up, up) = json_req(&app, "GET", "/api/updates/check", None).await;
+        assert_eq!(st_up, StatusCode::OK);
+        assert_eq!(up["current_version"], env!("CARGO_PKG_VERSION"));
+
+        // Verify due schedule claims & finishes gracefully even when offline
+        let past = (Utc::now() - chrono::Duration::minutes(2)).to_rfc3339();
+        {
+            let conn = state.db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO schedules(id,name,scope,workspace_root,bot_id,prompt,cron_expr,one_shot_at,timezone,misfire_policy,status,next_run_utc,created_at)
+                 VALUES ('sched_1','Nightshift Check','local',NULL,'bot_koordinator','check status',NULL,?1,'UTC','run_once','active',?1,?1)",
+                params![past],
+            )
+            .unwrap();
+        }
+        let processed = run_due_schedules_once(&state).await;
+        assert_eq!(processed, 1);
+    }
+
+    #[tokio::test]
+    async fn v090_frontend_contract_fields_and_hydration_work_end_to_end() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("web_contract_ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("index.html"), "<h1>Contract OK</h1>").unwrap();
+        std::fs::write(ws.join("empty.ts"), "").unwrap();
+
+        let state = test_app_state(dir.path());
+        let app = build_router(state.clone());
+
+        // 1. Squad preset_id contract returns BotProfile[] in `bots`, plus `items` & `created_count`
+        let (st_sq, sq) = json_req(
+            &app,
+            "POST",
+            "/api/bots/squad",
+            Some(json!({ "preset_id": "research_council" })),
+        )
+        .await;
+        assert_eq!(st_sq, StatusCode::OK);
+        assert_eq!(sq["created_count"], 3);
+        let bots = sq["bots"].as_array().unwrap();
+        assert_eq!(bots.len(), 3);
+        assert!(bots[0]["id"].is_string() && bots[0]["name"].is_string() && bots[0]["slug"].is_string());
+        assert_eq!(sq["items"].as_array().unwrap().len(), 3);
+
+        // 2. Memory { scope, title, content } roundtrip
+        let (st_mem, mem_res) = json_req(
+            &app,
+            "POST",
+            "/api/memory",
+            Some(json!({
+                "scope": "global",
+                "title": "Code Discipline",
+                "content": "Never ignore failing Rust unit tests"
+            })),
+        )
+        .await;
+        assert_eq!(st_mem, StatusCode::OK);
+        assert_eq!(mem_res["memory"]["title"], "Code Discipline");
+        assert_eq!(mem_res["memory"]["content"], "Never ignore failing Rust unit tests");
+        let (st_mlist, mlist) = json_req(&app, "GET", "/api/memory", None).await;
+        assert_eq!(st_mlist, StatusCode::OK);
+        assert!(mlist["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["title"] == "Code Discipline" && m["content"] == "Never ignore failing Rust unit tests"));
+
+        // 3. Direct HTML export { title, html_content, filename } without conversation_id + path sanitization
+        let (st_exp, exp_res) = json_req(
+            &app,
+            "POST",
+            "/api/exports/html",
+            Some(json!({
+                "title": "Session Snapshot",
+                "html_content": "<!doctype html><h1>Snapshot</h1>",
+                "filename": "../../evil/my-export.html"
+            })),
+        )
+        .await;
+        assert_eq!(st_exp, StatusCode::OK);
+        assert_eq!(exp_res["filename"], "my-export.html");
+        let saved_p = exp_res["saved_path"].as_str().unwrap();
+        assert_eq!(exp_res["path"], saved_p);
+        assert!(Path::new(saved_p).exists());
+        assert!(std::fs::read_to_string(saved_p).unwrap().contains("Snapshot"));
+
+        // 4. Preview start/status/stop top-level PreviewStatus fields + empty stop body
+        let (st_ps, ps) = json_req(
+            &app,
+            "POST",
+            "/api/preview/start",
+            Some(json!({ "workspace_root": ws.to_string_lossy().to_string() })),
+        )
+        .await;
+        assert_eq!(st_ps, StatusCode::OK);
+        assert_eq!(ps["active"], true);
+        assert!(ps["url"].as_str().unwrap().starts_with("http://127.0.0.1:"));
+        assert!(ps["id"].is_string());
+
+        let (st_stat, pstat) = json_req(&app, "GET", "/api/preview/status", None).await;
+        assert_eq!(st_stat, StatusCode::OK);
+        assert_eq!(pstat["active"], true);
+        assert_eq!(pstat["url"], ps["url"]);
+
+        let req_empty_stop = Request::builder()
+            .method("POST")
+            .uri("/api/preview/stop")
+            .body(Body::empty())
+            .unwrap();
+        let resp_stop = app.clone().oneshot(req_empty_stop).await.unwrap();
+        assert_eq!(resp_stop.status(), StatusCode::OK);
+        let stop_bytes = resp_stop.into_body().collect().await.unwrap().to_bytes();
+        let stop_json: Value = serde_json::from_slice(&stop_bytes).unwrap();
+        assert_eq!(stop_json["active"], false);
+
+        // 5. Pending approval hydration in get_run & list_conversation_runs
+        {
+            let conn = state.db.conn.lock().unwrap();
+            let now = Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO conversations(id,title,created_at,updated_at) VALUES ('c_appr','Appr',?1,?1)",
+                params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO runs(id,conversation_id,workspace_root,bot_id,bot_version,execution_mode,permission_profile,provider_id,model_id,goal,success_criteria,max_steps,status,started_at)
+                 VALUES ('run_appr_1','c_appr',NULL,'bot_koordinator',1,'execute','ask_every_time','gemini_studio','gemini-4-argon','test','ok',5,'waiting_approval',?1)",
+                params![now],
+            )
+            .unwrap();
+            let appr_payload = json!({
+                "id": "appr_1",
+                "run_id": "run_appr_1",
+                "tool_call_id": "tc_appr_1",
+                "bot_name": "Gemini",
+                "goal": "Write file",
+                "workspace_root": ws.to_string_lossy().to_string(),
+                "tool_name": "write_file_full",
+                "files": ["index.html"],
+                "approval_hash": "hash123",
+                "stale": false,
+                "status": "pending"
+            });
+            conn.execute(
+                "INSERT INTO approvals(id,run_id,tool_call_id,approval_hash,payload_json,decision,scope_nonce)
+                 VALUES ('appr_1','run_appr_1','tc_appr_1','hash123',?1,'pending','test_nonce')",
+                params![appr_payload.to_string()],
+            )
+            .unwrap();
+        }
+        let (st_run, run_res) = json_req(&app, "GET", "/api/runs/run_appr_1", None).await;
+        assert_eq!(st_run, StatusCode::OK);
+        assert_eq!(run_res["pending_approval"]["id"], "appr_1");
+        assert_eq!(run_res["run"]["pending_approval"]["id"], "appr_1");
+
+        let (st_cruns, cruns) = json_req(&app, "GET", "/api/conversations/c_appr/runs", None).await;
+        assert_eq!(st_cruns, StatusCode::OK);
+        assert_eq!(cruns["runs"][0]["pending_approval"]["id"], "appr_1");
+
+        // 6. Capture desktop endpoint returns top-level data_url & title cleanly and accepts string hwnd
+        #[cfg(windows)]
+        {
+            let (st_cap, cap) = json_req(
+                &app,
+                "POST",
+                "/api/computer/capture",
+                Some(json!({ "hwnd": "0" })),
+            )
+            .await;
+            assert_eq!(st_cap, StatusCode::OK);
+            assert!(cap["data_url"].as_str().unwrap().starts_with("data:image/png;base64,"));
+            assert!(cap["title"].is_string());
+
+            let (st_clip, clip) = json_req(
+                &app,
+                "POST",
+                "/api/clipboard/read",
+                Some(json!({ "redact": true })),
+            )
+            .await;
+            assert_eq!(st_clip, StatusCode::OK);
+            assert!(clip["text"].is_string());
+        }
+    }
 }

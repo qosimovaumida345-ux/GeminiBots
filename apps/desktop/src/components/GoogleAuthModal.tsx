@@ -146,10 +146,10 @@ export const GoogleAuthModal: React.FC<Props> = ({
               )}
               <div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <strong>{status.user.name}</strong>
+                  <strong className="privacy-sensitive">{status.user.name}</strong>
                   <CheckCircle2 size={14} color="var(--ok)" />
                 </div>
-                <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>{status.user.email}</div>
+                <div className="privacy-sensitive" style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>{status.user.email}</div>
               </div>
             </div>
             <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>

@@ -388,6 +388,45 @@ impl Database {
                 conn.execute_batch(&sql)?;
             }
         }
+        let art_cols: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(artifacts)")?;
+            let mapped = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            mapped.filter_map(|x| x.ok()).collect()
+        };
+        for col in ["conversation_id", "message_id"] {
+            if !art_cols.iter().any(|c| c == col) {
+                let sql = format!("ALTER TABLE artifacts ADD COLUMN {col} TEXT");
+                conn.execute_batch(&sql)?;
+            }
+        }
+        let mem_cols: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(project_memory)")?;
+            let mapped = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            mapped.filter_map(|x| x.ok()).collect()
+        };
+        if !mem_cols.iter().any(|c| c == "id") {
+            conn.execute_batch("ALTER TABLE project_memory ADD COLUMN id TEXT")?;
+        }
+        if !mem_cols.iter().any(|c| c == "title") {
+            conn.execute_batch("ALTER TABLE project_memory ADD COLUMN title TEXT")?;
+        }
+        if !mem_cols.iter().any(|c| c == "created_at") {
+            conn.execute_batch("ALTER TABLE project_memory ADD COLUMN created_at TEXT")?;
+        }
+        {
+            let mut stmt = conn.prepare("SELECT rowid FROM project_memory WHERE id IS NULL OR id = ''")?;
+            let rowids: Vec<i64> = stmt
+                .query_map([], |r| r.get::<_, i64>(0))?
+                .filter_map(|x| x.ok())
+                .collect();
+            for rid in rowids {
+                let new_id = format!("mem_{}", uuid::Uuid::new_v4().simple());
+                conn.execute(
+                    "UPDATE project_memory SET id = ?2 WHERE rowid = ?1",
+                    params![rid, new_id],
+                )?;
+            }
+        }
         let current: i64 = conn
             .query_row("SELECT COALESCE(MAX(version), 0) FROM schema_version", [], |r| r.get(0))
             .unwrap_or(0);

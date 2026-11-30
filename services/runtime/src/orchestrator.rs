@@ -417,6 +417,135 @@ pub fn create_bot_profile(
     })
 }
 
+pub fn save_bot_avatar(db: &Database, bot_id: &str, shape: &str, finish: &str) -> Result<()> {
+    let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+    let now = Utc::now().to_rfc3339();
+    let val = serde_json::json!({ "shape": shape, "finish": finish }).to_string();
+    conn.execute(
+        "INSERT INTO settings(scope, key, value, updated_at) VALUES ('global', ?1, ?2, ?3)
+         ON CONFLICT(scope, key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+        params![format!("bot_avatar:{bot_id}"), val, now],
+    )?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SquadCreatedItem {
+    pub bot: crate::models::BotProfile,
+    pub shape: String,
+    pub finish: String,
+    pub created: bool,
+}
+
+pub fn create_bot_squad(db: &Database, preset_id: &str) -> Result<Vec<SquadCreatedItem>> {
+    let defs: Vec<(&str, &str, &str, &str, &str, Vec<&str>)> = match preset_id.trim().to_ascii_lowercase().as_str() {
+        "web_studio" => vec![
+            (
+                "Nova UI",
+                "frontend_architect",
+                "You are Nova UI, a frontend architect specializing in React, CSS architecture, accessibility, animations, and responsive layouts.",
+                "prism",
+                "cobalt_glass",
+                vec!["tdd-verifier"],
+            ),
+            (
+                "Forge API",
+                "backend_engineer",
+                "You are Forge API, a backend systems engineer focused on safe REST/SSE APIs, database migrations, concurrency, and input validation.",
+                "hexagon",
+                "emerald_crystal",
+                vec!["tdd-verifier", "code-reviewer"],
+            ),
+            (
+                "Pixel QA",
+                "qa_verifier",
+                "You are Pixel QA, a browser and end-to-end verification specialist checking console errors, edge cases, and build health.",
+                "crystal",
+                "cyber_neon",
+                vec!["browser-web-researcher", "tdd-verifier"],
+            ),
+        ],
+        "bug_hunter" => vec![
+            (
+                "Trace",
+                "debugger",
+                "You are Trace, a root-cause debugger who writes failing minimal reproductions before proposing surgical fixes.",
+                "owl",
+                "indigo_glass",
+                vec!["tdd-verifier"],
+            ),
+            (
+                "Shield",
+                "security_auditor",
+                "You are Shield, a security auditor checking path traversal, SSRF, injection, credential redaction, and auth boundaries.",
+                "shield",
+                "titanium_slate",
+                vec!["code-reviewer"],
+            ),
+            (
+                "Patcher",
+                "fixer",
+                "You are Patcher, an execution specialist making minimal verified diffs and running full test suites.",
+                "robot",
+                "sunset_coral",
+                vec!["tdd-verifier", "code-reviewer"],
+            ),
+        ],
+        "research_council" => vec![
+            (
+                "Scout",
+                "researcher",
+                "You are Scout, an evidence-first web and codebase researcher gathering primary sources, docs, and citations.",
+                "fox",
+                "aurora_borealis",
+                vec!["browser-web-researcher", "free-api-connector"],
+            ),
+            (
+                "Critic",
+                "skeptic",
+                "You are Critic, an adversarial reviewer who challenges assumptions, finds edge cases, and demands proof.",
+                "gem",
+                "violet_nebula",
+                vec!["code-reviewer"],
+            ),
+            (
+                "Synth",
+                "synthesizer",
+                "You are Synth, a senior decision synthesizer combining drafts and critiques into clear actionable conclusions.",
+                "crown",
+                "gold_aurelia",
+                vec![],
+            ),
+        ],
+        other => return Err(anyhow!("Unknown bot squad preset: '{other}' (expected web_studio, bug_hunter, or research_council)")),
+    };
+
+    let existing = list_all_bots(db)?;
+    let mut out = Vec::new();
+    for (name, role, prompt, shape, finish, skills_raw) in defs {
+        if let Some(found) = existing.iter().find(|b| b.name.eq_ignore_ascii_case(name)) {
+            let _ = save_bot_avatar(db, &found.id, shape, finish);
+            out.push(SquadCreatedItem {
+                bot: found.clone(),
+                shape: shape.to_string(),
+                finish: finish.to_string(),
+                created: false,
+            });
+        } else {
+            let skills: Vec<String> = skills_raw.into_iter().map(String::from).collect();
+            let bot = create_bot_profile(db, name, role, prompt, "balanced", &skills)?;
+            save_bot_avatar(db, &bot.id, shape, finish)?;
+            out.push(SquadCreatedItem {
+                bot,
+                shape: shape.to_string(),
+                finish: finish.to_string(),
+                created: true,
+            });
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -99,9 +99,9 @@ pub fn ensure_starter_skills(global_skills_dir: &Path) {
     let starters = [
         (
             "computer-use-operator",
-            "Operate the Hybrid Bot Desktop (background UIA/child-HWND & real desktop overlay) with visible Bot Cursor and verified text readback.",
-            "1.1.0",
-            "# Computer Use Operator\n\n- Start with `update_plan` during planning (Blue glow), then execute actions via `computer_use` (Rainbow glow + live Bot Cursor).\n- For Windows apps like Notepad, call `launch_app(app=\"notepad\")` or `attach_window(window_title=...)`, then `set_text(text=..., window_title=...)` or `type_text(...)`.\n- Always verify `verification_ok=true` and `verified_text` readback before reporting success.\n- Never bypass CAPTCHAs, UAC prompts, or payments.\n",
+            "Operate the live Windows Desktop & visible browser with real OS mouse/keyboard and Blue click-through overlay.",
+            "1.2.0",
+            "# Computer Use Operator\n\n- Start with `update_plan` during planning (Blue glow), then execute actions via `computer_use` (Blue glow + live OS Bot Cursor).\n- Call `discover_apps` or `launch_app` to find and launch Start Menu / Desktop / Registry apps (like Roblox, Notepad, Chrome, Edge).\n- Call `capture_screen` or `snapshot` to inspect the live Windows desktop, and `set_text` / `type_text` / `click` with verified readback.\n- Always verify `verification_ok=true` and `verified_text` readback before reporting success.\n- Never bypass CAPTCHAs, UAC prompts, or payments.\n",
         ),
         (
             "browser-web-researcher",

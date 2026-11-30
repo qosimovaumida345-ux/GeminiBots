@@ -1,3 +1,5 @@
+export const APP_VERSION = '0.9.0';
+
 export type ExecutionMode = 'plan_only' | 'execute';
 export type PermissionProfile = 'ask_every_time' | 'auto_approve' | 'full_access';
 
@@ -139,18 +141,90 @@ export interface SearchCitation {
 }
 
 export interface WorkerReportItem {
-  task_id: string;
+  task_id?: string;
   bot_id?: string | null;
-  bot_slug: string;
+  bot_slug?: string;
   bot_name?: string;
   caller_bot_id?: string | null;
   caller_bot_name?: string | null;
   delegated_goal?: string;
-  goal: string;
+  goal?: string;
   joined_notice?: string | null;
-  status: string;
+  status?: string;
+  phase?: string;
   report?: string;
+  summary?: string;
   evidence_count?: number;
+  round?: number;
+  stance?: string;
+  verdict?: string;
+}
+
+export interface UpdateCheckInfo {
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  download_url?: string | null;
+  release_url?: string | null;
+  notes?: string | null;
+  error?: string | null;
+  tauri_update?: {
+    version: string;
+    body?: string;
+    downloadAndInstall: (onEvent?: (ev: any) => void) => Promise<void>;
+  } | null;
+}
+
+export interface PreviewStatus {
+  active: boolean;
+  id?: string | null;
+  workspace_root?: string | null;
+  url?: string | null;
+  port?: number | null;
+  command?: string | null;
+  status?: string | null;
+  logs: string[];
+}
+
+export interface InlineAiPatchResult {
+  ok: boolean;
+  original_snippet: string;
+  replacement_snippet: string;
+  updated_content: string;
+  diff: string;
+}
+
+export interface DesktopWindowInfo {
+  hwnd: string | number;
+  title: string;
+  process_name: string;
+  width: number;
+  height: number;
+}
+
+export interface MemoryEntry {
+  id: string;
+  scope: string;
+  key?: string;
+  title?: string;
+  value?: string;
+  content?: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export type SquadPresetId = 'web_studio' | 'bug_hunter' | 'research_council';
+
+export interface TerminalExecResult {
+  exit_code: number | null;
+  stdout?: string;
+  stderr?: string;
+  stdout_preview?: string;
+  stderr_preview?: string;
+  full_log?: string;
+  timed_out?: boolean;
+  canceled?: boolean;
+  duration_ms?: number;
 }
 
 export interface CloudPlanTier {
@@ -260,9 +334,16 @@ export class RuntimeApiClient {
     }
     const resp = await fetch(`${this.conn.baseUrl}${path}`, { ...init, headers });
     const text = await resp.text();
-    const data = text ? JSON.parse(text) : {};
+    let data: any = {};
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = { error: text };
+      }
+    }
     if (!resp.ok) {
-      throw new Error(data.error || `HTTP ${resp.status}`);
+      throw new Error(data?.error || text || `HTTP ${resp.status}`);
     }
     return data as T;
   }
@@ -445,6 +526,202 @@ export class RuntimeApiClient {
     return this.req(`/api/conversations/${encodeURIComponent(conversationId)}/runs`);
   }
 
+  async getRun(runId: string): Promise<{ run?: any; pending_approval?: ApprovalRequestPayload | null }> {
+    return this.req(`/api/runs/${encodeURIComponent(runId)}`);
+  }
+
+  async checkUpdates(): Promise<UpdateCheckInfo> {
+    return this.req('/api/updates/check');
+  }
+
+  async startPreview(payload: {
+    workspace_root: string;
+    command?: string;
+    port?: number;
+  }): Promise<PreviewStatus> {
+    const raw = await this.req<any>('/api/preview/start', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return normalizePreviewResponse(raw);
+  }
+
+  async stopPreview(payload?: { id?: string }): Promise<PreviewStatus> {
+    const raw = await this.req<any>('/api/preview/stop', {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+    if (typeof raw?.active === 'boolean') {
+      return normalizePreviewResponse(raw);
+    }
+    return { active: false, url: null, port: null, command: null, logs: [] };
+  }
+
+  async getPreviewStatus(workspaceRoot?: string | null): Promise<PreviewStatus> {
+    const raw = await this.req<any>('/api/preview/status');
+    return normalizePreviewResponse(raw, workspaceRoot);
+  }
+
+  async inlineAiPatch(payload: {
+    workspace_root: string;
+    path: string;
+    start_line: number;
+    end_line: number;
+    instruction: string;
+    current_content?: string;
+    model_id?: string;
+    provider_id?: string;
+  }): Promise<InlineAiPatchResult> {
+    return this.req('/api/patch/inline-ai', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async rewindConversation(
+    conversationId: string,
+    messageId: string,
+  ): Promise<{ ok: boolean; restored_files?: string[]; deleted_files?: string[]; messages?: ChatMessage[] }> {
+    return this.req(`/api/conversations/${encodeURIComponent(conversationId)}/rewind`, {
+      method: 'POST',
+      body: JSON.stringify({ message_id: messageId }),
+    });
+  }
+
+  async forkConversation(
+    conversationId: string,
+    messageId: string,
+  ): Promise<{ conversation: any; messages?: ChatMessage[] }> {
+    return this.req(`/api/conversations/${encodeURIComponent(conversationId)}/fork`, {
+      method: 'POST',
+      body: JSON.stringify({ message_id: messageId }),
+    });
+  }
+
+  async listComputerWindows(): Promise<{ windows: DesktopWindowInfo[] }> {
+    return this.req('/api/computer/windows');
+  }
+
+  async captureComputerWindow(payload?: {
+    hwnd?: string | number;
+    title?: string;
+  }): Promise<{ data_url: string; title: string }> {
+    const reqBody: Record<string, unknown> = {};
+    if (payload?.hwnd !== undefined && payload?.hwnd !== null) {
+      const numHwnd = typeof payload.hwnd === 'number' ? payload.hwnd : Number(payload.hwnd);
+      if (Number.isFinite(numHwnd)) {
+        reqBody.hwnd = numHwnd;
+      }
+    }
+    if (payload?.title) {
+      reqBody.title = payload.title;
+    }
+    const raw = await this.req<any>('/api/computer/capture', {
+      method: 'POST',
+      body: JSON.stringify(reqBody),
+    });
+    const cap = raw?.capture || raw || {};
+    return {
+      data_url: String(cap.data_url || raw?.data_url || ''),
+      title: String(cap.window_title || cap.title || raw?.title || 'Desktop Capture'),
+    };
+  }
+
+  async readClipboard(redact = true): Promise<{ text: string }> {
+    return this.req('/api/clipboard/read', {
+      method: 'POST',
+      body: JSON.stringify({ redact }),
+    });
+  }
+
+  async createBotSquad(presetId: SquadPresetId): Promise<{
+    ok?: boolean;
+    bots?: BotProfile[];
+    items?: { bot: BotProfile; shape?: string; finish?: string; created?: boolean }[];
+    created_count?: number;
+  }> {
+    const raw = await this.req<any>('/api/bots/squad', {
+      method: 'POST',
+      body: JSON.stringify({ preset: presetId }),
+    });
+    const rawList: any[] = Array.isArray(raw?.bots) ? raw.bots : Array.isArray(raw?.items) ? raw.items : [];
+    const normalizedBots: BotProfile[] = rawList
+      .map((entry) => (entry && entry.bot ? entry.bot : entry))
+      .filter((b) => Boolean(b && b.id));
+    return {
+      ...raw,
+      bots: normalizedBots,
+    };
+  }
+
+  async listMemories(workspaceRoot?: string | null): Promise<{ memories: MemoryEntry[] }> {
+    const qs = workspaceRoot ? `?workspace_root=${encodeURIComponent(workspaceRoot)}` : '';
+    const raw = await this.req<{ memories: any[] }>(`/api/memory${qs}`);
+    return {
+      memories: (raw.memories || []).map(normalizeMemoryEntry),
+    };
+  }
+
+  async saveMemory(payload: {
+    scope?: string;
+    workspace_root?: string;
+    key?: string;
+    title?: string;
+    value?: string;
+    content?: string;
+  }): Promise<{ memory?: MemoryEntry; ok?: boolean }> {
+    const body: Record<string, unknown> = {
+      scope: payload.scope,
+      workspace_root: payload.workspace_root,
+      value: (payload.value ?? payload.content ?? '').trim(),
+    };
+    const keyOrTitle = (payload.key ?? payload.title ?? '').trim();
+    if (keyOrTitle) {
+      body.key = keyOrTitle;
+    }
+    const raw = await this.req<any>('/api/memory', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+    return {
+      ...raw,
+      memory: raw?.memory ? normalizeMemoryEntry(raw.memory) : undefined,
+    };
+  }
+
+  async deleteMemory(id: string): Promise<{ ok: boolean }> {
+    return this.req(`/api/memory/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async exportHtmlReport(payload: {
+    conversation_id?: string;
+    workspace_root?: string | null;
+    save_to_workspace?: boolean;
+    title: string;
+    html_content: string;
+    filename: string;
+  }): Promise<{ ok?: boolean; path?: string; saved_path?: string; html?: string }> {
+    return this.req('/api/exports/html', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async runTerminal(payload: {
+    workspace_root: string;
+    executable: string;
+    args: string[];
+    cwd_relative?: string;
+    timeout_ms?: number;
+  }): Promise<{ result: TerminalExecResult }> {
+    return this.req('/api/tools/terminal', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
   async getCloudAccount(): Promise<CloudAccountInfo> {
     return this.req('/api/cloud/account');
   }
@@ -555,8 +832,8 @@ export interface VoiceTranscriptResult {
 export interface BotComputerState {
   active: boolean;
   mode: 'browser' | 'win32_desktop' | string;
-  phase?: 'idle' | 'planning' | 'executing' | string;
-  glow_mode?: 'none' | 'blue' | 'rainbow' | string;
+  phase?: 'idle' | 'planning' | 'executing' | 'verifying' | 'error' | string;
+  glow_mode?: 'none' | 'blue' | string;
   desktop_name: string;
   visible_in_ui: boolean;
   active_window_title: string;
@@ -565,6 +842,17 @@ export interface BotComputerState {
   cursor_y: number;
   screen_cursor_x?: number;
   screen_cursor_y?: number;
+  relative_cursor_x?: number;
+  relative_cursor_y?: number;
+  mon_x?: number;
+  mon_y?: number;
+  mon_width?: number;
+  mon_height?: number;
+  mon_scale?: number;
+  monitor_origin_x?: number;
+  monitor_origin_y?: number;
+  origin_x?: number;
+  origin_y?: number;
   cursor_action?: string;
   action_badge?: string;
   active_bot_name?: string;
@@ -645,6 +933,141 @@ export async function restartDesktopApp(): Promise<void> {
     window.location.reload();
     return;
   }
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke('restart_app');
+    return;
+  } catch {}
+  const { relaunch } = await import('@tauri-apps/plugin-process');
+  await relaunch();
+}
+
+export async function relaunchAfterUpdate(): Promise<void> {
+  if (!isTauriEnvironment()) {
+    window.location.reload();
+    return;
+  }
+  try {
+    const { relaunch } = await import('@tauri-apps/plugin-process');
+    await relaunch();
+    return;
+  } catch {}
   const { invoke } = await import('@tauri-apps/api/core');
   await invoke('restart_app');
+}
+
+export async function checkForUpdateUnified(client: RuntimeApiClient): Promise<UpdateCheckInfo> {
+  if (isTauriEnvironment()) {
+    try {
+      const { check } = await import('@tauri-apps/plugin-updater');
+      const update = await check({ timeout: 8000 });
+      if (update) {
+        return {
+          current_version: update.currentVersion || APP_VERSION,
+          latest_version: update.version,
+          has_update: true,
+          notes: update.body || null,
+          tauri_update: {
+            version: update.version,
+            body: update.body,
+            downloadAndInstall: (onEvent) => update.downloadAndInstall(onEvent),
+          },
+        };
+      }
+    } catch {
+      // Fallback cleanly to HTTP runtime endpoint
+    }
+  }
+  try {
+    const httpInfo = await client.checkUpdates();
+    return {
+      ...httpInfo,
+      current_version: httpInfo.current_version || APP_VERSION,
+      latest_version: httpInfo.latest_version || APP_VERSION,
+    };
+  } catch (err: any) {
+    return {
+      current_version: APP_VERSION,
+      latest_version: APP_VERSION,
+      has_update: false,
+      error: err?.message ? String(err.message) : 'Failed to check updates',
+    };
+  }
+}
+
+export function normalizePreviewResponse(raw: any, workspaceRoot?: string | null): PreviewStatus {
+  if (!raw) {
+    return { active: false, url: null, port: null, command: null, logs: [] };
+  }
+  let session = raw.preview || null;
+  if (!session && Array.isArray(raw.sessions)) {
+    const normWs = (workspaceRoot || '').replace(/[\\/]+$/, '').toLowerCase();
+    session =
+      (normWs
+        ? raw.sessions.find(
+            (s: any) =>
+              String(s?.workspace_root || '').replace(/[\\/]+$/, '').toLowerCase() === normWs &&
+              String(s?.status || '').toLowerCase() === 'running',
+          ) ||
+          raw.sessions.find(
+            (s: any) => String(s?.workspace_root || '').replace(/[\\/]+$/, '').toLowerCase() === normWs,
+          )
+        : null) ||
+      raw.sessions.find((s: any) => String(s?.status || '').toLowerCase() === 'running') ||
+      raw.sessions[0] ||
+      null;
+  }
+  if (session) {
+    const st = String(session.status || '').toLowerCase();
+    const isActive = typeof session.active === 'boolean' ? session.active : st === 'running';
+    return {
+      active: isActive,
+      id: session.id ?? null,
+      workspace_root: session.workspace_root ?? null,
+      url: session.url ?? null,
+      port: session.port ?? null,
+      command: session.command ?? null,
+      status: session.status ?? null,
+      logs: Array.isArray(session.logs) ? session.logs.map(String) : [],
+    };
+  }
+  if (Array.isArray(raw.sessions)) {
+    return { active: false, url: null, port: null, command: null, logs: [] };
+  }
+  return {
+    active: Boolean(raw.active),
+    id: raw.id ?? null,
+    workspace_root: raw.workspace_root ?? null,
+    url: raw.url ?? null,
+    port: raw.port ?? null,
+    command: raw.command ?? null,
+    status: raw.status ?? null,
+    logs: Array.isArray(raw.logs) ? raw.logs.map(String) : [],
+  };
+}
+
+export function normalizeMemoryEntry(raw: any): MemoryEntry {
+  return {
+    id: String(raw?.id || ''),
+    scope: String(raw?.scope || 'global'),
+    key: raw?.key ? String(raw.key) : undefined,
+    title: String(raw?.title || raw?.key || 'Rule'),
+    value: raw?.value !== undefined ? String(raw.value) : undefined,
+    content: String(raw?.content ?? raw?.value ?? ''),
+    created_at: raw?.created_at ? String(raw.created_at) : undefined,
+    updated_at: raw?.updated_at ? String(raw.updated_at) : undefined,
+  };
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  const safe = /^https?:\/\//i.test(url.trim()) ? url.trim() : '';
+  if (!safe) return;
+  if (isTauriEnvironment()) {
+    try {
+      const { open } = await import('@tauri-apps/plugin-shell');
+      await open(safe);
+      return;
+    } catch {}
+  }
+  window.open(safe, '_blank', 'noopener,noreferrer');
 }

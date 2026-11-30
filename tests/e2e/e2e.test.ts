@@ -742,11 +742,54 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
       const skipBtn = page.getByRole('button', { name: /Skip/i });
       if (await skipBtn.isVisible().catch(() => false)) await skipBtn.click();
 
-      // Open Bot Computer toggle & verify isolated monitor panel
+      // Bot Computer toggle must NEVER auto-open an in-app miniature screenshot panel
+      expect(await page.locator('[data-testid="bot-desktop-panel"]').count()).toBe(0);
       await page.getByTestId('topbar-computer-btn').click();
-      await page.waitForSelector('[data-testid="bot-desktop-panel"]');
-      await page.getByTestId('bot-desktop-hide-btn').click();
-      await page.waitForSelector('[data-testid="bot-desktop-hidden-bar"]');
+      await page.waitForSelector('[data-testid="computer-mode-active-chip"]');
+      expect(await page.locator('[data-testid="bot-desktop-panel"]').count()).toBe(0);
+
+      // When real-desktop OS control is active, render only the 1-line compact Live OS Status Pill (no miniature panel)
+      let closeHits = 0;
+      await page.route('**/api/computer/state*', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            state: {
+              active: closeHits === 0,
+              phase: closeHits === 0 ? 'executing' : 'idle',
+              glow_mode: closeHits === 0 ? 'blue' : 'none',
+              cursor_x: 360,
+              cursor_y: 280,
+              cursor_action: 'click',
+              active_window_title: 'Notepad - Untitled',
+              active_bot_name: 'Gemini',
+              visible_in_ui: true,
+              logs: [],
+            },
+          }),
+        });
+      });
+      await page.route('**/api/computer/close', async (route) => {
+        closeHits += 1;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            state: { active: false, phase: 'idle', glow_mode: 'none', cursor_x: 0, cursor_y: 0, logs: [] },
+          }),
+        });
+      });
+      await page.getByTestId('topbar-computer-btn').click();
+      await page.waitForSelector('[data-testid="live-os-status-pill"]');
+      expect(await page.locator('[data-testid="bot-desktop-panel"]').count()).toBe(0);
+      expect(await page.getByTestId('live-os-status-pill').innerText()).toContain('Notepad - Untitled');
+      await page.getByTestId('live-os-stop-btn').click();
+      await page.waitForFunction(() => document.querySelectorAll('[data-testid="live-os-status-pill"]').length === 0);
+      expect(closeHits).toBe(1);
+      await page.unroute('**/api/computer/state*');
+      await page.unroute('**/api/computer/close');
 
       // Navigate to Skills, Connectors & Free APIs
       await page.getByRole('button', { name: /Skills & MCP/i }).click();
@@ -952,7 +995,7 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
     }
   }, 45000);
 
-  it('v0.7.0 Release: Clean Models, Upward Composer Model Selector, Empty Chat Dedup, Bot Shapes/Rename, Slash Modes, Citations & Blue->Rainbow Overlay', async () => {
+  it('v0.7.0 Release: Clean Models, Upward Composer Model Selector, Empty Chat Dedup, Bot Shapes/Rename, Slash Modes, Citations & Blue-Only Overlay', async () => {
     const exe = findBrowserExe();
     const browser = await chromium.launch({ headless: true, executablePath: exe });
     try {
@@ -1087,11 +1130,12 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
       expect(citationsTxt).toContain('Official Rust Book documentation.');
       expect(await page.getByTestId('worker-reports-panel').innerText()).toContain('Atlas');
 
-      // 8. Click-through Computer Overlay route renders Blue planning glow -> Rainbow executing glow + visible Bot Cursor
+      // 8. Click-through Computer Overlay route renders Blue-only glow + phase-keyed labels + visible multi-monitor Bot Cursor
       const overlayPage = await ctx.newPage();
       await overlayPage.goto('http://127.0.0.1:4173/?window=computer-overlay&phase=planning&glow=blue&bot=Gemini', { waitUntil: 'networkidle' });
       await overlayPage.waitForSelector('[data-testid="computer-overlay-root"]');
       expect(await overlayPage.getByTestId('computer-overlay-root').getAttribute('data-glow')).toBe('blue');
+      expect(await overlayPage.getByTestId('computer-overlay-phase-label').innerText()).toBe('Reasoning Plan');
       const blueOverlayStyles = await overlayPage.evaluate(() => ({
         bodyBg: getComputedStyle(document.body).backgroundColor,
         rootBg: getComputedStyle(document.querySelector('#root')!).backgroundColor,
@@ -1099,23 +1143,30 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
       expect(blueOverlayStyles.bodyBg).toBe('rgba(0, 0, 0, 0)');
       expect(blueOverlayStyles.rootBg).toBe('rgba(0, 0, 0, 0)');
 
-      await overlayPage.goto('http://127.0.0.1:4173/?window=computer-overlay&phase=executing&glow=rainbow&x=360&y=280&action=set_text&bot=Gemini', { waitUntil: 'networkidle' });
+      // Even if legacy glow=rainbow is passed in query/state, overlay MUST remain blue-only and key label off phase
+      await overlayPage.goto('http://127.0.0.1:4173/?window=computer-overlay&phase=executing&glow=rainbow&x=2280&y=280&mon_x=1920&mon_y=0&action=set_text&bot=Gemini', { waitUntil: 'networkidle' });
       await overlayPage.waitForSelector('[data-testid="computer-overlay-cursor"]');
-      expect(await overlayPage.getByTestId('computer-overlay-root').getAttribute('data-glow')).toBe('rainbow');
+      expect(await overlayPage.getByTestId('computer-overlay-root').getAttribute('data-glow')).toBe('blue');
+      expect(await overlayPage.getByTestId('computer-overlay-phase-label').innerText()).toBe('Computer Executing');
       expect(await overlayPage.getByTestId('computer-overlay-cursor').innerText()).toContain('set_text');
-      const rainbowOverlayStyles = await overlayPage.evaluate(() => {
+      const blueExecStyles = await overlayPage.evaluate(() => {
         const edgeFrame = document.querySelector('.computer-overlay-edge-frame')!;
+        const cursorEl = document.querySelector('[data-testid="computer-overlay-cursor"]') as HTMLElement;
         return {
           bodyBg: getComputedStyle(document.body).backgroundColor,
           rootBg: getComputedStyle(document.querySelector('#root')!).backgroundColor,
           edgeBgImage: getComputedStyle(edgeFrame).backgroundImage,
           edgeBgColor: getComputedStyle(edgeFrame).backgroundColor,
+          cursorTransform: cursorEl?.style.transform || '',
+          hasRainbowClass: document.querySelector('.glow-rainbow') !== null,
         };
       });
-      expect(rainbowOverlayStyles.bodyBg).toBe('rgba(0, 0, 0, 0)');
-      expect(rainbowOverlayStyles.rootBg).toBe('rgba(0, 0, 0, 0)');
-      expect(rainbowOverlayStyles.edgeBgImage).toBe('none');
-      expect(rainbowOverlayStyles.edgeBgColor).toBe('rgba(0, 0, 0, 0)');
+      expect(blueExecStyles.hasRainbowClass).toBe(false);
+      expect(blueExecStyles.bodyBg).toBe('rgba(0, 0, 0, 0)');
+      expect(blueExecStyles.rootBg).toBe('rgba(0, 0, 0, 0)');
+      expect(blueExecStyles.edgeBgImage).toBe('none');
+      expect(blueExecStyles.edgeBgColor).toBe('rgba(0, 0, 0, 0)');
+      expect(blueExecStyles.cursorTransform).toContain('360px');
 
       await ctx.close();
     } finally {
@@ -1715,6 +1766,822 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
       await ctx.close();
     } finally {
       await browser.close();
+    }
+  }, 60000);
+
+  it('v0.9.0 Mega Capabilities: Auto-Updater UI, Live Preview, Ctrl+K Inline Diff, Terminal 1-Click Fix, /council + Squads, Rewind/Fork, Window Snap & Pet Clipboard, Privacy Blur, Ctrl+P, Context Trim, /learn & Waiting Approval Re-Hydration', async () => {
+    const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'geminibots-v090-ws-'));
+    fs.mkdirSync(path.join(tmpWs, 'src'), { recursive: true });
+    const appTsPath = path.join(tmpWs, 'src', 'app.ts');
+    fs.writeFileSync(appTsPath, 'export function greet(name?: string) {\n  return `Hello ${name}`;\n}\n', 'utf8');
+
+    const conv = await api('/api/conversations', {
+      method: 'POST',
+      body: JSON.stringify({ title: 'E2E v0.9.0 Workspace', workspace_root: tmpWs }),
+    });
+    expect(conv.ok).toBe(true);
+    const v090ConvId = conv.json.id;
+
+    // Seed an active multi-turn message history + markdown w/ script tag for Export HTML & Time Machine tests
+    const msgStore: any[] = [
+      { id: 'u_turn_1', role: 'user', content: 'Review checkout architecture & risks' },
+      {
+        id: 'a_turn_1',
+        role: 'assistant',
+        content: '# Architecture Verdict\n\nSafe recommendation with citation. <script>window.__xss=1;</script>',
+        bot_id: 'bot_koordinator',
+        bot_name: 'Gemini',
+        citations: [
+          {
+            title: 'Gemini Docs',
+            canonical_url: 'https://ai.google.dev/docs',
+            domain: 'ai.google.dev',
+            excerpt: 'Verified documentation reference',
+          },
+        ],
+      },
+      { id: 'u_turn_2', role: 'user', content: 'Second turn before rewind' },
+      { id: 'a_turn_2', role: 'assistant', content: 'Second response to rewind or compact.', bot_id: 'bot_koordinator', bot_name: 'Gemini' },
+    ];
+
+    const memoryStore: Array<{ id: string; scope: 'global' | 'workspace'; title: string; content: string; created_at: string }> = [
+      { id: 'mem_seed_1', scope: 'global', title: 'Run Tests', content: 'Always verify vitest before reporting complete.', created_at: new Date().toISOString() },
+    ];
+
+    const exe = findBrowserExe();
+    const browser = await chromium.launch({ headless: true, executablePath: exe });
+    try {
+      const ctx = await browser.newContext({ viewport: { width: 1360, height: 860 } });
+      const page = await ctx.newPage();
+
+      // Ensure Google Studio auth check passes in E2E so Gemini 4 prompts dispatch cleanly
+      await page.route('**/api/auth/google/status', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            auth: {
+              configured: true,
+              builtin: true,
+              client_id_masked: 'e2e...apps',
+              has_client_secret: true,
+              signed_in: true,
+              user: {
+                sub: 'sub_v090_1',
+                email: 'tester@gmail.com',
+                name: 'Studio Tester',
+                picture: null,
+                email_verified: true,
+              },
+              pending: false,
+              last_error: null,
+            },
+          }),
+        });
+      });
+
+      // Track key v0.9.0 API calls deterministically
+      let capturedCompactChangedFiles: string[] = [];
+      let capturedExportedHtml = '';
+      let capturedMemoryPosts: any[] = [];
+      let previewActive = false;
+      let squadDeployCount = 0;
+
+      await page.route('**/api/updates/check*', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            current_version: '0.9.0',
+            latest_version: '0.9.5',
+            has_update: true,
+            download_url: 'https://example.com/GeminiBots_0.9.5.exe',
+            release_url: 'https://example.com/releases/v0.9.5',
+            notes: 'Blue-only Computer Use & v0.9.0 Power Suite',
+          }),
+        });
+      });
+
+      await page.route(`**/api/conversations/${v090ConvId}/messages`, async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ messages: msgStore }),
+        });
+      });
+
+      await page.route(`**/api/conversations/${v090ConvId}/rewind`, async (route) => {
+        const body = JSON.parse(route.request().postData() || '{}');
+        const idx = msgStore.findIndex((m) => m.id === body.message_id);
+        const sliced = idx >= 0 ? msgStore.slice(0, idx + 1) : msgStore.slice(0, 2);
+        msgStore.splice(0, msgStore.length, ...sliced);
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ ok: true, restored_files: ['src/app.ts'], messages: sliced }),
+        });
+      });
+
+      await page.route(`**/api/conversations/${v090ConvId}/fork`, async (route) => {
+        const forkedConv = {
+          id: 'conv_forked_v090',
+          title: 'Fork: E2E v0.9.0 Workspace',
+          bot_id: 'bot_koordinator',
+          workspace_root: tmpWs,
+          message_count: 2,
+        };
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ conversation: forkedConv, messages: msgStore.slice(0, 2) }),
+        });
+      });
+
+      await page.route('**/api/exports/html', async (route) => {
+        const body = JSON.parse(route.request().postData() || '{}');
+        capturedExportedHtml = String(body.html_content || '');
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ ok: true, saved_path: path.join(tmpWs, body.filename || 'report.html') }),
+        });
+      });
+
+      await page.route('**/api/context/compact', async (route) => {
+        const body = JSON.parse(route.request().postData() || '{}');
+        capturedCompactChangedFiles = Array.isArray(body.changed_files) ? body.changed_files : [];
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            compaction: {
+              summary_markdown: 'Compacted earlier architectural review turns & retained active src/app.ts edits.',
+              kept_count: 2,
+            },
+          }),
+        });
+      });
+
+      await page.route('**/?preview_smoke=1*', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'text/html',
+          body: '<!doctype html><html><body><header>Live Demo Header</header></body></html>',
+        });
+      });
+
+      await page.route('**/api/approvals/appr_v090_1', async (route) => {
+        approvalRunStatus = 'completed';
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ ok: true, resumed_loop: false, execution_output: 'Applied checkout guard to src/app.ts' }),
+        });
+      });
+
+      await page.route('**/api/preview/status*', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            active: previewActive,
+            url: previewActive ? 'http://127.0.0.1:4173/?preview_smoke=1' : null,
+            port: previewActive ? 4173 : null,
+            command: previewActive ? 'npm run dev' : null,
+            logs: previewActive ? ['[dev] Preview server ready at http://127.0.0.1:4173'] : [],
+          }),
+        });
+      });
+      await page.route('**/api/preview/start', async (route) => {
+        previewActive = true;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            active: true,
+            url: 'http://127.0.0.1:4173/?preview_smoke=1',
+            port: 4173,
+            command: 'npm run dev',
+            logs: ['[dev] Preview server ready at http://127.0.0.1:4173'],
+          }),
+        });
+      });
+      await page.route('**/api/preview/stop', async (route) => {
+        previewActive = false;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ active: false, url: null, port: null, command: null, logs: [] }),
+        });
+      });
+
+      await page.route('**/api/patch/inline-ai', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ok: true,
+            original_snippet: '  return `Hello ${name}`;',
+            replacement_snippet: '  // import check ./missingGuard\n  const safe = name?.trim() || "Guest";\n  return `Hello ${safe}`;',
+            updated_content: 'import { guard } from "./missingGuard";\nexport function greet(name?: string) {\n  const safe = name?.trim() || "Guest";\n  return `${guard}:${safe}`;\n}\n',
+            diff: '--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1,3 +1,5 @@\n+import { guard } from "./missingGuard";\n export function greet(name?: string) {\n-  return `Hello ${name}`;\n+  const safe = name?.trim() || "Guest";\n+  return `${guard}:${safe}`;\n }',
+          }),
+        });
+      });
+
+      await page.route('**/api/tools/terminal', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            result: {
+              exit_code: 1,
+              stdout: '',
+              stderr: 'TypeError: Cannot read properties of undefined (reading trim)',
+              full_log: 'FAIL src/app.test.ts\nTypeError: Cannot read properties of undefined (reading trim)',
+            },
+          }),
+        });
+      });
+
+      await page.route('**/api/bots/squad', async (route) => {
+        squadDeployCount += 1;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            squad_id: `squad_${squadDeployCount}`,
+            bots: [
+              { id: 'bot_sq_1', name: 'Frontend Architect', role: 'frontend', model_policy: 'balanced', system_prompt: 'Build UI', version: 1 },
+              { id: 'bot_sq_2', name: 'UI Designer', role: 'designer', model_policy: 'balanced', system_prompt: 'Polish UI', version: 1 },
+            ],
+          }),
+        });
+      });
+
+      await page.route('**/api/computer/windows', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            windows: [{ hwnd: 4242, title: 'Visual Studio Code - Gemini Bots', process_name: 'Code.exe', width: 1400, height: 900 }],
+          }),
+        });
+      });
+      await page.route('**/api/computer/capture', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            title: 'Visual Studio Code - Gemini Bots',
+            data_url: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+          }),
+        });
+      });
+
+      await page.route('**/api/clipboard/read', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            text: 'TypeError: cannot find module ./missingHelper',
+          }),
+        });
+      });
+
+      await page.route('**/api/memory**', async (route) => {
+        const req = route.request();
+        if (req.method() === 'GET') {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({ memories: memoryStore }),
+          });
+          return;
+        }
+        if (req.method() === 'POST') {
+          const body = JSON.parse(req.postData() || '{}');
+          const memTitle = String(body.title || body.key || 'Rule');
+          const memContent = String(body.content ?? body.value ?? '');
+          const created = {
+            id: `mem_${Date.now()}_${memoryStore.length}`,
+            scope: body.scope || 'global',
+            key: memTitle,
+            title: memTitle,
+            value: memContent,
+            content: memContent,
+            created_at: new Date().toISOString(),
+          };
+          memoryStore.unshift(created);
+          capturedMemoryPosts.push(body);
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({ memory: created }),
+          });
+          return;
+        }
+        if (req.method() === 'DELETE') {
+          const delId = req.url().split('/').pop();
+          const idx = memoryStore.findIndex((m) => m.id === delId);
+          if (idx >= 0) memoryStore.splice(idx, 1);
+          await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true }) });
+          return;
+        }
+        await route.continue();
+      });
+
+      // Mock Council debate SSE run + Waiting Approval hydration across chat switch + Background run completion
+      let activeRunKind: 'council' | 'approval' | 'bg_done' = 'council';
+      let approvalRunStatus = 'waiting_approval';
+      let bgRunStatus = 'completed';
+      const approvalPayload = {
+        id: 'appr_v090_1',
+        run_id: 'run_v090_approval',
+        tool_call_id: 'tc_appr_1',
+        bot_name: 'Gemini',
+        tool_name: 'write_file',
+        goal: 'Apply checkout guard',
+        workspace_root: tmpWs,
+        files: ['src/app.ts'],
+        external_target: null,
+        estimated_cost_usd: 0.0021,
+        approval_hash: 'deadbeef0123456789abcdef',
+        stale: false,
+        command_preview: null,
+        diff_preview: '+ export const GUARD = true;',
+      };
+
+      await page.route('**/api/runs', async (route) => {
+        if (route.request().method() !== 'POST') {
+          await route.continue();
+          return;
+        }
+        const body = JSON.parse(route.request().postData() || '{}');
+        const promptStr = String(body.user_prompt || body.prompt || '');
+        if (body.council_mode) activeRunKind = 'council';
+        else if (promptStr.includes('BG_RUN')) activeRunKind = 'bg_done';
+        else activeRunKind = 'approval';
+
+        const runId =
+          activeRunKind === 'council'
+            ? 'run_v090_council'
+            : activeRunKind === 'bg_done'
+              ? 'run_v090_bg'
+              : 'run_v090_approval';
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            run_id: runId,
+            run: { id: runId, conversation_id: body.conversation_id || v090ConvId, status: 'running' },
+            user_message: { id: `u_${Date.now()}`, role: 'user', content: promptStr },
+          }),
+        });
+      });
+
+      await page.route(`**/api/conversations/${v090ConvId}/runs`, async (route) => {
+        const list =
+          activeRunKind === 'approval'
+            ? [{ id: 'run_v090_approval', conversation_id: v090ConvId, status: approvalRunStatus, pending_approval: approvalPayload }]
+            : [];
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ runs: list }) });
+      });
+
+      await page.route('**/api/runs/run_v090_approval', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            run: { id: 'run_v090_approval', conversation_id: v090ConvId, status: approvalRunStatus },
+            pending_approval: approvalRunStatus === 'waiting_approval' ? approvalPayload : null,
+          }),
+        });
+      });
+
+      await page.route('**/api/runs/run_v090_bg', async (route) => {
+        const currentSt = bgRunStatus;
+        bgRunStatus = 'completed';
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            run: {
+              id: 'run_v090_bg',
+              conversation_id: v090ConvId,
+              status: currentSt,
+              partial_response: 'Background sweep passed 100%',
+            },
+          }),
+        });
+      });
+
+      await page.route('**/api/runs/run_v090_council/events*', async (route) => {
+        const ev1 = JSON.stringify({
+          run_id: 'run_v090_council',
+          seq: 1,
+          timestamp: new Date().toISOString(),
+          kind: 'council_round',
+          agent_id: 'Architect',
+          tool_call_id: null,
+          summary: 'Round 1 critique',
+          artifact_id: null,
+          payload: {
+            task_id: 'c_1',
+            bot_name: 'Architect',
+            bot_slug: 'architect',
+            round: 1,
+            stance: 'Propose Guard',
+            goal: 'Validate undefined input',
+            report: 'Add explicit empty-name fallback before string template.',
+          },
+        });
+        const ev1b = JSON.stringify({
+          run_id: 'run_v090_council',
+          seq: 2,
+          timestamp: new Date().toISOString(),
+          kind: 'subagent_completed',
+          agent_id: 'bot_sec',
+          tool_call_id: null,
+          summary: 'Critique done',
+          artifact_id: null,
+          payload: {
+            round: 2,
+            member: 'Security Auditor',
+            preview: 'Verified undefined guard leaves zero template injection.',
+          },
+        });
+        const ev2 = JSON.stringify({
+          run_id: 'run_v090_council',
+          seq: 3,
+          timestamp: new Date().toISOString(),
+          kind: 'council_verdict',
+          agent_id: 'Gemini',
+          tool_call_id: null,
+          summary: 'Council consensus reached',
+          artifact_id: null,
+          payload: { verdict: 'Unanimous verdict: normalize undefined name safely before formatting.' },
+        });
+        const ev3 = JSON.stringify({
+          run_id: 'run_v090_council',
+          seq: 4,
+          timestamp: new Date().toISOString(),
+          kind: 'file_changed',
+          agent_id: 'Gemini',
+          tool_call_id: null,
+          summary: 'Edited src/app.ts',
+          artifact_id: null,
+          payload: { path: 'src/app.ts', unified_diff: '+ const safe = true;', added_lines: 1, removed_lines: 0 },
+        });
+        const ev4 = JSON.stringify({
+          run_id: 'run_v090_council',
+          seq: 5,
+          timestamp: new Date().toISOString(),
+          kind: 'run_completed',
+          agent_id: 'Gemini',
+          tool_call_id: null,
+          summary: 'Council Done',
+          artifact_id: null,
+          payload: {
+            content: 'Council debate complete with verified verdict.',
+            worker_reports: [
+              {
+                bot_id: 'bot_architect',
+                bot_name: 'Architect',
+                phase: 'synthesis',
+                summary: 'Checked guard logic safely without bot_slug.',
+              },
+            ],
+          },
+        });
+        await route.fulfill({
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' },
+          body: `id: 1\ndata: ${ev1}\n\nid: 2\ndata: ${ev1b}\n\nid: 3\ndata: ${ev2}\n\nid: 4\ndata: ${ev3}\n\nid: 5\ndata: ${ev4}\n\n`,
+        });
+      });
+
+      await page.route('**/api/runs/run_v090_approval/events*', async (route) => {
+        const evA = JSON.stringify({
+          run_id: 'run_v090_approval',
+          seq: 1,
+          timestamp: new Date().toISOString(),
+          kind: 'approval_required',
+          agent_id: 'Gemini',
+          tool_call_id: 'tc_appr_1',
+          summary: 'Needs write approval',
+          artifact_id: null,
+          payload: approvalPayload,
+        });
+        await route.fulfill({
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' },
+          body: `id: 1\ndata: ${evA}\n\n`,
+        });
+      });
+
+      await page.route('**/api/runs/run_v090_bg/events*', async (route) => {
+        await route.fulfill({
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' },
+          body: `id: 1\ndata: ${JSON.stringify({
+            run_id: 'run_v090_bg',
+            seq: 1,
+            timestamp: new Date().toISOString(),
+            kind: 'token_delta',
+            agent_id: 'Gemini',
+            tool_call_id: null,
+            summary: 'Working',
+            artifact_id: null,
+            payload: { delta: 'Running background check...' },
+          })}\n\n`,
+        });
+      });
+
+      await page.goto('http://127.0.0.1:4173', { waitUntil: 'networkidle' });
+      const skipBtn = page.getByRole('button', { name: /Skip/i });
+      if (await skipBtn.isVisible().catch(() => false)) await skipBtn.click();
+
+      // 1. Auto-Updater banner renders on boot
+      await page.waitForSelector('[data-testid="update-available-banner"]');
+      expect(await page.getByTestId('update-available-banner').innerText()).toContain('0.9.5');
+
+      // 2. Select seeded v0.9.0 conversation -> Deep Research XSS-Safe HTML Export
+      await page.getByTestId(`conv-row-${v090ConvId}`).locator('button.nav-btn').click();
+      await page.waitForSelector('[data-testid="export-html-msg-a_turn_1"]');
+      await page.getByTestId('export-html-msg-a_turn_1').click();
+      await page.waitForSelector('[data-testid="export-html-status"]');
+      expect(capturedExportedHtml).toContain('slide-card');
+      expect(capturedExportedHtml).not.toContain('<script>');
+      expect(capturedExportedHtml).toContain('https://ai.google.dev/docs');
+
+      // 3. Streamer Privacy Blur toggle + Ctrl+P Command Palette
+      await page.getByTestId('privacy-blur-toggle-btn').click();
+      expect(await page.locator('.studio-root').getAttribute('data-privacy-blur')).toBe('true');
+      await page.keyboard.press('Control+p');
+      await page.waitForSelector('[data-testid="global-command-palette"]');
+      await page.getByTestId('command-palette-input').fill('/council');
+      await page.keyboard.press('Enter');
+      await page.waitForSelector('[data-testid="council-mode-active-chip"]');
+
+      // 4. Send /council run -> Council debate + Council Verdict Card + src/app.ts changedFile
+      await page.getByTestId('composer-input').fill('Audit greeting helper safety');
+      await page.getByTestId('send-prompt-btn').click();
+      await page.waitForSelector('[data-testid="council-verdict-card"]');
+      expect(await page.getByTestId('council-verdict-card').innerText()).toContain('Unanimous verdict');
+
+      // 5. Context Trim passes real changed_files
+      await page.getByTestId('context-trim-btn').click();
+      await page.waitForFunction(() => document.body.innerText.includes('Compacted Context Summary'));
+      expect(capturedCompactChangedFiles).toContain('src/app.ts');
+
+      // 6. WorkspaceCodePanel: Live App Preview + Ctrl+K Inline AI Diff + Quick Terminal 1-Click Fix
+      await page.getByTestId('code-tab-preview').click();
+      await page.waitForSelector('[data-testid="live-preview-pane"]');
+      await page.getByTestId('preview-start-btn').click();
+      await page.waitForSelector('[data-testid="live-preview-iframe"]');
+      await page.getByTestId('preview-ask-bot-btn').click();
+      await page.getByTestId('preview-feedback-input').fill('Make header spacing tighter');
+      await page.getByTestId('preview-feedback-submit').click();
+      expect(await page.getByTestId('composer-input').inputValue()).toContain('Make header spacing tighter');
+      await page.getByTestId('composer-input').fill('');
+
+      await page.getByTestId('code-tab-code').click();
+      await page.waitForSelector('[data-testid="code-viewer-lines"]');
+      await page.keyboard.press('Control+k');
+      await page.waitForSelector('[data-testid="inline-ai-diff-bar"]');
+      await page.getByTestId('inline-ai-instruction-input').fill('Handle undefined name safely');
+      await page.getByTestId('inline-ai-submit-btn').click();
+      await page.waitForSelector('[data-testid="inline-ai-diff-preview"]');
+      await page.getByTestId('inline-ai-accept-btn').click();
+      await page.waitForSelector('[data-testid="safety-warning-banner"]');
+      await page.getByTestId('safety-confirm-save-btn').click();
+      await page.waitForFunction(() => document.querySelectorAll('[data-testid="safety-warning-banner"]').length === 0);
+
+      await page.getByTestId('code-terminal-toggle-btn').click();
+      await page.getByTestId('code-terminal-input').fill('npm test');
+      await page.getByTestId('code-terminal-run-btn').click();
+      await page.waitForSelector('[data-testid="terminal-fix-error-btn"]');
+      await page.getByTestId('terminal-fix-error-btn').click();
+      expect(await page.getByTestId('composer-input').inputValue()).toContain('TypeError');
+      await page.getByTestId('composer-input').fill('');
+
+      // 7. Window Vision Snap attaches PNG
+      await page.getByTestId('snap-window-btn').click();
+      await page.waitForSelector('[data-testid="snap-win-4242"]');
+      await page.getByTestId('snap-win-4242').click();
+      await page.waitForSelector('.attachment-pill');
+      expect(await page.locator('.attachment-pill').innerText()).toContain('Visual-Studio-Code');
+
+      // 8. Pet Companion click-only Analyze Clipboard (Explain | Translate | Fix) within 260x240 Pet window
+      const petPage = await ctx.newPage();
+      await petPage.setViewportSize({ width: 260, height: 240 });
+      await petPage.route('**/api/clipboard/read', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ text: 'TypeError: cannot find module ./missingHelper' }),
+        });
+      });
+      await petPage.goto('http://127.0.0.1:4173/?window=pet', { waitUntil: 'networkidle' });
+      await petPage.waitForSelector('[data-testid="pet-analyze-clipboard-btn"]');
+      const petOverflow = await petPage.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
+      expect(petOverflow).toBe(false);
+      await petPage.getByTestId('pet-analyze-clipboard-btn').click();
+      await petPage.waitForSelector('[data-testid="pet-clipboard-bubble"]');
+      await petPage.getByTestId('pet-clip-mode-fix').click();
+      expect(await petPage.getByTestId('pet-clipboard-reply').innerText()).toContain('Fix Diagnosis');
+      await petPage.close();
+
+      // 9. Chat-Switch Approval Hydration + Background Run Completion Toast
+      const exitCouncilBtn = page.getByRole('button', { name: 'Exit Council' });
+      if (await exitCouncilBtn.isVisible().catch(() => false)) {
+        await exitCouncilBtn.click();
+      }
+      await page.getByTestId('composer-input').fill('Trigger write approval');
+      await page.getByTestId('send-prompt-btn').click();
+      await page.waitForSelector('[data-testid="approval-card"]');
+      // Switch to New Chat -> switch back -> approval-card MUST rehydrate cleanly!
+      await page.getByRole('button', { name: 'New Chat' }).first().click();
+      await page.waitForTimeout(150);
+      await page.getByTestId(`conv-row-${v090ConvId}`).locator('button.nav-btn').click();
+      await page.waitForSelector('[data-testid="approval-card"]');
+      expect(await page.getByTestId('approval-card').innerText()).toContain('write_file');
+      // Approve the re-hydrated card to finish that run cleanly
+      await page.getByTestId('approval-approve-btn').click();
+      await page.waitForSelector('[data-testid="send-prompt-btn"]');
+
+      // Also test background completion toast when switching away from a running run
+      await page.getByTestId('composer-input').fill('BG_RUN check');
+      await page.getByTestId('send-prompt-btn').click();
+      await page.waitForTimeout(120);
+      await page.getByRole('button', { name: 'New Chat' }).first().click();
+      await page.waitForSelector('[data-testid="bg-run-notification"]', { timeout: 8000 });
+      expect(await page.getByTestId('bg-run-notification').innerText()).toContain('Completed');
+
+      // 10. Time Machine Rewind & Fork on seeded conversation
+      await page.getByTestId(`conv-row-${v090ConvId}`).locator('button.nav-btn').click();
+      await page.waitForSelector('[data-testid="rewind-msg-a_turn_1"]');
+      const [rewindResp] = await Promise.all([
+        page.waitForResponse((r) => r.url().includes('/rewind'), { timeout: 5000 }).catch(() => null),
+        page.getByTestId('rewind-msg-a_turn_1').click(),
+      ]);
+      expect(rewindResp, 'Expected POST /rewind request to fire').not.toBeNull();
+      expect(rewindResp?.ok()).toBe(true);
+      await page.waitForFunction(() => document.querySelectorAll('[data-testid="rewind-msg-a_turn_2"]').length === 0);
+      await page.getByTestId('fork-msg-a_turn_1').click();
+      await page.waitForSelector('[data-testid="conv-row-conv_forked_v090"]');
+
+      // 11. /learn Slash Command -> Memory Brain Settings CRUD + Updates Settings Card + Zero <select>
+      await page.getByTestId('composer-input').fill('/learn Always write tests before finalizing');
+      await page.getByTestId('send-prompt-btn').click();
+      await page.waitForFunction(() => document.body.innerText.includes('Saved rule to Memory Brain'));
+      expect(
+        capturedMemoryPosts.some((m) => String(m.value || m.content || '').includes('Always write tests')),
+      ).toBe(true);
+
+      await page.getByRole('button', { name: 'Bot Studio', exact: true }).click();
+      await page.waitForSelector('[data-testid="bot-squads-section"]');
+      await page.getByTestId('deploy-squad-web_studio').click();
+      await page.waitForSelector('[data-testid="squad-deploy-notice"]');
+      expect(squadDeployCount).toBe(1);
+
+      await page.getByTestId('nav-settings-btn').click();
+      await page.waitForSelector('[data-testid="settings-memory-brain-card"]');
+      await page.waitForSelector('[data-testid="settings-updates-card"]');
+      expect(await page.getByTestId('settings-version-badge').innerText()).toBe('v0.9.0');
+      await page.getByTestId('settings-check-updates-btn').click();
+      await page.waitForSelector('[data-testid="settings-install-update-btn"]');
+      expect(await page.getByTestId('settings-update-status').innerText()).toContain('0.9.5');
+      expect(await page.getByTestId('memory-list').innerText()).toContain('Always write tests');
+
+      await page.getByTestId('memory-title-input').fill('Keep Imports Clean');
+      await page.getByTestId('memory-content-input').fill('Verify relative imports exist before saving.');
+      await page.getByTestId('memory-add-btn').click();
+      await page.waitForFunction(() => document.querySelector('[data-testid="memory-list"]')?.textContent?.includes('Keep Imports Clean'));
+      const beforeDelCount = await page.locator('[data-testid^="memory-delete-"]').count();
+      await page.locator('[data-testid^="memory-delete-"]').first().click();
+      await page.waitForFunction(
+        (expected) => document.querySelectorAll('[data-testid^="memory-delete-"]').length === expected,
+        beforeDelCount - 1,
+      );
+      expect(await page.locator('select').count()).toBe(0);
+
+      await ctx.close();
+    } finally {
+      await browser.close();
+      try { fs.rmSync(tmpWs, { recursive: true, force: true }); } catch {}
+    }
+  }, 90000);
+
+  it('v0.9.0 Real Runtime API Parity: Unmocked Bot Squads, /learn Memory Brain, Built-in Static Live Preview, Terminal 1-Click Fix, Windows Enum & Context Compact', async () => {
+    const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'geminibots-v090-real-'));
+    fs.writeFileSync(
+      path.join(tmpWs, 'index.html'),
+      '<!doctype html><html><body><h1 id="real-preview-h1">Real Rust Static Preview</h1><button id="hero-cta">Launch</button></body></html>',
+      'utf8',
+    );
+    fs.writeFileSync(path.join(tmpWs, 'app.ts'), 'export const version = "0.9.0";\n', 'utf8');
+
+    const selWs = await api('/api/workspaces', {
+      method: 'POST',
+      body: JSON.stringify({ root_path: tmpWs }),
+    });
+    expect(selWs.ok).toBe(true);
+
+    const realConv = await api('/api/conversations', {
+      method: 'POST',
+      body: JSON.stringify({ title: 'Real Runtime Parity', workspace_root: tmpWs }),
+    });
+    expect(realConv.ok).toBe(true);
+
+    const exe = findBrowserExe();
+    const browser = await chromium.launch({ headless: true, executablePath: exe });
+    try {
+      const ctx = await browser.newContext({ viewport: { width: 1360, height: 860 } });
+      const page = await ctx.newPage();
+
+      await page.goto('http://127.0.0.1:4173', { waitUntil: 'networkidle' });
+      const skipBtn = page.getByRole('button', { name: /Continue|Offline|Skip/i });
+      if (await skipBtn.isVisible().catch(() => false)) await skipBtn.click();
+
+      // 1. Real Bot Studio 1-Click Squad Deploy against compiled Rust /api/bots/squad
+      await page.getByRole('button', { name: 'Bot Studio', exact: true }).click();
+      await page.waitForSelector('[data-testid="bot-squads-section"]');
+      await page.getByTestId('deploy-squad-web_studio').click();
+      await page.waitForSelector('[data-testid="squad-deploy-notice"]');
+      expect(await page.getByTestId('squad-deploy-notice').innerText()).toMatch(/Deployed Web Studio Squad|3 bots ready/i);
+
+      // 2. Real /learn global: works WITHOUT Google Sign-In and persists into Memory Brain Settings
+      await page.getByTestId(`conv-row-${realConv.json.id}`).locator('button.nav-btn').click();
+      await page.waitForSelector('[data-testid="composer-input"]');
+      await page.getByTestId('composer-input').fill('/learn global: Always verify TypeScript builds cleanly');
+      await page.getByTestId('send-prompt-btn').click();
+      await page.waitForFunction(() => document.body.innerText.includes('Saved rule to Memory Brain'));
+
+      await page.getByTestId('nav-settings-btn').click();
+      await page.waitForSelector('[data-testid="memory-list"]');
+      await page.waitForFunction(() =>
+        (document.querySelector('[data-testid="memory-list"]')?.textContent || '').includes(
+          'Always verify TypeScript builds cleanly',
+        ),
+      );
+      const memCountBefore = await page.locator('[data-testid^="memory-delete-"]').count();
+      expect(memCountBefore).toBeGreaterThan(0);
+      await page.locator('[data-testid^="memory-delete-"]').first().click();
+      await page.waitForFunction(
+        (expected) => document.querySelectorAll('[data-testid^="memory-delete-"]').length === expected,
+        memCountBefore - 1,
+      );
+
+      // 3. Real pure-Rust built-in static Live App Preview (/api/preview/start|status|stop) + Quick Terminal failure 1-Click Fix
+      await page.getByTestId(`conv-row-${realConv.json.id}`).locator('button.nav-btn').click();
+      await page.waitForSelector('[data-testid="toggle-code-panel-btn"]');
+      if (!(await page.getByTestId('code-tab-preview').isVisible().catch(() => false))) {
+        await page.getByTestId('toggle-code-panel-btn').click();
+      }
+      await page.getByTestId('code-tab-preview').click();
+      await page.waitForSelector('[data-testid="live-preview-pane"]');
+      await page.getByTestId('preview-start-btn').click();
+      await page.waitForSelector('[data-testid="live-preview-iframe"]', { timeout: 15000 });
+      await page.waitForSelector('[data-testid="preview-stop-btn"]');
+      const previewUrl = await page.getByTestId('preview-url-input').inputValue();
+      expect(previewUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+/);
+      const fetchedPreview = await fetch(previewUrl);
+      expect(fetchedPreview.ok).toBe(true);
+      expect(await fetchedPreview.text()).toContain('Real Rust Static Preview');
+      await page.getByTestId('preview-stop-btn').click();
+      await page.waitForFunction(() => document.querySelectorAll('[data-testid="preview-stop-btn"]').length === 0);
+
+      await page.getByTestId('code-terminal-toggle-btn').click();
+      await page.getByTestId('code-terminal-input').fill('node -e "console.error(\'REAL_RUNTIME_ERR\'); process.exit(2)"');
+      await page.getByTestId('code-terminal-run-btn').click();
+      await page.waitForSelector('[data-testid="terminal-fix-error-btn"]', { timeout: 15000 });
+      await page.getByTestId('terminal-fix-error-btn').click();
+      expect(await page.getByTestId('composer-input').inputValue()).toContain('REAL_RUNTIME_ERR');
+
+      // 4. Real Computer Windows Enum + Context Compact + Updates endpoint parity
+      const winRes = await api('/api/computer/windows');
+      expect(winRes.ok).toBe(true);
+      expect(Array.isArray(winRes.json.windows)).toBe(true);
+
+      const compactRes = await api('/api/context/compact', {
+        method: 'POST',
+        body: JSON.stringify({
+          conversation_id: realConv.json.id,
+          turns: [{ id: 'u1', role: 'user', content: 'Fix REAL_RUNTIME_ERR in app.ts', tool_call_id: null, has_pending_tool_call: false }],
+          changed_files: ['app.ts'],
+          last_test: 'exit 2: node',
+        }),
+      });
+      expect(compactRes.ok).toBe(true);
+      expect(compactRes.json.compaction?.checkpoint?.changed_files).toContain('app.ts');
+
+      await ctx.close();
+    } finally {
+      await browser.close();
+      try { fs.rmSync(tmpWs, { recursive: true, force: true }); } catch {}
     }
   }, 60000);
 });

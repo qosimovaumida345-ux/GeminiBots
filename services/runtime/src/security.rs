@@ -124,7 +124,13 @@ pub fn redact_sensitive_text(input: &str, known_secrets: &[String]) -> String {
     let patterns = [
         r"(?i)(nvapi-[A-Za-z0-9_\-]{12,})",
         r"(?i)(sk-or-v1-[A-Za-z0-9]{16,})",
+        r"(?i)(sk_live_[A-Za-z0-9]{12,})",
         r"(?i)(sk-[A-Za-z0-9_\-]{16,})",
+        r"(ghp_[A-Za-z0-9]{20,})",
+        r"(github_pat_[A-Za-z0-9_]{20,})",
+        r"(AIza[0-9A-Za-z_\-]{20,})",
+        r"(AKIA[0-9A-Z]{16})",
+        r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
         r"(?i)(Bearer\s+[A-Za-z0-9._\-]{12,})",
         r"(?i)(Cookie:\s*[^\r\n]+)",
         r"(?i)(Set-Cookie:\s*[^\r\n]+)",

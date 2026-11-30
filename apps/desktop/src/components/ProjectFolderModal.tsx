@@ -86,7 +86,7 @@ export const ProjectFolderModal: React.FC<Props> = ({
         >
           <div style={{ display: 'flex', gap: 8 }}>
             <input
-              className="studio-input"
+              className="studio-input privacy-sensitive"
               data-testid="project-folder-input"
               placeholder="C:\Users\name\Projects\my-app"
               value={pathInput}
@@ -145,7 +145,7 @@ export const ProjectFolderModal: React.FC<Props> = ({
                 >
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
                     <Folder size={14} style={{ flexShrink: 0, color: 'var(--text-muted)' }} />
-                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    <span className="privacy-sensitive" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                       {w.root_path}
                     </span>
                   </span>

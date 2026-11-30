@@ -1,7 +1,9 @@
 use gemini_bots_runtime::db::Database;
 use gemini_bots_runtime::engine::RunManager;
 use gemini_bots_runtime::google_auth::GoogleAuthManager;
-use gemini_bots_runtime::server::{build_router, AppState};
+use gemini_bots_runtime::server::{
+    build_router, spawn_background_scheduler, AppState, PreviewManager,
+};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -59,8 +61,10 @@ async fn main() -> anyhow::Result<()> {
         runtime_dir,
         global_skills_dir,
         scope_nonce: Arc::new(Mutex::new(uuid::Uuid::new_v4().to_string())),
+        preview: Arc::new(tokio::sync::Mutex::new(PreviewManager::default())),
     };
 
+    spawn_background_scheduler(state.clone());
     let app = build_router(state);
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     tracing::info!("Gemini Bots Runtime listening on http://{addr}");

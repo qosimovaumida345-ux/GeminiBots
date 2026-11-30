@@ -35,7 +35,7 @@ export const ApprovalCard: React.FC<Props> = ({ approval, onDecide }) => {
 
       <div style={{ fontSize: 12.5, color: 'var(--text-muted)', marginBottom: 10, display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 4, minWidth: 0 }}>
         <div style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}><strong>Goal:</strong> {approval.goal}</div>
-        <div style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}><strong>Workspace:</strong> <code>{approval.workspace_root}</code></div>
+        <div style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}><strong>Workspace:</strong> <code className="privacy-sensitive">{approval.workspace_root}</code></div>
         {approval.files.length > 0 && (
           <div style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}><strong>Files:</strong> {approval.files.map((f) => <code key={f} style={{ marginRight: 6 }}>{f}</code>)}</div>
         )}

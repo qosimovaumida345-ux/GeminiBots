@@ -485,22 +485,86 @@ pub fn check_pre_tool_hooks(tool_name: &str, args: &serde_json::Value) -> Result
             .or_else(|| args.get("replacement"))
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let secret_markers = [
-            "nvapi-",
-            "sk-or-v1-",
-            "sk_live_",
-            "-----BEGIN RSA PRIVATE KEY-----",
-            "-----BEGIN OPENSSH PRIVATE KEY-----",
-        ];
-        for m in secret_markers {
-            if text.contains(m) {
+        check_secret_write_payload(text)?;
+    }
+    Ok(())
+}
+
+/// Checks outgoing source/code text for leaked credentials or private keys before writing to disk.
+pub fn check_secret_write_payload(text: &str) -> Result<()> {
+    let secret_markers = [
+        "nvapi-",
+        "sk-or-v1-",
+        "sk_live_",
+        "ghp_",
+        "github_pat_",
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "-----BEGIN OPENSSH PRIVATE KEY-----",
+        "-----BEGIN PRIVATE KEY-----",
+        "-----BEGIN EC PRIVATE KEY-----",
+    ];
+    for m in secret_markers {
+        if text.contains(m) {
+            return Err(anyhow!(
+                "Safety hook: blocked writing raw secret material ({m}...) to disk"
+            ));
+        }
+    }
+    let secret_regexes = [
+        ("Google API key (AIza...)", r"AIza[0-9A-Za-z_\-]{20,}"),
+        ("AWS Access Key (AKIA...)", r"AKIA[0-9A-Z]{16}"),
+    ];
+    for (label, pat) in secret_regexes {
+        if let Ok(re) = regex::Regex::new(pat) {
+            if re.is_match(text) {
                 return Err(anyhow!(
-                    "Safety hook: blocked writing raw secret material ({m}...) to disk"
+                    "Safety hook: blocked writing raw secret material ({label}) to disk"
                 ));
             }
         }
     }
     Ok(())
+}
+
+/// Scans backticked relative file path references in a model response and returns any that do not exist inside `workspace_root`.
+pub fn verify_response_file_references(workspace_root: Option<&Path>, response_text: &str) -> Vec<String> {
+    let Some(ws) = workspace_root else {
+        return Vec::new();
+    };
+    let Ok(re) = regex::Regex::new(r"`([A-Za-z0-9_.\-/\\]+)`") else {
+        return Vec::new();
+    };
+    let mut missing = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let exts = [
+        ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".json", ".toml", ".py", ".html",
+        ".css", ".scss", ".md", ".yaml", ".yml", ".sql",
+    ];
+    for cap in re.captures_iter(response_text) {
+        let token = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+        if token.len() < 3
+            || token.starts_with('/')
+            || token.starts_with("http")
+            || token.contains("..")
+            || token.contains('*')
+        {
+            continue;
+        }
+        let has_sep = token.contains('/') || token.contains('\\');
+        let has_ext = exts.iter().any(|e| token.to_ascii_lowercase().ends_with(e));
+        if !(has_sep && has_ext) {
+            continue;
+        }
+        if !seen.insert(token.to_string()) {
+            continue;
+        }
+        if let Ok(resolved) = resolve_within_workspace(ws, token) {
+            if !resolved.exists() {
+                missing.push(token.to_string());
+            }
+        }
+    }
+    missing
 }
 
 /// Safe read-only Git inspector (`status`, `diff`, `log`).
@@ -626,12 +690,17 @@ pub fn detect_workspace_tasks(workspace_root: &Path) -> Vec<DetectedTaskCommand>
         if let Ok(raw) = std::fs::read_to_string(&pkg_path) {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
                 if let Some(scripts) = v.get("scripts").and_then(|s| s.as_object()) {
-                    for name in ["test", "lint", "typecheck", "build"] {
+                    for name in ["test", "lint", "typecheck", "build", "dev", "preview", "start", "serve"] {
                         if scripts.contains_key(name) {
+                            let kind = if matches!(name, "dev" | "preview" | "start" | "serve") {
+                                "preview"
+                            } else {
+                                name
+                            };
                             tasks.push(DetectedTaskCommand {
                                 id: format!("npm_{name}"),
                                 label: format!("npm run {name}"),
-                                kind: name.to_string(),
+                                kind: kind.to_string(),
                                 executable: if cfg!(windows) { "npm.cmd".into() } else { "npm".into() },
                                 args: vec!["run".into(), name.into()],
                                 source: "package.json".into(),
@@ -639,6 +708,26 @@ pub fn detect_workspace_tasks(workspace_root: &Path) -> Vec<DetectedTaskCommand>
                         }
                     }
                 }
+            }
+        }
+    }
+    if !tasks.iter().any(|t| t.kind == "preview") {
+        for cand in ["index.html", "public/index.html", "dist/index.html"] {
+            if workspace_root.join(cand).exists() {
+                let rel_dir = Path::new(cand)
+                    .parent()
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| ".".into());
+                tasks.push(DetectedTaskCommand {
+                    id: "static_preview".into(),
+                    label: format!("Static Preview ({cand})"),
+                    kind: "preview".into(),
+                    executable: "internal_static".into(),
+                    args: vec![rel_dir],
+                    source: cand.into(),
+                });
+                break;
             }
         }
     }
@@ -775,7 +864,7 @@ pub async fn run_terminal_command(
 }
 
 #[cfg(windows)]
-struct JobGuard(windows_sys::Win32::Foundation::HANDLE);
+pub struct JobGuard(windows_sys::Win32::Foundation::HANDLE);
 
 #[cfg(windows)]
 unsafe impl Send for JobGuard {}
@@ -791,7 +880,7 @@ impl Drop for JobGuard {
 }
 
 #[cfg(windows)]
-fn attach_to_kill_on_close_job(pid: u32) -> Option<JobGuard> {
+pub fn attach_to_kill_on_close_job(pid: u32) -> Option<JobGuard> {
     use std::mem::size_of;
     use std::ptr;
     use windows_sys::Win32::Foundation::CloseHandle;
@@ -885,5 +974,31 @@ mod tests {
         let res = run_terminal_command(dir.path(), spec, rx).await.unwrap();
         assert!(res.canceled);
         assert!(res.duration_ms < 7500);
+    }
+
+    #[test]
+    fn secret_hook_blocks_new_key_patterns_and_path_verifier_flags_missing() {
+        for bad in [
+            "const k = 'ghp_1234567890abcdefghij123456';",
+            "const k2 = 'github_pat_11AAAAAA_0123456789abcdef';",
+            "const g = 'AIzaSyDummyKeyForTest123456789012345';",
+            "const aws = 'AKIA1234567890ABCDEF';",
+            "-----BEGIN PRIVATE KEY-----\nABC",
+        ] {
+            assert!(
+                check_secret_write_payload(bad).is_err(),
+                "Expected secret hook to block: {bad}"
+            );
+        }
+        assert!(check_secret_write_payload("const ok = 'hello world';").is_ok());
+
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/real.ts"), "export {};").unwrap();
+        let missing = verify_response_file_references(
+            Some(dir.path()),
+            "Updated `src/real.ts` and referenced `src/ghost_file.ts`.",
+        );
+        assert_eq!(missing, vec!["src/ghost_file.ts"]);
     }
 }

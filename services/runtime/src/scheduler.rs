@@ -106,6 +106,127 @@ pub fn evaluate_misfire_recovery(
     Ok(res > 0)
 }
 
+#[derive(Debug, Clone)]
+pub struct DueScheduleItem {
+    pub id: String,
+    pub name: String,
+    pub workspace_root: Option<String>,
+    pub bot_id: String,
+    pub prompt: String,
+    pub cron_expr: Option<String>,
+    pub one_shot_at: Option<String>,
+    pub timezone: String,
+    pub misfire_policy: String,
+    pub slot_time_utc: DateTime<Utc>,
+    pub schedule_run_id: String,
+}
+
+/// Atomically finds and claims due local schedules (`status = 'active'`) and advances `next_run_utc`.
+pub fn claim_due_local_schedules(db: &Database, now_utc: DateTime<Utc>) -> Result<Vec<DueScheduleItem>> {
+    let candidates: Vec<(String, String, Option<String>, String, String, Option<String>, Option<String>, String, String, String)> = {
+        let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, workspace_root, bot_id, prompt, cron_expr, one_shot_at, timezone, misfire_policy, next_run_utc
+             FROM schedules
+             WHERE scope = 'local' AND status = 'active' AND next_run_utc IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
+            ))
+        })?;
+        rows.filter_map(|x| x.ok()).collect()
+    };
+
+    let mut claimed = Vec::new();
+    for (id, name, ws, bot_id, prompt, cron_expr, one_shot_at, tz, misfire_policy, next_utc_str) in candidates {
+        let Ok(slot_dt) = DateTime::parse_from_rfc3339(&next_utc_str) else {
+            continue;
+        };
+        let slot_utc = slot_dt.with_timezone(&Utc);
+        if slot_utc > now_utc {
+            continue;
+        }
+        let lag_secs = (now_utc - slot_utc).num_seconds();
+        let skipped = lag_secs > 120 && misfire_policy == "skip";
+
+        let next_after: Option<String> = if let Some(ref expr) = cron_expr {
+            preview_next_runs(expr, &tz, now_utc + chrono::Duration::seconds(1), 1)
+                .ok()
+                .and_then(|v| v.into_iter().next())
+                .map(|d| d.to_rfc3339())
+        } else {
+            None
+        };
+        let next_status = if cron_expr.is_some() { "active" } else { "completed" };
+
+        let sr_id = format!("sr_{}", uuid::Uuid::new_v4().simple());
+        let inserted = {
+            let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+            let ins = conn.execute(
+                "INSERT OR IGNORE INTO schedule_runs(id, schedule_id, slot_time_utc, status, started_at) VALUES (?1,?2,?3,?4,?5)",
+                params![
+                    sr_id,
+                    id,
+                    slot_utc.to_rfc3339(),
+                    if skipped { "skipped" } else { "running" },
+                    now_utc.to_rfc3339()
+                ],
+            )?;
+            conn.execute(
+                "UPDATE schedules SET next_run_utc = ?2, status = ?3 WHERE id = ?1",
+                params![id, next_after, next_status],
+            )?;
+            ins
+        };
+        if inserted > 0 && !skipped {
+            claimed.push(DueScheduleItem {
+                id,
+                name,
+                workspace_root: ws,
+                bot_id,
+                prompt,
+                cron_expr,
+                one_shot_at,
+                timezone: tz,
+                misfire_policy,
+                slot_time_utc: slot_utc,
+                schedule_run_id: sr_id,
+            });
+        }
+    }
+    Ok(claimed)
+}
+
+pub fn finish_schedule_run(
+    db: &Database,
+    schedule_id: &str,
+    schedule_run_id: &str,
+    status: &str,
+    outcome_summary: &str,
+) -> Result<()> {
+    let now = Utc::now().to_rfc3339();
+    let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+    conn.execute(
+        "UPDATE schedule_runs SET status = ?2, outcome_summary = ?3, ended_at = ?4 WHERE id = ?1",
+        params![schedule_run_id, status, outcome_summary, now],
+    )?;
+    conn.execute(
+        "UPDATE schedules SET last_run_utc = ?2, last_outcome = ?3 WHERE id = ?1",
+        params![schedule_id, now, outcome_summary],
+    )?;
+    Ok(())
+}
+
 pub fn create_local_schedule(
     db: &Database,
     name: &str,

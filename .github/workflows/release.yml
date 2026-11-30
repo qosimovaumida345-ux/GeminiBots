@@ -31,18 +31,52 @@ jobs:
           npm install
           npm run test:runtime
           npm run test:desktop
+          npm run test:web
           npm run test:cloud
           npm run test:sandbox
 
       - name: Build sidecar and NSIS Windows installer
+        shell: pwsh
         env:
           GEMINI_BOTS_GOOGLE_CLIENT_ID: ${{ secrets.GEMINI_BOTS_GOOGLE_CLIENT_ID }}
           GEMINI_BOTS_GOOGLE_CLIENT_SECRET: ${{ secrets.GEMINI_BOTS_GOOGLE_CLIENT_SECRET }}
           GEMINI_BOTS_CLOUD_URL: ${{ vars.GEMINI_BOTS_CLOUD_URL || 'https://gemini-bots-api.onrender.com' }}
-        run: npm run build:installer
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            Write-Warning "TAURI_SIGNING_PRIVATE_KEY secret is not configured; building NSIS installer without Tauri v2 updater .sig / latest.json artifacts."
+            Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY -ErrorAction SilentlyContinue
+            Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
+            $overridePath = Join-Path $env:TEMP "tauri-no-updater.json"
+            [System.IO.File]::WriteAllText($overridePath, '{"bundle":{"createUpdaterArtifacts":false}}', [System.Text.UTF8Encoding]::new($false))
+            npm run build:sidecar
+            if ($LASTEXITCODE -ne 0) { throw "build:sidecar failed with exit code $LASTEXITCODE" }
+            npm --prefix apps/desktop run tauri:build -- --config "$overridePath"
+            if ($LASTEXITCODE -ne 0) { throw "tauri:build failed with exit code $LASTEXITCODE" }
+          } else {
+            Write-Output "TAURI_SIGNING_PRIVATE_KEY detected; building NSIS installer with signed Tauri v2 updater artifacts."
+            if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD)) {
+              Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
+            }
+            $tauriConf = Get-Content "apps/desktop/src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
+            if (-not $tauriConf.bundle.createUpdaterArtifacts) {
+              $overridePath = Join-Path $env:TEMP "tauri-enable-updater.json"
+              [System.IO.File]::WriteAllText($overridePath, '{"bundle":{"createUpdaterArtifacts":true}}', [System.Text.UTF8Encoding]::new($false))
+              npm run build:sidecar
+              if ($LASTEXITCODE -ne 0) { throw "build:sidecar failed with exit code $LASTEXITCODE" }
+              npm --prefix apps/desktop run tauri:build -- --config "$overridePath"
+              if ($LASTEXITCODE -ne 0) { throw "tauri:build failed with exit code $LASTEXITCODE" }
+            } else {
+              npm run build:installer
+              if ($LASTEXITCODE -ne 0) { throw "build:installer failed with exit code $LASTEXITCODE" }
+            }
+          }
 
-      - name: Prepare SHA256SUMS and signing status
+      - name: Prepare SHA256SUMS, updater signature, and signing status
         shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: |
           $nsisDir = "apps/desktop/src-tauri/target/release/bundle/nsis"
           $exe = Get-ChildItem $nsisDir -Filter "*-setup.exe" | Select-Object -First 1
@@ -53,9 +87,21 @@ jobs:
           Copy-Item "CHANGELOG.md" "release-assets/CHANGELOG.md"
           $hash = (Get-FileHash "release-assets/$($exe.Name)" -Algorithm SHA256).Hash.ToLower()
           "$hash  $($exe.Name)" | Out-File -Encoding ascii "release-assets/SHA256SUMS.txt"
+
+          $sig = Get-ChildItem $nsisDir -Filter "*-setup.exe.sig" | Select-Object -First 1
+          if (-not [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            if (-not $sig) {
+              throw "TAURI_SIGNING_PRIVATE_KEY was provided, but no *-setup.exe.sig artifact was produced in $nsisDir"
+            }
+            Copy-Item $sig.FullName "release-assets/$($sig.Name)"
+            Write-Output "Tauri v2 updater signature prepared: $($sig.Name)"
+          } else {
+            Write-Output "Tauri v2 updater status: skipped (.sig and latest.json omitted because TAURI_SIGNING_PRIVATE_KEY is empty)"
+          }
           Write-Output "Authenticode signing status: unsigned (signing kaliti RELEASE_CERT ulanmaguncha)"
 
       - name: Create Draft GitHub Release
+        id: create_release
         uses: softprops/action-gh-release@v2
         with:
           draft: true
@@ -66,14 +112,82 @@ jobs:
             release-assets/SHA256SUMS.txt
             release-assets/THIRD_PARTY_LICENSES.txt
 
-      - name: Verify downloaded draft asset SHA-256 and publish
+      - name: Upload Tauri updater latest.json, verify SHA-256, and publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh
         run: |
-          gh release download ${{ github.ref_name }} -p "*-setup.exe" -D verify-dl
+          $tag = "${{ github.ref_name }}"
+          $releaseId = "${{ steps.create_release.outputs.id }}"
+          $releaseJson = gh api "repos/${{ github.repository }}/releases/$releaseId"
+          if ($LASTEXITCODE -ne 0) { throw "gh api release lookup failed with exit code $LASTEXITCODE" }
+          $releaseInfo = $releaseJson | ConvertFrom-Json
+          $uploadedExe = $releaseInfo.assets | Where-Object { $_.name -like "*-setup.exe" } | Select-Object -First 1
+          if (-not $uploadedExe) {
+            throw "Uploaded *-setup.exe asset not found on draft release $tag"
+          }
+
+          $canonicalUrl = "https://github.com/${{ github.repository }}/releases/download/$tag/$([System.Uri]::EscapeDataString($uploadedExe.name))"
+          $downloadUrl = $uploadedExe.browser_download_url
+          if ([string]::IsNullOrWhiteSpace($downloadUrl) -or $downloadUrl -match '/releases/download/untagged-') {
+            $downloadUrl = $canonicalUrl
+          }
+
+          $sigFile = Get-ChildItem release-assets -Filter "*-setup.exe.sig" -ErrorAction SilentlyContinue | Select-Object -First 1
+          $latestJsonPath = $null
+          $manifest = $null
+          if ($sigFile) {
+            $sigContent = (Get-Content $sigFile.FullName -Raw).Trim()
+            if ([string]::IsNullOrWhiteSpace($sigContent)) {
+              throw "Updater signature file $($sigFile.Name) is empty"
+            }
+            $version = $tag -replace '^[vV]', ''
+            $notes = (Get-Content "CHANGELOG.md" -Raw).Trim()
+            if ($notes.Length -gt 8000) {
+              $notes = $notes.Substring(0, 8000)
+            }
+            $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            $manifest = [ordered]@{
+              version   = $version
+              notes     = $notes
+              pub_date  = $pubDate
+              platforms = [ordered]@{
+                "windows-x86_64" = [ordered]@{
+                  signature = $sigContent
+                  url       = $downloadUrl
+                }
+              }
+            }
+            $latestJsonPath = Join-Path (Resolve-Path "release-assets").Path "latest.json"
+            $manifestJson = $manifest | ConvertTo-Json -Depth 6
+            [System.IO.File]::WriteAllText($latestJsonPath, $manifestJson, [System.Text.UTF8Encoding]::new($false))
+            gh release upload $tag $sigFile.FullName $latestJsonPath --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload (.sig / latest.json) failed with exit code $LASTEXITCODE" }
+            Write-Output "Uploaded Tauri v2 updater manifest latest.json -> $downloadUrl"
+          } else {
+            Write-Warning "Skipping .sig and latest.json upload: TAURI_SIGNING_PRIVATE_KEY was not configured."
+          }
+
+          gh release download $tag -p "*-setup.exe" -D verify-dl
+          if ($LASTEXITCODE -ne 0) { throw "gh release download failed with exit code $LASTEXITCODE" }
           $dl = Get-ChildItem verify-dl -Filter "*-setup.exe" | Select-Object -First 1
           $expected = (Get-Content release-assets/SHA256SUMS.txt).Split(' ')[0]
           $actual = (Get-FileHash $dl.FullName -Algorithm SHA256).Hash.ToLower()
           if ($expected -ne $actual) { throw "SHA-256 mismatch: $expected != $actual" }
-          gh release edit ${{ github.ref_name }} --draft=false
+          gh release edit $tag --draft=false
+          if ($LASTEXITCODE -ne 0) { throw "gh release edit --draft=false failed with exit code $LASTEXITCODE" }
+
+          if ($manifest -and $latestJsonPath) {
+            $pubJson = gh api "repos/${{ github.repository }}/releases/$releaseId"
+            if ($LASTEXITCODE -eq 0) {
+              $pubInfo = $pubJson | ConvertFrom-Json
+              $pubExe = $pubInfo.assets | Where-Object { $_.name -like "*-setup.exe" } | Select-Object -First 1
+              if ($pubExe -and $pubExe.browser_download_url -and ($pubExe.browser_download_url -notmatch '/releases/download/untagged-') -and ($pubExe.browser_download_url -ne $downloadUrl)) {
+                $manifest.platforms["windows-x86_64"].url = $pubExe.browser_download_url
+                [System.IO.File]::WriteAllText($latestJsonPath, ($manifest | ConvertTo-Json -Depth 6), [System.Text.UTF8Encoding]::new($false))
+                gh release upload $tag $latestJsonPath --clobber
+                if ($LASTEXITCODE -ne 0) { throw "Post-publish latest.json URL sync upload failed with exit code $LASTEXITCODE" }
+                Write-Output "Synced latest.json url to published asset URL: $($pubExe.browser_download_url)"
+              }
+            }
+          }

@@ -68,7 +68,7 @@ export const WindowTitleBar: React.FC<{
           Gemini Bots
         </span>
         {subtitle && (
-          <span style={{ fontSize: 11.5, color: 'var(--text-subtle)' }} data-tauri-drag-region>
+          <span className="privacy-sensitive" style={{ fontSize: 11.5, color: 'var(--text-subtle)' }} data-tauri-drag-region>
             &middot; {subtitle}
           </span>
         )}

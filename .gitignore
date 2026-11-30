@@ -23,6 +23,8 @@ apps/desktop/src-tauri/binaries/*.exe
 # Environment & secrets
 .env
 .env.*
+*.local
+.env.tauri-signing.local
 !.env.example
 *.key
 *.pem

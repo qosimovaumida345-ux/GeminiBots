@@ -114,6 +114,8 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .manage(conn_state.clone())
         .invoke_handler(tauri::generate_handler![
             get_runtime_connection,
@@ -198,7 +200,7 @@ pub fn run() {
                 let _ = overlay.set_ignore_cursor_events(true);
             }
 
-            // Poll runtime computer state to drive the click-through Blue -> Rainbow screen edge glow + Bot Cursor
+            // Poll runtime computer state to drive the click-through Blue-only screen edge glow + multi-monitor Bot Cursor
             {
                 let poll_app = handle.clone();
                 let poll_conn = conn_state.clone();
@@ -208,8 +210,10 @@ pub fn run() {
                         .build()
                         .unwrap_or_else(|_| reqwest::Client::new());
                     let mut was_visible = false;
+                    let mut last_monitor_bounds: Option<(i32, i32, u32, u32)> = None;
                     loop {
-                        tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+                        let sleep_ms = if was_visible { 95 } else { 160 };
+                        tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
                         if poll_conn.quitting.load(Ordering::SeqCst) {
                             break;
                         }
@@ -227,28 +231,80 @@ pub fn run() {
                                             let glow_mode = st.get("glow_mode").and_then(|v| v.as_str()).unwrap_or("none");
                                             let phase = st.get("phase").and_then(|v| v.as_str()).unwrap_or("idle");
                                             let active = st.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
-                                            let should_show = (glow_mode == "blue" || glow_mode == "rainbow")
-                                                && (phase == "planning" || phase == "executing" || active);
+                                            let is_terminal_phase = matches!(phase, "idle" | "done" | "error");
+                                            let should_show = glow_mode == "blue"
+                                                && !is_terminal_phase
+                                                && (active || matches!(phase, "planning" | "executing" | "verifying"));
                                             if let Some(overlay) = poll_app.get_webview_window("computer-overlay") {
+                                                let mut payload = st.clone();
                                                 if should_show {
                                                     let _ = overlay.set_ignore_cursor_events(true);
-                                                    if !was_visible {
-                                                        if let Ok(Some(mon)) = poll_app.primary_monitor() {
-                                                            let sz = mon.size();
-                                                            let pos = mon.position();
+                                                    let sx = st.get("screen_cursor_x").and_then(|v| v.as_i64());
+                                                    let sy = st.get("screen_cursor_y").and_then(|v| v.as_i64());
+
+                                                    let target_mon = poll_app
+                                                        .available_monitors()
+                                                        .ok()
+                                                        .and_then(|mons| {
+                                                            if let (Some(cx), Some(cy)) = (sx, sy) {
+                                                                mons.iter()
+                                                                    .find(|m| {
+                                                                        let mp = m.position();
+                                                                        let ms = m.size();
+                                                                        cx >= mp.x as i64
+                                                                            && cx < mp.x as i64 + ms.width as i64
+                                                                            && cy >= mp.y as i64
+                                                                            && cy < mp.y as i64 + ms.height as i64
+                                                                    })
+                                                                    .cloned()
+                                                            } else {
+                                                                None
+                                                            }
+                                                        })
+                                                        .or_else(|| poll_app.primary_monitor().ok().flatten());
+
+                                                    if let Some(mon) = target_mon {
+                                                        let sz = mon.size();
+                                                        let pos = mon.position();
+                                                        let scale = mon.scale_factor();
+                                                        let bounds = (pos.x, pos.y, sz.width, sz.height);
+                                                        if !was_visible || last_monitor_bounds != Some(bounds) {
                                                             let _ = overlay.set_position(PhysicalPosition::new(pos.x, pos.y));
                                                             let _ = overlay.set_size(PhysicalSize::new(sz.width, sz.height));
+                                                            last_monitor_bounds = Some(bounds);
                                                         }
+                                                        if let Some(obj) = payload.as_object_mut() {
+                                                            obj.insert("glow_mode".into(), serde_json::json!("blue"));
+                                                            obj.insert("mon_x".into(), serde_json::json!(pos.x));
+                                                            obj.insert("mon_y".into(), serde_json::json!(pos.y));
+                                                            obj.insert("mon_width".into(), serde_json::json!(sz.width));
+                                                            obj.insert("mon_height".into(), serde_json::json!(sz.height));
+                                                            obj.insert("mon_scale".into(), serde_json::json!(scale));
+                                                            if let (Some(cx), Some(cy)) = (sx, sy) {
+                                                                obj.insert("relative_cursor_x".into(), serde_json::json!(cx - pos.x as i64));
+                                                                obj.insert("relative_cursor_y".into(), serde_json::json!(cy - pos.y as i64));
+                                                            }
+                                                        }
+                                                    }
+
+                                                    if !was_visible {
                                                         let _ = overlay.show();
                                                         let _ = overlay.set_ignore_cursor_events(true);
                                                         was_visible = true;
                                                     }
-                                                    let _ = overlay.emit("computer-overlay-state", st.clone());
+                                                    let _ = overlay.emit("computer-overlay-state", payload.clone());
+                                                    let _ = overlay.emit("computer-overlay-update", payload);
                                                 } else if was_visible {
-                                                    let _ = overlay.emit("computer-overlay-state", st.clone());
+                                                    if let Some(obj) = payload.as_object_mut() {
+                                                        obj.insert("active".into(), serde_json::json!(false));
+                                                        obj.insert("glow_mode".into(), serde_json::json!("none"));
+                                                    }
+                                                    let _ = overlay.emit("computer-overlay-state", payload.clone());
+                                                    let _ = overlay.emit("computer-overlay-update", payload);
                                                     let _ = overlay.hide();
                                                     let _ = overlay.set_ignore_cursor_events(true);
                                                     was_visible = false;
+                                                    last_monitor_bounds = None;
                                                 }
                                             }
                                         }
@@ -347,12 +403,21 @@ pub fn run() {
 
     let exit_state = app.state::<Arc<RuntimeConnection>>().inner().clone();
     app.run(move |_app_handle, event| {
-        if let RunEvent::ExitRequested { .. } | RunEvent::Exit = event {
-            if exit_state.quitting.load(Ordering::SeqCst) {
+        match event {
+            RunEvent::ExitRequested { code: Some(_), .. } | RunEvent::Exit => {
+                exit_state.quitting.store(true, Ordering::SeqCst);
                 if let Some(child) = exit_state.child.lock().unwrap().take() {
                     let _ = child.kill();
                 }
             }
+            RunEvent::ExitRequested { code: None, .. } => {
+                if exit_state.quitting.load(Ordering::SeqCst) {
+                    if let Some(child) = exit_state.child.lock().unwrap().take() {
+                        let _ = child.kill();
+                    }
+                }
+            }
+            _ => {}
         }
     });
 }

@@ -13,7 +13,7 @@ use gemini_bots_runtime::engine::RunManager;
 use gemini_bots_runtime::google_auth::{save_stored_tokens, GoogleAuthManager, GoogleTokenBundle};
 use gemini_bots_runtime::models::{ExecutionMode, PermissionProfile};
 use gemini_bots_runtime::providers::upsert_custom_provider;
-use gemini_bots_runtime::server::{build_router, AppState};
+use gemini_bots_runtime::server::{build_router, AppState, PreviewManager};
 use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::sync::{
@@ -137,6 +137,7 @@ async fn full_agent_harness_streams_pauses_resumes_and_enforces_safety_hooks() {
         runtime_dir: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
         global_skills_dir,
         scope_nonce: Arc::new(Mutex::new("nonce-harness".into())),
+        preview: Arc::new(tokio::sync::Mutex::new(PreviewManager::default())),
     };
     let app = build_router(state);
     let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -509,6 +510,7 @@ async fn v070_lazy_skills_multibot_rename_dedup_chat_and_clean_providers() {
         runtime_dir: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
         global_skills_dir: skills_dir,
         scope_nonce: Arc::new(Mutex::new("nonce-v070".into())),
+        preview: Arc::new(tokio::sync::Mutex::new(PreviewManager::default())),
     };
     let app = build_router(state);
     let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -521,7 +523,7 @@ async fn v070_lazy_skills_multibot_rename_dedup_chat_and_clean_providers() {
 
     // 1. /healthz version & clean Gemini 4 provider/model/voice catalog (no upstream leaks)
     let hz: Value = client.get(format!("{base}/healthz")).send().await.unwrap().json().await.unwrap();
-    assert_eq!(hz["version"], "0.7.0");
+    assert_eq!(hz["version"], "0.9.0");
     let provs_json: Value = client.get(format!("{base}/api/providers")).send().await.unwrap().json().await.unwrap();
     let studio_prov = provs_json["providers"]
         .as_array()
@@ -751,6 +753,7 @@ async fn v070_workspace_plan_stall_nudges_and_completes_write() {
         runtime_dir: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
         global_skills_dir: skills_dir,
         scope_nonce: Arc::new(Mutex::new("nonce-stall".into())),
+        preview: Arc::new(tokio::sync::Mutex::new(PreviewManager::default())),
     };
     let app = build_router(state);
     let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -910,6 +913,7 @@ async fn sync_user_message_persistence_and_worker_caller_metadata() {
         runtime_dir: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
         global_skills_dir: skills_dir,
         scope_nonce: Arc::new(Mutex::new("nonce-sync".into())),
+        preview: Arc::new(tokio::sync::Mutex::new(PreviewManager::default())),
     };
     let app = build_router(state);
     let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1339,6 +1343,7 @@ async fn cloud_proxy_auth_retry_quota_voice_account_admin_and_zero_keys() {
         runtime_dir: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
         global_skills_dir: skills_dir,
         scope_nonce: Arc::new(Mutex::new("nonce-cloud".into())),
+        preview: Arc::new(tokio::sync::Mutex::new(PreviewManager::default())),
     };
     let app = build_router(state);
     let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1699,4 +1704,257 @@ async fn cloud_proxy_auth_retry_quota_voice_account_admin_and_zero_keys() {
         .await
         .unwrap();
     assert_eq!(voice_after["has_openrouter_key"], false);
+}
+
+async fn mock_council_and_inline_sse(
+    State(st): State<MockLlmState>,
+    Json(body): Json<Value>,
+) -> Sse<impl futures::stream::Stream<Item = Result<Event, Infallible>>> {
+    let idx = st.turn.fetch_add(1, Ordering::SeqCst);
+    let body_str = serde_json::to_string(&body).unwrap_or_default();
+    st.seen_prompts.lock().unwrap().push(body_str.clone());
+
+    let reply = if body_str.contains("inline code editor (Ctrl+K)") {
+        "```ts\n  return a + b;\n```".to_string()
+    } else if body_str.contains("Round 3 (Consensus Synthesis)") {
+        "Round 3 Consensus Verdict: Enable WAL mode with periodic passive checkpoints.".to_string()
+    } else if body_str.contains("Round 2 (Peer Critique)") {
+        format!("Round 2 peer critique #{idx}: Agree on WAL, watch out for long-lived readers blocking checkpoints.")
+    } else if body_str.contains("Round 1 of a multi-bot Council") {
+        format!("Round 1 independent draft #{idx}: SQLite WAL improves concurrent reads while keeping crash durability.")
+    } else {
+        "Completed cleanly with Blue edge glow.".to_string()
+    };
+
+    let chunk = json!({
+        "choices": [{ "delta": { "content": reply } }]
+    })
+    .to_string();
+    let stop = json!({
+        "choices": [{ "delta": {}, "finish_reason": "stop" }]
+    })
+    .to_string();
+
+    let s = async_stream::stream! {
+        yield Ok(Event::default().data(chunk));
+        yield Ok(Event::default().data(stop));
+        yield Ok(Event::default().data("[DONE]"));
+    };
+    Sse::new(s)
+}
+
+#[tokio::test]
+async fn v090_council_three_round_debate_and_ctrl_k_inline_patch() {
+    let mock_state = MockLlmState {
+        turn: Arc::new(AtomicUsize::new(0)),
+        seen_prompts: Arc::new(Mutex::new(Vec::new())),
+    };
+    let mock_app = Router::new()
+        .route("/v1/chat/completions", post(mock_council_and_inline_sse))
+        .with_state(mock_state.clone());
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_app).await;
+    });
+
+    let dir = tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("math.ts"), "export function add(a: number, b: number) {\n  return a - b;\n}\n").unwrap();
+
+    let db = Arc::new(Database::open_with_migrations(&dir.path().join("studio.db")).unwrap());
+    upsert_custom_provider(
+        &db,
+        Some("mock_oai".into()),
+        "Mock OpenAI".into(),
+        "openai_compat".into(),
+        format!("http://{mock_addr}/v1"),
+        Some("mock-user-model".into()),
+        None,
+        None,
+        Some("sk-mock-local-123".into()),
+    )
+    .unwrap();
+
+    let skills_dir = dir.path().join("skills");
+    std::fs::create_dir_all(&skills_dir).unwrap();
+    let runs = Arc::new(RunManager::with_dirs(
+        db.clone(),
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        skills_dir.clone(),
+    ));
+    let state = AppState {
+        db: db.clone(),
+        runs: runs.clone(),
+        google_auth: Arc::new(GoogleAuthManager::new()),
+        auth_token: None,
+        runtime_dir: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        global_skills_dir: skills_dir,
+        scope_nonce: Arc::new(Mutex::new("nonce-v090".into())),
+        preview: Arc::new(tokio::sync::Mutex::new(PreviewManager::default())),
+    };
+    let app = build_router(state);
+    let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rt_addr = rt_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(rt_listener, app).await;
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{rt_addr}");
+
+    // 1. Seed a squad so Council runs across real distinct Studio bots
+    let sq: Value = client
+        .post(format!("{base}/api/bots/squad"))
+        .json(&json!({ "preset": "bug_hunter" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sq["bots"].as_array().unwrap().len(), 3);
+
+    // 2. Run /council end-to-end (Round 1 drafts -> Round 2 critiques -> Round 3 verdict)
+    let council_res: Value = client
+        .post(format!("{base}/api/runs"))
+        .json(&json!({
+            "conversation_id": "conv_council_090",
+            "workspace_root": ws.to_string_lossy(),
+            "bot_id": "bot_koordinator",
+            "execution_mode": ExecutionMode::Execute,
+            "permission_profile": PermissionProfile::AutoApprove,
+            "provider_id": "mock_oai",
+            "model_id": "mock-user-model",
+            "user_prompt": "/council Compare SQLite WAL vs rollback journal",
+            "council_mode": true,
+            "async_mode": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(council_res["status"], "completed");
+    assert!(council_res["content"].as_str().unwrap().contains("Consensus Verdict"));
+    let reports = council_res["worker_reports"].as_array().unwrap();
+    assert!(reports.len() >= 4, "Expected both Round 1 drafts and Round 2 critiques, got {}", reports.len());
+    assert!(reports.iter().any(|r| r["phase"] == "round_1_draft"));
+    assert!(reports.iter().any(|r| r["phase"] == "round_2_critique"));
+    assert!(reports.iter().all(|r| r["task_id"].is_string() && r["bot_slug"].is_string() && r["report"].is_string()));
+
+    let run_id = council_res["run_id"].as_str().unwrap();
+    let (council_rounds_count, council_verdict_count): (i64, i64) = {
+        let conn = db.conn.lock().unwrap();
+        let rc: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM run_events WHERE run_id = ?1 AND kind = 'council_round'",
+                rusqlite::params![run_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let vc: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM run_events WHERE run_id = ?1 AND kind = 'council_verdict' AND payload_json LIKE '%Consensus Verdict%'",
+                rusqlite::params![run_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (rc, vc)
+    };
+    assert_eq!(council_rounds_count, 3);
+    assert_eq!(council_verdict_count, 1);
+
+    // 3. Ctrl+K Inline AI Patch returns diff & updated_content without mutating disk directly, including empty files!
+    let patch_res: Value = client
+        .post(format!("{base}/api/patch/inline-ai"))
+        .json(&json!({
+            "workspace_root": ws.to_string_lossy(),
+            "path": "math.ts",
+            "start_line": 2,
+            "end_line": 2,
+            "instruction": "Fix bug to add instead of subtract",
+            "provider_id": "mock_oai",
+            "model_id": "mock-user-model"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(patch_res["ok"], true);
+    assert_eq!(patch_res["original_snippet"], "  return a - b;");
+    assert_eq!(patch_res["replacement_snippet"], "  return a + b;");
+    assert!(patch_res["diff"].as_str().unwrap().contains("+  return a + b;"));
+
+    std::fs::write(ws.join("empty.ts"), "").unwrap();
+    let empty_patch: Value = client
+        .post(format!("{base}/api/patch/inline-ai"))
+        .json(&json!({
+            "workspace_root": ws.to_string_lossy(),
+            "path": "empty.ts",
+            "start_line": 1,
+            "end_line": 1,
+            "instruction": "Add export const x = 1",
+            "current_content": "",
+            "provider_id": "mock_oai",
+            "model_id": "mock-user-model"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(empty_patch["ok"], true);
+    assert!(!empty_patch["updated_content"].as_str().unwrap().is_empty());
+
+    // 4. Computer mode preserves model_id, resets active=false on completion, and NEVER emits rainbow glow
+    let comp_res: Value = client
+        .post(format!("{base}/api/runs"))
+        .json(&json!({
+            "conversation_id": "conv_comp_090",
+            "bot_id": "bot_koordinator",
+            "execution_mode": ExecutionMode::Execute,
+            "permission_profile": PermissionProfile::AutoApprove,
+            "provider_id": "mock_oai",
+            "model_id": "mock-user-model",
+            "user_prompt": "/computer check status",
+            "computer_mode": true,
+            "async_mode": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(comp_res["status"], "completed");
+    let comp_st: Value = client
+        .get(format!("{base}/api/computer/state"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(comp_st["state"]["active"], false);
+    assert_eq!(comp_st["state"]["glow_mode"], "none");
+    assert_eq!(comp_st["state"]["phase"], "idle");
+
+    let comp_run_id = comp_res["run_id"].as_str().unwrap();
+    let rainbow_count: i64 = {
+        let conn = db.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM run_events WHERE run_id = ?1 AND kind = 'computer_updated' AND LOWER(payload_json) LIKE '%rainbow%'",
+            rusqlite::params![comp_run_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(rainbow_count, 0, "Rainbow glow must NEVER be emitted");
+    assert!(mock_state.seen_prompts.lock().unwrap().iter().all(|p| p.contains("mock-user-model")));
 }

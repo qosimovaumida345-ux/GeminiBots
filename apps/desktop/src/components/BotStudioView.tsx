@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { Plus, Save, Sparkles, RotateCcw, MessageSquare } from 'lucide-react';
-import type { BotProfile, RuntimeApiClient } from '../lib/runtime';
+import { Plus, Save, Sparkles, RotateCcw, MessageSquare, Users } from 'lucide-react';
+import type { BotProfile, RuntimeApiClient, SquadPresetId } from '../lib/runtime';
 import { StudioSelect } from './StudioSelect';
 import {
   BOT_FINISHES,
@@ -22,6 +22,32 @@ const MOOD_LIST: { id: BotMood; label: string }[] = [
   { id: 'happy', label: 'Success' },
   { id: 'waiting', label: 'Waiting' },
   { id: 'error', label: 'Error' },
+];
+
+const SQUAD_PRESETS: {
+  id: SquadPresetId;
+  name: string;
+  roles: string;
+  desc: string;
+}[] = [
+  {
+    id: 'web_studio',
+    name: 'Web Studio Squad',
+    roles: 'Frontend Architect · UI Designer · QA Verifier',
+    desc: 'Deploys a coordinated web engineering team for UI, styling, and Playwright checks.',
+  },
+  {
+    id: 'bug_hunter',
+    name: 'Bug Hunter Squad',
+    roles: 'Reproducer · Root-Cause Tracer · Regression Guard',
+    desc: 'Deploys specialists that reproduce failures first, trace root causes, and verify fixes.',
+  },
+  {
+    id: 'research_council',
+    name: 'Research Council',
+    roles: 'Primary Researcher · Skeptic Critic · Synthesizer',
+    desc: 'Deploys multi-round peer debate bots for deep /council analysis and verified verdicts.',
+  },
 ];
 
 interface Props {
@@ -47,6 +73,8 @@ export const BotStudioView: React.FC<Props> = ({
   const [creating, setCreating] = useState(false);
   const [previewMood, setPreviewMood] = useState<BotMood>('idle');
   const [saving, setSaving] = useState(false);
+  const [squadBusyId, setSquadBusyId] = useState<SquadPresetId | null>(null);
+  const [squadNotice, setSquadNotice] = useState('');
   const [notice, setNotice] = useState('');
 
   const [nameInput, setNameInput] = useState('');
@@ -89,6 +117,21 @@ export const BotStudioView: React.FC<Props> = ({
     if (!creating && focusedBot) {
       await onAvatarChange(focusedBot.id, { shape, finish });
       setNotice('Bot appearance saved locally.');
+    }
+  };
+
+  const handleDeploySquad = async (preset: (typeof SQUAD_PRESETS)[number]) => {
+    setSquadBusyId(preset.id);
+    setSquadNotice('');
+    try {
+      const res = await client.createBotSquad(preset.id);
+      const count = res.bots?.length ?? res.items?.length ?? res.created_count ?? 3;
+      setSquadNotice(`Deployed ${preset.name} (${count} bots ready for chat & /council).`);
+      await onReload();
+    } catch (err: any) {
+      setSquadNotice(`Error deploying squad: ${err?.message || 'Request failed'}`);
+    } finally {
+      setSquadBusyId(null);
     }
   };
 
@@ -161,6 +204,45 @@ export const BotStudioView: React.FC<Props> = ({
           >
             <Plus size={14} /> New Bot
           </button>
+        </div>
+
+        <div className="panel-card" data-testid="bot-squads-section" style={{ display: 'grid', gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <Users size={15} color="var(--accent-blue)" />
+              <strong>1-Click Bot Squad Presets</strong>
+            </div>
+            <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+              Spawn specialized teams instantly for /teamwork, /swarm, and /council
+            </span>
+          </div>
+          <div className="squad-presets-grid">
+            {SQUAD_PRESETS.map((preset) => (
+              <div key={preset.id} className="preset-card" data-testid={`squad-preset-${preset.id}`}>
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <strong>{preset.name}</strong>
+                    <span className="badge blue">{preset.roles}</span>
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 4 }}>{preset.desc}</div>
+                </div>
+                <button
+                  type="button"
+                  className="pill-btn primary"
+                  data-testid={`deploy-squad-${preset.id}`}
+                  disabled={squadBusyId !== null}
+                  onClick={() => void handleDeploySquad(preset)}
+                >
+                  {squadBusyId === preset.id ? 'Deploying...' : 'Deploy Squad'}
+                </button>
+              </div>
+            ))}
+          </div>
+          {squadNotice && (
+            <div data-testid="squad-deploy-notice" style={{ fontSize: 12.5, color: squadNotice.startsWith('Error') ? 'var(--danger)' : 'var(--ok)' }}>
+              {squadNotice}
+            </div>
+          )}
         </div>
 
         <div className="bot-studio-grid">
