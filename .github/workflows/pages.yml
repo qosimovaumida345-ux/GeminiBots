@@ -23,10 +23,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
 
-      - name: Install dependencies
-        run: npm install
+      - name: Install dependencies (Linux native optional deps)
+        run: rm -f package-lock.json && npm install --no-audit --no-fund
 
       - name: Run web typecheck, tests, and production build
         run: npm run test:web
