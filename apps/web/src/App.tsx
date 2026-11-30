@@ -1,18 +1,23 @@
 import React, { useEffect, useState } from 'react';
 import {
+  ArrowDown,
   ArrowRight,
+  ArrowUpRight,
   Bot,
   CheckCircle2,
   Cpu,
   Download,
-  ExternalLink,
+  GitCompareArrows,
+  Globe,
   KeyRound,
   Layers,
   Mic,
   Play,
+  PlugZap,
   RefreshCw,
   ShieldCheck,
   Terminal,
+  X,
 } from 'lucide-react';
 import {
   BOT_SPECIMENS,
@@ -26,19 +31,30 @@ import {
   formatBytes,
   GITHUB_REPO_URL,
   INITIAL_RELEASE_INFO,
+  RELEASES_ALL_URL,
   type ResolvedReleaseInfo,
 } from './lib/releases';
 import { BotAvatarPreview } from './components/BotAvatarPreview';
-import { MagneticButton } from './components/MagneticButton';
 import { OrbitalBackground } from './components/OrbitalBackground';
 import { ReleasePanel } from './components/ReleasePanel';
 import { StudioInteractiveShowcase } from './components/StudioInteractiveShowcase';
 import { VideoShowcase } from './components/VideoShowcase';
 
+const BOUNCER_ICONS = [
+  { label: 'Blue Computer Use', icon: Bot },
+  { label: 'Visible Browser', icon: Globe },
+  { label: 'Safe Undo Diff', icon: GitCompareArrows },
+  { label: 'MCP Bridge', icon: PlugZap },
+  { label: 'Rust Sidecar', icon: Cpu },
+  { label: 'DPAPI Vault', icon: ShieldCheck },
+  { label: 'Terminal Harness', icon: Terminal },
+];
+
 export function App() {
   const [release, setRelease] = useState<ResolvedReleaseInfo>(INITIAL_RELEASE_INFO);
   const [selectedSlashIdx, setSelectedSlashIdx] = useState(0);
   const [selectedBotIdx, setSelectedBotIdx] = useState(0);
+  const [bannerVisible, setBannerVisible] = useState(true);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -67,8 +83,7 @@ export function App() {
 
   return (
     <div className="web-shell">
-      <OrbitalBackground />
-
+      {/* Sticky Blurred Antigravity Navigation */}
       <header className="top-nav">
         <div className="top-nav-inner">
           <a href="#top" className="nav-brand">
@@ -79,11 +94,11 @@ export function App() {
           </a>
 
           <nav className="nav-links" aria-label="Primary navigation">
-            <a href="#showcase-video">Demo</a>
+            <a href="#showcase-video">Overview</a>
             <a href="#studio-showcase">Studio</a>
-            <a href="#modes">Slash Modes</a>
+            <a href="#modes">Modes</a>
             <a href="#models">Gemini 4</a>
-            <a href="#pricing">Plans</a>
+            <a href="#pricing">Pricing</a>
             <a href="#download">Download</a>
           </nav>
 
@@ -92,124 +107,172 @@ export function App() {
               href={GITHUB_REPO_URL}
               target="_blank"
               rel="noreferrer"
-              className="nav-ghost-link"
+              className="agy-btn agy-btn-tonal nav-action-pill hide-on-mobile"
               aria-label="Gemini Bots GitHub repository"
             >
               <span>GitHub</span>
-              <ExternalLink size={14} />
+              <ArrowUpRight size={14} />
             </a>
-            <a
-              href={heroDownloadHref}
-              target={isDirectExe ? undefined : '_blank'}
-              rel={isDirectExe ? undefined : 'noreferrer'}
-              className="nav-download-pill"
-            >
-              <Download size={14} />
-              <span>Windows .exe</span>
+            <a href="#download" className="agy-btn agy-btn-primary nav-action-pill">
+              <span>Download</span>
+              <ArrowDown size={14} />
             </a>
           </div>
         </div>
       </header>
 
-      <main id="top" className="page-main">
-        {/* Hero */}
-        <section className="hero-section">
-          <div className="hero-orbit-stage">
-            <div className="orbit-ring ring-outer" aria-hidden="true" />
-            <div className="orbit-ring ring-inner" aria-hidden="true" />
-            <div className="hero-emblem-card">
-              <img src={logoSrc} alt="Gemini Bots emblem" className="hero-logo-img" />
+      {/* Thin Dismissible Announcement Bar */}
+      {bannerVisible && (
+        <div className="announcement-strip" role="region" aria-label="Latest release announcement">
+          <div className="announcement-inner">
+            <div className="announcement-content">
+              <span className="announcement-badge">+ NEW</span>
+              <span>
+                Gemini 4 (&gt;40 tok/s) &amp; Reasoning Level selector now in{' '}
+                <strong className="num-tabular">{release.tagName}</strong>
+              </span>
+              <a href="#download" className="announcement-link">
+                <span>View release</span>
+                <ArrowRight size={13} />
+              </a>
             </div>
-          </div>
-
-          <div className="hero-badge-row">
-            <span className="hero-release-pill" data-testid="hero-release-pill">
-              <span className="status-dot-blue" />
-              <span className="num-tabular">{release.tagName}</span>
-              <span>·</span>
-              <span>Windows 10 / 11 x64</span>
-            </span>
-          </div>
-
-          <h1 className="hero-headline">
-            The agentic coding studio
-            <span className="hero-headline-accent"> built for real Windows workflows.</span>
-          </h1>
-
-          <p className="hero-subtitle">
-            Orchestrate specialized Gemini 4 bots with <code>@Ping</code> &amp; <code>/council</code>{' '}
-            debates, steer real desktop apps with a calm <strong>Blue Computer Use</strong> cursor,
-            ship <code>Ctrl+K</code> inline diffs, rewind via Time Machine, and keep zero API keys
-            in the client binary.
-          </p>
-
-          <div className="hero-cta-row">
-            <MagneticButton
-              href={heroDownloadHref}
-              target={isDirectExe ? undefined : '_blank'}
-              rel={isDirectExe ? undefined : 'noreferrer'}
-              className="btn-primary-blue hero-cta-btn"
-              data-testid="hero-download-btn"
+            <button
+              type="button"
+              className="announcement-close"
+              onClick={() => setBannerVisible(false)}
+              aria-label="Dismiss announcement"
             >
-              <Download size={18} />
-              <span>Download for Windows (.exe)</span>
-            </MagneticButton>
+              <X size={15} />
+            </button>
+          </div>
+        </div>
+      )}
 
-            <MagneticButton href="#showcase-video" className="btn-secondary-glass hero-cta-btn">
-              <Play size={17} />
-              <span>Watch Studio Demo</span>
-            </MagneticButton>
+      <main id="top" className="page-main">
+        {/* Hero Section with Morphing Particles Canvas */}
+        <section className="hero-section">
+          <div className="hero-particles-layer" aria-hidden="true">
+            <OrbitalBackground variant="light" />
           </div>
 
-          <div className="hero-asset-subline num-tabular" data-testid="hero-asset-subline">
-            {release.installer ? (
-              <span>
-                Latest asset: <strong>{release.installer.name}</strong> ·{' '}
-                {formatBytes(release.installer.size)} · SHA-256 verified
+          <div className="hero-inner">
+            <div className="hero-lockup">
+              <span className="brand-squircle hero">
+                <img src={logoSrc} alt="Gemini Bots emblem" />
               </span>
-            ) : (
-              <span>
-                Latest release hosted on GitHub Releases · NSIS Windows x64 installer
+              <span className="nav-version-chip num-tabular" data-testid="hero-release-pill">
+                {release.tagName} · Windows x64
               </span>
-            )}
-          </div>
+            </div>
 
-          <div className="hero-trust-strip">
-            <div className="trust-item">
-              <ShieldCheck size={15} />
-              <span>Zero Embedded Keys</span>
+            <h1 className="hero-headline">
+              Experience liftoff with the Windows agentic coding studio
+            </h1>
+
+            <p className="hero-subtitle">
+              Orchestrate fast Gemini 4 agents with adjustable Low, Medium, and High reasoning,
+              drive visible Chrome &amp; Edge sessions, steer Windows apps with{' '}
+              <strong>Blue Computer Use</strong>, and keep zero API keys in the client binary.
+            </p>
+
+            <div className="hero-cta-row">
+              <a
+                href={heroDownloadHref}
+                target={isDirectExe ? undefined : '_blank'}
+                rel={isDirectExe ? undefined : 'noreferrer'}
+                className="agy-btn agy-btn-primary hero-cta-btn"
+                data-testid="hero-download-btn"
+              >
+                <Download size={17} />
+                <span>Download for Windows (.exe)</span>
+              </a>
+
+              <a href="#showcase-video" className="agy-btn agy-btn-tonal hero-cta-btn">
+                <Play size={16} />
+                <span>Watch Studio Demo</span>
+              </a>
             </div>
-            <div className="trust-item">
-              <Cpu size={15} />
-              <span>Native Rust Runtime Sidecar</span>
+
+            <div className="hero-asset-subline num-tabular" data-testid="hero-asset-subline">
+              {release.installer ? (
+                <span>
+                  Latest installer: <strong>{release.installer.name}</strong> ·{' '}
+                  {formatBytes(release.installer.size)} · SHA256 verified
+                </span>
+              ) : (
+                <span>
+                  Latest Windows x64 NSIS installer hosted on GitHub Releases · SHA256 verified
+                </span>
+              )}
             </div>
-            <div className="trust-item">
-              <Bot size={15} />
-              <span>Pure-Blue OS Cursor</span>
-            </div>
-            <div className="trust-item">
-              <RefreshCw size={15} />
-              <span>Tauri v2 Smart Auto-Updater</span>
+
+            <div className="hero-trust-strip">
+              <span className="trust-item">
+                <ShieldCheck size={14} />
+                <span>Zero Embedded Keys</span>
+              </span>
+              <span className="trust-item">
+                <Cpu size={14} />
+                <span>Native Rust Runtime Sidecar</span>
+              </span>
+              <span className="trust-item">
+                <Bot size={14} />
+                <span>Blue Computer Use</span>
+              </span>
+              <span className="trust-item">
+                <RefreshCw size={14} />
+                <span>Tauri v2 Smart Auto-Updater</span>
+              </span>
             </div>
           </div>
         </section>
 
-        {/* Video Showcase */}
-        <VideoShowcase />
+        {/* Rounded Black Showcase Card (Video Demo) */}
+        <div className="showcase-black-stage">
+          <OrbitalBackground variant="starfield" />
+          <div className="showcase-stage-content">
+            <VideoShowcase />
+          </div>
+        </div>
 
-        {/* Interactive Studio Showcase */}
-        <StudioInteractiveShowcase />
+        {/* Antigravity Icon Bouncers Strip */}
+        <section className="bouncer-section" aria-label="Core platform capabilities">
+          <div className="bouncer-strip">
+            {BOUNCER_ICONS.map((item, idx) => {
+              const Icon = item.icon;
+              return (
+                <div
+                  key={item.label}
+                  className="bouncer-item"
+                  style={{ ['--bouncer-delay' as string]: `${idx * 70}ms` }}
+                >
+                  <div className="bouncer-pill" title={item.label}>
+                    <Icon size={24} />
+                  </div>
+                  <span className="bouncer-label">{item.label}</span>
+                </div>
+              );
+            })}
+          </div>
+        </section>
 
-        {/* Slash Commands & Gemini 4 Models */}
-        <section id="modes" className="section-block" aria-labelledby="modes-heading">
-          <div className="section-header">
-            <span className="section-eyebrow">Command Harness</span>
-            <h2 id="modes-heading" className="section-title">
-              Switch execution rigor with one slash command.
+        {/* Interactive Studio Showcase in Rounded Dark Frame */}
+        <section className="showcase-black-stage">
+          <div className="showcase-stage-content showcase-dark-frame">
+            <StudioInteractiveShowcase />
+          </div>
+        </section>
+
+        {/* Slash Commands */}
+        <section id="modes" className="editorial-section" aria-labelledby="modes-heading">
+          <div className="editorial-head">
+            <span className="editorial-eyebrow">Command Harness</span>
+            <h2 id="modes-heading" className="editorial-title">
+              Built for developers for the agent-first era
             </h2>
-            <p className="section-subtitle">
-              From read-only planning to autonomous multi-step loops and parallel worker swarms,
-              every mode adapts live inside the composer.
+            <p className="editorial-subtitle">
+              Switch rigor instantly with one slash command — from read-only specs to autonomous
+              loops and parallel worker swarms.
             </p>
           </div>
 
@@ -245,43 +308,43 @@ export function App() {
             >
               <div className="slash-detail-head">
                 <div className="slash-detail-title">
-                  <Terminal size={18} />
+                  <Terminal size={17} />
                   <code>{activeSlash.command}</code>
                   <span>{activeSlash.title}</span>
                 </div>
-                <span className="pill-tag blue">{activeSlash.tag}</span>
+                <span className="nav-version-chip">{activeSlash.tag}</span>
               </div>
               <p className="slash-detail-desc">{activeSlash.description}</p>
-              <div className="slash-example-bar">
-                <span className="example-label">Composer Prompt</span>
+              <div className="code-snippet-box">
                 <code>{activeSlash.example}</code>
               </div>
             </div>
           </div>
         </section>
 
-        <section id="models" className="section-block" aria-labelledby="models-heading">
-          <div className="section-header">
-            <span className="section-eyebrow">Gemini 4 Engine</span>
-            <h2 id="models-heading" className="section-title">
-              Five specialized models. One unified studio.
+        {/* Gemini 4 Models */}
+        <section id="models" className="editorial-section" aria-labelledby="models-heading">
+          <div className="editorial-head">
+            <span className="editorial-eyebrow">Gemini 4 Engine</span>
+            <h2 id="models-heading" className="editorial-title">
+              Five specialized &gt;40 tok/s models. One unified studio.
             </h2>
-            <p className="section-subtitle">
-              Every chat, inline diff, computer-use action, and vision capture routes cleanly
-              through Render Cloud to the exact Gemini 4 specialist for the job.
+            <p className="editorial-subtitle">
+              Pick the exact coding specialist and tune reasoning depth (<code>Low</code>,{' '}
+              <code>Medium</code>, or <code>High</code>) right beside the composer bar.
             </p>
           </div>
 
           <div className="models-bento-grid">
             {GEMINI_MODELS.map((model) => (
-              <article key={model.id} className="model-glass-card">
+              <article key={model.id} className="model-editorial-card">
                 <div className="model-card-top">
                   <span
                     className="model-dot"
                     style={{ backgroundColor: model.accent }}
                     aria-hidden="true"
                   />
-                  <span className="model-context-pill num-tabular">{model.context}</span>
+                  <span className="nav-version-chip num-tabular">{model.context}</span>
                 </div>
                 <h3 className="model-card-name">{model.name}</h3>
                 <div className="model-card-role">{model.role}</div>
@@ -291,23 +354,23 @@ export function App() {
           </div>
         </section>
 
-        {/* Ecosystem & Security Bento */}
-        <section className="section-block" aria-labelledby="ecosystem-heading">
-          <div className="section-header">
-            <span className="section-eyebrow">Platform Architecture</span>
-            <h2 id="ecosystem-heading" className="section-title">
-              Bots, Free APIs, Voice &amp; Zero-Key Cloud Security.
+        {/* Platform Architecture & Bot Specimens */}
+        <section className="editorial-section" aria-labelledby="ecosystem-heading">
+          <div className="editorial-head">
+            <span className="editorial-eyebrow">Platform Architecture</span>
+            <h2 id="ecosystem-heading" className="editorial-title">
+              Bots, Free APIs, Voice &amp; Zero-Key Cloud Security
             </h2>
           </div>
 
-          <div className="ecosystem-bento-grid">
-            <div className="bento-card bento-wide">
-              <div className="bento-head">
+          <div className="ecosystem-grid">
+            <div className="eco-card eco-wide">
+              <div className="eco-head">
                 <Bot size={18} />
                 <h3>22 Vector Bot Shapes · 15 Studio Finishes</h3>
               </div>
               <p>
-                Customize specialized bots in Bot Studio with real SQLite persistence, renameable
+                Customize specialized bots in Bot Studio with local SQLite persistence, renameable
                 identities, gaze-tracking eyes, and click-bounce physics.
               </p>
 
@@ -330,53 +393,51 @@ export function App() {
               </div>
             </div>
 
-            <div className="bento-card">
-              <div className="bento-head">
+            <div className="eco-card">
+              <div className="eco-head">
                 <Layers size={18} />
-                <h3>1,151 Free APIs + MCP &amp; Lazy Skills</h3>
+                <h3>1,151 Free APIs + Persistent MCP</h3>
               </div>
               <p>
-                Built-in keyless public HTTPS API catalog across 49 categories, stdio/HTTP MCP
-                connector presets, and on-demand <code>SKILL.md</code> loading that keeps the
-                Context Meter lean.
+                Keyless public HTTPS API catalog across 49 categories, persistent stdio/HTTP MCP
+                sessions with Paste JSON import, and lazy <code>SKILL.md</code> loading.
               </p>
             </div>
 
-            <div className="bento-card">
-              <div className="bento-head">
+            <div className="eco-card">
+              <div className="eco-head">
                 <Mic size={18} />
                 <h3>OpenRouter Studio Voice</h3>
               </div>
               <p>
                 Push-to-talk 16kHz WAV microphone capture for STT transcription paired with neural
-                voice reply playback — routed through the cloud proxy with zero browser fallbacks.
+                voice reply playback through the cloud proxy.
               </p>
             </div>
 
-            <div className="bento-card">
-              <div className="bento-head">
+            <div className="eco-card">
+              <div className="eco-head">
                 <KeyRound size={18} />
-                <h3>Zero-Key Security, Privacy &amp; Smart Updates</h3>
+                <h3>Zero-Key DPAPI &amp; Smart Updates</h3>
               </div>
               <p>
-                Built-in Google OAuth 2.0 PKCE + Windows DPAPI local encryption + Render Cloud JWT
-                proxy. Includes instant Privacy Blur, <code>Ctrl+P</code> Command Palette, and signed
-                Tauri v2 auto-updates with zero embedded AI keys.
+                Google OAuth 2.0 PKCE + Windows DPAPI local encryption + Render Cloud JWT proxy,
+                Privacy Blur, <code>Ctrl+P</code> Command Palette, and signed Tauri v2 auto-updates.
               </p>
             </div>
           </div>
         </section>
 
         {/* Render Cloud UZS Tiers */}
-        <section id="pricing" className="section-block" aria-labelledby="pricing-heading">
-          <div className="section-header">
-            <span className="section-eyebrow">Render Cloud Quotas</span>
-            <h2 id="pricing-heading" className="section-title">
-              Transparent daily token tiers in UZS.
+        <section id="pricing" className="editorial-section" aria-labelledby="pricing-heading">
+          <div className="editorial-head">
+            <span className="editorial-eyebrow">Render Cloud Quotas</span>
+            <h2 id="pricing-heading" className="editorial-title">
+              Transparent daily token tiers in UZS
             </h2>
-            <p className="section-subtitle">
-              Start free on Basic with your Google account, or redeem a single-use activation code
-              inside Studio Settings to unlock higher daily throughput.
+            <p className="editorial-subtitle">
+              Start free on Basic with your Google account, or redeem an activation code inside
+              Studio Settings for higher daily throughput.
             </p>
           </div>
 
@@ -389,7 +450,7 @@ export function App() {
               >
                 <div className="tier-top">
                   <span className="tier-name">{tier.name}</span>
-                  <span className="tier-mult">{tier.multiplier}</span>
+                  <span className="nav-version-chip">{tier.multiplier}</span>
                 </div>
                 <div className="tier-price num-tabular">{tier.priceLabel}</div>
                 <div className="tier-quota num-tabular">{tier.dailyQuota}</div>
@@ -401,7 +462,10 @@ export function App() {
                     </li>
                   ))}
                 </ul>
-                <a href="#download" className="tier-action-link">
+                <a
+                  href="#download"
+                  className={`agy-btn ${tier.featured ? 'agy-btn-primary' : 'agy-btn-tonal'} tier-cta`}
+                >
                   <span>Get Started</span>
                   <ArrowRight size={14} />
                 </a>
@@ -410,32 +474,95 @@ export function App() {
           </div>
         </section>
 
-        {/* Release & Checksum Panel */}
+        {/* Antigravity-Style Download Page Section */}
         <ReleasePanel release={release} />
+
+        {/* Bottom Antigravity Black Starfield CTA Card */}
+        <section className="bottom-starfield-cta" aria-label="Final download call to action">
+          <OrbitalBackground variant="starfield" />
+          <div className="bottom-starfield-inner">
+            <div className="bottom-cta-heading-row">
+              <h2>Download</h2>
+              <span className="typed-cursor large" aria-hidden="true" />
+            </div>
+            <div className="bottom-cta-actions">
+              <a
+                href={heroDownloadHref}
+                target={isDirectExe ? undefined : '_blank'}
+                rel={isDirectExe ? undefined : 'noreferrer'}
+                className="agy-btn agy-btn-white"
+              >
+                <Download size={16} />
+                <span>Download for x64 (.exe)</span>
+              </a>
+              <a
+                href={RELEASES_ALL_URL}
+                target="_blank"
+                rel="noreferrer"
+                className="agy-btn agy-btn-dark-ghost"
+              >
+                <span>Previous Releases</span>
+                <ArrowUpRight size={15} />
+              </a>
+            </div>
+          </div>
+        </section>
       </main>
 
+      {/* Antigravity Editorial Footer with Giant Wordmark */}
       <footer className="site-footer">
         <div className="footer-inner">
-          <div className="footer-brand">
-            <span className="brand-squircle nav">
-              <img src={logoSrc} alt="" />
-            </span>
-            <div>
-              <strong>Gemini Bots</strong>
-              <span>Agentic coding studio for Windows</span>
+          <div className="footer-top-grid">
+            <div className="footer-lead">
+              <h3>Experience liftoff</h3>
+              <p>Agentic coding studio built for real Windows engineering workflows.</p>
+            </div>
+
+            <div className="footer-columns">
+              <div className="footer-col">
+                <div className="footer-col-title">Product</div>
+                <a href="#showcase-video">Overview</a>
+                <a href="#studio-showcase">Interactive Studio</a>
+                <a href="#modes">Slash Commands</a>
+                <a href="#models">Gemini 4 Models</a>
+                <a href="#download">Download</a>
+              </div>
+              <div className="footer-col">
+                <div className="footer-col-title">Resources</div>
+                <a href="#pricing">UZS Cloud Plans</a>
+                <a href={GITHUB_REPO_URL} target="_blank" rel="noreferrer">
+                  GitHub Repository
+                </a>
+                <a href={release.releaseUrl} target="_blank" rel="noreferrer">
+                  Latest Release ({release.tagName})
+                </a>
+                <a href={RELEASES_ALL_URL} target="_blank" rel="noreferrer">
+                  Release Archive
+                </a>
+              </div>
             </div>
           </div>
 
-          <div className="footer-links">
-            <a href="#showcase-video">Video Demo</a>
-            <a href="#studio-showcase">Interactive Studio</a>
-            <a href="#pricing">UZS Plans</a>
-            <a href={GITHUB_REPO_URL} target="_blank" rel="noreferrer">
-              GitHub Repository
-            </a>
-            <a href={release.releaseUrl} target="_blank" rel="noreferrer">
-              Releases
-            </a>
+          <div className="footer-giant-wordmark" aria-hidden="true">
+            Gemini Bots
+          </div>
+
+          <div className="footer-bottom-bar">
+            <div className="footer-bottom-brand">
+              <span className="brand-squircle nav">
+                <img src={logoSrc} alt="" />
+              </span>
+              <span>Gemini Bots · Windows x64</span>
+            </div>
+            <div className="footer-bottom-links">
+              <a href={GITHUB_REPO_URL} target="_blank" rel="noreferrer">
+                Source
+              </a>
+              <a href={RELEASES_ALL_URL} target="_blank" rel="noreferrer">
+                Releases
+              </a>
+              <a href="#download">SHA256</a>
+            </div>
           </div>
         </div>
       </footer>
