@@ -305,6 +305,54 @@ CREATE TABLE IF NOT EXISTS schedule_runs (
     ended_at TEXT,
     UNIQUE (schedule_id, slot_time_utc)
 );
+
+CREATE TABLE IF NOT EXISTS browser_profiles (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL, -- 'work' | 'personal' | 'custom'
+    user_data_dir TEXT NOT NULL,
+    last_url TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS http_request_history (
+    id TEXT PRIMARY KEY,
+    workspace_root TEXT,
+    method TEXT NOT NULL,
+    url TEXT NOT NULL,
+    headers_json TEXT NOT NULL DEFAULT '{}',
+    query_json TEXT NOT NULL DEFAULT '{}',
+    body_text TEXT,
+    status INTEGER,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    response_headers_json TEXT NOT NULL DEFAULT '{}',
+    response_preview TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS db_connections (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL, -- 'sqlite' | 'postgres'
+    workspace_root TEXT,
+    encrypted_url TEXT NOT NULL,
+    masked_url TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS vault_secrets (
+    id TEXT PRIMARY KEY,
+    workspace_root TEXT NOT NULL DEFAULT '',
+    key_name TEXT NOT NULL,
+    encrypted_value TEXT NOT NULL,
+    masked_preview TEXT NOT NULL,
+    notes TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (workspace_root, key_name)
+);
 "#;
 
 impl Database {
@@ -332,7 +380,7 @@ impl Database {
         }
 
         let conn = Connection::open(db_path)?;
-        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
 
         if let Err(err) = Self::apply_migrations(&conn, simulate_migration_failure) {
             drop(conn);
@@ -695,6 +743,33 @@ impl Database {
             "INSERT OR IGNORE INTO settings(scope, key, value, updated_at) VALUES ('global', 'voice_name', 'noelle', ?1)",
             params![now],
         )?;
+
+        let profiles_base = std::env::var("GEMINI_BOTS_BROWSER_PROFILES_DIR")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                self.path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| p.join("browser-profiles"))
+                    .unwrap_or_else(|| {
+                        std::env::var("LOCALAPPDATA")
+                            .map(|l| PathBuf::from(l).join("GeminiBots").join("browser-profiles"))
+                            .unwrap_or_else(|_| PathBuf::from(".gemini-bots-data").join("browser-profiles"))
+                    })
+            });
+        for (pid, pname, pkind) in [
+            ("prof_work", "Work", "work"),
+            ("prof_personal", "Personal", "personal"),
+        ] {
+            let dir_str = profiles_base.join(pid).to_string_lossy().to_string();
+            conn.execute(
+                "INSERT OR IGNORE INTO browser_profiles(id, name, kind, user_data_dir, last_url, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?5)",
+                params![pid, pname, pkind, dir_str, now],
+            )?;
+        }
 
         Ok(())
     }

@@ -4,6 +4,13 @@ import hljs from 'highlight.js';
 
 const MENTION_PATTERN_BASE = '[A-Za-z][A-Za-z0-9_-]{0,48}';
 
+export const CONTEXT_CHIP_TAGS = ['file', 'errors', 'git', 'port'] as const;
+export type ContextTagKind = (typeof CONTEXT_CHIP_TAGS)[number];
+
+const CONTEXT_FILE_EXT_PATTERN =
+  '(?:[cm]?[jt]sx?|rs|py|go|java|rb|php|css|scss|html|json|toml|ya?ml|md|txt|sql|sh|ps1|env|lock|svg|png|pdf|xlsx|docx|zip)';
+const CONTEXT_PATH_PATTERN = `(?:[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.\\/-]*[A-Za-z0-9_-]|(?:[A-Za-z0-9_-]+\\.)+${CONTEXT_FILE_EXT_PATTERN}|\\.env(?:\\.[A-Za-z0-9_-]+)?)`;
+
 function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -24,9 +31,63 @@ function buildMentionRegex(knownBotNames: string[] = []): RegExp {
   );
 }
 
+function buildCombinedTagAndMentionRegex(knownBotNames: string[] = []): RegExp {
+  const cleanedNames = Array.from(
+    new Set(
+      knownBotNames
+        .map((n) => n.trim())
+        .filter((n) => n.length > 0 && !/[<>]/.test(n)),
+    ),
+  ).sort((a, b) => b.length - a.length);
+
+  const nameBranch = cleanedNames.length > 0 ? `${cleanedNames.map(escapeRegex).join('|')}|` : '';
+  return new RegExp(
+    `(^|[\\s(\\[\\"'“‘])(@file[ \\t]+[^\\s@,;!?\\)\\]\\"'”’][^\\s,;!?\\)\\]\\"'”’]*?|@(?:errors|git|port|file)\\b|@(?:${CONTEXT_PATH_PATTERN})|@(?:${nameBranch}${MENTION_PATTERN_BASE}))(?=$|[\\s,:;!?\\)\\]\\"'”’]|\\.(?=\\s|$))`,
+    'gi',
+  );
+}
+
+export function classifyContextTagToken(token: string): {
+  tagType: ContextTagKind;
+  value?: string;
+} | null {
+  const trimmed = token.trim();
+  if (!trimmed.startsWith('@')) return null;
+  const lower = trimmed.toLowerCase();
+  if (lower === '@errors') return { tagType: 'errors' };
+  if (lower === '@git') return { tagType: 'git' };
+  if (lower === '@port') return { tagType: 'port' };
+  if (lower === '@file') return { tagType: 'file' };
+  const fileCmd = /^@file\s+([^\s,;!?)\]"'”’]+)$/i.exec(trimmed);
+  if (fileCmd) {
+    return { tagType: 'file', value: fileCmd[1] };
+  }
+  const afterAt = trimmed.slice(1);
+  const pathCheck = new RegExp(`^${CONTEXT_PATH_PATTERN}$`, 'i');
+  if (pathCheck.test(afterAt)) {
+    return { tagType: 'file', value: afterAt };
+  }
+  return null;
+}
+
 export interface MentionSegment {
   text: string;
   isMention: boolean;
+}
+
+export interface ContextChipSegment {
+  text: string;
+  kind: 'text' | 'bot_mention' | 'context_tag';
+  tagType?: ContextTagKind;
+  value?: string;
+}
+
+export interface ExtractedContextTags {
+  hasErrors: boolean;
+  hasGit: boolean;
+  hasPort: boolean;
+  filePaths: string[];
+  segments: ContextChipSegment[];
 }
 
 /**
@@ -57,6 +118,92 @@ export function splitBotMentions(text: string, knownBotNames: string[] = []): Me
   return segments;
 }
 
+/**
+ * Splits plain text into literal text, @BotName mentions, and context chips
+ * (@errors, @git, @port, @file <path>, @path/to/file.ext), ignoring inline code,
+ * emails, and URLs such as https://x.com/@Handle.
+ */
+export function splitContextAndBotMentions(
+  text: string,
+  knownBotNames: string[] = [],
+): ContextChipSegment[] {
+  if (!text) return [];
+  const codeOrUrlRegex = /(```[\s\S]*?```|`[^`\r\n]*`|https?:\/\/[^\s)]+)/g;
+  const segments: ContextChipSegment[] = [];
+  const tagRegex = buildCombinedTagAndMentionRegex(knownBotNames);
+  const botNameSet = new Set(knownBotNames.map((n) => n.trim().toLowerCase()).filter(Boolean));
+
+  const processPlainChunk = (chunk: string) => {
+    if (!chunk) return;
+    tagRegex.lastIndex = 0;
+    let cursor = 0;
+    let m: RegExpExecArray | null;
+    while ((m = tagRegex.exec(chunk)) !== null) {
+      const prefix = m[1] || '';
+      const rawToken = m[2];
+      const tokenStart = m.index + prefix.length;
+      if (tokenStart > cursor) {
+        segments.push({ text: chunk.slice(cursor, tokenStart), kind: 'text' });
+      }
+      const ctx = classifyContextTagToken(rawToken);
+      if (ctx && !botNameSet.has(rawToken.slice(1).toLowerCase())) {
+        segments.push({
+          text: rawToken,
+          kind: 'context_tag',
+          tagType: ctx.tagType,
+          value: ctx.value,
+        });
+      } else {
+        segments.push({ text: rawToken, kind: 'bot_mention' });
+      }
+      cursor = tokenStart + rawToken.length;
+    }
+    if (cursor < chunk.length) {
+      segments.push({ text: chunk.slice(cursor), kind: 'text' });
+    }
+  };
+
+  let outerCursor = 0;
+  let codeMatch: RegExpExecArray | null;
+  while ((codeMatch = codeOrUrlRegex.exec(text)) !== null) {
+    if (codeMatch.index > outerCursor) {
+      processPlainChunk(text.slice(outerCursor, codeMatch.index));
+    }
+    segments.push({ text: codeMatch[0], kind: 'text' });
+    outerCursor = codeMatch.index + codeMatch[0].length;
+  }
+  if (outerCursor < text.length) {
+    processPlainChunk(text.slice(outerCursor));
+  }
+
+  return segments;
+}
+
+export function extractPromptContextTags(
+  text: string,
+  knownBotNames: string[] = [],
+): ExtractedContextTags {
+  const segments = splitContextAndBotMentions(text, knownBotNames);
+  let hasErrors = false;
+  let hasGit = false;
+  let hasPort = false;
+  const filePaths: string[] = [];
+  const seenFiles = new Set<string>();
+
+  for (const seg of segments) {
+    if (seg.kind !== 'context_tag') continue;
+    if (seg.tagType === 'errors') hasErrors = true;
+    else if (seg.tagType === 'git') hasGit = true;
+    else if (seg.tagType === 'port') hasPort = true;
+    else if (seg.tagType === 'file' && seg.value && !seenFiles.has(seg.value)) {
+      seenFiles.add(seg.value);
+      filePaths.push(seg.value);
+    }
+  }
+
+  return { hasErrors, hasGit, hasPort, filePaths, segments };
+}
+
 const md: MarkdownIt = new MarkdownIt({
   html: false,
   linkify: true,
@@ -76,7 +223,8 @@ md.core.ruler.after('linkify', 'bot_mentions', (state) => {
   const knownBotNames: string[] = Array.isArray(state.env?.knownBotNames)
     ? state.env.knownBotNames
     : [];
-  const mentionRegex = buildMentionRegex(knownBotNames);
+  const botNameSet = new Set(knownBotNames.map((n) => n.trim().toLowerCase()).filter(Boolean));
+  const mentionRegex = buildCombinedTagAndMentionRegex(knownBotNames);
 
   for (const blockToken of state.tokens) {
     if (blockToken.type !== 'inline' || !blockToken.children) continue;
@@ -115,8 +263,12 @@ md.core.ruler.after('linkify', 'bot_mentions', (state) => {
           t.content = content.slice(cursor, mentionStart);
           nextChildren.push(t);
         }
+        const ctx = classifyContextTagToken(mention);
+        const isCtx = Boolean(ctx) && !botNameSet.has(mention.slice(1).toLowerCase());
         const span = new TokenCtor('html_inline', '', 0);
-        span.content = `<span class="mention-bot-blue">${md.utils.escapeHtml(mention)}</span>`;
+        span.content = isCtx
+          ? `<span class="mention-bot-blue mention-context-chip">${md.utils.escapeHtml(mention)}</span>`
+          : `<span class="mention-bot-blue">${md.utils.escapeHtml(mention)}</span>`;
         nextChildren.push(span);
         cursor = mentionStart + mention.length;
       }

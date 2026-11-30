@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use chrono::Utc;
 use futures::{SinkExt, StreamExt};
@@ -142,6 +142,7 @@ struct CdpSessionState {
     #[allow(dead_code)]
     browser_exe: String,
     profile_dir: PathBuf,
+    is_ephemeral: bool,
     window_hwnd: Option<isize>,
 }
 
@@ -283,6 +284,7 @@ impl BotDesktopManager {
     }
 
     async fn execute_native_visible_browser(&self, action: &str, args: &Value) -> Result<BotComputerState> {
+        let confirmed = args.get("confirmed").and_then(|v| v.as_bool()).unwrap_or(false);
         let target_url = if action == "search_web" {
             let q = args
                 .get("query")
@@ -301,11 +303,11 @@ impl BotDesktopManager {
                 .and_then(|v| v.as_str())
                 .unwrap_or("about:blank")
                 .trim();
-            let parsed = url::Url::parse(raw_u).context("Invalid URL for browser navigation")?;
-            if !matches!(parsed.scheme(), "http" | "https") {
-                return Err(anyhow!("Only http/https URLs are supported"));
+            if raw_u == "about:blank" {
+                "about:blank".to_string()
+            } else {
+                crate::browser_cdp::validate_browser_url(raw_u, confirmed)?.to_string()
             }
-            parsed.to_string()
         };
 
         #[cfg(not(windows))]
@@ -317,7 +319,39 @@ impl BotDesktopManager {
         #[cfg(windows)]
         {
             let browser_exe = find_installed_browser_path()
-                .ok_or_else(|| anyhow!("No Edge or Chrome installation found in Program Files or LocalAppData"))?;
+                .ok_or_else(|| anyhow!("No Chrome, Edge, or Brave installation found in Program Files or LocalAppData"))?;
+            let side_by_side = args.get("side_by_side").and_then(|v| v.as_bool()).unwrap_or(false);
+            let isolated = args.get("isolated").and_then(|v| v.as_bool()).unwrap_or(false);
+            let explicit_profile_dir = args
+                .get("profile_dir")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            let (profile_dir, is_ephemeral) = if let Some(p) = explicit_profile_dir {
+                (p, false)
+            } else if isolated {
+                let p = std::env::temp_dir().join(format!("geminibots-cdp-ephemeral-{}", pick_free_local_port()));
+                (p, true)
+            } else {
+                let base = std::env::var("GEMINI_BOTS_BROWSER_PROFILES_DIR")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| {
+                        std::env::var("LOCALAPPDATA")
+                            .map(|l| PathBuf::from(l).join("GeminiBots").join("browser-profiles"))
+                            .unwrap_or_else(|_| std::env::temp_dir().join("geminibots-browser-profiles"))
+                    });
+                let pid_name = args
+                    .get("profile_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("prof_work");
+                (base.join(pid_name), false)
+            };
 
             let mut existing = self.cdp_session.lock().await;
             let mut active_sess: Option<CdpSessionState> = None;
@@ -332,9 +366,27 @@ impl BotDesktopManager {
                 }
             }
 
+            // Safely reuse existing DevToolsActivePort when persistent profile already owns a running browser
+            if active_sess.is_none() && !is_ephemeral {
+                if let Some((dt_port, _)) = crate::browser_cdp::read_devtools_active_port(&profile_dir) {
+                    if let Ok(ws_url) = fetch_cdp_page_ws(dt_port).await {
+                        if cdp_navigate_url(&ws_url, &target_url).await.is_ok() {
+                            active_sess = Some(CdpSessionState {
+                                port: dt_port,
+                                pid: 0,
+                                ws_url,
+                                browser_exe: browser_exe.to_string_lossy().to_string(),
+                                profile_dir: profile_dir.clone(),
+                                is_ephemeral: false,
+                                window_hwnd: None,
+                            });
+                        }
+                    }
+                }
+            }
+
             if active_sess.is_none() {
                 let cdp_port = pick_free_local_port();
-                let profile_dir = std::env::temp_dir().join(format!("geminibots-cdp-profile-{cdp_port}"));
                 let _ = std::fs::create_dir_all(&profile_dir);
                 let spawned_pid = win32_desktop::launch_visible_browser_process(
                     &browser_exe,
@@ -347,26 +399,34 @@ impl BotDesktopManager {
                         pids.push(spawned_pid);
                     }
                 }
-                let mut found_ws = None;
+                let mut found_ws: Option<(u16, String)> = None;
                 for _ in 0..22 {
                     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                     if let Ok(ws) = fetch_cdp_page_ws(cdp_port).await {
-                        found_ws = Some(ws);
+                        found_ws = Some((cdp_port, ws));
                         break;
                     }
+                    if let Some((dt_port, _)) = crate::browser_cdp::read_devtools_active_port(&profile_dir) {
+                        if let Ok(ws) = fetch_cdp_page_ws(dt_port).await {
+                            found_ws = Some((dt_port, ws));
+                            break;
+                        }
+                    }
                 }
-                if let Some(ws_url) = found_ws {
+                if let Some((chosen_port, ws_url)) = found_ws {
                     active_sess = Some(CdpSessionState {
-                        port: cdp_port,
+                        port: chosen_port,
                         pid: spawned_pid,
                         ws_url,
                         browser_exe: browser_exe.to_string_lossy().to_string(),
                         profile_dir,
+                        is_ephemeral,
                         window_hwnd: None,
                     });
                 } else {
-                    // Fallback if browser attached to an existing single-instance process without opening debug port
-                    let _ = std::fs::remove_dir_all(&profile_dir);
+                    if is_ephemeral {
+                        let _ = std::fs::remove_dir_all(&profile_dir);
+                    }
                     *existing = None;
                 }
             }
@@ -397,6 +457,9 @@ impl BotDesktopManager {
             let meta_arc = self.target_meta.clone();
 
             let win_outcome = tokio::task::spawn_blocking(move || {
+                if side_by_side {
+                    let _ = win32_desktop::tile_side_by_side_windows(pid_hint, &title_hint);
+                }
                 win32_desktop::attach_and_capture_browser_window(
                     pid_hint,
                     &title_hint,
@@ -489,6 +552,47 @@ impl BotDesktopManager {
         else {
             return Ok(None);
         };
+
+        let real_mouse = args.get("real_mouse").and_then(|v| v.as_bool()).unwrap_or(false);
+        if !real_mouse {
+            let button = if action == "right_click" { "right" } else { "left" };
+            let clicks = if action == "double_click" { 2 } else { 1 };
+            crate::browser_cdp::cdp_dispatch_mouse_click(&sess.ws_url, rel_x, rel_y, button, clicks).await?;
+            let text_owned = args.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if action == "type_text" && !text_owned.is_empty() {
+                crate::browser_cdp::cdp_dispatch_key_text(&sess.ws_url, &text_owned).await?;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            let cdp_shot = cdp_capture_screenshot(&sess.ws_url).await.ok();
+            let meta = cdp_inspect_page(&sess.ws_url).await.ok();
+            let log_msg = format!("CDP {action} on '{elem_label}' ({selector}) without focus steal");
+            self.push_action_log(log_msg.clone());
+            let mut st = self.state.lock().map_err(|_| anyhow!("Desktop state lock"))?;
+            st.mode = "browser".into();
+            apply_phase_and_glow_override(&mut st, args, true);
+            if let Some((t, u, dom)) = meta {
+                if !t.is_empty() {
+                    st.active_window_title = t;
+                }
+                if !u.is_empty() {
+                    st.active_url = u;
+                }
+                if !dom.is_empty() {
+                    st.accessibility_summary = dom;
+                }
+            }
+            st.cursor_x = rel_x.round() as i32;
+            st.cursor_y = rel_y.round() as i32;
+            st.cursor_action = if action == "type_text" { "type".into() } else { "click".into() };
+            st.action_badge = log_msg;
+            if cdp_shot.is_some() {
+                st.screenshot_data_url = cdp_shot;
+            }
+            st.verified_text = if text_owned.is_empty() { None } else { Some(text_owned) };
+            st.verification_ok = Some(true);
+            st.updated_at = Utc::now().to_rfc3339();
+            return Ok(Some(st.clone()));
+        }
 
         let hwnd_opt = sess
             .window_hwnd
@@ -632,7 +736,9 @@ impl BotDesktopManager {
             win32_desktop::terminate_pids(&pids);
         }
         if let Some(cdp) = old_cdp {
-            let _ = std::fs::remove_dir_all(&cdp.profile_dir);
+            if cdp.is_ephemeral {
+                let _ = std::fs::remove_dir_all(&cdp.profile_dir);
+            }
         }
         let mut reset = BotComputerState::default();
         reset.visible_in_ui = self.get_state().visible_in_ui;
@@ -690,18 +796,45 @@ pub fn score_app_match(app_name: &str, query: &str) -> i32 {
 
 pub fn find_installed_browser_path() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = vec![
-        PathBuf::from(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
-        PathBuf::from(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
         PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
         PathBuf::from(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
     ];
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let base = PathBuf::from(local);
+        let base = PathBuf::from(&local);
         candidates.push(base.join("Google\\Chrome\\Application\\chrome.exe"));
+    }
+    candidates.push(PathBuf::from(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"));
+    candidates.push(PathBuf::from(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"));
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let base = PathBuf::from(local);
         candidates.push(base.join("Microsoft\\Edge\\Application\\msedge.exe"));
         candidates.push(base.join("BraveSoftware\\Brave-Browser\\Application\\brave.exe"));
     }
     candidates.into_iter().find(|p| p.exists())
+}
+
+pub fn terminate_process_pid(pid: u32) {
+    #[cfg(windows)]
+    if pid != 0 {
+        win32_desktop::terminate_pids(&[pid]);
+    }
+    #[cfg(not(windows))]
+    let _ = pid;
+}
+
+#[cfg(windows)]
+pub fn launch_visible_cdp_browser(
+    browser_exe: &Path,
+    cdp_port: u16,
+    profile_dir: &Path,
+    url: &str,
+) -> Result<u32> {
+    win32_desktop::launch_visible_browser_process(browser_exe, cdp_port, profile_dir, url)
+}
+
+#[cfg(windows)]
+pub fn tile_browser_side_by_side(pid_hint: u32, title_hint: &str) -> Result<Option<isize>> {
+    win32_desktop::tile_side_by_side_windows(pid_hint, title_hint)
 }
 
 pub fn discover_installed_apps(query: Option<&str>) -> Vec<DiscoveredApp> {
@@ -1115,11 +1248,11 @@ mod win32_desktop {
         BringWindowToTop, ChildWindowFromPointEx, CWP_SKIPINVISIBLE, EnumChildWindows, EnumWindows,
         GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindowRect, GetWindowTextW,
         GetWindowThreadProcessId, IsChild, IsIconic, IsWindow, IsWindowVisible, PeekMessageW,
-        PostMessageW, SendMessageTimeoutW, SetForegroundWindow, ShowWindow, MSG, PM_NOREMOVE,
-        SMTO_ABORTIFHUNG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-        SM_YVIRTUALSCREEN, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_GETTEXT, WM_GETTEXTLENGTH,
-        WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-        WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTEXT,
+        PostMessageW, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindow, MSG,
+        PM_NOREMOVE, SMTO_ABORTIFHUNG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW,
+        SW_SHOWNORMAL, WM_GETTEXT, WM_GETTEXTLENGTH, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTEXT,
     };
 
     static DPI_INIT: Once = Once::new();
@@ -1990,6 +2123,120 @@ mod win32_desktop {
             window_title: "Windows Desktop".into(),
             hwnd: None,
         })
+    }
+
+    pub fn compute_side_by_side_halves(
+        work_left: i32,
+        work_top: i32,
+        work_width: i32,
+        work_height: i32,
+    ) -> ((i32, i32, i32, i32), (i32, i32, i32, i32)) {
+        let half_w = (work_width / 2).max(320);
+        let right_w = (work_width - half_w).max(320);
+        (
+            (work_left, work_top, half_w, work_height.max(320)),
+            (work_left + half_w, work_top, right_w, work_height.max(320)),
+        )
+    }
+
+    pub fn tile_side_by_side_windows(
+        pid_hint: u32,
+        title_hint: &str,
+    ) -> Result<Option<isize>> {
+        ensure_per_monitor_dpi_aware();
+        let wins = collect_visible_windows(None);
+        let title_l = title_hint.trim().to_ascii_lowercase();
+        let browser_win = wins
+            .iter()
+            .find(|w| pid_hint != 0 && w.pid == pid_hint)
+            .or_else(|| {
+                if !title_l.is_empty() {
+                    wins.iter().find(|w| w.title.to_ascii_lowercase().contains(&title_l))
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                wins.iter().find(|w| {
+                    let pn = w.process_name.to_ascii_lowercase();
+                    pn.contains("chrome") || pn.contains("msedge") || pn.contains("brave")
+                })
+            });
+
+        let studio_win = wins.iter().find(|w| {
+            let t = w.title.to_ascii_lowercase();
+            let pn = w.process_name.to_ascii_lowercase();
+            let is_browser_or_editor = pn.contains("chrome")
+                || pn.contains("msedge")
+                || pn.contains("brave")
+                || pn.contains("firefox")
+                || pn.contains("code")
+                || pn.contains("cursor")
+                || pn.contains("windsurf");
+            !is_browser_or_editor
+                && (t.contains("gemini bots") || t == "gemini bots studio")
+                && !t.contains("overlay")
+                && !t.contains("pet")
+        });
+
+        let ref_hwnd = studio_win
+            .map(|w| w.hwnd)
+            .or_else(|| browser_win.map(|w| w.hwnd));
+        let (work_left, work_top, work_w, work_h) = if let Some(h) = ref_hwnd {
+            unsafe {
+                let hmon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+                let mut mi: MONITORINFO = std::mem::zeroed();
+                mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                if !hmon.is_null() && GetMonitorInfoW(hmon, &mut mi) != 0 {
+                    (
+                        mi.rcWork.left,
+                        mi.rcWork.top,
+                        (mi.rcWork.right - mi.rcWork.left).max(640),
+                        (mi.rcWork.bottom - mi.rcWork.top).max(480),
+                    )
+                } else {
+                    (0, 0, 1920, 1040)
+                }
+            }
+        } else {
+            (0, 0, 1920, 1040)
+        };
+
+        let ((lx, ly, lw, lh), (rx, ry, rw, rh)) =
+            compute_side_by_side_halves(work_left, work_top, work_w, work_h);
+
+        if let Some(st) = studio_win {
+            unsafe {
+                ShowWindow(st.hwnd, SW_RESTORE);
+                let _ = SetWindowPos(
+                    st.hwnd,
+                    ptr::null_mut(),
+                    lx,
+                    ly,
+                    lw,
+                    lh,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
+        }
+
+        if let Some(br) = browser_win {
+            unsafe {
+                ShowWindow(br.hwnd, SW_RESTORE);
+                let _ = SetWindowPos(
+                    br.hwnd,
+                    ptr::null_mut(),
+                    rx,
+                    ry,
+                    rw,
+                    rh,
+                    SWP_NOZORDER | SWP_SHOWWINDOW,
+                );
+            }
+            return Ok(Some(br.hwnd as isize));
+        }
+
+        Ok(None)
     }
 
     pub fn attach_and_capture_browser_window(

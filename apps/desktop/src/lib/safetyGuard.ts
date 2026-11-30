@@ -8,11 +8,21 @@ export interface SafetyRiskItem {
 
 const SECRET_RULES: { regex: RegExp; label: string }[] = [
   { regex: /\bsk-(?:proj-|live-|test-|or-v1-)?[A-Za-z0-9_-]{16,}\b/g, label: 'Potential API key (sk-...)' },
+  { regex: /\bsk_live_[0-9A-Za-z]{12,}\b/g, label: 'Potential Stripe secret key (sk_live_...)' },
+  { regex: /\bwhsec_[0-9A-Za-z_-]{12,}\b/g, label: 'Potential Stripe webhook secret (whsec_...)' },
   { regex: /\bnvapi-[A-Za-z0-9_-]{12,}\b/g, label: 'Potential NVIDIA API key (nvapi-...)' },
   { regex: /\bAIza[0-9A-Za-z_-]{20,}\b/g, label: 'Potential Google API key (AIza...)' },
   { regex: /\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{20,}\b/g, label: 'Potential GitHub token (gh*_...)' },
   { regex: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, label: 'Potential Slack token (xox*)' },
   { regex: /\bAKIA[0-9A-Z]{16}\b/g, label: 'Potential AWS access key (AKIA...)' },
+  {
+    regex: /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?):\/\/[^:\s'"`/]+:[^@\s'"`]{2,}@[^\s'"`]+/gi,
+    label: 'Database connection string with credentials',
+  },
+  {
+    regex: /\bBearer\s+(?:(?=[A-Za-z0-9._~+/=-]*[0-9._+/=-])[A-Za-z0-9._~+/=-]{12,}|[A-Za-z0-9_-]{20,})\b/g,
+    label: 'Hardcoded Bearer authorization token',
+  },
   {
     regex: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----/g,
     label: 'Private key block',
@@ -21,7 +31,26 @@ const SECRET_RULES: { regex: RegExp; label: string }[] = [
     regex: /\b(?:api_key|apikey|secret_key|access_token|private_key|password)\s*[:=]\s*['"][^'"\r\n]{12,}['"]/gi,
     label: 'Hardcoded secret assignment',
   },
+  {
+    regex: /^[ \t]*(?:export[ \t]+)?[A-Z0-9_]*(?:API_KEY|APIKEY|SECRET_KEY|SECRET|ACCESS_TOKEN|AUTH_TOKEN|REFRESH_TOKEN|PRIVATE_KEY|SIGNING_KEY|WEBHOOK_SECRET|CLIENT_SECRET|PASSWORD|PASSWD|TOKEN)[ \t]*=[ \t]*(?!$|#|""|''|(?:["']?(?:your_|replace_|changeme|example|placeholder|todo_|<|\$\{?|\{\{|process\.env\.|import\.meta\.env\.|os\.environ|null\b|undefined\b|true\b|false\b)))(?!\d+[ \t]*(?:#|$))[^\s#][^\r\n#]{7,}/gim,
+    label: 'Sensitive .env assignment',
+  },
 ];
+
+function isPlaceholderSecretMatch(raw: string): boolean {
+  const lower = raw.toLowerCase();
+  return (
+    lower.includes('example') ||
+    lower.includes('placeholder') ||
+    lower.includes('your_') ||
+    lower.includes('changeme') ||
+    lower.includes('***') ||
+    lower.includes('<password>') ||
+    lower.includes('<token>') ||
+    lower.includes('postgres:postgres@localhost') ||
+    lower.includes('user:pass@localhost')
+  );
+}
 
 const PLACEHOLDER_RULES: { regex: RegExp; label: string }[] = [
   { regex: /\b(?:YOUR_API_KEY(?:_HERE)?|REPLACE_WITH_YOUR_[A-Z0-9_]+|TODO_REPLACE_ME)\b/g, label: 'Unfilled placeholder token' },
@@ -75,9 +104,18 @@ export function scanContentForRisks(
 
   for (const rule of SECRET_RULES) {
     rule.regex.lastIndex = 0;
-    const match = rule.regex.exec(content);
-    if (match) {
+    let match: RegExpExecArray | null;
+    let count = 0;
+    while ((match = rule.regex.exec(content)) !== null && count < 10) {
+      count += 1;
       const raw = match[0];
+      if (!raw) {
+        rule.regex.lastIndex += 1;
+        continue;
+      }
+      if (isPlaceholderSecretMatch(raw)) {
+        continue;
+      }
       const redacted = raw.length > 14 ? `${raw.slice(0, 6)}...${raw.slice(-4)}` : '***';
       pushUnique({ kind: 'secret', label: rule.label, snippet: redacted });
     }

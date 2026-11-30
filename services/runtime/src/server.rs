@@ -1,11 +1,14 @@
 use crate::approvals::resolve_approval;
 use crate::browser::{run_isolated_browser_session, BrowserRunRequest};
+use crate::browser_cdp;
 use crate::computer_use::{capture_desktop_screen, discover_installed_apps, get_visible_windows, read_windows_clipboard_text};
-use crate::context::{compact_conversation, compute_context_breakdown, CompactableTurn};
+use crate::context::{compact_conversation, compute_context_breakdown_with_rules, CompactableTurn};
 use crate::db::Database;
 use crate::engine::{
-    build_attachments_meta, normalize_memory_scope, record_pre_edit_snapshot, save_learn_rule_with_title,
-    AttachmentInput, RunManager, StartRunRequest,
+    build_attachments_meta, has_slash_cmd, is_safe_pid_to_kill, list_listening_ports_os,
+    load_workspace_rules_markdown, normalize_memory_scope, record_pre_edit_snapshot,
+    save_learn_rule_with_title, workspace_rules_candidates, AttachmentInput, QueuedRunItem,
+    RunManager, StartRunRequest,
 };
 use crate::extensions::{
     delete_skill_file, ensure_starter_skills, install_or_upgrade_plugin, install_skill_markdown,
@@ -31,16 +34,18 @@ use crate::scheduler::{
 };
 use crate::search::search_and_verify;
 use crate::security::{
-    dunce_canonicalize, redact_sensitive_text, resolve_within_workspace, sha256_bytes, DpapiSecretStore,
+    dunce_canonicalize, redact_sensitive_text, resolve_within_workspace, scrub_child_env,
+    sha256_bytes, DpapiSecretStore,
 };
 use crate::tools::{
     apply_patch, build_folder_tree, check_secret_write_payload, delete_workspace_file,
     detect_workspace_tasks, prepare_line_range_edit, prepare_patch, read_workspace_file_full,
-    revert_patch_preserving_user_edits, run_terminal_command, TerminalRunSpec,
+    revert_patch_preserving_user_edits, revert_patch_preserving_user_edits_with_existence,
+    run_terminal_command, TerminalRunSpec,
 };
 use crate::voice::{list_voice_catalog, synthesize_speech, transcribe_audio};
 use axum::{
-    extract::{Path as AxPath, Query, State},
+    extract::{DefaultBodyLimit, Multipart, Path as AxPath, Query, State},
     http::{header, HeaderMap, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
@@ -68,6 +73,8 @@ pub struct PreviewSessionInfo {
     pub command: String,
     pub url: String,
     pub port: u16,
+    #[serde(default)]
+    pub pid: Option<u32>,
     pub status: String,
     pub logs: Vec<String>,
     pub started_at: String,
@@ -176,6 +183,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/workspaces", get(list_workspaces).post(select_workspace))
         .route("/api/workspaces/tree", post(workspace_tree))
         .route("/api/workspaces/tasks", post(workspace_tasks))
+        .route("/api/workspaces/rules", get(api_get_workspace_rules).put(api_put_workspace_rules))
+        .route("/api/workspaces/errors", get(api_get_workspace_errors))
+        .route("/api/workspaces/git", get(api_get_workspace_git))
         .route("/api/workspaces/file/read", post(api_workspace_file_read))
         .route("/api/workspaces/file/write", post(api_workspace_file_write))
         .route("/api/workspaces/file/delete", post(api_workspace_file_delete))
@@ -192,6 +202,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/conversations/:id", patch(update_conversation_meta).delete(delete_conversation))
         .route("/api/conversations/:id/messages", get(list_messages))
         .route("/api/conversations/:id/runs", get(list_conversation_runs))
+        .route("/api/conversations/:id/diffs", get(api_get_conversation_diffs))
         .route("/api/conversations/:id/rewind", post(api_rewind_conversation))
         .route("/api/conversations/:id/fork", post(api_fork_conversation))
         .route("/api/context/breakdown", post(context_breakdown))
@@ -205,11 +216,16 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/exports/html", post(api_export_conversation_html))
         .route("/api/updates/check", get(api_check_updates))
         .route("/api/runs", post(start_run))
+        .route("/api/runs/queue", get(api_list_runs_queue))
         .route("/api/runs/:id", get(get_run))
+        .route("/api/runs/:id/queue", delete(api_cancel_queued_run))
         .route("/api/runs/:id/events", get(stream_run_events))
         .route("/api/runs/:id/policy", patch(update_run_policy))
         .route("/api/runs/:id/cancel", post(cancel_run))
         .route("/api/runs/:id/tool", post(run_direct_tool))
+        .route("/api/runs/:id/diffs", get(api_get_run_diffs))
+        .route("/api/runs/:id/undo", post(api_undo_run_changes))
+        .route("/api/runs/:id/filmstrip", get(api_get_run_filmstrip))
         .route("/api/approvals/:id", post(decide_approval))
         .route("/api/tools/patch/prepare", post(api_prepare_patch))
         .route("/api/tools/patch/apply", post(api_apply_patch))
@@ -240,9 +256,47 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/pet/status", get(api_pet_status))
         .route("/api/search", post(api_web_search))
         .route("/api/browser/run", post(api_browser_run))
+        .route("/api/browser/profiles", get(api_browser_list_profiles).post(api_browser_create_profile))
+        .route("/api/browser/profiles/:id", delete(api_browser_delete_profile))
+        .route("/api/browser/session/open", post(api_browser_session_open))
+        .route("/api/browser/session/close", post(api_browser_session_close))
+        .route("/api/browser/inspect", get(api_browser_inspect))
+        .route("/api/browser/inspect/clear", post(api_browser_inspect_clear))
+        .route("/api/browser/handover/resume", post(api_browser_handover_resume))
+        .route("/api/browser/picker/start", post(api_browser_picker_start))
+        .route("/api/browser/picker/result", get(api_browser_picker_result))
+        .route("/api/browser/picker/stop", post(api_browser_picker_stop))
+        .route("/api/browser/verify", post(api_browser_verify))
+        .route("/api/ports", get(api_list_ports))
+        .route("/api/ports/kill", post(api_kill_port))
+        .route("/api/ports/probe", post(api_probe_port))
+        .route(
+            "/api/files/extract",
+            post(api_files_extract).layer(DefaultBodyLimit::max(50 * 1024 * 1024)),
+        )
+        .route(
+            "/api/files/batch",
+            post(api_files_batch).layer(DefaultBodyLimit::max(50 * 1024 * 1024)),
+        )
+        .route("/api/ci/runs", get(api_ci_runs))
+        .route("/api/ci/runs/:run_id/diagnose", get(api_ci_diagnose))
+        .route("/api/http/endpoints", get(api_http_endpoints))
+        .route("/api/http/request", post(api_http_request))
+        .route("/api/http/history", get(api_http_history))
+        .route("/api/http/history/:id", delete(api_http_history_delete))
+        .route("/api/db/connections", get(api_db_list_connections).post(api_db_create_connection))
+        .route("/api/db/connections/:id", delete(api_db_delete_connection))
+        .route("/api/db/tables", post(api_db_tables))
+        .route("/api/db/rows", post(api_db_rows))
+        .route("/api/db/query", post(api_db_query))
+        .route("/api/vault/env", get(api_vault_get_env).put(api_vault_put_env))
+        .route("/api/vault/env/reveal", post(api_vault_reveal))
+        .route("/api/vault/leak-scan", post(api_vault_leak_scan))
+        .route("/api/vault/pre-push-hook", post(api_vault_install_hook))
         .route("/api/schedules", get(api_list_schedules).post(api_create_schedule))
         .route("/api/schedules/:id/pause", post(api_pause_schedule))
         .route("/api/artifacts/:id", get(api_get_artifact))
+        .route("/api/artifacts/:id/raw", get(api_get_artifact_raw))
         .layer(cors)
         .with_state(state)
 }
@@ -411,6 +465,7 @@ async fn list_workspaces(State(state): State<AppState>, headers: HeaderMap) -> R
 #[derive(Deserialize)]
 struct SelectWorkspaceBody {
     root_path: String,
+    conversation_id: Option<String>,
 }
 
 async fn select_workspace(
@@ -442,9 +497,14 @@ async fn select_workspace(
         )
         .map_err(|e| err_resp(e.into()))?;
     }
-    // Rotate scope nonce on workspace change so stale session approvals never carry over.
-    let new_nonce = uuid::Uuid::new_v4().to_string();
-    *state.scope_nonce.lock().unwrap() = new_nonce.clone();
+    // Rotate only the target conversation's nonce when supplied (so parallel chats never break each other).
+    let new_nonce = if let Some(ref cid) = body.conversation_id {
+        state.runs.rotate_conv_scope_nonce(cid)
+    } else {
+        let next = uuid::Uuid::new_v4().to_string();
+        *state.scope_nonce.lock().unwrap() = next.clone();
+        next
+    };
 
     Ok(Json(json!({
         "name": name,
@@ -794,6 +854,7 @@ async fn update_conversation_meta(
             params![id, ws, now],
         )
         .map_err(|e| err_resp(e.into()))?;
+        state.runs.rotate_conv_scope_nonce(&id);
     }
     if let Some(pid) = body.provider_id {
         conn.execute(
@@ -964,6 +1025,8 @@ struct ContextBreakdownBody {
     tool_schemas_text: String,
     attachments_text: String,
     tool_results_text: String,
+    workspace_root: Option<String>,
+    rules_text: Option<String>,
 }
 
 async fn context_breakdown(
@@ -972,11 +1035,19 @@ async fn context_breakdown(
     Json(b): Json<ContextBreakdownBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
-    let breakdown = compute_context_breakdown(
+    let loaded_rules = if let Some(rt) = b.rules_text {
+        rt
+    } else {
+        load_workspace_rules_markdown(b.workspace_root.as_deref())
+            .map(|(_, content)| content)
+            .unwrap_or_default()
+    };
+    let breakdown = compute_context_breakdown_with_rules(
         &b.model_id,
         b.context_limit,
         b.reserved_output_tokens.unwrap_or(8000),
         &b.system_prompt,
+        &loaded_rules,
         &b.conversation_text,
         &b.skill_metadata_text,
         &b.tool_schemas_text,
@@ -1069,6 +1140,12 @@ struct ApiStartRunBody {
     council_mode: bool,
     #[serde(default)]
     nightshift_mode: bool,
+    #[serde(default)]
+    browser_profile_id: Option<String>,
+    #[serde(default)]
+    auto_verify: Option<bool>,
+    #[serde(default)]
+    queue_if_busy: Option<bool>,
 }
 
 fn query_conversation_summary(conn: &rusqlite::Connection, conv_id: &str) -> anyhow::Result<Value> {
@@ -1097,14 +1174,207 @@ fn query_conversation_summary(conn: &rusqlite::Connection, conv_id: &str) -> any
     .map_err(Into::into)
 }
 
+struct ActiveConvGuard {
+    runs: Arc<RunManager>,
+    conv_id: String,
+    run_id: String,
+    armed: bool,
+}
+
+impl ActiveConvGuard {
+    fn new(runs: Arc<RunManager>, conv_id: String, run_id: String) -> Self {
+        Self {
+            runs,
+            conv_id,
+            run_id,
+            armed: true,
+        }
+    }
+
+    fn update_run_id(&mut self, next_id: String) {
+        self.run_id = next_id;
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+
+    fn finish(mut self) {
+        self.armed = false;
+        if let Some(next_item) = self.runs.pop_next_queued(&self.conv_id, &self.run_id) {
+            let runs_bg = self.runs.clone();
+            let cid_bg = self.conv_id.clone();
+            tokio::spawn(pump_conversation_queue(
+                runs_bg,
+                cid_bg,
+                next_item.run_id,
+                next_item.req,
+            ));
+        }
+    }
+}
+
+impl Drop for ActiveConvGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.armed = false;
+            if let Some(next_item) = self.runs.pop_next_queued(&self.conv_id, &self.run_id) {
+                let runs_bg = self.runs.clone();
+                let cid_bg = self.conv_id.clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(pump_conversation_queue(
+                        runs_bg,
+                        cid_bg,
+                        next_item.run_id,
+                        next_item.req,
+                    ));
+                }
+            }
+        }
+    }
+}
+
+async fn pump_conversation_queue(
+    runs: Arc<RunManager>,
+    conv_id: String,
+    initial_run_id: String,
+    initial_req: StartRunRequest,
+) {
+    let mut claim_guard = ActiveConvGuard::new(runs.clone(), conv_id.clone(), initial_run_id.clone());
+    let mut current = Some((initial_run_id, initial_req));
+    while let Some((cur_id, cur_req)) = current {
+        claim_guard.update_run_id(cur_id.clone());
+        let pre_canceled = runs
+            .db
+            .conn
+            .lock()
+            .ok()
+            .and_then(|c| {
+                c.query_row(
+                    "SELECT status FROM runs WHERE id = ?1 LIMIT 1",
+                    params![cur_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+            })
+            .as_deref()
+            == Some("canceled");
+        if !pre_canceled {
+            let permit = runs.run_semaphore.clone().acquire_owned().await.ok();
+            let still_canceled = runs
+                .db
+                .conn
+                .lock()
+                .ok()
+                .and_then(|c| {
+                    c.query_row(
+                        "SELECT status FROM runs WHERE id = ?1 LIMIT 1",
+                        params![cur_id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .ok()
+                })
+                .as_deref()
+                == Some("canceled");
+            if !still_canceled {
+                let runs_inner = runs.clone();
+                let id_inner = cur_id.clone();
+                let join_res = tokio::spawn(async move {
+                    runs_inner.run_prompt_with_id(id_inner, cur_req).await
+                })
+                .await;
+                match join_res {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => {
+                        let err_str = err.to_string();
+                        let mut should_emit = false;
+                        if let Ok(conn) = runs.db.conn.lock() {
+                            let end = Utc::now().to_rfc3339();
+                            if let Ok(changed) = conn.execute(
+                                "UPDATE runs SET status='failed', error_message=?2, ended_at=?3 WHERE id=?1 AND status IN ('running', 'queued', 'retrying', 'waiting_approval', 'waiting_handover')",
+                                params![cur_id, err_str, end],
+                            ) {
+                                should_emit = changed > 0;
+                            }
+                        }
+                        if should_emit {
+                            let _ = runs.emit_event(&cur_id, "run_failed", None, None, &err_str, None, json!({}));
+                        }
+                    }
+                    Err(join_err) => {
+                        let err_str = format!("Run execution panicked or aborted: {join_err}");
+                        if let Ok(conn) = runs.db.conn.lock() {
+                            let end = Utc::now().to_rfc3339();
+                            let _ = conn.execute(
+                                "UPDATE runs SET status='failed', error_message=?2, ended_at=?3 WHERE id=?1 AND status IN ('running', 'queued', 'retrying', 'waiting_approval', 'waiting_handover')",
+                                params![cur_id, err_str, end],
+                            );
+                        }
+                        let _ = runs.emit_event(&cur_id, "run_failed", None, None, &err_str, None, json!({}));
+                    }
+                }
+            }
+            drop(permit);
+        }
+        current = runs
+            .pop_next_queued(&conv_id, &cur_id)
+            .map(|item: QueuedRunItem| (item.run_id, item.req));
+    }
+    claim_guard.disarm();
+}
+
+async fn run_bypassed_async(
+    runs: Arc<RunManager>,
+    run_id: String,
+    req: StartRunRequest,
+) {
+    let permit = runs.run_semaphore.clone().acquire_owned().await.ok();
+    let runs_inner = runs.clone();
+    let id_inner = run_id.clone();
+    let join_res = tokio::spawn(async move {
+        runs_inner.run_prompt_with_id(id_inner, req).await
+    })
+    .await;
+    match join_res {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => {
+            let err_str = err.to_string();
+            let mut should_emit = false;
+            if let Ok(conn) = runs.db.conn.lock() {
+                let end = Utc::now().to_rfc3339();
+                if let Ok(changed) = conn.execute(
+                    "UPDATE runs SET status='failed', error_message=?2, ended_at=?3 WHERE id=?1 AND status IN ('running', 'queued', 'retrying', 'waiting_approval', 'waiting_handover')",
+                    params![run_id, err_str, end],
+                ) {
+                    should_emit = changed > 0;
+                }
+            }
+            if should_emit {
+                let _ = runs.emit_event(&run_id, "run_failed", None, None, &err_str, None, json!({}));
+            }
+        }
+        Err(join_err) => {
+            let err_str = format!("Run execution panicked or aborted: {join_err}");
+            if let Ok(conn) = runs.db.conn.lock() {
+                let end = Utc::now().to_rfc3339();
+                let _ = conn.execute(
+                    "UPDATE runs SET status='failed', error_message=?2, ended_at=?3 WHERE id=?1 AND status IN ('running', 'queued', 'retrying', 'waiting_approval', 'waiting_handover')",
+                    params![run_id, err_str, end],
+                );
+            }
+            let _ = runs.emit_event(&run_id, "run_failed", None, None, &err_str, None, json!({}));
+        }
+    }
+    drop(permit);
+}
+
 async fn start_run(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(body): Json<ApiStartRunBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
-    let trimmed_prompt_lower = body.user_prompt.trim_start().to_ascii_lowercase();
-    let is_slash_learn = trimmed_prompt_lower == "/learn" || trimmed_prompt_lower.starts_with("/learn ");
+    let is_slash_learn = has_slash_cmd(&body.user_prompt, "/learn");
     if body.provider_id == "gemini_studio" && !is_slash_learn {
         let auth_st = state.google_auth.get_status(&state.db).map_err(err_resp)?;
         let has_tokens = has_cloud_or_google_auth(&state.db);
@@ -1122,7 +1392,10 @@ async fn start_run(
             ));
         }
     }
-    let nonce = state.scope_nonce.lock().unwrap().clone();
+    let fallback_nonce = state.scope_nonce.lock().unwrap().clone();
+    let nonce = state
+        .runs
+        .scope_nonce_for_conv(&body.conversation_id, &fallback_nonce);
     let default_steps = if body.boost_mode
         || body.goal_mode
         || body.swarm_mode
@@ -1165,10 +1438,25 @@ async fn start_run(
         council_mode: body.council_mode,
         nightshift_mode: body.nightshift_mode,
         existing_user_msg_id: Some(user_msg_id.clone()),
+        browser_profile_id: body.browser_profile_id,
+        auto_verify: body.auto_verify,
+        queue_if_busy: body.queue_if_busy,
     };
 
-    // Synchronously persist conversation, derived non-default title, initial user message (and async run row)
-    // BEFORE returning HTTP 200 so immediate UI refreshes or New Chat clicks never lose the sent prompt.
+    let queue_if_busy = req.queue_if_busy.unwrap_or(true);
+    let (queue_pos_opt, owns_conv_slot) = state
+        .runs
+        .try_claim_or_enqueue_with_policy(&req.conversation_id, &run_id, req.clone(), queue_if_busy);
+    let mut claim_guard = if queue_pos_opt.is_none() && owns_conv_slot {
+        Some(ActiveConvGuard::new(
+            state.runs.clone(),
+            req.conversation_id.clone(),
+            run_id.clone(),
+        ))
+    } else {
+        None
+    };
+
     let now = Utc::now().to_rfc3339();
     let (conv_summary, user_msg_json) = {
         let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
@@ -1249,10 +1537,11 @@ async fn start_run(
         )
         .map_err(|e| err_resp(e.into()))?;
 
-        if is_async {
+        if is_async || queue_pos_opt.is_some() {
+            let init_status = if queue_pos_opt.is_some() { "queued" } else { "running" };
             conn.execute(
                 "INSERT INTO runs(id, conversation_id, workspace_root, bot_id, bot_version, execution_mode, permission_profile, provider_id, model_id, goal, success_criteria, max_cost_usd, max_steps, status, started_at)
-                 VALUES (?1,?2,?3,?4,1,?5,?6,?7,?8,?9,'Verify with evidence',?10,?11,'running',?12)",
+                 VALUES (?1,?2,?3,?4,1,?5,?6,?7,?8,?9,'Verify with evidence',?10,?11,?12,?13)",
                 params![
                     run_id,
                     req.conversation_id,
@@ -1265,6 +1554,7 @@ async fn start_run(
                     req.user_prompt,
                     req.max_cost_usd,
                     req.max_steps.unwrap_or(10) as i64,
+                    init_status,
                     now
                 ],
             )
@@ -1283,31 +1573,44 @@ async fn start_run(
         (conv_summary, msg_json)
     };
 
+    if let Some(pos) = queue_pos_opt {
+        let conv_id = req.conversation_id.clone();
+        let _ = state.runs.emit_event(
+            &run_id,
+            "run_queued",
+            Some("Gemini"),
+            None,
+            &format!("Queued behind active conversation run (position {pos})"),
+            None,
+            json!({ "position": pos, "conversation_id": conv_id }),
+        );
+        return Ok(Json(json!({
+            "run_id": run_id,
+            "status": "queued",
+            "queued": true,
+            "queue_position": pos,
+            "conversation_id": conv_id,
+            "conversation": conv_summary,
+            "user_message": user_msg_json,
+        })));
+    }
+
     if is_async {
         let conv_id = req.conversation_id.clone();
         let runs = state.runs.clone();
         let spawn_id = run_id.clone();
-        tokio::spawn(async move {
-            if let Err(err) = runs.run_prompt_with_id(spawn_id.clone(), req).await {
-                let err_str = err.to_string();
-                let mut should_emit = false;
-                if let Ok(conn) = runs.db.conn.lock() {
-                    let end = Utc::now().to_rfc3339();
-                    if let Ok(changed) = conn.execute(
-                        "UPDATE runs SET status='failed', error_message=?2, ended_at=?3 WHERE id=?1 AND status IN ('running', 'queued', 'retrying', 'waiting_approval')",
-                        params![spawn_id, err_str, end],
-                    ) {
-                        should_emit = changed > 0;
-                    }
-                }
-                if should_emit {
-                    let _ = runs.emit_event(&spawn_id, "run_failed", None, None, &err_str, None, json!({}));
-                }
-            }
-        });
+        if let Some(g) = claim_guard.take() {
+            g.disarm();
+        }
+        if owns_conv_slot {
+            tokio::spawn(pump_conversation_queue(runs, conv_id.clone(), spawn_id, req));
+        } else {
+            tokio::spawn(run_bypassed_async(runs, spawn_id, req));
+        }
         return Ok(Json(json!({
             "run_id": run_id,
             "status": "running",
+            "queued": false,
             "conversation_id": conv_id,
             "conversation": conv_summary,
             "user_message": user_msg_json,
@@ -1316,11 +1619,19 @@ async fn start_run(
 
     let conv_id = req.conversation_id.clone();
     req.existing_user_msg_id = Some(user_msg_id);
-    let mut out = state
+    let permit = state
         .runs
-        .run_prompt_with_id(run_id, req)
+        .run_semaphore
+        .clone()
+        .acquire_owned()
         .await
-        .map_err(err_resp)?;
+        .map_err(|e| err_resp(e.into()))?;
+    let sync_res = state.runs.run_prompt_with_id(run_id.clone(), req).await;
+    drop(permit);
+    if let Some(g) = claim_guard.take() {
+        g.finish();
+    }
+    let mut out = sync_res.map_err(err_resp)?;
     let latest_conv = {
         let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
         query_conversation_summary(&conn, &conv_id).unwrap_or(conv_summary)
@@ -1420,6 +1731,7 @@ async fn stream_run_events(
         }
     }
     let after_seq = q.last_seq.unwrap_or(0);
+    let mut rx = state.runs.event_bus.subscribe();
     let historical: Vec<RunEvent> = {
         let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
         let mut stmt = conn
@@ -1444,7 +1756,8 @@ async fn stream_run_events(
         collected
     };
 
-    let mut rx = state.runs.event_bus.subscribe();
+    let db_catchup = state.db.clone();
+    let run_id_stream = run_id.clone();
     let stream = async_stream::stream! {
         let mut high_seq = after_seq;
         for ev in historical {
@@ -1457,7 +1770,7 @@ async fn stream_run_events(
         }
         loop {
             match rx.recv().await {
-                Ok(ev) if ev.run_id == run_id && ev.seq > high_seq => {
+                Ok(ev) if ev.run_id == run_id_stream && ev.seq > high_seq => {
                     high_seq = ev.seq;
                     if let Ok(data) = serde_json::to_string(&ev) {
                         yield Ok(Event::default().id(ev.seq.to_string()).data(data));
@@ -1465,7 +1778,43 @@ async fn stream_run_events(
                 }
                 Ok(_) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    let missed: Vec<RunEvent> = {
+                        if let Ok(conn) = db_catchup.conn.lock() {
+                            if let Ok(mut stmt) = conn.prepare(
+                                "SELECT run_id, seq, timestamp, kind, agent_id, tool_call_id, summary, artifact_id, payload_json FROM run_events WHERE run_id = ?1 AND seq > ?2 ORDER BY seq ASC",
+                            ) {
+                                stmt.query_map(params![run_id_stream, high_seq], |r| {
+                                    Ok(RunEvent {
+                                        run_id: r.get(0)?,
+                                        seq: r.get(1)?,
+                                        timestamp: r.get(2)?,
+                                        kind: r.get(3)?,
+                                        agent_id: r.get(4)?,
+                                        tool_call_id: r.get(5)?,
+                                        summary: r.get(6)?,
+                                        artifact_id: r.get(7)?,
+                                        payload: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or(json!({})),
+                                    })
+                                })
+                                .map(|rows| rows.filter_map(|x| x.ok()).collect())
+                                .unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            }
+                        } else {
+                            Vec::new()
+                        }
+                    };
+                    for ev in missed {
+                        if ev.seq > high_seq {
+                            high_seq = ev.seq;
+                            if let Ok(data) = serde_json::to_string(&ev) {
+                                yield Ok(Event::default().id(ev.seq.to_string()).data(data));
+                            }
+                        }
+                    }
+                }
             }
         }
     };
@@ -1501,7 +1850,24 @@ async fn run_direct_tool(
     Json(body): Json<DirectToolBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
-    let nonce = state.scope_nonce.lock().unwrap().clone();
+    let fallback_nonce = state.scope_nonce.lock().unwrap().clone();
+    let conv_id_opt: Option<String> = state
+        .db
+        .conn
+        .lock()
+        .ok()
+        .and_then(|conn| {
+            conn.query_row(
+                "SELECT conversation_id FROM runs WHERE id = ?1",
+                params![run_id],
+                |r| r.get(0),
+            )
+            .ok()
+        });
+    let nonce = match conv_id_opt {
+        Some(ref cid) => state.runs.scope_nonce_for_conv(cid, &fallback_nonce),
+        None => fallback_nonce,
+    };
     let (_tx, rx) = watch::channel(false);
     let (res, pending) = state
         .runs
@@ -1536,7 +1902,19 @@ async fn decide_approval(
     Json(body): Json<DecideApprovalBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
-    let nonce = state.scope_nonce.lock().unwrap().clone();
+    let fallback_nonce = state.scope_nonce.lock().unwrap().clone();
+    let conv_id_opt: Option<String> = state.db.conn.lock().ok().and_then(|conn| {
+        conn.query_row(
+            "SELECT r.conversation_id FROM approvals a JOIN runs r ON r.id = a.run_id WHERE a.id = ?1",
+            params![approval_id],
+            |r| r.get(0),
+        )
+        .ok()
+    });
+    let nonce = match conv_id_opt {
+        Some(ref cid) => state.runs.scope_nonce_for_conv(cid, &fallback_nonce),
+        None => fallback_nonce,
+    };
     let resolved = resolve_approval(
         &state.db,
         &approval_id,
@@ -1616,6 +1994,7 @@ async fn api_apply_patch(
     Json(b): Json<ApplyPatchBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
+    check_secret_write_payload(&b.new_content).map_err(err_resp)?;
     let sha = apply_patch(
         Path::new(&b.workspace_root),
         &b.path,
@@ -1905,9 +2284,76 @@ async fn api_web_search(
 async fn api_browser_run(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(b): Json<BrowserRunRequest>,
+    Json(mut b): Json<BrowserRunRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
+    let mut urls: Vec<String> = Vec::new();
+    let mut actions = String::new();
+    let mut selectors = String::new();
+    let mut values = String::new();
+    for o in &b.allowed_origins {
+        if !o.trim().is_empty() {
+            urls.push(o.trim().to_string());
+        }
+    }
+    for st in &b.steps {
+        if let Some(ref u) = st.url {
+            if !u.trim().is_empty() {
+                urls.push(u.trim().to_string());
+            }
+        }
+        actions.push(' ');
+        actions.push_str(&st.action);
+        if let Some(ref s) = st.selector {
+            selectors.push(' ');
+            selectors.push_str(s);
+        }
+        if let Some(ref l) = st.label {
+            selectors.push(' ');
+            selectors.push_str(l);
+        }
+        if let Some(ref v) = st.value {
+            values.push(' ');
+            values.push_str(v);
+        }
+    }
+    for u in &urls {
+        browser_cdp::validate_browser_url(u, b.confirmed).map_err(|e| {
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": e.to_string(), "requires_confirmation": true })),
+            )
+        })?;
+    }
+    let url_refs: Vec<&str> = urls.iter().map(|s| s.as_str()).collect();
+    let safety = browser_cdp::classify_browser_or_computer_action(
+        &url_refs,
+        &actions,
+        &selectors,
+        &values,
+        b.confirmed,
+    );
+    if safety.is_dangerous_external {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": safety.reason.unwrap_or_else(|| "Dangerous external browser action requires confirmed=true".into()),
+                "requires_confirmation": true,
+            })),
+        ));
+    }
+    if b.cdp_url.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        let resolved = browser_cdp::resolve_browser_run_profile_target(
+            &state.db,
+            &state.runs.browser_cdp,
+            b.profile_id.as_deref(),
+            b.profile_dir.as_deref(),
+        )
+        .await;
+        b.profile_id = resolved.profile_id;
+        b.profile_dir = resolved.profile_dir;
+        b.cdp_url = resolved.cdp_url;
+    }
     let worker_path = crate::browser::default_worker_script(&state.runtime_dir);
     let report = run_isolated_browser_session(&worker_path, b).await.map_err(err_resp)?;
     Ok(Json(json!({ "report": report })))
@@ -2118,6 +2564,7 @@ async fn api_workspace_file_write(
     Json(body): Json<WorkspaceFileWriteBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
+    check_secret_write_payload(&body.content).map_err(err_resp)?;
     let ws = Path::new(&body.workspace_root);
     let abs = resolve_within_workspace(ws, &body.path).map_err(err_resp)?;
     if body.conversation_id.is_some() || body.message_id.is_some() {
@@ -2336,6 +2783,53 @@ async fn api_computer_action(
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
+    let confirmed = body.get("confirmed").and_then(|v| v.as_bool()).unwrap_or(false);
+    let mut urls: Vec<String> = Vec::new();
+    if let Some(u) = body.get("url").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+        urls.push(u.trim().to_string());
+    }
+    if urls.is_empty() {
+        let cur = state.runs.desktop.get_state().active_url;
+        if !cur.trim().is_empty() {
+            urls.push(cur);
+        }
+    }
+    for u in &urls {
+        browser_cdp::validate_browser_url(u, confirmed).map_err(|e| {
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": e.to_string(), "requires_confirmation": true })),
+            )
+        })?;
+    }
+    let url_refs: Vec<&str> = urls.iter().map(|s| s.as_str()).collect();
+    let action = body.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    let selector = body
+        .get("selector")
+        .or_else(|| body.get("window_title"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let text = body
+        .get("text")
+        .or_else(|| body.get("query"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let safety = browser_cdp::classify_browser_or_computer_action(
+        &url_refs,
+        action,
+        selector,
+        text,
+        confirmed,
+    );
+    if safety.is_dangerous_external {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": safety.reason.unwrap_or_else(|| "Dangerous external computer action requires confirmed=true".into()),
+                "requires_confirmation": true,
+            })),
+        ));
+    }
     let st = state.runs.desktop.execute_action(&body).await.map_err(err_resp)?;
     Ok(Json(json!({ "state": st })))
 }
@@ -3380,10 +3874,14 @@ async fn api_preview_start(
             c.args(["-lc", &cmd_str]);
             c
         };
+        let mut extra_env = BTreeMap::new();
+        extra_env.insert("PORT".to_string(), port.to_string());
+        extra_env.insert("HOST".to_string(), "127.0.0.1".to_string());
+        extra_env.insert("BROWSER".to_string(), "none".to_string());
+        let scrubbed_env = scrub_child_env(&extra_env);
         cmd.current_dir(&ws)
-            .env("PORT", port.to_string())
-            .env("HOST", "127.0.0.1")
-            .env("BROWSER", "none")
+            .env_clear()
+            .envs(&scrubbed_env)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         #[cfg(windows)]
@@ -3392,6 +3890,7 @@ async fn api_preview_start(
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
         let mut child = cmd.spawn().map_err(|e| err_resp(e.into()))?;
+        let child_pid = child.id();
         #[cfg(windows)]
         let job_guard = child.id().and_then(crate::tools::attach_to_kill_on_close_job);
 
@@ -3417,6 +3916,9 @@ async fn api_preview_start(
         if let Some(stderr) = child.stderr.take() {
             let logs_c = logs.clone();
             let url_c = detected_url.clone();
+            let runs_err = state.runs.clone();
+            let ws_err = ws_str.clone();
+            let cmd_err = cmd_str.clone();
             tokio::spawn(async move {
                 use tokio::io::{AsyncBufReadExt, BufReader};
                 let mut lines = BufReader::new(stderr).lines();
@@ -3424,6 +3926,7 @@ async fn api_preview_start(
                     if let Some(found) = extract_localhost_url(&line) {
                         *url_c.lock().unwrap() = Some(found);
                     }
+                    runs_err.record_workspace_error(Some(&ws_err), "preview", &cmd_err, &line);
                     let mut guard = logs_c.lock().unwrap();
                     guard.push(format!("[err] {line}"));
                     if guard.len() > 120 {
@@ -3450,6 +3953,7 @@ async fn api_preview_start(
             command: cmd_str,
             url: default_url,
             port,
+            pid: child_pid,
             status: "running".into(),
             logs: logs.lock().unwrap().clone(),
             started_at,
@@ -3529,6 +4033,7 @@ async fn api_preview_start(
         command: format!("static ({})", static_root.to_string_lossy()),
         url,
         port: bound_port,
+        pid: None,
         status: "running".into(),
         logs: logs.lock().unwrap().clone(),
         started_at,
@@ -4353,6 +4858,9 @@ pub async fn run_due_schedules_once(state: &AppState) -> usize {
             council_mode: false,
             nightshift_mode: true,
             existing_user_msg_id: None,
+            browser_profile_id: None,
+            auto_verify: None,
+            queue_if_busy: None,
         };
         match state.runs.run_prompt(req).await {
             Ok(val) => {
@@ -4384,6 +4892,1576 @@ pub fn spawn_background_scheduler(state: AppState) {
             }
         });
     }
+}
+
+// ---------- Wave 1 New Route Handlers ----------
+
+#[derive(Deserialize)]
+struct QueueQuery {
+    conversation_id: Option<String>,
+}
+
+async fn api_list_runs_queue(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<QueueQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let items = state.runs.list_queued_runs(q.conversation_id.as_deref());
+    Ok(Json(json!({ "queue": items })))
+}
+
+async fn api_cancel_queued_run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let removed = state.runs.cancel_queued_run(&id).map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "removed": removed, "run_id": id })))
+}
+
+#[derive(Deserialize)]
+struct WorkspaceOptQuery {
+    workspace_root: String,
+}
+
+async fn api_get_workspace_rules(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<WorkspaceOptQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let found = load_workspace_rules_markdown(Some(&q.workspace_root));
+    Ok(Json(match found {
+        Some((rel, content)) => json!({
+            "exists": true,
+            "path": rel,
+            "primary_path": ".geminibots/rules.md",
+            "content": content,
+        }),
+        None => json!({
+            "exists": false,
+            "path": ".geminibots/rules.md",
+            "primary_path": ".geminibots/rules.md",
+            "content": "",
+        }),
+    }))
+}
+
+#[derive(Deserialize)]
+struct PutWorkspaceRulesBody {
+    workspace_root: String,
+    content: String,
+}
+
+async fn api_put_workspace_rules(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<PutWorkspaceRulesBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let ws = dunce_canonicalize(Path::new(&b.workspace_root)).map_err(|e| err_resp(e.into()))?;
+    let (primary, _fallback) = workspace_rules_candidates(&ws);
+    if let Some(parent) = primary.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| err_resp(e.into()))?;
+    }
+    std::fs::write(&primary, b.content.as_bytes()).map_err(|e| err_resp(e.into()))?;
+    Ok(Json(json!({
+        "ok": true,
+        "path": ".geminibots/rules.md",
+        "bytes": b.content.len(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct WorkspaceOptionalQuery {
+    workspace_root: Option<String>,
+}
+
+async fn api_get_workspace_errors(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<WorkspaceOptionalQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let errors = state.runs.get_workspace_errors(q.workspace_root.as_deref());
+    Ok(Json(json!({ "errors": errors })))
+}
+
+async fn api_get_workspace_git(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<WorkspaceOptQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let ws = Path::new(&q.workspace_root);
+    if !ws.is_dir() {
+        return Err(err_resp(anyhow::anyhow!("Workspace folder not found")));
+    }
+    let has_git = ws.join(".git").exists()
+        || std::process::Command::new("git")
+            .args(["rev-parse", "--is-inside-work-tree"])
+            .current_dir(ws)
+            .output()
+            .is_ok_and(|o| o.status.success());
+    if !has_git {
+        return Ok(Json(json!({
+            "has_git": false,
+            "branch": null,
+            "status": "",
+            "diff_stat": "",
+            "commits": [],
+        })));
+    }
+    let branch = std::process::Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(ws)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    let status = std::process::Command::new("git")
+        .args(["status", "--short"])
+        .current_dir(ws)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    let diff_stat = std::process::Command::new("git")
+        .args(["diff", "--stat"])
+        .current_dir(ws)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    let log_raw = std::process::Command::new("git")
+        .args(["log", "-n", "8", "--oneline"])
+        .current_dir(ws)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    let commits: Vec<String> = log_raw
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    Ok(Json(json!({
+        "has_git": true,
+        "branch": branch,
+        "status": status,
+        "diff_stat": diff_stat,
+        "commits": commits,
+    })))
+}
+
+fn collect_run_file_diffs_internal(db: &Database, run_ids: &[String]) -> anyhow::Result<Vec<Value>> {
+    if run_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let conn = db.conn.lock().map_err(|_| anyhow::anyhow!("DB lock"))?;
+    let mut diffs = Vec::new();
+    for rid in run_ids {
+        let mut tc_stmt = conn.prepare(
+            "SELECT id, tool_name, args_json, side_effect_state, artifact_id, updated_at, post_hashes_json
+             FROM tool_calls
+             WHERE run_id = ?1
+               AND tool_name IN ('apply_patch', 'edit_file_block', 'edit_file_lines', 'delete_file')
+               AND side_effect_state IN ('applied', 'reverted', 'uncertain')
+             ORDER BY rowid ASC",
+        )?;
+        let tc_rows: Vec<(String, String, String, String, Option<String>, String, Option<String>)> = tc_stmt
+            .query_map(params![rid], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })?
+            .filter_map(|x| x.ok())
+            .collect();
+
+        // Preload post_edit_snapshot artifacts for this run so lookups stay fast & deterministic.
+        let mut post_snap_by_tc: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut post_snap_by_path: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        if let Ok(mut ps_stmt) = conn.prepare(
+            "SELECT file_path, content_text FROM artifacts WHERE run_id = ?1 AND kind = 'post_edit_snapshot' ORDER BY rowid ASC",
+        ) {
+            if let Ok(rows) = ps_stmt.query_map(params![rid], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))) {
+                for (fp_opt, txt_opt) in rows.filter_map(Result::ok) {
+                    let Some(payload) = txt_opt.and_then(|s| serde_json::from_str::<Value>(&s).ok()) else {
+                        continue;
+                    };
+                    let Some(content) = payload.get("content").and_then(|v| v.as_str()).map(String::from) else {
+                        continue;
+                    };
+                    if let Some(tcid) = payload.get("tool_call_id").and_then(|v| v.as_str()) {
+                        post_snap_by_tc.insert(tcid.to_string(), content.clone());
+                    }
+                    let rel = payload
+                        .get("relative_path")
+                        .and_then(|v| v.as_str())
+                        .or(fp_opt.as_deref())
+                        .unwrap_or("")
+                        .replace('\\', "/")
+                        .trim_start_matches("./")
+                        .to_string();
+                    if !rel.is_empty() {
+                        post_snap_by_path.insert(rel, content);
+                    }
+                }
+            }
+        }
+
+        // Group by workspace_root + relative_path keeping earliest snapshot (`before`) & latest (`after`).
+        struct FileRunAgg {
+            run_id: String,
+            workspace_root: String,
+            rel_path: String,
+            existed_before: bool,
+            is_deleted: bool,
+            agent_before: String,
+            agent_after: String,
+            tool_call_ids: Vec<String>,
+            all_reverted: bool,
+            updated_at: String,
+        }
+        let mut by_path: std::collections::BTreeMap<String, FileRunAgg> = std::collections::BTreeMap::new();
+
+        for (tc_id, tool_name, args_json, se_state, art_id_opt, updated_at, post_hashes_opt) in &tc_rows {
+            let args_v: Value = serde_json::from_str(args_json).unwrap_or(json!({}));
+            let Some(req_path) = args_v.get("path").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let norm_req_path = req_path
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .to_string();
+            let snap_payload: Option<Value> = art_id_opt
+                .as_deref()
+                .and_then(|aid| {
+                    conn.query_row(
+                        "SELECT content_text FROM artifacts WHERE id = ?1",
+                        params![aid],
+                        |r| r.get::<_, Option<String>>(0),
+                    )
+                    .ok()
+                    .flatten()
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                })
+                .or_else(|| {
+                    conn.query_row(
+                        "SELECT content_text FROM artifacts WHERE run_id = ?1 AND kind = 'pre_edit_snapshot' AND (file_path = ?2 OR file_path = ?3) ORDER BY rowid ASC LIMIT 1",
+                        params![rid, norm_req_path, req_path.replace('\\', "/")],
+                        |r| r.get::<_, Option<String>>(0),
+                    )
+                    .ok()
+                    .flatten()
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                });
+
+            let snap_ws = snap_payload
+                .as_ref()
+                .and_then(|v| v.get("workspace_root").and_then(|x| x.as_str()))
+                .map(String::from)
+                .unwrap_or_else(|| {
+                    conn.query_row(
+                        "SELECT workspace_root FROM runs WHERE id = ?1",
+                        params![rid],
+                        |r| r.get::<_, Option<String>>(0),
+                    )
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default()
+                });
+            let rel_path = snap_payload
+                .as_ref()
+                .and_then(|v| v.get("relative_path").and_then(|x| x.as_str()))
+                .unwrap_or(&norm_req_path)
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .to_string();
+            let existed_before = snap_payload
+                .as_ref()
+                .and_then(|v| v.get("existed").and_then(|x| x.as_bool()))
+                .unwrap_or(true);
+            let snap_before = snap_payload
+                .as_ref()
+                .and_then(|v| v.get("content").and_then(|x| x.as_str()))
+                .unwrap_or("")
+                .to_string();
+
+            let is_deleted = tool_name == "delete_file";
+            let after_content = if is_deleted {
+                String::new()
+            } else if let Some(nc) = args_v.get("new_content").and_then(|v| v.as_str()) {
+                nc.to_string()
+            } else if let Some(ps) = post_snap_by_tc.get(tc_id) {
+                ps.clone()
+            } else if let Some(ev_content) = conn
+                .query_row(
+                    "SELECT payload_json FROM run_events WHERE run_id = ?1 AND kind = 'file_changed' AND tool_call_id = ?2 ORDER BY seq DESC LIMIT 1",
+                    params![rid, tc_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|v| v.get("content").and_then(|c| c.as_str()).map(String::from))
+            {
+                ev_content
+            } else {
+                let prior_opt = by_path
+                    .get(&rel_path)
+                    .map(|e| e.agent_after.as_str())
+                    .or_else(|| snap_payload.as_ref().map(|_| snap_before.as_str()));
+                let reconstructed = match (tool_name.as_str(), prior_opt) {
+                    ("edit_file_block", Some(base_txt)) => {
+                        let target = args_v.get("target").and_then(|v| v.as_str()).unwrap_or("");
+                        let repl = args_v.get("replacement").and_then(|v| v.as_str()).unwrap_or("");
+                        crate::tools::apply_block_edit_to_text(base_txt, target, repl).ok()
+                    }
+                    ("edit_file_lines", Some(base_txt)) => {
+                        let s = args_v.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+                        let e = args_v.get("end_line").and_then(|v| v.as_u64()).unwrap_or(s as u64) as usize;
+                        let repl = args_v.get("replacement").and_then(|v| v.as_str()).unwrap_or("");
+                        crate::tools::apply_line_range_edit_to_text(base_txt, s, e, repl).ok()
+                    }
+                    _ => None,
+                };
+                if let Some(txt) = reconstructed {
+                    txt
+                } else if let Some(ps_path) = post_snap_by_path.get(&rel_path) {
+                    ps_path.clone()
+                } else {
+                    let disk_match = post_hashes_opt
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<std::collections::BTreeMap<String, Option<String>>>(s).ok())
+                        .and_then(|pm| {
+                            let expected_sha = pm
+                                .get(&rel_path)
+                                .or_else(|| pm.get(req_path))
+                                .or_else(|| pm.get(&norm_req_path))
+                                .and_then(|o| o.as_ref())
+                                .cloned()?;
+                            if snap_ws.is_empty() {
+                                return None;
+                            }
+                            let abs = resolve_within_workspace(Path::new(&snap_ws), &rel_path).ok()?;
+                            let bytes = std::fs::read(&abs).ok()?;
+                            if sha256_bytes(&bytes) == expected_sha {
+                                Some(String::from_utf8_lossy(&bytes).into_owned())
+                            } else {
+                                None
+                            }
+                        });
+                    disk_match.unwrap_or_default()
+                }
+            };
+            let is_reverted = se_state == "reverted";
+
+            let entry = by_path.entry(rel_path.clone()).or_insert_with(|| FileRunAgg {
+                run_id: rid.clone(),
+                workspace_root: snap_ws.clone(),
+                rel_path: rel_path.clone(),
+                existed_before,
+                is_deleted,
+                agent_before: snap_before,
+                agent_after: after_content.clone(),
+                tool_call_ids: Vec::new(),
+                all_reverted: true,
+                updated_at: updated_at.clone(),
+            });
+            entry.is_deleted = is_deleted;
+            entry.agent_after = after_content;
+            entry.tool_call_ids.push(tc_id.clone());
+            if !is_reverted {
+                entry.all_reverted = false;
+            }
+            entry.updated_at = updated_at.clone();
+        }
+
+        // Also include standalone pre_edit_snapshot rows tied to `run_id` when no tool_call row existed.
+        let mut snap_stmt = conn.prepare(
+            "SELECT id, file_path, content_text, created_at FROM artifacts WHERE run_id = ?1 AND kind = 'pre_edit_snapshot' ORDER BY rowid ASC",
+        )?;
+        let snap_rows: Vec<(String, Option<String>, Option<String>, String)> = snap_stmt
+            .query_map(params![rid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .filter_map(|x| x.ok())
+            .collect();
+        for (_sid, _fp, txt_opt, ts) in snap_rows {
+            let Some(payload) = txt_opt.and_then(|s| serde_json::from_str::<Value>(&s).ok()) else {
+                continue;
+            };
+            let rel = payload
+                .get("relative_path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .replace('\\', "/");
+            if rel.is_empty() || by_path.contains_key(&rel) {
+                continue;
+            }
+            let ws_r = payload
+                .get("workspace_root")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let existed = payload.get("existed").and_then(|v| v.as_bool()).unwrap_or(false);
+            let before = payload.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let current = if !ws_r.is_empty() {
+                resolve_within_workspace(Path::new(&ws_r), &rel)
+                    .ok()
+                    .and_then(|p| std::fs::read(&p).ok())
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            by_path.insert(
+                rel.clone(),
+                FileRunAgg {
+                    run_id: rid.clone(),
+                    workspace_root: ws_r,
+                    rel_path: rel,
+                    existed_before: existed,
+                    is_deleted: false,
+                    agent_before: before,
+                    agent_after: current,
+                    tool_call_ids: Vec::new(),
+                    all_reverted: false,
+                    updated_at: ts,
+                },
+            );
+        }
+
+        for (_rel, agg) in by_path {
+            let current_disk = if !agg.workspace_root.is_empty() {
+                resolve_within_workspace(Path::new(&agg.workspace_root), &agg.rel_path)
+                    .ok()
+                    .and_then(|p| std::fs::read(&p).ok())
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+            } else {
+                None
+            };
+            let diff_obj = similar::TextDiff::from_lines(&agg.agent_before, &agg.agent_after);
+            let unified_diff = diff_obj
+                .unified_diff()
+                .context_radius(3)
+                .header(
+                    &format!("a/{}", agg.rel_path),
+                    &format!("b/{}", agg.rel_path),
+                )
+                .to_string();
+            let mut added = 0usize;
+            let mut removed = 0usize;
+            for ch in diff_obj.iter_all_changes() {
+                match ch.tag() {
+                    similar::ChangeTag::Insert => added += 1,
+                    similar::ChangeTag::Delete => removed += 1,
+                    similar::ChangeTag::Equal => {}
+                }
+            }
+            diffs.push(json!({
+                "run_id": agg.run_id,
+                "workspace_root": agg.workspace_root,
+                "path": agg.rel_path,
+                "existed_before": agg.existed_before,
+                "is_deleted": agg.is_deleted,
+                "before": agg.agent_before,
+                "after": agg.agent_after,
+                "current": current_disk,
+                "unified_diff": unified_diff,
+                "added_lines": added,
+                "removed_lines": removed,
+                "reverted": agg.all_reverted,
+                "tool_call_ids": agg.tool_call_ids,
+                "updated_at": agg.updated_at,
+            }));
+        }
+    }
+    Ok(diffs)
+}
+
+async fn api_get_run_diffs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(run_id): AxPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let diffs = collect_run_file_diffs_internal(&state.db, &[run_id]).map_err(err_resp)?;
+    Ok(Json(json!({ "diffs": diffs })))
+}
+
+async fn api_get_conversation_diffs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(conv_id): AxPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let run_ids: Vec<String> = {
+        let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+        let mut stmt = conn
+            .prepare("SELECT id FROM runs WHERE conversation_id = ?1 ORDER BY started_at ASC, rowid ASC")
+            .map_err(|e| err_resp(e.into()))?;
+        let ids: Vec<String> = stmt
+            .query_map(params![conv_id], |r| r.get(0))
+            .map_err(|e| err_resp(e.into()))?
+            .filter_map(|x| x.ok())
+            .collect();
+        ids
+    };
+    let diffs = collect_run_file_diffs_internal(&state.db, &run_ids).map_err(err_resp)?;
+    Ok(Json(json!({ "diffs": diffs })))
+}
+
+#[derive(Deserialize, Default)]
+struct UndoRunBody {
+    path: Option<String>,
+}
+
+async fn api_undo_run_changes(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(run_id): AxPath<String>,
+    body: Option<Json<UndoRunBody>>,
+) -> Result<Response, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let filter_path = body.and_then(|Json(b)| b.path).map(|s| s.replace('\\', "/"));
+    let diffs = collect_run_file_diffs_internal(&state.db, &[run_id.clone()]).map_err(err_resp)?;
+    let mut reverted_files = Vec::new();
+    let mut conflicts = Vec::new();
+
+    for d in diffs {
+        if d.get("reverted").and_then(|v| v.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let path = d.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if let Some(ref fp) = filter_path {
+            if &path != fp {
+                continue;
+            }
+        }
+        let ws_root = d.get("workspace_root").and_then(|v| v.as_str()).unwrap_or("");
+        if ws_root.is_empty() || path.is_empty() {
+            continue;
+        }
+        let existed_before = d.get("existed_before").and_then(|v| v.as_bool()).unwrap_or(true);
+        let before = d.get("before").and_then(|v| v.as_str()).unwrap_or("");
+        let after = d.get("after").and_then(|v| v.as_str()).unwrap_or("");
+        let is_deleted = d
+            .get("is_deleted")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(after.is_empty() && existed_before);
+        let ws_p = Path::new(ws_root);
+
+        let res = if is_deleted && existed_before {
+            // File was deleted by the agent (`delete_file`): restore only if absent on disk.
+            match resolve_within_workspace(ws_p, &path) {
+                Ok(abs) => {
+                    if abs.exists() {
+                        Err(anyhow::anyhow!(
+                            "Conflict undoing delete of '{}': file already exists on disk",
+                            path
+                        ))
+                    } else {
+                        if let Some(parent) = abs.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        std::fs::write(&abs, before.as_bytes())
+                            .map(|_| sha256_bytes(before.as_bytes()))
+                            .map_err(|e| anyhow::anyhow!(e))
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            revert_patch_preserving_user_edits_with_existence(
+                ws_p,
+                &path,
+                before,
+                after,
+                existed_before,
+            )
+        };
+
+        match res {
+            Ok(sha) => {
+                reverted_files.push(json!({ "path": path, "sha256": sha, "existed_before": existed_before }));
+                if let Some(tc_ids) = d.get("tool_call_ids").and_then(|v| v.as_array()) {
+                    if let Ok(conn) = state.db.conn.lock() {
+                        let now = Utc::now().to_rfc3339();
+                        for tc in tc_ids {
+                            if let Some(tc_id) = tc.as_str() {
+                                let _ = conn.execute(
+                                    "UPDATE tool_calls SET side_effect_state = 'reverted', updated_at = ?2 WHERE id = ?1",
+                                    params![tc_id, now],
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                conflicts.push(json!({ "path": path, "error": err.to_string() }));
+            }
+        }
+    }
+
+    if !reverted_files.is_empty() {
+        let _ = state.runs.emit_event(
+            &run_id,
+            "run_undone",
+            Some("Studio"),
+            None,
+            &format!("Safely reverted {} file(s) from run {}", reverted_files.len(), run_id),
+            None,
+            json!({ "reverted": reverted_files, "conflicts": conflicts }),
+        );
+    }
+
+    let status = if !conflicts.is_empty() && reverted_files.is_empty() {
+        StatusCode::CONFLICT
+    } else {
+        StatusCode::OK
+    };
+    Ok((
+        status,
+        Json(json!({
+            "ok": conflicts.is_empty(),
+            "run_id": run_id,
+            "reverted": reverted_files,
+            "conflicts": conflicts,
+        })),
+    )
+        .into_response())
+}
+
+async fn api_get_run_filmstrip(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(run_id): AxPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, title, mime_type, size_bytes, created_at FROM artifacts WHERE run_id = ?1 AND kind = 'action_frame' ORDER BY rowid ASC",
+        )
+        .map_err(|e| err_resp(e.into()))?;
+    let frames: Vec<Value> = stmt
+        .query_map(params![run_id], |r| {
+            let aid: String = r.get(0)?;
+            let raw_url = format!("/api/artifacts/{}/raw", aid);
+            Ok(json!({
+                "artifact_id": aid,
+                "label": r.get::<_, String>(1)?,
+                "mime_type": r.get::<_, String>(2)?,
+                "size_bytes": r.get::<_, i64>(3)?,
+                "timestamp": r.get::<_, String>(4)?,
+                "raw_url": raw_url,
+                "url": raw_url,
+            }))
+        })
+        .map_err(|e| err_resp(e.into()))?
+        .filter_map(|x| x.ok())
+        .collect();
+    Ok(Json(json!({ "run_id": run_id, "frames": frames })))
+}
+
+#[derive(Deserialize)]
+struct RawArtifactQuery {
+    token: Option<String>,
+}
+
+async fn api_get_artifact_raw(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+    Query(q): Query<RawArtifactQuery>,
+) -> Result<Response, (StatusCode, Json<Value>)> {
+    if let Some(expected) = &state.auth_token {
+        let header_tok = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "));
+        if header_tok != Some(expected.as_str()) && q.token.as_deref() != Some(expected.as_str()) {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "Unauthorized raw artifact request" })),
+            ));
+        }
+    }
+    let (mime_type, file_path, content_text): (String, Option<String>, Option<String>) = {
+        let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+        conn.query_row(
+            "SELECT mime_type, file_path, content_text FROM artifacts WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(|_| (StatusCode::NOT_FOUND, Json(json!({ "error": "Artifact not found" }))))?
+    };
+    let bytes = if let Some(fp) = file_path.filter(|s| Path::new(s).is_file()) {
+        std::fs::read(&fp).map_err(|e| err_resp(e.into()))?
+    } else if let Some(txt) = content_text {
+        txt.into_bytes()
+    } else {
+        return Err((StatusCode::NOT_FOUND, Json(json!({ "error": "Artifact payload missing on disk" }))));
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime_type)
+        .header(header::CACHE_CONTROL, "private, max-age=3600")
+        .body(axum::body::Body::from(bytes))
+        .map_err(|e| err_resp(e.into()))
+}
+
+// --- OS Port Manager ---
+
+async fn api_list_ports(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let preview_pids: std::collections::HashSet<u32> = {
+        let mgr = state.preview.lock().await;
+        mgr.sessions.values().filter_map(|s| s.info.pid).collect()
+    };
+    let ports = tokio::task::spawn_blocking(move || list_listening_ports_os(&preview_pids))
+        .await
+        .map_err(|e| err_resp(e.into()))?;
+    Ok(Json(json!({ "ports": ports })))
+}
+
+#[derive(Deserialize)]
+struct KillPortBody {
+    pid: u32,
+}
+
+async fn api_kill_port(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<KillPortBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let pid = b.pid;
+    let runtime_pid = std::process::id();
+    let list = tokio::task::spawn_blocking(move || list_listening_ports_os(&Default::default()))
+        .await
+        .map_err(|e| err_resp(e.into()))?;
+    let pname = list
+        .iter()
+        .find(|p| p.pid == pid)
+        .map(|p| p.process_name.clone())
+        .unwrap_or_default();
+    if let Err(msg) = is_safe_pid_to_kill(pid, runtime_pid, &pname) {
+        return Err((StatusCode::FORBIDDEN, Json(json!({ "error": msg }))));
+    }
+    tokio::task::spawn_blocking(move || crate::computer_use::terminate_process_pid(pid))
+        .await
+        .map_err(|e| err_resp(e.into()))?;
+    Ok(Json(json!({ "ok": true, "pid": pid, "process_name": pname })))
+}
+
+#[derive(Deserialize)]
+struct ProbePortBody {
+    host: Option<String>,
+    port: u16,
+}
+
+async fn api_probe_port(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<ProbePortBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let host = b
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("127.0.0.1")
+        .to_string();
+    let addr = format!("{host}:{}", b.port);
+    let started = std::time::Instant::now();
+    let open = tokio::time::timeout(
+        std::time::Duration::from_millis(1500),
+        tokio::net::TcpStream::connect(&addr),
+    )
+    .await
+    .is_ok_and(|res| res.is_ok());
+    Ok(Json(json!({
+        "host": host,
+        "port": b.port,
+        "open": open,
+        "latency_ms": started.elapsed().as_millis() as u64,
+    })))
+}
+
+// --- Persistent Browser Profiles, CDP Inspect, Handover, Element Picker & Auto-Verify ---
+
+async fn api_browser_list_profiles(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let profiles = browser_cdp::list_browser_profiles(&state.db).map_err(err_resp)?;
+    Ok(Json(json!({ "profiles": profiles })))
+}
+
+#[derive(Deserialize)]
+struct CreateBrowserProfileBody {
+    name: String,
+    kind: Option<String>,
+}
+
+async fn api_browser_create_profile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<CreateBrowserProfileBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let profile = browser_cdp::create_browser_profile(&state.db, &b.name, b.kind.as_deref())
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "profile": profile })))
+}
+
+async fn api_browser_delete_profile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let deleted = browser_cdp::delete_browser_profile(&state.db, &state.runs.browser_cdp, &id)
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": deleted, "id": id })))
+}
+
+#[derive(Deserialize, Default)]
+struct OpenBrowserSessionBody {
+    profile_id: Option<String>,
+    url: Option<String>,
+    side_by_side: Option<bool>,
+    confirmed: Option<bool>,
+}
+
+async fn api_browser_session_open(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<OpenBrowserSessionBody>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let b = body.map(|Json(v)| v).unwrap_or_default();
+    let sess = browser_cdp::open_browser_session(
+        &state.db,
+        &state.runs.browser_cdp,
+        b.profile_id.as_deref(),
+        b.url.as_deref(),
+        b.side_by_side.unwrap_or(false),
+        b.confirmed.unwrap_or(false),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "session": sess })))
+}
+
+async fn api_browser_session_close(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let out = state
+        .runs
+        .browser_cdp
+        .close_session()
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(out))
+}
+
+async fn api_browser_inspect(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let snap = state.runs.browser_cdp.inspect_snapshot().await;
+    Ok(Json(json!({ "inspect": snap })))
+}
+
+async fn api_browser_inspect_clear(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    state.runs.browser_cdp.clear_inspect_buffers();
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize, Default)]
+struct HandoverResumeBody {
+    run_id: Option<String>,
+    note: Option<String>,
+}
+
+async fn api_browser_handover_resume(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<HandoverResumeBody>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let b = body.map(|Json(v)| v).unwrap_or_default();
+    let mut resumed_ids = Vec::new();
+    if let Some(ref rid) = b.run_id {
+        if state
+            .runs
+            .resolve_handover(rid, b.note.as_deref())
+            .map_err(err_resp)?
+        {
+            resumed_ids.push(rid.clone());
+        }
+    } else {
+        let waiting_ids: Vec<String> = state
+            .runs
+            .handover_waiters
+            .lock()
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        for rid in waiting_ids {
+            if state
+                .runs
+                .resolve_handover(&rid, b.note.as_deref())
+                .unwrap_or(false)
+            {
+                resumed_ids.push(rid);
+            }
+        }
+    }
+    Ok(Json(json!({ "ok": true, "resumed_run_ids": resumed_ids })))
+}
+
+async fn api_browser_picker_start(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    browser_cdp::start_element_picker(&state.runs.browser_cdp)
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "active": true })))
+}
+
+async fn api_browser_picker_result(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<WorkspaceOptionalQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let ws_opt = q
+        .workspace_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Path::new);
+    let picked = browser_cdp::get_picker_result(&state.runs.browser_cdp, ws_opt)
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "picked": picked })))
+}
+
+async fn api_browser_picker_stop(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    browser_cdp::stop_element_picker(&state.runs.browser_cdp)
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "active": false })))
+}
+
+#[derive(Deserialize, Default)]
+struct VerifyUiBody {
+    url: Option<String>,
+    profile_id: Option<String>,
+    confirmed: Option<bool>,
+}
+
+async fn api_browser_verify(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<VerifyUiBody>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let b = body.map(|Json(v)| v).unwrap_or_default();
+    let res = browser_cdp::run_verify_ui(
+        &state.db,
+        &state.runs.browser_cdp,
+        b.url.as_deref(),
+        b.profile_id.as_deref(),
+        b.confirmed.unwrap_or(false),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "verify": res })))
+}
+
+// --- Files Engine (.xlsx / .pdf / .docx / .zip) ---
+
+#[derive(Deserialize, Default)]
+struct FilesExtractJsonBody {
+    workspace_root: Option<String>,
+    path: Option<String>,
+    filename: Option<String>,
+    base64: Option<String>,
+    extract_zip_to: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct FilesBatchJsonBody {
+    workspace_root: Option<String>,
+    #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default)]
+    files: Vec<FilesBatchBase64Item>,
+    extract_zip_to: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FilesBatchBase64Item {
+    filename: String,
+    base64: String,
+}
+
+async fn api_files_extract(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    use axum::extract::FromRequest;
+    check_auth(&state, req.headers())?;
+    let is_multipart = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("multipart/form-data"));
+
+    if is_multipart {
+        let mut mp = Multipart::from_request(req, &state)
+            .await
+            .map_err(|e| err_resp(anyhow::anyhow!("Multipart error: {e}")))?;
+        let mut ws_root: Option<String> = None;
+        let mut extract_zip_to: Option<String> = None;
+        let mut filename = String::new();
+        let mut file_bytes: Vec<u8> = Vec::new();
+        while let Some(field) = mp
+            .next_field()
+            .await
+            .map_err(|e| err_resp(anyhow::anyhow!("Multipart field error: {e}")))?
+        {
+            let name = field.name().unwrap_or("").to_string();
+            if name == "workspace_root" {
+                ws_root = Some(field.text().await.map_err(|e| err_resp(e.into()))?);
+            } else if name == "extract_zip_to" {
+                extract_zip_to = Some(field.text().await.map_err(|e| err_resp(e.into()))?);
+            } else if name == "file" || file_bytes.is_empty() {
+                if let Some(fn_name) = field.file_name() {
+                    filename = fn_name.to_string();
+                }
+                file_bytes = field.bytes().await.map_err(|e| err_resp(e.into()))?.to_vec();
+            }
+        }
+        if file_bytes.is_empty() {
+            return Err(err_resp(anyhow::anyhow!("No uploaded file bytes provided")));
+        }
+        if filename.is_empty() {
+            filename = "upload.bin".to_string();
+        }
+        let ws_p = ws_root.as_deref().map(Path::new);
+        let parsed = crate::files_engine::extract_document_bytes(
+            &filename,
+            &file_bytes,
+            ws_p,
+            extract_zip_to.as_deref(),
+        )
+        .map_err(err_resp)?;
+        return Ok(Json(json!({ "document": parsed })));
+    }
+
+    let raw_bytes = axum::body::Bytes::from_request(req, &state)
+        .await
+        .map_err(|e| err_resp(anyhow::anyhow!("JSON body read error: {e}")))?;
+    let body: FilesExtractJsonBody =
+        serde_json::from_slice(&raw_bytes).map_err(|e| err_resp(anyhow::anyhow!("Invalid JSON: {e}")))?;
+    let ws_p = body.workspace_root.as_deref().map(Path::new);
+
+    let (fname, bytes) = if let (Some(b64), Some(fn_str)) = (&body.base64, &body.filename) {
+        use base64::Engine as _;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(b64.trim())
+            .map_err(|e| err_resp(anyhow::anyhow!("Invalid base64 payload: {e}")))?;
+        (fn_str.clone(), decoded)
+    } else if let (Some(ws), Some(rel)) = (ws_p, &body.path) {
+        let abs = resolve_within_workspace(ws, rel).map_err(err_resp)?;
+        let data = std::fs::read(&abs).map_err(|e| err_resp(e.into()))?;
+        (rel.clone(), data)
+    } else {
+        return Err(err_resp(anyhow::anyhow!(
+            "Provide either multipart file, (workspace_root + path), or (filename + base64)"
+        )));
+    };
+
+    let parsed = crate::files_engine::extract_document_bytes(
+        &fname,
+        &bytes,
+        ws_p,
+        body.extract_zip_to.as_deref(),
+    )
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "document": parsed })))
+}
+
+async fn api_files_batch(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    use axum::extract::FromRequest;
+    check_auth(&state, req.headers())?;
+    let is_multipart = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("multipart/form-data"));
+
+    let mut results = Vec::new();
+    if is_multipart {
+        let mut mp = Multipart::from_request(req, &state)
+            .await
+            .map_err(|e| err_resp(anyhow::anyhow!("Multipart error: {e}")))?;
+        let mut ws_root: Option<String> = None;
+        let mut items: Vec<(String, Vec<u8>)> = Vec::new();
+        while let Some(field) = mp
+            .next_field()
+            .await
+            .map_err(|e| err_resp(anyhow::anyhow!("Multipart field error: {e}")))?
+        {
+            let name = field.name().unwrap_or("").to_string();
+            if name == "workspace_root" {
+                ws_root = Some(field.text().await.map_err(|e| err_resp(e.into()))?);
+            } else {
+                let fname = field.file_name().unwrap_or("upload.bin").to_string();
+                let data = field.bytes().await.map_err(|e| err_resp(e.into()))?.to_vec();
+                if !data.is_empty() {
+                    items.push((fname, data));
+                }
+            }
+        }
+        let ws_p = ws_root.as_deref().map(Path::new);
+        for (fname, bytes) in items {
+            match crate::files_engine::extract_document_bytes(&fname, &bytes, ws_p, None) {
+                Ok(doc) => results.push(json!({ "ok": true, "document": doc })),
+                Err(err) => results.push(json!({ "ok": false, "filename": fname, "error": err.to_string() })),
+            }
+        }
+        return Ok(Json(json!({ "results": results })));
+    }
+
+    let raw_bytes = axum::body::Bytes::from_request(req, &state)
+        .await
+        .map_err(|e| err_resp(anyhow::anyhow!("JSON body read error: {e}")))?;
+    let body: FilesBatchJsonBody =
+        serde_json::from_slice(&raw_bytes).map_err(|e| err_resp(anyhow::anyhow!("Invalid JSON: {e}")))?;
+    let ws_p = body.workspace_root.as_deref().map(Path::new);
+
+    if let Some(ws) = ws_p {
+        for rel in &body.paths {
+            match resolve_within_workspace(ws, rel).and_then(|abs| {
+                let data = std::fs::read(&abs)?;
+                crate::files_engine::extract_document_bytes(
+                    rel,
+                    &data,
+                    Some(ws),
+                    body.extract_zip_to.as_deref(),
+                )
+            }) {
+                Ok(doc) => results.push(json!({ "ok": true, "document": doc })),
+                Err(err) => results.push(json!({ "ok": false, "path": rel, "error": err.to_string() })),
+            }
+        }
+    }
+    for f in &body.files {
+        use base64::Engine as _;
+        match base64::engine::general_purpose::STANDARD
+            .decode(f.base64.trim())
+            .map_err(|e| anyhow::anyhow!(e))
+            .and_then(|bytes| {
+                crate::files_engine::extract_document_bytes(
+                    &f.filename,
+                    &bytes,
+                    ws_p,
+                    body.extract_zip_to.as_deref(),
+                )
+            }) {
+            Ok(doc) => results.push(json!({ "ok": true, "document": doc })),
+            Err(err) => results.push(json!({ "ok": false, "filename": f.filename, "error": err.to_string() })),
+        }
+    }
+    Ok(Json(json!({ "results": results })))
+}
+
+// --- CI Diagnostics ---
+
+#[derive(Deserialize)]
+struct CiRunsQuery {
+    workspace_root: String,
+    api_base: Option<String>,
+}
+
+async fn api_ci_runs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<CiRunsQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let out = crate::ci_diagnostics::fetch_ci_runs(
+        &state.db,
+        Path::new(&q.workspace_root),
+        q.api_base.as_deref(),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(out))
+}
+
+async fn api_ci_diagnose(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(run_id): AxPath<u64>,
+    Query(q): Query<CiRunsQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let rep = crate::ci_diagnostics::diagnose_ci_run(
+        &state.db,
+        Path::new(&q.workspace_root),
+        run_id,
+        q.api_base.as_deref(),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "diagnosis": rep })))
+}
+
+// --- API Tester ---
+
+async fn api_http_endpoints(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<WorkspaceOptQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let ws = Path::new(&q.workspace_root).to_path_buf();
+    let endpoints = tokio::task::spawn_blocking(move || crate::api_tester::scan_workspace_endpoints(&ws))
+        .await
+        .map_err(|e| err_resp(e.into()))?;
+    Ok(Json(json!({ "endpoints": endpoints })))
+}
+
+async fn api_http_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<crate::api_tester::HttpRequestInput>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let res = crate::api_tester::execute_http_request(&state.db, input)
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(res))
+}
+
+#[derive(Deserialize, Default)]
+struct HttpHistoryQuery {
+    workspace_root: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn api_http_history(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HttpHistoryQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let items = crate::api_tester::list_http_history(
+        &state.db,
+        q.workspace_root.as_deref(),
+        q.limit.unwrap_or(50),
+    )
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "history": items })))
+}
+
+async fn api_http_history_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let deleted = crate::api_tester::delete_http_history_item(&state.db, &id).map_err(err_resp)?;
+    Ok(Json(json!({ "ok": deleted, "id": id })))
+}
+
+// --- DB Explorer ---
+
+async fn api_db_list_connections(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<WorkspaceOptionalQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let (connections, discovered) = crate::db_explorer::list_db_connections(&state.db, q.workspace_root.as_deref())
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "connections": connections, "discovered": discovered })))
+}
+
+#[derive(Deserialize)]
+struct CreateDbConnBody {
+    name: String,
+    kind: Option<String>,
+    url: String,
+    workspace_root: Option<String>,
+}
+
+async fn api_db_create_connection(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<CreateDbConnBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let conn = crate::db_explorer::create_db_connection(
+        &state.db,
+        &b.name,
+        b.kind.as_deref(),
+        &b.url,
+        b.workspace_root.as_deref(),
+    )
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "connection": conn })))
+}
+
+async fn api_db_delete_connection(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let deleted = crate::db_explorer::delete_db_connection(&state.db, &id).map_err(err_resp)?;
+    Ok(Json(json!({ "ok": deleted, "id": id })))
+}
+
+#[derive(Deserialize, Default)]
+struct DbTablesBody {
+    connection_id: Option<String>,
+    url: Option<String>,
+    kind: Option<String>,
+    workspace_root: Option<String>,
+}
+
+async fn api_db_tables(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<DbTablesBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let tables = crate::db_explorer::list_tables(
+        &state.db,
+        b.connection_id.as_deref(),
+        b.url.as_deref(),
+        b.kind.as_deref(),
+        b.workspace_root.as_deref(),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "tables": tables })))
+}
+
+#[derive(Deserialize)]
+struct DbRowsBody {
+    connection_id: Option<String>,
+    url: Option<String>,
+    kind: Option<String>,
+    workspace_root: Option<String>,
+    table: String,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+async fn api_db_rows(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<DbRowsBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let res = crate::db_explorer::fetch_table_rows(
+        &state.db,
+        b.connection_id.as_deref(),
+        b.url.as_deref(),
+        b.kind.as_deref(),
+        b.workspace_root.as_deref(),
+        &b.table,
+        b.limit.unwrap_or(50),
+        b.offset.unwrap_or(0),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(res))
+}
+
+#[derive(Deserialize)]
+struct DbQueryBody {
+    connection_id: Option<String>,
+    url: Option<String>,
+    kind: Option<String>,
+    workspace_root: Option<String>,
+    sql: String,
+    confirmed: Option<bool>,
+}
+
+async fn api_db_query(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<DbQueryBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let confirmed = b.confirmed.unwrap_or(false);
+    match crate::db_explorer::execute_sql_query(
+        &state.db,
+        b.connection_id.as_deref(),
+        b.url.as_deref(),
+        b.kind.as_deref(),
+        b.workspace_root.as_deref(),
+        &b.sql,
+        confirmed,
+    )
+    .await
+    {
+        Ok(val) => Ok(Json(val)),
+        Err(err) => {
+            let msg = err.to_string();
+            if msg.contains("CONFIRMATION_REQUIRED") || msg.contains("confirmed: true") || msg.contains("confirmed=true") || msg.contains("requires confirmation") {
+                Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": msg, "requires_confirmation": true })),
+                ))
+            } else {
+                Err(err_resp(err))
+            }
+        }
+    }
+}
+
+// --- .env Vault & Secret Leak Guard ---
+
+async fn api_vault_get_env(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<WorkspaceOptQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let overview = crate::vault::list_env_overview(&state.db, Path::new(&q.workspace_root))
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "overview": overview })))
+}
+
+#[derive(Deserialize)]
+struct PutVaultEnvBody {
+    workspace_root: String,
+    file: Option<String>,
+    entries: Vec<crate::vault::EnvWriteEntry>,
+    sync_example: Option<bool>,
+    ensure_gitignore: Option<bool>,
+    store_in_vault: Option<bool>,
+}
+
+async fn api_vault_put_env(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<PutVaultEnvBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let overview = crate::vault::upsert_env_entries(
+        &state.db,
+        Path::new(&b.workspace_root),
+        b.file.as_deref(),
+        &b.entries,
+        b.sync_example.unwrap_or(true),
+        b.ensure_gitignore.unwrap_or(true),
+        b.store_in_vault.unwrap_or(true),
+    )
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "overview": overview })))
+}
+
+#[derive(Deserialize)]
+struct RevealVaultBody {
+    workspace_root: Option<String>,
+    file: Option<String>,
+    key: String,
+    vault_id: Option<String>,
+}
+
+async fn api_vault_reveal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<RevealVaultBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let val = crate::vault::reveal_env_or_vault_secret(
+        &state.db,
+        b.workspace_root.as_deref(),
+        b.file.as_deref(),
+        &b.key,
+        b.vault_id.as_deref(),
+    )
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "key": b.key, "value": val })))
+}
+
+#[derive(Deserialize)]
+struct WorkspaceActionBody {
+    workspace_root: String,
+}
+
+async fn api_vault_leak_scan(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<WorkspaceActionBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let ws = Path::new(&b.workspace_root).to_path_buf();
+    let report = tokio::task::spawn_blocking(move || crate::vault::scan_workspace_for_leaks(&ws))
+        .await
+        .map_err(|e| err_resp(e.into()))?
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "report": report })))
+}
+
+#[derive(Deserialize)]
+struct VaultHookBody {
+    workspace_root: String,
+    #[serde(default)]
+    install: Option<bool>,
+}
+
+async fn api_vault_install_hook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<VaultHookBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let install = b.install.unwrap_or(true);
+    let hook_path = if install {
+        crate::vault::install_pre_push_hook(Path::new(&b.workspace_root)).map_err(err_resp)?
+    } else {
+        crate::vault::uninstall_pre_push_hook(Path::new(&b.workspace_root)).map_err(err_resp)?
+    };
+    Ok(Json(json!({ "ok": true, "installed": install, "hook_path": hook_path })))
 }
 
 #[cfg(test)]
@@ -4832,5 +6910,553 @@ mod tests {
             assert_eq!(st_clip, StatusCode::OK);
             assert!(clip["text"].is_string());
         }
+    }
+
+    #[test]
+    fn ports_netstat_parser_and_pid_guard() {
+        let mut names = HashMap::new();
+        names.insert(4, "System".to_string());
+        names.insert(1200, "lsass.exe".to_string());
+        names.insert(9001, "node.exe".to_string());
+        let sample = "\
+Active Connections\n\
+  Proto  Local Address          Foreign Address        State           PID\n\
+  TCP    0.0.0.0:43111          0.0.0.0:0              LISTENING       9001\n\
+  TCP    [::]:3000              [::]:0                 LISTENING       9001\n\
+  TCP    127.0.0.1:43111        127.0.0.1:50000        ESTABLISHED     9001\n\
+  TCP    0.0.0.0:445            0.0.0.0:0              LISTENING       4\n";
+        let ports = crate::engine::parse_netstat_listening_ports(sample, &names);
+        assert_eq!(ports.len(), 2 + 1);
+        assert!(ports.iter().any(|p| p.port == 43111 && p.pid == 9001 && p.process_name == "node.exe"));
+        assert!(ports.iter().any(|p| p.port == 3000 && p.pid == 9001));
+        assert!(is_safe_pid_to_kill(4, 9999, "System").is_err());
+        assert!(is_safe_pid_to_kill(9999, 9999, "gemini-bots-runtime.exe").is_err());
+        assert!(is_safe_pid_to_kill(1200, 9999, "lsass.exe").is_err());
+        assert!(is_safe_pid_to_kill(9001, 9999, "node.exe").is_ok());
+    }
+
+    #[tokio::test]
+    async fn wave1_http_routes_rules_vault_files_db_api_tester() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("ws_wave1");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(
+            ws.join("src").join("routes.ts"),
+            "app.get('/api/ping', ok);\napp.post('/api/items', add);\n",
+        )
+        .unwrap();
+
+        let state = test_app_state(dir.path());
+        let app = build_router(state.clone());
+        let ws_str = ws.to_string_lossy().to_string();
+        let ws_enc: String = url::form_urlencoded::byte_serialize(ws_str.as_bytes()).collect();
+
+        // 1. Rules & Context Breakdown rules_tokens
+        let (st_pr, pr) = json_req(
+            &app,
+            "PUT",
+            "/api/workspaces/rules",
+            Some(json!({ "workspace_root": ws_str, "content": "Always verify tests cleanly before claiming done." })),
+        )
+        .await;
+        assert_eq!(st_pr, StatusCode::OK);
+        assert_eq!(pr["path"], ".geminibots/rules.md");
+
+        let (st_gr, gr) = json_req(
+            &app,
+            "GET",
+            &format!("/api/workspaces/rules?workspace_root={ws_enc}"),
+            None,
+        )
+        .await;
+        assert_eq!(st_gr, StatusCode::OK);
+        assert_eq!(gr["exists"], true);
+
+        let (st_bd, bd) = json_req(
+            &app,
+            "POST",
+            "/api/context/breakdown",
+            Some(json!({
+                "model_id": "gemini-4-argon",
+                "context_limit": 128000,
+                "system_prompt": "sys",
+                "conversation_text": "hello world",
+                "skill_metadata_text": "skill metadata description text here with more tokens than hello world to verify positional mapping",
+                "tool_schemas_text": "",
+                "attachments_text": "",
+                "tool_results_text": "",
+                "workspace_root": ws_str,
+            })),
+        )
+        .await;
+        assert_eq!(st_bd, StatusCode::OK);
+        let rules_toks = bd["breakdown"]["rules_tokens"].as_u64().unwrap();
+        let conv_toks = bd["breakdown"]["conversation_tokens"].as_u64().unwrap();
+        let skill_toks = bd["breakdown"]["skill_metadata_tokens"].as_u64().unwrap();
+        assert!(rules_toks > conv_toks, "rules_tokens ({rules_toks}) must reflect rules.md rather than conversation/tools");
+        assert!(skill_toks > conv_toks, "skill_metadata_tokens ({skill_toks}) must not swap with conversation_tokens ({conv_toks})");
+
+        // 2. Ports kill self guard
+        let (st_kill_self, _) = json_req(
+            &app,
+            "POST",
+            "/api/ports/kill",
+            Some(json!({ "pid": std::process::id() })),
+        )
+        .await;
+        assert_eq!(st_kill_self, StatusCode::FORBIDDEN);
+
+        // 3. Vault .env, reveal, leak-scan, pre-push hook & secret write block
+        let (st_vp, vp) = json_req(
+            &app,
+            "PUT",
+            "/api/vault/env",
+            Some(json!({
+                "workspace_root": ws_str,
+                "file": ".env",
+                "entries": [{ "key": "STRIPE_SECRET_KEY", "value": "sk_live_TEST1234567890abcd" }],
+                "sync_example": true,
+                "ensure_gitignore": true,
+                "store_in_vault": true,
+            })),
+        )
+        .await;
+        assert_eq!(st_vp, StatusCode::OK);
+        assert_eq!(vp["overview"]["gitignore"]["protected"], true);
+
+        let (st_vr, vr) = json_req(
+            &app,
+            "POST",
+            "/api/vault/env/reveal",
+            Some(json!({ "workspace_root": ws_str, "key": "STRIPE_SECRET_KEY" })),
+        )
+        .await;
+        assert_eq!(st_vr, StatusCode::OK);
+        assert_eq!(vr["value"], "sk_live_TEST1234567890abcd");
+
+        let (st_bad_w, _) = json_req(
+            &app,
+            "POST",
+            "/api/workspaces/file/write",
+            Some(json!({
+                "workspace_root": ws_str,
+                "path": "src/leak.ts",
+                "content": "export const k = 'sk_live_TEST1234567890abcd';"
+            })),
+        )
+        .await;
+        assert_eq!(st_bad_w, StatusCode::BAD_REQUEST);
+
+        // 4. Multipart file extract (.xlsx + zip-slip check)
+        let (_, _) = crate::files_engine::write_generated_document(
+            &ws,
+            "sample.xlsx",
+            "xlsx",
+            &json!({ "sheets": [{ "name": "Sales", "rows": [["Item", "Qty"], ["Key", 7]] }] }),
+        )
+        .unwrap();
+        let xlsx_bytes = std::fs::read(ws.join("sample.xlsx")).unwrap();
+        let boundary = "----GeminiBoundary9876";
+        let mut mp_body = Vec::new();
+        mp_body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sample.xlsx\"\r\nContent-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\r\n\r\n").as_bytes(),
+        );
+        mp_body.extend_from_slice(&xlsx_bytes);
+        mp_body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let mp_req = Request::builder()
+            .method("POST")
+            .uri("/api/files/extract")
+            .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+            .body(Body::from(mp_body))
+            .unwrap();
+        let mp_resp = app.clone().oneshot(mp_req).await.unwrap();
+        assert_eq!(mp_resp.status(), StatusCode::OK);
+        let mp_json: Value = serde_json::from_slice(&mp_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(mp_json["document"]["text"].as_str().unwrap().contains("Sales"));
+
+        // 5. HTTP Endpoints + DB Explorer SQLite CRUD + Write Gate
+        let (st_ep, ep) = json_req(
+            &app,
+            "GET",
+            &format!("/api/http/endpoints?workspace_root={ws_enc}"),
+            None,
+        )
+        .await;
+        assert_eq!(st_ep, StatusCode::OK);
+        assert!(ep["endpoints"].as_array().unwrap().len() >= 2);
+
+        let db_file = ws.join("app.sqlite");
+        {
+            let c = rusqlite::Connection::open(&db_file).unwrap();
+            c.execute("CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT)", []).unwrap();
+            c.execute("INSERT INTO users(id, email) VALUES (1, 'a@b.test')", []).unwrap();
+        }
+        let (st_dc, dc) = json_req(
+            &app,
+            "GET",
+            &format!("/api/db/connections?workspace_root={ws_enc}"),
+            None,
+        )
+        .await;
+        assert_eq!(st_dc, StatusCode::OK);
+        assert!(dc["discovered"].as_array().unwrap().iter().any(|d| d["name"] == "app.sqlite"));
+
+        let (st_dq_ro, dq_ro) = json_req(
+            &app,
+            "POST",
+            "/api/db/query",
+            Some(json!({ "workspace_root": ws_str, "url": "app.sqlite", "sql": "SELECT * FROM users" })),
+        )
+        .await;
+        assert_eq!(st_dq_ro, StatusCode::OK);
+        assert_eq!(dq_ro["rows"][0]["email"], "a@b.test");
+
+        let (st_dq_wr_block, dq_wr_block) = json_req(
+            &app,
+            "POST",
+            "/api/db/query",
+            Some(json!({ "workspace_root": ws_str, "url": "app.sqlite", "sql": "DELETE FROM users WHERE id=1", "confirmed": false })),
+        )
+        .await;
+        assert_eq!(st_dq_wr_block, StatusCode::FORBIDDEN);
+        assert_eq!(dq_wr_block["requires_confirmation"], true);
+
+        let (st_dq_wr_ok, _) = json_req(
+            &app,
+            "POST",
+            "/api/db/query",
+            Some(json!({ "workspace_root": ws_str, "url": "app.sqlite", "sql": "DELETE FROM users WHERE id=1", "confirmed": true })),
+        )
+        .await;
+        assert_eq!(st_dq_wr_ok, StatusCode::OK);
+
+        // 6. Browser profiles + dangerous external action safety check
+        let (st_bp, bp) = json_req(&app, "GET", "/api/browser/profiles", None).await;
+        assert_eq!(st_bp, StatusCode::OK);
+        assert!(bp["profiles"].as_array().unwrap().iter().any(|p| p["id"] == "prof_work"));
+        assert!(bp["profiles"].as_array().unwrap().iter().any(|p| p["id"] == "prof_personal"));
+
+        let (st_br_danger, br_danger) = json_req(
+            &app,
+            "POST",
+            "/api/browser/run",
+            Some(json!({
+                "context_id": "t1",
+                "allowed_origins": ["https://paypal.com"],
+                "artifact_dir": ws_str,
+                "steps": [{ "action": "click", "selector": "button#pay-now", "url": "https://paypal.com/checkout" }],
+                "confirmed": false
+            })),
+        )
+        .await;
+        assert_eq!(st_br_danger, StatusCode::FORBIDDEN);
+        assert_eq!(br_danger["requires_confirmation"], true);
+    }
+
+    #[tokio::test]
+    async fn diffs_and_undo_handle_zero_byte_idempotent_and_skip_planned() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("ws_undo");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("keep_empty.txt"), "agent wrote\n").unwrap();
+        std::fs::write(ws.join("new_empty.txt"), "").unwrap();
+
+        let state = test_app_state(dir.path());
+        let app = build_router(state.clone());
+        {
+            let conn = state.db.conn.lock().unwrap();
+            let now = chrono::Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO conversations(id,title,workspace_root,created_at,updated_at) VALUES ('conv_u','u',?1,?2,?2)",
+                params![ws.to_string_lossy().to_string(), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO runs(id,conversation_id,workspace_root,bot_id,bot_version,execution_mode,permission_profile,provider_id,model_id,goal,success_criteria,max_steps,status,started_at)
+                 VALUES ('run_u','conv_u',?1,'bot_gemini',1,'execute','auto_approve','openrouter','m','g','s',5,'completed',?2)",
+                params![ws.to_string_lossy().to_string(), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO artifacts(id,run_id,kind,title,mime_type,file_path,content_text,sha256,size_bytes,created_at)
+                 VALUES ('snap_keep','run_u','pre_edit_snapshot','keep_empty.txt','application/json','keep_empty.txt',?1,'abc',10,?2)",
+                params![
+                    json!({"workspace_root": ws.to_string_lossy(), "relative_path": "keep_empty.txt", "existed": true, "content": ""}).to_string(),
+                    now
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO artifacts(id,run_id,kind,title,mime_type,file_path,content_text,sha256,size_bytes,created_at)
+                 VALUES ('snap_new','run_u','pre_edit_snapshot','new_empty.txt','application/json','new_empty.txt',?1,'def',10,?2)",
+                params![
+                    json!({"workspace_root": ws.to_string_lossy(), "relative_path": "new_empty.txt", "existed": false, "content": ""}).to_string(),
+                    now
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tool_calls(id,run_id,agent_id,tool_name,args_json,side_effect_state,artifact_id,created_at,updated_at)
+                 VALUES ('tc_keep','run_u','Gemini','apply_patch',?1,'applied','snap_keep',?2,?2)",
+                params![
+                    json!({"path": "keep_empty.txt", "new_content": "agent wrote\n"}).to_string(),
+                    now
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tool_calls(id,run_id,agent_id,tool_name,args_json,side_effect_state,artifact_id,created_at,updated_at)
+                 VALUES ('tc_new','run_u','Gemini','apply_patch',?1,'applied','snap_new',?2,?2)",
+                params![
+                    json!({"path": "new_empty.txt", "new_content": ""}).to_string(),
+                    now
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tool_calls(id,run_id,agent_id,tool_name,args_json,side_effect_state,artifact_id,created_at,updated_at)
+                 VALUES ('tc_planned','run_u','Gemini','apply_patch',?1,'planned',NULL,?2,?2)",
+                params![
+                    json!({"path": "never_applied.txt", "new_content": "nope"}).to_string(),
+                    now
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tool_calls(id,run_id,agent_id,tool_name,args_json,side_effect_state,artifact_id,created_at,updated_at)
+                 VALUES ('tc_rejected','run_u','Gemini','apply_patch',?1,'rejected',NULL,?2,?2)",
+                params![
+                    json!({"path": "also_rejected.txt", "new_content": "nope"}).to_string(),
+                    now
+                ],
+            )
+            .unwrap();
+        }
+
+        let (st_d, diffs_res) = json_req(&app, "GET", "/api/runs/run_u/diffs", None).await;
+        assert_eq!(st_d, StatusCode::OK);
+        let diffs_arr = diffs_res["diffs"].as_array().unwrap();
+        assert_eq!(diffs_arr.len(), 2, "planned/rejected tool_calls must be excluded: {diffs_res}");
+
+        let (st_u1, u1) = json_req(&app, "POST", "/api/runs/run_u/undo", Some(json!({}))).await;
+        assert_eq!(st_u1, StatusCode::OK, "first undo failed: {u1}");
+        assert_eq!(u1["reverted"].as_array().unwrap().len(), 2);
+        assert!(ws.join("keep_empty.txt").exists(), "pre-existing 0-byte file must NOT be deleted");
+        assert_eq!(std::fs::read_to_string(ws.join("keep_empty.txt")).unwrap(), "");
+        assert!(!ws.join("new_empty.txt").exists(), "newly-created 0-byte file must be deleted");
+
+        // Second undo call must be idempotent (200 OK, not 409 Conflict)
+        let (st_u2, u2) = json_req(&app, "POST", "/api/runs/run_u/undo", Some(json!({}))).await;
+        assert_eq!(st_u2, StatusCode::OK, "idempotent second undo failed: {u2}");
+        assert_eq!(u2["reverted"].as_array().unwrap().len(), 0);
+        assert_eq!(u2["conflicts"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn diffs_and_undo_support_edit_file_block_and_edit_file_lines_without_new_content() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("ws_block_lines");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+
+        let orig_block = "const a = 1;\nconst targetVal = 'old';\nconst b = 2;\n";
+        let after_block_with_user = "const a = 1;\nconst targetVal = 'new';\nconst b = 2;\nconst userAdded = true;\n";
+        std::fs::write(ws.join("src/block.ts"), after_block_with_user).unwrap();
+
+        let orig_lines = "l1\nl2_old\nl3_old\nl4\n";
+        let after_lines = "l1\nl2_new\nl3_new\nl4\n";
+        std::fs::write(ws.join("src/lines.ts"), after_lines).unwrap();
+
+        let orig_chain = "alpha\nbeta\ngamma\ndelta\n";
+        let after_chain_with_user = "alpha\nBETA_BLOCK\nGAMMA_LINE\ndelta\nUSER_TAIL\n";
+        std::fs::write(ws.join("src/chain.ts"), after_chain_with_user).unwrap();
+
+        let state = test_app_state(dir.path());
+        let app = build_router(state.clone());
+        {
+            let conn = state.db.conn.lock().unwrap();
+            let now = chrono::Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO conversations(id,title,workspace_root,created_at,updated_at) VALUES ('conv_bl','bl',?1,?2,?2)",
+                params![ws.to_string_lossy().to_string(), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO runs(id,conversation_id,workspace_root,bot_id,bot_version,execution_mode,permission_profile,provider_id,model_id,goal,success_criteria,max_steps,status,started_at)
+                 VALUES ('run_bl','conv_bl',?1,'bot_gemini',1,'execute','auto_approve','openrouter','m','g','s',5,'completed',?2)",
+                params![ws.to_string_lossy().to_string(), now],
+            )
+            .unwrap();
+            for (sid, rel, content) in [
+                ("snap_b", "src/block.ts", orig_block),
+                ("snap_l", "src/lines.ts", orig_lines),
+                ("snap_c", "src/chain.ts", orig_chain),
+            ] {
+                conn.execute(
+                    "INSERT INTO artifacts(id,run_id,kind,title,mime_type,file_path,content_text,sha256,size_bytes,created_at)
+                     VALUES (?1,'run_bl','pre_edit_snapshot',?2,'application/json',?2,?3,'sha',10,?4)",
+                    params![
+                        sid,
+                        rel,
+                        json!({"workspace_root": ws.to_string_lossy(), "relative_path": rel, "existed": true, "content": content}).to_string(),
+                        now
+                    ],
+                )
+                .unwrap();
+            }
+
+            // Note: NONE of these tool_calls rows carry `new_content` in `args_json`!
+            conn.execute(
+                "INSERT INTO tool_calls(id,run_id,agent_id,tool_name,args_json,side_effect_state,artifact_id,created_at,updated_at)
+                 VALUES ('tc_b','run_bl','Gemini','edit_file_block',?1,'applied','snap_b',?2,?2)",
+                params![
+                    json!({"path": "src/block.ts", "target": "const targetVal = 'old';", "replacement": "const targetVal = 'new';"}).to_string(),
+                    now
+                ],
+            )
+            .unwrap();
+
+            let mut lines_post = std::collections::BTreeMap::new();
+            lines_post.insert("src/lines.ts".to_string(), Some(sha256_bytes(after_lines.as_bytes())));
+            conn.execute(
+                "INSERT INTO tool_calls(id,run_id,agent_id,tool_name,args_json,post_hashes_json,side_effect_state,artifact_id,created_at,updated_at)
+                 VALUES ('tc_l','run_bl','Gemini','edit_file_lines',?1,?2,'applied','snap_l',?3,?3)",
+                params![
+                    json!({"path": "src/lines.ts", "start_line": 2, "end_line": 3, "replacement": "l2_new\nl3_new"}).to_string(),
+                    serde_json::to_string(&lines_post).unwrap(),
+                    now
+                ],
+            )
+            .unwrap();
+
+            // Chained edit_file_block then edit_file_lines on the same file, also without `new_content`
+            conn.execute(
+                "INSERT INTO tool_calls(id,run_id,agent_id,tool_name,args_json,side_effect_state,artifact_id,created_at,updated_at)
+                 VALUES ('tc_c1','run_bl','Gemini','edit_file_block',?1,'applied','snap_c',?2,?2)",
+                params![
+                    json!({"path": "src/chain.ts", "target": "beta", "replacement": "BETA_BLOCK"}).to_string(),
+                    now
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tool_calls(id,run_id,agent_id,tool_name,args_json,side_effect_state,artifact_id,created_at,updated_at)
+                 VALUES ('tc_c2','run_bl','Gemini','edit_file_lines',?1,'applied','snap_c',?2,?2)",
+                params![
+                    json!({"path": "src/chain.ts", "start_line": 3, "end_line": 3, "replacement": "GAMMA_LINE"}).to_string(),
+                    now
+                ],
+            )
+            .unwrap();
+        }
+
+        let (st_d, diffs_res) = json_req(&app, "GET", "/api/runs/run_bl/diffs", None).await;
+        assert_eq!(st_d, StatusCode::OK);
+        let arr = diffs_res["diffs"].as_array().unwrap();
+        assert_eq!(arr.len(), 3, "Expected diffs for all 3 files: {diffs_res}");
+
+        let d_block = arr.iter().find(|d| d["path"] == "src/block.ts").unwrap();
+        assert_eq!(d_block["before"], orig_block);
+        assert_eq!(
+            d_block["after"],
+            "const a = 1;\nconst targetVal = 'new';\nconst b = 2;\n"
+        );
+        assert!(d_block["unified_diff"].as_str().unwrap().contains("+const targetVal = 'new';"));
+        assert_eq!(d_block["is_deleted"], false);
+
+        let d_lines = arr.iter().find(|d| d["path"] == "src/lines.ts").unwrap();
+        assert_eq!(d_lines["before"], orig_lines);
+        assert_eq!(d_lines["after"], after_lines);
+        assert!(d_lines["unified_diff"].as_str().unwrap().contains("+l2_new"));
+
+        let d_chain = arr.iter().find(|d| d["path"] == "src/chain.ts").unwrap();
+        assert_eq!(d_chain["before"], orig_chain);
+        assert_eq!(d_chain["after"], "alpha\nBETA_BLOCK\nGAMMA_LINE\ndelta\n");
+
+        let (st_u, undo_res) = json_req(&app, "POST", "/api/runs/run_bl/undo", Some(json!({}))).await;
+        assert_eq!(st_u, StatusCode::OK, "undo failed: {undo_res}");
+        assert_eq!(undo_res["ok"], true);
+        assert_eq!(undo_res["reverted"].as_array().unwrap().len(), 3);
+
+        assert_eq!(
+            std::fs::read_to_string(ws.join("src/block.ts")).unwrap(),
+            "const a = 1;\nconst targetVal = 'old';\nconst b = 2;\nconst userAdded = true;\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.join("src/lines.ts")).unwrap(),
+            orig_lines
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.join("src/chain.ts")).unwrap(),
+            "alpha\nbeta\ngamma\ndelta\nUSER_TAIL\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn vault_pre_push_hook_install_and_uninstall_route() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("repo");
+        std::fs::create_dir_all(ws.join(".git").join("hooks")).unwrap();
+        let ws_str = ws.to_string_lossy().to_string();
+        let hook_path = ws.join(".git").join("hooks").join("pre-push");
+
+        let state = test_app_state(dir.path());
+        let app = build_router(state);
+
+        // 1. Install standalone guard
+        let (st_on, r_on) = json_req(
+            &app,
+            "POST",
+            "/api/vault/pre-push-hook",
+            Some(json!({ "workspace_root": ws_str, "install": true })),
+        )
+        .await;
+        assert_eq!(st_on, StatusCode::OK);
+        assert_eq!(r_on["ok"], true);
+        assert_eq!(r_on["installed"], true);
+        assert!(hook_path.exists());
+        assert!(std::fs::read_to_string(&hook_path)
+            .unwrap()
+            .contains("# Gemini Bots Pre-Push Leak Guard"));
+
+        // 2. Uninstall deletes standalone file cleanly
+        let (st_off, r_off) = json_req(
+            &app,
+            "POST",
+            "/api/vault/pre-push-hook",
+            Some(json!({ "workspace_root": ws_str, "install": false })),
+        )
+        .await;
+        assert_eq!(st_off, StatusCode::OK);
+        assert_eq!(r_off["ok"], true);
+        assert_eq!(r_off["installed"], false);
+        assert!(!hook_path.exists());
+
+        // 3. Install over pre-existing user hook -> uninstall preserves user hook cleanly
+        std::fs::write(&hook_path, "#!/usr/bin/env sh\nnpm run lint\n").unwrap();
+        let (st_on2, _) = json_req(
+            &app,
+            "POST",
+            "/api/vault/pre-push-hook",
+            Some(json!({ "workspace_root": ws_str, "install": true })),
+        )
+        .await;
+        assert_eq!(st_on2, StatusCode::OK);
+        let combined = std::fs::read_to_string(&hook_path).unwrap();
+        assert!(combined.contains("# Gemini Bots Pre-Push Leak Guard"));
+        assert!(combined.contains("npm run lint"));
+
+        let (st_off2, r_off2) = json_req(
+            &app,
+            "POST",
+            "/api/vault/pre-push-hook",
+            Some(json!({ "workspace_root": ws_str, "install": false })),
+        )
+        .await;
+        assert_eq!(st_off2, StatusCode::OK);
+        assert_eq!(r_off2["installed"], false);
+        assert!(hook_path.exists());
+        let cleaned = std::fs::read_to_string(&hook_path).unwrap();
+        assert!(!cleaned.contains("Gemini Bots Pre-Push Leak Guard"));
+        assert!(cleaned.contains("npm run lint"));
     }
 }

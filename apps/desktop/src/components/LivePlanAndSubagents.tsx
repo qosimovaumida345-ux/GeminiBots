@@ -53,6 +53,7 @@ export const LivePlanAndSubagents: React.FC<{
 }) => {
   if (planSteps.length === 0 && subagents.length === 0 && !councilVerdict) return null;
   const knownBotNames = bots.map((b) => b.name);
+  const [expandedGoals, setExpandedGoals] = React.useState<Record<string, boolean>>({});
   const isCouncil =
     councilMode ||
     Boolean(councilVerdict) ||
@@ -105,13 +106,21 @@ export const LivePlanAndSubagents: React.FC<{
             const targetSlug = (sa.bot_slug || '').trim();
             const targetName = sa.bot_name || targetSlug || 'Worker';
             const callerName = sa.caller_bot_name || defaultCallerName;
-            const goalText = sa.delegated_goal || sa.goal || '';
+            const rawGoalText = (sa.delegated_goal || sa.goal || '').replace(/\s+/g, ' ').trim();
+            const isLongGoal = rawGoalText.length > 160;
+            const isGoalExpanded = Boolean(expandedGoals[sa.task_id]);
+            const goalText =
+              isLongGoal && !isGoalExpanded ? `${rawGoalText.slice(0, 157)}...` : rawGoalText;
             const joinText = sa.joined_notice || `${targetName} joined the conversation`;
             const matchedBot = bots.find(
               (b) =>
                 (sa.bot_id && b.id === sa.bot_id) ||
                 (targetSlug && b.slug.toLowerCase() === targetSlug.toLowerCase()) ||
                 b.name.toLowerCase() === targetName.toLowerCase(),
+            );
+            const showBotRole = Boolean(
+              matchedBot?.role &&
+                matchedBot.role.trim().toLowerCase() !== targetName.trim().toLowerCase(),
             );
             const av = matchedBot
               ? avatarMap[matchedBot.id] || getDefaultAvatarForBot(matchedBot.id, matchedBot.role)
@@ -129,6 +138,17 @@ export const LivePlanAndSubagents: React.FC<{
                   <span className="bot-ping-arrow">&rarr;</span>{' '}
                   <span className="mention-bot-blue">@{targetName}</span>
                   {goalText && <span className="bot-ping-goal">: {goalText}</span>}
+                  {isLongGoal && (
+                    <button
+                      type="button"
+                      className="goal-expand-btn"
+                      onClick={() =>
+                        setExpandedGoals((prev) => ({ ...prev, [sa.task_id]: !prev[sa.task_id] }))
+                      }
+                    >
+                      {isGoalExpanded ? 'Show less' : 'More'}
+                    </button>
+                  )}
                 </div>
 
                 <div className="bot-join-banner" data-testid="live-bot-join-banner">
@@ -156,9 +176,9 @@ export const LivePlanAndSubagents: React.FC<{
                     {sa.stance && (
                       <span className="badge">{sa.stance}</span>
                     )}
-                    {matchedBot?.role && (
+                    {showBotRole && (
                       <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                        {matchedBot.role}
+                        {matchedBot?.role}
                       </span>
                     )}
                   </div>

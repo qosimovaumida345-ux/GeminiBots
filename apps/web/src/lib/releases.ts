@@ -193,22 +193,26 @@ export function parseReleasePayload(payload: GitHubReleasePayload): ResolvedRele
   };
 }
 
+export const DEFAULT_RELEASE_HIGHLIGHTS: string[] = [
+  'Visible Persistent Browser (Work / Personal Chrome & Edge profiles) with 2FA Live Handover — zero blind headless traps',
+  'Element Picker click-to-source, Active DevTools Console/Network inspection, and Desktop + Mobile Auto-Verify',
+  'Safe Undo & Visual Diff review with one-click conflict-safe Undo Last Bot Run and clean clutter-free chat bubbles',
+  'Parallel Chats & per-chat Task Queue alongside @Ping mentions, /council debates, and JoinSet /swarm lanes',
+  'Workbench Pro Suite: @file/@errors/@git/@port context, Port Manager, API Tester, SQLite & Postgres Explorer, .xlsx/.pdf/.docx/.zip engine, CI auto-diagnostics, DPAPI .env Vault + Pre-Push Leak Guard & .geminibots/rules.md',
+  'Pure-Blue Windows Computer Use aura, zero-key Render Cloud proxy (UZS plans), and signed Tauri v2 updates',
+];
+
 export const INITIAL_RELEASE_INFO: ResolvedReleaseInfo = {
   status: 'loading',
-  tagName: 'v0.9.0',
-  releaseName: 'Gemini Bots',
+  tagName: 'v1.0.0',
+  releaseName: 'Gemini Bots v1.0.0 Power Suite',
   releaseUrl: RELEASES_FALLBACK_URL,
   publishedAt: null,
   installer: null,
   checksumAsset: null,
   updaterManifest: null,
   signatureAsset: null,
-  highlights: [
-    'Pure-Blue Windows Computer Use aura with independent real-desktop Bot Cursor and OS readback verification',
-    'Interactive /council multi-bot debate, @Ping mentions, and parallel JoinSet worker lanes',
-    'Ctrl+K inline diff editor, Live App Preview Canvas, and Time Machine rewind checkpoints',
-    'Window Vision Snap, transparent Pet Clipboard assistant, and signed Tauri v2 smart auto-updater',
-  ],
+  highlights: DEFAULT_RELEASE_HIGHLIGHTS,
   errorMessage: null,
 };
 
@@ -232,7 +236,7 @@ export async function fetchLatestRelease(
       };
     }
     const payload = (await response.json()) as GitHubReleasePayload;
-    if (!payload || typeof payload !== 'object') {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
       return {
         ...INITIAL_RELEASE_INFO,
         status: 'fallback',

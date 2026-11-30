@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import {
   assetUrl,
+  DEFAULT_RELEASE_HIGHLIGHTS,
   formatBytes,
   formatReleaseDate,
   RELEASES_ALL_URL,
@@ -181,12 +182,7 @@ export const ReleasePanel: React.FC<Props> = ({ release }) => {
           <ul className="release-highlights-list">
             {(release.highlights.length > 0
               ? release.highlights
-              : [
-                  'Pure-Blue Windows Computer Use aura with visible desktop cursor and OS readback',
-                  'Multi-bot @Ping, /council debates, and parallel JoinSet swarm execution',
-                  'Ctrl+K inline diffs, Live App Preview Canvas, and Time Machine rewind',
-                  'Zero-key Render Cloud proxy with UZS quota plans and signed Tauri v2 updates',
-                ]
+              : DEFAULT_RELEASE_HIGHLIGHTS
             ).map((item) => (
               <li key={item}>{item}</li>
             ))}

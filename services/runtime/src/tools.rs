@@ -328,23 +328,12 @@ pub fn apply_patch(
     Ok(sha256_bytes(new_content.as_bytes()))
 }
 
-/// Surgical block replacement: verifies `target` matches uniquely (or first exact match), produces new content + proposal.
-pub fn prepare_block_edit(
-    workspace_root: &Path,
-    requested_path: &str,
-    target: &str,
-    replacement: &str,
-) -> Result<PatchProposal> {
+pub fn apply_block_edit_to_text(original: &str, target: &str, replacement: &str) -> Result<String> {
     if target.is_empty() {
         return Err(anyhow!("target block cannot be empty"));
     }
-    let abs = resolve_within_workspace(workspace_root, requested_path)?;
-    if !abs.exists() {
-        return Err(anyhow!("File not found: {requested_path}"));
-    }
-    let original = decode_lossy_utf8_or_cp1251(&std::fs::read(&abs)?);
     if !original.contains(target) {
-        return Err(anyhow!("Expected target block not found in file: {requested_path}"));
+        return Err(anyhow!("Expected target block not found in file"));
     }
     let count = original.matches(target).count();
     if count > 1 {
@@ -352,28 +341,20 @@ pub fn prepare_block_edit(
             "Target block appeared {count} times in file; provide more surrounding context"
         ));
     }
-    let new_content = original.replacen(target, replacement, 1);
-    prepare_patch(workspace_root, requested_path, &new_content)
+    Ok(original.replacen(target, replacement, 1))
 }
 
-/// Surgical 1-based inclusive line-range edit (`start_line..=end_line` replaced by `replacement`).
-pub fn prepare_line_range_edit(
-    workspace_root: &Path,
-    requested_path: &str,
+pub fn apply_line_range_edit_to_text(
+    original: &str,
     start_line: usize,
     end_line: usize,
     replacement: &str,
-) -> Result<PatchProposal> {
+) -> Result<String> {
     if start_line == 0 || end_line < start_line {
         return Err(anyhow!(
             "Invalid line range: start_line={start_line}, end_line={end_line}"
         ));
     }
-    let abs = resolve_within_workspace(workspace_root, requested_path)?;
-    if !abs.exists() {
-        return Err(anyhow!("File not found: {requested_path}"));
-    }
-    let original = decode_lossy_utf8_or_cp1251(&std::fs::read(&abs)?);
     let had_trailing_nl = original.ends_with('\n');
     let mut lines: Vec<String> = original.lines().map(String::from).collect();
     if lines.is_empty() && start_line == 1 {
@@ -397,6 +378,48 @@ pub fn prepare_line_range_edit(
     if had_trailing_nl && !new_content.ends_with('\n') && !new_content.is_empty() {
         new_content.push('\n');
     }
+    Ok(new_content)
+}
+
+/// Surgical block replacement: verifies `target` matches uniquely (or first exact match), produces new content + proposal.
+pub fn prepare_block_edit(
+    workspace_root: &Path,
+    requested_path: &str,
+    target: &str,
+    replacement: &str,
+) -> Result<PatchProposal> {
+    if target.is_empty() {
+        return Err(anyhow!("target block cannot be empty"));
+    }
+    let abs = resolve_within_workspace(workspace_root, requested_path)?;
+    if !abs.exists() {
+        return Err(anyhow!("File not found: {requested_path}"));
+    }
+    let original = decode_lossy_utf8_or_cp1251(&std::fs::read(&abs)?);
+    let new_content = apply_block_edit_to_text(&original, target, replacement)
+        .map_err(|e| anyhow!("{e}: {requested_path}"))?;
+    prepare_patch(workspace_root, requested_path, &new_content)
+}
+
+/// Surgical 1-based inclusive line-range edit (`start_line..=end_line` replaced by `replacement`).
+pub fn prepare_line_range_edit(
+    workspace_root: &Path,
+    requested_path: &str,
+    start_line: usize,
+    end_line: usize,
+    replacement: &str,
+) -> Result<PatchProposal> {
+    if start_line == 0 || end_line < start_line {
+        return Err(anyhow!(
+            "Invalid line range: start_line={start_line}, end_line={end_line}"
+        ));
+    }
+    let abs = resolve_within_workspace(workspace_root, requested_path)?;
+    if !abs.exists() {
+        return Err(anyhow!("File not found: {requested_path}"));
+    }
+    let original = decode_lossy_utf8_or_cp1251(&std::fs::read(&abs)?);
+    let new_content = apply_line_range_edit_to_text(&original, start_line, end_line, replacement)?;
     prepare_patch(workspace_root, requested_path, &new_content)
 }
 
@@ -442,8 +465,49 @@ pub fn delete_workspace_file(workspace_root: &Path, requested_path: &str) -> Res
     Ok(rel)
 }
 
-/// Deterministic Pre-Tool Safety Hook (blocks catastrophic commands & hardcoded secret writes).
+/// Deterministic Pre-Tool Safety Hook (blocks catastrophic commands, hardcoded secret writes, and unsafe git pushes).
 pub fn check_pre_tool_hooks(tool_name: &str, args: &serde_json::Value) -> Result<()> {
+    check_pre_tool_hooks_in_workspace(tool_name, args, None)
+}
+
+pub fn is_git_push_command(exe: &str, joined_args: &str) -> bool {
+    let exe_base = Path::new(exe)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(exe)
+        .to_ascii_lowercase();
+    let args_l = joined_args.to_ascii_lowercase();
+    if exe_base == "git" || exe_base == "git.exe" {
+        let toks: Vec<&str> = args_l.split_whitespace().collect();
+        let mut i = 0;
+        while i < toks.len() {
+            let t = toks[i];
+            if matches!(t, "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path") {
+                i += 2;
+                continue;
+            }
+            if t.starts_with('-') {
+                i += 1;
+                continue;
+            }
+            return t == "push";
+        }
+        return false;
+    }
+    let full = format!("{exe_base} {args_l}");
+    if let Ok(re) = regex::Regex::new(r"(?i)\bgit(?:\.exe)?(?:\s+-[^\s]+(?:\s+[^\s]+)?)*\s+push(?:\s|$)") {
+        if re.is_match(&full) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn check_pre_tool_hooks_in_workspace(
+    tool_name: &str,
+    args: &serde_json::Value,
+    workspace_root: Option<&Path>,
+) -> Result<()> {
     if tool_name == "terminal_exec" {
         let exe = args
             .get("executable")
@@ -478,6 +542,50 @@ pub fn check_pre_tool_hooks(tool_name: &str, args: &serde_json::Value) -> Result
                 "Safety hook: blocked destructive system command ({full})"
             ));
         }
+
+        if is_git_push_command(&exe, &joined_args) {
+            let raw_args_joined = args
+                .get("args")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default();
+            check_secret_write_payload(&raw_args_joined)?;
+
+            let effective_ws = workspace_root.map(|p| p.to_path_buf()).or_else(|| {
+                args.get("workspace_root")
+                    .or_else(|| args.get("cwd"))
+                    .and_then(|v| v.as_str())
+                    .map(PathBuf::from)
+            });
+            if let Some(ref ws) = effective_ws {
+                if ws.is_dir() {
+                    if let Ok(scan) = crate::vault::scan_workspace_for_leaks(ws) {
+                        if !scan.ok {
+                            let first_hint = scan
+                                .findings
+                                .first()
+                                .map(|f| format!("{}:{} ({})", f.file, f.line, f.rule))
+                                .or_else(|| {
+                                    scan.tracked_env_files
+                                        .first()
+                                        .map(|e| format!("tracked env file: {e}"))
+                                })
+                                .unwrap_or_default();
+                            return Err(anyhow!(
+                                "Safety hook: blocked `git push` due to {} secret leak(s) and {} tracked .env file(s): {first_hint}",
+                                scan.findings.len(),
+                                scan.tracked_env_files.len()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
     }
     if matches!(tool_name, "apply_patch" | "edit_file_block" | "edit_file_lines") {
         let text = args
@@ -496,6 +604,7 @@ pub fn check_secret_write_payload(text: &str) -> Result<()> {
         "nvapi-",
         "sk-or-v1-",
         "sk_live_",
+        "whsec_",
         "ghp_",
         "github_pat_",
         "-----BEGIN RSA PRIVATE KEY-----",
@@ -511,15 +620,21 @@ pub fn check_secret_write_payload(text: &str) -> Result<()> {
         }
     }
     let secret_regexes = [
+        ("API secret key (sk-...)", r"(?:^|[^A-Za-z0-9_])(sk-(?:proj-|or-v1-)?[A-Za-z0-9_\-]{16,})"),
+        ("Bearer token (Bearer ...)", r"(?i)\bBearer\s+[A-Za-z0-9._\-]{16,}"),
+        ("Database URL credentials", r"(?i)(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)://[^:\s/]+:[^@\s]{4,}@[^\s/]+"),
         ("Google API key (AIza...)", r"AIza[0-9A-Za-z_\-]{20,}"),
         ("AWS Access Key (AKIA...)", r"AKIA[0-9A-Z]{16}"),
     ];
     for (label, pat) in secret_regexes {
         if let Ok(re) = regex::Regex::new(pat) {
-            if re.is_match(text) {
-                return Err(anyhow!(
-                    "Safety hook: blocked writing raw secret material ({label}) to disk"
-                ));
+            for cap in re.captures_iter(text) {
+                let matched = cap.get(1).or_else(|| cap.get(0)).map(|m| m.as_str()).unwrap_or("");
+                if !matched.is_empty() && !crate::vault::is_placeholder_credential(matched) {
+                    return Err(anyhow!(
+                        "Safety hook: blocked writing raw secret material ({label}) to disk"
+                    ));
+                }
             }
         }
     }
@@ -606,9 +721,42 @@ pub fn revert_patch_preserving_user_edits(
     agent_before: &str,
     agent_after: &str,
 ) -> Result<String> {
+    revert_patch_preserving_user_edits_with_existence(
+        workspace_root,
+        requested_path,
+        agent_before,
+        agent_after,
+        !agent_before.is_empty(),
+    )
+}
+
+pub fn revert_patch_preserving_user_edits_with_existence(
+    workspace_root: &Path,
+    requested_path: &str,
+    agent_before: &str,
+    agent_after: &str,
+    existed_before: bool,
+) -> Result<String> {
     let abs = resolve_within_workspace(workspace_root, requested_path)?;
-    let current_disk = std::fs::read_to_string(&abs)?;
-    if current_disk == agent_after {
+    if !abs.exists() {
+        if !existed_before && agent_before.is_empty() {
+            return Ok(sha256_bytes(b""));
+        }
+        if let Some(parent) = abs.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&abs, agent_before.as_bytes())?;
+        return Ok(sha256_bytes(agent_before.as_bytes()));
+    }
+    let disk_bytes = std::fs::read(&abs)?;
+    let current_disk = decode_lossy_utf8_or_cp1251(&disk_bytes);
+    if current_disk == agent_after
+        || current_disk.replace("\r\n", "\n") == agent_after.replace("\r\n", "\n")
+    {
+        if !existed_before && agent_before.is_empty() {
+            std::fs::remove_file(&abs)?;
+            return Ok(sha256_bytes(b""));
+        }
         std::fs::write(&abs, agent_before.as_bytes())?;
         return Ok(sha256_bytes(agent_before.as_bytes()));
     }
@@ -627,12 +775,11 @@ pub fn revert_patch_preserving_user_edits(
                 new_index,
                 new_len,
             } => {
-                let inserted_block: Vec<&str> = after_lines[new_index..new_index + new_len].to_vec();
                 let original_block: Vec<String> = before_lines[old_index..old_index + old_len]
                     .iter()
                     .map(|s| (*s).to_string())
                     .collect();
-                if let Some(pos) = find_subslice(&result_lines, &inserted_block) {
+                if let Some(pos) = find_hunk_in_result(&result_lines, &after_lines, new_index, new_len) {
                     result_lines.splice(pos..pos + new_len, original_block);
                 } else {
                     return Err(anyhow!(
@@ -643,9 +790,12 @@ pub fn revert_patch_preserving_user_edits(
             similar::DiffOp::Insert {
                 new_index, new_len, ..
             } => {
-                let inserted_block: Vec<&str> = after_lines[new_index..new_index + new_len].to_vec();
-                if let Some(pos) = find_subslice(&result_lines, &inserted_block) {
+                if let Some(pos) = find_hunk_in_result(&result_lines, &after_lines, new_index, new_len) {
                     result_lines.drain(pos..pos + new_len);
+                } else {
+                    return Err(anyhow!(
+                        "Subsequent user edit overlapped the agent-inserted line; manual review required"
+                    ));
                 }
             }
             similar::DiffOp::Delete {
@@ -657,11 +807,16 @@ pub fn revert_patch_preserving_user_edits(
                     .iter()
                     .map(|s| (*s).to_string())
                     .collect();
-                let insert_at = new_index.min(result_lines.len());
+                let insert_at = find_delete_restore_index(&result_lines, &after_lines, new_index);
                 result_lines.splice(insert_at..insert_at, restored);
             }
             similar::DiffOp::Equal { .. } => {}
         }
+    }
+
+    if !existed_before && agent_before.is_empty() && !agent_after.is_empty() && result_lines.is_empty() {
+        std::fs::remove_file(&abs)?;
+        return Ok(sha256_bytes(b""));
     }
 
     let trailing_nl = if agent_before.ends_with('\n') || current_disk.ends_with('\n') {
@@ -669,18 +824,86 @@ pub fn revert_patch_preserving_user_edits(
     } else {
         ""
     };
-    let merged = format!("{}{}", result_lines.join("\n"), trailing_nl);
+    let merged = if result_lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}{}", result_lines.join("\n"), trailing_nl)
+    };
     std::fs::write(&abs, merged.as_bytes())?;
     Ok(sha256_bytes(merged.as_bytes()))
 }
 
-fn find_subslice(haystack: &[String], needle: &[&str]) -> Option<usize> {
+fn find_hunk_in_result(
+    result_lines: &[String],
+    after_lines: &[&str],
+    new_index: usize,
+    new_len: usize,
+) -> Option<usize> {
+    let inserted = &after_lines[new_index..new_index + new_len];
+    if inserted.is_empty() {
+        return Some(new_index.min(result_lines.len()));
+    }
+    for ctx_len in [2usize, 1] {
+        let pre_start = new_index.saturating_sub(ctx_len);
+        let post_end = (new_index + new_len + ctx_len).min(after_lines.len());
+        if pre_start < new_index && post_end > new_index + new_len {
+            let full = &after_lines[pre_start..post_end];
+            if let Some(pos) = find_subslice_nearest(result_lines, full, pre_start) {
+                return Some(pos + (new_index - pre_start));
+            }
+        }
+        if pre_start < new_index {
+            let pre_slice = &after_lines[pre_start..new_index + new_len];
+            if let Some(pos) = find_subslice_nearest(result_lines, pre_slice, pre_start) {
+                return Some(pos + (new_index - pre_start));
+            }
+        }
+        if post_end > new_index + new_len {
+            let post_slice = &after_lines[new_index..post_end];
+            if let Some(pos) = find_subslice_nearest(result_lines, post_slice, new_index) {
+                return Some(pos);
+            }
+        }
+    }
+    find_subslice_nearest(result_lines, inserted, new_index)
+}
+
+fn find_delete_restore_index(result_lines: &[String], after_lines: &[&str], new_index: usize) -> usize {
+    if new_index > 0 {
+        for ctx_len in [3usize, 2, 1] {
+            let start = new_index.saturating_sub(ctx_len);
+            let ctx = &after_lines[start..new_index];
+            if !ctx.is_empty() {
+                if let Some(pos) = find_subslice_nearest(result_lines, ctx, start) {
+                    return pos + ctx.len();
+                }
+            }
+        }
+    }
+    if new_index < after_lines.len() {
+        for ctx_len in [3usize, 2, 1] {
+            let end = (new_index + ctx_len).min(after_lines.len());
+            let ctx = &after_lines[new_index..end];
+            if !ctx.is_empty() {
+                if let Some(pos) = find_subslice_nearest(result_lines, ctx, new_index) {
+                    return pos;
+                }
+            }
+        }
+    }
+    new_index.min(result_lines.len())
+}
+
+fn find_subslice_nearest(haystack: &[String], needle: &[&str], hint_index: usize) -> Option<usize> {
     if needle.is_empty() {
-        return Some(0);
+        return Some(hint_index.min(haystack.len()));
     }
     haystack
         .windows(needle.len())
-        .position(|w| w.iter().zip(needle.iter()).all(|(a, b)| a == b))
+        .enumerate()
+        .filter(|(_, w)| w.iter().zip(needle.iter()).all(|(a, b)| a == b))
+        .map(|(idx, _)| idx)
+        .min_by_key(|&idx| idx.abs_diff(hint_index))
 }
 
 pub fn detect_workspace_tasks(workspace_root: &Path) -> Vec<DetectedTaskCommand> {
@@ -941,6 +1164,29 @@ mod tests {
         let final_txt = std::fs::read_to_string(ws.join("sample.ts")).unwrap();
         assert!(final_txt.contains("line2_buggy"));
         assert!(final_txt.contains("user_added_later"));
+
+        // Duplicate block earlier in file must not be touched when reverting second block
+        let dup_before = "fn a() {\n  return 0;\n}\nfn b() {\n  return 0;\n}\n";
+        let dup_after = "fn a() {\n  return 0;\n}\nfn b() {\n  return 1;\n}\n";
+        let dup_disk = "// user header\nfn a() {\n  return 0;\n}\nfn b() {\n  return 1;\n}\n";
+        std::fs::write(ws.join("dup.rs"), dup_disk).unwrap();
+        revert_patch_preserving_user_edits_with_existence(ws, "dup.rs", dup_before, dup_after, true).unwrap();
+        let dup_final = std::fs::read_to_string(ws.join("dup.rs")).unwrap();
+        assert_eq!(dup_final, "// user header\nfn a() {\n  return 0;\n}\nfn b() {\n  return 0;\n}\n");
+
+        // Pre-existing 0-byte file is restored to 0 bytes instead of deleted
+        std::fs::write(ws.join("keep.txt"), "agent wrote\n").unwrap();
+        revert_patch_preserving_user_edits_with_existence(ws, "keep.txt", "", "agent wrote\n", true).unwrap();
+        assert!(ws.join("keep.txt").exists());
+        assert_eq!(std::fs::read_to_string(ws.join("keep.txt")).unwrap(), "");
+
+        // Newly-created 0-byte file IS deleted when reverted
+        std::fs::write(ws.join("created_empty.txt"), "").unwrap();
+        revert_patch_preserving_user_edits_with_existence(ws, "created_empty.txt", "", "", false).unwrap();
+        assert!(!ws.join("created_empty.txt").exists());
+
+        assert!(is_git_push_command("powershell.exe", "-Command \"git -C sub push origin main\""));
+        assert!(!is_git_push_command("git", "log --grep=push"));
     }
 
     #[test]

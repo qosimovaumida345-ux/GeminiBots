@@ -55,13 +55,42 @@ pub fn compute_context_breakdown(
     tool_results_text: &str,
     last_provider_usage: Option<ProviderUsageRecord>,
 ) -> ContextBreakdown {
+    compute_context_breakdown_with_rules(
+        model_id,
+        context_limit,
+        reserved_output_tokens,
+        system_prompt,
+        "",
+        conversation_text,
+        skill_metadata_text,
+        tool_schemas_text,
+        attachments_text,
+        tool_results_text,
+        last_provider_usage,
+    )
+}
+
+pub fn compute_context_breakdown_with_rules(
+    model_id: &str,
+    context_limit: Option<u64>,
+    reserved_output_tokens: u64,
+    system_prompt: &str,
+    rules_text: &str,
+    conversation_text: &str,
+    skill_metadata_text: &str,
+    tool_schemas_text: &str,
+    attachments_text: &str,
+    tool_results_text: &str,
+    last_provider_usage: Option<ProviderUsageRecord>,
+) -> ContextBreakdown {
     let sys_t = estimate_tokens(system_prompt);
+    let rules_t = estimate_tokens(rules_text);
     let conv_t = estimate_tokens(conversation_text);
     let skill_t = estimate_tokens(skill_metadata_text);
     let schema_t = estimate_tokens(tool_schemas_text);
     let att_t = estimate_tokens(attachments_text);
     let res_t = estimate_tokens(tool_results_text);
-    let next_total = sys_t + conv_t + skill_t + schema_t + att_t + res_t;
+    let next_total = sys_t + rules_t + conv_t + skill_t + schema_t + att_t + res_t;
 
     let (avail_budget, remaining, pct, soft_warn) = match context_limit {
         Some(limit) if limit > reserved_output_tokens => {
@@ -87,6 +116,7 @@ pub fn compute_context_breakdown(
         reserved_output_tokens,
         available_input_budget: avail_budget,
         system_prompt_tokens: sys_t,
+        rules_tokens: rules_t,
         conversation_tokens: conv_t,
         skill_metadata_tokens: skill_t,
         tool_schema_tokens: schema_t,
@@ -106,6 +136,17 @@ pub fn compute_context_breakdown(
 /// while keeping original history intact in `messages` and preserving pending tool_call/tool_result pairs.
 pub fn compact_conversation(
     db: &Database,
+    conversation_id: &str,
+    turns: &[CompactableTurn],
+    changed_files: Vec<String>,
+    last_test: Option<String>,
+) -> Result<CompactionResult> {
+    compact_conversation_for_run(db, None, conversation_id, turns, changed_files, last_test)
+}
+
+pub fn compact_conversation_for_run(
+    db: &Database,
+    run_id: Option<&str>,
     conversation_id: &str,
     turns: &[CompactableTurn],
     changed_files: Vec<String>,
@@ -132,7 +173,7 @@ pub fn compact_conversation(
         if t.has_pending_tool_call || t.tool_call_id.is_some() {
             // Preserve pending tool call + response pairing verbatim unless oversized.
             if t.tool_call_id.is_some() && t.content.len() > 1200 {
-                let art_id = store_text_artifact(db, None, "tool_log", "Tool output", &t.content)?;
+                let art_id = store_text_artifact(db, run_id, "tool_log", "Tool output", &t.content)?;
                 offloaded_ids.push(art_id.clone());
                 condensed_turns.push(format!("[Tool output offloaded to artifact://{art_id}]"));
             } else {
@@ -151,7 +192,7 @@ pub fn compact_conversation(
             if !seen_tool_hashes.insert(sig) {
                 continue; // deduplicate repeated identical tool logs
             }
-            let art_id = store_text_artifact(db, None, "tool_log", "Condensed log", &t.content)?;
+            let art_id = store_text_artifact(db, run_id, "tool_log", "Condensed log", &t.content)?;
             offloaded_ids.push(art_id.clone());
             condensed_turns.push(format!("artifact://{art_id}"));
             continue;

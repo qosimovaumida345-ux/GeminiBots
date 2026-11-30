@@ -23,6 +23,18 @@ pub struct BrowserRunRequest {
     pub allowed_origins: Vec<String>,
     pub steps: Vec<BrowserStepAction>,
     pub artifact_dir: String,
+    #[serde(default)]
+    pub headless: Option<bool>,
+    #[serde(default)]
+    pub profile_dir: Option<String>,
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    #[serde(default)]
+    pub cdp_url: Option<String>,
+    #[serde(default)]
+    pub viewport: Option<Value>,
+    #[serde(default)]
+    pub confirmed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,25 +46,35 @@ pub struct BrowserRunReport {
     pub failure_locator: Option<String>,
     pub failure_reason: Option<String>,
     pub screenshot_path: Option<String>,
+    #[serde(default)]
+    pub screenshot_paths: Vec<String>,
     pub trace_path: Option<String>,
     pub accessibility_snapshot: Option<Value>,
     #[serde(default)]
     pub extracted_text: Option<String>,
     #[serde(default)]
     pub extracted_links: Vec<Value>,
+    #[serde(default)]
+    pub console_errors: Vec<Value>,
+    #[serde(default)]
+    pub network_failures: Vec<Value>,
     pub cookies_redacted: bool,
     pub step_logs: Vec<String>,
 }
 
 pub fn is_origin_allowed(url_str: &str, allowed_origins: &[String]) -> bool {
-    let Ok(parsed) = url::Url::parse(url_str) else {
+    is_origin_allowed_with_confirm(url_str, allowed_origins, false)
+}
+
+pub fn is_origin_allowed_with_confirm(
+    url_str: &str,
+    allowed_origins: &[String],
+    confirmed: bool,
+) -> bool {
+    let Ok(parsed) = crate::browser_cdp::validate_browser_url(url_str, confirmed) else {
         return false;
     };
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return false;
-    }
     let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
-    let is_localhost = host == "127.0.0.1" || host == "localhost";
     let origin = format!(
         "{}://{}{}",
         parsed.scheme(),
@@ -60,14 +82,12 @@ pub fn is_origin_allowed(url_str: &str, allowed_origins: &[String]) -> bool {
         parsed.port().map(|p| format!(":{p}")).unwrap_or_default()
     );
     if !allowed_origins.is_empty() {
-        return allowed_origins
-            .iter()
-            .any(|o| o.trim_end_matches('/') == origin || o.trim() == "*");
+        return allowed_origins.iter().any(|o| {
+            let clean = o.trim().trim_end_matches('/');
+            clean == "*" || clean.eq_ignore_ascii_case(&origin)
+        });
     }
-    if is_localhost {
-        return true;
-    }
-    parsed.scheme() == "https" && !host.starts_with("169.254.") && !host.ends_with(".local")
+    true
 }
 
 pub async fn run_isolated_browser_session(
@@ -76,9 +96,9 @@ pub async fn run_isolated_browser_session(
 ) -> Result<BrowserRunReport> {
     for step in &req.steps {
         if let Some(u) = &step.url {
-            if !is_origin_allowed(u, &req.allowed_origins) {
+            if !is_origin_allowed_with_confirm(u, &req.allowed_origins, req.confirmed) {
                 return Err(anyhow!(
-                    "Browser URL ('{u}') is not permitted in this session."
+                    "Browser URL ('{u}') is blocked by safety/SSRF guard or requires explicit confirmation."
                 ));
             }
         }

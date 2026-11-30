@@ -36,6 +36,122 @@ export interface BotSpecimenSpec {
   eyeColor: string;
 }
 
+export interface PowerSuitePillar {
+  id: string;
+  badge: string;
+  title: string;
+  summary: string;
+  highlights: string[];
+}
+
+export interface WorkbenchToolSpec {
+  id: string;
+  tag: string;
+  title: string;
+  summary: string;
+}
+
+export const POWER_SUITE_PILLARS: PowerSuitePillar[] = [
+  {
+    id: 'visible-browser',
+    badge: 'Work / Personal Profiles',
+    title: 'Visible Persistent Browser & Live Handover',
+    summary:
+      'Drive real visible Chrome and Edge profiles with zero blind headless forced mode and zero macro recording. Pause cleanly for 2FA or manual login, then resume the bot run from the exact page.',
+    highlights: ['Chrome & Edge profiles', '2FA Pause & Resume', 'Zero headless traps'],
+  },
+  {
+    id: 'element-devtools',
+    badge: 'Click-to-Source & QA',
+    title: 'Element Picker, Active DevTools Inspect & Auto-Verify',
+    summary:
+      'Click any live UI element to jump straight to its source code, inspect Console and Network failures in real time, and verify Desktop + Mobile layouts automatically after edits.',
+    highlights: ['Element-to-source jump', 'Live Console & Network', 'Desktop + Mobile Auto-Verify'],
+  },
+  {
+    id: 'safe-undo',
+    badge: 'Conflict-Safe Rollback',
+    title: 'Safe Undo & Visual Diff',
+    summary:
+      'Inspect line-by-line diffs right alongside clean, clutter-free chat bubbles and roll back with one-click conflict-safe Undo Last Bot Run whenever you want a clean slate.',
+    highlights: ['Line-by-line visual diff', 'Undo Last Bot Run', 'Clean chat bubbles'],
+  },
+  {
+    id: 'parallel-chats',
+    badge: 'Concurrent Workflows',
+    title: 'Parallel Chats & Task Queue',
+    summary:
+      'Run multiple independent bot chats simultaneously across branches or services, and queue follow-up tasks per chat without interrupting active streaming runs.',
+    highlights: ['Multi-chat execution', 'Per-chat Task Queue', 'Isolated run streams'],
+  },
+];
+
+export const WORKBENCH_PRO_TOOLS: WorkbenchToolSpec[] = [
+  {
+    id: 'split-workbench',
+    tag: 'Layout',
+    title: 'Resizable Split Workbench',
+    summary:
+      'Drag-resize code, diff, preview, terminal, and database panes cleanly beside your chat thread.',
+  },
+  {
+    id: 'smart-context',
+    tag: '@file @errors @git @port',
+    title: 'Smart Context Mentions',
+    summary:
+      'Inject exact workspace state inline with @file, @errors, @git, and @port before sending any prompt.',
+  },
+  {
+    id: 'port-manager',
+    tag: 'Localhost',
+    title: 'Port Manager',
+    summary:
+      'Inspect live listening ports, verify dev servers, and free stuck processes without leaving Studio.',
+  },
+  {
+    id: 'document-engine',
+    tag: '.xlsx · .pdf · .docx · .zip',
+    title: 'Document Engine',
+    summary:
+      'Read, extract, transform, and generate spreadsheets, PDFs, Word documents, and ZIP archives natively.',
+  },
+  {
+    id: 'ci-diagnostics',
+    tag: 'GitHub Actions',
+    title: 'CI Auto-Diagnostics',
+    summary:
+      'Inspect failing GitHub Actions workflow runs, pinpoint broken steps, and propose verified fixes automatically.',
+  },
+  {
+    id: 'api-tester',
+    tag: 'REST / JSON',
+    title: 'Built-in API Tester',
+    summary:
+      'Compose HTTP requests, inspect status/latency/headers, and verify local or Render Cloud endpoints inline.',
+  },
+  {
+    id: 'db-explorer',
+    tag: 'SQLite & Postgres',
+    title: 'SQLite & Postgres Visual Explorer',
+    summary:
+      'Browse schemas, inspect tables, and audit live query results visually across local SQLite and PostgreSQL.',
+  },
+  {
+    id: 'dpapi-vault',
+    tag: 'Windows DPAPI',
+    title: 'DPAPI .env Secrets Vault + Pre-Push Leak Guard',
+    summary:
+      'Encrypt .env secrets locally with hardware-backed Windows DPAPI and block accidental token leaks before git push.',
+  },
+  {
+    id: 'project-rules',
+    tag: '.geminibots/rules.md',
+    title: 'Workspace Rules Contract',
+    summary:
+      'Commit .geminibots/rules.md to enforce architecture, coding style, and safety checks across every bot run.',
+  },
+];
+
 export const GEMINI_MODELS: GeminiModelCard[] = [
   {
     id: 'gemini-4-ultra',
@@ -85,56 +201,64 @@ export const SLASH_MODES: SlashModeSpec[] = [
     title: 'Plan Mode',
     tag: 'Read-Only Spec',
     example: '/plan Refactor auth proxy and verify token refresh race conditions',
-    description: 'Builds a structured, numbered step-by-step execution DAG without mutating workspace files.',
+    description:
+      'Builds a structured, numbered step-by-step execution DAG without mutating workspace files, honoring .geminibots/rules.md.',
   },
   {
     command: '/goal',
     title: 'Goal Mode',
     tag: 'Autonomous Loop',
-    example: '/goal Ship OAuth login page with passing Vitest & Playwright suites',
-    description: 'Runs an autonomous multi-step objective loop with live checklist tracking and exit verification.',
+    example: '/goal Ship OAuth login page with passing Vitest & Desktop + Mobile auto-verify',
+    description:
+      'Runs an autonomous multi-step objective loop with live checklist tracking, per-chat queued follow-ups, and exit verification.',
   },
   {
     command: '/boost',
     title: 'Boost Mode',
     tag: 'Deep Audit',
-    example: '/boost Audit release signing and edge-case failure recovery',
-    description: 'Elevates reasoning depth, boundary-case probing, and post-edit verification coverage.',
+    example: '/boost Audit release signing, Pre-Push Leak Guard, and edge-case recovery',
+    description:
+      'Elevates reasoning depth, boundary-case probing, DPAPI/leak guardrails, and post-edit verification coverage.',
   },
   {
     command: '/teamwork',
     title: 'Teamwork Mode',
     tag: '@Ping Bots',
-    example: '/teamwork @Architect and @Reviewer audit the SQLite schema migration',
-    description: 'Pings specialized Studio bots into the active conversation with visible joined banners and reports.',
+    example: '/teamwork @Architect and @Sentinel audit the SQLite & Postgres schema migration',
+    description:
+      'Pings specialized Studio bots into clean, clutter-free chat threads with joined banners, visual diffs, and structured reports.',
   },
   {
     command: '/swarm',
     title: 'Swarm Mode',
     tag: 'Parallel JoinSet',
-    example: '/swarm Check API routes, UI accessibility, and Windows sidecar IPC in parallel',
-    description: 'Spawns parallel worker lanes simultaneously and synthesizes all findings into one actionable summary.',
+    example: '/swarm Check API routes, Element Picker QA, and Windows sidecar IPC in parallel',
+    description:
+      'Spawns parallel worker lanes simultaneously across concurrent tasks and synthesizes all findings into one actionable summary.',
   },
   {
     command: '/browser',
     title: 'Browser Mode',
-    tag: 'DOM & Preview',
-    example: '/browser Inspect localhost:4170 at 390px and 1440px for layout overflow',
-    description: 'Drives Playwright DOM inspection, screenshot capture, and Live App Preview verification.',
+    tag: 'Visible Profile & Inspect',
+    example: '/browser Open Work Chrome profile, inspect DevTools errors, and auto-verify 1440px & 390px',
+    description:
+      'Launches real visible Chrome/Edge profiles (Work / Personal) with 2FA Live Handover, Element Picker, Active DevTools inspection, and Desktop + Mobile auto-verify — zero blind headless mode.',
   },
   {
     command: '/computer',
     title: 'Blue Computer Use',
     tag: 'Real OS Cursor',
     example: '/computer Open Notepad, type the release summary, and verify via readback',
-    description: 'Controls real Windows apps directly with an independent visible Bot Cursor and calm Blue perimeter aura.',
+    description:
+      'Controls real Windows apps directly with an independent visible Bot Cursor and calm Blue perimeter aura.',
   },
   {
     command: '/council',
     title: 'Bot Council',
     tag: 'Structured Debate',
     example: '/council Evaluate Monorepo vs Standalone CI deploy tradeoffs',
-    description: 'Convenes multiple bots for adversarial multi-perspective debate before locking the final architecture.',
+    description:
+      'Convenes multiple bots for adversarial multi-perspective debate before locking the final architecture.',
   },
 ];
 
@@ -226,7 +350,7 @@ export const CLOUD_TIERS: CloudTierSpec[] = [
     perks: [
       'Extended 1M-context repo builds with Gemini 4 Kripton (Leaked)',
       '/council multi-bot architectural debates',
-      'Full Time Machine checkpoint history & branching',
+      'Safe Undo & Visual Diff review + Parallel Chats queue',
     ],
   },
   {

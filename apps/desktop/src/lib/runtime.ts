@@ -1,4 +1,4 @@
-export const APP_VERSION = '0.9.0';
+export const APP_VERSION = '1.0.0';
 
 export type ExecutionMode = 'plan_only' | 'execute';
 export type PermissionProfile = 'ask_every_time' | 'auto_approve' | 'full_access';
@@ -85,11 +85,106 @@ export interface ApprovalRequestPayload {
   status: string;
 }
 
+export type RunEventKind =
+  | 'run_started'
+  | 'run_queued'
+  | 'run_completed'
+  | 'run_failed'
+  | 'run_canceled'
+  | 'run_undone'
+  | 'policy_updated'
+  | 'turn_thinking'
+  | 'token_delta'
+  | 'reasoning_delta'
+  | 'tool_started'
+  | 'tool_completed'
+  | 'approval_required'
+  | 'plan_preview'
+  | 'plan_updated'
+  | 'folder_tree_artifact'
+  | 'file_opened'
+  | 'file_changed'
+  | 'file_deleted'
+  | 'web_search_results'
+  | 'computer_updated'
+  | 'browser_handover_required'
+  | 'browser_handover_resumed'
+  | 'browser_verify_result'
+  | 'action_frame'
+  | 'skills_loaded'
+  | 'memory_saved'
+  | 'subagent_started'
+  | 'subagent_completed'
+  | 'council_round'
+  | 'council_verdict'
+  | 'hallucination_check'
+  | 'context_compacted'
+  | 'vision_analyzing'
+  | (string & {});
+
+export type RunStatus =
+  | 'queued'
+  | 'running'
+  | 'waiting_approval'
+  | 'waiting_handover'
+  | 'retrying'
+  | 'completed'
+  | 'failed'
+  | 'canceled'
+  | 'interrupted'
+  | (string & {});
+
+export interface RunStartAttachment {
+  name: string;
+  size: number;
+  content?: string;
+  mime_type?: string | null;
+  kind?: string | null;
+}
+
+export interface RunStartPayload {
+  conversation_id: string;
+  workspace_root?: string | null;
+  bot_id: string;
+  execution_mode: ExecutionMode;
+  permission_profile: PermissionProfile;
+  provider_id: string;
+  model_id: string;
+  user_prompt: string;
+  max_cost_usd?: number | null;
+  max_steps?: number | null;
+  attachments?: RunStartAttachment[];
+  async_mode?: boolean;
+  temperature?: number | null;
+  max_tokens?: number | null;
+  goal_mode?: boolean;
+  boost_mode?: boolean;
+  teamwork_mode?: boolean;
+  swarm_mode?: boolean;
+  browser_mode?: boolean;
+  computer_mode?: boolean;
+  council_mode?: boolean;
+  nightshift_mode?: boolean;
+  browser_profile_id?: string | null;
+  auto_verify?: boolean;
+  queue_if_busy?: boolean;
+}
+
+export interface RunStartResponse {
+  run_id: string;
+  status?: RunStatus;
+  queued?: boolean;
+  queue_position?: number;
+  conversation_id?: string;
+  conversation?: any;
+  user_message?: ChatMessage;
+}
+
 export interface RunEvent {
   run_id: string;
   seq: number;
   timestamp: string;
-  kind: string;
+  kind: RunEventKind;
   agent_id: string | null;
   tool_call_id: string | null;
   summary: string;
@@ -103,6 +198,7 @@ export interface ContextBreakdown {
   reserved_output_tokens: number;
   available_input_budget: number | null;
   system_prompt_tokens: number;
+  rules_tokens?: number;
   conversation_tokens: number;
   skill_metadata_tokens: number;
   tool_schema_tokens: number;
@@ -321,12 +417,29 @@ export async function detectRuntimeConnection(): Promise<RuntimeConnection> {
   };
 }
 
+export class RuntimeApiError extends Error {
+  status: number;
+  code?: string;
+  requires_confirmation?: boolean;
+  data?: any;
+
+  constructor(message: string, status: number, data?: any) {
+    super(message);
+    this.name = 'RuntimeApiError';
+    this.status = status;
+    this.code = data?.code;
+    this.requires_confirmation = Boolean(data?.requires_confirmation);
+    this.data = data;
+  }
+}
+
 export class RuntimeApiClient {
   constructor(private conn: RuntimeConnection) {}
 
   async req<T>(path: string, init: RequestInit = {}): Promise<T> {
+    const isFormData = typeof FormData !== 'undefined' && init.body instanceof FormData;
     const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
+      ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
       ...(init.headers as Record<string, string> | undefined),
     };
     if (this.conn.token) {
@@ -343,7 +456,7 @@ export class RuntimeApiClient {
       }
     }
     if (!resp.ok) {
-      throw new Error(data?.error || text || `HTTP ${resp.status}`);
+      throw new RuntimeApiError(data?.error || text || `HTTP ${resp.status}`, resp.status, data);
     }
     return data as T;
   }
@@ -765,6 +878,529 @@ export class RuntimeApiClient {
   async adminListCodes(): Promise<{ codes: CloudAdminCodeItem[] }> {
     return this.req('/api/cloud/admin/codes');
   }
+
+  async startRun(payload: RunStartPayload): Promise<RunStartResponse> {
+    return this.req('/api/runs', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  // --- Browser Profiles, Visible CDP, Handover, Inspect, Picker, Auto-Verify, Filmstrip ---
+
+  async listBrowserProfiles(): Promise<{ profiles: BrowserProfileRecord[] }> {
+    return this.req('/api/browser/profiles');
+  }
+
+  async createBrowserProfile(payload: {
+    name: string;
+    kind?: string;
+    browser_kind?: string;
+  }): Promise<{ profile: BrowserProfileRecord }> {
+    return this.req('/api/browser/profiles', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: payload.name,
+        kind: payload.kind ?? payload.browser_kind,
+      }),
+    });
+  }
+
+  async deleteBrowserProfile(id: string): Promise<{ ok: boolean; id: string }> {
+    return this.req(`/api/browser/profiles/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async openBrowserSession(payload?: {
+    profile_id?: string;
+    url?: string;
+    side_by_side?: boolean;
+    confirmed?: boolean;
+  }): Promise<{ ok: boolean; session: BrowserCdpSession }> {
+    return this.req('/api/browser/session/open', {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  async closeBrowserSession(): Promise<{ ok: boolean; closed?: boolean }> {
+    return this.req('/api/browser/session/close', { method: 'POST' });
+  }
+
+  async resumeBrowserHandover(payload?: {
+    run_id?: string;
+    note?: string;
+    notes?: string;
+  }): Promise<{ ok: boolean; resumed_run_ids: string[] }> {
+    return this.req('/api/browser/handover/resume', {
+      method: 'POST',
+      body: JSON.stringify({
+        run_id: payload?.run_id,
+        note: payload?.note ?? payload?.notes,
+      }),
+    });
+  }
+
+  async inspectBrowserSession(): Promise<{ inspect: BrowserInspectSnapshot }> {
+    return this.req('/api/browser/inspect');
+  }
+
+  async clearBrowserInspect(): Promise<{ ok: boolean }> {
+    return this.req('/api/browser/inspect/clear', { method: 'POST' });
+  }
+
+  async startElementPicker(_payload?: {
+    target?: string;
+    url?: string;
+  }): Promise<{ ok: boolean; active: boolean }> {
+    return this.req('/api/browser/picker/start', { method: 'POST' });
+  }
+
+  async getElementPickerResult(
+    workspaceRoot?: string | null,
+  ): Promise<{ picked: PickerPollResult }> {
+    const qs = workspaceRoot
+      ? `?workspace_root=${encodeURIComponent(workspaceRoot)}`
+      : '';
+    return this.req(`/api/browser/picker/result${qs}`);
+  }
+
+  async stopElementPicker(): Promise<{ ok: boolean; active: boolean }> {
+    return this.req('/api/browser/picker/stop', { method: 'POST' });
+  }
+
+  async verifyBrowserUi(payload?: {
+    url?: string;
+    profile_id?: string;
+    confirmed?: boolean;
+    workspace_root?: string;
+    viewports?: unknown;
+  }): Promise<{ verify: UiVerifyReport }> {
+    return this.req('/api/browser/verify', {
+      method: 'POST',
+      body: JSON.stringify({
+        url: payload?.url,
+        profile_id: payload?.profile_id,
+        confirmed: payload?.confirmed,
+      }),
+    });
+  }
+
+  async getRunFilmstrip(
+    runId: string,
+  ): Promise<{ run_id: string; frames: ActionFrameItem[] }> {
+    return this.req(`/api/runs/${encodeURIComponent(runId)}/filmstrip`);
+  }
+
+  getArtifactRawUrl(artifactIdOrPath: string): string {
+    const trimmed = String(artifactIdOrPath || '').trim();
+    if (!trimmed) return '';
+    const base = this.conn.baseUrl.replace(/\/+$/, '');
+    const rawPath = trimmed.startsWith('/api/')
+      ? `${base}${trimmed}`
+      : /^https?:\/\//i.test(trimmed)
+        ? trimmed
+        : `${base}/api/artifacts/${encodeURIComponent(trimmed)}/raw`;
+    if (!this.conn.token) return rawPath;
+    if (!rawPath.startsWith(base) || /[?&]token=/.test(rawPath)) {
+      return rawPath;
+    }
+    const sep = rawPath.includes('?') ? '&' : '?';
+    return `${rawPath}${sep}token=${encodeURIComponent(this.conn.token)}`;
+  }
+
+  // --- Parallel Runs Queue & Workspace Rules ---
+
+  async getRunQueue(convId?: string | null): Promise<{ queue: QueuedRunInfo[] }> {
+    const qs = convId ? `?conversation_id=${encodeURIComponent(convId)}` : '';
+    return this.req(`/api/runs/queue${qs}`);
+  }
+
+  async cancelQueuedRun(
+    runId: string,
+  ): Promise<{ ok: boolean; removed: boolean; run_id: string }> {
+    return this.req(`/api/runs/${encodeURIComponent(runId)}/queue`, {
+      method: 'DELETE',
+    });
+  }
+
+  async getWorkspaceRules(workspaceRoot: string): Promise<WorkspaceRulesResponse> {
+    return this.req(
+      `/api/workspaces/rules?workspace_root=${encodeURIComponent(workspaceRoot)}`,
+    );
+  }
+
+  async saveWorkspaceRules(
+    workspaceRoot: string,
+    content: string,
+  ): Promise<{ ok: boolean; path: string; bytes: number }> {
+    return this.req('/api/workspaces/rules', {
+      method: 'PUT',
+      body: JSON.stringify({ workspace_root: workspaceRoot, content }),
+    });
+  }
+
+  // --- Safe Undo, Visual Diffs, @Context, Ports ---
+
+  async getRunDiffs(runId: string): Promise<{ diffs: RunFileDiffItem[] }> {
+    return this.req(`/api/runs/${encodeURIComponent(runId)}/diffs`);
+  }
+
+  async getConversationDiffs(convId: string): Promise<{ diffs: RunFileDiffItem[] }> {
+    return this.req(`/api/conversations/${encodeURIComponent(convId)}/diffs`);
+  }
+
+  async undoRunChanges(runId: string, path?: string): Promise<UndoRunResult> {
+    try {
+      return await this.req<UndoRunResult>(
+        `/api/runs/${encodeURIComponent(runId)}/undo`,
+        {
+          method: 'POST',
+          body: JSON.stringify(path ? { path } : {}),
+        },
+      );
+    } catch (err: any) {
+      if (
+        err instanceof RuntimeApiError &&
+        err.status === 409 &&
+        err.data &&
+        Array.isArray(err.data.conflicts)
+      ) {
+        return err.data as UndoRunResult;
+      }
+      throw err;
+    }
+  }
+
+  async getWorkspaceErrors(
+    workspaceRoot?: string | null,
+  ): Promise<{ errors: WorkspaceErrorEntry[] }> {
+    const qs = workspaceRoot
+      ? `?workspace_root=${encodeURIComponent(workspaceRoot)}`
+      : '';
+    return this.req(`/api/workspaces/errors${qs}`);
+  }
+
+  async getWorkspaceGit(workspaceRoot: string): Promise<WorkspaceGitInfo> {
+    return this.req(
+      `/api/workspaces/git?workspace_root=${encodeURIComponent(workspaceRoot)}`,
+    );
+  }
+
+  async listPorts(): Promise<{ ports: ListeningPortInfo[] }> {
+    return this.req('/api/ports');
+  }
+
+  async killPort(
+    payload: number | { pid?: number; port?: number },
+  ): Promise<{ ok: boolean; pid: number; process_name: string }> {
+    let pid = typeof payload === 'number' ? payload : payload.pid;
+    const port = typeof payload === 'number' ? undefined : payload.port;
+    if (pid === undefined && port !== undefined) {
+      const listed = await this.listPorts();
+      const match = (listed.ports || []).find((p) => p.port === port);
+      if (!match) {
+        throw new Error(`No listening process found on port ${port}`);
+      }
+      pid = match.pid;
+    }
+    if (pid === undefined) {
+      throw new Error('Either pid or port is required to kill a listening process');
+    }
+    return this.req('/api/ports/kill', {
+      method: 'POST',
+      body: JSON.stringify({ pid }),
+    });
+  }
+
+  async probePort(
+    portOrPayload: number | { port: number; host?: string },
+  ): Promise<PortProbeResult> {
+    const body =
+      typeof portOrPayload === 'number'
+        ? { port: portOrPayload }
+        : { port: portOrPayload.port, host: portOrPayload.host };
+    return this.req('/api/ports/probe', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  // --- Documents (.xlsx / .pdf / .docx / .zip) ---
+
+  async extractDocumentFile(
+    file:
+      | File
+      | {
+          path?: string;
+          base64?: string;
+          filename?: string;
+          workspace_root?: string;
+          extract_zip_to?: string;
+        },
+    options?: { workspace_root?: string; extract_zip_to?: string },
+  ): Promise<{ document: DocumentExtractResult }> {
+    const isDomFile = (v: unknown): v is File =>
+      typeof File !== 'undefined' && v instanceof File;
+    if (isDomFile(file)) {
+      const form = new FormData();
+      if (options?.workspace_root) {
+        form.append('workspace_root', options.workspace_root);
+      }
+      if (options?.extract_zip_to) {
+        form.append('extract_zip_to', options.extract_zip_to);
+      }
+      form.append('file', file, file.name);
+      return this.req('/api/files/extract', {
+        method: 'POST',
+        body: form,
+      });
+    }
+    return this.req('/api/files/extract', {
+      method: 'POST',
+      body: JSON.stringify({
+        workspace_root: file.workspace_root ?? options?.workspace_root,
+        extract_zip_to: file.extract_zip_to ?? options?.extract_zip_to,
+        path: file.path,
+        base64: file.base64,
+        filename: file.filename,
+      }),
+    });
+  }
+
+  async batchProcessDocuments(
+    payload:
+      | File[]
+      | {
+          workspace_root?: string;
+          paths?: string[];
+          files?: { filename: string; base64: string }[];
+          extract_zip_to?: string;
+        },
+    options?: { workspace_root?: string; extract_zip_to?: string },
+  ): Promise<{ results: BatchDocumentResultItem[] }> {
+    if (Array.isArray(payload)) {
+      const form = new FormData();
+      if (options?.workspace_root) {
+        form.append('workspace_root', options.workspace_root);
+      }
+      for (const f of payload) {
+        form.append('file', f, f.name);
+      }
+      return this.req('/api/files/batch', {
+        method: 'POST',
+        body: form,
+      });
+    }
+    return this.req('/api/files/batch', {
+      method: 'POST',
+      body: JSON.stringify({
+        workspace_root: payload.workspace_root ?? options?.workspace_root,
+        extract_zip_to: payload.extract_zip_to ?? options?.extract_zip_to,
+        paths: payload.paths ?? [],
+        files: payload.files ?? [],
+      }),
+    });
+  }
+
+  // --- CI Diagnostics ---
+
+  async listCiRuns(
+    workspaceRoot: string,
+    apiBase?: string,
+  ): Promise<CiRunsResponse> {
+    const params = new URLSearchParams({ workspace_root: workspaceRoot });
+    if (apiBase) params.set('api_base', apiBase);
+    return this.req(`/api/ci/runs?${params.toString()}`);
+  }
+
+  async diagnoseCiRun(
+    runId: number | string,
+    workspaceRoot: string,
+    apiBase?: string,
+  ): Promise<{ diagnosis: CiDiagnosisReport }> {
+    const params = new URLSearchParams({ workspace_root: workspaceRoot });
+    if (apiBase) params.set('api_base', apiBase);
+    return this.req(
+      `/api/ci/runs/${encodeURIComponent(String(runId))}/diagnose?${params.toString()}`,
+    );
+  }
+
+  // --- HTTP API Tester ---
+
+  async discoverHttpEndpoints(
+    workspaceRoot: string,
+  ): Promise<{ endpoints: DiscoveredHttpEndpoint[] }> {
+    return this.req(
+      `/api/http/endpoints?workspace_root=${encodeURIComponent(workspaceRoot)}`,
+    );
+  }
+
+  async sendHttpRequest(reqInput: HttpRequestInput): Promise<HttpRequestResult> {
+    return this.req('/api/http/request', {
+      method: 'POST',
+      body: JSON.stringify(reqInput),
+    });
+  }
+
+  async getHttpHistory(
+    workspaceRoot?: string | null,
+    limit?: number,
+  ): Promise<{ history: HttpHistoryItem[] }> {
+    const params = new URLSearchParams();
+    if (workspaceRoot) params.set('workspace_root', workspaceRoot);
+    if (limit !== undefined) params.set('limit', String(limit));
+    const qs = params.toString();
+    return this.req(`/api/http/history${qs ? `?${qs}` : ''}`);
+  }
+
+  async deleteHttpHistory(id: string): Promise<{ ok: boolean; id: string }> {
+    return this.req(`/api/http/history/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  // --- DB Explorer ---
+
+  async listDbConnections(
+    workspaceRoot?: string | null,
+  ): Promise<{
+    connections: SavedDbConnection[];
+    discovered: DiscoveredDbCandidate[];
+  }> {
+    const qs = workspaceRoot
+      ? `?workspace_root=${encodeURIComponent(workspaceRoot)}`
+      : '';
+    return this.req(`/api/db/connections${qs}`);
+  }
+
+  async createDbConnection(payload: {
+    name: string;
+    kind?: string;
+    url: string;
+    workspace_root?: string | null;
+  }): Promise<{ connection: SavedDbConnection }> {
+    return this.req('/api/db/connections', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async deleteDbConnection(id: string): Promise<{ ok: boolean; id: string }> {
+    return this.req(`/api/db/connections/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async listDbTables(
+    target: string | DbTargetRef,
+  ): Promise<{ tables: DbTableInfo[] }> {
+    const body =
+      typeof target === 'string' ? { connection_id: target } : target;
+    return this.req('/api/db/tables', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  async getDbRows(
+    targetOrReq: string | DbRowsRequest,
+    table?: string,
+    limit = 50,
+    offset = 0,
+  ): Promise<DbRowsResponse> {
+    const body: DbRowsRequest =
+      typeof targetOrReq === 'string'
+        ? { connection_id: targetOrReq, table: table || '', limit, offset }
+        : targetOrReq;
+    return this.req('/api/db/rows', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  async runDbQuery(
+    target: string | DbTargetRef,
+    sql: string,
+    confirmed = false,
+  ): Promise<DbQueryResult> {
+    const base =
+      typeof target === 'string' ? { connection_id: target } : target;
+    return this.req('/api/db/query', {
+      method: 'POST',
+      body: JSON.stringify({ ...base, sql, confirmed }),
+    });
+  }
+
+  // --- .env Vault & Secret Leak Guard ---
+
+  async getVaultEnv(
+    workspaceRoot: string,
+  ): Promise<{ overview: VaultEnvOverview }> {
+    return this.req(
+      `/api/vault/env?workspace_root=${encodeURIComponent(workspaceRoot)}`,
+    );
+  }
+
+  async saveVaultEnv(
+    workspaceRoot: string,
+    entries: EnvWriteEntry[],
+    file?: string,
+    options?: {
+      sync_example?: boolean;
+      ensure_gitignore?: boolean;
+      store_in_vault?: boolean;
+    },
+  ): Promise<{ overview: VaultEnvOverview }> {
+    return this.req('/api/vault/env', {
+      method: 'PUT',
+      body: JSON.stringify({
+        workspace_root: workspaceRoot,
+        file,
+        entries,
+        sync_example: options?.sync_example ?? true,
+        ensure_gitignore: options?.ensure_gitignore ?? true,
+        store_in_vault: options?.store_in_vault ?? true,
+      }),
+    });
+  }
+
+  async revealVaultEnvKey(
+    workspaceRoot: string,
+    key: string,
+    file?: string,
+    vaultId?: string,
+  ): Promise<{ key: string; value: string }> {
+    return this.req('/api/vault/env/reveal', {
+      method: 'POST',
+      body: JSON.stringify({
+        workspace_root: workspaceRoot,
+        file,
+        key,
+        vault_id: vaultId,
+      }),
+    });
+  }
+
+  async scanSecretLeaks(
+    workspaceRoot: string,
+  ): Promise<{ report: LeakScanReport }> {
+    return this.req('/api/vault/leak-scan', {
+      method: 'POST',
+      body: JSON.stringify({ workspace_root: workspaceRoot }),
+    });
+  }
+
+  async togglePrePushHook(
+    workspaceRoot: string,
+    install = true,
+  ): Promise<{ ok: boolean; hook_path: string; installed?: boolean }> {
+    return this.req('/api/vault/pre-push-hook', {
+      method: 'POST',
+      body: JSON.stringify({ workspace_root: workspaceRoot, install }),
+    });
+  }
 }
 
 export interface SkillInstallPayload {
@@ -1070,4 +1706,455 @@ export async function openExternalUrl(url: string): Promise<void> {
     } catch {}
   }
   window.open(safe, '_blank', 'noopener,noreferrer');
+}
+
+export interface BrowserProfileRecord {
+  id: string;
+  name: string;
+  kind: string;
+  user_data_dir: string;
+  last_url: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BrowserCdpSession {
+  profile_id: string;
+  profile_name: string;
+  user_data_dir: string;
+  port: number;
+  pid: number;
+  url: string;
+  title: string;
+  side_by_side: boolean;
+  hwnd: number | null;
+}
+
+export interface BrowserConsoleError {
+  level: string;
+  text: string;
+  url: string | null;
+  timestamp: string;
+}
+
+export interface BrowserNetworkFailure {
+  url: string;
+  method: string;
+  status: number | null;
+  reason: string;
+  timestamp: string;
+}
+
+export interface HandoverChallenge {
+  reason: 'login' | '2fa' | 'captcha' | 'manual' | string;
+  message: string;
+  url: string;
+}
+
+export interface BrowserInspectSnapshot {
+  active: boolean;
+  profile_id: string | null;
+  url: string;
+  title: string;
+  port: number | null;
+  console_errors: BrowserConsoleError[];
+  network_failures: BrowserNetworkFailure[];
+  handover_required: boolean;
+  handover_challenge: HandoverChallenge | null;
+  picker_active: boolean;
+}
+
+export interface PickedElementSourceHint {
+  file: string;
+  line: number;
+  query: string;
+  snippet: string;
+}
+
+export interface PickedElementInfo {
+  selector: string;
+  tag: string;
+  id: string;
+  classes: string[];
+  text: string;
+  aria_label: string;
+  outer_html: string;
+  rect: { x?: number; y?: number; width?: number; height?: number };
+  matched_source_hints: PickedElementSourceHint[];
+}
+
+export interface PickerPollResult {
+  ok: boolean;
+  active: boolean;
+  picked: boolean;
+  element: PickedElementInfo | null;
+}
+
+export interface UiVerifyReport {
+  ok: boolean;
+  url: string;
+  desktop_overflow: boolean;
+  mobile_overflow: boolean;
+  broken_images: number;
+  console_error_count: number;
+  network_failure_count: number;
+  console_errors: BrowserConsoleError[];
+  network_failures: BrowserNetworkFailure[];
+  screenshot_data_url: string | null;
+  summary: string;
+}
+
+export interface ActionFrameItem {
+  artifact_id: string;
+  label: string;
+  mime_type: string;
+  size_bytes: number;
+  timestamp: string;
+  raw_url: string;
+}
+
+export interface QueuedRunInfo {
+  run_id: string;
+  conversation_id: string;
+  bot_id: string;
+  goal: string;
+  position: number;
+  queued_at: string;
+  status: string;
+}
+
+export interface WorkspaceRulesResponse {
+  exists: boolean;
+  path: string;
+  primary_path: string;
+  content: string;
+}
+
+export interface RunFileDiffItem {
+  run_id: string;
+  workspace_root: string;
+  path: string;
+  existed_before: boolean;
+  before: string;
+  after: string;
+  current: string | null;
+  unified_diff: string;
+  added_lines: number;
+  removed_lines: number;
+  reverted: boolean;
+  tool_call_ids: string[];
+  updated_at: string;
+}
+
+export interface UndoRunResult {
+  ok: boolean;
+  run_id: string;
+  reverted: { path: string; sha256: string; existed_before: boolean }[];
+  conflicts: { path: string; error: string }[];
+}
+
+export interface WorkspaceErrorEntry {
+  source: string;
+  command: string;
+  message: string;
+  timestamp: string;
+}
+
+export interface WorkspaceGitInfo {
+  has_git: boolean;
+  branch: string | null;
+  status: string;
+  diff_stat: string;
+  commits: string[];
+}
+
+export interface ListeningPortInfo {
+  port: number;
+  pid: number;
+  local_address: string;
+  process_name: string;
+  is_preview: boolean;
+}
+
+export interface PortProbeResult {
+  host: string;
+  port: number;
+  open: boolean;
+  latency_ms: number;
+}
+
+export interface DocumentSheet {
+  name: string;
+  row_count: number;
+  col_count: number;
+  rows: string[][];
+}
+
+export interface DocumentPdfPage {
+  page: number;
+  text: string;
+}
+
+export interface DocumentZipEntry {
+  name: string;
+  is_dir: boolean;
+  size_bytes: number;
+  compressed_bytes: number;
+  preview?: string;
+}
+
+export interface DocumentExtractResult {
+  filename: string;
+  format: string;
+  size_bytes: number;
+  text: string;
+  sheets?: DocumentSheet[];
+  pages?: DocumentPdfPage[];
+  paragraphs?: string[];
+  entries?: DocumentZipEntry[];
+  extracted_files?: string[];
+}
+
+export interface BatchDocumentResultItem {
+  ok: boolean;
+  document?: DocumentExtractResult;
+  filename?: string;
+  path?: string;
+  error?: string;
+}
+
+export interface CiRepoRef {
+  owner: string;
+  repo: string;
+  remote_url: string;
+}
+
+export interface CiLocalWorkflow {
+  file: string;
+  name: string;
+  jobs: string[];
+}
+
+export interface CiWorkflowRun {
+  id: number;
+  name?: string;
+  display_title?: string;
+  head_branch?: string;
+  head_sha?: string;
+  event?: string;
+  status?: string;
+  conclusion?: string | null;
+  html_url?: string;
+  created_at?: string;
+  updated_at?: string;
+  run_number?: number;
+  [key: string]: unknown;
+}
+
+export interface CiRunsResponse {
+  repo: CiRepoRef;
+  workflows: CiLocalWorkflow[];
+  auth_configured: boolean;
+  runs: CiWorkflowRun[];
+}
+
+export interface CiFailedJob {
+  id?: number;
+  name?: string;
+  conclusion?: string;
+  html_url?: string;
+}
+
+export interface CiFailedStep {
+  job?: string;
+  number?: number;
+  name?: string;
+  conclusion?: string;
+}
+
+export interface CiWorkspaceHint {
+  path: string;
+  line: number | null;
+  message: string;
+}
+
+export interface CiDiagnosisReport {
+  run_id: number;
+  repo: CiRepoRef;
+  status: string;
+  conclusion: string | null;
+  failed_jobs: CiFailedJob[];
+  failed_steps: CiFailedStep[];
+  error_lines: string[];
+  workspace_hints: CiWorkspaceHint[];
+  log_excerpt: string;
+}
+
+export interface DiscoveredHttpEndpoint {
+  method: string;
+  path: string;
+  framework: string;
+  file: string;
+  line: number;
+}
+
+export interface HttpRequestInput {
+  workspace_root?: string | null;
+  method?: string;
+  url: string;
+  headers?: Record<string, string>;
+  query?: Record<string, string>;
+  json_body?: unknown;
+  body_text?: string;
+  confirmed?: boolean;
+  timeout_ms?: number;
+}
+
+export interface HttpRequestResult {
+  id: string;
+  ok: boolean;
+  method: string;
+  url: string;
+  status: number;
+  duration_ms: number;
+  headers: Record<string, string>;
+  body_json: unknown | null;
+  body_text: string;
+  created_at: string;
+}
+
+export interface HttpHistoryItem {
+  id: string;
+  workspace_root: string | null;
+  method: string;
+  url: string;
+  headers: Record<string, string>;
+  query: Record<string, string>;
+  body_text: string | null;
+  status: number | null;
+  duration_ms: number;
+  response_headers: Record<string, string>;
+  response_preview: string | null;
+  created_at: string;
+}
+
+export interface SavedDbConnection {
+  id: string;
+  name: string;
+  kind: 'sqlite' | 'postgres' | string;
+  workspace_root: string | null;
+  masked_url: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DiscoveredDbCandidate {
+  name: string;
+  kind: 'sqlite' | 'postgres' | string;
+  source: string;
+  path_or_masked_url: string;
+  raw_ref: string | null;
+}
+
+export interface DbColumnInfo {
+  name: string;
+  data_type: string;
+  nullable: boolean;
+  primary_key: boolean;
+}
+
+export interface DbTableInfo {
+  name: string;
+  schema: string;
+  row_count: number | null;
+  columns: DbColumnInfo[];
+}
+
+export interface DbTargetRef {
+  connection_id?: string;
+  url?: string;
+  kind?: string;
+  workspace_root?: string;
+}
+
+export interface DbRowsRequest extends DbTargetRef {
+  table: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface DbRowsResponse {
+  table: string;
+  columns: string[];
+  rows: Record<string, unknown>[];
+  total_count: number;
+  limit: number;
+  offset: number;
+}
+
+export interface DbQueryResult {
+  read_only: boolean;
+  columns: string[];
+  rows: Record<string, unknown>[];
+  rows_affected: number;
+}
+
+export interface EnvEntryMasked {
+  key: string;
+  masked_value: string;
+  is_empty: boolean;
+  line: number;
+}
+
+export interface EnvFileSummary {
+  file: string;
+  entries: EnvEntryMasked[];
+}
+
+export interface VaultSecretMeta {
+  id: string;
+  workspace_root: string;
+  key_name: string;
+  masked_preview: string;
+  notes: string | null;
+  updated_at: string;
+}
+
+export interface EnvExampleDiff {
+  has_example: boolean;
+  missing_in_example: string[];
+  missing_in_env: string[];
+}
+
+export interface GitignoreEnvStatus {
+  exists: boolean;
+  protected: boolean;
+  missing_rules: string[];
+}
+
+export interface VaultEnvOverview {
+  workspace_root: string;
+  files: EnvFileSummary[];
+  vault_secrets: VaultSecretMeta[];
+  example_diff: EnvExampleDiff;
+  gitignore: GitignoreEnvStatus;
+}
+
+export interface EnvWriteEntry {
+  key: string;
+  value: string;
+}
+
+export interface LeakFinding {
+  file: string;
+  line: number;
+  rule: string;
+  preview_masked: string;
+}
+
+export interface LeakScanReport {
+  ok: boolean;
+  findings: LeakFinding[];
+  tracked_env_files: string[];
+  gitignore_protected: boolean;
 }

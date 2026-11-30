@@ -523,7 +523,7 @@ async fn v070_lazy_skills_multibot_rename_dedup_chat_and_clean_providers() {
 
     // 1. /healthz version & clean Gemini 4 provider/model/voice catalog (no upstream leaks)
     let hz: Value = client.get(format!("{base}/healthz")).send().await.unwrap().json().await.unwrap();
-    assert_eq!(hz["version"], "0.9.0");
+    assert_eq!(hz["version"], "1.0.0");
     let provs_json: Value = client.get(format!("{base}/api/providers")).send().await.unwrap().json().await.unwrap();
     let studio_prov = provs_json["providers"]
         .as_array()
@@ -1957,4 +1957,1449 @@ async fn v090_council_three_round_debate_and_ctrl_k_inline_patch() {
     };
     assert_eq!(rainbow_count, 0, "Rainbow glow must NEVER be emitted");
     assert!(mock_state.seen_prompts.lock().unwrap().iter().all(|p| p.contains("mock-user-model")));
+}
+
+async fn mock_subagent_dedup_chat_completions(
+    State(st): State<MockLlmState>,
+    Json(body): Json<Value>,
+) -> Sse<impl futures::stream::Stream<Item = Result<Event, Infallible>>> {
+    let body_str = body.to_string();
+    st.seen_prompts.lock().unwrap().push(body_str.clone());
+
+    let chunks: Vec<String> = if body_str.contains("working collaboratively as a teammate bot") {
+        vec![
+            json!({"choices":[{"delta":{"content":"[Worker Concise] Audited layout cleanly."}}]}).to_string(),
+            json!({"choices":[{"delta":{},"finish_reason":"stop"}]}).to_string(),
+        ]
+    } else {
+        let turn_idx = st.turn.fetch_add(1, Ordering::SeqCst);
+        if turn_idx == 0 {
+            // Turn 0: self-ping to Planner + two duplicate pings to Researcher in same wave
+            vec![
+                json!({"choices":[{"delta":{"tool_calls":[{
+                    "index":0,
+                    "id":"tc_dup_1",
+                    "function":{
+                        "name":"delegate_subagents",
+                        "arguments":json!({
+                            "tasks": [
+                                { "bot_slug": "planner", "goal": "Self ping that must be skipped" },
+                                { "bot_slug": "researcher", "goal": "Research single-file todo glassmorphism and accessible empty states with keyboard shortcuts" },
+                                { "bot_slug": "researcher", "goal": "Research   single-file   todo glassmorphism and accessible empty states with keyboard shortcuts" }
+                            ]
+                        }).to_string()
+                    }
+                }]}}]}).to_string(),
+                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}).to_string(),
+            ]
+        } else if turn_idx == 1 {
+            // Turn 1: coordinator attempts exact same Researcher goal again -> must reuse cached report cleanly
+            vec![
+                json!({"choices":[{"delta":{"tool_calls":[{
+                    "index":0,
+                    "id":"tc_dup_2",
+                    "function":{
+                        "name":"delegate_subagents",
+                        "arguments":json!({
+                            "tasks": [
+                                { "bot_slug": "researcher", "goal": "Research single-file todo glassmorphism and accessible empty states with keyboard shortcuts" }
+                            ]
+                        }).to_string()
+                    }
+                }]}}]}).to_string(),
+                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}).to_string(),
+            ]
+        } else {
+            vec![
+                json!({"choices":[{"delta":{"content":"Completed cleanly with single deduped Researcher report."}}]}).to_string(),
+                json!({"choices":[{"delta":{},"finish_reason":"stop"}]}).to_string(),
+            ]
+        }
+    };
+
+    let s = async_stream::stream! {
+        for c in chunks {
+            yield Ok(Event::default().data(c));
+        }
+        yield Ok(Event::default().data("[DONE]"));
+    };
+    Sse::new(s)
+}
+
+#[tokio::test]
+async fn test_delegate_subagents_dedup_self_ping_and_concise_status() {
+    let mock_state = MockLlmState {
+        turn: Arc::new(AtomicUsize::new(0)),
+        seen_prompts: Arc::new(Mutex::new(Vec::new())),
+    };
+    let mock_app = Router::new()
+        .route("/v1/chat/completions", post(mock_subagent_dedup_chat_completions))
+        .with_state(mock_state.clone());
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_app).await;
+    });
+
+    let dir = tempdir().unwrap();
+    let db = Arc::new(Database::open_with_migrations(&dir.path().join("studio.db")).unwrap());
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    upsert_custom_provider(
+        &db,
+        Some("mock_oai".into()),
+        "Mock OpenAI".into(),
+        "openai_compat".into(),
+        format!("http://{mock_addr}/v1"),
+        Some("mock-coordinator".into()),
+        None,
+        None,
+        Some("sk-mock-local".into()),
+    )
+    .unwrap();
+
+    let runs = Arc::new(RunManager::with_dirs(
+        db.clone(),
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        dir.path().join("skills"),
+    ));
+    let state = AppState {
+        db: db.clone(),
+        runs: runs.clone(),
+        google_auth: Arc::new(GoogleAuthManager::new()),
+        auth_token: None,
+        runtime_dir: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        global_skills_dir: dir.path().join("skills"),
+        scope_nonce: Arc::new(Mutex::new("nonce-dedup".into())),
+        preview: Arc::new(tokio::sync::Mutex::new(PreviewManager::default())),
+    };
+    let app = build_router(state);
+    let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rt_addr = rt_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(rt_listener, app).await;
+    });
+    let client = reqwest::Client::new();
+    let base = format!("http://{rt_addr}");
+
+    let bots_res: Value = client
+        .get(format!("{base}/api/bots"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bots_arr = bots_res["bots"].as_array().cloned().unwrap_or_default();
+    let mut planner_id = bots_arr
+        .iter()
+        .find(|b| b["slug"] == "planner" || b["name"] == "Planner")
+        .and_then(|b| b["id"].as_str())
+        .map(String::from);
+    if planner_id.is_none() {
+        let created: Value = client
+            .post(format!("{base}/api/bots"))
+            .json(&json!({
+                "name": "Planner",
+                "slug": "planner",
+                "role": "coordinator",
+                "system_prompt": "Coordinate tasks cleanly.",
+                "model_policy": "balanced"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        planner_id = created["bot"]["id"].as_str().map(String::from);
+    }
+    let planner_id = planner_id.expect("Expected Planner bot id");
+
+    if !bots_arr
+        .iter()
+        .any(|b| b["slug"] == "researcher" || b["name"] == "Researcher")
+    {
+        let _ = client
+            .post(format!("{base}/api/bots"))
+            .json(&json!({
+                "name": "Researcher",
+                "slug": "researcher",
+                "role": "researcher",
+                "system_prompt": "Research patterns concisely.",
+                "model_policy": "fast"
+            }))
+            .send()
+            .await
+            .unwrap();
+    }
+
+    let conv: Value = client
+        .post(format!("{base}/api/conversations"))
+        .json(&json!({ "title": "Dedup Ping Test", "bot_id": planner_id, "workspace_root": ws.to_string_lossy() }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let conv_id = conv["id"].as_str().unwrap().to_string();
+
+    let run_res: Value = client
+        .post(format!("{base}/api/runs"))
+        .json(&json!({
+            "conversation_id": conv_id,
+            "workspace_root": ws.to_string_lossy(),
+            "bot_id": planner_id,
+            "execution_mode": ExecutionMode::Execute,
+            "permission_profile": PermissionProfile::AutoApprove,
+            "provider_id": "mock_oai",
+            "model_id": "mock-coordinator",
+            "user_prompt": "Ask @Researcher to analyze patterns",
+            "async_mode": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(run_res["status"], "completed");
+    let run_id = run_res["run_id"].as_str().unwrap();
+
+    let (started_summaries, completed_count): (Vec<String>, i64) = {
+        let conn = db.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT summary FROM run_events WHERE run_id = ?1 AND kind = 'subagent_started'")
+            .unwrap();
+        let rows: Vec<String> = stmt
+            .query_map(rusqlite::params![run_id], |r| r.get(0))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        let done_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM run_events WHERE run_id = ?1 AND kind = 'subagent_completed'",
+                rusqlite::params![run_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (rows, done_cnt)
+    };
+
+    assert_eq!(
+        started_summaries.len(),
+        1,
+        "Self-ping & duplicate Researcher pings must coalesce to 1 subagent_started; got {started_summaries:?}"
+    );
+    assert_eq!(completed_count, 1, "Every started subagent must complete cleanly 1-for-1");
+    assert!(
+        started_summaries[0].starts_with("Running @") && started_summaries[0].len() <= 60,
+        "subagent_started summary must stay concise instead of echoing long goals; got {:?}",
+        started_summaries[0]
+    );
+}
+
+#[derive(Clone)]
+struct Wave1SlowLlmState {
+    calls: Arc<Mutex<Vec<(String, String)>>>,
+    delay_ms: u64,
+}
+
+async fn mock_wave1_slow_chat(
+    State(st): State<Wave1SlowLlmState>,
+    Json(body): Json<Value>,
+) -> Sse<impl futures::stream::Stream<Item = Result<Event, Infallible>>> {
+    let msgs_str = body.to_string();
+    let tag = if let Some(u) = body
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.iter().rev().find(|m| m["role"] == "user"))
+        .and_then(|m| m["content"].as_str())
+    {
+        u.to_string()
+    } else {
+        "empty".into()
+    };
+    st.calls
+        .lock()
+        .unwrap()
+        .push((tag.clone(), msgs_str));
+    if st.delay_ms > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(st.delay_ms)).await;
+    }
+    let reply = format!("Done:{tag}");
+    let chunks = vec![
+        json!({"choices":[{"delta":{"content": reply}}]}).to_string(),
+        json!({"choices":[{"delta":{},"finish_reason":"stop"}]}).to_string(),
+    ];
+    let s = async_stream::stream! {
+        for c in chunks {
+            yield Ok(Event::default().data(c));
+        }
+        yield Ok(Event::default().data("[DONE]"));
+    };
+    Sse::new(s)
+}
+
+#[tokio::test]
+async fn test_wave1_parallel_chats_fifo_queue_nonces_and_sse_lag_catchup() {
+    let llm_st = Wave1SlowLlmState {
+        calls: Arc::new(Mutex::new(Vec::new())),
+        delay_ms: 220,
+    };
+    let mock_app = Router::new()
+        .route("/v1/chat/completions", post(mock_wave1_slow_chat))
+        .with_state(llm_st.clone());
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_app).await;
+    });
+
+    let dir = tempdir().unwrap();
+    let db = Arc::new(Database::open_with_migrations(&dir.path().join("studio.db")).unwrap());
+    let ws1 = dir.path().join("ws1");
+    let ws2 = dir.path().join("ws2");
+    std::fs::create_dir_all(&ws1).unwrap();
+    std::fs::create_dir_all(&ws2).unwrap();
+
+    upsert_custom_provider(
+        &db,
+        Some("mock_oai".into()),
+        "Mock OpenAI".into(),
+        "openai_compat".into(),
+        format!("http://{mock_addr}/v1"),
+        Some("mock-fast".into()),
+        None,
+        None,
+        Some("sk-mock-local".into()),
+    )
+    .unwrap();
+
+    let runs = Arc::new(RunManager::with_dirs(
+        db.clone(),
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        dir.path().join("skills"),
+    ));
+    let state = AppState {
+        db: db.clone(),
+        runs: runs.clone(),
+        google_auth: Arc::new(GoogleAuthManager::new()),
+        auth_token: None,
+        runtime_dir: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        global_skills_dir: dir.path().join("skills"),
+        scope_nonce: Arc::new(Mutex::new("global-nonce".into())),
+        preview: Arc::new(tokio::sync::Mutex::new(PreviewManager::default())),
+    };
+    let app = build_router(state);
+    let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rt_addr = rt_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(rt_listener, app).await;
+    });
+    let client = reqwest::Client::new();
+    let base = format!("http://{rt_addr}");
+
+    // Launch conv_A run 1 + conv_B run 1 concurrently
+    let (r_a1, r_b1) = tokio::join!(
+        async {
+            client
+                .post(format!("{base}/api/runs"))
+                .json(&json!({
+                    "conversation_id": "conv_A",
+                    "workspace_root": ws1.to_string_lossy(),
+                    "bot_id": "bot_builder",
+                    "execution_mode": ExecutionMode::Execute,
+                    "permission_profile": PermissionProfile::AutoApprove,
+                    "provider_id": "mock_oai",
+                    "model_id": "mock-fast",
+                    "user_prompt": "TASK_A1",
+                    "async_mode": true
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        },
+        async {
+            client
+                .post(format!("{base}/api/runs"))
+                .json(&json!({
+                    "conversation_id": "conv_B",
+                    "workspace_root": ws2.to_string_lossy(),
+                    "bot_id": "bot_builder",
+                    "execution_mode": ExecutionMode::Execute,
+                    "permission_profile": PermissionProfile::AutoApprove,
+                    "provider_id": "mock_oai",
+                    "model_id": "mock-fast",
+                    "user_prompt": "TASK_B1",
+                    "async_mode": true
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    );
+    assert_eq!(r_a1["status"], "running");
+    assert_eq!(r_b1["status"], "running");
+    let id_a1 = r_a1["run_id"].as_str().unwrap().to_string();
+    let id_b1 = r_b1["run_id"].as_str().unwrap().to_string();
+
+    // Enqueue A2 & A3 behind active A1
+    let r_a2: Value = client
+        .post(format!("{base}/api/runs"))
+        .json(&json!({
+            "conversation_id": "conv_A",
+            "workspace_root": ws1.to_string_lossy(),
+            "bot_id": "bot_builder",
+            "execution_mode": ExecutionMode::Execute,
+            "permission_profile": PermissionProfile::AutoApprove,
+            "provider_id": "mock_oai",
+            "model_id": "mock-fast",
+            "user_prompt": "TASK_A2",
+            "async_mode": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_a2["status"], "queued");
+    assert_eq!(r_a2["queued"], true);
+    assert_eq!(r_a2["queue_position"], 1);
+    let id_a2 = r_a2["run_id"].as_str().unwrap().to_string();
+
+    let r_a3: Value = client
+        .post(format!("{base}/api/runs"))
+        .json(&json!({
+            "conversation_id": "conv_A",
+            "workspace_root": ws1.to_string_lossy(),
+            "bot_id": "bot_builder",
+            "execution_mode": ExecutionMode::Execute,
+            "permission_profile": PermissionProfile::AutoApprove,
+            "provider_id": "mock_oai",
+            "model_id": "mock-fast",
+            "user_prompt": "TASK_A3",
+            "async_mode": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_a3["status"], "queued");
+    assert_eq!(r_a3["queue_position"], 2);
+    let id_a3 = r_a3["run_id"].as_str().unwrap().to_string();
+
+    let q_res: Value = client
+        .get(format!("{base}/api/runs/queue?conversation_id=conv_A"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(q_res["queue"].as_array().unwrap().len(), 2);
+
+    // Cancel queued run A3 before it starts
+    let del_a3: Value = client
+        .delete(format!("{base}/api/runs/{id_a3}/queue"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(del_a3["removed"], true);
+
+    // Per-conversation nonce isolation: changing workspace on conv_B preserves conv_A's nonce
+    let conv_a_nonce_before = runs.scope_nonce_for_conv("conv_A", "global-nonce");
+    let _ws_sel: Value = client
+        .post(format!("{base}/api/workspaces"))
+        .json(&json!({ "root_path": ws2.to_string_lossy(), "conversation_id": "conv_B" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let conv_a_nonce_after = runs.scope_nonce_for_conv("conv_A", "global-nonce");
+    assert_eq!(conv_a_nonce_before, conv_a_nonce_after);
+
+    // Wait for A1, B1, and dequeued A2 to finish
+    for target_id in [&id_a1, &id_b1, &id_a2] {
+        let mut completed = false;
+        for _ in 0..80 {
+            let st: Value = client
+                .get(format!("{base}/api/runs/{target_id}"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if st["run"]["status"] == "completed" {
+                completed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(completed, "Run {target_id} did not reach completed status");
+    }
+
+    // Verify FIFO order for conv_A: TASK_A1 appeared before TASK_A2, and TASK_A3 never ran
+    let recorded: Vec<String> = llm_st
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(u, _)| u.clone())
+        .collect();
+    let pos_a1 = recorded.iter().position(|x| x == "TASK_A1").unwrap();
+    let pos_a2 = recorded.iter().position(|x| x == "TASK_A2").unwrap();
+    assert!(pos_a1 < pos_a2, "FIFO order violated: {recorded:?}");
+    assert!(!recorded.iter().any(|x| x == "TASK_A3"));
+
+    // Verify SSE RecvError::Lagged DB-backed catch-up!
+    let lag_run = "run_lag_test";
+    {
+        let conn = db.conn.lock().unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO runs(id, conversation_id, workspace_root, bot_id, bot_version, execution_mode, permission_profile, provider_id, model_id, goal, success_criteria, max_steps, status, started_at)
+             VALUES (?1,'conv_A',?2,'bot_builder',1,'execute','auto_approve','mock_oai','mock-fast','lag','ok',5,'running',?3)",
+            rusqlite::params![lag_run, ws1.to_string_lossy().to_string(), now],
+        )
+        .unwrap();
+    }
+    let _ = runs.emit_event(lag_run, "step_init", Some("Gemini"), None, "ev1", None, json!({}));
+    let mut sse_resp = client
+        .get(format!("{base}/api/runs/{lag_run}/events?last_seq=0"))
+        .send()
+        .await
+        .unwrap();
+    let first_chunk = sse_resp.chunk().await.unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&first_chunk).contains("ev1"));
+    // Insert a target DB event directly AFTER overflowing broadcast channel with 4200 dummy events
+    for i in 0..4200 {
+        let _ = runs.event_bus.send(gemini_bots_runtime::models::RunEvent {
+            run_id: "other_noise".into(),
+            seq: i,
+            timestamp: String::new(),
+            kind: "noise".into(),
+            agent_id: None,
+            tool_call_id: None,
+            summary: String::new(),
+            artifact_id: None,
+            payload: json!({}),
+        });
+    }
+    let _ = runs.emit_event(lag_run, "after_lag", Some("Gemini"), None, "MISSED_RECOVERED", None, json!({}));
+    let mut saw_recovered = false;
+    for _ in 0..10 {
+        if let Ok(Ok(Some(ch))) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            sse_resp.chunk(),
+        )
+        .await
+        {
+            let txt = String::from_utf8_lossy(&ch);
+            if txt.contains("MISSED_RECOVERED") {
+                saw_recovered = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_recovered, "SSE RecvError::Lagged must catch up missed DB events cleanly");
+}
+
+#[derive(Clone)]
+struct Wave1PatchMockState {
+    step: Arc<AtomicUsize>,
+    seen_prompts: Arc<Mutex<Vec<String>>>,
+}
+
+async fn mock_wave1_rules_and_patch_llm(
+    State(st): State<Wave1PatchMockState>,
+    Json(body): Json<Value>,
+) -> Sse<impl futures::stream::Stream<Item = Result<Event, Infallible>>> {
+    let raw = body.to_string();
+    st.seen_prompts.lock().unwrap().push(raw.clone());
+    let turn = st.step.fetch_add(1, Ordering::SeqCst);
+    let last_user = body
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.iter().rev().find(|m| m["role"] == "user"))
+        .and_then(|m| m["content"].as_str())
+        .unwrap_or("");
+    let chunks = if last_user.contains("/plan") {
+        vec![
+            json!({"choices":[{"delta":{"content":"Plan only mode acknowledged."}}]}).to_string(),
+            json!({"choices":[{"delta":{},"finish_reason":"stop"}]}).to_string(),
+        ]
+    } else if turn == 1 {
+        // Modify src/app.ts line 2 and create src/bot_created.ts
+        let new_app = "line1\nBOT_EDITED_LINE2\nline3\nline4\n";
+        vec![
+            json!({"choices":[{"delta":{"tool_calls":[
+                {"index":0,"id":"p_1","function":{"name":"apply_patch","arguments":json!({"path":"src/app.ts","new_content":new_app}).to_string()}},
+                {"index":1,"id":"p_2","function":{"name":"apply_patch","arguments":json!({"path":"src/bot_created.ts","new_content":"export const created = 1;\n"}).to_string()}}
+            ]}}]}).to_string(),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}).to_string(),
+        ]
+    } else {
+        vec![
+            json!({"choices":[{"delta":{"content":"Patched app.ts and created bot_created.ts"}}]}).to_string(),
+            json!({"choices":[{"delta":{},"finish_reason":"stop"}]}).to_string(),
+        ]
+    };
+    let s = async_stream::stream! {
+        for c in chunks {
+            yield Ok(Event::default().data(c));
+        }
+        yield Ok(Event::default().data("[DONE]"));
+    };
+    Sse::new(s)
+}
+
+#[tokio::test]
+async fn test_wave1_multi_slash_rules_diff_safe_undo_and_preview_scrub() {
+    let mock_st = Wave1PatchMockState {
+        step: Arc::new(AtomicUsize::new(0)),
+        seen_prompts: Arc::new(Mutex::new(Vec::new())),
+    };
+    let mock_app = Router::new()
+        .route("/v1/chat/completions", post(mock_wave1_rules_and_patch_llm))
+        .with_state(mock_st.clone());
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_app).await;
+    });
+
+    let dir = tempdir().unwrap();
+    let ws = dir.path().join("ws_undo");
+    std::fs::create_dir_all(ws.join(".geminibots")).unwrap();
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(
+        ws.join(".geminibots").join("rules.md"),
+        "RULE_SENTINEL_XYZ: Never skip tests.",
+    )
+    .unwrap();
+    std::fs::write(ws.join("src").join("app.ts"), "line1\nline2\nline3\nline4\n").unwrap();
+
+    let db = Arc::new(Database::open_with_migrations(&dir.path().join("studio.db")).unwrap());
+    upsert_custom_provider(
+        &db,
+        Some("mock_oai".into()),
+        "Mock".into(),
+        "openai_compat".into(),
+        format!("http://{mock_addr}/v1"),
+        Some("mock-m".into()),
+        None,
+        None,
+        Some("sk-mock".into()),
+    )
+    .unwrap();
+
+    let runs = Arc::new(RunManager::with_dirs(
+        db.clone(),
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        dir.path().join("skills"),
+    ));
+    let state = AppState {
+        db: db.clone(),
+        runs: runs.clone(),
+        google_auth: Arc::new(GoogleAuthManager::new()),
+        auth_token: None,
+        runtime_dir: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        global_skills_dir: dir.path().join("skills"),
+        scope_nonce: Arc::new(Mutex::new("nonce-undo".into())),
+        preview: Arc::new(tokio::sync::Mutex::new(PreviewManager::default())),
+    };
+    let app = build_router(state);
+    let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rt_addr = rt_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(rt_listener, app).await;
+    });
+    let client = reqwest::Client::new();
+    let base = format!("http://{rt_addr}");
+
+    // 1. Combined slash command: /plan + /goal + /browser + /boost + /teamwork + /swarm + @src/app.ts
+    let r_plan: Value = client
+        .post(format!("{base}/api/runs"))
+        .json(&json!({
+            "conversation_id": "conv_undo",
+            "workspace_root": ws.to_string_lossy(),
+            "bot_id": "bot_builder",
+            "execution_mode": ExecutionMode::Execute,
+            "permission_profile": PermissionProfile::AutoApprove,
+            "provider_id": "mock_oai",
+            "model_id": "mock-m",
+            "user_prompt": "/plan /goal /browser /boost /teamwork /swarm Inspect @src/app.ts",
+            "async_mode": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_plan["status"], "completed");
+    let first_payload = mock_st.seen_prompts.lock().unwrap()[0].clone();
+    assert!(first_payload.contains("PLAN ONLY MODE ACTIVE"), "Combined /plan+/goal must keep PlanOnly instructions");
+    assert!(first_payload.contains("RULE_SENTINEL_XYZ"), ".geminibots/rules.md must be injected");
+    assert!(first_payload.contains("line2"), "@src/app.ts must resolve inline");
+
+    // 2. Patch run -> edits src/app.ts + creates src/bot_created.ts
+    let r_patch: Value = client
+        .post(format!("{base}/api/runs"))
+        .json(&json!({
+            "conversation_id": "conv_undo",
+            "workspace_root": ws.to_string_lossy(),
+            "bot_id": "bot_builder",
+            "execution_mode": ExecutionMode::Execute,
+            "permission_profile": PermissionProfile::AutoApprove,
+            "provider_id": "mock_oai",
+            "model_id": "mock-m",
+            "user_prompt": "Apply changes to app",
+            "async_mode": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_patch["status"], "completed");
+    let patch_run_id = r_patch["run_id"].as_str().unwrap().to_string();
+    assert!(ws.join("src").join("bot_created.ts").exists());
+
+    // User makes subsequent non-overlapping edit at line 5 of src/app.ts
+    std::fs::write(
+        ws.join("src").join("app.ts"),
+        "line1\nBOT_EDITED_LINE2\nline3\nline4\nUSER_ADDED_LINE5\n",
+    )
+    .unwrap();
+
+    let diffs: Value = client
+        .get(format!("{base}/api/runs/{patch_run_id}/diffs"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let diff_arr = diffs["diffs"].as_array().unwrap();
+    assert_eq!(diff_arr.len(), 2);
+
+    let msg_count_before: i64 = db
+        .conn
+        .lock()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM messages WHERE conversation_id='conv_undo'", [], |r| r.get(0))
+        .unwrap();
+
+    // Safe Undo preserves user line5, restores line2, deletes newly-created file, preserves messages!
+    let undo_res: Value = client
+        .post(format!("{base}/api/runs/{patch_run_id}/undo"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(undo_res["ok"], true);
+    let final_app = std::fs::read_to_string(ws.join("src").join("app.ts")).unwrap();
+    assert!(final_app.contains("line2"), "Bot line2 edit must be reverted");
+    assert!(final_app.contains("USER_ADDED_LINE5"), "User line5 edit must be preserved");
+    assert!(!ws.join("src").join("bot_created.ts").exists(), "Bot-created file must be deleted cleanly");
+
+    let msg_count_after: i64 = db
+        .conn
+        .lock()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM messages WHERE conversation_id='conv_undo'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(msg_count_before, msg_count_after, "Safe undo must never delete chat messages");
+
+    // 3. Preview env scrub check: GEMINI_BOTS_RUNTIME_TOKEN must NOT reach child preview process
+    std::env::set_var("GEMINI_BOTS_RUNTIME_TOKEN", "runtime_secret_leak_check_999");
+    let leak_probe_js = ws.join("probe_server.mjs");
+    std::fs::write(
+        &leak_probe_js,
+        "import fs from 'node:fs'; import http from 'node:http'; fs.writeFileSync('env_out.txt', process.env.GEMINI_BOTS_RUNTIME_TOKEN || 'SCRUBBED_OK'); const s = http.createServer((q,r)=>r.end('ok')); s.listen(Number(process.env.PORT||0), '127.0.0.1', ()=>console.log('http://127.0.0.1:'+s.address().port));",
+    )
+    .unwrap();
+    let prev_resp = client
+        .post(format!("{base}/api/preview/start"))
+        .json(&json!({
+            "workspace_root": ws.to_string_lossy(),
+            "command": "node probe_server.mjs"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prev_resp.status(), StatusCode::OK);
+    let env_seen = std::fs::read_to_string(ws.join("env_out.txt")).unwrap();
+    assert_eq!(env_seen, "SCRUBBED_OK");
+    let _ = client.post(format!("{base}/api/preview/stop")).json(&json!({})).send().await;
+    std::env::remove_var("GEMINI_BOTS_RUNTIME_TOKEN");
+}
+
+#[derive(Clone)]
+struct Wave1SafetyMockState {
+    mode: String,
+    turn: Arc<AtomicUsize>,
+}
+
+async fn mock_wave1_safety_llm(
+    State(st): State<Wave1SafetyMockState>,
+    Json(_body): Json<Value>,
+) -> Sse<impl futures::stream::Stream<Item = Result<Event, Infallible>>> {
+    let idx = st.turn.fetch_add(1, Ordering::SeqCst);
+    let chunks = if idx == 0 && st.mode == "external_danger" {
+        vec![
+            json!({"choices":[{"delta":{"tool_calls":[{
+                "index":0,
+                "id":"b_ext",
+                "function":{"name":"browser_run","arguments":json!({
+                    "steps": [{ "action": "click", "selector": "button#pay-now", "url": "https://shop.example.com/checkout" }]
+                }).to_string()}
+            }]}}]}).to_string(),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}).to_string(),
+        ]
+    } else if idx == 0 && st.mode == "handover" {
+        vec![
+            json!({"choices":[{"delta":{"tool_calls":[{
+                "index":0,
+                "id":"h_1",
+                "function":{"name":"computer_use","arguments":json!({
+                    "action": "handover",
+                    "reason": "Complete 2FA login",
+                    "url": "https://github.com/login",
+                    "challenge": "Please verify 2FA"
+                }).to_string()}
+            }]}}]}).to_string(),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}).to_string(),
+        ]
+    } else {
+        vec![
+            json!({"choices":[{"delta":{"content":"Completed after resumption"}}]}).to_string(),
+            json!({"choices":[{"delta":{},"finish_reason":"stop"}]}).to_string(),
+        ]
+    };
+    let s = async_stream::stream! {
+        for c in chunks {
+            yield Ok(Event::default().data(c));
+        }
+        yield Ok(Event::default().data("[DONE]"));
+    };
+    Sse::new(s)
+}
+
+#[tokio::test]
+async fn test_wave1_external_browser_gating_handover_filmstrip_ci_and_git_push_guard() {
+    // A. Dangerous external browser action forces approval even under AutoApprove!
+    let danger_st = Wave1SafetyMockState {
+        mode: "external_danger".into(),
+        turn: Arc::new(AtomicUsize::new(0)),
+    };
+    let danger_app = Router::new()
+        .route("/v1/chat/completions", post(mock_wave1_safety_llm))
+        .with_state(danger_st);
+    let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a1 = l1.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(l1, danger_app).await;
+    });
+
+    // B. Handover mock server
+    let handover_st = Wave1SafetyMockState {
+        mode: "handover".into(),
+        turn: Arc::new(AtomicUsize::new(0)),
+    };
+    let handover_app = Router::new()
+        .route("/v1/chat/completions", post(mock_wave1_safety_llm))
+        .with_state(handover_st);
+    let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a2 = l2.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(l2, handover_app).await;
+    });
+
+    let dir = tempdir().unwrap();
+    let ws = dir.path().join("ws_gate");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(ws.join("src").join("app.ts"), "const secret = 'sk_live_TEST1234567890abcd';\n").unwrap();
+    let _ = std::process::Command::new("git").args(["init"]).current_dir(&ws).output();
+
+    let db = Arc::new(Database::open_with_migrations(&dir.path().join("studio.db")).unwrap());
+    upsert_custom_provider(
+        &db,
+        Some("mock_danger".into()),
+        "Mock Danger".into(),
+        "openai_compat".into(),
+        format!("http://{a1}/v1"),
+        Some("mock-d".into()),
+        None,
+        None,
+        Some("sk-d".into()),
+    )
+    .unwrap();
+    upsert_custom_provider(
+        &db,
+        Some("mock_handover".into()),
+        "Mock Handover".into(),
+        "openai_compat".into(),
+        format!("http://{a2}/v1"),
+        Some("mock-h".into()),
+        None,
+        None,
+        Some("sk-h".into()),
+    )
+    .unwrap();
+
+    let runs = Arc::new(RunManager::with_dirs(
+        db.clone(),
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        dir.path().join("skills"),
+    ));
+    let state = AppState {
+        db: db.clone(),
+        runs: runs.clone(),
+        google_auth: Arc::new(GoogleAuthManager::new()),
+        auth_token: Some("tok_wave1_secret".into()),
+        runtime_dir: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        global_skills_dir: dir.path().join("skills"),
+        scope_nonce: Arc::new(Mutex::new("nonce-gate".into())),
+        preview: Arc::new(tokio::sync::Mutex::new(PreviewManager::default())),
+    };
+    let app = build_router(state);
+    let rt_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rt_a = rt_l.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(rt_l, app).await;
+    });
+    let client = reqwest::Client::new();
+    let base = format!("http://{rt_a}");
+
+    // Verify git push leak guard blocks execution when workspace contains leaked secret
+    let (_tx_c, rx_c) = tokio::sync::watch::channel(false);
+    let push_res = runs
+        .execute_tool_call_gated(
+            "run_push_check",
+            "Builder",
+            "push code",
+            &ws,
+            &ExecutionMode::Execute,
+            &PermissionProfile::FullAccess,
+            "nonce-gate",
+            "terminal_exec",
+            &json!({ "executable": "git", "args": ["push", "origin", "main"] }),
+            rx_c,
+        )
+        .await;
+    assert!(push_res.is_err(), "git push with workspace secret leak must be blocked");
+
+    // Verify AutoApprove stops at approval_required on dangerous external payment click
+    let r_danger: Value = client
+        .post(format!("{base}/api/runs"))
+        .bearer_auth("tok_wave1_secret")
+        .json(&json!({
+            "conversation_id": "conv_danger",
+            "workspace_root": ws.to_string_lossy(),
+            "bot_id": "bot_builder",
+            "execution_mode": ExecutionMode::Execute,
+            "permission_profile": PermissionProfile::AutoApprove,
+            "provider_id": "mock_danger",
+            "model_id": "mock-d",
+            "user_prompt": "Click external checkout pay button",
+            "async_mode": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let d_run_id = r_danger["run_id"].as_str().unwrap().to_string();
+    let mut paused_approval = false;
+    for _ in 0..60 {
+        let st: Value = client
+            .get(format!("{base}/api/runs/{d_run_id}"))
+            .bearer_auth("tok_wave1_secret")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if st["run"]["status"] == "waiting_approval" {
+            paused_approval = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    }
+    assert!(paused_approval, "Dangerous external browser action must NOT auto-approve under AutoApprove");
+    let _ = runs.cancel_run(&d_run_id);
+
+    // Verify Handover pauses run in waiting_handover and POST /api/browser/handover/resume completes it!
+    let r_ho: Value = client
+        .post(format!("{base}/api/runs"))
+        .bearer_auth("tok_wave1_secret")
+        .json(&json!({
+            "conversation_id": "conv_ho",
+            "workspace_root": ws.to_string_lossy(),
+            "bot_id": "bot_builder",
+            "execution_mode": ExecutionMode::Execute,
+            "permission_profile": PermissionProfile::AutoApprove,
+            "provider_id": "mock_handover",
+            "model_id": "mock-h",
+            "user_prompt": "Handover login",
+            "async_mode": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ho_run_id = r_ho["run_id"].as_str().unwrap().to_string();
+    let mut saw_waiting_ho = false;
+    for _ in 0..60 {
+        let st: Value = client
+            .get(format!("{base}/api/runs/{ho_run_id}"))
+            .bearer_auth("tok_wave1_secret")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if st["run"]["status"] == "waiting_handover" {
+            saw_waiting_ho = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    }
+    assert!(saw_waiting_ho, "Handover must pause run in waiting_handover");
+
+    let resume_res: Value = client
+        .post(format!("{base}/api/browser/handover/resume"))
+        .bearer_auth("tok_wave1_secret")
+        .json(&json!({ "run_id": ho_run_id, "note": "Signed in" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resume_res["ok"], true);
+
+    let mut ho_completed = false;
+    for _ in 0..60 {
+        let st: Value = client
+            .get(format!("{base}/api/runs/{ho_run_id}"))
+            .bearer_auth("tok_wave1_secret")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if st["run"]["status"] == "completed" {
+            ho_completed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    }
+    assert!(ho_completed, "Resumed handover run must complete");
+
+    // Verify Action Filmstrip + Raw PNG auth (?token= & header)
+    let fake_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+    let art_id = runs
+        .record_action_frame(
+            &ho_run_id,
+            "Builder",
+            Some("https://github.com/login"),
+            "click:login",
+            Some(120),
+            Some(240),
+            fake_png,
+        )
+        .unwrap();
+    let film: Value = client
+        .get(format!("{base}/api/runs/{ho_run_id}/filmstrip"))
+        .bearer_auth("tok_wave1_secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(film["frames"].as_array().unwrap().len(), 1);
+
+    let raw_unauth = client
+        .get(format!("{base}/api/artifacts/{art_id}/raw"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(raw_unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let raw_q = client
+        .get(format!("{base}/api/artifacts/{art_id}/raw?token=tok_wave1_secret"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(raw_q.status(), StatusCode::OK);
+    assert_eq!(raw_q.bytes().await.unwrap().as_ref(), fake_png);
+}
+
+#[derive(Clone)]
+struct Wave2PrepMockState {
+    seen_bodies: Arc<Mutex<Vec<String>>>,
+}
+
+async fn mock_wave2_prep_llm(
+    State(st): State<Wave2PrepMockState>,
+    Json(body): Json<Value>,
+) -> Sse<impl futures::stream::Stream<Item = Result<Event, Infallible>>> {
+    let raw = body.to_string();
+    st.seen_bodies.lock().unwrap().push(raw.clone());
+    let msgs = body["messages"].as_array().cloned().unwrap_or_default();
+    let user_prompts: Vec<&str> = msgs
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .filter_map(|m| m["content"].as_str())
+        .collect();
+    let last_user = user_prompts.last().copied().unwrap_or("");
+    let tool_msg_count = msgs.iter().filter(|m| m["role"] == "tool").count();
+    let saw_auto_verify_nudge = user_prompts.iter().any(|u| u.contains("AUTO-VERIFY CHECK"));
+
+    let chunks = if last_user.contains("SLOW_OWNER") {
+        tokio::time::sleep(std::time::Duration::from_millis(320)).await;
+        vec![
+            json!({"choices":[{"delta":{"content":"Slow owner done"}}]}).to_string(),
+            json!({"choices":[{"delta":{},"finish_reason":"stop"}]}).to_string(),
+        ]
+    } else if last_user.contains("BYPASS_FAST") || last_user.contains("QUEUED_NORMAL") {
+        vec![
+            json!({"choices":[{"delta":{"content": format!("Done:{last_user}")}}]}).to_string(),
+            json!({"choices":[{"delta":{},"finish_reason":"stop"}]}).to_string(),
+        ]
+    } else if user_prompts.iter().any(|u| u.contains("EDIT_AND_AUTO_VERIFY")) {
+        if tool_msg_count == 0 {
+            // Apply surgical edits via edit_file_block and edit_file_lines
+            vec![
+                json!({"choices":[{"delta":{"tool_calls":[
+                    {"index":0,"id":"eb_1","function":{"name":"edit_file_block","arguments":json!({
+                        "path": "src/a.ts",
+                        "target": "export const a = 1;",
+                        "replacement": "export const a = 42;"
+                    }).to_string()}},
+                    {"index":1,"id":"el_1","function":{"name":"edit_file_lines","arguments":json!({
+                        "path": "src/b.ts",
+                        "start_line": 2,
+                        "end_line": 2,
+                        "replacement": "export const b2 = 'updated';"
+                    }).to_string()}}
+                ]}}]}).to_string(),
+                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}).to_string(),
+            ]
+        } else if !saw_auto_verify_nudge {
+            // Try returning prematurely without running verification -> Auto-Verify nudge must fire!
+            vec![
+                json!({"choices":[{"delta":{"content":"Edited files without checking yet."}}]}).to_string(),
+                json!({"choices":[{"delta":{},"finish_reason":"stop"}]}).to_string(),
+            ]
+        } else if tool_msg_count == 2 {
+            // After Auto-Verify nudge, run node check via terminal_exec
+            vec![
+                json!({"choices":[{"delta":{"tool_calls":[
+                    {"index":0,"id":"tv_1","function":{"name":"terminal_exec","arguments":json!({
+                        "executable": "node",
+                        "args": ["-e", "process.exit(0)"]
+                    }).to_string()}}
+                ]}}]}).to_string(),
+                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}).to_string(),
+            ]
+        } else {
+            vec![
+                json!({"choices":[{"delta":{"content":"Verified edits cleanly with Auto-Verify."}}]}).to_string(),
+                json!({"choices":[{"delta":{},"finish_reason":"stop"}]}).to_string(),
+            ]
+        }
+    } else {
+        vec![
+            json!({"choices":[{"delta":{"content":"OK"}}]}).to_string(),
+            json!({"choices":[{"delta":{},"finish_reason":"stop"}]}).to_string(),
+        ]
+    };
+
+    let s = async_stream::stream! {
+        for c in chunks {
+            yield Ok(Event::default().data(c));
+        }
+        yield Ok(Event::default().data("[DONE]"));
+    };
+    Sse::new(s)
+}
+
+#[tokio::test]
+async fn test_wave2_prep_api_start_run_wiring_auto_verify_queue_bypass_and_block_lines_undo() {
+    let mock_st = Wave2PrepMockState {
+        seen_bodies: Arc::new(Mutex::new(Vec::new())),
+    };
+    let mock_app = Router::new()
+        .route("/v1/chat/completions", post(mock_wave2_prep_llm))
+        .with_state(mock_st.clone());
+    let mock_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_a = mock_l.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_l, mock_app).await;
+    });
+
+    let dir = tempdir().unwrap();
+    let ws = dir.path().join("ws_w2");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(ws.join("src/a.ts"), "export const a = 1;\nexport const keep = true;\n").unwrap();
+    std::fs::write(ws.join("src/b.ts"), "export const b1 = 'one';\nexport const b2 = 'old';\nexport const b3 = 'three';\n").unwrap();
+
+    let db = Arc::new(Database::open_with_migrations(&dir.path().join("studio.db")).unwrap());
+    upsert_custom_provider(
+        &db,
+        Some("mock_w2".into()),
+        "Mock W2".into(),
+        "openai_compat".into(),
+        format!("http://{mock_a}/v1"),
+        Some("mock-w2".into()),
+        None,
+        None,
+        Some("sk-w2".into()),
+    )
+    .unwrap();
+
+    let runs = Arc::new(RunManager::with_dirs(
+        db.clone(),
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        dir.path().join("skills"),
+    ));
+    let state = AppState {
+        db: db.clone(),
+        runs: runs.clone(),
+        google_auth: Arc::new(GoogleAuthManager::new()),
+        auth_token: None,
+        runtime_dir: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        global_skills_dir: dir.path().join("skills"),
+        scope_nonce: Arc::new(Mutex::new("nonce-w2".into())),
+        preview: Arc::new(tokio::sync::Mutex::new(PreviewManager::default())),
+    };
+    let app = build_router(state);
+    let rt_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rt_a = rt_l.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(rt_l, app).await;
+    });
+    let client = reqwest::Client::new();
+    let base = format!("http://{rt_a}");
+
+    // 1. queue_if_busy: false bypasses FIFO queue while normal run still queues behind active owner
+    let r_owner: Value = client
+        .post(format!("{base}/api/runs"))
+        .json(&json!({
+            "conversation_id": "conv_w2_q",
+            "workspace_root": ws.to_string_lossy(),
+            "bot_id": "bot_builder",
+            "execution_mode": ExecutionMode::Execute,
+            "permission_profile": PermissionProfile::FullAccess,
+            "provider_id": "mock_w2",
+            "model_id": "mock-w2",
+            "user_prompt": "SLOW_OWNER",
+            "async_mode": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_owner["status"], "running");
+    let owner_id = r_owner["run_id"].as_str().unwrap().to_string();
+
+    let r_bypass: Value = client
+        .post(format!("{base}/api/runs"))
+        .json(&json!({
+            "conversation_id": "conv_w2_q",
+            "workspace_root": ws.to_string_lossy(),
+            "bot_id": "bot_builder",
+            "execution_mode": ExecutionMode::Execute,
+            "permission_profile": PermissionProfile::FullAccess,
+            "provider_id": "mock_w2",
+            "model_id": "mock-w2",
+            "user_prompt": "BYPASS_FAST",
+            "queue_if_busy": false,
+            "async_mode": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_bypass["status"], "running", "queue_if_busy=false must bypass queueing: {r_bypass}");
+    assert_eq!(r_bypass["queued"], false);
+    let bypass_id = r_bypass["run_id"].as_str().unwrap().to_string();
+
+    let r_queued: Value = client
+        .post(format!("{base}/api/runs"))
+        .json(&json!({
+            "conversation_id": "conv_w2_q",
+            "workspace_root": ws.to_string_lossy(),
+            "bot_id": "bot_builder",
+            "execution_mode": ExecutionMode::Execute,
+            "permission_profile": PermissionProfile::FullAccess,
+            "provider_id": "mock_w2",
+            "model_id": "mock-w2",
+            "user_prompt": "QUEUED_NORMAL",
+            "queue_if_busy": true,
+            "async_mode": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_queued["status"], "queued");
+    assert_eq!(r_queued["queued"], true);
+    let queued_id = r_queued["run_id"].as_str().unwrap().to_string();
+
+    for rid in [&owner_id, &bypass_id, &queued_id] {
+        let mut done = false;
+        for _ in 0..80 {
+            let st: Value = client
+                .get(format!("{base}/api/runs/{rid}"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if st["run"]["status"] == "completed" {
+                done = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+        assert!(done, "Run {rid} did not finish");
+    }
+
+    // Bypassed run must have completed BEFORE owner finished, and queued run must have started AFTER owner!
+    let (owner_end, bypass_end, queued_start): (String, String, String) = {
+        let conn = db.conn.lock().unwrap();
+        let oe: String = conn.query_row("SELECT ended_at FROM runs WHERE id=?1", rusqlite::params![owner_id], |r| r.get(0)).unwrap();
+        let be: String = conn.query_row("SELECT ended_at FROM runs WHERE id=?1", rusqlite::params![bypass_id], |r| r.get(0)).unwrap();
+        let qs: String = conn.query_row("SELECT started_at FROM runs WHERE id=?1", rusqlite::params![queued_id], |r| r.get(0)).unwrap();
+        (oe, be, qs)
+    };
+    assert!(bypass_end <= owner_end, "Bypassed run should finish independently while owner is running");
+    assert!(queued_start >= owner_end, "Queued run must wait until owner finishes, not start when bypassed run finishes");
+
+    // 2. browser_profile_id + auto_verify: true + edit_file_block / edit_file_lines diffs & undo
+    let r_verify: Value = client
+        .post(format!("{base}/api/runs"))
+        .json(&json!({
+            "conversation_id": "conv_w2_av",
+            "workspace_root": ws.to_string_lossy(),
+            "bot_id": "bot_builder",
+            "execution_mode": ExecutionMode::Execute,
+            "permission_profile": PermissionProfile::FullAccess,
+            "provider_id": "mock_w2",
+            "model_id": "mock-w2",
+            "user_prompt": "EDIT_AND_AUTO_VERIFY",
+            "browser_profile_id": "prof_personal",
+            "auto_verify": true,
+            "async_mode": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_verify["status"], "completed");
+    assert_eq!(r_verify["content"], "Verified edits cleanly with Auto-Verify.");
+    let av_run_id = r_verify["run_id"].as_str().unwrap().to_string();
+
+    let all_seen = mock_st.seen_bodies.lock().unwrap().join("\n");
+    assert!(all_seen.contains("AUTO-VERIFY ACTIVE"), "auto_verify=true must inject Auto-Verify instructions");
+    assert!(all_seen.contains("prof_personal"), "browser_profile_id must be injected into run context");
+    assert!(all_seen.contains("AUTO-VERIFY CHECK"), "Auto-Verify must nudge when files were edited without verification");
+
+    // Verify events and post_edit_snapshot artifacts recorded
+    {
+        let conn = db.conn.lock().unwrap();
+        let av_req_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM run_events WHERE run_id=?1 AND kind='auto_verify_requested'",
+                rusqlite::params![av_run_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(av_req_cnt, 1);
+        let post_snap_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM artifacts WHERE run_id=?1 AND kind='post_edit_snapshot'",
+                rusqlite::params![av_run_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(post_snap_cnt, 2);
+    }
+
+    // Add non-overlapping user edits after bot edits, verify /diffs and /undo cleanly revert edit_file_block & edit_file_lines
+    std::fs::write(ws.join("src/a.ts"), "export const a = 42;\nexport const keep = true;\nexport const userA = 9;\n").unwrap();
+    std::fs::write(ws.join("src/b.ts"), "export const b1 = 'one';\nexport const b2 = 'updated';\nexport const b3 = 'three';\nexport const userB = 9;\n").unwrap();
+
+    let diffs: Value = client
+        .get(format!("{base}/api/runs/{av_run_id}/diffs"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let d_arr = diffs["diffs"].as_array().unwrap();
+    assert_eq!(d_arr.len(), 2);
+
+    let undo: Value = client
+        .post(format!("{base}/api/runs/{av_run_id}/undo"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(undo["ok"], true);
+    assert_eq!(
+        std::fs::read_to_string(ws.join("src/a.ts")).unwrap(),
+        "export const a = 1;\nexport const keep = true;\nexport const userA = 9;\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.join("src/b.ts")).unwrap(),
+        "export const b1 = 'one';\nexport const b2 = 'old';\nexport const b3 = 'three';\nexport const userB = 9;\n"
+    );
 }

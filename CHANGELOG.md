@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.0.0] - 2026-11-30
+### Power Suite: Visible Persistent Browser, Live Handover, Safe Undo & Visual Diff, Parallel Chats and Workbench Pro
+- **Visible Persistent Browser (`browser_cdp.rs`, `computer_use.rs`, `BrowserDockBar.tsx`)**: Work / Personal Chrome and Edge profiles that keep their sessions, opened in a real visible window (no forced headless, no trace or macro recording), with Live Handover for login / 2FA / CAPTCHA (`Resume Bot`), Console and Network error capture, Element Picker, Desktop + Mobile Auto-Verify and an Action Filmstrip. Dangerous actions on external sites always ask for confirmation.
+- **Parallel Chats and Task Queue (`server.rs`, `engine.rs`, `App.tsx`)**: Independent conversations run at the same time, follow-up prompts queue per chat (cancellable), per-conversation approval nonces, lossless SSE catch-up, and combined `/plan /goal /browser /boost /teamwork /swarm /verify` parsing.
+- **Safe Undo and Visual Diff (`tools.rs`, `server.rs`, `VisualDiffPanel.tsx`)**: Conflict-safe `Undo Last Bot Run` that never touches chat messages, per-file diffs including `edit_file_block` / `edit_file_lines`, and cleaner chat bubbles (`Rewind here` / `Fork` removed from messages).
+- **Workbench Pro (`WorkbenchToolsDrawer.tsx`, `vault.rs`, `db_explorer.rs`, `api_tester.rs`, `ci_diagnostics.rs`, `files_engine.rs`)**: `@file` / `@errors` / `@git` / `@port` context, Port Manager, API Tester, SQLite and Postgres Explorer, `.xlsx` / `.pdf` / `.docx` / `.zip` engine, GitHub Actions diagnostics, DPAPI `.env` Vault with Pre-Push Leak Guard (install and uninstall), `.geminibots/rules.md`, and a resizable split workbench.
+- **Multi-bot ping fixes**: Self-ping and duplicate-ping protection, per-run ping caps, concise `Running @Bot...` status, and guaranteed `subagent_completed` for every started subagent.
+
 ## [0.9.0] - 2026-11-30
 ### Blue-Only Real-Desktop Computer Use, Antigravity Showcase Website, Signed Auto-Updater & Mega Feature Pack
 - **Blue-Only Edge Aura & Phase-Accurate HUD (`computer_use.rs`, `ComputerOverlay.tsx`, `BotDesktopPanel.tsx`, `studio.css`)**: Replaced all Rainbow perimeter edge glows with a permanent cohesive **Blue** active aura while decoupling HUD phase badges (`Planning`, `Executing`, `Verifying`) from `glow_mode`.

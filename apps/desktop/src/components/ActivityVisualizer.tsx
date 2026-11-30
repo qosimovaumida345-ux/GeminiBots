@@ -78,6 +78,10 @@ export const ActivityVisualizer: React.FC<{
           ? CheckCircle2
           : phase.Icon;
 
+  const compactStatus = String(statusText || '').replace(/\s+/g, ' ').trim();
+  const displayStatus =
+    compactStatus.length > 140 ? `${compactStatus.slice(0, 137)}...` : compactStatus;
+
   return (
     <div className="activity-strip compact-activity" data-testid="runtime-status-strip">
       {state === 'running' && <div className="studio-progress-bar" />}
@@ -104,7 +108,7 @@ export const ActivityVisualizer: React.FC<{
               wordBreak: 'break-word',
             }}
           >
-            {statusText}
+            {displayStatus}
           </span>
         </div>
       </div>

@@ -229,4 +229,41 @@ describe('v0.9.0 Regression Hardening: Runtime Normalizers, Overlay Terminal Sta
     expect(html).not.toContain('<iframe');
     expect(html).not.toContain('vbscript:');
   });
+
+  it('flags Stripe keys, DB credential URLs, Bearer tokens, generic sk- keys, and sensitive .env lines without false positives on placeholders', () => {
+    const leaked = [
+      'STRIPE_SECRET_KEY=sk_live_TEST1234567890abcdef',
+      'STRIPE_WEBHOOK=whsec_test_1234567890abcdef',
+      'DATABASE_URL=postgres://admin:superpass123@db.prod.local:5432/app',
+      'MYSQL_URL=mysql://root:mysecretpw9@10.0.0.2:3306/orders',
+      'AUTH_HEADER="Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig12345678"',
+      'CUSTOM_KEY=sk-custom_abcdef1234567890',
+      'JWT_SIGNING_SECRET=prod_jwt_super_secret_value_99',
+    ].join('\n');
+
+    const risks = scanContentForRisks(leaked);
+    const labels = risks.map((r) => r.label);
+    expect(labels.some((l) => l.includes('sk_live_'))).toBe(true);
+    expect(labels.some((l) => l.includes('whsec_'))).toBe(true);
+    expect(labels).toContain('Database connection string with credentials');
+    expect(labels).toContain('Hardcoded Bearer authorization token');
+    expect(labels.some((l) => l.includes('sk-...'))).toBe(true);
+    expect(labels).toContain('Sensitive .env assignment');
+
+    const safeEnv = [
+      'PORT=3000',
+      'OPENAI_API_KEY=your_api_key_here',
+      'JWT_SECRET=changeme_for_local',
+      'EMPTY_TOKEN=""',
+      'AUTH_TOKEN=false',
+      'DOCS_NOTE="Authorization: Bearer <token>"',
+      'LOCAL_DB=postgres://user:pass@localhost:5432/app',
+      'MASKED_DB=postgres://admin:***@db.prod.local:5432/app',
+      'GITHUB_TOKEN=${{ secrets.GITHUB_TOKEN }}',
+      'APP_API_KEY=${OPENAI_API_KEY}',
+      'RUNTIME_TOKEN=process.env.RUNTIME_TOKEN',
+    ].join('\n');
+    const safeSecrets = scanContentForRisks(safeEnv).filter((r) => r.kind === 'secret');
+    expect(safeSecrets).toEqual([]);
+  });
 });

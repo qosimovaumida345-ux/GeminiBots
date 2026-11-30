@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { renderSafeMarkdown, stabilizeStreamingMarkdown, parseAsciiTreeBlock } from '../src/lib/markdown';
+import {
+  extractPromptContextTags,
+  parseAsciiTreeBlock,
+  renderSafeMarkdown,
+  splitBotMentions,
+  splitContextAndBotMentions,
+  stabilizeStreamingMarkdown,
+} from '../src/lib/markdown';
 
 describe('Streaming-safe Markdown, Sanitizer & Tree Parser', () => {
   it('produces identical final render after split bold and fenced code chunks', () => {
@@ -28,5 +35,46 @@ describe('Streaming-safe Markdown, Sanitizer & Tree Parser', () => {
     expect(ok.lines.length).toBe(3);
     const bad = parseAsciiTreeBlock('\0bad');
     expect(bad.valid).toBe(false);
+  });
+
+  it('highlights @file/@errors/@git/@port context chips & @Bot mentions while ignoring emails, inline code, and URLs', () => {
+    const md = renderSafeMarkdown(
+      'Check @errors and @git and @port and @file src/App.tsx with **@Planner**, not dev@errors.com or `@git` or https://x.com/@Handle.',
+      false,
+      ['Planner'],
+    );
+    expect(md).toContain('<span class="mention-bot-blue mention-context-chip">@errors</span>');
+    expect(md).toContain('<span class="mention-bot-blue mention-context-chip">@git</span>');
+    expect(md).toContain('<span class="mention-bot-blue mention-context-chip">@port</span>');
+    expect(md).toContain('<span class="mention-bot-blue mention-context-chip">@file src/App.tsx</span>');
+    expect(md).toContain('<span class="mention-bot-blue">@Planner</span>');
+    expect(md).not.toContain('mention-context-chip">@git</span></code>');
+    expect(md).not.toContain('@Handle</span>');
+    expect(md).not.toContain('@errors.com</span>');
+
+    const extracted = extractPromptContextTags(
+      'Fix @errors in @file src/App.tsx. Also inspect @src/lib/runtime.ts, @vite.config.ts, @e2e.test.ts, @git, @port, `@errors`, dev@example.com, https://x.com/@Handle and @Planner',
+      ['Planner'],
+    );
+    expect(extracted.hasErrors).toBe(true);
+    expect(extracted.hasGit).toBe(true);
+    expect(extracted.hasPort).toBe(true);
+    expect(extracted.filePaths).toEqual([
+      'src/App.tsx',
+      'src/lib/runtime.ts',
+      'vite.config.ts',
+      'e2e.test.ts',
+    ]);
+
+    const guardedFile = extractPromptContextTags('Use @file @errors cleanly', ['Planner']);
+    expect(guardedFile.filePaths).toEqual([]);
+    expect(guardedFile.hasErrors).toBe(true);
+
+    const botOnly = splitBotMentions('Ping @Planner not user@example.com or https://x.com/@Handle', ['Planner']);
+    expect(botOnly.filter((s) => s.isMention).map((s) => s.text)).toEqual(['@Planner']);
+
+    const mixed = splitContextAndBotMentions('Run `@port` vs @port and @Planner', ['Planner']);
+    expect(mixed.filter((s) => s.kind === 'context_tag').map((s) => s.text)).toEqual(['@port']);
+    expect(mixed.filter((s) => s.kind === 'bot_mention').map((s) => s.text)).toEqual(['@Planner']);
   });
 });

@@ -3,6 +3,7 @@ import DOMPurify from 'dompurify';
 import hljs from 'highlight.js';
 import {
   AlertTriangle,
+  BookOpen,
   Check,
   ChevronDown,
   ChevronRight,
@@ -30,12 +31,15 @@ import type {
   PreviewStatus,
   RuntimeApiClient,
   TerminalExecResult,
+  UndoRunResult,
 } from '../lib/runtime';
 import {
   collectWorkspacePaths,
   scanContentForRisks,
   type SafetyRiskItem,
 } from '../lib/safetyGuard';
+import { VisualDiffPanel } from './VisualDiffPanel';
+import { WorkbenchToolsDrawer, type WorkbenchTabId } from './WorkbenchToolsDrawer';
 
 export interface ChangedFileEntry {
   unifiedDiff?: string;
@@ -53,7 +57,11 @@ interface Props {
   highlightRange: { start: number; end: number } | null;
   selectedModelId?: string;
   selectedProviderId?: string;
-  requestedTab?: 'code' | 'diff' | 'preview' | null;
+  conversationId?: string | null;
+  activeRunId?: string | null;
+  latestRunId?: string | null;
+  requestedTab?: 'code' | 'diff' | 'preview' | 'tools' | null;
+  requestedToolsTab?: WorkbenchTabId | null;
   tabNonce?: number;
   codeRefreshNonce?: number;
   onTabConsumed?: () => void;
@@ -62,6 +70,9 @@ interface Props {
   onSendSnippetToChat: (snippetPrompt: string) => void;
   onPickWorkspace: () => void;
   onClose: () => void;
+  onUndoComplete?: (result: UndoRunResult) => void;
+  onRulesMutated?: () => void;
+  onPreviewUrlChange?: (url: string | null) => void;
 }
 
 function detectLang(path: string | null): string | null {
@@ -138,17 +149,31 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
   highlightRange,
   selectedModelId,
   selectedProviderId,
+  conversationId = null,
+  activeRunId = null,
+  latestRunId = null,
   requestedTab,
+  requestedToolsTab = null,
   tabNonce,
-  codeRefreshNonce,
+  codeRefreshNonce = 0,
   onTabConsumed,
   onSelectFile,
   onRefreshTree,
   onSendSnippetToChat,
   onPickWorkspace,
   onClose,
+  onUndoComplete,
+  onRulesMutated,
+  onPreviewUrlChange,
 }) => {
-  const [viewMode, setViewMode] = useState<'code' | 'diff' | 'preview'>('code');
+  const [viewMode, setViewMode] = useState<'code' | 'diff' | 'preview' | 'tools'>(
+    requestedTab || 'code',
+  );
+  const [toolsTab, setToolsTab] = useState<WorkbenchTabId>(requestedToolsTab || 'ports');
+  const [localRefreshNonce, setLocalRefreshNonce] = useState(0);
+  const [rulesInfo, setRulesInfo] = useState<{ exists: boolean; path: string; bytes: number } | null>(
+    null,
+  );
   const [editing, setEditing] = useState(false);
   const [content, setContent] = useState('');
   const [draft, setDraft] = useState('');
@@ -210,11 +235,41 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
   const knownWorkspacePaths = useMemo(() => collectWorkspacePaths(tree), [tree]);
 
   useEffect(() => {
+    if (requestedToolsTab) {
+      setToolsTab(requestedToolsTab);
+    }
     if (requestedTab) {
       setViewMode(requestedTab);
+    }
+    if (requestedTab || requestedToolsTab) {
       onTabConsumed?.();
     }
-  }, [requestedTab, tabNonce, onTabConsumed]);
+  }, [requestedTab, requestedToolsTab, tabNonce, onTabConsumed]);
+
+  useEffect(() => {
+    if (!workspaceRoot) {
+      setRulesInfo(null);
+      return;
+    }
+    let cancelled = false;
+    client
+      .getWorkspaceRules(workspaceRoot)
+      .then((res) => {
+        if (cancelled) return;
+        const bytes = new TextEncoder().encode(res.content || '').length;
+        setRulesInfo({
+          exists: Boolean(res.exists),
+          path: res.path || '.geminibots/rules.md',
+          bytes,
+        });
+      })
+      .catch(() => {
+        if (!cancelled) setRulesInfo(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, workspaceRoot, codeRefreshNonce, localRefreshNonce]);
 
   useEffect(() => {
     setPreviewStatus({ active: false, url: '', logs: [] });
@@ -263,7 +318,7 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
     return () => {
       cancelled = true;
     };
-  }, [client, workspaceRoot, activeFilePath, activeChanged?.content, codeRefreshNonce]);
+  }, [client, workspaceRoot, activeFilePath, activeChanged?.content, codeRefreshNonce, localRefreshNonce]);
 
   // Poll preview status when preview tab is open or preview is active
   useEffect(() => {
@@ -544,6 +599,10 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
 
   const activeSafePreviewUrl = sanitizePreviewUrl(previewUrlInput || previewStatus.url);
 
+  useEffect(() => {
+    onPreviewUrlChange?.(activeSafePreviewUrl || null);
+  }, [activeSafePreviewUrl, onPreviewUrlChange]);
+
   const attachPreviewPickerListener = () => {
     if (!previewFeedbackOpen) return;
     try {
@@ -600,25 +659,31 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
           <FileCode2 size={15} color="var(--accent-blue)" />
           <strong style={{ fontSize: 13, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-            {viewMode === 'preview' ? 'Live App Preview' : activeFilePath || 'Code / Files'}
+            {viewMode === 'preview'
+              ? 'Live App Preview'
+              : viewMode === 'tools'
+                ? 'Workbench Tools'
+                : viewMode === 'diff'
+                  ? 'Visual Diffs & Undo'
+                  : activeFilePath || 'Code / Files'}
           </strong>
-          {viewMode !== 'preview' && lang && <span className="badge">{lang}</span>}
+          {viewMode === 'code' && lang && <span className="badge">{lang}</span>}
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-          {workspaceRoot && (
-            <div className="tab-bar" role="tablist" aria-label="Workspace panel tabs">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={viewMode === 'code'}
-                className={`tab-btn ${viewMode === 'code' ? 'active' : ''}`}
-                data-testid="code-tab-code"
-                onClick={() => setViewMode('code')}
-              >
-                Code
-              </button>
-              {activeChanged?.unifiedDiff && (
+          <div className="tab-bar" role="tablist" aria-label="Workspace panel tabs">
+            {workspaceRoot && (
+              <>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={viewMode === 'code'}
+                  className={`tab-btn ${viewMode === 'code' ? 'active' : ''}`}
+                  data-testid="code-tab-code"
+                  onClick={() => setViewMode('code')}
+                >
+                  Code
+                </button>
                 <button
                   type="button"
                   role="tab"
@@ -629,25 +694,67 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
                 >
                   <GitCompareArrows size={11} style={{ verticalAlign: 'middle', marginRight: 3 }} />
                   Diff
+                  {changedPaths.length > 0 && (
+                    <span className="badge ok num-tabular" style={{ marginLeft: 4, padding: '0 5px', fontSize: 10 }}>
+                      {changedPaths.length}
+                    </span>
+                  )}
                 </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={viewMode === 'preview'}
+                  className={`tab-btn ${viewMode === 'preview' ? 'active' : ''}`}
+                  data-testid="code-tab-preview"
+                  onClick={() => setViewMode('preview')}
+                >
+                  <Globe size={11} style={{ verticalAlign: 'middle', marginRight: 3 }} />
+                  Preview
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === 'tools'}
+              className={`tab-btn ${viewMode === 'tools' ? 'active' : ''}`}
+              data-testid="code-tab-tools"
+              onClick={() => setViewMode('tools')}
+            >
+              <Wrench size={11} style={{ verticalAlign: 'middle', marginRight: 3 }} />
+              Tools
+            </button>
+          </div>
+
+          {workspaceRoot && (
+            <button
+              type="button"
+              data-testid="code-rules-shortcut-btn"
+              className={`pill-btn ${viewMode === 'tools' && toolsTab === 'rules_docs' ? 'primary' : ''}`}
+              style={{ minHeight: 26, padding: '0 9px', fontSize: 11.5 }}
+              title={
+                rulesInfo?.exists
+                  ? `Active workspace rules: ${rulesInfo.path} (${rulesInfo.bytes} bytes)`
+                  : 'Create or edit .geminibots/rules.md workspace instructions'
+              }
+              onClick={() => {
+                setViewMode('tools');
+                setToolsTab('rules_docs');
+              }}
+            >
+              <BookOpen size={12} />
+              <span>rules.md</span>
+              {rulesInfo?.exists && (
+                <span className="badge ok num-tabular" style={{ padding: '0 5px', fontSize: 10 }}>
+                  {rulesInfo.bytes}B
+                </span>
               )}
-              <button
-                type="button"
-                role="tab"
-                aria-selected={viewMode === 'preview'}
-                className={`tab-btn ${viewMode === 'preview' ? 'active' : ''}`}
-                data-testid="code-tab-preview"
-                onClick={() => setViewMode('preview')}
-              >
-                <Globe size={11} style={{ verticalAlign: 'middle', marginRight: 3 }} />
-                Preview
-              </button>
-            </div>
+            </button>
           )}
 
-          {workspaceRoot && viewMode !== 'preview' && (
+          {workspaceRoot && (viewMode === 'code' || viewMode === 'diff') && (
             <>
-              {activeFilePath && (
+              {activeFilePath && viewMode === 'code' && (
                 <button
                   type="button"
                   data-testid="inline-edit-ctrlk-btn"
@@ -660,7 +767,7 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
                 </button>
               )}
 
-              {activeFilePath && !editing && (
+              {activeFilePath && !editing && viewMode === 'code' && (
                 <button
                   type="button"
                   data-testid="code-edit-toggle-btn"
@@ -675,7 +782,7 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
                 </button>
               )}
 
-              {editing && (
+              {editing && viewMode === 'code' && (
                 <button
                   type="button"
                   data-testid="code-save-btn"
@@ -729,7 +836,7 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
         </div>
       </div>
 
-      {changedPaths.length > 0 && viewMode !== 'preview' && (
+      {changedPaths.length > 0 && (viewMode === 'code' || viewMode === 'diff') && (
         <div className="changed-file-tabs">
           {changedPaths.map((p) => {
             const info = changedFiles[p];
@@ -770,14 +877,36 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
         </form>
       )}
 
-      {!workspaceRoot ? (
+      {viewMode === 'tools' ? (
+        <div className="workbench-tools-host">
+          <WorkbenchToolsDrawer
+            client={client}
+            workspaceRoot={workspaceRoot}
+            open={true}
+            activeTab={toolsTab}
+            onTabChange={setToolsTab}
+            onClose={() => setViewMode('code')}
+            onSendPrompt={onSendSnippetToChat}
+            onWorkspaceMutated={() => {
+              setLocalRefreshNonce((n) => n + 1);
+              if (workspaceRoot) void onRefreshTree();
+              onRulesMutated?.();
+            }}
+          />
+        </div>
+      ) : !workspaceRoot ? (
         <div style={{ flex: 1, display: 'grid', placeItems: 'center', padding: 24, textAlign: 'center', color: 'var(--text-muted)' }}>
           <div style={{ display: 'grid', gap: 10, justifyItems: 'center' }}>
             <FolderOpen size={28} color="var(--text-muted)" />
             <div>Select a project folder to inspect live edits, line selections, diffs, and live app preview.</div>
-            <button type="button" className="pill-btn primary" onClick={onPickWorkspace}>
-              Select Project Folder
-            </button>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
+              <button type="button" className="pill-btn primary" onClick={onPickWorkspace}>
+                Select Project Folder
+              </button>
+              <button type="button" className="pill-btn" onClick={() => setViewMode('tools')}>
+                <Wrench size={13} /> Open Workbench Tools
+              </button>
+            </div>
           </div>
         </div>
       ) : viewMode === 'preview' ? (
@@ -1069,23 +1198,34 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
               </div>
             )}
 
-            {!activeFilePath ? (
+            {viewMode === 'diff' ? (
+              <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 10 }}>
+                <VisualDiffPanel
+                  client={client}
+                  runId={
+                    activeRunId && (!conversationId || activeRunId === latestRunId)
+                      ? activeRunId
+                      : latestRunId || (!conversationId ? activeRunId || undefined : undefined)
+                  }
+                  conversationId={conversationId || undefined}
+                  refreshNonce={(codeRefreshNonce || 0) + localRefreshNonce}
+                  onSelectFile={(p) => {
+                    onSelectFile(p);
+                    setViewMode('code');
+                  }}
+                  onUndoComplete={(res) => {
+                    setLocalRefreshNonce((n) => n + 1);
+                    void onRefreshTree();
+                    onUndoComplete?.(res);
+                  }}
+                />
+              </div>
+            ) : !activeFilePath ? (
               <div style={{ padding: 24, color: 'var(--text-muted)', fontSize: 13, display: 'flex', alignItems: 'center', gap: 8 }}>
                 <Code2 size={16} /> Select a file on the left or ask the agent to edit code.
               </div>
             ) : loading ? (
               <div style={{ padding: 16, color: 'var(--text-muted)', fontSize: 12.5 }}>Loading file...</div>
-            ) : viewMode === 'diff' && activeChanged?.unifiedDiff ? (
-              <pre className={`diff-view ${isSensitiveFile ? 'privacy-sensitive' : ''}`} style={{ border: 'none', maxHeight: 'none', margin: 0, height: '100%' }}>
-                {activeChanged.unifiedDiff.split('\n').map((l, i) => (
-                  <div
-                    key={i}
-                    className={l.startsWith('+') && !l.startsWith('+++') ? 'diff-line-add' : l.startsWith('-') && !l.startsWith('---') ? 'diff-line-del' : ''}
-                  >
-                    {l}
-                  </div>
-                ))}
-              </pre>
             ) : editing ? (
               <textarea
                 ref={editorTextareaRef}

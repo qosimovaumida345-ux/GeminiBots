@@ -36,42 +36,131 @@ async function readStdin() {
 
 function findInstalledBrowser() {
   const candidates = [
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+    path.join(process.env.LOCALAPPDATA || '', 'Google\\Chrome\\Application\\chrome.exe'),
     'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
     'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
-    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-    path.join(process.env.LOCALAPPDATA || '', 'Google\\Chrome\\Application\\chrome.exe'),
+    path.join(process.env.LOCALAPPDATA || '', 'Microsoft\\Edge\\Application\\msedge.exe'),
+    path.join(process.env.LOCALAPPDATA || '', 'BraveSoftware\\Brave-Browser\\Application\\brave.exe'),
   ];
   return candidates.find((p) => p && fs.existsSync(p));
 }
 
-function redactTraceString(raw) {
+function redactAuditString(raw) {
   return raw
     .replace(/("cookie"\s*:\s*)"[^"]*"/gi, '$1"[REDACTED_COOKIE]"')
     .replace(/("set-cookie"\s*:\s*)"[^"]*"/gi, '$1"[REDACTED_COOKIE]"')
-    .replace(/("value"\s*:\s*)"(sk-|nvapi-|4[0-9]{12,18}|5[1-5][0-9]{14})[^"]*"/gi, '$1"[REDACTED_SECRET]"');
+    .replace(/("value"\s*:\s*)"(sk-|nvapi-|whsec_|sk_live_|4[0-9]{12,18}|5[1-5][0-9]{14})[^"]*"/gi, '$1"[REDACTED_SECRET]"');
 }
 
 async function run() {
   const inputRaw = await readStdin();
   const req = JSON.parse(inputRaw);
   const exe = findInstalledBrowser();
-  const browser = await chromium.launch({
-    headless: true,
-    executablePath: exe,
-    args: ['--disable-gpu', '--no-first-run'],
-  });
 
-  const context = await browser.newContext({
-    viewport: { width: 1280, height: 800 },
-  });
-  await context.tracing.start({ screenshots: true, snapshots: true });
-  const page = await context.newPage();
+  const hasDisplay = process.platform === 'win32' || Boolean(process.env.DISPLAY || process.env.WAYLAND_DISPLAY);
+  const envHeadless =
+    process.env.GEMINI_BOTS_BROWSER_HEADLESS === '1' ||
+    process.env.GEMINI_BOTS_BROWSER_HEADLESS === 'true';
+  const wantsHeadless = req.headless === true || envHeadless || !hasDisplay;
+  const viewport = req.viewport && req.viewport.width && req.viewport.height
+    ? { width: Number(req.viewport.width), height: Number(req.viewport.height) }
+    : { width: 1280, height: 800 };
 
+  let browser = null;
+  let context = null;
+  let page = null;
+  let attachedOverCdp = false;
   const stepLogs = [];
+
+  if (req.cdp_url && String(req.cdp_url).trim()) {
+    try {
+      browser = await chromium.connectOverCDP(String(req.cdp_url).trim());
+      attachedOverCdp = true;
+      context = browser.contexts()[0] || (await browser.newContext({ viewport }));
+      page = await context.newPage();
+      await page.setViewportSize(viewport).catch(() => {});
+      stepLogs.push(`Attached via CDP to active profile browser (${req.cdp_url})`);
+    } catch (cdpErr) {
+      stepLogs.push(`CDP attach unavailable (${cdpErr?.message || cdpErr}); falling back to ephemeral browser context`);
+      browser = await chromium.launch({
+        headless: wantsHeadless,
+        executablePath: exe,
+        args: ['--no-first-run', '--no-default-browser-check'],
+      });
+      context = await browser.newContext({ viewport });
+      page = await context.newPage();
+    }
+  } else if (req.profile_dir && String(req.profile_dir).trim()) {
+    fs.mkdirSync(String(req.profile_dir), { recursive: true });
+    context = await chromium.launchPersistentContext(String(req.profile_dir), {
+      headless: wantsHeadless,
+      executablePath: exe,
+      viewport,
+      args: ['--no-first-run', '--no-default-browser-check'],
+    });
+    page = context.pages()[0] || (await context.newPage());
+  } else {
+    browser = await chromium.launch({
+      headless: wantsHeadless,
+      executablePath: exe,
+      args: ['--no-first-run', '--no-default-browser-check'],
+    });
+    context = await browser.newContext({ viewport });
+    page = await context.newPage();
+  }
+
+  const consoleErrors = [];
+  const networkFailures = [];
+
+  page.on('console', (msg) => {
+    const type = msg.type();
+    if (type === 'error' || type === 'warning') {
+      consoleErrors.push({
+        level: type,
+        text: String(msg.text() || '').slice(0, 800),
+        timestamp: new Date().toISOString(),
+      });
+      if (consoleErrors.length > 200) consoleErrors.shift();
+    }
+  });
+  page.on('pageerror', (err) => {
+    consoleErrors.push({
+      level: 'pageerror',
+      text: String(err?.message || err).slice(0, 800),
+      timestamp: new Date().toISOString(),
+    });
+    if (consoleErrors.length > 200) consoleErrors.shift();
+  });
+  page.on('requestfailed', (failedReq) => {
+    networkFailures.push({
+      url: failedReq.url(),
+      method: failedReq.method(),
+      status: null,
+      reason: failedReq.failure()?.errorText || 'request_failed',
+      timestamp: new Date().toISOString(),
+    });
+    if (networkFailures.length > 200) networkFailures.shift();
+  });
+  page.on('response', (resp) => {
+    if (resp.status() >= 400) {
+      networkFailures.push({
+        url: resp.url(),
+        method: resp.request().method(),
+        status: resp.status(),
+        reason: resp.statusText() || `HTTP ${resp.status()}`,
+        timestamp: new Date().toISOString(),
+      });
+      if (networkFailures.length > 200) networkFailures.shift();
+    }
+  });
+
   let failedStep = null;
   let failureLocator = null;
   let failureReason = null;
   let screenshotPath = null;
+  const screenshotPaths = [];
   let accessibilitySnapshot = null;
   let extractedText = null;
   let extractedLinks = [];
@@ -96,6 +185,22 @@ async function run() {
             .catch(() => []);
           extractedText = await page.locator('body').innerText().catch(() => '');
           stepLogs.push(`Browser search completed for "${s.value || ''}"`);
+        } else if (s.action === 'wait_for') {
+          const rawVal = s.value !== undefined && s.value !== null ? String(s.value).trim() : '';
+          const timeoutMs = /^\d+$/.test(rawVal) ? Math.min(30000, Math.max(50, Number(rawVal))) : 10000;
+          if (s.selector) {
+            await page.locator(s.selector).first().waitFor({ state: 'visible', timeout: timeoutMs });
+            stepLogs.push(`Waited for selector (${s.selector})`);
+          } else if (/^\d+$/.test(rawVal)) {
+            await page.waitForTimeout(timeoutMs);
+            stepLogs.push(`Waited ${timeoutMs}ms`);
+          } else if (rawVal) {
+            await page.getByText(rawVal).first().waitFor({ state: 'visible', timeout: 10000 });
+            stepLogs.push(`Waited for text "${rawVal}"`);
+          } else {
+            await page.waitForLoadState('networkidle', { timeout: 8000 }).catch(() => {});
+            stepLogs.push('Waited for page load');
+          }
         } else if (s.action === 'accessibility_tree') {
           accessibilitySnapshot = await page.locator('body').ariaSnapshot();
           stepLogs.push('Captured accessibility tree');
@@ -165,54 +270,70 @@ async function run() {
         } else if (s.action === 'screenshot') {
           screenshotPath = path.join(req.artifact_dir, `${req.context_id}_shot_${i}.png`);
           await page.screenshot({ path: screenshotPath, fullPage: true });
+          screenshotPaths.push(screenshotPath);
           stepLogs.push(`Saved screenshot: ${screenshotPath}`);
         }
       } catch (err) {
         failedStep = i;
         failureLocator = s.selector || (s.role ? `${s.role}:${s.label}` : s.action);
         failureReason = err.message;
-        screenshotPath = path.join(req.artifact_dir, `${req.context_id}_fail_${i}.png`);
-        await page.screenshot({ path: screenshotPath, fullPage: true }).catch(() => {});
+        const failShot = path.join(req.artifact_dir, `${req.context_id}_fail_${i}.png`);
+        await page
+          .screenshot({ path: failShot, fullPage: true })
+          .then(() => {
+            screenshotPath = failShot;
+            screenshotPaths.push(failShot);
+          })
+          .catch(() => {});
         break;
       }
     }
   } finally {
-    const rawTracePath = path.join(req.artifact_dir, `${req.context_id}_trace.zip`);
-    await context.tracing.stop({ path: rawTracePath }).catch(() => {});
+    const finalUrl = page ? page.url() : '';
     const metaRedactedPath = path.join(req.artifact_dir, `${req.context_id}_audit.json`);
     fs.writeFileSync(
       metaRedactedPath,
-      redactTraceString(
+      redactAuditString(
         JSON.stringify(
           {
             context_id: req.context_id,
-            final_url: page.url(),
+            final_url: finalUrl,
             failed_step: failedStep,
             failure_locator: failureLocator,
             failure_reason: failureReason,
             step_logs: stepLogs,
+            console_errors: consoleErrors,
+            network_failures: networkFailures,
           },
           null,
           2,
         ),
       ),
     );
-    await context.close();
-    await browser.close();
+    if (attachedOverCdp) {
+      if (page) await page.close().catch(() => {});
+      if (browser) await browser.close().catch(() => {});
+    } else {
+      if (context) await context.close().catch(() => {});
+      if (browser) await browser.close().catch(() => {});
+    }
 
     process.stdout.write(
       JSON.stringify({
         ok: failedStep === null,
         context_id: req.context_id,
-        final_url: page.url(),
+        final_url: finalUrl,
         failed_step: failedStep,
         failure_locator: failureLocator,
         failure_reason: failureReason,
         screenshot_path: screenshotPath,
-        trace_path: rawTracePath,
+        screenshot_paths: screenshotPaths,
+        trace_path: null,
         accessibility_snapshot: accessibilitySnapshot,
         extracted_text: extractedText,
         extracted_links: extractedLinks,
+        console_errors: consoleErrors,
+        network_failures: networkFailures,
         cookies_redacted: true,
         step_logs: stepLogs,
       }),

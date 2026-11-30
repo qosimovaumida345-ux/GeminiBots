@@ -9,16 +9,76 @@ import {
   Puzzle,
   RotateCw,
   Search,
+  Send,
   Trash2,
 } from 'lucide-react';
 import {
   ConnectorPreset,
   FreeApiCallResult,
   FreePublicApiEntry,
+  HttpRequestInput,
+  HttpRequestResult,
   RuntimeApiClient,
   restartDesktopApp,
 } from '../lib/runtime';
 import { StudioSelect } from './StudioSelect';
+
+export const FREE_API_TESTER_METHODS = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH'] as const;
+export type FreeApiTesterMethod = (typeof FREE_API_TESTER_METHODS)[number];
+
+export function buildCustomHttpRequestPayload(params: {
+  workspaceRoot: string | null;
+  method: string;
+  url: string;
+  headersJson: string;
+  bodyText: string;
+  confirmed?: boolean;
+}): { ok: true; payload: HttpRequestInput } | { ok: false; error: string } {
+  const cleanUrl = params.url.trim();
+  if (!cleanUrl) {
+    return { ok: false, error: 'Enter a target HTTP/HTTPS URL.' };
+  }
+  const parsedHeaders: Record<string, string> = {};
+  if (params.headersJson.trim()) {
+    let rawHeaders: unknown;
+    try {
+      rawHeaders = JSON.parse(params.headersJson);
+    } catch {
+      return {
+        ok: false,
+        error: 'Headers must be a valid JSON object (e.g. {"Authorization": "Bearer ..."}).',
+      };
+    }
+    if (!rawHeaders || typeof rawHeaders !== 'object' || Array.isArray(rawHeaders)) {
+      return { ok: false, error: 'Headers JSON must be a key/value object.' };
+    }
+    for (const [k, v] of Object.entries(rawHeaders)) {
+      parsedHeaders[String(k)] = String(v);
+    }
+  }
+  const upperMethod = params.method.toUpperCase();
+  let jsonBody: unknown = undefined;
+  let bodyText: string | undefined = undefined;
+  if (params.bodyText.trim() && upperMethod !== 'GET') {
+    try {
+      jsonBody = JSON.parse(params.bodyText);
+    } catch {
+      bodyText = params.bodyText;
+    }
+  }
+  return {
+    ok: true,
+    payload: {
+      workspace_root: params.workspaceRoot || undefined,
+      method: upperMethod,
+      url: cleanUrl,
+      headers: parsedHeaders,
+      json_body: jsonBody,
+      body_text: bodyText,
+      confirmed: Boolean(params.confirmed),
+    },
+  };
+}
 
 const CODEX_SKILL_STARTERS = [
   {
@@ -44,8 +104,9 @@ const CODEX_SKILL_STARTERS = [
 export const ExtensionsView: React.FC<{
   client: RuntimeApiClient;
   workspaceRoot: string | null;
-}> = ({ client, workspaceRoot }) => {
-  const [tab, setTab] = useState<'skills' | 'mcp' | 'free_apis' | 'plugins'>('skills');
+  initialTab?: 'skills' | 'mcp' | 'free_apis' | 'plugins';
+}> = ({ client, workspaceRoot, initialTab = 'skills' }) => {
+  const [tab, setTab] = useState<'skills' | 'mcp' | 'free_apis' | 'plugins'>(initialTab);
   const [skills, setSkills] = useState<any[]>([]);
   const [mcpServers, setMcpServers] = useState<any[]>([]);
   const [presets, setPresets] = useState<ConnectorPreset[]>([]);
@@ -71,6 +132,15 @@ export const ExtensionsView: React.FC<{
   const [freeApis, setFreeApis] = useState<FreePublicApiEntry[]>([]);
   const [testingUrl, setTestingUrl] = useState<string | null>(null);
   const [apiTestResult, setApiTestResult] = useState<FreeApiCallResult | null>(null);
+
+  const [customApiMethod, setCustomApiMethod] = useState<FreeApiTesterMethod>('GET');
+  const [customApiUrl, setCustomApiUrl] = useState('http://127.0.0.1:43111/healthz');
+  const [customApiHeaders, setCustomApiHeaders] = useState('{}');
+  const [customApiBody, setCustomApiBody] = useState('');
+  const [customApiBusy, setCustomApiBusy] = useState(false);
+  const [customApiError, setCustomApiError] = useState('');
+  const [customApiNeedsConfirm, setCustomApiNeedsConfirm] = useState(false);
+  const [customApiResult, setCustomApiResult] = useState<HttpRequestResult | null>(null);
 
   const [notice, setNotice] = useState('');
   const [needsRestart, setNeedsRestart] = useState(false);
@@ -201,6 +271,36 @@ export const ExtensionsView: React.FC<{
       setNotice(`API probe note (${entry.name}): ${err?.message || 'Probe failed'}`);
     } finally {
       setTestingUrl(null);
+    }
+  };
+
+  const handleSendCustomApi = async (confirmed = false) => {
+    setCustomApiError('');
+    setCustomApiNeedsConfirm(false);
+    const built = buildCustomHttpRequestPayload({
+      workspaceRoot,
+      method: customApiMethod,
+      url: customApiUrl,
+      headersJson: customApiHeaders,
+      bodyText: customApiBody,
+      confirmed,
+    });
+    if (!built.ok) {
+      setCustomApiError(built.error);
+      return;
+    }
+    setCustomApiBusy(true);
+    try {
+      const res = await client.sendHttpRequest(built.payload);
+      setCustomApiResult(res);
+    } catch (err: any) {
+      const msg = err?.message || 'HTTP request failed';
+      if (err?.requires_confirmation || /confirmed:\s*true|explicit confirmation/i.test(msg)) {
+        setCustomApiNeedsConfirm(true);
+      }
+      setCustomApiError(msg);
+    } finally {
+      setCustomApiBusy(false);
     }
   };
 
@@ -581,6 +681,155 @@ export const ExtensionsView: React.FC<{
 
         {tab === 'free_apis' && (
           <div style={{ display: 'grid', gap: 12 }}>
+            <div className="panel-card" data-testid="free-api-tester-card" style={{ display: 'grid', gap: 10 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                <div>
+                  <strong>HTTP API Tester</strong>
+                  <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>
+                    Test local or public REST endpoints with custom methods, JSON headers, and request bodies.
+                  </div>
+                </div>
+                <div className="tab-bar" role="group" aria-label="HTTP request method">
+                  {FREE_API_TESTER_METHODS.map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      className={`tab-btn ${customApiMethod === m ? 'active' : ''}`}
+                      data-testid={`free-api-method-${m}`}
+                      aria-pressed={customApiMethod === m}
+                      onClick={() => setCustomApiMethod(m)}
+                    >
+                      {m}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                <input
+                  className="studio-input"
+                  style={{ flex: '1 1 260px', fontFamily: 'var(--font-mono)' }}
+                  data-testid="free-api-url-input"
+                  aria-label="API Tester URL"
+                  value={customApiUrl}
+                  onChange={(e) => setCustomApiUrl(e.target.value)}
+                  placeholder="https://httpbin.org/anything or http://127.0.0.1:43111/healthz"
+                />
+                <button
+                  type="button"
+                  className="pill-btn primary"
+                  data-testid="free-api-send-btn"
+                  disabled={customApiBusy || !customApiUrl.trim()}
+                  onClick={() => void handleSendCustomApi(false)}
+                >
+                  <Send size={13} /> {customApiBusy ? 'Sending...' : `Send ${customApiMethod}`}
+                </button>
+              </div>
+
+              <div className="grid-2">
+                <div style={{ display: 'grid', gap: 4 }}>
+                  <label style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>Headers (JSON)</label>
+                  <textarea
+                    rows={3}
+                    className="studio-input"
+                    style={{ fontFamily: 'var(--font-mono)', fontSize: 12 }}
+                    data-testid="free-api-headers-input"
+                    value={customApiHeaders}
+                    onChange={(e) => setCustomApiHeaders(e.target.value)}
+                    placeholder='{"Content-Type": "application/json"}'
+                  />
+                </div>
+                <div style={{ display: 'grid', gap: 4 }}>
+                  <label style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                    Body (JSON or Text{customApiMethod === 'GET' ? ' — skipped for GET' : ''})
+                  </label>
+                  <textarea
+                    rows={3}
+                    className="studio-input"
+                    style={{ fontFamily: 'var(--font-mono)', fontSize: 12 }}
+                    data-testid="free-api-body-input"
+                    value={customApiBody}
+                    onChange={(e) => setCustomApiBody(e.target.value)}
+                    placeholder='{"hello": "world"}'
+                  />
+                </div>
+              </div>
+
+              {customApiError && (
+                <div
+                  role="alert"
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                    flexWrap: 'wrap',
+                    padding: '6px 10px',
+                    borderRadius: 8,
+                    background: 'var(--danger-soft)',
+                    color: 'var(--text)',
+                    fontSize: 12,
+                  }}
+                >
+                  <span>{customApiError}</span>
+                  {customApiNeedsConfirm && (
+                    <button
+                      type="button"
+                      className="pill-btn primary"
+                      style={{ minHeight: 24, fontSize: 11 }}
+                      data-testid="free-api-confirm-btn"
+                      onClick={() => void handleSendCustomApi(true)}
+                    >
+                      Confirm &amp; Send Remote HTTP
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {customApiResult && (
+                <div
+                  data-testid="free-api-response-card"
+                  style={{
+                    display: 'grid',
+                    gap: 6,
+                    padding: 10,
+                    borderRadius: 10,
+                    background: 'var(--chrome)',
+                    border: '1px solid var(--border)',
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <span className={`badge num-tabular ${customApiResult.ok ? 'ok' : 'danger'}`}>
+                        HTTP {customApiResult.status}
+                      </span>
+                      <span className="badge">{customApiResult.method}</span>
+                      <span className="badge num-tabular">{customApiResult.duration_ms} ms</span>
+                      <code style={{ fontSize: 11.5 }}>{customApiResult.url}</code>
+                    </div>
+                    <button type="button" className="pill-btn" style={{ minHeight: 24, fontSize: 11 }} onClick={() => setCustomApiResult(null)}>
+                      Clear
+                    </button>
+                  </div>
+                  {customApiResult.headers && Object.keys(customApiResult.headers).length > 0 && (
+                    <details style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                      <summary style={{ cursor: 'pointer' }}>
+                        Response Headers ({Object.keys(customApiResult.headers).length})
+                      </summary>
+                      <pre className="diff-view" style={{ maxHeight: 110, margin: '4px 0 0' }}>
+                        {JSON.stringify(customApiResult.headers, null, 2)}
+                      </pre>
+                    </details>
+                  )}
+                  <pre className="diff-view" style={{ maxHeight: 220, margin: 0 }}>
+                    {customApiResult.body_json !== null && customApiResult.body_json !== undefined
+                      ? JSON.stringify(customApiResult.body_json, null, 2)
+                      : customApiResult.body_text || '(empty body)'}
+                  </pre>
+                </div>
+              )}
+            </div>
+
             <div className="panel-card" style={{ display: 'grid', gap: 10 }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
                 <div>
@@ -665,6 +914,17 @@ export const ExtensionsView: React.FC<{
                       </div>
                     </div>
                     <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                      <button
+                        type="button"
+                        className="pill-btn"
+                        data-testid={`free-api-try-${idx}`}
+                        onClick={() => {
+                          setCustomApiUrl(entry.url);
+                          setCustomApiMethod('GET');
+                        }}
+                      >
+                        Load in Tester
+                      </button>
                       <button
                         type="button"
                         className="pill-btn"

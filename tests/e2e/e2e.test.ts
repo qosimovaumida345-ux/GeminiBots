@@ -1,5 +1,5 @@
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import http from 'node:http';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -581,10 +581,12 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
     try {
       const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1.5 });
       const page = await ctx.newPage();
-      await page.goto('http://127.0.0.1:4173', { waitUntil: 'networkidle' });
+      await page.goto('http://127.0.0.1:4173', { waitUntil: 'domcontentloaded', timeout: 45000 });
+      await page.waitForSelector('[data-testid="composer-input"]', { timeout: 45000 });
 
-      // Dismiss onboarding if shown
+      // Dismiss onboarding if shown (allow brief hydration for bootStudio onboarding check)
       const offlineBtn = page.getByRole('button', { name: /Continue|Offline|Skip/i });
+      await offlineBtn.waitFor({ state: 'visible', timeout: 4000 }).catch(() => {});
       if (await offlineBtn.isVisible().catch(() => false)) {
         await offlineBtn.click();
       }
@@ -596,7 +598,6 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
       expect(botEngine).toBe('svg-2d');
 
       // Verify composer ready, auth gate banner, custom dropdowns, persistent global workspace bar & composer model selector
-      await page.waitForSelector('[data-testid="composer-input"]');
       expect(await page.locator('select').count()).toBe(0);
       expect(await page.getByTestId('auth-required-banner').isVisible()).toBe(true);
       expect(await page.getByTestId('global-workspace-bar').isVisible()).toBe(true);
@@ -635,7 +636,8 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
       await page.waitForSelector('[data-testid="settings-saved-notice"]');
       await page.getByRole('checkbox').check();
 
-      await page.reload({ waitUntil: 'networkidle' });
+      await page.reload({ waitUntil: 'domcontentloaded', timeout: 45000 });
+      await page.waitForSelector('[data-testid="nav-settings-btn"]', { timeout: 45000 });
       const offlineBtn2 = page.getByRole('button', { name: /Continue|Offline|Skip/i });
       if (await offlineBtn2.isVisible().catch(() => false)) {
         await offlineBtn2.click();
@@ -671,7 +673,7 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
     } finally {
       await browser.close();
     }
-  }, 45000);
+  }, 60000);
 
   it('v0.6.0 Features: Free APIs (1,151), Voice Catalog, Skills CRUD, Connectors, Chat Archive/Delete, Bot Computer & Pet View', async () => {
     const freeApis = await api('/api/free-apis?q=weather&limit=15');
@@ -1852,12 +1854,12 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
           status: 200,
           contentType: 'application/json',
           body: JSON.stringify({
-            current_version: '0.9.0',
-            latest_version: '0.9.5',
+            current_version: '1.0.0',
+            latest_version: '1.0.5',
             has_update: true,
-            download_url: 'https://example.com/GeminiBots_0.9.5.exe',
-            release_url: 'https://example.com/releases/v0.9.5',
-            notes: 'Blue-only Computer Use & v0.9.0 Power Suite',
+            download_url: 'https://example.com/GeminiBots_1.0.5.exe',
+            release_url: 'https://example.com/releases/v1.0.5',
+            notes: 'Blue-only Computer Use & v1.0.0 Power Suite',
           }),
         });
       });
@@ -2305,7 +2307,7 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
 
       // 1. Auto-Updater banner renders on boot
       await page.waitForSelector('[data-testid="update-available-banner"]');
-      expect(await page.getByTestId('update-available-banner').innerText()).toContain('0.9.5');
+      expect(await page.getByTestId('update-available-banner').innerText()).toContain('1.0.5');
 
       // 2. Select seeded v0.9.0 conversation -> Deep Research XSS-Safe HTML Export
       await page.getByTestId(`conv-row-${v090ConvId}`).locator('button.nav-btn').click();
@@ -2420,18 +2422,12 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
       await page.waitForSelector('[data-testid="bg-run-notification"]', { timeout: 8000 });
       expect(await page.getByTestId('bg-run-notification').innerText()).toContain('Completed');
 
-      // 10. Time Machine Rewind & Fork on seeded conversation
+      // 10. Clean Chat Bubbles: Verify Rewind here & Fork clutter removed from user/assistant messages
       await page.getByTestId(`conv-row-${v090ConvId}`).locator('button.nav-btn').click();
-      await page.waitForSelector('[data-testid="rewind-msg-a_turn_1"]');
-      const [rewindResp] = await Promise.all([
-        page.waitForResponse((r) => r.url().includes('/rewind'), { timeout: 5000 }).catch(() => null),
-        page.getByTestId('rewind-msg-a_turn_1').click(),
-      ]);
-      expect(rewindResp, 'Expected POST /rewind request to fire').not.toBeNull();
-      expect(rewindResp?.ok()).toBe(true);
-      await page.waitForFunction(() => document.querySelectorAll('[data-testid="rewind-msg-a_turn_2"]').length === 0);
-      await page.getByTestId('fork-msg-a_turn_1').click();
-      await page.waitForSelector('[data-testid="conv-row-conv_forked_v090"]');
+      await page.waitForSelector('[data-testid="export-html-msg-a_turn_1"]');
+      expect(await page.locator('[data-testid^="rewind-msg-"]').count()).toBe(0);
+      expect(await page.locator('[data-testid^="fork-msg-"]').count()).toBe(0);
+      expect(await page.locator('.msg-turn-actions').count()).toBe(0);
 
       // 11. /learn Slash Command -> Memory Brain Settings CRUD + Updates Settings Card + Zero <select>
       await page.getByTestId('composer-input').fill('/learn Always write tests before finalizing');
@@ -2450,10 +2446,10 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
       await page.getByTestId('nav-settings-btn').click();
       await page.waitForSelector('[data-testid="settings-memory-brain-card"]');
       await page.waitForSelector('[data-testid="settings-updates-card"]');
-      expect(await page.getByTestId('settings-version-badge').innerText()).toBe('v0.9.0');
+      expect(await page.getByTestId('settings-version-badge').innerText()).toBe('v1.0.0');
       await page.getByTestId('settings-check-updates-btn').click();
       await page.waitForSelector('[data-testid="settings-install-update-btn"]');
-      expect(await page.getByTestId('settings-update-status').innerText()).toContain('0.9.5');
+      expect(await page.getByTestId('settings-update-status').innerText()).toContain('1.0.5');
       expect(await page.getByTestId('memory-list').innerText()).toContain('Always write tests');
 
       await page.getByTestId('memory-title-input').fill('Keep Imports Clean');
@@ -2467,6 +2463,123 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
         beforeDelCount - 1,
       );
       expect(await page.locator('select').count()).toBe(0);
+
+      // 12. Multi-Bot Ping UI: Verify no duplicate subagent prompt in ActivityVisualizer, deduped live lanes, and clamped long goals
+      await page.getByTestId(`conv-row-${v090ConvId}`).locator('button.nav-btn').click();
+      await page.waitForSelector('[data-testid="composer-input"]');
+      const longGoal =
+        'Research best practices for a single-file HTML todo list app: (1) modern glassmorphism CSS techniques that work well on dark canvases, (2) localStorage schema with try/catch error safety, (3) accessible keyboard interactions, and (4) crisp micro-interactions with zero frameworks.';
+      await page.route('**/api/runs', async (route) => {
+        if (route.request().method() !== 'POST') {
+          await route.continue();
+          return;
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            run_id: 'run_sub_ping_clean',
+            run: { id: 'run_sub_ping_clean', conversation_id: v090ConvId, status: 'running' },
+            user_message: { id: 'u_sub_ping_1', role: 'user', content: 'Ping @Researcher cleanly' },
+          }),
+        });
+      });
+      await page.route('**/api/runs/run_sub_ping_clean/events*', async (route) => {
+        const subEv1 = JSON.stringify({
+          run_id: 'run_sub_ping_clean',
+          seq: 1,
+          timestamp: new Date().toISOString(),
+          kind: 'subagent_started',
+          agent_id: 'Researcher',
+          tool_call_id: 'tc_sub_1',
+          summary: `Researcher started: ${longGoal}`,
+          artifact_id: null,
+          payload: {
+            task_id: 'sub_clean_1',
+            bot_id: 'bot_researcher',
+            bot_slug: 'researcher',
+            bot_name: 'Researcher',
+            caller_bot_id: 'bot_koordinator',
+            caller_bot_name: 'Planner',
+            delegated_goal: longGoal,
+            goal: longGoal,
+            joined_notice: 'Researcher joined this chat (pinged by Planner)',
+          },
+        });
+        const subEvDup = JSON.stringify({
+          run_id: 'run_sub_ping_clean',
+          seq: 2,
+          timestamp: new Date().toISOString(),
+          kind: 'subagent_started',
+          agent_id: 'Researcher',
+          tool_call_id: 'tc_sub_2',
+          summary: `Researcher started: ${longGoal}`,
+          artifact_id: null,
+          payload: {
+            task_id: 'sub_clean_2',
+            bot_id: 'bot_researcher',
+            bot_slug: 'researcher',
+            bot_name: 'Researcher',
+            caller_bot_id: 'bot_koordinator',
+            caller_bot_name: 'Planner',
+            delegated_goal: longGoal,
+            goal: longGoal,
+            joined_notice: 'Researcher joined this chat (pinged by Planner)',
+          },
+        });
+        const subDoneEv = JSON.stringify({
+          run_id: 'run_sub_ping_clean',
+          seq: 3,
+          timestamp: new Date().toISOString(),
+          kind: 'subagent_completed',
+          agent_id: 'Researcher',
+          tool_call_id: 'tc_sub_2',
+          summary: 'Researcher reported back to Planner',
+          artifact_id: null,
+          payload: {
+            task_id: 'sub_clean_2',
+            bot_id: 'bot_researcher',
+            bot_slug: 'researcher',
+            bot_name: 'Researcher',
+            caller_bot_id: 'bot_koordinator',
+            caller_bot_name: 'Planner',
+            delegated_goal: longGoal,
+            goal: longGoal,
+            joined_notice: 'Researcher joined this chat (pinged by Planner)',
+            evidence_count: 1,
+            report: 'Concise verified HTML todo patterns ready.',
+          },
+        });
+        const pauseEv = JSON.stringify({
+          run_id: 'run_sub_ping_clean',
+          seq: 4,
+          timestamp: new Date().toISOString(),
+          kind: 'approval_requested',
+          agent_id: 'Planner',
+          tool_call_id: 'tc_wait_sub',
+          summary: 'Waiting for confirmation',
+          artifact_id: null,
+          payload: { ...approvalPayload, id: 'appr_v090_1', run_id: 'run_sub_ping_clean' },
+        });
+        await route.fulfill({
+          status: 200,
+          contentType: 'text/event-stream',
+          body: `data: ${subEv1}\n\ndata: ${subEvDup}\n\ndata: ${subDoneEv}\n\ndata: ${pauseEv}\n\n`,
+        });
+      });
+
+      await page.getByTestId('composer-input').fill('Ping @Researcher cleanly');
+      await page.getByTestId('send-prompt-btn').click();
+      await page.waitForSelector('[data-testid="subagent-lanes-card"]');
+      expect(await page.locator('[data-testid="subagent-lanes-card"] .subagent-lane').count()).toBe(1);
+      const livePingText = await page.getByTestId('live-bot-ping-header').innerText();
+      expect(livePingText).toContain('@Researcher');
+      expect(livePingText).toContain('...');
+      await page.locator('[data-testid="subagent-lanes-card"] .goal-expand-btn').click();
+      expect(await page.getByTestId('live-bot-ping-header').innerText()).toContain('(4) crisp micro-interactions');
+      await page.locator('[data-testid="subagent-lanes-card"] .goal-expand-btn').click();
+      const stripText = await page.getByTestId('runtime-status-strip').innerText();
+      expect(stripText).not.toContain('modern glassmorphism CSS techniques');
 
       await ctx.close();
     } finally {
@@ -2584,4 +2697,1201 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
       try { fs.rmSync(tmpWs, { recursive: true, force: true }); } catch {}
     }
   }, 60000);
+
+  it('v1.0.0 Power Suite E2E: Browser Dock, Live Handover, Filmstrip, Queue, Multi-Slash, Visual Diff Undo, Workbench Tools, @Context & Real Runtime API Parity', async () => {
+    const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'gb-v1-e2e-'));
+    const sqlitePath = path.join(tmpWs, 'demo.sqlite');
+    let savedDbConnId = '';
+    let installedSkillPath = '';
+    let browser: Awaited<ReturnType<typeof chromium.launch>> | null = null;
+
+    const crc32 = (buf: Buffer): number => {
+      let crc = 0xffffffff;
+      for (let i = 0; i < buf.length; i += 1) {
+        crc ^= buf[i];
+        for (let b = 0; b < 8; b += 1) {
+          crc = (crc & 1) !== 0 ? (crc >>> 1) ^ 0xedb88320 : crc >>> 1;
+        }
+      }
+      return (crc ^ 0xffffffff) >>> 0;
+    };
+
+    const buildStoreZip = (entries: Array<{ name: string; content: Buffer }>): Buffer => {
+      const localParts: Buffer[] = [];
+      const centralParts: Buffer[] = [];
+      let offset = 0;
+      for (const entry of entries) {
+        const nameBuf = Buffer.from(entry.name.replace(/\\/g, '/'), 'utf8');
+        const crc = crc32(entry.content);
+        const lfh = Buffer.alloc(30 + nameBuf.length);
+        lfh.writeUInt32LE(0x04034b50, 0);
+        lfh.writeUInt16LE(20, 4);
+        lfh.writeUInt16LE(0x0800, 6);
+        lfh.writeUInt16LE(0, 8);
+        lfh.writeUInt16LE(0, 10);
+        lfh.writeUInt16LE(0, 12);
+        lfh.writeUInt32LE(crc, 14);
+        lfh.writeUInt32LE(entry.content.length, 18);
+        lfh.writeUInt32LE(entry.content.length, 22);
+        lfh.writeUInt16LE(nameBuf.length, 26);
+        lfh.writeUInt16LE(0, 28);
+        nameBuf.copy(lfh, 30);
+        localParts.push(lfh, entry.content);
+
+        const cdh = Buffer.alloc(46 + nameBuf.length);
+        cdh.writeUInt32LE(0x02014b50, 0);
+        cdh.writeUInt16LE(20, 4);
+        cdh.writeUInt16LE(20, 6);
+        cdh.writeUInt16LE(0x0800, 8);
+        cdh.writeUInt16LE(0, 10);
+        cdh.writeUInt16LE(0, 12);
+        cdh.writeUInt16LE(0, 14);
+        cdh.writeUInt32LE(crc, 16);
+        cdh.writeUInt32LE(entry.content.length, 20);
+        cdh.writeUInt32LE(entry.content.length, 24);
+        cdh.writeUInt16LE(nameBuf.length, 28);
+        cdh.writeUInt16LE(0, 30);
+        cdh.writeUInt16LE(0, 32);
+        cdh.writeUInt16LE(0, 34);
+        cdh.writeUInt16LE(0, 36);
+        cdh.writeUInt32LE(0, 38);
+        cdh.writeUInt32LE(offset, 42);
+        nameBuf.copy(cdh, 46);
+        centralParts.push(cdh);
+
+        offset += lfh.length + entry.content.length;
+      }
+      const centralDir = Buffer.concat(centralParts);
+      const eocd = Buffer.alloc(22);
+      eocd.writeUInt32LE(0x06054b50, 0);
+      eocd.writeUInt16LE(0, 4);
+      eocd.writeUInt16LE(0, 6);
+      eocd.writeUInt16LE(entries.length, 8);
+      eocd.writeUInt16LE(entries.length, 10);
+      eocd.writeUInt32LE(centralDir.length, 12);
+      eocd.writeUInt32LE(offset, 16);
+      eocd.writeUInt16LE(0, 20);
+      return Buffer.concat([...localParts, centralDir, eocd]);
+    };
+
+    const xmlEsc = (val: unknown): string =>
+      String(val ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+
+    const colName = (idx: number): string => {
+      let n = idx + 1;
+      let out = '';
+      while (n > 0) {
+        const rem = (n - 1) % 26;
+        out = String.fromCharCode(65 + rem) + out;
+        n = Math.floor((n - 1) / 26);
+      }
+      return out;
+    };
+
+    const buildMinimalXlsx = (
+      sheetName: string,
+      headers: string[],
+      rows: Array<Array<string | number>>,
+    ): Buffer => {
+      const allRows: Array<Array<string | number>> = [headers, ...rows];
+      const rowsXml = allRows
+        .map((r, rIdx) => {
+          const rowNum = rIdx + 1;
+          const cellsXml = r
+            .map((cell, cIdx) => {
+              const refCell = `${colName(cIdx)}${rowNum}`;
+              if (typeof cell === 'number' && Number.isFinite(cell)) {
+                return `<c r="${refCell}" t="n"><v>${cell}</v></c>`;
+              }
+              return `<c r="${refCell}" t="inlineStr"><is><t>${xmlEsc(cell)}</t></is></c>`;
+            })
+            .join('');
+          return `<row r="${rowNum}">${cellsXml}</row>`;
+        })
+        .join('');
+
+      return buildStoreZip([
+        {
+          name: '[Content_Types].xml',
+          content: Buffer.from(
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+              '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+              '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+              '<Default Extension="xml" ContentType="application/xml"/>' +
+              '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
+              '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>' +
+              '</Types>',
+            'utf8',
+          ),
+        },
+        {
+          name: '_rels/.rels',
+          content: Buffer.from(
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+              '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+              '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>' +
+              '</Relationships>',
+            'utf8',
+          ),
+        },
+        {
+          name: 'xl/workbook.xml',
+          content: Buffer.from(
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+              '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
+              `<sheets><sheet name="${xmlEsc(sheetName)}" sheetId="1" r:id="rId1"/></sheets>` +
+              '</workbook>',
+            'utf8',
+          ),
+        },
+        {
+          name: 'xl/_rels/workbook.xml.rels',
+          content: Buffer.from(
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+              '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+              '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>' +
+              '</Relationships>',
+            'utf8',
+          ),
+        },
+        {
+          name: 'xl/worksheets/sheet1.xml',
+          content: Buffer.from(
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+              '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+              `<sheetData>${rowsXml}</sheetData>` +
+              '</worksheet>',
+            'utf8',
+          ),
+        },
+      ]);
+    };
+
+    try {
+      // Seed real git repo & workspace fixtures
+      const gitInit = spawnSync('git', ['init'], { cwd: tmpWs, encoding: 'utf8' });
+      expect(gitInit.status).toBe(0);
+      spawnSync('git', ['config', 'user.email', 'e2e@example.com'], { cwd: tmpWs, encoding: 'utf8' });
+      spawnSync('git', ['config', 'user.name', 'E2E Runner'], { cwd: tmpWs, encoding: 'utf8' });
+
+      fs.mkdirSync(path.join(tmpWs, 'src'), { recursive: true });
+      fs.writeFileSync(
+        path.join(tmpWs, 'src', 'server.ts'),
+        [
+          "import express from 'express';",
+          'const app = express();',
+          "app.get('/api/users', (_req, res) => res.json([]));",
+          "app.post('/api/orders', (_req, res) => res.json({ ok: true }));",
+        ].join('\n') + '\n',
+      );
+      fs.writeFileSync(path.join(tmpWs, 'target.ts'), 'export const version = 1;\n');
+      fs.writeFileSync(path.join(tmpWs, 'target2.ts'), 'export const ui = 1;\n');
+      fs.writeFileSync(path.join(tmpWs, 'data.csv'), 'id,name,score\n1,Ada,98\n2,Linus,95\n');
+      fs.writeFileSync(
+        path.join(tmpWs, 'bundle.zip'),
+        buildStoreZip([
+          { name: 'hello.txt', content: Buffer.from('Hello ZIP E2E!', 'utf8') },
+          { name: 'nested/readme.md', content: Buffer.from('# Nested Doc\nAll good.', 'utf8') },
+        ]),
+      );
+      fs.writeFileSync(
+        path.join(tmpWs, 'slip.zip'),
+        buildStoreZip([{ name: '../../evil.txt', content: Buffer.from('zip slip', 'utf8') }]),
+      );
+      fs.writeFileSync(
+        path.join(tmpWs, 'metrics.xlsx'),
+        buildMinimalXlsx('Metrics', ['Name', 'Score'], [
+          ['Ada', 98],
+          ['Grace', 99],
+        ]),
+      );
+      fs.writeFileSync(sqlitePath, Buffer.alloc(0));
+
+      const wsRes = await api('/api/workspaces', {
+        method: 'POST',
+        body: JSON.stringify({ root_path: tmpWs }),
+      });
+      expect(wsRes.ok).toBe(true);
+
+      // ================================================================
+      // PHASE A: Unmocked Real Rust Runtime Endpoints Parity
+      // ================================================================
+
+      // 1. /api/browser/profiles
+      const profList1 = await api('/api/browser/profiles');
+      expect(profList1.ok).toBe(true);
+      const profIds = (profList1.json.profiles || []).map((p: any) => p.id);
+      expect(profIds).toContain('prof_work');
+      expect(profIds).toContain('prof_personal');
+
+      const createdProf = await api('/api/browser/profiles', {
+        method: 'POST',
+        body: JSON.stringify({ name: 'E2E API Custom', kind: 'custom' }),
+      });
+      expect(createdProf.ok).toBe(true);
+      const customProfId = createdProf.json.profile.id;
+      expect(createdProf.json.profile.name).toBe('E2E API Custom');
+
+      const delBuiltin = await api('/api/browser/profiles/prof_work', { method: 'DELETE' });
+      expect(delBuiltin.ok).toBe(false);
+      expect(delBuiltin.status).toBe(400);
+
+      const delCustom = await api(`/api/browser/profiles/${encodeURIComponent(customProfId)}`, {
+        method: 'DELETE',
+      });
+      expect(delCustom.ok).toBe(true);
+
+      // 2. /api/workspaces/rules (PUT & GET)
+      const rulesText = '# E2E Project Rules\n- Always run automated checks.\n';
+      const putRules = await api('/api/workspaces/rules', {
+        method: 'PUT',
+        body: JSON.stringify({ workspace_root: tmpWs, content: rulesText }),
+      });
+      expect(putRules.ok).toBe(true);
+      expect(putRules.json.path).toBe('.geminibots/rules.md');
+
+      const getRules = await api(`/api/workspaces/rules?workspace_root=${encodeURIComponent(tmpWs)}`);
+      expect(getRules.ok).toBe(true);
+      expect(getRules.json.exists).toBe(true);
+      expect(getRules.json.content).toContain('# E2E Project Rules');
+      expect(fs.readFileSync(path.join(tmpWs, '.geminibots', 'rules.md'), 'utf8')).toContain('# E2E Project Rules');
+
+      // 3. /api/vault/env + /reveal + /leak-scan + /pre-push-hook
+      const putEnv = await api('/api/vault/env', {
+        method: 'PUT',
+        body: JSON.stringify({
+          workspace_root: tmpWs,
+          file: '.env',
+          entries: [{ key: 'STRIPE_KEY', value: 'sk_test_e2e_secret_987654' }],
+          sync_example: true,
+          ensure_gitignore: true,
+          store_in_vault: false,
+        }),
+      });
+      expect(putEnv.ok).toBe(true);
+      expect(fs.readFileSync(path.join(tmpWs, '.env.example'), 'utf8')).toContain('STRIPE_KEY=');
+      expect(fs.readFileSync(path.join(tmpWs, '.gitignore'), 'utf8')).toContain('.env');
+
+      const getEnv = await api(`/api/vault/env?workspace_root=${encodeURIComponent(tmpWs)}`);
+      expect(getEnv.ok).toBe(true);
+      expect(JSON.stringify(getEnv.json)).not.toContain('sk_test_e2e_secret_987654');
+
+      const revealEnv = await api('/api/vault/env/reveal', {
+        method: 'POST',
+        body: JSON.stringify({ workspace_root: tmpWs, file: '.env', key: 'STRIPE_KEY' }),
+      });
+      expect(revealEnv.ok).toBe(true);
+      expect(revealEnv.json.value).toBe('sk_test_e2e_secret_987654');
+
+      const cleanLeak = await api('/api/vault/leak-scan', {
+        method: 'POST',
+        body: JSON.stringify({ workspace_root: tmpWs }),
+      });
+      expect(cleanLeak.ok).toBe(true);
+      expect(cleanLeak.json.report.ok).toBe(true);
+      expect(cleanLeak.json.report.gitignore_protected).toBe(true);
+
+      const trackedLeakFile = path.join(tmpWs, 'src', 'leak_check.ts');
+      fs.writeFileSync(trackedLeakFile, 'export const aws = "AKIA9988776655443322";\n');
+      spawnSync('git', ['add', 'src/leak_check.ts'], { cwd: tmpWs, encoding: 'utf8' });
+      const dirtyLeak = await api('/api/vault/leak-scan', {
+        method: 'POST',
+        body: JSON.stringify({ workspace_root: tmpWs }),
+      });
+      expect(dirtyLeak.ok).toBe(true);
+      expect(dirtyLeak.json.report.ok).toBe(false);
+      expect(dirtyLeak.json.report.findings.length).toBeGreaterThan(0);
+      spawnSync('git', ['reset', 'HEAD', 'src/leak_check.ts'], { cwd: tmpWs, encoding: 'utf8' });
+      fs.unlinkSync(trackedLeakFile);
+
+      const hookPath = path.join(tmpWs, '.git', 'hooks', 'pre-push');
+      const installHook = await api('/api/vault/pre-push-hook', {
+        method: 'POST',
+        body: JSON.stringify({ workspace_root: tmpWs, install: true }),
+      });
+      expect(installHook.ok).toBe(true);
+      expect(installHook.json.installed).toBe(true);
+      expect(fs.existsSync(hookPath)).toBe(true);
+
+      const uninstallHook = await api('/api/vault/pre-push-hook', {
+        method: 'POST',
+        body: JSON.stringify({ workspace_root: tmpWs, install: false }),
+      });
+      expect(uninstallHook.ok).toBe(true);
+      expect(uninstallHook.json.installed).toBe(false);
+      expect(fs.existsSync(hookPath)).toBe(false);
+
+      // 4. /api/ports + /api/ports/probe
+      const portsRes = await api('/api/ports');
+      expect(portsRes.ok).toBe(true);
+      expect(Array.isArray(portsRes.json.ports)).toBe(true);
+      const probeRuntime = await api('/api/ports/probe', {
+        method: 'POST',
+        body: JSON.stringify({ host: '127.0.0.1', port: runtimePort }),
+      });
+      expect(probeRuntime.ok).toBe(true);
+      expect(probeRuntime.json.open).toBe(true);
+
+      // 5. /api/db/connections, tables, rows, query on real temp .sqlite
+      const createDbConn = await api('/api/db/connections', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: 'E2E SQLite',
+          kind: 'sqlite',
+          url: sqlitePath,
+          workspace_root: tmpWs,
+        }),
+      });
+      expect(createDbConn.ok).toBe(true);
+      savedDbConnId = createDbConn.json.connection.id;
+
+      const listDbConns = await api(`/api/db/connections?workspace_root=${encodeURIComponent(tmpWs)}`);
+      expect(listDbConns.ok).toBe(true);
+      expect((listDbConns.json.connections || []).some((c: any) => c.id === savedDbConnId)).toBe(true);
+
+      const seedSql = [
+        'CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT, api_key TEXT);',
+        "INSERT INTO users (id, email, api_key) VALUES (1, 'ada@example.com', 'sk_live_alpha_token_99'), (2, 'grace@example.com', 'sk_live_beta_token_88');",
+      ].join(' ');
+      const mutBlocked = await api('/api/db/query', {
+        method: 'POST',
+        body: JSON.stringify({ connection_id: savedDbConnId, sql: seedSql, confirmed: false }),
+      });
+      expect(mutBlocked.ok).toBe(false);
+      expect(mutBlocked.status).toBe(403);
+      expect(mutBlocked.json.requires_confirmation).toBe(true);
+
+      const mutConfirmed = await api('/api/db/query', {
+        method: 'POST',
+        body: JSON.stringify({ connection_id: savedDbConnId, sql: seedSql, confirmed: true }),
+      });
+      expect(mutConfirmed.ok).toBe(true);
+
+      const dbTables = await api('/api/db/tables', {
+        method: 'POST',
+        body: JSON.stringify({ connection_id: savedDbConnId }),
+      });
+      expect(dbTables.ok).toBe(true);
+      const usersTable = (dbTables.json.tables || []).find((t: any) => t.name === 'users');
+      expect(usersTable).toBeDefined();
+
+      const dbRows = await api('/api/db/rows', {
+        method: 'POST',
+        body: JSON.stringify({ connection_id: savedDbConnId, table: 'users', limit: 20, offset: 0 }),
+      });
+      expect(dbRows.ok).toBe(true);
+      expect(dbRows.json.total_count).toBe(2);
+      expect(dbRows.json.rows[0].email).toBe('ada@example.com');
+
+      const dbSelect = await api('/api/db/query', {
+        method: 'POST',
+        body: JSON.stringify({
+          connection_id: savedDbConnId,
+          sql: 'SELECT id, email, api_key FROM users ORDER BY id ASC;',
+          confirmed: false,
+        }),
+      });
+      expect(dbSelect.ok).toBe(true);
+      expect(dbSelect.json.read_only).toBe(true);
+      expect(dbSelect.json.rows.length).toBe(2);
+
+      // 6. /api/http/endpoints & /api/http/request against local runtime /healthz + SSRF guard
+      const discoveredEp = await api(`/api/http/endpoints?workspace_root=${encodeURIComponent(tmpWs)}`);
+      expect(discoveredEp.ok).toBe(true);
+      const epPaths = (discoveredEp.json.endpoints || []).map((e: any) => `${e.method}:${e.path}`);
+      expect(epPaths).toContain('GET:/api/users');
+      expect(epPaths).toContain('POST:/api/orders');
+
+      const healthReq = await api('/api/http/request', {
+        method: 'POST',
+        body: JSON.stringify({
+          workspace_root: tmpWs,
+          method: 'GET',
+          url: `http://127.0.0.1:${runtimePort}/healthz`,
+        }),
+      });
+      expect(healthReq.ok).toBe(true);
+      expect(healthReq.json.status).toBe(200);
+      expect(healthReq.json.body_json?.ok).toBe(true);
+
+      const ssrfBlocked = await api('/api/http/request', {
+        method: 'POST',
+        body: JSON.stringify({
+          method: 'GET',
+          url: 'http://169.254.169.254/latest/meta-data/',
+        }),
+      });
+      expect(ssrfBlocked.ok).toBe(false);
+
+      // 7. /api/files/extract (CSV/ZIP/XLSX + multipart + zip-slip rejection) & /api/files/batch
+      const csvExtract = await api('/api/files/extract', {
+        method: 'POST',
+        body: JSON.stringify({ workspace_root: tmpWs, path: 'data.csv' }),
+      });
+      expect(csvExtract.ok).toBe(true);
+      expect(csvExtract.json.document.format).toBe('csv');
+      expect(csvExtract.json.document.text).toContain('Ada');
+
+      const zipExtract = await api('/api/files/extract', {
+        method: 'POST',
+        body: JSON.stringify({ workspace_root: tmpWs, path: 'bundle.zip' }),
+      });
+      expect(zipExtract.ok).toBe(true);
+      expect(zipExtract.json.document.format).toBe('zip');
+      expect(zipExtract.json.document.text).toContain('Hello ZIP E2E!');
+
+      const slipExtract = await api('/api/files/extract', {
+        method: 'POST',
+        body: JSON.stringify({
+          workspace_root: tmpWs,
+          path: 'slip.zip',
+          extract_zip_to: 'unz',
+        }),
+      });
+      expect(slipExtract.ok).toBe(false);
+      expect(fs.existsSync(path.join(tmpWs, 'evil.txt'))).toBe(false);
+
+      const fd = new FormData();
+      fd.append(
+        'file',
+        new Blob([fs.readFileSync(path.join(tmpWs, 'metrics.xlsx'))], {
+          type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        }),
+        'metrics.xlsx',
+      );
+      const multipartRes = await fetch(`http://127.0.0.1:${runtimePort}/api/files/extract`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${runtimeToken}` },
+        body: fd,
+      });
+      expect(multipartRes.ok).toBe(true);
+      const multipartJson = await multipartRes.json();
+      expect(multipartJson.document.format).toBe('xlsx');
+      expect(multipartJson.document.text).toContain('Grace');
+      expect(multipartJson.document.text).toContain('99');
+
+      const batchRes = await api('/api/files/batch', {
+        method: 'POST',
+        body: JSON.stringify({
+          workspace_root: tmpWs,
+          paths: ['data.csv', 'bundle.zip', 'metrics.xlsx'],
+        }),
+      });
+      expect(batchRes.ok).toBe(true);
+      expect(batchRes.json.results.length).toBe(3);
+      expect(batchRes.json.results.every((r: any) => r.ok === true)).toBe(true);
+
+      // 8. Real /api/runs/:id/diffs & /api/runs/:id/undo preserving chat messages cleanly
+      const apiDiffConv = await api('/api/conversations', {
+        method: 'POST',
+        body: JSON.stringify({
+          title: 'API Diff Parity Conv',
+          workspace_root: tmpWs,
+          bot_id: 'bot_default',
+        }),
+      });
+      expect(apiDiffConv.ok).toBe(true);
+      const apiDiffConvId = apiDiffConv.json.id;
+
+      const apiRunRes = await api('/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          conversation_id: apiDiffConvId,
+          workspace_root: tmpWs,
+          bot_id: 'bot_default',
+          provider_id: 'ollama',
+          model_id: 'local-model',
+          permission_profile: 'full_access',
+          execution_mode: 'execute',
+          user_prompt: 'Bump version to 2 safely',
+          async_mode: true,
+        }),
+      });
+      expect(apiRunRes.ok).toBe(true);
+      const apiRunId = apiRunRes.json.run_id;
+
+      const patchToolRes = await api(`/api/runs/${encodeURIComponent(apiRunId)}/tool`, {
+        method: 'POST',
+        body: JSON.stringify({
+          workspace_root: tmpWs,
+          execution_mode: 'execute',
+          permission_profile: 'full_access',
+          tool_name: 'apply_patch',
+          args: { path: 'target.ts', new_content: 'export const version = 2;\n' },
+        }),
+      });
+      expect(patchToolRes.ok).toBe(true);
+      await api(`/api/runs/${encodeURIComponent(apiRunId)}/cancel`, { method: 'POST', body: '{}' });
+      expect(fs.readFileSync(path.join(tmpWs, 'target.ts'), 'utf8')).toBe('export const version = 2;\n');
+
+      const diffsBefore = await api(`/api/runs/${encodeURIComponent(apiRunId)}/diffs`);
+      expect(diffsBefore.ok).toBe(true);
+      expect((diffsBefore.json.diffs || []).some((d: any) => d.path === 'target.ts' && !d.reverted)).toBe(true);
+
+      const msgsBeforeUndo = await api(`/api/conversations/${encodeURIComponent(apiDiffConvId)}/messages`);
+      expect(msgsBeforeUndo.ok).toBe(true);
+      expect(msgsBeforeUndo.json.messages.length).toBeGreaterThanOrEqual(1);
+
+      const undoApiRes = await api(`/api/runs/${encodeURIComponent(apiRunId)}/undo`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      expect(undoApiRes.ok).toBe(true);
+      expect(
+        (undoApiRes.json.reverted || []).some((r: any) => (typeof r === 'string' ? r : r.path) === 'target.ts'),
+      ).toBe(true);
+      expect(fs.readFileSync(path.join(tmpWs, 'target.ts'), 'utf8')).toBe('export const version = 1;\n');
+
+      const msgsAfterUndo = await api(`/api/conversations/${encodeURIComponent(apiDiffConvId)}/messages`);
+      expect(msgsAfterUndo.ok).toBe(true);
+      expect(msgsAfterUndo.json.messages.length).toBe(msgsBeforeUndo.json.messages.length);
+      expect(msgsAfterUndo.json.messages[0].content).toBe(msgsBeforeUndo.json.messages[0].content);
+
+      // Seed un-reverted UI diff conversation for Phase B VisualDiffPanel + undo-last-run-btn test
+      const uiDiffConv = await api('/api/conversations', {
+        method: 'POST',
+        body: JSON.stringify({
+          title: 'E2E UI Diff Undo',
+          workspace_root: tmpWs,
+          bot_id: 'bot_default',
+        }),
+      });
+      expect(uiDiffConv.ok).toBe(true);
+      const uiDiffConvId = uiDiffConv.json.id;
+
+      const uiDiffRun = await api('/api/runs', {
+        method: 'POST',
+        body: JSON.stringify({
+          conversation_id: uiDiffConvId,
+          workspace_root: tmpWs,
+          bot_id: 'bot_default',
+          provider_id: 'ollama',
+          model_id: 'local-model',
+          permission_profile: 'full_access',
+          execution_mode: 'execute',
+          user_prompt: 'Apply UI diff patch',
+          async_mode: true,
+        }),
+      });
+      expect(uiDiffRun.ok).toBe(true);
+      const uiDiffRunId = uiDiffRun.json.run_id;
+
+      const uiPatchTool = await api(`/api/runs/${encodeURIComponent(uiDiffRunId)}/tool`, {
+        method: 'POST',
+        body: JSON.stringify({
+          workspace_root: tmpWs,
+          execution_mode: 'execute',
+          permission_profile: 'full_access',
+          tool_name: 'apply_patch',
+          args: { path: 'target2.ts', new_content: 'export const ui = 2;\n' },
+        }),
+      });
+      expect(uiPatchTool.ok).toBe(true);
+      await api(`/api/runs/${encodeURIComponent(uiDiffRunId)}/cancel`, { method: 'POST', body: '{}' });
+      expect(fs.readFileSync(path.join(tmpWs, 'target2.ts'), 'utf8')).toBe('export const ui = 2;\n');
+
+      // Install a real skill so bare `@` keeps @Gemini + skill in top 20 ahead of @errors/@git/@port/@file
+      const skillInstallRes = await api('/api/skills/install', {
+        method: 'POST',
+        body: JSON.stringify({
+          scope: 'global',
+          name: 'e2e-power-skill',
+          description: 'Power suite skill priority check',
+          instructions: '# E2E Power Skill\nCheck top-20 priority in bare @.',
+        }),
+      });
+      installedSkillPath = skillInstallRes.json?.skill?.source_path || '';
+
+      // ================================================================
+      // PHASE B: Live Integrated React UI Flows
+      // ================================================================
+      const exe = findBrowserExe();
+      browser = await chromium.launch({ headless: true, executablePath: exe });
+      const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+      const page = await ctx.newPage();
+
+      const consoleErrors: string[] = [];
+      const pageErrors: string[] = [];
+      page.on('console', (msg) => {
+        if (msg.type() === 'error') {
+          consoleErrors.push(msg.text());
+        }
+      });
+      page.on('pageerror', (err) => {
+        pageErrors.push(String(err));
+      });
+
+      const tinyPng = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7+X1sAAAAASUVORK5CYII=',
+        'base64',
+      );
+      const capturedRunPayloads: any[] = [];
+      let capturedResumeBody: any = null;
+      let handoverResumed = false;
+      let liveSseVisit = 0;
+
+      await page.route('**/api/auth/google/status', (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            auth: {
+              configured: true,
+              builtin: true,
+              client_id_masked: 'e2e...apps',
+              has_client_secret: true,
+              signed_in: true,
+              user: {
+                sub: 'sub_e2e_v1',
+                email: 'e2e@example.com',
+                name: 'E2E User',
+                picture: null,
+                email_verified: true,
+              },
+              pending: false,
+              last_error: null,
+            },
+          }),
+        }),
+      );
+
+      await page.route('**/api/ci/runs/*/diagnose*', (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            diagnosis: {
+              run_id: 7001,
+              repo: { owner: 'example', repo: 'app', source: 'git_remote' },
+              status: 'completed',
+              conclusion: 'failure',
+              failed_jobs: [{ id: 11, name: 'test', conclusion: 'failure' }],
+              failed_steps: [{ job: 'test', number: 3, name: 'npm test', conclusion: 'failure' }],
+              error_lines: ['FAIL src/server.ts - Expected 200 received 401'],
+              workspace_hints: [{ path: 'src/server.ts', line: 3, message: 'Check auth route mock' }],
+              log_excerpt: 'AssertionError in src/server.ts:3',
+            },
+          }),
+        }),
+      );
+
+      await page.route('**/api/ci/runs*', (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            repo: {
+              owner: 'example',
+              repo: 'app',
+              remote_url: 'https://github.com/example/app.git',
+              source: 'git_remote',
+            },
+            workflows: [{ file: '.github/workflows/ci.yml', name: 'CI', jobs: ['test'] }],
+            auth_configured: true,
+            runs: [
+              {
+                id: 7001,
+                name: 'CI Build & Test',
+                display_title: 'CI Build & Test',
+                head_branch: 'main',
+                event: 'push',
+                status: 'completed',
+                conclusion: 'failure',
+                html_url: 'https://github.com/example/app/actions/runs/7001',
+                created_at: new Date().toISOString(),
+              },
+            ],
+          }),
+        }),
+      );
+
+      await page.route('**/api/artifacts/art_e2e_frame_*/raw*', (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: 'image/png',
+          body: tinyPng,
+        }),
+      );
+
+      await page.route('**/api/browser/handover/resume', async (route) => {
+        capturedResumeBody = route.request().postDataJSON();
+        handoverResumed = true;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ ok: true, resumed_run_ids: ['run_e2e_live_1'] }),
+        });
+      });
+
+      await page.route('**/api/runs/run_e2e_*/filmstrip*', (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ run_id: 'run_e2e_live_1', frames: [] }),
+        }),
+      );
+
+      await page.route('**/api/runs/run_e2e_*/diffs*', (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ diffs: [] }),
+        }),
+      );
+
+      await page.route('**/api/runs/run_e2e_queued_1/queue*', (route) => {
+        if (route.request().method() === 'DELETE') {
+          return route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({ ok: true, removed: true, run_id: 'run_e2e_queued_1' }),
+          });
+        }
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ queue: [] }),
+        });
+      });
+
+      await page.route('**/api/runs/run_e2e_live_1/events*', (route) => {
+        liveSseVisit += 1;
+        const nowIso = new Date().toISOString();
+        const mk = (seq: number, kind: string, summary: string, payload: any) =>
+          `data: ${JSON.stringify({ run_id: 'run_e2e_live_1', seq, kind, timestamp: nowIso, summary, payload })}\n\n`;
+        if (liveSseVisit === 1) {
+          const body =
+            'retry: 800\n\n' +
+            mk(1, 'run_started', 'Browser automation started', {}) +
+            mk(2, 'action_frame', 'click #checkout-btn', {
+              frame: {
+                artifact_id: 'art_e2e_frame_1',
+                label: 'click #checkout-btn',
+                mime_type: 'image/png',
+                size_bytes: tinyPng.length,
+                timestamp: nowIso,
+              },
+            }) +
+            mk(3, 'browser_handover_required', '2FA verification needed', {
+              run_id: 'run_e2e_live_1',
+              url: 'https://staging.example.com/login',
+              reason: '2FA verification required',
+              profile_id: 'prof_personal',
+              message: 'Finish login challenge and click Resume Bot.',
+            });
+          return route.fulfill({ status: 200, contentType: 'text/event-stream', body });
+        }
+        if (handoverResumed) {
+          const body =
+            'retry: 60000\n\n' +
+            mk(4, 'browser_handover_resumed', 'Handover resumed by user', {}) +
+            mk(5, 'token_delta', 'Streaming resumed output', { delta: 'Resumed after human verification.' }) +
+            mk(6, 'run_completed', 'Done', {
+              content: 'Resumed after human verification.',
+              message_id: 'a_live_1',
+            });
+          return route.fulfill({ status: 200, contentType: 'text/event-stream', body });
+        }
+        return route.fulfill({ status: 200, contentType: 'text/event-stream', body: 'retry: 400\n\n: waiting\n\n' });
+      });
+
+      await page.route('**/api/runs/run_e2e_ctx_1/events*', (route) => {
+        const nowIso = new Date().toISOString();
+        const mk = (seq: number, kind: string, summary: string, payload: any) =>
+          `data: ${JSON.stringify({ run_id: 'run_e2e_ctx_1', seq, kind, timestamp: nowIso, summary, payload })}\n\n`;
+        const body =
+          'retry: 60000\n\n' +
+          mk(1, 'run_started', 'Context diagnostics running', {}) +
+          mk(2, 'token_delta', 'Streaming context audit', { delta: 'Context diagnostics verified.' }) +
+          mk(3, 'run_completed', 'Done', {
+            content: 'Context diagnostics verified.',
+            message_id: 'a_ctx_1',
+          });
+        return route.fulfill({ status: 200, contentType: 'text/event-stream', body });
+      });
+
+      await page.route('**/api/runs/run_e2e_*', (route) => {
+        const pathname = new URL(route.request().url()).pathname;
+        if (pathname === '/api/runs/run_e2e_live_1') {
+          return route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              run: { id: 'run_e2e_live_1', status: handoverResumed ? 'completed' : 'running' },
+            }),
+          });
+        }
+        if (pathname === '/api/runs/run_e2e_ctx_1') {
+          return route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({ run: { id: 'run_e2e_ctx_1', status: 'completed' } }),
+          });
+        }
+        return route.fallback();
+      });
+
+      await page.route('**/api/runs', async (route) => {
+        const u = new URL(route.request().url());
+        if (u.pathname === '/api/runs' && route.request().method() === 'POST') {
+          const body = route.request().postDataJSON();
+          capturedRunPayloads.push(body);
+          const idx = capturedRunPayloads.length;
+          const convId = body.conversation_id || 'conv_default';
+          if (idx === 1) {
+            return route.fulfill({
+              status: 200,
+              contentType: 'application/json',
+              body: JSON.stringify({
+                run_id: 'run_e2e_live_1',
+                status: 'running',
+                queued: false,
+                conversation_id: convId,
+                user_message: { id: 'u_live_1', role: 'user', content: body.user_prompt },
+              }),
+            });
+          }
+          if (idx === 2) {
+            return route.fulfill({
+              status: 200,
+              contentType: 'application/json',
+              body: JSON.stringify({
+                run_id: 'run_e2e_queued_1',
+                status: 'queued',
+                queued: true,
+                queue_position: 1,
+                conversation_id: convId,
+                user_message: { id: 'u_queued_1', role: 'user', content: body.user_prompt },
+              }),
+            });
+          }
+          return route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              run_id: 'run_e2e_ctx_1',
+              status: 'running',
+              queued: false,
+              conversation_id: convId,
+              user_message: { id: 'u_ctx_1', role: 'user', content: body.user_prompt },
+            }),
+          });
+        }
+        return route.continue();
+      });
+
+      await page.goto('http://127.0.0.1:4173', { waitUntil: 'domcontentloaded', timeout: 45000 });
+      await page.waitForSelector('[data-testid="composer-input"]', { timeout: 45000 });
+
+      const skipOnboard = page.getByRole('button', { name: /Continue|Offline|Skip/i });
+      await skipOnboard.waitFor({ state: 'visible', timeout: 3000 }).catch(() => {});
+      if (await skipOnboard.isVisible().catch(() => false)) {
+        await skipOnboard.click();
+      }
+
+      // Attach tmpWs via real UI modal
+      await page.getByTestId('pick-workspace-btn').click();
+      await page.waitForSelector('[data-testid="project-folder-modal"]');
+      await page.getByTestId('project-folder-input').fill(tmpWs);
+      await page.getByTestId('confirm-project-folder-btn').click();
+      await page.waitForSelector('[data-testid="project-folder-modal"]', { state: 'detached' });
+
+      expect(await page.locator('select').count()).toBe(0);
+      expect(await page.locator('[data-testid="bot-desktop-panel"]').count()).toBe(0);
+
+      // 1. BrowserDockBar: toggle, profile pills, create/delete custom profile, Auto-Verify chip
+      await page.getByTestId('toggle-browser-dock-btn').click();
+      await page.waitForSelector('[data-testid="browser-dock-bar"]');
+      expect(await page.locator('select').count()).toBe(0);
+      expect(await page.locator('[data-testid="bot-desktop-panel"]').count()).toBe(0);
+
+      await page.getByTestId('browser-profile-prof_personal').click();
+      await page.getByTestId('browser-profile-prof_work').click();
+
+      await page.getByTestId('browser-add-profile-btn').click();
+      await page.getByTestId('browser-new-profile-name').fill('Dock QA');
+      await page.getByTestId('browser-create-profile-submit').click();
+      const uiProfileBtn = page
+        .getByTestId('browser-profile-switcher')
+        .locator('[data-testid^="browser-profile-"]', { hasText: /Dock QA/i });
+      await uiProfileBtn.waitFor({ state: 'visible', timeout: 5000 });
+      const uiProfTestId = await uiProfileBtn.getAttribute('data-testid');
+      const uiProfId = (uiProfTestId || '').replace(/^browser-profile-/, '');
+      expect(uiProfId.length).toBeGreaterThan(0);
+      await page.getByTestId(`browser-delete-profile-${uiProfId}`).click();
+      await uiProfileBtn.waitFor({ state: 'detached', timeout: 5000 });
+
+      await page.getByTestId('browser-auto-verify-toggle').click();
+      await page.waitForSelector('[data-testid="verify-mode-active-chip"]');
+      await page.getByTestId('browser-auto-verify-toggle').click();
+      await page.waitForSelector('[data-testid="verify-mode-active-chip"]', { state: 'detached' });
+      await page.getByTestId('toggle-browser-dock-btn').click();
+
+      // 2. Multi-slash prompt (/plan /goal /browser /verify) -> triggers live handover & action_frame
+      const composer = page.getByTestId('composer-input');
+      await composer.fill('/plan /goal /browser /verify Inspect staging flow');
+      await page.getByTestId('send-prompt-btn').click();
+
+      await page.waitForSelector('[data-testid="browser-handover-card"]', { timeout: 10000 });
+      expect(capturedRunPayloads[0]).toMatchObject({
+        execution_mode: 'plan_only',
+        goal_mode: false,
+        browser_mode: true,
+        auto_verify: true,
+        user_prompt: 'Inspect staging flow',
+      });
+
+      // 3. ActionFilmstripDrawer + Zoom Modal + Escape
+      await page.getByTestId('toggle-filmstrip-btn').click();
+      await page.waitForSelector('[data-testid="action-filmstrip-drawer"]');
+      await page.waitForSelector('[data-testid="filmstrip-frame-1"]');
+      const thumbLoaded = await page
+        .getByTestId('filmstrip-frame-1')
+        .locator('img')
+        .evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0);
+      expect(thumbLoaded).toBe(true);
+
+      await page.getByTestId('filmstrip-frame-1').click();
+      await page.waitForSelector('[data-testid="filmstrip-zoom-modal"]');
+      await page.keyboard.press('Escape');
+      await page.waitForSelector('[data-testid="filmstrip-zoom-modal"]', { state: 'detached' });
+      await page.getByTestId('filmstrip-close-btn').click();
+
+      // 4. Intra-chat Task Queue + Cancel while activeRunId is open on handover
+      await page.waitForSelector('[data-testid="queue-prompt-btn"]');
+      await composer.fill('/goal /boost /verify Follow-up queued task');
+      await page.getByTestId('queue-prompt-btn').click();
+      expect(capturedRunPayloads[1]).toMatchObject({
+        execution_mode: 'execute',
+        goal_mode: true,
+        boost_mode: true,
+        auto_verify: true,
+        queue_if_busy: true,
+        user_prompt: 'Follow-up queued task',
+      });
+      await page.waitForSelector('[data-testid="chat-queue-bar"]');
+      await page.waitForSelector('[data-testid="queued-run-run_e2e_queued_1"]');
+      await page.getByTestId('cancel-queued-run-run_e2e_queued_1').click();
+      await page.waitForSelector('[data-testid="chat-queue-bar"]', { state: 'detached' });
+
+      // 5. Resume Bot from Live Handover & verify SSE completion
+      await page.getByTestId('browser-handover-note-input').fill('MFA verified by QA');
+      await page.getByTestId('browser-handover-resume-btn').click();
+      await page.waitForSelector('[data-testid="browser-handover-card"]', { state: 'detached', timeout: 10000 });
+      expect(capturedResumeBody).toEqual({ run_id: 'run_e2e_live_1', note: 'MFA verified by QA' });
+      await page.getByText('Resumed after human verification.').waitFor({ state: 'visible', timeout: 10000 });
+      await page.getByTestId('toggle-browser-dock-btn').click();
+
+      // 6. @ autocomplete (bare `@` keeps @Gemini & skill in top 20 ahead of context tags) + @file + @errors @git @port @file chips
+      await composer.fill('@');
+      await page.waitForSelector('[data-testid="slash-command-menu"]');
+      const bareLabels = await page
+        .locator('[data-testid="slash-command-menu"] .slash-menu-item strong')
+        .allInnerTexts();
+      expect(bareLabels.length).toBeGreaterThan(2);
+      expect(bareLabels.length).toBeLessThanOrEqual(20);
+      const geminiIdx = bareLabels.indexOf('@Gemini');
+      const skillIdx = bareLabels.indexOf('@e2e-power-skill');
+      const errorsIdx = bareLabels.indexOf('@errors');
+      expect(geminiIdx).toBeGreaterThanOrEqual(0);
+      expect(skillIdx).toBeGreaterThanOrEqual(0);
+      expect(errorsIdx).toBeGreaterThan(geminiIdx);
+      expect(errorsIdx).toBeGreaterThan(skillIdx);
+      expect(bareLabels).toContain('@git');
+      expect(bareLabels).toContain('@port');
+      expect(bareLabels).toContain('@file');
+
+      await composer.fill('@file serv');
+      await page.waitForSelector('[data-testid="slash-command-menu"]');
+      const fileLabels = await page
+        .locator('[data-testid="slash-command-menu"] .slash-menu-item strong')
+        .allInnerTexts();
+      expect(fileLabels.some((lbl) => lbl.includes('src/server.ts'))).toBe(true);
+      await page.keyboard.press('Tab');
+      expect(await composer.inputValue()).toContain('@file src/server.ts');
+
+      await composer.fill('@Gemini @errors @git @port @file src/server.ts Inspect diagnostics');
+      await page.getByTestId('send-prompt-btn').click();
+      await page.getByText('Context diagnostics verified.').waitFor({ state: 'visible', timeout: 10000 });
+
+      const chipTexts = await page.locator('.mention-context-chip').allInnerTexts();
+      expect(chipTexts).toContain('@errors');
+      expect(chipTexts).toContain('@git');
+      expect(chipTexts).toContain('@port');
+      expect(chipTexts.some((t) => t.startsWith('@file'))).toBe(true);
+
+      // 7. Real Diff Conv + split-resizer-code + VisualDiffPanel + undo-last-run-btn preserving chat messages
+      await page.getByTestId(`conv-row-${uiDiffConvId}`).click();
+      await page.getByText('Apply UI diff patch').waitFor({ state: 'visible', timeout: 8000 });
+
+      if (!(await page.getByTestId('workspace-code-panel').isVisible().catch(() => false))) {
+        await page.getByTestId('toggle-code-panel-btn').click();
+      }
+      await page.waitForSelector('[data-testid="workspace-code-panel"]');
+      await page.waitForSelector('[data-testid="split-resizer-code"]');
+
+      const panelBoxBefore = await page.getByTestId('workspace-code-panel').boundingBox();
+      expect(panelBoxBefore).not.toBeNull();
+      const resizer = page.getByTestId('split-resizer-code');
+      await resizer.focus();
+      await page.keyboard.press('ArrowLeft');
+      await page.keyboard.press('ArrowLeft');
+      const panelBoxAfterKey = await page.getByTestId('workspace-code-panel').boundingBox();
+      expect(panelBoxAfterKey!.width).toBeGreaterThan(panelBoxBefore!.width);
+
+      const rBox = await resizer.boundingBox();
+      await page.mouse.move(rBox!.x + rBox!.width / 2, rBox!.y + rBox!.height / 2);
+      await page.mouse.down();
+      await page.waitForTimeout(50);
+      await page.mouse.move(rBox!.x + rBox!.width / 2 - 50, rBox!.y + rBox!.height / 2, { steps: 5 });
+      await page.mouse.up();
+      const panelBoxAfterDrag = await page.getByTestId('workspace-code-panel').boundingBox();
+      expect(panelBoxAfterDrag!.width).toBeGreaterThan(panelBoxAfterKey!.width);
+
+      await page.getByTestId('code-tab-diff').click();
+      await page.waitForSelector('[data-testid="visual-diff-panel"]');
+      await page.waitForSelector('[data-testid="visual-diff-file-target2.ts"]');
+      await page.getByTestId('diff-mode-split').click();
+      await page.getByTestId('diff-mode-unified').click();
+
+      await page.getByTestId('undo-last-run-btn').click();
+      await page.waitForFunction(
+        async () => {
+          const btn = document.querySelector('[data-testid="undo-last-run-btn"]') as HTMLButtonElement | null;
+          return !btn || btn.disabled;
+        },
+        null,
+        { timeout: 8000 },
+      );
+      expect(fs.readFileSync(path.join(tmpWs, 'target2.ts'), 'utf8')).toBe('export const ui = 1;\n');
+      expect(await page.getByText('Apply UI diff patch').isVisible()).toBe(true);
+      const uiMsgsAfter = await api(`/api/conversations/${encodeURIComponent(uiDiffConvId)}/messages`);
+      expect(uiMsgsAfter.ok).toBe(true);
+      expect(uiMsgsAfter.json.messages.some((m: any) => m.content === 'Apply UI diff patch')).toBe(true);
+
+      // 8. Workbench Tools drawer across all 6 tabs (Ports, CI, API, DB, .env Vault, Rules & Docs)
+      await page.getByTestId('code-tab-tools').click();
+      await page.waitForSelector('[data-testid="workbench-tools-drawer"]');
+
+      // Ports tab
+      await page.getByTestId('workbench-tab-ports').click();
+      await page.waitForSelector('[data-testid="workbench-pane-ports"]');
+      await page.getByTestId('ports-probe-input').fill(String(runtimePort));
+      await page.getByTestId('ports-probe-btn').click();
+      await page.waitForSelector('[data-testid="ports-probe-result"]');
+      expect(await page.getByTestId('ports-probe-result').innerText()).toMatch(/open/i);
+
+      // CI tab (mocked GitHub Actions runs/diagnose)
+      await page.getByTestId('workbench-tab-ci').click();
+      await page.waitForSelector('[data-testid="workbench-pane-ci"]');
+      await page.waitForSelector('[data-testid="ci-run-row-7001"]');
+      await page.getByTestId('ci-diagnose-7001').click();
+      await page.waitForSelector('[data-testid="ci-diagnosis-card"]');
+      expect(await page.getByTestId('ci-diagnosis-card').innerText()).toContain('src/server.ts');
+
+      // API tab (real endpoint discovery + request against runtime /healthz)
+      await page.getByTestId('workbench-tab-api').click();
+      await page.waitForSelector('[data-testid="workbench-pane-api"]');
+      await page.waitForSelector('[data-testid="api-endpoint-pill"]');
+      await page.getByTestId('api-url-input').fill(`http://127.0.0.1:${runtimePort}/healthz`);
+      await page.getByTestId('api-send-btn').click();
+      await page.waitForSelector('[data-testid="api-response-viewer"]');
+      expect(await page.getByTestId('api-response-viewer').innerText()).toContain('200');
+
+      // DB tab (real SQLite table explorer, masked sensitive row, SQL runner)
+      await page.getByTestId('workbench-tab-db').click();
+      await page.waitForSelector('[data-testid="workbench-pane-db"]');
+      expect(await page.locator('select').count()).toBe(0);
+      await page
+        .getByTestId('workbench-pane-db')
+        .getByRole('button', { name: /^E2E SQLite/i })
+        .first()
+        .click();
+      await page.waitForSelector('[data-testid="db-table-item-users"]');
+      await page.getByTestId('db-table-item-users').click();
+      await page.waitForSelector('[data-testid="db-row-viewer"]');
+      const rowText = await page.getByTestId('db-row-viewer').innerText();
+      expect(rowText).toContain('ada@example.com');
+      expect(rowText).not.toContain('sk_live_alpha_token_99');
+
+      await page.getByTestId('db-sql-input').fill('SELECT id, email, api_key FROM users ORDER BY id ASC;');
+      await page.getByTestId('db-sql-run-btn').click();
+      await page.waitForSelector('[data-testid="db-sql-result"]');
+      const sqlResultText = await page.getByTestId('db-sql-result').innerText();
+      expect(sqlResultText).toContain('Read-Only');
+      expect(sqlResultText).toContain('2 row(s)');
+
+      // .env Vault tab (real reveal + leak scan + pre-push hook toggle)
+      await page.getByTestId('workbench-tab-vault').click();
+      await page.waitForSelector('[data-testid="workbench-pane-vault"]');
+      await page.waitForSelector('[data-testid="vault-env-table"]');
+      await page.getByTestId('vault-reveal-STRIPE_KEY').click();
+      await page.getByTestId('vault-env-table').getByText('sk_test_e2e_secret_987654').waitFor({ state: 'visible' });
+      await page.getByTestId('vault-leak-scan-btn').click();
+      await page.waitForSelector('[data-testid="vault-leak-report"]');
+      await page.getByTestId('vault-prepush-hook-btn').click();
+      await page.getByText(/Hook ready:/i).waitFor({ state: 'visible', timeout: 5000 });
+      await page.getByTestId('vault-prepush-hook-btn').click();
+      await page.getByText(/Hook ready:/i).waitFor({ state: 'detached', timeout: 5000 });
+
+      // Rules & Docs tab (real .geminibots/rules.md editor + CSV extraction)
+      await page.getByTestId('workbench-tab-rules_docs').click();
+      await page.waitForSelector('[data-testid="workbench-pane-rules-docs"]');
+      const rulesEditor = page.getByTestId('workspace-rules-editor');
+      expect(await rulesEditor.inputValue()).toContain('# E2E Project Rules');
+      await rulesEditor.fill('# E2E Project Rules\n- Updated from Workbench UI.\n');
+      await page.getByTestId('workspace-rules-save-btn').click();
+      await page.getByTestId('workbench-pane-rules-docs').getByText(/Saved/i).waitFor({ state: 'visible', timeout: 5000 });
+      expect(fs.readFileSync(path.join(tmpWs, '.geminibots', 'rules.md'), 'utf8')).toContain('Updated from Workbench UI');
+
+      await page.getByTestId('docs-file-input').setInputFiles(path.join(tmpWs, 'data.csv'));
+      await page.waitForSelector('[data-testid="docs-results-list"]');
+      expect(await page.getByTestId('docs-results-list').innerText()).toContain('data.csv');
+      expect(await page.locator('select').count()).toBe(0);
+
+      // 9. SecondaryViews.tsx Free APIs custom HTTP method selector (GET/POST/PUT/DELETE/PATCH)
+      await page.getByRole('button', { name: /Skills & MCP/i }).click();
+      await page.getByTestId('ext-tab-free-apis').click();
+      await page.waitForSelector('[data-testid="free-api-tester-card"]');
+      expect(await page.locator('select').count()).toBe(0);
+
+      for (const method of ['POST', 'PUT', 'DELETE', 'PATCH', 'GET'] as const) {
+        const mBtn = page.getByTestId(`free-api-method-${method}`);
+        await mBtn.click();
+        expect(await mBtn.getAttribute('aria-pressed')).toBe('true');
+      }
+
+      await page.getByTestId('free-api-url-input').fill(`http://127.0.0.1:${runtimePort}/healthz`);
+      await page.getByTestId('free-api-send-btn').click();
+      await page.waitForSelector('[data-testid="free-api-response-card"]');
+      const freeRespText = await page.getByTestId('free-api-response-card').innerText();
+      expect(freeRespText).toContain('200');
+      expect(freeRespText).toContain('"ok": true');
+
+      expect(consoleErrors).toEqual([]);
+      expect(pageErrors).toEqual([]);
+
+      await ctx.close();
+    } finally {
+      if (browser) {
+        await browser.close().catch(() => {});
+      }
+      if (savedDbConnId) {
+        await api(`/api/db/connections/${encodeURIComponent(savedDbConnId)}`, { method: 'DELETE' }).catch(() => {});
+      }
+      if (installedSkillPath) {
+        await api('/api/skills/delete', {
+          method: 'POST',
+          body: JSON.stringify({ source_path: installedSkillPath }),
+        }).catch(() => {});
+      }
+      try {
+        fs.rmSync(tmpWs, { recursive: true, force: true });
+      } catch {}
+    }
+  }, 120000);
 });

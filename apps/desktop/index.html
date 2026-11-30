@@ -6,14 +6,6 @@
     <title>Gemini Bots</title>
     <link rel="icon" type="image/png" href="/brand/gemini-bots-logo.png" />
   </head>
-  <script>
-    const winMode = new URLSearchParams(window.location.search).get('window');
-    if (winMode === 'pet') {
-      document.documentElement.classList.add('pet-window-mode');
-    } else if (winMode === 'computer-overlay') {
-      document.documentElement.classList.add('overlay-window-mode');
-    }
-  </script>
   <body>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
