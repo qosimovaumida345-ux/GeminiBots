@@ -96,6 +96,10 @@ pub struct CodingBadge {
     pub external_benchmark_note: Option<String>,
 }
 
+fn default_bot_version() -> i64 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BotProfile {
     pub id: String,
@@ -107,6 +111,7 @@ pub struct BotProfile {
     pub preferred_provider_id: Option<String>,
     pub preferred_model_id: Option<String>,
     pub enabled_skills: Vec<String>,
+    #[serde(default = "default_bot_version", skip_serializing)]
     pub version: i64,
     pub last_run_at: Option<String>,
     pub last_run_status: Option<String>,
@@ -119,6 +124,20 @@ pub struct FolderTreeNode {
     pub relative_path: String,
     pub size_bytes: Option<u64>,
     pub children: Vec<FolderTreeNode>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BrowserProfileSummary {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_directory: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_email: Option<String>,
+    #[serde(default)]
+    pub is_detected: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -138,6 +157,12 @@ pub struct ApprovalRequestPayload {
     pub approval_hash: String,
     pub stale: bool,
     pub status: String, // "pending" | "approved" | "rejected" | "stale"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_profile: Option<BrowserProfileSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

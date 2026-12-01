@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.0.3] - 2026-12-01
+### Fast Computer Use, Clean Update Sidecar Shutdown, Chrome Profile Permissions & Service Connectors
+- **Faster Computer Use & 1.2x Smooth Cursor (`engine.rs`, `computer_use.rs`, `browser.rs`, `ComputerOverlay.tsx`, `server.rs`)**: Added `skip_screenshot` / `skip_vision` bypasses when UIA/DOM verifies results, 12s Vision timeouts, DPI/scrollbar viewport fixes, `/api/computer/overlay-state` + `/api/computer/stream`, and a 1.2x smooth Codex-style desktop cursor overlay.
+- **Zero-Hang Restart & Update Shutdown (`apps/desktop/src-tauri/src/lib.rs`, `main.rs`, `server.rs`, `extensions.rs`, `runtime.ts`)**: Added `GEMINI_BOTS_PARENT_PID` watchdog, `POST /api/system/shutdown`, graceful Axum/SSE teardown, `McpManager::disconnect_all()`, `PreviewManager::stop_all()`, and `PRAGMA wal_checkpoint(TRUNCATE);` before Tauri installs updates.
+- **Animated Pet Companion & Versionless Bot Saves (`PetCompanion.tsx`, `GeminiBot3D.tsx`, `BotStudioView.tsx`, `studio.css`)**: Upgraded the `260x264` Pet dock with a crisp `104px` 8-mood character and removed `"V"` bot version badges so edits save cleanly in-place.
+- **Chrome Profile Discovery & Per-Bot Permissions (`browser_cdp.rs`, `approvals.rs`, `ApprovalCard.tsx`, `BrowserDockBar.tsx`, `SettingsView.tsx`)**: Added local Chrome/Edge/Brave profile discovery, Chrome 136+ Safe Copy cloning, and per-bot `allow` / `ask` / `deny` gates with 4-choice approvals (`Allow Once`, `Always Allow`, `Deny Once`, `Deny Always`).
+- **DPAPI Service Connectors (`connectors.rs`, `SecondaryViews.tsx`, `WorkbenchToolsDrawer.tsx`, `extensions.rs`)**: Added GitHub (Device Flow/PAT, leak-scanned commit, `GIT_ASKPASS` push, PR), Render, Vercel, Supabase, Neon, Cloudflare, Linear, Slack, and Discord integrations plus `mcp_servers.secret_id` support.
+
 ## [1.0.2] - 2026-12-01
 ### High-Speed (>40 tok/s) Frontier Coding Models & Reasoning Level Selector
 - **Upgraded Gemini 4 Model Routing (`services/cloud/src/app.ts`, `services/runtime/src/providers.rs`)**: Replaced timed-out / sub-40 tok/s upstreams (`kimi-k3.1-pro`, `mistral-large-4-1t`, `nemotron-3-ultra` default) with live-benchmarked >40 tok/s coding models: `stepfun-ai/step-5-preview` (Kripton), `nvidia/nemotron-3-ultra-550b-a55b` (Carbon), `minimaxai/minimax-m3.1-flash` (Neon), `poolside/laguna-xs-2.1` (Argon), and `z-ai/glm-5.3-flash` (Hydrogen with Vision).

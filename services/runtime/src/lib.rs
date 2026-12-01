@@ -4,6 +4,7 @@ pub mod browser;
 pub mod browser_cdp;
 pub mod ci_diagnostics;
 pub mod computer_use;
+pub mod connectors;
 pub mod context;
 pub mod db;
 pub mod db_explorer;

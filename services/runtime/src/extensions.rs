@@ -93,6 +93,42 @@ pub fn list_connector_presets() -> Vec<ConnectorPreset> {
             args: vec!["-y".into(), "@upstash/context7-mcp".into()],
             category: "Docs".into(),
         },
+        ConnectorPreset {
+            id: "github-mcp".into(),
+            name: "GitHub MCP".into(),
+            description: "Official GitHub remote MCP server for repositories, pull requests, issues, and CI runs.".into(),
+            transport: "streamable_http".into(),
+            command_or_url: "https://api.githubcopilot.com/mcp/".into(),
+            args: vec![],
+            category: "Developer & Git".into(),
+        },
+        ConnectorPreset {
+            id: "supabase-mcp".into(),
+            name: "Supabase MCP".into(),
+            description: "Managed Postgres schema, migrations, Edge Functions, and project management via Supabase MCP.".into(),
+            transport: "streamable_http".into(),
+            command_or_url: "https://mcp.supabase.com/mcp".into(),
+            args: vec![],
+            category: "Database & Backend".into(),
+        },
+        ConnectorPreset {
+            id: "cloudflare-mcp".into(),
+            name: "Cloudflare MCP".into(),
+            description: "Cloudflare Workers, Pages, DNS, and documentation MCP server.".into(),
+            transport: "streamable_http".into(),
+            command_or_url: "https://docs.mcp.cloudflare.com/mcp".into(),
+            args: vec![],
+            category: "Cloud & Edge".into(),
+        },
+        ConnectorPreset {
+            id: "linear-mcp".into(),
+            name: "Linear MCP".into(),
+            description: "Linear issues, cycles, projects, and roadmap workflows over Streamable HTTP MCP.".into(),
+            transport: "streamable_http".into(),
+            command_or_url: "https://mcp.linear.app/mcp".into(),
+            args: vec![],
+            category: "Project Management".into(),
+        },
     ]
 }
 
@@ -414,6 +450,7 @@ pub struct McpServerRecord {
     pub command_or_url: String,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
+    pub secret_id: Option<String>,
     pub enabled: bool,
     pub last_status: Option<String>,
 }
@@ -483,9 +520,9 @@ pub fn parse_env_allowlist_json(raw: &str) -> BTreeMap<String, String> {
 pub fn load_mcp_records(db: &Database, only_enabled: bool) -> Result<Vec<McpServerRecord>> {
     let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
     let sql = if only_enabled {
-        "SELECT id, name, transport, command_or_url, args_json, env_allowlist_json, enabled, last_status FROM mcp_servers WHERE enabled != 0 ORDER BY rowid ASC"
+        "SELECT id, name, transport, command_or_url, args_json, env_allowlist_json, secret_id, enabled, last_status FROM mcp_servers WHERE enabled != 0 ORDER BY rowid ASC"
     } else {
-        "SELECT id, name, transport, command_or_url, args_json, env_allowlist_json, enabled, last_status FROM mcp_servers ORDER BY rowid ASC"
+        "SELECT id, name, transport, command_or_url, args_json, env_allowlist_json, secret_id, enabled, last_status FROM mcp_servers ORDER BY rowid ASC"
     };
     let mut stmt = conn.prepare(sql)?;
     let rows = stmt.query_map([], |r| {
@@ -498,11 +535,57 @@ pub fn load_mcp_records(db: &Database, only_enabled: bool) -> Result<Vec<McpServ
             command_or_url: r.get(3)?,
             args: serde_json::from_str(&args_str).unwrap_or_default(),
             env: parse_env_allowlist_json(&env_str),
-            enabled: r.get::<_, i64>(6)? != 0,
-            last_status: r.get(7)?,
+            secret_id: r.get(6)?,
+            enabled: r.get::<_, i64>(7)? != 0,
+            last_status: r.get(8)?,
         })
     })?;
     Ok(rows.filter_map(|x| x.ok()).collect())
+}
+
+pub fn resolve_mcp_bearer_secret(db: Option<&Database>, record: &McpServerRecord) -> Option<String> {
+    if let (Some(database), Some(sid)) = (
+        db,
+        record
+            .secret_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        if let Ok(conn) = database.conn.lock() {
+            let enc_opt: Option<String> = conn
+                .query_row(
+                    "SELECT encrypted_value FROM vault_secrets WHERE id = ?1 LIMIT 1",
+                    params![sid],
+                    |r| r.get(0),
+                )
+                .ok()
+                .or_else(|| {
+                    conn.query_row(
+                        "SELECT encrypted_value FROM vault_secrets WHERE key_name = ?1 ORDER BY updated_at DESC LIMIT 1",
+                        params![sid],
+                        |r| r.get(0),
+                    )
+                    .ok()
+                })
+                .or_else(|| {
+                    conn.query_row(
+                        "SELECT encrypted_value FROM secrets WHERE id = ?1 LIMIT 1",
+                        params![sid],
+                        |r| r.get(0),
+                    )
+                    .ok()
+                });
+            if let Some(enc) = enc_opt {
+                if let Ok(plain) = crate::security::DpapiSecretStore::unprotect(&enc) {
+                    if !plain.trim().is_empty() {
+                        return Some(plain);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 pub fn find_mcp_record(db: &Database, name_or_id: &str) -> Result<Option<McpServerRecord>> {
@@ -1160,13 +1243,7 @@ impl PersistentStdioSession {
             }
         }
 
-        let signature = serde_json::to_string(&(
-            &record.transport,
-            &record.command_or_url,
-            &record.args,
-            &record.env,
-        ))
-        .unwrap_or_default();
+        let signature = McpManager::record_signature(record);
 
         Ok(Self {
             signature,
@@ -1226,7 +1303,8 @@ impl McpManager {
     }
 
     fn record_signature(r: &McpServerRecord) -> String {
-        serde_json::to_string(&(&r.transport, &r.command_or_url, &r.args, &r.env)).unwrap_or_default()
+        serde_json::to_string(&(&r.transport, &r.command_or_url, &r.args, &r.env, &r.secret_id))
+            .unwrap_or_default()
     }
 
     fn persist_status_db(db: &Database, server_id: &str, status: &str) {
@@ -1276,6 +1354,17 @@ impl McpManager {
                     existing.updated_at = Utc::now().to_rfc3339();
                 }
             }
+        }
+    }
+
+    pub async fn disconnect_all(&self) {
+        let sessions = {
+            let mut map = self.stdio_sessions.lock().await;
+            map.drain().collect::<Vec<_>>()
+        };
+        for (_id, sess) in sessions {
+            let mut inner = sess.inner.lock().await;
+            let _ = inner.child.start_kill();
         }
     }
 
@@ -1366,7 +1455,15 @@ impl McpManager {
                 }
             }
         } else {
-            match McpClient::streamable_http_list_and_call(&record.command_or_url, None, None, timeout_ms).await {
+            let bearer = resolve_mcp_bearer_secret(db, record);
+            match McpClient::streamable_http_list_and_call(
+                &record.command_or_url,
+                bearer.as_deref(),
+                None,
+                timeout_ms,
+            )
+            .await
+            {
                 Ok((tools, _)) => {
                     let status = format!("Connected ({} tools)", tools.len());
                     let snap = McpServerSnapshot {
@@ -1480,9 +1577,10 @@ impl McpManager {
                 }
             }
         } else {
+            let bearer = resolve_mcp_bearer_secret(db, record);
             let (_tools, res) = McpClient::streamable_http_list_and_call(
                 &record.command_or_url,
-                None,
+                bearer.as_deref(),
                 Some((tool_name, arguments)),
                 timeout_ms,
             )
@@ -1705,5 +1803,99 @@ mod tests {
         let env_from_obj = parse_env_allowlist_json(r#"{"FOO":"bar","NUM":42}"#);
         assert_eq!(env_from_obj.get("FOO").map(String::as_str), Some("bar"));
         assert_eq!(env_from_obj.get("NUM").map(String::as_str), Some("42"));
+    }
+
+    #[tokio::test]
+    async fn curated_presets_and_http_mcp_bearer_secret_from_vault_work() {
+        use axum::{http::HeaderMap, http::StatusCode, routing::post, Json, Router};
+
+        let presets = list_connector_presets();
+        for pid in ["github-mcp", "supabase-mcp", "cloudflare-mcp", "linear-mcp"] {
+            assert!(
+                presets.iter().any(|p| p.id == pid && p.transport == "streamable_http"),
+                "Missing curated preset {pid}"
+            );
+        }
+
+        let dir = tempdir().unwrap();
+        let db = Database::open_with_migrations(&dir.path().join("studio.db")).unwrap();
+        let secret_meta = crate::vault::upsert_vault_secret(
+            &db,
+            "",
+            "MCP_BEARER_TEST",
+            "secret_mcp_tok_987654",
+            Some("Test MCP bearer"),
+        )
+        .unwrap();
+
+        let expected_auth = "Bearer secret_mcp_tok_987654";
+        let app = Router::new().route(
+            "/mcp",
+            post(move |headers: HeaderMap, Json(body): Json<Value>| async move {
+                let auth = headers
+                    .get(axum::http::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if auth != expected_auth {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({ "error": "missing or invalid bearer" })),
+                    );
+                }
+                let id = body.get("id").cloned().unwrap_or(json!(1));
+                let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let result = match method {
+                    "initialize" => json!({
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "MockHttpMcp", "version": "1.0" }
+                    }),
+                    "tools/list" => json!({
+                        "tools": [{ "name": "ping_auth", "description": "Check bearer", "inputSchema": { "type": "object" } }]
+                    }),
+                    "tools/call" => json!({
+                        "content": [{ "type": "text", "text": "authorized-ok" }]
+                    }),
+                    _ => json!({}),
+                };
+                (
+                    StatusCode::OK,
+                    Json(json!({ "jsonrpc": "2.0", "id": id, "result": result })),
+                )
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO mcp_servers(id, name, transport, command_or_url, args_json, env_allowlist_json, secret_id, enabled, updated_at)
+                 VALUES ('mcp_auth_1', 'AuthHttp', 'streamable_http', ?1, '[]', '{}', ?2, 1, ?3)",
+                params![format!("http://{addr}/mcp"), secret_meta.id, now],
+            )
+            .unwrap();
+        }
+
+        let rec = find_mcp_record(&db, "mcp_auth_1").unwrap().unwrap();
+        assert_eq!(rec.secret_id.as_deref(), Some(secret_meta.id.as_str()));
+
+        let mgr = McpManager::new();
+        let snap = mgr.ensure_connected(Some(&db), &rec, 5000).await.unwrap();
+        assert!(snap.connected);
+        assert_eq!(snap.tools_count, 1);
+        assert_eq!(snap.tools[0].name, "ping_auth");
+
+        let call_res = mgr
+            .call_tool(Some(&db), &rec, "ping_auth", json!({}), 5000)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(call_res["content"][0]["text"], "authorized-ok");
     }
 }

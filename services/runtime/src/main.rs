@@ -72,11 +72,94 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    let shutdown_notify = state.runs.shutdown_notify.clone();
+    spawn_parent_pid_watchdog(shutdown_notify.clone());
+
     spawn_background_scheduler(state.clone());
-    let app = build_router(state);
+    let app = build_router(state.clone());
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     tracing::info!("Gemini Bots Runtime listening on http://{addr}");
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
+    let sig_notify = shutdown_notify.clone();
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = sig_notify.notified() => {
+                    tracing::info!("Runtime graceful shutdown signaled via API or parent watchdog");
+                }
+                _ = tokio::signal::ctrl_c() => {
+                    tracing::info!("Runtime Ctrl+C received; initiating graceful shutdown");
+                    sig_notify.notify_waiters();
+                }
+            }
+        })
+        .await?;
+
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(800),
+        state.runs.desktop.close_session(),
+    )
+    .await;
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(800),
+        state.runs.browser_cdp.close_session(),
+    )
+    .await;
+    state.runs.mcp.disconnect_all().await;
+    {
+        let mut p = state.preview.lock().await;
+        p.stop_all();
+    }
+    if let Ok(conn) = state.db.conn.lock() {
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
     Ok(())
+}
+
+fn spawn_parent_pid_watchdog(shutdown_notify: Arc<tokio::sync::Notify>) {
+    let Ok(ppid_str) = std::env::var("GEMINI_BOTS_PARENT_PID") else {
+        return;
+    };
+    let Ok(ppid) = ppid_str.trim().parse::<u32>() else {
+        return;
+    };
+    if ppid == 0 {
+        return;
+    }
+
+    #[cfg(windows)]
+    std::thread::spawn(move || {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, WaitForSingleObject,
+        };
+        const SYNCHRONIZE_AND_QUERY: u32 = 0x0010_0000 | 0x1000;
+        const WAIT_INFINITE: u32 = 0xFFFF_FFFF;
+        const STILL_ACTIVE_CODE: u32 = 259;
+
+        unsafe {
+            let handle = OpenProcess(SYNCHRONIZE_AND_QUERY, 0, ppid);
+            if handle == std::ptr::null_mut() || handle == 0 as _ {
+                tracing::warn!("Parent PID {ppid} no longer accessible; shutting down runtime sidecar");
+                shutdown_notify.notify_waiters();
+                return;
+            }
+            let mut exit_code: u32 = 0;
+            if GetExitCodeProcess(handle, &mut exit_code) != 0 && exit_code != STILL_ACTIVE_CODE {
+                let _ = CloseHandle(handle);
+                tracing::warn!("Parent PID {ppid} already exited ({exit_code}); shutting down runtime sidecar");
+                shutdown_notify.notify_waiters();
+                return;
+            }
+            let _ = WaitForSingleObject(handle, WAIT_INFINITE);
+            let _ = CloseHandle(handle);
+            tracing::warn!("Parent PID {ppid} exited; shutting down runtime sidecar");
+            shutdown_notify.notify_waiters();
+        }
+    });
+
+    #[cfg(not(windows))]
+    std::thread::spawn(move || {
+        let _ = (ppid, shutdown_notify);
+    });
 }

@@ -108,6 +108,12 @@ pub struct PreviewManager {
     sessions: HashMap<String, ActivePreviewProcess>,
 }
 
+impl PreviewManager {
+    pub fn stop_all(&mut self) {
+        self.sessions.clear();
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub db: Arc<Database>,
@@ -171,6 +177,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/recovery", get(get_recovery))
         .route("/api/settings", get(get_settings).put(put_setting))
         .route("/api/diagnostics/export", get(export_diagnostics))
+        .route("/api/system/shutdown", post(api_system_shutdown))
         .route("/api/auth/google/status", get(api_google_auth_status))
         .route("/api/auth/google/config", post(api_google_auth_config))
         .route("/api/auth/google/start", post(api_google_auth_start))
@@ -238,6 +245,44 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/skills/install", post(api_install_skill))
         .route("/api/skills/delete", post(api_delete_skill))
         .route("/api/connectors/presets", get(api_connector_presets))
+        .route("/api/connectors", get(api_list_connectors))
+        .route("/api/connectors/bindings", get(api_list_connector_bindings).put(api_upsert_connector_binding))
+        .route("/api/connectors/bindings/:id", delete(api_delete_connector_binding))
+        .route("/api/connectors/github/device/start", post(api_github_device_start))
+        .route("/api/connectors/github/device/poll", post(api_github_device_poll))
+        .route("/api/connectors/github/pat", post(api_github_connect_pat))
+        .route("/api/connectors/github/repos", get(api_github_repos))
+        .route("/api/connectors/github/status", get(api_github_status))
+        .route("/api/connectors/github/commit", post(api_github_commit))
+        .route("/api/connectors/github/push", post(api_github_push))
+        .route("/api/connectors/github/pr", post(api_github_create_pr))
+        .route("/api/connectors/render/connect", post(api_render_connect))
+        .route("/api/connectors/render/services", get(api_render_services))
+        .route("/api/connectors/render/deploys", get(api_render_deploys))
+        .route("/api/connectors/render/logs", get(api_render_logs))
+        .route("/api/connectors/render/env", get(api_render_env))
+        .route("/api/connectors/render/deploy", post(api_render_deploy))
+        .route("/api/connectors/render/env/sync", post(api_render_env_sync))
+        .route("/api/connectors/vercel/connect", post(api_vercel_connect))
+        .route("/api/connectors/vercel/projects", get(api_vercel_projects))
+        .route("/api/connectors/vercel/deployments", get(api_vercel_deployments))
+        .route("/api/connectors/vercel/logs", get(api_vercel_logs))
+        .route("/api/connectors/vercel/domains", get(api_vercel_domains))
+        .route("/api/connectors/vercel/deploy", post(api_vercel_deploy))
+        .route("/api/connectors/vercel/env/sync", post(api_vercel_env_sync))
+        .route("/api/connectors/supabase/projects", get(api_supabase_projects))
+        .route("/api/connectors/supabase/migrations", get(api_supabase_migrations))
+        .route("/api/connectors/supabase/import-vault", post(api_supabase_import_vault))
+        .route("/api/connectors/neon/projects", get(api_neon_projects))
+        .route("/api/connectors/neon/branches", get(api_neon_branches).post(api_neon_create_branch))
+        .route("/api/connectors/cloudflare/resources", get(api_cloudflare_resources))
+        .route("/api/connectors/cloudflare/purge-cache", post(api_cloudflare_purge_cache))
+        .route("/api/connectors/linear/issues", get(api_linear_issues))
+        .route("/api/connectors/linear/comment", post(api_linear_comment))
+        .route("/api/connectors/notify", post(api_connectors_notify))
+        .route("/api/connectors/:provider/connect", post(api_connector_connect))
+        .route("/api/connectors/:provider/test", post(api_connector_test))
+        .route("/api/connectors/:provider", delete(api_connector_disconnect))
         .route("/api/mcp/servers", get(api_list_mcp).post(api_add_mcp))
         .route("/api/mcp/import-json", post(api_import_mcp_json))
         .route("/api/mcp/servers/:id", patch(api_toggle_mcp).delete(api_delete_mcp))
@@ -250,6 +295,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/voice/tts", post(api_voice_tts))
         .route("/api/voice/transcribe", post(api_voice_transcribe))
         .route("/api/computer/state", get(api_computer_state))
+        .route("/api/computer/overlay-state", get(api_computer_overlay_state))
+        .route("/api/computer/stream", get(api_computer_stream))
         .route("/api/computer/action", post(api_computer_action))
         .route("/api/computer/visibility", post(api_computer_visibility))
         .route("/api/computer/close", post(api_computer_close))
@@ -261,7 +308,20 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/search", post(api_web_search))
         .route("/api/browser/run", post(api_browser_run))
         .route("/api/browser/profiles", get(api_browser_list_profiles).post(api_browser_create_profile))
+        .route("/api/browser/profiles/discover", post(api_browser_discover_profiles))
         .route("/api/browser/profiles/:id", delete(api_browser_delete_profile))
+        .route("/api/browser/profiles/:id/clone", post(api_browser_clone_profile))
+        .route("/api/browser/permissions", get(api_list_all_browser_permissions))
+        .route(
+            "/api/bots/:id/browser-permissions",
+            get(api_bot_list_browser_permissions)
+                .put(api_bot_set_browser_permission)
+                .delete(api_bot_delete_browser_permission),
+        )
+        .route(
+            "/api/bots/:id/browser-permissions/:profile_id",
+            delete(api_bot_delete_browser_permission_by_id),
+        )
         .route("/api/browser/session/open", post(api_browser_session_open))
         .route("/api/browser/session/close", post(api_browser_session_close))
         .route("/api/browser/inspect", get(api_browser_inspect))
@@ -435,6 +495,7 @@ async fn export_diagnostics(
             }
         }
     }
+    known_secrets.extend(crate::connectors::collect_all_connector_secrets(&state.db));
     let providers = list_providers(&state.db).map_err(err_resp)?;
     let raw_dump = serde_json::to_string_pretty(&json!({
         "generated_at": Utc::now().to_rfc3339(),
@@ -694,7 +755,7 @@ async fn edit_bot(
     Json(body): Json<EditBotBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
-    let ver = update_bot_profile(
+    let _ = update_bot_profile(
         &state.db,
         &id,
         &body.name,
@@ -704,7 +765,11 @@ async fn edit_bot(
         &body.enabled_skills,
     )
     .map_err(err_resp)?;
-    Ok(Json(json!({ "ok": true, "version": ver })))
+    let bot = crate::orchestrator::list_all_bots(&state.db)
+        .map_err(err_resp)?
+        .into_iter()
+        .find(|b| b.id == id);
+    Ok(Json(json!({ "ok": true, "bot": bot })))
 }
 
 #[derive(Deserialize)]
@@ -1765,6 +1830,7 @@ async fn stream_run_events(
 
     let db_catchup = state.db.clone();
     let run_id_stream = run_id.clone();
+    let shutdown = state.runs.shutdown_notify.clone();
     let stream = async_stream::stream! {
         let mut high_seq = after_seq;
         for ev in historical {
@@ -1776,7 +1842,11 @@ async fn stream_run_events(
             }
         }
         loop {
-            match rx.recv().await {
+            let recv_res = tokio::select! {
+                _ = shutdown.notified() => break,
+                res = rx.recv() => res,
+            };
+            match recv_res {
                 Ok(ev) if ev.run_id == run_id_stream && ev.seq > high_seq => {
                     high_seq = ev.seq;
                     if let Ok(data) = serde_json::to_string(&ev) {
@@ -1900,6 +1970,8 @@ struct DecideApprovalBody {
     approve: bool,
     approval_hash: String,
     workspace_root: String,
+    #[serde(default)]
+    decision_scope: Option<String>,
 }
 
 async fn decide_approval(
@@ -1909,6 +1981,16 @@ async fn decide_approval(
     Json(body): Json<DecideApprovalBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
+    let scope_norm = body
+        .decision_scope
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let effective_approve = match scope_norm.as_str() {
+        "allow_once" | "always_allow" => true,
+        "deny" | "deny_always" => false,
+        _ => body.approve,
+    };
     let fallback_nonce = state.scope_nonce.lock().unwrap().clone();
     let conv_id_opt: Option<String> = state.db.conn.lock().ok().and_then(|conn| {
         conn.query_row(
@@ -1925,19 +2007,31 @@ async fn decide_approval(
     let resolved = resolve_approval(
         &state.db,
         &approval_id,
-        body.approve,
+        effective_approve,
         &body.approval_hash,
         Path::new(&body.workspace_root),
         &nonce,
     )
     .map_err(err_resp)?;
 
-    // If an active async agent loop is paused waiting for this approval, wake it up so it executes & continues!
-    if state.runs.notify_approval_waiter(&approval_id, body.approve) {
-        return Ok(Json(json!({ "approval": resolved, "resumed_loop": true })));
+    if resolved.approval_kind.as_deref() == Some("browser_profile_access") {
+        if let (Some(ref bot_id), Some(ref prof)) = (&resolved.bot_id, &resolved.browser_profile) {
+            if scope_norm == "always_allow" {
+                browser_cdp::set_bot_browser_permission(&state.db, bot_id, &prof.id, "allow", "user_always")
+                    .map_err(err_resp)?;
+            } else if scope_norm == "deny_always" {
+                browser_cdp::set_bot_browser_permission(&state.db, bot_id, &prof.id, "deny", "user_deny")
+                    .map_err(err_resp)?;
+            }
+        }
     }
 
-    if body.approve {
+    // If an active async agent loop is paused waiting for this approval, wake it up so it executes & continues!
+    if state.runs.notify_approval_waiter(&approval_id, effective_approve) {
+        return Ok(Json(json!({ "approval": resolved, "resumed_loop": true, "decision_scope": scope_norm })));
+    }
+
+    if effective_approve {
         // Execute the approved tool_call now
         let (tc_id, run_id, tool_name, args_json): (String, String, String, String) = {
             let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
@@ -2188,6 +2282,7 @@ async fn api_list_mcp(State(state): State<AppState>, headers: HeaderMap) -> Resu
                 "tools": tools_preview,
                 "last_error": last_error,
                 "last_status": last_status,
+                "secret_id": rec.secret_id,
             })
         })
         .collect();
@@ -2202,6 +2297,7 @@ struct AddMcpBody {
     args: Option<Vec<String>>,
     env_allowlist: Option<Vec<String>>,
     env: Option<BTreeMap<String, String>>,
+    secret_id: Option<String>,
 }
 
 fn upsert_mcp_record_db(
@@ -2212,6 +2308,7 @@ fn upsert_mcp_record_db(
     args: &[String],
     env: &BTreeMap<String, String>,
     enabled: bool,
+    secret_id: Option<&str>,
 ) -> anyhow::Result<McpServerRecord> {
     let existing = load_mcp_records(db, false)?;
     let target_norm = normalize_mcp_lookup_key(name);
@@ -2224,16 +2321,21 @@ fn upsert_mcp_record_db(
     let now = Utc::now().to_rfc3339();
     let args_json = serde_json::to_string(args)?;
     let env_json = serde_json::to_string(env)?;
+    let clean_secret_id = secret_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
     let conn = db.conn.lock().map_err(|_| anyhow::anyhow!("DB lock"))?;
     conn.execute(
-        "INSERT INTO mcp_servers(id,name,transport,command_or_url,args_json,env_allowlist_json,enabled,updated_at)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+        "INSERT INTO mcp_servers(id,name,transport,command_or_url,args_json,env_allowlist_json,secret_id,enabled,updated_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
          ON CONFLICT(id) DO UPDATE SET
            name=excluded.name,
            transport=excluded.transport,
            command_or_url=excluded.command_or_url,
            args_json=excluded.args_json,
            env_allowlist_json=excluded.env_allowlist_json,
+           secret_id=COALESCE(excluded.secret_id, mcp_servers.secret_id),
            enabled=excluded.enabled,
            updated_at=excluded.updated_at",
         params![
@@ -2243,6 +2345,7 @@ fn upsert_mcp_record_db(
             command_or_url,
             args_json,
             env_json,
+            clean_secret_id,
             if enabled { 1 } else { 0 },
             now
         ],
@@ -2256,6 +2359,7 @@ fn upsert_mcp_record_db(
         env: env.clone(),
         enabled,
         last_status: None,
+        secret_id: clean_secret_id,
     })
 }
 
@@ -2286,6 +2390,7 @@ async fn api_add_mcp(
         &args,
         &env_map,
         true,
+        b.secret_id.as_deref(),
     )
     .map_err(err_resp)?;
 
@@ -2340,6 +2445,7 @@ async fn api_import_mcp_json(
             &item.args,
             &item.env,
             item.enabled,
+            None,
         )
         .map_err(err_resp)?;
         if rec.enabled {
@@ -2455,12 +2561,74 @@ async fn api_web_search(
     Ok(Json(json!({ "search": res })))
 }
 
+#[derive(Deserialize)]
+struct BrowserRunApiBody {
+    #[serde(flatten)]
+    req: BrowserRunRequest,
+    #[serde(default)]
+    bot_id: Option<String>,
+}
+
+fn enforce_bot_browser_profile_access(
+    db: &Database,
+    bot_id_opt: Option<&str>,
+    profile_id_opt: Option<&str>,
+    confirmed: bool,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    let Some(bot_id) = bot_id_opt.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let target_pid = profile_id_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("prof_work");
+    let profiles = browser_cdp::list_browser_profiles(db).map_err(err_resp)?;
+    if let Some(prof) = profiles
+        .into_iter()
+        .find(|p| p.id == target_pid || p.name.eq_ignore_ascii_case(target_pid))
+    {
+        let perm = browser_cdp::evaluate_bot_browser_permission(db, bot_id, &prof.id).map_err(err_resp)?;
+        if perm == "deny" {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": format!("Bot '{bot_id}' is blocked from using browser profile '{}' ({}).", prof.name, prof.id),
+                    "permission": "deny",
+                    "bot_id": bot_id,
+                    "browser_profile": prof.to_summary(),
+                })),
+            ));
+        }
+        if perm == "ask" && !confirmed {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": format!("Bot '{bot_id}' needs permission to use browser profile '{}'.", prof.name),
+                    "requires_confirmation": true,
+                    "approval_kind": "browser_profile_access",
+                    "permission": "ask",
+                    "bot_id": bot_id,
+                    "browser_profile": prof.to_summary(),
+                })),
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn api_browser_run(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(mut b): Json<BrowserRunRequest>,
+    Json(wrapper): Json<BrowserRunApiBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
+    let mut b = wrapper.req;
+    enforce_bot_browser_profile_access(
+        &state.db,
+        wrapper.bot_id.as_deref(),
+        b.profile_id.as_deref(),
+        b.confirmed,
+    )?;
     let mut urls: Vec<String> = Vec::new();
     let mut actions = String::new();
     let mut selectors = String::new();
@@ -2989,12 +3157,99 @@ async fn api_voice_transcribe(
     Ok(Json(json!({ "transcript": res })))
 }
 
+async fn api_system_shutdown(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(800),
+        state.runs.desktop.close_session(),
+    )
+    .await;
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(800),
+        state.runs.browser_cdp.close_session(),
+    )
+    .await;
+    state.runs.mcp.disconnect_all().await;
+    {
+        let mut p = state.preview.lock().await;
+        p.stop_all();
+    }
+    if let Ok(conn) = state.db.conn.lock() {
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+    state.runs.shutdown_notify.notify_waiters();
+    Ok(Json(json!({ "ok": true, "shutting_down": true })))
+}
+
 async fn api_computer_state(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
     Ok(Json(json!({ "state": state.runs.desktop.get_state() })))
+}
+
+async fn api_computer_overlay_state(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    Ok(Json(json!({ "state": state.runs.desktop.overlay_state() })))
+}
+
+async fn api_computer_stream(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<EventsQuery>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, Json<Value>)> {
+    if let Some(expected) = &state.auth_token {
+        let header_tok = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "));
+        let query_tok = q.token.as_deref();
+        if header_tok != Some(expected.as_str()) && query_tok != Some(expected.as_str()) {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "Unauthorized SSE request (runtime token mismatch)" })),
+            ));
+        }
+    }
+
+    let initial = state.runs.desktop.overlay_state();
+    let mut rx = state.runs.desktop.subscribe_overlay();
+    let desktop = state.runs.desktop.clone();
+    let shutdown = state.runs.shutdown_notify.clone();
+    let stream = async_stream::stream! {
+        if let Ok(ev) = Event::default().event("overlay").json_data(&initial) {
+            yield Ok(ev);
+        }
+        loop {
+            tokio::select! {
+                _ = shutdown.notified() => break,
+                res = rx.recv() => {
+                    match res {
+                        Ok(ov) => {
+                            if let Ok(ev) = Event::default().event("overlay").json_data(&ov) {
+                                yield Ok(ev);
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let ov = desktop.overlay_state();
+                            if let Ok(ev) = Event::default().event("overlay").json_data(&ov) {
+                                yield Ok(ev);
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    };
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
 async fn api_computer_action(
@@ -3124,9 +3379,10 @@ async fn api_pet_status(
 
     let run_status = latest_run.as_ref().map(|r| r.3.as_str()).unwrap_or("idle");
     let mood = match run_status {
+        "queued" | "retrying" | "planning" => "thinking",
         "running" => "working",
-        "waiting_approval" => "waiting",
-        "failed" => "error",
+        "waiting_approval" | "waiting_handover" => "waiting",
+        "failed" | "interrupted" | "error" => "error",
         "completed" => "happy",
         _ => "idle",
     };
@@ -5958,12 +6214,111 @@ async fn api_browser_delete_profile(
     Ok(Json(json!({ "ok": deleted, "id": id })))
 }
 
+async fn api_browser_discover_profiles(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let profiles = browser_cdp::discover_local_browser_profiles(&state.db)
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "profiles": profiles })))
+}
+
+async fn api_browser_clone_profile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let profile = browser_cdp::clone_browser_profile_to_safe_copy(&state.db, &id).map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "profile": profile })))
+}
+
+#[derive(Deserialize, Default)]
+struct BotPermissionQuery {
+    profile_id: Option<String>,
+}
+
+async fn api_list_all_browser_permissions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let permissions = browser_cdp::list_bot_browser_permissions(&state.db, None).map_err(err_resp)?;
+    Ok(Json(json!({ "permissions": permissions })))
+}
+
+async fn api_bot_list_browser_permissions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(bot_id): AxPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let permissions = browser_cdp::list_bot_browser_permissions(&state.db, Some(&bot_id)).map_err(err_resp)?;
+    Ok(Json(json!({ "permissions": permissions })))
+}
+
+#[derive(Deserialize)]
+struct SetBotBrowserPermBody {
+    profile_id: String,
+    permission: String,
+    #[serde(default)]
+    granted_by: Option<String>,
+}
+
+async fn api_bot_set_browser_permission(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(bot_id): AxPath<String>,
+    Json(b): Json<SetBotBrowserPermBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let record = browser_cdp::set_bot_browser_permission(
+        &state.db,
+        &bot_id,
+        &b.profile_id,
+        &b.permission,
+        b.granted_by.as_deref().unwrap_or("user"),
+    )
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "permission": record })))
+}
+
+async fn api_bot_delete_browser_permission(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(bot_id): AxPath<String>,
+    Query(q): Query<BotPermissionQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let removed = browser_cdp::reset_bot_browser_permission(
+        &state.db,
+        &bot_id,
+        q.profile_id.as_deref(),
+    )
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "removed": removed })))
+}
+
+async fn api_bot_delete_browser_permission_by_id(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath((bot_id, profile_id)): AxPath<(String, String)>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let removed = browser_cdp::reset_bot_browser_permission(&state.db, &bot_id, Some(&profile_id))
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "removed": removed })))
+}
+
 #[derive(Deserialize, Default)]
 struct OpenBrowserSessionBody {
     profile_id: Option<String>,
     url: Option<String>,
     side_by_side: Option<bool>,
     confirmed: Option<bool>,
+    bot_id: Option<String>,
 }
 
 async fn api_browser_session_open(
@@ -5973,17 +6328,926 @@ async fn api_browser_session_open(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
     let b = body.map(|Json(v)| v).unwrap_or_default();
+    let confirmed = b.confirmed.unwrap_or(false);
+    enforce_bot_browser_profile_access(
+        &state.db,
+        b.bot_id.as_deref(),
+        b.profile_id.as_deref(),
+        confirmed,
+    )?;
     let sess = browser_cdp::open_browser_session(
         &state.db,
         &state.runs.browser_cdp,
         b.profile_id.as_deref(),
         b.url.as_deref(),
         b.side_by_side.unwrap_or(false),
-        b.confirmed.unwrap_or(false),
+        confirmed,
     )
     .await
     .map_err(err_resp)?;
     Ok(Json(json!({ "ok": true, "session": sess })))
+}
+
+// --- R6: External Service Connectors (GitHub, Render, Vercel, Supabase, Neon, Cloudflare, Linear, Slack/Discord) ---
+
+#[derive(Deserialize, Default)]
+struct ConnectorBindingsQuery {
+    workspace_root: String,
+}
+
+#[derive(Deserialize)]
+struct UpsertBindingBody {
+    workspace_root: String,
+    connector_id: String,
+    target_id: String,
+    target_name: String,
+    #[serde(default)]
+    config: Option<Value>,
+}
+
+#[derive(Deserialize, Default)]
+struct DeleteBindingQuery {
+    workspace_root: String,
+}
+
+#[derive(Deserialize)]
+struct GitHubDeviceStartBody {
+    client_id: String,
+    #[serde(default)]
+    scopes: Vec<String>,
+    oauth_base: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GitHubDevicePollBody {
+    client_id: String,
+    device_code: String,
+    oauth_base: Option<String>,
+    api_base: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TokenConnectBody {
+    token: String,
+    team_id: Option<String>,
+    account_id: Option<String>,
+    webhook_url: Option<String>,
+    channel_id: Option<String>,
+    api_base: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct PaginationApiQuery {
+    page: Option<u32>,
+    per_page: Option<u32>,
+    api_base: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct GitHubStatusQuery {
+    workspace_root: String,
+}
+
+#[derive(Deserialize)]
+struct GitHubCommitBody {
+    workspace_root: String,
+    message: String,
+    files: Option<Vec<String>>,
+    stage_all: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct GitHubPushBody {
+    workspace_root: String,
+    remote: Option<String>,
+    branch: Option<String>,
+    set_upstream: Option<bool>,
+    #[serde(default)]
+    confirmed: bool,
+}
+
+#[derive(Deserialize)]
+struct GitHubCreatePrBody {
+    workspace_root: String,
+    owner: Option<String>,
+    repo: Option<String>,
+    title: String,
+    head: Option<String>,
+    base: Option<String>,
+    body: Option<String>,
+    #[serde(default)]
+    draft: bool,
+    api_base: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct RenderServiceQuery {
+    service_id: String,
+    deploy_id: Option<String>,
+    api_base: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RenderDeployBody {
+    service_id: String,
+    #[serde(default)]
+    clear_cache: bool,
+    api_base: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct EnvSyncEntry {
+    key: String,
+    value: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RenderEnvSyncBody {
+    service_id: String,
+    #[serde(default)]
+    entries: Vec<EnvSyncEntry>,
+    #[serde(default)]
+    secret_keys: Vec<String>,
+    workspace_root: Option<String>,
+    api_base: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct VercelQuery {
+    project_id: Option<String>,
+    deployment_id: Option<String>,
+    team_id: Option<String>,
+    api_base: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct VercelDeployBody {
+    project_name: String,
+    target: Option<String>,
+    git_source: Option<Value>,
+    team_id: Option<String>,
+    api_base: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct VercelEnvSyncBody {
+    project_id: String,
+    #[serde(default)]
+    entries: Vec<EnvSyncEntry>,
+    #[serde(default)]
+    secret_keys: Vec<String>,
+    #[serde(default)]
+    targets: Vec<String>,
+    workspace_root: Option<String>,
+    team_id: Option<String>,
+    api_base: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct ProjectRefQuery {
+    project_ref: Option<String>,
+    project_id: Option<String>,
+    account_id: Option<String>,
+    api_base: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SupabaseImportBody {
+    workspace_root: String,
+    project_ref: String,
+    api_base: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct NeonCreateBranchBody {
+    project_id: String,
+    branch_name: String,
+    parent_id: Option<String>,
+    api_base: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CloudflarePurgeBody {
+    zone_id: String,
+    #[serde(default)]
+    purge_everything: bool,
+    #[serde(default)]
+    files: Vec<String>,
+    api_base: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LinearCommentBody {
+    issue_id: String,
+    body: String,
+    api_base: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ConnectorNotifyBody {
+    provider: String,
+    text: String,
+    channel_id: Option<String>,
+    api_base: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct GenericTestQuery {
+    api_base: Option<String>,
+}
+
+fn resolve_env_sync_pairs(
+    db: &Database,
+    entries: &[EnvSyncEntry],
+    secret_keys: &[String],
+    workspace_root: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for e in entries {
+        if let Some(ref val) = e.value {
+            if !e.key.trim().is_empty() {
+                pairs.push((e.key.trim().to_string(), val.clone()));
+            }
+        }
+    }
+    for k in secret_keys {
+        let trimmed = k.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(plain) = crate::vault::get_vault_secret_by_key(db, workspace_root, &[trimmed]) {
+            pairs.push((trimmed.to_string(), plain));
+        }
+    }
+    pairs
+}
+
+async fn api_list_connectors(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let connectors = crate::connectors::list_connectors(&state.db).map_err(err_resp)?;
+    Ok(Json(json!({ "connectors": connectors })))
+}
+
+async fn api_list_connector_bindings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ConnectorBindingsQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let bindings = crate::connectors::list_workspace_bindings(&state.db, &q.workspace_root).map_err(err_resp)?;
+    let detected = crate::connectors::auto_detect_workspace_bindings(Path::new(&q.workspace_root));
+    Ok(Json(json!({ "bindings": bindings, "detected": detected })))
+}
+
+async fn api_upsert_connector_binding(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<UpsertBindingBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let rec = crate::connectors::upsert_workspace_binding(
+        &state.db,
+        &b.workspace_root,
+        &b.connector_id,
+        &b.target_id,
+        &b.target_name,
+        b.config.unwrap_or_else(|| json!({})),
+    )
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "binding": rec })))
+}
+
+async fn api_delete_connector_binding(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+    Query(q): Query<DeleteBindingQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let deleted = crate::connectors::delete_workspace_binding(&state.db, &q.workspace_root, &id).map_err(err_resp)?;
+    Ok(Json(json!({ "ok": deleted, "id": id })))
+}
+
+async fn api_github_device_start(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<GitHubDeviceStartBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let res = crate::connectors::github_device_flow_start(&b.client_id, &b.scopes, b.oauth_base.as_deref())
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(serde_json::to_value(res).map_err(|e| err_resp(e.into()))?))
+}
+
+async fn api_github_device_poll(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<GitHubDevicePollBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let res = crate::connectors::github_device_flow_poll(
+        &state.db,
+        &b.client_id,
+        &b.device_code,
+        b.oauth_base.as_deref(),
+        b.api_base.as_deref(),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(serde_json::to_value(res).map_err(|e| err_resp(e.into()))?))
+}
+
+async fn api_github_connect_pat(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<TokenConnectBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let rec = crate::connectors::connect_github_pat(&state.db, &b.token, b.api_base.as_deref())
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "connector": rec })))
+}
+
+async fn api_github_repos(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<PaginationApiQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let repos = crate::connectors::github_list_repos(
+        &state.db,
+        q.page.unwrap_or(1),
+        q.per_page.unwrap_or(30),
+        q.api_base.as_deref(),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "repos": repos })))
+}
+
+async fn api_github_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<GitHubStatusQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let status = crate::connectors::github_workspace_status(Path::new(&q.workspace_root)).map_err(err_resp)?;
+    Ok(Json(status))
+}
+
+async fn api_github_commit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<GitHubCommitBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let res = crate::connectors::github_commit(
+        Path::new(&b.workspace_root),
+        &b.message,
+        b.files.as_deref(),
+        b.stage_all.unwrap_or(true),
+    )
+    .map_err(err_resp)?;
+    Ok(Json(res))
+}
+
+async fn api_github_push(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<GitHubPushBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    if !b.confirmed {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "Direct git push requires explicit confirmed=true confirmation.",
+                "requires_confirmation": true,
+            })),
+        ));
+    }
+    let res = crate::connectors::github_push(
+        &state.db,
+        Path::new(&b.workspace_root),
+        b.remote.as_deref(),
+        b.branch.as_deref(),
+        b.set_upstream.unwrap_or(false),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(res))
+}
+
+async fn api_github_create_pr(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<GitHubCreatePrBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let ws = Path::new(&b.workspace_root);
+    let head = if let Some(ref h) = b.head.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        (*h).to_string()
+    } else {
+        crate::connectors::github_workspace_status(ws)
+            .ok()
+            .and_then(|v| v.get("branch").and_then(|x| x.as_str()).map(String::from))
+            .unwrap_or_else(|| "main".to_string())
+    };
+    let res = crate::connectors::github_create_pr(
+        &state.db,
+        ws,
+        b.owner.as_deref(),
+        b.repo.as_deref(),
+        &b.title,
+        &head,
+        b.base.as_deref().unwrap_or("main"),
+        b.body.as_deref(),
+        b.draft,
+        b.api_base.as_deref(),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(res))
+}
+
+async fn api_render_connect(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<TokenConnectBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let rec = crate::connectors::connect_render(&state.db, &b.token, b.api_base.as_deref())
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "connector": rec })))
+}
+
+async fn api_render_services(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<GenericTestQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let services = crate::connectors::render_list_services(&state.db, q.api_base.as_deref())
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "services": services })))
+}
+
+async fn api_render_deploys(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<RenderServiceQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let deploys = crate::connectors::render_list_deploys(&state.db, &q.service_id, q.api_base.as_deref())
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "deploys": deploys })))
+}
+
+async fn api_render_logs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<RenderServiceQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let logs = crate::connectors::render_get_logs(
+        &state.db,
+        &q.service_id,
+        q.deploy_id.as_deref(),
+        q.api_base.as_deref(),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "logs": logs })))
+}
+
+async fn api_render_env(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<RenderServiceQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let env_vars = crate::connectors::render_list_env_vars_masked(&state.db, &q.service_id, q.api_base.as_deref())
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "env_vars": env_vars })))
+}
+
+async fn api_render_deploy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<RenderDeployBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let deploy = crate::connectors::trigger_render_deploy(
+        &state.db,
+        &b.service_id,
+        b.clear_cache,
+        b.api_base.as_deref(),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "deploy": deploy })))
+}
+
+async fn api_render_env_sync(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<RenderEnvSyncBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let pairs = resolve_env_sync_pairs(&state.db, &b.entries, &b.secret_keys, b.workspace_root.as_deref());
+    let res = crate::connectors::sync_render_env_vars(&state.db, &b.service_id, &pairs, b.api_base.as_deref())
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(res))
+}
+
+async fn api_vercel_connect(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<TokenConnectBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let rec = crate::connectors::connect_vercel(
+        &state.db,
+        &b.token,
+        b.team_id.as_deref(),
+        None,
+        b.api_base.as_deref(),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "connector": rec })))
+}
+
+async fn api_vercel_projects(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<VercelQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let projects = crate::connectors::vercel_list_projects(
+        &state.db,
+        q.team_id.as_deref(),
+        q.api_base.as_deref(),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "projects": projects })))
+}
+
+async fn api_vercel_deployments(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<VercelQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let deployments = crate::connectors::vercel_list_deployments(
+        &state.db,
+        q.project_id.as_deref(),
+        q.team_id.as_deref(),
+        q.api_base.as_deref(),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "deployments": deployments })))
+}
+
+async fn api_vercel_logs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<VercelQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let did = q
+        .deployment_id
+        .as_deref()
+        .ok_or_else(|| err_resp(anyhow::anyhow!("deployment_id is required")))?;
+    let events = crate::connectors::vercel_get_deployment_events(
+        &state.db,
+        did,
+        q.team_id.as_deref(),
+        q.api_base.as_deref(),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "events": events })))
+}
+
+async fn api_vercel_domains(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<VercelQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let pid = q
+        .project_id
+        .as_deref()
+        .ok_or_else(|| err_resp(anyhow::anyhow!("project_id is required")))?;
+    let domains = crate::connectors::vercel_list_domains(
+        &state.db,
+        pid,
+        q.team_id.as_deref(),
+        q.api_base.as_deref(),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "domains": domains })))
+}
+
+async fn api_vercel_deploy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<VercelDeployBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let deploy = crate::connectors::trigger_vercel_deploy(
+        &state.db,
+        &b.project_name,
+        b.target.as_deref(),
+        b.git_source,
+        b.team_id.as_deref(),
+        b.api_base.as_deref(),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "deployment": deploy })))
+}
+
+async fn api_vercel_env_sync(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<VercelEnvSyncBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let pairs = resolve_env_sync_pairs(&state.db, &b.entries, &b.secret_keys, b.workspace_root.as_deref());
+    let res = crate::connectors::sync_vercel_env_vars(
+        &state.db,
+        &b.project_id,
+        &pairs,
+        &b.targets,
+        b.team_id.as_deref(),
+        b.api_base.as_deref(),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(res))
+}
+
+async fn api_supabase_projects(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ProjectRefQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let projects = crate::connectors::supabase_list_projects(&state.db, q.api_base.as_deref())
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "projects": projects })))
+}
+
+async fn api_supabase_migrations(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ProjectRefQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let pref = q
+        .project_ref
+        .as_deref()
+        .or(q.project_id.as_deref())
+        .ok_or_else(|| err_resp(anyhow::anyhow!("project_ref is required")))?;
+    let migrations = crate::connectors::supabase_list_migrations(&state.db, pref, q.api_base.as_deref())
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "migrations": migrations })))
+}
+
+async fn api_supabase_import_vault(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<SupabaseImportBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let res = crate::connectors::supabase_import_keys_to_vault(
+        &state.db,
+        &b.workspace_root,
+        &b.project_ref,
+        b.api_base.as_deref(),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(res))
+}
+
+async fn api_neon_projects(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ProjectRefQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let projects = crate::connectors::neon_list_projects(&state.db, q.api_base.as_deref())
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "projects": projects })))
+}
+
+async fn api_neon_branches(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ProjectRefQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let pid = q
+        .project_id
+        .as_deref()
+        .ok_or_else(|| err_resp(anyhow::anyhow!("project_id is required")))?;
+    let branches = crate::connectors::neon_list_branches(&state.db, pid, q.api_base.as_deref())
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "branches": branches })))
+}
+
+async fn api_neon_create_branch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<NeonCreateBranchBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let res = crate::connectors::neon_create_branch(
+        &state.db,
+        &b.project_id,
+        &b.branch_name,
+        b.parent_id.as_deref(),
+        b.api_base.as_deref(),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "branch": res })))
+}
+
+async fn api_cloudflare_resources(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ProjectRefQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let res = crate::connectors::cloudflare_list_pages_and_workers(
+        &state.db,
+        q.account_id.as_deref(),
+        q.api_base.as_deref(),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(res))
+}
+
+async fn api_cloudflare_purge_cache(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<CloudflarePurgeBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let res = crate::connectors::cloudflare_purge_cache(
+        &state.db,
+        &b.zone_id,
+        b.purge_everything,
+        &b.files,
+        b.api_base.as_deref(),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "result": res })))
+}
+
+async fn api_linear_issues(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<GenericTestQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let issues = crate::connectors::linear_list_assigned_issues(&state.db, q.api_base.as_deref())
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "issues": issues })))
+}
+
+async fn api_linear_comment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<LinearCommentBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let res = crate::connectors::linear_add_comment(&state.db, &b.issue_id, &b.body, b.api_base.as_deref())
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "comment": res })))
+}
+
+async fn api_connectors_notify(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<ConnectorNotifyBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let res = crate::connectors::send_notification_message(
+        &state.db,
+        &b.provider,
+        &b.text,
+        b.channel_id.as_deref(),
+        b.api_base.as_deref(),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(res))
+}
+
+async fn api_connector_connect(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(provider): AxPath<String>,
+    Json(b): Json<TokenConnectBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let norm = crate::connectors::normalize_provider_id(&provider).map_err(err_resp)?;
+    let rec = match norm.as_str() {
+        "github" => crate::connectors::connect_github_pat(&state.db, &b.token, b.api_base.as_deref())
+            .await
+            .map_err(err_resp)?,
+        "render" => crate::connectors::connect_render(&state.db, &b.token, b.api_base.as_deref())
+            .await
+            .map_err(err_resp)?,
+        "vercel" => crate::connectors::connect_vercel(
+            &state.db,
+            &b.token,
+            b.team_id.as_deref(),
+            None,
+            b.api_base.as_deref(),
+        )
+        .await
+        .map_err(err_resp)?,
+        "supabase" => crate::connectors::connect_supabase(&state.db, &b.token, b.api_base.as_deref())
+            .await
+            .map_err(err_resp)?,
+        "neon" => crate::connectors::connect_neon(&state.db, &b.token, b.api_base.as_deref())
+            .await
+            .map_err(err_resp)?,
+        "cloudflare" => crate::connectors::connect_cloudflare(
+            &state.db,
+            &b.token,
+            b.account_id.as_deref(),
+            b.api_base.as_deref(),
+        )
+        .await
+        .map_err(err_resp)?,
+        "linear" => crate::connectors::connect_linear(&state.db, &b.token, b.api_base.as_deref())
+            .await
+            .map_err(err_resp)?,
+        "slack" | "discord" => crate::connectors::connect_webhook_or_bot(
+            &state.db,
+            &norm,
+            b.webhook_url.as_deref(),
+            if b.token.trim().is_empty() { None } else { Some(b.token.as_str()) },
+            b.channel_id.as_deref(),
+            b.api_base.as_deref(),
+        )
+        .await
+        .map_err(err_resp)?,
+        _ => return Err(err_resp(anyhow::anyhow!("Unsupported connector: {norm}"))),
+    };
+    Ok(Json(json!({ "ok": true, "connector": rec })))
+}
+
+async fn api_connector_test(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(provider): AxPath<String>,
+    body: Option<Json<GenericTestQuery>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let api_base = body.and_then(|Json(q)| q.api_base);
+    let rec = crate::connectors::test_connector(&state.db, &provider, api_base.as_deref())
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "connector": rec })))
+}
+
+async fn api_connector_disconnect(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(provider): AxPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let removed = crate::connectors::disconnect_connector(&state.db, &provider).map_err(err_resp)?;
+    Ok(Json(json!({ "ok": removed, "provider": provider })))
 }
 
 async fn api_browser_session_close(
@@ -7838,5 +9102,288 @@ rl.on('line', (line) => {
         // Cleanup via DELETE shuts down persistent process cleanly
         let (st_del, _) = json_req(&app, "DELETE", &format!("/api/mcp/servers/{srv_id}"), None).await;
         assert_eq!(st_del, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn wave2b_shutdown_overlay_pet_browser_permissions_bot_in_place_and_connectors_work() {
+        let dir = tempdir().unwrap();
+        let state = test_app_state(dir.path());
+        let app = build_router(state.clone());
+
+        // 1. R1: Lightweight overlay state omits heavy screenshot payloads
+        state.runs.desktop.set_phase("executing", "blue", "Clicking Submit", Some("Builder"));
+        let (st_ov, ov) = json_req(&app, "GET", "/api/computer/overlay-state", None).await;
+        assert_eq!(st_ov, StatusCode::OK);
+        assert_eq!(ov["state"]["phase"], "executing");
+        assert_eq!(ov["state"]["glow_mode"], "blue");
+        assert!(ov["state"].as_object().unwrap().get("screenshot_data_url").is_none());
+
+        // 2. R3: Expanded pet mood statuses (queued -> thinking, waiting_handover -> waiting, interrupted -> error)
+        {
+            let conn = state.db.conn.lock().unwrap();
+            let now = chrono::Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO conversations(id,title,bot_id,bot_version,provider_id,model_id,created_at,updated_at) VALUES ('c_pet','Pet','bot_koordinator',1,'gemini_studio','gemini-4-neon',?1,?1)",
+                params![now],
+            )
+            .unwrap();
+            for (rid, st_name, sec_offset) in [
+                ("r_p1", "queued", "2026-12-01T10:00:01Z"),
+                ("r_p2", "waiting_handover", "2026-12-01T10:00:02Z"),
+                ("r_p3", "interrupted", "2026-12-01T10:00:03Z"),
+            ] {
+                conn.execute(
+                    "INSERT INTO runs(id,conversation_id,workspace_root,bot_id,bot_version,execution_mode,permission_profile,provider_id,model_id,goal,success_criteria,max_steps,status,started_at)
+                     VALUES (?1,'c_pet',?2,'bot_koordinator',1,'execute','auto_approve','gemini_studio','gemini-4-neon','pet mood','ok',5,?3,?4)",
+                    params![rid, dir.path().to_string_lossy().to_string(), st_name, sec_offset],
+                )
+                .unwrap();
+            }
+        }
+        let (_, pet_err) = json_req(&app, "GET", "/api/pet/status", None).await;
+        assert_eq!(pet_err["mood"], "error");
+        {
+            let conn = state.db.conn.lock().unwrap();
+            conn.execute("UPDATE runs SET started_at = '2026-12-01T10:00:05Z' WHERE id = 'r_p2'", []).unwrap();
+        }
+        let (_, pet_wait) = json_req(&app, "GET", "/api/pet/status", None).await;
+        assert_eq!(pet_wait["mood"], "waiting");
+        {
+            let conn = state.db.conn.lock().unwrap();
+            conn.execute("UPDATE runs SET started_at = '2026-12-01T10:00:06Z' WHERE id = 'r_p1'", []).unwrap();
+        }
+        let (_, pet_think) = json_req(&app, "GET", "/api/pet/status", None).await;
+        assert_eq!(pet_think["mood"], "thinking");
+
+        // 3. R5: In-place bot edit updates fields cleanly without bumping version
+        let (st_edit, edit_res) = json_req(
+            &app,
+            "PUT",
+            "/api/bots/bot_koordinator",
+            Some(json!({
+                "name": "Koordinator Pro",
+                "role": "orchestrator",
+                "system_prompt": "Be concise",
+                "model_policy": "balanced",
+                "enabled_skills": ["debug"]
+            })),
+        )
+        .await;
+        assert_eq!(st_edit, StatusCode::OK, "edit bot failed: {edit_res}");
+        assert_eq!(edit_res["ok"], true);
+        assert!(edit_res.as_object().unwrap().get("version").is_none());
+        assert_eq!(edit_res["bot"]["name"], "Koordinator Pro");
+
+        // 4. R4: Detected browser profile permissions + engine gate + decide_approval decision_scope
+        {
+            let prof_dir = dir.path().join("FakeChrome").join("User Data");
+            std::fs::create_dir_all(prof_dir.join("Default")).unwrap();
+            let conn = state.db.conn.lock().unwrap();
+            let now = chrono::Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO browser_profiles(id,name,kind,user_data_dir,browser_family,profile_directory,account_email,is_detected,created_at,updated_at)
+                 VALUES ('prof_det_chrome','Chrome (Kai)','detected',?1,'chrome','Default','kai@example.com',1,?2,?2)",
+                params![prof_dir.to_string_lossy().to_string(), now],
+            )
+            .unwrap();
+        }
+
+        // Direct API run blocked with 403 requires_confirmation when permission defaults to 'ask'
+        let (st_br_ask, br_ask) = json_req(
+            &app,
+            "POST",
+            "/api/browser/run",
+            Some(json!({
+                "context_id": "ctx_perm",
+                "allowed_origins": ["http://127.0.0.1:3000"],
+                "steps": [{ "action": "screenshot" }],
+                "artifact_dir": dir.path().join("art").to_string_lossy(),
+                "profile_id": "prof_det_chrome",
+                "bot_id": "bot_koordinator"
+            })),
+        )
+        .await;
+        assert_eq!(st_br_ask, StatusCode::FORBIDDEN);
+        assert_eq!(br_ask["requires_confirmation"], true);
+        assert_eq!(br_ask["approval_kind"], "browser_profile_access");
+
+        // Engine gate forces browser_profile_access approval even under AutoApprove!
+        let (_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let (_, pending_opt) = state
+            .runs
+            .execute_tool_call_gated(
+                "r_p1",
+                "Koordinator Pro",
+                "Check profile gate",
+                dir.path(),
+                &crate::models::ExecutionMode::Execute,
+                &crate::models::PermissionProfile::AutoApprove,
+                "test_nonce",
+                "browser_run",
+                &json!({
+                    "profile_id": "prof_det_chrome",
+                    "allowed_origins": ["http://127.0.0.1:3000"],
+                    "steps": [{ "action": "open", "url": "http://127.0.0.1:3000" }]
+                }),
+                cancel_rx.clone(),
+            )
+            .await
+            .unwrap();
+        let pending = pending_opt.expect("detected Chrome profile must force consent approval");
+        assert_eq!(pending.approval_kind.as_deref(), Some("browser_profile_access"));
+        assert_eq!(pending.bot_id.as_deref(), Some("bot_koordinator"));
+
+        // Persist 'deny' via decision_scope=deny_always on /api/approvals/:id
+        let (st_dec, dec_res) = json_req(
+            &app,
+            "POST",
+            &format!("/api/approvals/{}", pending.id),
+            Some(json!({
+                "approve": false,
+                "approval_hash": pending.approval_hash,
+                "workspace_root": dir.path().to_string_lossy(),
+                "decision_scope": "deny_always"
+            })),
+        )
+        .await;
+        assert_eq!(st_dec, StatusCode::OK, "decide failed: {dec_res}");
+        assert_eq!(
+            browser_cdp::evaluate_bot_browser_permission(&state.db, "bot_koordinator", "prof_det_chrome").unwrap(),
+            "deny"
+        );
+
+        // Update permission to 'allow' via PUT /api/bots/:id/browser-permissions and clone profile
+        let (st_setp, setp) = json_req(
+            &app,
+            "PUT",
+            "/api/bots/bot_koordinator/browser-permissions",
+            Some(json!({ "profile_id": "prof_det_chrome", "permission": "allow" })),
+        )
+        .await;
+        assert_eq!(st_setp, StatusCode::OK);
+        assert_eq!(setp["permission"]["permission"], "allow");
+        let (st_clone, clone_res) = json_req(&app, "POST", "/api/browser/profiles/prof_det_chrome/clone", None).await;
+        assert_eq!(st_clone, StatusCode::OK);
+        assert_eq!(clone_res["profile"]["is_detected"], false);
+
+        // 5. R6: Connectors HTTP routes (GitHub mock + Render mock + git status/commit/push gate + diagnostics scrub)
+        let bare_dir = dir.path().join("origin.git");
+        let ws_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&bare_dir).unwrap();
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        assert!(std::process::Command::new("git").args(["init", "--bare"]).current_dir(&bare_dir).status().unwrap().success());
+        assert!(std::process::Command::new("git").args(["init", "-b", "main"]).current_dir(&ws_dir).status().unwrap().success());
+        std::process::Command::new("git").args(["config", "user.email", "kai@example.com"]).current_dir(&ws_dir).status().unwrap();
+        std::process::Command::new("git").args(["config", "user.name", "Kai"]).current_dir(&ws_dir).status().unwrap();
+        std::process::Command::new("git").args(["remote", "add", "origin", &bare_dir.to_string_lossy()]).current_dir(&ws_dir).status().unwrap();
+        std::fs::write(ws_dir.join("README.md"), "# Studio App\n").unwrap();
+
+        let mock_srv = axum::Router::new()
+            .route(
+                "/user",
+                axum::routing::get(|| async {
+                    (
+                        StatusCode::OK,
+                        [("x-oauth-scopes", "repo, read:user")],
+                        Json(json!({ "login": "kai-dev", "id": 7 })),
+                    )
+                }),
+            )
+            .route(
+                "/owners",
+                axum::routing::get(|| async { Json(json!([{ "owner": { "id": "own_1", "email": "ops@studio.test" } }])) }),
+            )
+            .route(
+                "/services",
+                axum::routing::get(|| async { Json(json!([{ "service": { "id": "srv_1", "name": "studio-api" } }])) }),
+            )
+            .route(
+                "/services/srv_1/env-vars",
+                axum::routing::put(|| async { Json(json!([])) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_srv).await;
+        });
+        let mock_base = format!("http://{addr}");
+
+        let (st_gh, gh_conn) = json_req(
+            &app,
+            "POST",
+            "/api/connectors/github/pat",
+            Some(json!({ "token": "ghp_supersecret_wave2b_token", "api_base": mock_base })),
+        )
+        .await;
+        assert_eq!(st_gh, StatusCode::OK, "gh pat failed: {gh_conn}");
+        assert_eq!(gh_conn["connector"]["account_label"], "kai-dev");
+
+        let (st_rnd, _) = json_req(
+            &app,
+            "POST",
+            "/api/connectors/render/connect",
+            Some(json!({ "token": "rnd_secret_wave2b_key", "api_base": mock_base })),
+        )
+        .await;
+        assert_eq!(st_rnd, StatusCode::OK);
+
+        let (st_svcs, svcs) = json_req(
+            &app,
+            "GET",
+            &format!("/api/connectors/render/services?api_base={}", url::form_urlencoded::byte_serialize(mock_base.as_bytes()).collect::<String>()),
+            None,
+        )
+        .await;
+        assert_eq!(st_svcs, StatusCode::OK);
+        assert_eq!(svcs["services"][0]["service"]["id"], "srv_1");
+
+        let (st_cmt, _) = json_req(
+            &app,
+            "POST",
+            "/api/connectors/github/commit",
+            Some(json!({ "workspace_root": ws_dir.to_string_lossy(), "message": "init repo", "stage_all": true })),
+        )
+        .await;
+        assert_eq!(st_cmt, StatusCode::OK);
+
+        // Push without confirmed=true must fail 403; with confirmed=true pushes to bare repo
+        let (st_push_gate, push_gate) = json_req(
+            &app,
+            "POST",
+            "/api/connectors/github/push",
+            Some(json!({ "workspace_root": ws_dir.to_string_lossy(), "remote": "origin", "branch": "main" })),
+        )
+        .await;
+        assert_eq!(st_push_gate, StatusCode::FORBIDDEN);
+        assert_eq!(push_gate["requires_confirmation"], true);
+
+        let (st_push_ok, push_ok) = json_req(
+            &app,
+            "POST",
+            "/api/connectors/github/push",
+            Some(json!({
+                "workspace_root": ws_dir.to_string_lossy(),
+                "remote": "origin",
+                "branch": "main",
+                "confirmed": true
+            })),
+        )
+        .await;
+        assert_eq!(st_push_ok, StatusCode::OK);
+        assert_eq!(push_ok["ok"], true);
+
+        // Diagnostics export must scrub connector tokens if ever embedded
+        let (st_diag, diag) = json_req(&app, "GET", "/api/diagnostics/export", None).await;
+        assert_eq!(st_diag, StatusCode::OK);
+        assert!(!diag["diagnostics_json"].as_str().unwrap().contains("ghp_supersecret_wave2b_token"));
+
+        // 6. R2: /api/system/shutdown triggers shutdown_notify cleanly
+        let notified = state.runs.shutdown_notify.notified();
+        let (st_sd, sd) = json_req(&app, "POST", "/api/system/shutdown", Some(json!({}))).await;
+        assert_eq!(st_sd, StatusCode::OK);
+        assert_eq!(sd["shutting_down"], true);
+        tokio::time::timeout(std::time::Duration::from_secs(2), notified)
+            .await
+            .expect("shutdown_notify must trigger after /api/system/shutdown");
     }
 }

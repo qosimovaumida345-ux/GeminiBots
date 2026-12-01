@@ -1,10 +1,11 @@
 use crate::approvals::{
-    collect_file_hashes, compute_approval_hash, create_pending_approval, evaluate_permission_matrix,
-    is_action_denied, GateDecision, ToolActionClass,
+    collect_file_hashes, compute_approval_hash, create_pending_approval_with_context,
+    evaluate_permission_matrix, is_action_denied, GateDecision, ToolActionClass,
 };
 use crate::browser::{run_isolated_browser_session, BrowserRunRequest, BrowserStepAction};
 use crate::browser_cdp;
 use crate::computer_use::BotDesktopManager;
+use crate::connectors;
 use crate::context::{
     compact_conversation_for_run, compute_context_breakdown_with_rules, store_text_artifact,
     CompactableTurn,
@@ -16,7 +17,8 @@ use crate::extensions::{
 };
 use crate::free_apis::{call_public_api, search_free_apis};
 use crate::models::{
-    ApprovalRequestPayload, BotProfile, ExecutionMode, PermissionProfile, RunEvent, RunStatus,
+    ApprovalRequestPayload, BotProfile, BrowserProfileSummary, ExecutionMode, PermissionProfile,
+    RunEvent, RunStatus,
 };
 use crate::orchestrator::{list_all_bots, resolve_bot_for_target, TaskScheduler, WorkerTaskSpec};
 use crate::providers::{
@@ -806,6 +808,7 @@ pub struct RunManager {
     pub runtime_dir: PathBuf,
     pub global_skills_dir: PathBuf,
     pub desktop: Arc<BotDesktopManager>,
+    pub shutdown_notify: Arc<tokio::sync::Notify>,
 }
 
 impl RunManager {
@@ -839,6 +842,7 @@ impl RunManager {
             runtime_dir,
             global_skills_dir,
             desktop,
+            shutdown_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -1631,6 +1635,9 @@ impl RunManager {
                         "reason": { "type": "string" },
                         "challenge": { "type": "string" },
                         "confirmed": { "type": "boolean" },
+                        "skip_screenshot": { "type": "boolean" },
+                        "skip_vision": { "type": "boolean" },
+                        "profile_id": { "type": "string" },
                         "window_title": { "type": "string" },
                         "hwnd": { "type": "integer" },
                         "desktop": { "type": "boolean" },
@@ -1775,7 +1782,101 @@ impl RunManager {
                     "required": ["key", "value"]
                 }),
             },
+            ToolDefinition {
+                name: "connector_read".into(),
+                description: "Inspect connected service accounts, Render/Vercel services & masked env vars, Supabase/Neon/Cloudflare resources, or Linear issues (read-only)".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["list_connectors", "github_repos", "render_services", "render_deploys", "render_logs", "render_env", "vercel_projects", "vercel_deployments", "vercel_logs", "vercel_domains", "supabase_projects", "supabase_migrations", "neon_projects", "neon_branches", "cloudflare_resources", "linear_issues"] },
+                        "target_id": { "type": "string" },
+                        "project_id": { "type": "string" },
+                        "deploy_id": { "type": "string" },
+                        "team_id": { "type": "string" },
+                        "account_id": { "type": "string" },
+                        "owner_id": { "type": "string" }
+                    },
+                    "required": ["action"]
+                }),
+            },
+            ToolDefinition {
+                name: "connector_action".into(),
+                description: "Approval-gated service mutation: trigger Render/Vercel deploys, sync Vault env vars, import Supabase keys to Vault, create Neon branch, purge Cloudflare cache, comment on Linear issue, or notify Slack/Discord".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["render_deploy", "render_env_sync", "vercel_deploy", "vercel_env_sync", "supabase_import_vault", "neon_create_branch", "cloudflare_purge_cache", "linear_comment", "notify"] },
+                        "target_id": { "type": "string" },
+                        "project_id": { "type": "string" },
+                        "project_name": { "type": "string" },
+                        "account_id": { "type": "string" },
+                        "team_id": { "type": "string" },
+                        "branch_name": { "type": "string" },
+                        "issue_id": { "type": "string" },
+                        "body": { "type": "string" },
+                        "provider": { "type": "string", "enum": ["slack", "discord"] },
+                        "title": { "type": "string" },
+                        "message": { "type": "string" },
+                        "clear_cache": { "type": "boolean" },
+                        "target": { "type": "string" },
+                        "env_vars": { "type": "array", "items": { "type": "object" } }
+                    },
+                    "required": ["action"]
+                }),
+            },
         ];
+
+        if has_workspace {
+            tools.extend(vec![
+                ToolDefinition {
+                    name: "github_workspace_status".into(),
+                    description: "Inspect git branch, ahead/behind, modified/untracked files, and auto-detected Render/Vercel bindings for the workspace".into(),
+                    parameters: json!({ "type": "object", "properties": {} }),
+                },
+                ToolDefinition {
+                    name: "github_commit".into(),
+                    description: "Stage and commit workspace changes locally after running the mandatory Secret Leak Guard check (never pushes automatically)".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "message": { "type": "string" },
+                            "files": { "type": "array", "items": { "type": "string" } },
+                            "stage_all": { "type": "boolean", "default": true }
+                        },
+                        "required": ["message"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "github_push".into(),
+                    description: "Push committed workspace branch to remote via ephemeral loopback GIT_ASKPASS after leak scan (approval-gated)".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "remote": { "type": "string", "default": "origin" },
+                            "branch": { "type": "string" },
+                            "set_upstream": { "type": "boolean", "default": false }
+                        }
+                    }),
+                },
+                ToolDefinition {
+                    name: "github_create_pr".into(),
+                    description: "Create a GitHub Pull Request using the connected GitHub account (approval-gated)".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "title": { "type": "string" },
+                            "head": { "type": "string" },
+                            "base": { "type": "string" },
+                            "body": { "type": "string" },
+                            "owner": { "type": "string" },
+                            "repo": { "type": "string" },
+                            "draft": { "type": "boolean", "default": false }
+                        },
+                        "required": ["title"]
+                    }),
+                },
+            ]);
+        }
 
         if has_workspace {
             tools.extend(vec![
@@ -2136,7 +2237,8 @@ impl RunManager {
         let class = match tool_name {
             "folder_tree" | "glob_files" | "grep_text" | "read_file_range" | "git_inspect"
             | "web_search" | "free_api_search" | "search_skills" | "load_skill" | "update_plan"
-            | "memory_read" | "memory_save" | "delegate_subagents" | "mcp_list_tools" => {
+            | "memory_read" | "memory_save" | "delegate_subagents" | "mcp_list_tools"
+            | "github_workspace_status" | "connector_read" => {
                 ToolActionClass::WorkspaceRead
             }
             "process_document" if is_doc_extract => ToolActionClass::WorkspaceRead,
@@ -2146,7 +2248,8 @@ impl RunManager {
             "computer_use" if is_read_only_computer => ToolActionClass::WorkspaceRead,
             "verify_ui" if force_plain_http_confirm => ToolActionClass::ExternalPaidOrRelease,
             "verify_ui" => ToolActionClass::BrowserLocalTest,
-            "apply_patch" | "edit_file_block" | "edit_file_lines" | "revert_patch" | "delete_file" => {
+            "apply_patch" | "edit_file_block" | "edit_file_lines" | "revert_patch" | "delete_file"
+            | "github_commit" => {
                 ToolActionClass::WorkspacePatch
             }
             "terminal_exec" if is_git_push => ToolActionClass::ExternalPaidOrRelease,
@@ -2160,8 +2263,126 @@ impl RunManager {
             }
             "mcp_call" if is_read_only_mcp_call => ToolActionClass::WorkspaceRead,
             "mcp_call" if is_local_stdio_mcp => ToolActionClass::BrowserLocalTest,
-            "mcp_call" => ToolActionClass::ExternalPaidOrRelease,
+            "mcp_call" | "github_push" | "github_create_pr" | "connector_action" => {
+                ToolActionClass::ExternalPaidOrRelease
+            }
             _ => ToolActionClass::ExternalPaidOrRelease,
+        };
+
+        // Hard Leak Guard before even requesting approval for github_commit / github_push
+        if matches!(tool_name, "github_commit" | "github_push") {
+            if let Ok(scan) = crate::vault::scan_workspace_for_leaks(workspace_root) {
+                if !scan.ok {
+                    return Err(anyhow!(
+                        "Blocked by Leak Guard: {} secret leak(s) and {} tracked .env file(s) found in workspace.",
+                        scan.findings.len(),
+                        scan.tracked_env_files.len()
+                    ));
+                }
+            }
+        }
+
+        // R4: Enforce per-bot Chrome/Edge/Brave profile access permissions
+        let (
+            approval_kind,
+            approval_bot_id,
+            approval_browser_profile,
+            force_profile_permission_prompt,
+        ): (
+            Option<String>,
+            Option<String>,
+            Option<BrowserProfileSummary>,
+            bool,
+        ) = {
+            let uses_browser_profile = !args.get("isolated").and_then(|v| v.as_bool()).unwrap_or(false)
+                && (matches!(tool_name, "browser_run" | "browser_step" | "verify_ui")
+                    || (tool_name == "computer_use"
+                        && (args.get("mode").and_then(|v| v.as_str()) == Some("browser")
+                            || args
+                                .get("profile_id")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| !s.trim().is_empty())
+                            || args
+                                .get("profile_dir")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| !s.trim().is_empty())
+                            || matches!(
+                                args.get("action").and_then(|v| v.as_str()),
+                                Some("open_url" | "search_web")
+                            ))));
+            if uses_browser_profile {
+                let (telem_bot_id, telem_profile_id) = self
+                    .run_telemetry
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(run_id).map(|t| (t.bot_id.clone(), t.browser_profile_id.clone())))
+                    .unwrap_or_default();
+                let eff_bot_id = if !telem_bot_id.trim().is_empty() {
+                    telem_bot_id
+                } else {
+                    self.db
+                        .conn
+                        .lock()
+                        .ok()
+                        .and_then(|conn| {
+                            conn.query_row(
+                                "SELECT bot_id FROM runs WHERE id = ?1 LIMIT 1",
+                                params![run_id],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .ok()
+                        })
+                        .unwrap_or_else(|| "bot_koordinator".to_string())
+                };
+                let req_pid = args
+                    .get("profile_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .or(telem_profile_id);
+                let req_dir = args
+                    .get("profile_dir")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let profiles = browser_cdp::list_browser_profiles(&self.db).unwrap_or_default();
+                let matched_profile = if let Some(ref pid) = req_pid {
+                    profiles
+                        .into_iter()
+                        .find(|p| p.id == *pid || p.name.eq_ignore_ascii_case(pid))
+                } else if let Some(dir) = req_dir {
+                    profiles
+                        .into_iter()
+                        .find(|p| p.user_data_dir.eq_ignore_ascii_case(dir))
+                } else {
+                    None
+                };
+                if let Some(prof) = matched_profile {
+                    let perm = browser_cdp::evaluate_bot_browser_permission(&self.db, &eff_bot_id, &prof.id)?;
+                    match perm.as_str() {
+                        "deny" => {
+                            return Err(anyhow!(
+                                "Browser profile access denied: Bot '{}' is blocked from using profile '{}' ({}).",
+                                bot_name,
+                                prof.name,
+                                prof.id
+                            ));
+                        }
+                        "ask" if !explicit_confirmed => (
+                            Some("browser_profile_access".to_string()),
+                            Some(eff_bot_id),
+                            Some(prof.to_summary()),
+                            true,
+                        ),
+                        _ => (None, None, None, false),
+                    }
+                } else {
+                    (None, None, None, false)
+                }
+            } else {
+                (None, None, None, false)
+            }
         };
 
         let is_allowlisted_test = if tool_name == "terminal_exec" && !is_git_push {
@@ -2192,7 +2413,7 @@ impl RunManager {
             false
         };
 
-        let decision = evaluate_permission_matrix(
+        let mut decision = evaluate_permission_matrix(
             mode,
             profile,
             &class,
@@ -2201,6 +2422,20 @@ impl RunManager {
             approved_test_origin,
             false,
         );
+        if force_profile_permission_prompt && *mode != ExecutionMode::PlanOnly {
+            decision = GateDecision::RequireApproval;
+        }
+        let external_target_ctx = if let Some(ref prof) = approval_browser_profile {
+            let dir_label = prof.profile_directory.as_deref().unwrap_or("Default");
+            let acct_suffix = prof
+                .account_email
+                .as_deref()
+                .map(|e| format!(" — {e}"))
+                .unwrap_or_default();
+            Some(format!("Chrome Profile: {} ({dir_label}){acct_suffix}", prof.name))
+        } else {
+            args.get("server_name").and_then(|v| v.as_str()).map(String::from)
+        };
 
         let tc_id = format!("tc_{}", uuid::Uuid::new_v4().simple());
         let target_files: Vec<String> = args
@@ -2311,7 +2546,7 @@ impl RunManager {
                 return Ok((preview, None));
             }
             GateDecision::RequireApproval => {
-                let req = create_pending_approval(
+                let req = create_pending_approval_with_context(
                     &self.db,
                     run_id,
                     &tc_id,
@@ -2323,9 +2558,12 @@ impl RunManager {
                     target_files,
                     diff_preview,
                     cmd_preview,
-                    args.get("server_name").and_then(|v| v.as_str()).map(String::from),
+                    external_target_ctx,
                     None,
                     scope_nonce,
+                    approval_kind,
+                    approval_bot_id,
+                    approval_browser_profile,
                 )?;
                 {
                     let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
@@ -3345,19 +3583,39 @@ impl RunManager {
                                     );
                                 }
                             }
-                            let wants_vision = matches!(
-                                action_name,
-                                "capture_screen" | "snapshot" | "launch_app" | "attach_window" | "click" | "double_click" | "type_text" | "set_text" | "open_url" | "search_web"
-                            );
+                            let explicit_skip_vision = cu_args
+                                .get("skip_vision")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false)
+                                || cu_args
+                                    .get("skip_screenshot")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                            let verified_text_ok = st.verification_ok == Some(true)
+                                && st.verified_text.as_deref().is_some_and(|t| !t.trim().is_empty());
+                            let has_rich_accessibility = st.mode == "browser"
+                                && st.accessibility_summary.trim().len() >= 80;
+                            let wants_vision = !explicit_skip_vision
+                                && match action_name {
+                                    "capture_screen" | "snapshot" | "launch_app" | "open_url" | "search_web" => true,
+                                    "type_text" | "set_text" => !verified_text_ok && !has_rich_accessibility,
+                                    "attach_window" | "click" | "double_click" => {
+                                        !verified_text_ok && !has_rich_accessibility
+                                    }
+                                    _ => false,
+                                };
                             if wants_vision
                                 && (provider_id == "gemini_studio" || crate::google_auth::has_cloud_or_google_auth(&self.db))
                             {
-                                if let Ok(desc) = explain_images_with_vision_model(
-                                    &self.db,
-                                    &[("computer_screen.png".to_string(), data_url.clone())],
-                                    &format!(
-                                        "Describe the active window, focused UI control, readable text inside editor/boxes, and clickable controls after action '{}'. Be brief and factual.",
-                                        action_name
+                                if let Ok(Ok(desc)) = tokio::time::timeout(
+                                    std::time::Duration::from_secs(12),
+                                    explain_images_with_vision_model(
+                                        &self.db,
+                                        &[("computer_screen.png".to_string(), data_url.clone())],
+                                        &format!(
+                                            "Describe the active window, focused UI control, readable text inside editor/boxes, and clickable controls after action '{}'. Be brief and factual.",
+                                            action_name
+                                        ),
                                     ),
                                 )
                                 .await
@@ -3818,6 +4076,177 @@ impl RunManager {
                         .filter_map(|x| x.ok())
                         .collect();
                     (serde_json::to_string_pretty(&rows)?, None, None)
+                }
+                "github_workspace_status" => {
+                    let st = connectors::github_workspace_status(workspace_root)?;
+                    let detected = connectors::auto_detect_workspace_bindings(workspace_root);
+                    (
+                        serde_json::to_string_pretty(&json!({
+                            "git": st,
+                            "bindings": detected,
+                        }))?,
+                        None,
+                        None,
+                    )
+                }
+                "github_commit" => {
+                    let message = args
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| anyhow!("message is required"))?;
+                    let files: Option<Vec<String>> = args
+                        .get("files")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect());
+                    let stage_all = args.get("stage_all").and_then(|v| v.as_bool()).unwrap_or(true);
+                    let res = connectors::github_commit(workspace_root, message, files.as_deref(), stage_all)?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "github_push" => {
+                    let remote = args.get("remote").and_then(|v| v.as_str());
+                    let branch = args.get("branch").and_then(|v| v.as_str());
+                    let set_upstream = args.get("set_upstream").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let res = connectors::github_push(&self.db, workspace_root, remote, branch, set_upstream).await?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "github_create_pr" => {
+                    let title = args
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| anyhow!("title is required"))?;
+                    let owner = args.get("owner").and_then(|v| v.as_str());
+                    let repo = args.get("repo").and_then(|v| v.as_str());
+                    let head = if let Some(h) = args.get("head").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                        h.to_string()
+                    } else {
+                        connectors::github_workspace_status(workspace_root)?
+                            .get("branch")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("main")
+                            .to_string()
+                    };
+                    let base = args.get("base").and_then(|v| v.as_str()).unwrap_or("main");
+                    let body = args.get("body").and_then(|v| v.as_str());
+                    let draft = args.get("draft").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let res = connectors::github_create_pr(
+                        &self.db,
+                        workspace_root,
+                        owner,
+                        repo,
+                        title,
+                        &head,
+                        base,
+                        body,
+                        draft,
+                        None,
+                    )
+                    .await?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "connector_read" => {
+                    let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                    let target_id = args.get("target_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let project_id = args.get("project_id").and_then(|v| v.as_str());
+                    let deploy_id = args.get("deploy_id").and_then(|v| v.as_str());
+                    let team_id = args.get("team_id").and_then(|v| v.as_str());
+                    let account_id = args.get("account_id").and_then(|v| v.as_str());
+                    let out: Value = match action {
+                        "list_connectors" => json!({ "connectors": connectors::list_connectors(&self.db)? }),
+                        "github_repos" => json!({ "repos": connectors::github_list_repos(&self.db, 1, 25, None).await? }),
+                        "render_services" => json!({ "services": connectors::render_list_services(&self.db, None).await? }),
+                        "render_deploys" => json!({ "deploys": connectors::render_list_deploys(&self.db, target_id, None).await? }),
+                        "render_logs" => connectors::render_get_logs(&self.db, target_id, deploy_id, None).await?,
+                        "render_env" => json!({ "env_vars": connectors::render_list_env_vars_masked(&self.db, target_id, None).await? }),
+                        "vercel_projects" => json!({ "projects": connectors::vercel_list_projects(&self.db, team_id, None).await? }),
+                        "vercel_deployments" => json!({ "deployments": connectors::vercel_list_deployments(&self.db, project_id.or_else(|| if target_id.is_empty() { None } else { Some(target_id) }), team_id, None).await? }),
+                        "vercel_logs" => connectors::vercel_get_deployment_events(&self.db, deploy_id.unwrap_or(target_id), team_id, None).await?,
+                        "vercel_domains" => connectors::vercel_list_domains(&self.db, project_id.unwrap_or(target_id), team_id, None).await?,
+                        "supabase_projects" => json!({ "projects": connectors::supabase_list_projects(&self.db, None).await? }),
+                        "supabase_migrations" => json!({ "migrations": connectors::supabase_list_migrations(&self.db, project_id.unwrap_or(target_id), None).await? }),
+                        "neon_projects" => json!({ "projects": connectors::neon_list_projects(&self.db, None).await? }),
+                        "neon_branches" => json!({ "branches": connectors::neon_list_branches(&self.db, project_id.unwrap_or(target_id), None).await? }),
+                        "cloudflare_resources" => connectors::cloudflare_list_pages_and_workers(&self.db, account_id, None).await?,
+                        "linear_issues" => json!({ "issues": connectors::linear_list_assigned_issues(&self.db, None).await? }),
+                        _ => return Err(anyhow!("Unknown connector_read action: {action}")),
+                    };
+                    (serde_json::to_string_pretty(&out)?, None, None)
+                }
+                "connector_action" => {
+                    let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                    let target_id = args.get("target_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let project_id = args.get("project_id").and_then(|v| v.as_str());
+                    let team_id = args.get("team_id").and_then(|v| v.as_str());
+                    let entries: Vec<(String, String)> = args
+                        .get("env_vars")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|item| {
+                                    let k = item.get("key").and_then(|v| v.as_str())?;
+                                    let val = item.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                                    Some((k.to_string(), val.to_string()))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let out: Value = match action {
+                        "render_deploy" => {
+                            let clear = args.get("clear_cache").and_then(|v| v.as_bool()).unwrap_or(false);
+                            connectors::trigger_render_deploy(&self.db, target_id, clear, None).await?
+                        }
+                        "render_env_sync" => {
+                            connectors::sync_render_env_vars(&self.db, target_id, &entries, None).await?
+                        }
+                        "vercel_deploy" => {
+                            let pname = args.get("project_name").and_then(|v| v.as_str()).unwrap_or(target_id);
+                            let target = args.get("target").and_then(|v| v.as_str());
+                            connectors::trigger_vercel_deploy(&self.db, pname, target, None, team_id, None).await?
+                        }
+                        "vercel_env_sync" => {
+                            let pid = project_id.unwrap_or(target_id);
+                            connectors::sync_vercel_env_vars(&self.db, pid, &entries, &[], team_id, None).await?
+                        }
+                        "supabase_import_vault" => {
+                            let pref = project_id.unwrap_or(target_id);
+                            connectors::supabase_import_keys_to_vault(
+                                &self.db,
+                                &workspace_root.to_string_lossy(),
+                                pref,
+                                None,
+                            )
+                            .await?
+                        }
+                        "neon_create_branch" => {
+                            let pid = project_id.unwrap_or(target_id);
+                            let bname = args
+                                .get("branch_name")
+                                .and_then(|v| v.as_str())
+                                .ok_or_else(|| anyhow!("branch_name is required"))?;
+                            connectors::neon_create_branch(&self.db, pid, bname, None, None).await?
+                        }
+                        "cloudflare_purge_cache" => {
+                            connectors::cloudflare_purge_cache(&self.db, target_id, true, &[], None).await?
+                        }
+                        "linear_comment" => {
+                            let iid = args.get("issue_id").and_then(|v| v.as_str()).unwrap_or(target_id);
+                            let body = args
+                                .get("body")
+                                .and_then(|v| v.as_str())
+                                .ok_or_else(|| anyhow!("body is required"))?;
+                            connectors::linear_add_comment(&self.db, iid, body, None).await?
+                        }
+                        "notify" => {
+                            let prov = args.get("provider").and_then(|v| v.as_str()).unwrap_or("slack");
+                            let msg = args
+                                .get("message")
+                                .or_else(|| args.get("body"))
+                                .and_then(|v| v.as_str())
+                                .ok_or_else(|| anyhow!("message is required"))?;
+                            connectors::send_notification_message(&self.db, prov, msg, None, None).await?
+                        }
+                        _ => return Err(anyhow!("Unknown connector_action: {action}")),
+                    };
+                    (serde_json::to_string_pretty(&out)?, None, None)
                 }
                 "delegate_subagents" => {
                     const MAX_PER_BOT_PINGS: usize = 2;

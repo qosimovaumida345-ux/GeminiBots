@@ -4,17 +4,549 @@ use std::sync::{Arc, Mutex};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Emitter, Manager, PhysicalPosition, PhysicalSize, RunEvent, WebviewUrl, WebviewWindowBuilder,
-    WindowEvent,
+    Emitter, Manager, PhysicalPosition, PhysicalSize, RunEvent, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_shell::process::CommandChild;
 use tauri_plugin_shell::ShellExt;
 
-struct RuntimeConnection {
+#[cfg(windows)]
+pub struct JobGuard(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+unsafe impl Send for JobGuard {}
+
+#[cfg(windows)]
+unsafe impl Sync for JobGuard {}
+
+#[cfg(windows)]
+impl JobGuard {
+    pub fn terminate_and_close(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0, 1);
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        self.terminate_and_close();
+    }
+}
+
+#[cfg(windows)]
+pub fn attach_pid_to_kill_on_close_job(pid: u32) -> Option<JobGuard> {
+    use std::mem::size_of;
+    use std::ptr;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    };
+
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let job = CreateJobObjectW(ptr::null(), ptr::null());
+        if job.is_null() {
+            return None;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok_set = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const _,
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if ok_set == 0 {
+            CloseHandle(job);
+            return None;
+        }
+        let proc_h = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+        if proc_h.is_null() {
+            CloseHandle(job);
+            return None;
+        }
+        let ok_assign = AssignProcessToJobObject(job, proc_h);
+        CloseHandle(proc_h);
+        if ok_assign == 0 {
+            CloseHandle(job);
+            return None;
+        }
+        Some(JobGuard(job))
+    }
+}
+
+#[cfg(windows)]
+struct SyncProcessHandle(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+unsafe impl Send for SyncProcessHandle {}
+
+#[cfg(windows)]
+unsafe impl Sync for SyncProcessHandle {}
+
+#[cfg(windows)]
+impl Drop for SyncProcessHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn open_process_for_sync(pid: u32) -> Option<SyncProcessHandle> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let h = windows_sys::Win32::System::Threading::OpenProcess(
+            windows_sys::Win32::System::Threading::PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        );
+        if h.is_null() {
+            None
+        } else {
+            Some(SyncProcessHandle(h))
+        }
+    }
+}
+
+#[cfg(windows)]
+fn wait_for_handle_exit(proc_h: &SyncProcessHandle, timeout_ms: u32) -> bool {
+    unsafe {
+        windows_sys::Win32::System::Threading::WaitForSingleObject(proc_h.0, timeout_ms)
+            == windows_sys::Win32::Foundation::WAIT_OBJECT_0
+    }
+}
+
+#[cfg(windows)]
+fn taskkill_pid_tree(pid: u32) {
+    use std::os::windows::process::CommandExt;
+    if pid == 0 {
+        return;
+    }
+    let _ = std::process::Command::new("taskkill")
+        .args(["/F", "/T", "/PID", &pid.to_string()])
+        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+#[cfg(windows)]
+fn exclude_window_from_capture(win: &WebviewWindow) {
+    if let Ok(hwnd) = win.hwnd() {
+        unsafe {
+            let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetWindowDisplayAffinity(
+                hwnd.0 as windows_sys::Win32::Foundation::HWND,
+                windows_sys::Win32::UI::WindowsAndMessaging::WDA_EXCLUDEFROMCAPTURE,
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn exclude_window_from_capture(_win: &WebviewWindow) {}
+
+pub struct RuntimeConnection {
     base_url: String,
     token: String,
     child: Mutex<Option<CommandChild>>,
+    sidecar_pid: Mutex<Option<u32>>,
+    #[cfg(windows)]
+    job: Mutex<Option<JobGuard>>,
     quitting: AtomicBool,
+    shutdown_http_sent: AtomicBool,
+    shutdown_lock: tokio::sync::Mutex<()>,
+}
+
+impl RuntimeConnection {
+    fn new(base_url: String, token: String) -> Self {
+        Self {
+            base_url,
+            token,
+            child: Mutex::new(None),
+            sidecar_pid: Mutex::new(None),
+            #[cfg(windows)]
+            job: Mutex::new(None),
+            quitting: AtomicBool::new(false),
+            shutdown_http_sent: AtomicBool::new(false),
+            shutdown_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+}
+
+#[cfg(test)]
+async fn shutdown_connection_and_wait(state: &RuntimeConnection, app: Option<&tauri::AppHandle>) {
+    shutdown_connection_and_wait_opts(state, app, true).await;
+}
+
+async fn shutdown_connection_and_wait_opts(
+    state: &RuntimeConnection,
+    app: Option<&tauri::AppHandle>,
+    close_companion_windows: bool,
+) {
+    // 1) Mark quitting and hide/close companion windows safely (before waiting on lock so UI hides immediately).
+    state.quitting.store(true, Ordering::SeqCst);
+    if let Some(app_h) = app {
+        for label in ["pet", "computer-overlay"] {
+            if let Some(win) = app_h.get_webview_window(label) {
+                let _ = win.hide();
+                if close_companion_windows {
+                    let _ = win.close();
+                }
+            }
+        }
+    }
+
+    // Serialize shutdown so concurrent callers (e.g. Quit + RunEvent::Exit) cannot skip graceful wait
+    // and prematurely TerminateJobObject mid-WAL-checkpoint.
+    let _shutdown_guard = state.shutdown_lock.lock().await;
+
+    let pid_opt = state
+        .sidecar_pid
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .or_else(|| {
+            state
+                .child
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|c| c.pid()))
+        });
+
+    #[cfg(windows)]
+    let has_job = state.job.lock().ok().is_some_and(|g| g.is_some());
+    #[cfg(not(windows))]
+    let has_job = false;
+
+    let has_child = state.child.lock().ok().is_some_and(|g| g.is_some());
+
+    if pid_opt.is_none() && !has_job && !has_child {
+        return;
+    }
+
+    #[cfg(windows)]
+    let proc_handle = pid_opt.and_then(open_process_for_sync).map(Arc::new);
+
+    // 2) Attempt graceful HTTP shutdown with 800ms timeout (once).
+    let mut graceful_ok = false;
+    if !state.shutdown_http_sent.swap(true, Ordering::SeqCst) && !state.base_url.is_empty() {
+        if let Ok(client) = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_millis(400))
+            .timeout(std::time::Duration::from_millis(800))
+            .build()
+        {
+            let url = format!("{}/api/system/shutdown", state.base_url);
+            if let Ok(resp) = client
+                .post(&url)
+                .header("Authorization", format!("Bearer {}", state.token))
+                .send()
+                .await
+            {
+                graceful_ok = resp.status().is_success();
+            }
+        }
+    }
+
+    // Give graceful shutdown a brief window to flush WAL and exit cleanly before Job termination.
+    #[cfg(windows)]
+    if graceful_ok {
+        if let Some(ref h_arc) = proc_handle {
+            let h_wait = h_arc.clone();
+            let exited_gracefully = tokio::task::spawn_blocking(move || {
+                wait_for_handle_exit(&h_wait, 650)
+            })
+            .await
+            .unwrap_or(false);
+            if exited_gracefully {
+                if let Ok(mut j) = state.job.lock() {
+                    let _ = j.take();
+                }
+                if let Ok(mut c) = state.child.lock() {
+                    let _ = c.take();
+                }
+                if let Ok(mut p) = state.sidecar_pid.lock() {
+                    *p = None;
+                }
+                return;
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = graceful_ok;
+
+    // 3) Drop/terminate JobGuard, call child.kill() if present, wait up to 1500ms, taskkill fallback.
+    #[cfg(windows)]
+    let job_to_drop = state.job.lock().ok().and_then(|mut g| g.take());
+    let child_to_kill = state.child.lock().ok().and_then(|mut g| g.take());
+    if let Ok(mut p) = state.sidecar_pid.lock() {
+        *p = None;
+    }
+
+    let _ = tokio::task::spawn_blocking(move || {
+        #[cfg(windows)]
+        drop(job_to_drop);
+
+        if let Some(child) = child_to_kill {
+            let _ = child.kill();
+        }
+
+        #[cfg(windows)]
+        if let Some(pid) = pid_opt {
+            if let Some(ref h_arc) = proc_handle {
+                if !wait_for_handle_exit(h_arc, 1500) {
+                    taskkill_pid_tree(pid);
+                    let _ = wait_for_handle_exit(h_arc, 500);
+                }
+            }
+        }
+
+        #[cfg(not(windows))]
+        let _ = pid_opt;
+    })
+    .await;
+}
+
+pub async fn shutdown_sidecar_and_wait(app: &tauri::AppHandle) {
+    let state = app.state::<Arc<RuntimeConnection>>().inner().clone();
+    shutdown_connection_and_wait_opts(&state, Some(app), true).await;
+}
+
+fn extract_overlay_state_value(body: &serde_json::Value) -> Option<&serde_json::Value> {
+    body.get("state").or_else(|| {
+        if body.is_object()
+            && (body.get("phase").is_some()
+                || body.get("active").is_some()
+                || body.get("glow_mode").is_some())
+        {
+            Some(body)
+        } else {
+            None
+        }
+    })
+}
+
+fn should_show_overlay(st: &serde_json::Value) -> bool {
+    let glow_mode = st
+        .get("glow_mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("none");
+    let phase = st.get("phase").and_then(|v| v.as_str()).unwrap_or("idle");
+    let active = st.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
+    let is_terminal_phase = matches!(phase, "idle" | "done" | "error");
+    glow_mode == "blue"
+        && !is_terminal_phase
+        && (active || matches!(phase, "planning" | "executing" | "verifying"))
+}
+
+fn enrich_overlay_payload(
+    st: &serde_json::Value,
+    mon_bounds: Option<(i32, i32, u32, u32, f64)>,
+    force_hide: bool,
+) -> serde_json::Value {
+    let mut payload = st.clone();
+    if let Some(obj) = payload.as_object_mut() {
+        let sx = obj.get("screen_cursor_x").and_then(|v| v.as_i64());
+        let sy = obj.get("screen_cursor_y").and_then(|v| v.as_i64());
+
+        if let Some(x) = sx {
+            obj.insert("screen_cursor_x".into(), serde_json::json!(x));
+        }
+        if let Some(y) = sy {
+            obj.insert("screen_cursor_y".into(), serde_json::json!(y));
+        }
+        if !obj.contains_key("capture_origin_x") {
+            let ox = obj.get("mon_x").and_then(|v| v.as_i64()).unwrap_or(0);
+            obj.insert("capture_origin_x".into(), serde_json::json!(ox));
+        }
+        if !obj.contains_key("capture_origin_y") {
+            let oy = obj.get("mon_y").and_then(|v| v.as_i64()).unwrap_or(0);
+            obj.insert("capture_origin_y".into(), serde_json::json!(oy));
+        }
+        if !obj.contains_key("capture_scale") {
+            obj.insert("capture_scale".into(), serde_json::json!(1.0));
+        }
+        if !obj.contains_key("cursor_action") {
+            obj.insert("cursor_action".into(), serde_json::json!("idle"));
+        }
+        if !obj.contains_key("updated_at") {
+            obj.insert("updated_at".into(), serde_json::json!(""));
+        }
+
+        // Bridge field names cleanly between BotComputerOverlayState and ComputerOverlay.tsx
+        if !obj.contains_key("active_bot_name") {
+            if let Some(bot) = obj.get("active_bot").cloned() {
+                obj.insert("active_bot_name".into(), bot);
+            }
+        }
+        if !obj.contains_key("action_badge") {
+            if let Some(sum) = obj.get("action_summary").cloned() {
+                obj.insert("action_badge".into(), sum);
+            }
+        }
+        if !obj.contains_key("active_window_title") {
+            if let Some(win_t) = obj.get("target_window").cloned() {
+                obj.insert("active_window_title".into(), win_t);
+            }
+        }
+
+        if force_hide {
+            obj.insert("active".into(), serde_json::json!(false));
+            obj.insert("glow_mode".into(), serde_json::json!("none"));
+        } else {
+            obj.insert("glow_mode".into(), serde_json::json!("blue"));
+            if let Some((px, py, width, height, scale)) = mon_bounds {
+                obj.insert("mon_x".into(), serde_json::json!(px));
+                obj.insert("mon_y".into(), serde_json::json!(py));
+                obj.insert("mon_width".into(), serde_json::json!(width));
+                obj.insert("mon_height".into(), serde_json::json!(height));
+                obj.insert("mon_scale".into(), serde_json::json!(scale));
+                if let (Some(cx), Some(cy)) = (sx, sy) {
+                    obj.insert("relative_cursor_x".into(), serde_json::json!(cx - px as i64));
+                    obj.insert("relative_cursor_y".into(), serde_json::json!(cy - py as i64));
+                }
+            }
+        }
+    }
+    payload
+}
+
+fn parse_sse_byte_frames(buffer: &mut Vec<u8>) -> Vec<String> {
+    let mut frames = Vec::new();
+    loop {
+        let mut sep: Option<(usize, usize)> = None;
+        let len = buffer.len();
+        let mut i = 0;
+        while i + 1 < len {
+            if buffer[i] == b'\n' && buffer[i + 1] == b'\n' {
+                sep = Some((i, 2));
+                break;
+            }
+            if i + 3 < len
+                && buffer[i] == b'\r'
+                && buffer[i + 1] == b'\n'
+                && buffer[i + 2] == b'\r'
+                && buffer[i + 3] == b'\n'
+            {
+                sep = Some((i, 4));
+                break;
+            }
+            i += 1;
+        }
+        let Some((idx, delim_len)) = sep else {
+            break;
+        };
+        let raw_bytes: Vec<u8> = buffer.drain(..idx + delim_len).take(idx).collect();
+        let raw_event = String::from_utf8_lossy(&raw_bytes).replace("\r\n", "\n");
+        let mut data_lines = Vec::new();
+        for line in raw_event.lines() {
+            if let Some(rest) = line.strip_prefix("data:") {
+                data_lines.push(rest.trim_start());
+            }
+        }
+        if !data_lines.is_empty() {
+            frames.push(data_lines.join("\n"));
+        }
+    }
+    if buffer.len() > 512 * 1024 {
+        buffer.clear();
+    }
+    frames
+}
+
+fn process_overlay_state_value(
+    poll_app: &tauri::AppHandle,
+    st: &serde_json::Value,
+    was_visible: &mut bool,
+    last_monitor_bounds: &mut Option<(i32, i32, u32, u32)>,
+    last_emitted: &mut Option<serde_json::Value>,
+) {
+    let should_show = should_show_overlay(st);
+    let Some(overlay) = poll_app.get_webview_window("computer-overlay") else {
+        return;
+    };
+
+    if should_show {
+        let _ = overlay.set_ignore_cursor_events(true);
+        let sx = st.get("screen_cursor_x").and_then(|v| v.as_i64());
+        let sy = st.get("screen_cursor_y").and_then(|v| v.as_i64());
+
+        let target_mon = poll_app
+            .available_monitors()
+            .ok()
+            .and_then(|mons| {
+                if let (Some(cx), Some(cy)) = (sx, sy) {
+                    mons.iter()
+                        .find(|m| {
+                            let mp = m.position();
+                            let ms = m.size();
+                            cx >= mp.x as i64
+                                && cx < mp.x as i64 + ms.width as i64
+                                && cy >= mp.y as i64
+                                && cy < mp.y as i64 + ms.height as i64
+                        })
+                        .cloned()
+                } else {
+                    None
+                }
+            })
+            .or_else(|| poll_app.primary_monitor().ok().flatten());
+
+        let mon_bounds = target_mon.map(|mon| {
+            let sz = mon.size();
+            let pos = mon.position();
+            let scale = mon.scale_factor();
+            let bounds = (pos.x, pos.y, sz.width, sz.height);
+            if !*was_visible || *last_monitor_bounds != Some(bounds) {
+                let _ = overlay.set_position(PhysicalPosition::new(pos.x, pos.y));
+                let _ = overlay.set_size(PhysicalSize::new(sz.width, sz.height));
+                *last_monitor_bounds = Some(bounds);
+            }
+            (pos.x, pos.y, sz.width, sz.height, scale)
+        });
+
+        let payload = enrich_overlay_payload(st, mon_bounds, false);
+
+        if !*was_visible {
+            exclude_window_from_capture(&overlay);
+            let _ = overlay.show();
+            let _ = overlay.set_ignore_cursor_events(true);
+            *was_visible = true;
+        }
+        if last_emitted.as_ref() != Some(&payload) {
+            *last_emitted = Some(payload.clone());
+            let _ = overlay.emit("computer-overlay-state", payload.clone());
+            let _ = overlay.emit("computer-overlay-update", payload);
+        }
+    } else if *was_visible {
+        let payload = enrich_overlay_payload(st, None, true);
+        let _ = overlay.emit("computer-overlay-state", payload.clone());
+        let _ = overlay.emit("computer-overlay-update", payload);
+        let _ = overlay.hide();
+        let _ = overlay.set_ignore_cursor_events(true);
+        *was_visible = false;
+        *last_monitor_bounds = None;
+        *last_emitted = None;
+    }
 }
 
 #[tauri::command]
@@ -64,6 +596,7 @@ fn set_computer_overlay_visible(app: tauri::AppHandle, visible: bool) -> Result<
     if let Some(overlay) = app.get_webview_window("computer-overlay") {
         let _ = overlay.set_ignore_cursor_events(true);
         if visible {
+            exclude_window_from_capture(&overlay);
             let _ = overlay.show();
             let _ = overlay.set_ignore_cursor_events(true);
         } else {
@@ -75,20 +608,33 @@ fn set_computer_overlay_visible(app: tauri::AppHandle, visible: bool) -> Result<
 }
 
 #[tauri::command]
-fn quit_app(app: tauri::AppHandle, state: tauri::State<'_, Arc<RuntimeConnection>>) {
-    state.quitting.store(true, Ordering::SeqCst);
-    if let Some(child) = state.child.lock().unwrap().take() {
-        let _ = child.kill();
-    }
-    app.exit(0);
+async fn prepare_for_update(
+    state: tauri::State<'_, Arc<RuntimeConnection>>,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    let _ = state;
+    shutdown_sidecar_and_wait(&app).await;
+    Ok(())
 }
 
 #[tauri::command]
-fn restart_app(app: tauri::AppHandle, state: tauri::State<'_, Arc<RuntimeConnection>>) {
-    state.quitting.store(true, Ordering::SeqCst);
-    if let Some(child) = state.child.lock().unwrap().take() {
-        let _ = child.kill();
-    }
+async fn quit_app(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<RuntimeConnection>>,
+) -> Result<(), String> {
+    let _ = state;
+    shutdown_sidecar_and_wait(&app).await;
+    app.exit(0);
+    Ok(())
+}
+
+#[tauri::command]
+async fn restart_app(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<RuntimeConnection>>,
+) -> Result<(), String> {
+    let _ = state;
+    shutdown_sidecar_and_wait(&app).await;
     app.restart();
 }
 
@@ -104,12 +650,7 @@ pub fn run() {
     let port = pick_free_port();
     let token = uuid::Uuid::new_v4().to_string();
     let base_url = format!("http://127.0.0.1:{port}");
-    let conn_state = Arc::new(RuntimeConnection {
-        base_url: base_url.clone(),
-        token: token.clone(),
-        child: Mutex::new(None),
-        quitting: AtomicBool::new(false),
-    });
+    let conn_state = Arc::new(RuntimeConnection::new(base_url, token.clone()));
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
@@ -123,13 +664,14 @@ pub fn run() {
             set_pet_visible,
             is_pet_visible,
             set_computer_overlay_visible,
+            prepare_for_update,
             quit_app,
             restart_app,
         ])
         .setup(move |app| {
             let handle = app.handle();
 
-            // 1. Spawn the bundled Rust runtime sidecar
+            // 1. Spawn the bundled Rust runtime sidecar + attach Windows Job Object + pass parent PID
             if let Ok(sidecar) = app.shell().sidecar("gemini-bots-runtime") {
                 let data_dir = app
                     .path()
@@ -140,15 +682,22 @@ pub fn run() {
                     .env("GEMINI_BOTS_RUNTIME_PORT", port.to_string())
                     .env("GEMINI_BOTS_RUNTIME_TOKEN", &token)
                     .env("GEMINI_BOTS_DATA_DIR", data_dir.to_string_lossy().to_string())
+                    .env("GEMINI_BOTS_PARENT_PID", std::process::id().to_string())
                     .spawn()
                 {
+                    let pid = child.pid();
+                    *conn_state.sidecar_pid.lock().unwrap() = Some(pid);
+                    #[cfg(windows)]
+                    {
+                        *conn_state.job.lock().unwrap() = attach_pid_to_kill_on_close_job(pid);
+                    }
                     *conn_state.child.lock().unwrap() = Some(child);
                 }
             }
 
             // 2. Create floating transparent frameless always-on-top Desktop Pet Companion window
             let pet_w = 260.0f64;
-            let pet_h = 240.0f64;
+            let pet_h = 264.0f64;
             if let Ok(pet) = WebviewWindowBuilder::new(
                 handle,
                 "pet",
@@ -191,6 +740,7 @@ pub fn run() {
             .visible(false)
             .build()
             {
+                exclude_window_from_capture(&overlay);
                 if let Ok(Some(mon)) = app.primary_monitor() {
                     let sz = mon.size();
                     let pos = mon.position();
@@ -200,113 +750,120 @@ pub fn run() {
                 let _ = overlay.set_ignore_cursor_events(true);
             }
 
-            // Poll runtime computer state to drive the click-through Blue-only screen edge glow + multi-monitor Bot Cursor
+            // Stream or poll lightweight runtime computer overlay state to drive the click-through Blue screen glow + multi-monitor Bot Cursor
             {
                 let poll_app = handle.clone();
                 let poll_conn = conn_state.clone();
                 tauri::async_runtime::spawn(async move {
-                    let client = reqwest::Client::builder()
+                    let poll_client = reqwest::Client::builder()
                         .timeout(std::time::Duration::from_millis(900))
                         .build()
                         .unwrap_or_else(|_| reqwest::Client::new());
+                    let stream_client = reqwest::Client::builder()
+                        .connect_timeout(std::time::Duration::from_millis(800))
+                        .build()
+                        .unwrap_or_else(|_| reqwest::Client::new());
+
                     let mut was_visible = false;
                     let mut last_monitor_bounds: Option<(i32, i32, u32, u32)> = None;
+                    let mut last_emitted: Option<serde_json::Value> = None;
+                    let mut stream_supported = true;
+                    let mut overlay_endpoint_supported = true;
+
                     loop {
-                        let sleep_ms = if was_visible { 95 } else { 160 };
+                        if poll_conn.quitting.load(Ordering::SeqCst) {
+                            break;
+                        }
+
+                        if stream_supported {
+                            let stream_url = format!("{}/api/computer/stream", poll_conn.base_url);
+                            let stream_resp = stream_client
+                                .get(&stream_url)
+                                .header("Authorization", format!("Bearer {}", poll_conn.token))
+                                .send()
+                                .await;
+
+                            match stream_resp {
+                                Ok(mut resp) if resp.status().is_success() => {
+                                    let mut sse_bytes: Vec<u8> = Vec::new();
+                                    loop {
+                                        if poll_conn.quitting.load(Ordering::SeqCst) {
+                                            return;
+                                        }
+                                        match tokio::time::timeout(
+                                            std::time::Duration::from_secs(30),
+                                            resp.chunk(),
+                                        )
+                                        .await
+                                        {
+                                            Ok(Ok(Some(bytes))) => {
+                                                sse_bytes.extend_from_slice(&bytes);
+                                                for frame in parse_sse_byte_frames(&mut sse_bytes) {
+                                                    if let Ok(body) = serde_json::from_str::<serde_json::Value>(&frame) {
+                                                        if let Some(st) = extract_overlay_state_value(&body) {
+                                                            process_overlay_state_value(
+                                                                &poll_app,
+                                                                st,
+                                                                &mut was_visible,
+                                                                &mut last_monitor_bounds,
+                                                                &mut last_emitted,
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Ok(Ok(None)) => break, // stream closed cleanly, reconnect
+                                            Ok(Err(_)) | Err(_) => break, // error or timeout, reconnect
+                                        }
+                                    }
+                                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                                    continue;
+                                }
+                                Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
+                                    stream_supported = false;
+                                }
+                                _ => {
+                                    // Runtime still booting or transient failure; wait before retrying.
+                                    tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+                                    continue;
+                                }
+                            }
+                        }
+
+                        let sleep_ms = if was_visible { 50 } else { 160 };
                         tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
                         if poll_conn.quitting.load(Ordering::SeqCst) {
                             break;
                         }
-                        let url = format!("{}/api/computer/state", poll_conn.base_url);
-                        let resp = client
+
+                        let url = if overlay_endpoint_supported {
+                            format!("{}/api/computer/overlay-state", poll_conn.base_url)
+                        } else {
+                            format!("{}/api/computer/state", poll_conn.base_url)
+                        };
+
+                        let resp = poll_client
                             .get(&url)
                             .header("Authorization", format!("Bearer {}", poll_conn.token))
                             .send()
                             .await;
+
                         if let Ok(r) = resp {
+                            if r.status() == reqwest::StatusCode::NOT_FOUND && overlay_endpoint_supported {
+                                overlay_endpoint_supported = false;
+                                continue;
+                            }
                             if r.status().is_success() {
                                 if let Ok(txt) = r.text().await {
                                     if let Ok(body) = serde_json::from_str::<serde_json::Value>(&txt) {
-                                        if let Some(st) = body.get("state") {
-                                            let glow_mode = st.get("glow_mode").and_then(|v| v.as_str()).unwrap_or("none");
-                                            let phase = st.get("phase").and_then(|v| v.as_str()).unwrap_or("idle");
-                                            let active = st.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
-                                            let is_terminal_phase = matches!(phase, "idle" | "done" | "error");
-                                            let should_show = glow_mode == "blue"
-                                                && !is_terminal_phase
-                                                && (active || matches!(phase, "planning" | "executing" | "verifying"));
-                                            if let Some(overlay) = poll_app.get_webview_window("computer-overlay") {
-                                                let mut payload = st.clone();
-                                                if should_show {
-                                                    let _ = overlay.set_ignore_cursor_events(true);
-                                                    let sx = st.get("screen_cursor_x").and_then(|v| v.as_i64());
-                                                    let sy = st.get("screen_cursor_y").and_then(|v| v.as_i64());
-
-                                                    let target_mon = poll_app
-                                                        .available_monitors()
-                                                        .ok()
-                                                        .and_then(|mons| {
-                                                            if let (Some(cx), Some(cy)) = (sx, sy) {
-                                                                mons.iter()
-                                                                    .find(|m| {
-                                                                        let mp = m.position();
-                                                                        let ms = m.size();
-                                                                        cx >= mp.x as i64
-                                                                            && cx < mp.x as i64 + ms.width as i64
-                                                                            && cy >= mp.y as i64
-                                                                            && cy < mp.y as i64 + ms.height as i64
-                                                                    })
-                                                                    .cloned()
-                                                            } else {
-                                                                None
-                                                            }
-                                                        })
-                                                        .or_else(|| poll_app.primary_monitor().ok().flatten());
-
-                                                    if let Some(mon) = target_mon {
-                                                        let sz = mon.size();
-                                                        let pos = mon.position();
-                                                        let scale = mon.scale_factor();
-                                                        let bounds = (pos.x, pos.y, sz.width, sz.height);
-                                                        if !was_visible || last_monitor_bounds != Some(bounds) {
-                                                            let _ = overlay.set_position(PhysicalPosition::new(pos.x, pos.y));
-                                                            let _ = overlay.set_size(PhysicalSize::new(sz.width, sz.height));
-                                                            last_monitor_bounds = Some(bounds);
-                                                        }
-                                                        if let Some(obj) = payload.as_object_mut() {
-                                                            obj.insert("glow_mode".into(), serde_json::json!("blue"));
-                                                            obj.insert("mon_x".into(), serde_json::json!(pos.x));
-                                                            obj.insert("mon_y".into(), serde_json::json!(pos.y));
-                                                            obj.insert("mon_width".into(), serde_json::json!(sz.width));
-                                                            obj.insert("mon_height".into(), serde_json::json!(sz.height));
-                                                            obj.insert("mon_scale".into(), serde_json::json!(scale));
-                                                            if let (Some(cx), Some(cy)) = (sx, sy) {
-                                                                obj.insert("relative_cursor_x".into(), serde_json::json!(cx - pos.x as i64));
-                                                                obj.insert("relative_cursor_y".into(), serde_json::json!(cy - pos.y as i64));
-                                                            }
-                                                        }
-                                                    }
-
-                                                    if !was_visible {
-                                                        let _ = overlay.show();
-                                                        let _ = overlay.set_ignore_cursor_events(true);
-                                                        was_visible = true;
-                                                    }
-                                                    let _ = overlay.emit("computer-overlay-state", payload.clone());
-                                                    let _ = overlay.emit("computer-overlay-update", payload);
-                                                } else if was_visible {
-                                                    if let Some(obj) = payload.as_object_mut() {
-                                                        obj.insert("active".into(), serde_json::json!(false));
-                                                        obj.insert("glow_mode".into(), serde_json::json!("none"));
-                                                    }
-                                                    let _ = overlay.emit("computer-overlay-state", payload.clone());
-                                                    let _ = overlay.emit("computer-overlay-update", payload);
-                                                    let _ = overlay.hide();
-                                                    let _ = overlay.set_ignore_cursor_events(true);
-                                                    was_visible = false;
-                                                    last_monitor_bounds = None;
-                                                }
-                                            }
+                                        if let Some(st) = extract_overlay_state_value(&body) {
+                                            process_overlay_state_value(
+                                                &poll_app,
+                                                st,
+                                                &mut was_visible,
+                                                &mut last_monitor_bounds,
+                                                &mut last_emitted,
+                                            );
                                         }
                                     }
                                 }
@@ -365,17 +922,19 @@ pub fn run() {
                         }
                         "restart_studio" => {
                             state_for_menu.quitting.store(true, Ordering::SeqCst);
-                            if let Some(child) = state_for_menu.child.lock().unwrap().take() {
-                                let _ = child.kill();
-                            }
-                            app_h.restart();
+                            let h = app_h.clone();
+                            tauri::async_runtime::spawn(async move {
+                                shutdown_sidecar_and_wait(&h).await;
+                                h.restart();
+                            });
                         }
                         "quit_studio" => {
                             state_for_menu.quitting.store(true, Ordering::SeqCst);
-                            if let Some(child) = state_for_menu.child.lock().unwrap().take() {
-                                let _ = child.kill();
-                            }
-                            app_h.exit(0);
+                            let h = app_h.clone();
+                            tauri::async_runtime::spawn(async move {
+                                shutdown_sidecar_and_wait(&h).await;
+                                h.exit(0);
+                            });
                         }
                         _ => {}
                     })
@@ -402,22 +961,173 @@ pub fn run() {
         .expect("Failed to launch Gemini Bots Studio window");
 
     let exit_state = app.state::<Arc<RuntimeConnection>>().inner().clone();
-    app.run(move |_app_handle, event| {
+    app.run(move |app_handle, event| {
         match event {
-            RunEvent::ExitRequested { code: Some(_), .. } | RunEvent::Exit => {
-                exit_state.quitting.store(true, Ordering::SeqCst);
-                if let Some(child) = exit_state.child.lock().unwrap().take() {
-                    let _ = child.kill();
-                }
+            RunEvent::ExitRequested { code: Some(_), .. } => {
+                tauri::async_runtime::block_on(shutdown_connection_and_wait_opts(
+                    &exit_state,
+                    Some(app_handle),
+                    false,
+                ));
             }
             RunEvent::ExitRequested { code: None, .. } => {
                 if exit_state.quitting.load(Ordering::SeqCst) {
-                    if let Some(child) = exit_state.child.lock().unwrap().take() {
-                        let _ = child.kill();
-                    }
+                    tauri::async_runtime::block_on(shutdown_connection_and_wait_opts(
+                        &exit_state,
+                        Some(app_handle),
+                        false,
+                    ));
                 }
+            }
+            RunEvent::Exit => {
+                tauri::async_runtime::block_on(shutdown_connection_and_wait_opts(
+                    &exit_state,
+                    Some(app_handle),
+                    false,
+                ));
             }
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn job_guard_terminates_child_process_on_drop() {
+        use std::os::windows::process::CommandExt;
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn dummy child");
+        let pid = child.id();
+        let sync_h = open_process_for_sync(pid).expect("open process handle");
+        let job = attach_pid_to_kill_on_close_job(pid).expect("attach job");
+
+        // Process should still be running while JobGuard is alive
+        assert!(!wait_for_handle_exit(&sync_h, 50));
+
+        // Dropping JobGuard must terminate the process and close the job handle
+        drop(job);
+        assert!(wait_for_handle_exit(&sync_h, 2500));
+        let _ = child.wait();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shutdown_connection_calls_http_shutdown_and_cleans_up_process() {
+        use std::io::{Read, Write};
+        use std::os::windows::process::CommandExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let port = listener.local_addr().unwrap().port();
+        let req_seen = Arc::new(Mutex::new(String::new()));
+        let req_seen_srv = req_seen.clone();
+
+        let srv_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                *req_seen_srv.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+            }
+        });
+
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn mock sidecar");
+        let pid = child.id();
+        let sync_h = open_process_for_sync(pid).expect("sync handle");
+        let job = attach_pid_to_kill_on_close_job(pid);
+
+        let conn = Arc::new(RuntimeConnection::new(
+            format!("http://127.0.0.1:{port}"),
+            "test-secret-tok".into(),
+        ));
+        *conn.sidecar_pid.lock().unwrap() = Some(pid);
+        *conn.job.lock().unwrap() = job;
+
+        // Exercise concurrent shutdown callers to verify shutdown_lock serializes gracefully.
+        let c1 = conn.clone();
+        let c2 = conn.clone();
+        tauri::async_runtime::block_on(async move {
+            let t1 = tauri::async_runtime::spawn(async move {
+                shutdown_connection_and_wait(&c1, None).await;
+            });
+            let t2 = tauri::async_runtime::spawn(async move {
+                shutdown_connection_and_wait(&c2, None).await;
+            });
+            t1.await.expect("shutdown task 1");
+            t2.await.expect("shutdown task 2");
+        });
+
+        assert!(conn.quitting.load(Ordering::SeqCst));
+        assert!(conn.sidecar_pid.lock().unwrap().is_none());
+        assert!(conn.job.lock().unwrap().is_none());
+        assert!(wait_for_handle_exit(&sync_h, 2500));
+
+        let _ = srv_handle.join();
+        let recorded = req_seen.lock().unwrap().clone();
+        assert!(recorded.contains("POST /api/system/shutdown"));
+        assert!(recorded.contains("authorization: Bearer test-secret-tok") || recorded.contains("Authorization: Bearer test-secret-tok"));
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn overlay_payload_helpers_normalize_and_parse_sse() {
+        let state = serde_json::json!({
+            "active": true,
+            "phase": "executing",
+            "glow_mode": "blue",
+            "target_window": "Notepad",
+            "action_summary": "Typing text",
+            "active_bot": "Atlas",
+            "cursor_x": 300,
+            "cursor_y": 200,
+            "screen_cursor_x": 2220,
+            "screen_cursor_y": 350,
+            "capture_origin_x": 1920,
+            "capture_origin_y": 0,
+            "capture_scale": 0.75,
+            "cursor_action": "click",
+            "updated_at": "2026-12-01T10:00:00Z"
+        });
+        assert!(should_show_overlay(&state));
+
+        let enriched = enrich_overlay_payload(&state, Some((1920, 0, 2560, 1440, 1.25)), false);
+        assert_eq!(enriched["relative_cursor_x"], 300);
+        assert_eq!(enriched["relative_cursor_y"], 350);
+        assert_eq!(enriched["screen_cursor_x"], 2220);
+        assert_eq!(enriched["capture_origin_x"], 1920);
+        assert_eq!(enriched["capture_scale"], 0.75);
+        assert_eq!(enriched["cursor_action"], "click");
+        assert_eq!(enriched["updated_at"], "2026-12-01T10:00:00Z");
+        assert_eq!(enriched["active_bot_name"], "Atlas");
+        assert_eq!(enriched["action_badge"], "Typing text");
+        assert_eq!(enriched["active_window_title"], "Notepad");
+
+        let hidden = enrich_overlay_payload(&state, None, true);
+        assert_eq!(hidden["active"], false);
+        assert_eq!(hidden["glow_mode"], "none");
+
+        // Split multi-byte UTF-8 sequence ('·' = [0xC2, 0xB7]) across two TCP chunks
+        let full = "event: computer\r\ndata: {\"action_summary\":\"Atlas · click\"}\r\n\r\ndata: {\"phase\":\"done\"}";
+        let split_at = full.as_bytes().windows(2).position(|w| w == [0xC2, 0xB7]).unwrap() + 1;
+        let mut buf = full.as_bytes()[..split_at].to_vec();
+        assert!(parse_sse_byte_frames(&mut buf).is_empty());
+        buf.extend_from_slice(&full.as_bytes()[split_at..]);
+        let frames = parse_sse_byte_frames(&mut buf);
+        assert_eq!(frames, vec!["{\"action_summary\":\"Atlas · click\"}"]);
+        assert_eq!(String::from_utf8_lossy(&buf), "data: {\"phase\":\"done\"}");
+    }
 }

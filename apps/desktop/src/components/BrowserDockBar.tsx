@@ -3,6 +3,7 @@ import {
   Activity,
   AlertTriangle,
   CheckCircle2,
+  Copy,
   Crosshair,
   Globe,
   Lock,
@@ -10,6 +11,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Search,
   Send,
   ShieldCheck,
   Square,
@@ -293,6 +295,39 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
     }
   };
 
+  const handleDiscoverChrome = async () => {
+    setBusy(true);
+    setErrorMsg('');
+    try {
+      const res = await client.discoverBrowserProfiles();
+      if (Array.isArray(res.profiles) && res.profiles.length > 0) {
+        setProfiles(res.profiles);
+      } else {
+        await refreshProfiles();
+      }
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to scan local browser profiles');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCloneSafeCopy = async (profileId: string) => {
+    setBusy(true);
+    setErrorMsg('');
+    try {
+      const res = await client.cloneBrowserProfile(profileId);
+      await refreshProfiles();
+      if (res.profile?.id) {
+        selectProfile(res.profile.id);
+      }
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to clone Chrome profile');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleTogglePicker = async () => {
     setErrorMsg('');
     try {
@@ -446,10 +481,39 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
                   data-testid={`browser-profile-${p.id}`}
                   className={`tab-btn ${isSelected ? 'active' : ''}`}
                   onClick={() => selectProfile(p.id)}
-                  title={p.user_data_dir || p.name}
+                  title={p.account_email ? `${p.user_data_dir} (${p.account_email})` : p.user_data_dir || p.name}
                 >
-                  {p.name}
+                  <span>{p.name}</span>
+                  {p.browser_family && (
+                    <span className="badge" style={{ marginLeft: 4, fontSize: 9.5, padding: '0 4px' }}>
+                      {p.browser_family}
+                    </span>
+                  )}
+                  {p.kind === 'user_chrome_clone' && (
+                    <span className="badge ok" style={{ marginLeft: 4, fontSize: 9.5, padding: '0 4px' }}>
+                      Clone
+                    </span>
+                  )}
                 </button>
+                {p.is_detected && (
+                  <button
+                    type="button"
+                    aria-label={`Clone safe copy of ${p.name}`}
+                    data-testid={`browser-clone-profile-${p.id}`}
+                    title="Clone into a safe automation copy (avoids Chrome 136 default dir lock)"
+                    onClick={() => void handleCloneSafeCopy(p.id)}
+                    style={{
+                      border: 'none',
+                      background: 'transparent',
+                      color: 'var(--accent-blue)',
+                      cursor: 'pointer',
+                      padding: '2px 4px',
+                      display: 'inline-flex',
+                    }}
+                  >
+                    <Copy size={11} />
+                  </button>
+                )}
                 {!isBuiltIn && (
                   <button
                     type="button"
@@ -472,6 +536,18 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
             );
           })}
         </div>
+
+        <button
+          type="button"
+          className="pill-btn"
+          style={{ minHeight: 27, padding: '0 9px', fontSize: 11.5 }}
+          data-testid="browser-detect-chrome-btn"
+          disabled={busy}
+          onClick={() => void handleDiscoverChrome()}
+          title="Scan local Chrome, Edge, and Brave user profiles"
+        >
+          <Search size={12} /> Detect Chrome
+        </button>
 
         <button
           type="button"

@@ -37,6 +37,7 @@ import type {
   DiscoveredDbCandidate,
   DiscoveredHttpEndpoint,
   DocumentExtractResult,
+  GitHubWorkspaceStatus,
   HttpHistoryItem,
   HttpRequestResult,
   LeakScanReport,
@@ -44,6 +45,7 @@ import type {
   PortProbeResult,
   RuntimeApiClient,
   SavedDbConnection,
+  ServiceConnectorRecord,
   VaultEnvOverview,
 } from '../lib/runtime';
 import { StudioSelect } from './StudioSelect';
@@ -172,12 +174,26 @@ export const WorkbenchToolsDrawer: React.FC<WorkbenchToolsDrawerProps> = ({
   const [probeResult, setProbeResult] = useState<PortProbeResult | null>(null);
   const [portActionStatus, setPortActionStatus] = useState('');
 
-  // --- CI State ---
+  // --- CI & Service Deploy State ---
   const [ciRunsData, setCiRunsData] = useState<CiRunsResponse | null>(null);
   const [ciLoading, setCiLoading] = useState(false);
   const [ciErr, setCiErr] = useState('');
   const [ciDiag, setCiDiag] = useState<CiDiagnosisReport | null>(null);
   const [ciDiagLoading, setCiDiagLoading] = useState<number | null>(null);
+  const [ghStatus, setGhStatus] = useState<GitHubWorkspaceStatus | null>(null);
+  const [ghCommitMsg, setGhCommitMsg] = useState('');
+  const [ghConfirmPush, setGhConfirmPush] = useState(false);
+  const [ghPushBusy, setGhPushBusy] = useState(false);
+  const [ghActionNotice, setGhActionNotice] = useState('');
+  const [connectors, setConnectors] = useState<ServiceConnectorRecord[]>([]);
+  const [renderServices, setRenderServices] = useState<any[]>([]);
+  const [vercelProjects, setVercelProjects] = useState<any[]>([]);
+  const [selectedRenderSvc, setSelectedRenderSvc] = useState('');
+  const [selectedVercelProj, setSelectedVercelProj] = useState('');
+  const [deployLogsPreview, setDeployLogsPreview] = useState('');
+  const [deployBusy, setDeployBusy] = useState(false);
+  const [vaultSyncBusy, setVaultSyncBusy] = useState(false);
+  const [vaultSyncNotice, setVaultSyncNotice] = useState('');
 
   // --- API Tester State ---
   const [endpoints, setEndpoints] = useState<DiscoveredHttpEndpoint[]>([]);
@@ -289,19 +305,52 @@ export const WorkbenchToolsDrawer: React.FC<WorkbenchToolsDrawerProps> = ({
     }
   }, [client]);
 
+  const loadConnectorTargets = useCallback(async () => {
+    try {
+      const cRes = await client.listConnectors();
+      const conns = cRes.connectors || [];
+      setConnectors(conns);
+      if (conns.some((c) => c.provider === 'render' && c.status === 'connected')) {
+        const rs = await client.listRenderServices().catch(() => ({ services: [] }));
+        const list = rs.services || [];
+        setRenderServices(list);
+        if (!selectedRenderSvc && list[0]?.service?.id) {
+          setSelectedRenderSvc(list[0].service.id);
+        }
+      } else {
+        setRenderServices([]);
+      }
+      if (conns.some((c) => c.provider === 'vercel' && c.status === 'connected')) {
+        const vp = await client.listVercelProjects().catch(() => ({ projects: [] }));
+        const list = vp.projects || [];
+        setVercelProjects(list);
+        if (!selectedVercelProj && (list[0]?.id || list[0]?.name)) {
+          setSelectedVercelProj(list[0].id || list[0].name);
+        }
+      } else {
+        setVercelProjects([]);
+      }
+    } catch {}
+  }, [client, selectedRenderSvc, selectedVercelProj]);
+
   const loadCi = useCallback(async () => {
     if (!workspaceRoot) return;
     setCiLoading(true);
     setCiErr('');
     try {
-      const res = await client.listCiRuns(workspaceRoot);
+      const [res, gs] = await Promise.all([
+        client.listCiRuns(workspaceRoot),
+        client.getGitHubWorkspaceStatus(workspaceRoot).catch(() => null),
+      ]);
       setCiRunsData(res);
+      setGhStatus(gs);
+      await loadConnectorTargets();
     } catch (err: any) {
       setCiErr(err?.message || 'Failed to load GitHub Actions runs');
     } finally {
       setCiLoading(false);
     }
-  }, [client, workspaceRoot]);
+  }, [client, workspaceRoot, loadConnectorTargets]);
 
   const loadApiTesterData = useCallback(async () => {
     setApiErr('');
@@ -340,12 +389,122 @@ export const WorkbenchToolsDrawer: React.FC<WorkbenchToolsDrawerProps> = ({
     try {
       const res = await client.getVaultEnv(workspaceRoot);
       setVaultOverview(res.overview);
+      await loadConnectorTargets();
     } catch (err: any) {
       setVaultErr(err?.message || 'Failed to load .env Vault');
     } finally {
       setVaultBusy(false);
     }
-  }, [client, workspaceRoot]);
+  }, [client, workspaceRoot, loadConnectorTargets]);
+
+  const handleGitCommitQuick = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!workspaceRoot || !ghCommitMsg.trim()) return;
+    setGhPushBusy(true);
+    setGhActionNotice('');
+    try {
+      await client.githubCommit({
+        workspace_root: workspaceRoot,
+        message: ghCommitMsg.trim(),
+        stage_all: true,
+      });
+      setGhCommitMsg('');
+      setGhActionNotice('Committed cleanly (Leak Guard passed).');
+      await loadCi();
+      onWorkspaceMutated?.();
+    } catch (err: any) {
+      setGhActionNotice(`Commit blocked: ${err?.message || 'Failed'}`);
+    } finally {
+      setGhPushBusy(false);
+    }
+  };
+
+  const handleGitPushConfirmed = async () => {
+    if (!workspaceRoot) return;
+    setGhPushBusy(true);
+    setGhActionNotice('');
+    try {
+      const res = await client.githubPush({
+        workspace_root: workspaceRoot,
+        confirmed: true,
+      });
+      setGhConfirmPush(false);
+      setGhActionNotice(`Pushed to ${res.remote || 'origin'}/${res.branch || 'branch'}.`);
+      await loadCi();
+    } catch (err: any) {
+      setGhActionNotice(`Push blocked: ${err?.message || 'Failed'}`);
+    } finally {
+      setGhPushBusy(false);
+    }
+  };
+
+  const handleTriggerRenderDeploy = async () => {
+    if (!selectedRenderSvc) return;
+    setDeployBusy(true);
+    setDeployLogsPreview('');
+    try {
+      const res = await client.triggerRenderDeploy({ service_id: selectedRenderSvc });
+      setGhActionNotice(`Triggered Render deploy for ${selectedRenderSvc}.`);
+      setDeployLogsPreview(JSON.stringify(res.deploy, null, 2));
+    } catch (err: any) {
+      setGhActionNotice(`Render deploy failed: ${err?.message || 'Error'}`);
+    } finally {
+      setDeployBusy(false);
+    }
+  };
+
+  const handleTriggerVercelDeploy = async () => {
+    if (!selectedVercelProj) return;
+    setDeployBusy(true);
+    setDeployLogsPreview('');
+    try {
+      const res = await client.triggerVercelDeploy({ project_name: selectedVercelProj, target: 'preview' });
+      setGhActionNotice(`Triggered Vercel preview deploy for ${selectedVercelProj}.`);
+      setDeployLogsPreview(JSON.stringify(res.deployment, null, 2));
+    } catch (err: any) {
+      setGhActionNotice(`Vercel deploy failed: ${err?.message || 'Error'}`);
+    } finally {
+      setDeployBusy(false);
+    }
+  };
+
+  const handleSyncVaultToService = async (provider: 'render' | 'vercel') => {
+    if (!workspaceRoot) return;
+    const keys = [
+      ...(vaultOverview?.files.find((f) => f.file === vaultSelectedFile)?.entries || []).map((e) => e.key),
+      ...(vaultOverview?.vault_secrets || []).map((s) => s.key_name),
+    ];
+    const uniqueKeys = Array.from(new Set(keys.filter(Boolean)));
+    if (uniqueKeys.length === 0) {
+      setVaultSyncNotice('No keys in current Vault/env selection to sync.');
+      return;
+    }
+    setVaultSyncBusy(true);
+    setVaultSyncNotice('');
+    try {
+      if (provider === 'render') {
+        if (!selectedRenderSvc) throw new Error('Select a Render service first');
+        const res = await client.syncRenderEnvVars({
+          service_id: selectedRenderSvc,
+          secret_keys: uniqueKeys,
+          workspace_root: workspaceRoot,
+        });
+        setVaultSyncNotice(`Synced ${res.synced_keys.length} key(s) to Render (${res.service_id}).`);
+      } else {
+        if (!selectedVercelProj) throw new Error('Select a Vercel project first');
+        const res = await client.syncVercelEnvVars({
+          project_id: selectedVercelProj,
+          secret_keys: uniqueKeys,
+          workspace_root: workspaceRoot,
+        });
+        setVaultSyncNotice(`Synced ${res.synced_keys.length} key(s) to Vercel (${res.project_id}).`);
+      }
+    } catch (err: any) {
+      setVaultSyncNotice(`Sync failed: ${err?.message || 'Error'}`);
+    } finally {
+      setVaultSyncBusy(false);
+    }
+  };
 
   const loadRulesData = useCallback(async () => {
     if (!workspaceRoot) return;
@@ -1212,6 +1371,137 @@ export const WorkbenchToolsDrawer: React.FC<WorkbenchToolsDrawerProps> = ({
                     )}
                   </div>
                 )}
+
+                {/* R6: GitHub Commit / Gated Push & Render / Vercel Quick Deploy */}
+                <div
+                  data-testid="ci-service-deploy-card"
+                  style={{
+                    display: 'grid',
+                    gap: 8,
+                    padding: 10,
+                    borderRadius: 10,
+                    background: 'var(--chrome)',
+                    border: '1px solid var(--border)',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+                    <strong style={{ fontSize: 12.5 }}>Git Commit, Gated Push &amp; Cloud Deploy</strong>
+                    {ghStatus?.branch && (
+                      <span className="badge blue" style={{ fontFamily: 'var(--font-mono)' }}>
+                        {ghStatus.branch} ({ghStatus.dirty_count} change{ghStatus.dirty_count === 1 ? '' : 's'})
+                      </span>
+                    )}
+                  </div>
+
+                  {ghStatus?.is_git && (
+                    <form onSubmit={handleGitCommitQuick} style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      <input
+                        className="studio-input compact"
+                        style={{ flex: '1 1 200px' }}
+                        data-testid="ci-git-commit-input"
+                        placeholder="Commit message (Leak Guard checked)"
+                        value={ghCommitMsg}
+                        onChange={(e) => setGhCommitMsg(e.target.value)}
+                      />
+                      <button
+                        type="submit"
+                        className="pill-btn"
+                        disabled={ghPushBusy || !ghCommitMsg.trim()}
+                        data-testid="ci-git-commit-btn"
+                      >
+                        <Save size={12} /> Commit
+                      </button>
+                      {!ghConfirmPush ? (
+                        <button
+                          type="button"
+                          className="pill-btn primary"
+                          disabled={ghPushBusy}
+                          data-testid="ci-git-push-btn"
+                          onClick={() => setGhConfirmPush(true)}
+                        >
+                          <Upload size={12} /> Push Branch...
+                        </button>
+                      ) : (
+                        <div style={{ display: 'inline-flex', gap: 5, alignItems: 'center' }}>
+                          <button
+                            type="button"
+                            className="pill-btn primary"
+                            disabled={ghPushBusy}
+                            data-testid="ci-git-push-confirm-btn"
+                            onClick={() => void handleGitPushConfirmed()}
+                          >
+                            Confirm Push to Origin
+                          </button>
+                          <button
+                            type="button"
+                            className="pill-btn"
+                            onClick={() => setGhConfirmPush(false)}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      )}
+                    </form>
+                  )}
+
+                  {(renderServices.length > 0 || vercelProjects.length > 0) && (
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                      {renderServices.length > 0 && (
+                        <div style={{ display: 'inline-flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                          <StudioSelect
+                            ariaLabel="Render Service"
+                            value={selectedRenderSvc}
+                            onChange={setSelectedRenderSvc}
+                            options={renderServices.map((s) => ({
+                              value: s.service?.id || s.id || '',
+                              label: `Render: ${s.service?.name || s.name || s.id}`,
+                            }))}
+                          />
+                          <button
+                            type="button"
+                            className="pill-btn primary"
+                            disabled={deployBusy || !selectedRenderSvc}
+                            onClick={() => void handleTriggerRenderDeploy()}
+                          >
+                            Deploy Render
+                          </button>
+                        </div>
+                      )}
+                      {vercelProjects.length > 0 && (
+                        <div style={{ display: 'inline-flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                          <StudioSelect
+                            ariaLabel="Vercel Project"
+                            value={selectedVercelProj}
+                            onChange={setSelectedVercelProj}
+                            options={vercelProjects.map((p) => ({
+                              value: p.name || p.id || '',
+                              label: `Vercel: ${p.name || p.id}`,
+                            }))}
+                          />
+                          <button
+                            type="button"
+                            className="pill-btn primary"
+                            disabled={deployBusy || !selectedVercelProj}
+                            onClick={() => void handleTriggerVercelDeploy()}
+                          >
+                            Deploy Vercel
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {ghActionNotice && (
+                    <div style={{ fontSize: 12, color: ghActionNotice.includes('blocked') || ghActionNotice.includes('failed') ? 'var(--danger)' : 'var(--ok)' }}>
+                      {ghActionNotice}
+                    </div>
+                  )}
+                  {deployLogsPreview && (
+                    <pre className="diff-view" style={{ maxHeight: 120, margin: 0 }}>
+                      {deployLogsPreview}
+                    </pre>
+                  )}
+                </div>
               </>
             )}
           </div>
@@ -2273,6 +2563,56 @@ export const WorkbenchToolsDrawer: React.FC<WorkbenchToolsDrawerProps> = ({
                         </div>
                       );
                     })}
+                  </div>
+                )}
+
+                {(renderServices.length > 0 || vercelProjects.length > 0) && (
+                  <div
+                    data-testid="vault-env-sync-card"
+                    style={{
+                      display: 'grid',
+                      gap: 8,
+                      padding: 9,
+                      borderRadius: 9,
+                      border: '1px solid var(--border)',
+                      background: 'var(--chrome)',
+                    }}
+                  >
+                    <strong style={{ fontSize: 12 }}>Sync Encrypted Vault Env Vars (Server-Side)</strong>
+                    <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                      Pushes keys from your selected env/Vault directly to connected hosts without exposing plaintext values in the UI.
+                    </div>
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                      {renderServices.length > 0 && (
+                        <button
+                          type="button"
+                          className="pill-btn primary"
+                          style={{ minHeight: 26, fontSize: 11.5 }}
+                          disabled={vaultSyncBusy || !selectedRenderSvc}
+                          data-testid="vault-sync-render-btn"
+                          onClick={() => void handleSyncVaultToService('render')}
+                        >
+                          Sync to Render ({selectedRenderSvc})
+                        </button>
+                      )}
+                      {vercelProjects.length > 0 && (
+                        <button
+                          type="button"
+                          className="pill-btn primary"
+                          style={{ minHeight: 26, fontSize: 11.5 }}
+                          disabled={vaultSyncBusy || !selectedVercelProj}
+                          data-testid="vault-sync-vercel-btn"
+                          onClick={() => void handleSyncVaultToService('vercel')}
+                        >
+                          Sync to Vercel ({selectedVercelProj})
+                        </button>
+                      )}
+                    </div>
+                    {vaultSyncNotice && (
+                      <div style={{ fontSize: 11.5, color: vaultSyncNotice.startsWith('Sync failed') ? 'var(--danger)' : 'var(--ok)' }}>
+                        {vaultSyncNotice}
+                      </div>
+                    )}
                   </div>
                 )}
               </>

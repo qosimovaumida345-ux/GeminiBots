@@ -1,6 +1,13 @@
 import React, { useEffect, useState } from 'react';
-import { Plus, Save, Sparkles, RotateCcw, MessageSquare, Users } from 'lucide-react';
-import type { BotProfile, RuntimeApiClient, SquadPresetId } from '../lib/runtime';
+import { Plus, Save, Sparkles, RotateCcw, MessageSquare, Users, Globe, Search } from 'lucide-react';
+import type {
+  BotBrowserPermissionRecord,
+  BotBrowserPermissionValue,
+  BotProfile,
+  BrowserProfileRecord,
+  RuntimeApiClient,
+  SquadPresetId,
+} from '../lib/runtime';
 import { StudioSelect } from './StudioSelect';
 import {
   BOT_FINISHES,
@@ -83,6 +90,9 @@ export const BotStudioView: React.FC<Props> = ({
   const [promptInput, setPromptInput] = useState('');
   const [shapeInput, setShapeInput] = useState<BotShape>('squircle');
   const [finishInput, setFinishInput] = useState<BotFinish>('studio_obsidian');
+  const [browserProfiles, setBrowserProfiles] = useState<BrowserProfileRecord[]>([]);
+  const [permByProfile, setPermByProfile] = useState<Record<string, BotBrowserPermissionRecord>>({});
+  const [detectingProfiles, setDetectingProfiles] = useState(false);
 
   const focusedBot = bots.find((b) => b.id === focusedId) || bots[0] || null;
 
@@ -97,6 +107,57 @@ export const BotStudioView: React.FC<Props> = ({
     setShapeInput(av.shape);
     setFinishInput(normalizeBotFinish(av.finish));
   }, [focusedBot, creating, avatarMap]);
+
+  const loadBrowserPermissions = async (botId: string) => {
+    try {
+      const [profRes, permRes] = await Promise.all([
+        client.listBrowserProfiles(),
+        client.listBotBrowserPermissions(botId),
+      ]);
+      setBrowserProfiles(profRes.profiles || []);
+      const map: Record<string, BotBrowserPermissionRecord> = {};
+      for (const p of permRes.permissions || []) {
+        map[p.profile_id] = p;
+      }
+      setPermByProfile(map);
+    } catch {
+      // Offline / optional runtime routes
+    }
+  };
+
+  useEffect(() => {
+    if (!creating && focusedBot?.id) {
+      void loadBrowserPermissions(focusedBot.id);
+    }
+  }, [creating, focusedBot?.id]);
+
+  const handleDetectProfilesInBotStudio = async () => {
+    setDetectingProfiles(true);
+    try {
+      const res = await client.discoverBrowserProfiles();
+      setBrowserProfiles(res.profiles || []);
+      setNotice(`Detected ${res.profiles?.length ?? 0} browser profile(s).`);
+    } catch (err: any) {
+      setNotice(`Error detecting profiles: ${err?.message || 'Failed'}`);
+    } finally {
+      setDetectingProfiles(false);
+    }
+  };
+
+  const handleSetProfilePermission = async (profileId: string, permission: BotBrowserPermissionValue) => {
+    if (!focusedBot) return;
+    try {
+      const res = await client.setBotBrowserPermission(focusedBot.id, {
+        profile_id: profileId,
+        permission,
+        granted_by: 'user_bot_studio',
+      });
+      setPermByProfile((prev) => ({ ...prev, [profileId]: res.permission }));
+      setNotice(`Updated browser access for ${focusedBot.name}: ${permission}.`);
+    } catch (err: any) {
+      setNotice(`Error updating permission: ${err?.message || 'Failed'}`);
+    }
+  };
 
   const startNewBot = () => {
     setCreating(true);
@@ -168,7 +229,7 @@ export const BotStudioView: React.FC<Props> = ({
           }),
         });
         await onAvatarChange(focusedBot.id, { shape: shapeInput, finish: finishInput });
-        setNotice(`Bot updated (version v${focusedBot.version + 1}).`);
+        setNotice('Bot saved.');
       }
       await onReload();
     } catch (err: any) {
@@ -193,7 +254,7 @@ export const BotStudioView: React.FC<Props> = ({
           <div>
             <h2 style={{ margin: 0, textWrap: 'balance' }}>Bot Studio</h2>
             <p style={{ margin: '4px 0 0', color: 'var(--text-muted)' }}>
-              Customize silhouette, surface palette, mood animations, and versioned instructions.
+              Customize silhouette, surface palette, mood animations, instructions, and browser profile access.
             </p>
           </div>
           <button
@@ -269,7 +330,6 @@ export const BotStudioView: React.FC<Props> = ({
                     <div style={{ minWidth: 0, flex: 1, textAlign: 'left' }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                         <strong style={{ fontSize: 13.5 }}>{b.name}</strong>
-                        <span className="badge num-tabular">v{b.version}</span>
                       </div>
                       <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
                         {b.role} | {b.model_policy}
@@ -423,7 +483,7 @@ export const BotStudioView: React.FC<Props> = ({
 
             <label style={{ display: 'grid', gap: 4 }}>
               <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                System Prompt (versioned on save)
+                System Prompt
               </span>
               <textarea
                 rows={4}
@@ -432,6 +492,97 @@ export const BotStudioView: React.FC<Props> = ({
                 className="studio-input"
               />
             </label>
+
+            {!creating && focusedBot && (
+              <div
+                data-testid="bot-browser-permissions-section"
+                style={{
+                  display: 'grid',
+                  gap: 8,
+                  padding: 10,
+                  borderRadius: 10,
+                  background: 'var(--chrome)',
+                  border: '1px solid var(--border)',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <Globe size={14} color="var(--accent-blue)" />
+                    <strong style={{ fontSize: 12.5 }}>Chrome &amp; Browser Profile Access</strong>
+                  </div>
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    style={{ minHeight: 26, fontSize: 11.5 }}
+                    data-testid="bot-studio-detect-chrome-btn"
+                    disabled={detectingProfiles}
+                    onClick={() => void handleDetectProfilesInBotStudio()}
+                  >
+                    <Search size={12} /> {detectingProfiles ? 'Scanning...' : 'Detect Local Chrome'}
+                  </button>
+                </div>
+                <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                  Control which browser profiles <strong>{focusedBot.name}</strong> can access automatically, prompt on use, or block.
+                </div>
+                <div style={{ display: 'grid', gap: 6 }}>
+                  {browserProfiles.length === 0 ? (
+                    <div style={{ fontSize: 12, color: 'var(--text-subtle)' }}>
+                      Click Detect Local Chrome to list installed Chrome, Edge, or Brave profiles.
+                    </div>
+                  ) : (
+                    browserProfiles.map((prof) => {
+                      const saved = permByProfile[prof.id]?.permission as BotBrowserPermissionValue | undefined;
+                      const effectivePerm: BotBrowserPermissionValue =
+                        saved || (prof.is_detected ? 'ask' : 'allow');
+                      return (
+                        <div
+                          key={prof.id}
+                          data-testid={`bot-browser-perm-row-${prof.id}`}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 8,
+                            flexWrap: 'wrap',
+                            padding: '6px 8px',
+                            borderRadius: 8,
+                            background: 'var(--surface)',
+                            border: '1px solid var(--border)',
+                          }}
+                        >
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                              <strong style={{ fontSize: 12.5 }}>{prof.name}</strong>
+                              {prof.browser_family && (
+                                <span className="badge">{prof.browser_family}</span>
+                              )}
+                              {prof.is_detected && <span className="badge blue">Detected</span>}
+                              {prof.kind === 'user_chrome_clone' && <span className="badge ok">Safe Copy</span>}
+                            </div>
+                            {prof.account_email && (
+                              <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{prof.account_email}</div>
+                            )}
+                          </div>
+                          <div className="tab-bar" role="group" aria-label={`Permission for ${prof.name}`}>
+                            {(['allow', 'ask', 'deny'] as BotBrowserPermissionValue[]).map((pVal) => (
+                              <button
+                                key={pVal}
+                                type="button"
+                                className={`tab-btn ${effectivePerm === pVal ? 'active' : ''}`}
+                                data-testid={`bot-browser-perm-${prof.id}-${pVal}`}
+                                onClick={() => void handleSetProfilePermission(prof.id, pVal)}
+                              >
+                                {pVal === 'allow' ? 'Allow' : pVal === 'ask' ? 'Ask' : 'Deny'}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            )}
 
             {notice && (
               <div style={{ fontSize: 12.5, color: 'var(--ok)' }}>

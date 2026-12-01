@@ -1,6 +1,6 @@
 [package]
 name = "gemini-bots-desktop"
-version = "1.0.2"
+version = "1.0.3"
 description = "Gemini Bots — Agentic coding studio for Windows"
 authors = ["Gemini Bots Contributors"]
 edition = "2021"
@@ -21,5 +21,14 @@ tauri-plugin-process = "2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 uuid = { version = "1.11", features = ["v4"] }
-tokio = { version = "1.40", features = ["time"] }
+tokio = { version = "1.40", features = ["time", "sync"] }
 reqwest = { version = "0.12", features = ["rustls-tls"], default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }

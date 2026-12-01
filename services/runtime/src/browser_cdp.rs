@@ -20,6 +20,45 @@ pub struct BrowserProfileRecord {
     pub kind: String,
     pub user_data_dir: String,
     pub last_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_directory: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+    #[serde(default)]
+    pub is_detected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_detected_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_status: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl BrowserProfileRecord {
+    pub fn to_summary(&self) -> crate::models::BrowserProfileSummary {
+        crate::models::BrowserProfileSummary {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            browser_family: self.browser_family.clone(),
+            profile_directory: self.profile_directory.clone(),
+            account_email: self.account_email.clone(),
+            is_detected: self.is_detected,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotBrowserPermissionRecord {
+    pub bot_id: String,
+    pub profile_id: String,
+    pub permission: String,
+    pub granted_by: String,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -97,6 +136,8 @@ pub struct BrowserCdpManager {
     pub session: tokio::sync::Mutex<Option<ActiveCdpBrowserSession>>,
     pub buffers: Arc<Mutex<CdpTelemetryBuffers>>,
     pub listener_task: Mutex<Option<JoinHandle<()>>>,
+    #[cfg(windows)]
+    pub job_guard: Mutex<Option<crate::tools::JobGuard>>,
 }
 
 impl Default for BrowserCdpManager {
@@ -111,6 +152,8 @@ impl BrowserCdpManager {
             session: tokio::sync::Mutex::new(None),
             buffers: Arc::new(Mutex::new(CdpTelemetryBuffers::default())),
             listener_task: Mutex::new(None),
+            #[cfg(windows)]
+            job_guard: Mutex::new(None),
         }
     }
 
@@ -200,6 +243,10 @@ impl BrowserCdpManager {
             }
             // IMPORTANT: NEVER delete persistent sess.profile_dir!
         }
+        #[cfg(windows)]
+        if let Ok(mut jg) = self.job_guard.lock() {
+            *jg = None;
+        }
         Ok(json!({ "ok": true, "closed": true }))
     }
 }
@@ -222,22 +269,42 @@ pub fn resolve_browser_profiles_dir(db: &Database) -> PathBuf {
         })
 }
 
+fn quick_lock_status_sync(user_data_dir: &Path) -> String {
+    if read_devtools_active_port(user_data_dir).is_some() {
+        "cdp_attachable".into()
+    } else if is_chromium_profile_locked(user_data_dir) {
+        "locked_without_cdp".into()
+    } else {
+        "available".into()
+    }
+}
+
 pub fn list_browser_profiles(db: &Database) -> Result<Vec<BrowserProfileRecord>> {
     let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
     let mut stmt = conn.prepare(
-        "SELECT id, name, kind, user_data_dir, last_url, created_at, updated_at
+        "SELECT id, name, kind, user_data_dir, last_url, browser_family, profile_directory, executable_path, account_email, avatar_url, is_detected, last_detected_at, created_at, updated_at
          FROM browser_profiles
-         ORDER BY CASE id WHEN 'prof_work' THEN 0 WHEN 'prof_personal' THEN 1 ELSE 2 END, created_at ASC",
+         ORDER BY CASE id WHEN 'prof_work' THEN 0 WHEN 'prof_personal' THEN 1 ELSE 2 END, is_detected ASC, created_at ASC",
     )?;
     let rows = stmt.query_map([], |r| {
+        let user_data_dir: String = r.get(3)?;
+        let lock_status = Some(quick_lock_status_sync(Path::new(&user_data_dir)));
         Ok(BrowserProfileRecord {
             id: r.get(0)?,
             name: r.get(1)?,
             kind: r.get(2)?,
-            user_data_dir: r.get(3)?,
+            user_data_dir,
             last_url: r.get(4)?,
-            created_at: r.get(5)?,
-            updated_at: r.get(6)?,
+            browser_family: r.get(5)?,
+            profile_directory: r.get(6)?,
+            executable_path: r.get(7)?,
+            account_email: r.get(8)?,
+            avatar_url: r.get(9)?,
+            is_detected: r.get::<_, i64>(10).unwrap_or(0) != 0,
+            last_detected_at: r.get(11)?,
+            lock_status,
+            created_at: r.get(12)?,
+            updated_at: r.get(13)?,
         })
     })?;
     Ok(rows.filter_map(Result::ok).collect())
@@ -264,8 +331,8 @@ pub fn create_browser_profile(
     let now = Utc::now().to_rfc3339();
     let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
     conn.execute(
-        "INSERT INTO browser_profiles(id, name, kind, user_data_dir, last_url, created_at, updated_at)
-         VALUES (?1,?2,?3,?4,NULL,?5,?5)",
+        "INSERT INTO browser_profiles(id, name, kind, user_data_dir, last_url, is_detected, created_at, updated_at)
+         VALUES (?1,?2,?3,?4,NULL,0,?5,?5)",
         params![id, clean, pkind, dir_str, now],
     )?;
     Ok(BrowserProfileRecord {
@@ -274,6 +341,14 @@ pub fn create_browser_profile(
         kind: pkind,
         user_data_dir: dir_str,
         last_url: None,
+        browser_family: None,
+        profile_directory: None,
+        executable_path: None,
+        account_email: None,
+        avatar_url: None,
+        is_detected: false,
+        last_detected_at: None,
+        lock_status: Some("available".into()),
         created_at: now.clone(),
         updated_at: now,
     })
@@ -294,13 +369,13 @@ pub async fn delete_browser_profile(
     if should_close {
         let _ = mgr.close_session().await;
     }
-    let dir_opt: Option<String> = {
+    let dir_opt: Option<(String, bool)> = {
         let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
         let d = conn
             .query_row(
-                "SELECT user_data_dir FROM browser_profiles WHERE id = ?1",
+                "SELECT user_data_dir, is_detected FROM browser_profiles WHERE id = ?1",
                 params![id],
-                |r| r.get::<_, String>(0),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1).unwrap_or(0) != 0)),
             )
             .ok();
         let deleted = conn.execute("DELETE FROM browser_profiles WHERE id = ?1", params![id])?;
@@ -309,13 +384,749 @@ pub async fn delete_browser_profile(
         }
         d
     };
-    if let Some(d) = dir_opt {
+    if let Some((d, is_detected)) = dir_opt {
         let p = Path::new(&d);
-        if p.exists() && d.contains("browser-profiles") {
+        if !is_detected && p.exists() && d.contains("browser-profiles") {
             let _ = std::fs::remove_dir_all(p);
         }
     }
     Ok(true)
+}
+
+#[derive(Debug, Clone)]
+pub struct BrowserDiscoveryRoot {
+    pub family: String,
+    pub user_data_dir: PathBuf,
+    pub executable_path: Option<String>,
+}
+
+fn infer_browser_family_from_path(path: &Path) -> String {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    if lower.contains("chrome sxs") || lower.contains("canary") {
+        "chrome_canary".into()
+    } else if lower.contains("chrome beta") {
+        "chrome_beta".into()
+    } else if lower.contains("chrome dev") {
+        "chrome_dev".into()
+    } else if lower.contains("microsoft\\edge") || lower.contains("microsoft/edge") || lower.contains("\\edge\\") || lower.contains("/edge/") {
+        "edge".into()
+    } else if lower.contains("brave") {
+        "brave".into()
+    } else if lower.contains("chromium") {
+        "chromium".into()
+    } else {
+        "chrome".into()
+    }
+}
+
+fn find_executable_for_family(family: &str) -> Option<String> {
+    let local = std::env::var("LOCALAPPDATA").ok().map(PathBuf::from);
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    match family {
+        "chrome_canary" => {
+            if let Some(ref l) = local {
+                candidates.push(l.join(r"Google\Chrome SxS\Application\chrome.exe"));
+            }
+        }
+        "chrome_beta" => {
+            candidates.push(PathBuf::from(r"C:\Program Files\Google\Chrome Beta\Application\chrome.exe"));
+            candidates.push(PathBuf::from(r"C:\Program Files (x86)\Google\Chrome Beta\Application\chrome.exe"));
+            if let Some(ref l) = local {
+                candidates.push(l.join(r"Google\Chrome Beta\Application\chrome.exe"));
+            }
+        }
+        "chrome_dev" => {
+            candidates.push(PathBuf::from(r"C:\Program Files\Google\Chrome Dev\Application\chrome.exe"));
+            candidates.push(PathBuf::from(r"C:\Program Files (x86)\Google\Chrome Dev\Application\chrome.exe"));
+            if let Some(ref l) = local {
+                candidates.push(l.join(r"Google\Chrome Dev\Application\chrome.exe"));
+            }
+        }
+        "edge" => {
+            candidates.push(PathBuf::from(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"));
+            candidates.push(PathBuf::from(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"));
+            if let Some(ref l) = local {
+                candidates.push(l.join(r"Microsoft\Edge\Application\msedge.exe"));
+            }
+        }
+        "brave" => {
+            candidates.push(PathBuf::from(r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"));
+            candidates.push(PathBuf::from(r"C:\Program Files (x86)\BraveSoftware\Brave-Browser\Application\brave.exe"));
+            if let Some(ref l) = local {
+                candidates.push(l.join(r"BraveSoftware\Brave-Browser\Application\brave.exe"));
+            }
+        }
+        "chromium" => {
+            candidates.push(PathBuf::from(r"C:\Program Files\Chromium\Application\chrome.exe"));
+            if let Some(ref l) = local {
+                candidates.push(l.join(r"Chromium\Application\chrome.exe"));
+            }
+        }
+        _ => {
+            candidates.push(PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe"));
+            candidates.push(PathBuf::from(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"));
+            if let Some(ref l) = local {
+                candidates.push(l.join(r"Google\Chrome\Application\chrome.exe"));
+            }
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|p| p.exists())
+        .map(|p| p.to_string_lossy().to_string())
+}
+
+fn default_discovery_roots() -> Vec<BrowserDiscoveryRoot> {
+    if let Ok(raw_override) = std::env::var("GEMINI_BOTS_CHROME_USER_DATA_DIRS") {
+        let trimmed = raw_override.trim();
+        if !trimmed.is_empty() {
+            let mut roots = Vec::new();
+            for part in trimmed.split([';', '\n']) {
+                let entry = part.trim();
+                if entry.is_empty() {
+                    continue;
+                }
+                let (family, path_str) = if let Some((fam, p)) = entry.split_once('=') {
+                    let fam_clean = fam.trim().to_ascii_lowercase();
+                    if fam_clean.len() <= 24
+                        && !fam_clean.contains('\\')
+                        && !fam_clean.contains('/')
+                        && !fam_clean.contains(':')
+                    {
+                        (Some(fam_clean), p.trim())
+                    } else {
+                        (None, entry)
+                    }
+                } else {
+                    (None, entry)
+                };
+                let pb = PathBuf::from(path_str);
+                let fam_resolved = family.unwrap_or_else(|| infer_browser_family_from_path(&pb));
+                let exe = find_executable_for_family(&fam_resolved);
+                roots.push(BrowserDiscoveryRoot {
+                    family: fam_resolved,
+                    user_data_dir: pb,
+                    executable_path: exe,
+                });
+            }
+            return roots;
+        }
+    }
+
+    let mut roots = Vec::new();
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let base = PathBuf::from(local);
+        for (family, rel) in [
+            ("chrome", r"Google\Chrome\User Data"),
+            ("chrome_canary", r"Google\Chrome SxS\User Data"),
+            ("chrome_beta", r"Google\Chrome Beta\User Data"),
+            ("chrome_dev", r"Google\Chrome Dev\User Data"),
+            ("edge", r"Microsoft\Edge\User Data"),
+            ("brave", r"BraveSoftware\Brave-Browser\User Data"),
+            ("chromium", r"Chromium\User Data"),
+        ] {
+            let dir = base.join(rel);
+            if dir.is_dir() {
+                roots.push(BrowserDiscoveryRoot {
+                    family: family.to_string(),
+                    user_data_dir: dir,
+                    executable_path: find_executable_for_family(family),
+                });
+            }
+        }
+    }
+    roots
+}
+
+fn load_bounded_local_avatar_data_uri(
+    profile_subdir: &Path,
+    gaia_picture_file: Option<&str>,
+    pref_picture_url: Option<&str>,
+) -> Option<String> {
+    use base64::Engine as _;
+    const MAX_AVATAR_BYTES: u64 = 256 * 1024;
+
+    let mut candidate_files: Vec<PathBuf> = Vec::new();
+    if let Some(raw_name) = gaia_picture_file.map(str::trim).filter(|s| !s.is_empty()) {
+        if !raw_name.contains("..") && !raw_name.contains('/') && !raw_name.contains('\\') {
+            candidate_files.push(profile_subdir.join(raw_name));
+        }
+    }
+    for std_name in [
+        "Google Profile Picture.png",
+        "Edge Profile Picture.png",
+        "Avatar.png",
+        "avatar.png",
+    ] {
+        candidate_files.push(profile_subdir.join(std_name));
+    }
+
+    for path in candidate_files {
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if meta.len() == 0 || meta.len() > MAX_AVATAR_BYTES {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        if bytes.is_empty() || bytes.len() as u64 > MAX_AVATAR_BYTES {
+            continue;
+        }
+        let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            "image/png"
+        } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+            "image/jpeg"
+        } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            "image/webp"
+        } else {
+            continue;
+        };
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        return Some(format!("data:{mime};base64,{b64}"));
+    }
+
+    if let Some(uri) = pref_picture_url.map(str::trim) {
+        if uri.starts_with("data:image/") && uri.len() <= (MAX_AVATAR_BYTES as usize * 2) {
+            return Some(uri.to_string());
+        }
+    }
+    None
+}
+
+fn family_display_prefix(family: &str) -> &'static str {
+    match family {
+        "chrome" => "Chrome",
+        "chrome_canary" => "Chrome Canary",
+        "chrome_beta" => "Chrome Beta",
+        "chrome_dev" => "Chrome Dev",
+        "edge" => "Edge",
+        "brave" => "Brave",
+        "chromium" => "Chromium",
+        _ => "Browser",
+    }
+}
+
+pub fn is_default_chromium_user_data_dir(user_data_dir: &Path) -> bool {
+    let norm = normalize_path_cmp(user_data_dir);
+    if !norm.ends_with("/user data") {
+        return false;
+    }
+    norm.contains("/google/chrome")
+        || norm.contains("/microsoft/edge")
+        || norm.contains("/bravesoftware/brave-browser")
+        || norm.contains("/chromium/")
+}
+
+pub fn format_chrome_136_cdp_refusal_message(profile_name: &str) -> String {
+    format!(
+        "Chrome 136+ refused remote debugging (CDP) on the default User Data directory for '{profile_name}'. Click 'Clone Profile to Studio Safe Copy' to create an isolated Studio copy of this profile."
+    )
+}
+
+async fn classify_lock_status_async(user_data_dir: &Path) -> String {
+    if let Some((port, _)) = read_devtools_active_port(user_data_dir) {
+        if check_cdp_port_alive(port).await {
+            return "cdp_attachable".into();
+        }
+    }
+    if is_chromium_profile_locked(user_data_dir) {
+        "locked_without_cdp".into()
+    } else {
+        "available".into()
+    }
+}
+
+pub async fn discover_local_browser_profiles(db: &Database) -> Result<Vec<BrowserProfileRecord>> {
+    let roots = default_discovery_roots();
+    discover_local_browser_profiles_in_roots(db, &roots).await
+}
+
+pub async fn discover_local_browser_profiles_in_roots(
+    db: &Database,
+    roots: &[BrowserDiscoveryRoot],
+) -> Result<Vec<BrowserProfileRecord>> {
+    let now = Utc::now().to_rfc3339();
+    let mut discovered: Vec<BrowserProfileRecord> = Vec::new();
+
+    for root in roots {
+        if !root.user_data_dir.is_dir() {
+            continue;
+        }
+        let lock_status = classify_lock_status_async(&root.user_data_dir).await;
+        let user_data_str = crate::security::dunce_canonicalize(&root.user_data_dir)
+            .unwrap_or_else(|_| root.user_data_dir.clone())
+            .to_string_lossy()
+            .to_string();
+
+        let mut profile_entries: Vec<(String, Value)> = Vec::new();
+        let local_state_path = root.user_data_dir.join("Local State");
+        if local_state_path.is_file() {
+            if let Ok(raw) = std::fs::read_to_string(&local_state_path) {
+                if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(cache) = val
+                        .get("profile")
+                        .and_then(|p| p.get("info_cache"))
+                        .and_then(|c| c.as_object())
+                    {
+                        for (prof_dir_name, meta) in cache {
+                            if meta.get("is_ephemeral").and_then(|v| v.as_bool()) == Some(true) {
+                                continue;
+                            }
+                            if root.user_data_dir.join(prof_dir_name).is_dir() {
+                                profile_entries.push((prof_dir_name.clone(), meta.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fallback if Local State is absent/empty: inspect Default if Preferences exists
+        if profile_entries.is_empty() && root.user_data_dir.join("Default").join("Preferences").is_file() {
+            profile_entries.push(("Default".to_string(), json!({})));
+        }
+        profile_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (prof_dir_name, meta) in profile_entries {
+            let prof_subdir = root.user_data_dir.join(&prof_dir_name);
+            let prefs_val: Value = std::fs::read_to_string(prof_subdir.join("Preferences"))
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_else(|| json!({}));
+
+            let cache_gaia_name = meta
+                .get("gaia_name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let cache_name = meta
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let pref_profile_name = prefs_val
+                .pointer("/profile/name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let pref_full_name = prefs_val
+                .pointer("/account_info/0/full_name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+
+            let raw_display_name = cache_gaia_name
+                .or(pref_full_name)
+                .or(cache_name)
+                .or(pref_profile_name)
+                .unwrap_or_else(|| prof_dir_name.clone());
+            let display_name = format!(
+                "{} — {}",
+                family_display_prefix(&root.family),
+                raw_display_name
+            );
+
+            let email = prefs_val
+                .pointer("/account_info/0/email")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .or_else(|| {
+                    prefs_val
+                        .pointer("/google/services/username")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                })
+                .or_else(|| {
+                    meta.get("user_name")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                });
+
+            let gaia_pic = meta
+                .get("gaia_picture_file_name")
+                .and_then(|v| v.as_str());
+            let pref_pic = prefs_val
+                .pointer("/account_info/0/picture_url")
+                .and_then(|v| v.as_str());
+            let avatar_url = load_bounded_local_avatar_data_uri(&prof_subdir, gaia_pic, pref_pic);
+
+            let det_key = format!(
+                "{}\n{}",
+                normalize_path_cmp(Path::new(&user_data_str)),
+                prof_dir_name
+            );
+            let det_id = format!(
+                "det_{}",
+                &crate::security::sha256_bytes(det_key.as_bytes())[..12]
+            );
+
+            let exe_path = root
+                .executable_path
+                .clone()
+                .or_else(|| find_executable_for_family(&root.family));
+
+            let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+            // Preserve existing row ID & bot_browser_permissions FKs by updating in-place rather than INSERT OR REPLACE!
+            let existing_by_idx: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT id, created_at FROM browser_profiles WHERE LOWER(user_data_dir) = LOWER(?1) AND COALESCE(profile_directory, '') = ?2 LIMIT 1",
+                    params![user_data_str, prof_dir_name],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .ok();
+
+            let (final_id, created_at) = if let Some((ex_id, ex_created)) = existing_by_idx {
+                conn.execute(
+                    "UPDATE browser_profiles
+                     SET name = ?2, kind = 'detected', browser_family = ?3, executable_path = ?4, account_email = ?5, avatar_url = ?6, is_detected = 1, last_detected_at = ?7, updated_at = ?7
+                     WHERE id = ?1",
+                    params![
+                        ex_id,
+                        display_name,
+                        root.family,
+                        exe_path,
+                        email,
+                        avatar_url,
+                        now
+                    ],
+                )?;
+                (ex_id, ex_created)
+            } else {
+                conn.execute(
+                    "INSERT INTO browser_profiles(id, name, kind, user_data_dir, last_url, browser_family, profile_directory, executable_path, account_email, avatar_url, is_detected, last_detected_at, created_at, updated_at)
+                     VALUES (?1, ?2, 'detected', ?3, NULL, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?9, ?9)
+                     ON CONFLICT(id) DO UPDATE SET
+                        name = excluded.name,
+                        user_data_dir = excluded.user_data_dir,
+                        browser_family = excluded.browser_family,
+                        profile_directory = excluded.profile_directory,
+                        executable_path = excluded.executable_path,
+                        account_email = excluded.account_email,
+                        avatar_url = excluded.avatar_url,
+                        is_detected = 1,
+                        last_detected_at = excluded.last_detected_at,
+                        updated_at = excluded.updated_at",
+                    params![
+                        det_id,
+                        display_name,
+                        user_data_str,
+                        root.family,
+                        prof_dir_name,
+                        exe_path,
+                        email,
+                        avatar_url,
+                        now
+                    ],
+                )?;
+                let cr: String = conn
+                    .query_row(
+                        "SELECT created_at FROM browser_profiles WHERE id = ?1",
+                        params![det_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or_else(|_| now.clone());
+                (det_id, cr)
+            };
+
+            discovered.push(BrowserProfileRecord {
+                id: final_id,
+                name: display_name,
+                kind: "detected".into(),
+                user_data_dir: user_data_str.clone(),
+                last_url: None,
+                browser_family: Some(root.family.clone()),
+                profile_directory: Some(prof_dir_name),
+                executable_path: exe_path,
+                account_email: email,
+                avatar_url,
+                is_detected: true,
+                last_detected_at: Some(now.clone()),
+                lock_status: Some(lock_status.clone()),
+                created_at,
+                updated_at: now.clone(),
+            });
+        }
+    }
+
+    Ok(discovered)
+}
+
+fn copy_profile_tree_safe(src: &Path, dst: &Path) -> Result<()> {
+    std::fs::create_dir_all(dst)?;
+    let skip_names = [
+        "lockfile",
+        "singletonlock",
+        "singletoncookie",
+        "singletonsocket",
+        "devtoolsactiveport",
+        "cache",
+        "code cache",
+        "gpucache",
+        "shadercache",
+        "grshadercache",
+        "service worker",
+        "crashpad",
+        "browsermetrics",
+    ];
+    let Ok(rd) = std::fs::read_dir(src) else {
+        return Ok(());
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if skip_names.contains(&name.to_ascii_lowercase().as_str()) {
+            continue;
+        }
+        let s_path = entry.path();
+        let d_path = dst.join(&name);
+        if s_path.is_dir() {
+            let _ = copy_profile_tree_safe(&s_path, &d_path);
+        } else if s_path.is_file() {
+            // Gracefully skip files held with exclusive sharing lock by a live browser process
+            if let Err(err) = std::fs::copy(&s_path, &d_path) {
+                tracing::debug!(
+                    "Skipped locked/unreadable profile file '{}' during safe clone: {err}",
+                    s_path.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn clone_browser_profile_to_safe_copy(db: &Database, profile_id: &str) -> Result<BrowserProfileRecord> {
+    let source = list_browser_profiles(db)?
+        .into_iter()
+        .find(|p| p.id == profile_id)
+        .ok_or_else(|| anyhow!("Browser profile '{profile_id}' not found"))?;
+
+    let src_root = PathBuf::from(&source.user_data_dir);
+    if !src_root.exists() {
+        return Err(anyhow!(
+            "Source browser profile directory does not exist: {}",
+            src_root.display()
+        ));
+    }
+
+    let new_id = format!("prof_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+    let dst_root = resolve_browser_profiles_dir(db).join(&new_id);
+    std::fs::create_dir_all(&dst_root)?;
+
+    let target_sub_dir = if let Some(ref sub) = source.profile_directory {
+        let local_state = src_root.join("Local State");
+        if local_state.is_file() {
+            let _ = std::fs::copy(&local_state, dst_root.join("Local State"));
+        }
+        let src_sub = src_root.join(sub);
+        let dst_sub = dst_root.join("Default");
+        if src_sub.is_dir() {
+            copy_profile_tree_safe(&src_sub, &dst_sub)?;
+        }
+        Some("Default".to_string())
+    } else {
+        copy_profile_tree_safe(&src_root, &dst_root)?;
+        None
+    };
+
+    let dst_str = dst_root.to_string_lossy().to_string();
+    let new_name = format!("{} (Studio Copy)", source.name);
+    let now = Utc::now().to_rfc3339();
+    let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+    conn.execute(
+        "INSERT INTO browser_profiles(id, name, kind, user_data_dir, last_url, browser_family, profile_directory, executable_path, account_email, avatar_url, is_detected, last_detected_at, created_at, updated_at)
+         VALUES (?1, ?2, 'custom', ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, NULL, ?10, ?10)",
+        params![
+            new_id,
+            new_name,
+            dst_str,
+            source.last_url,
+            source.browser_family,
+            target_sub_dir,
+            source.executable_path,
+            source.account_email,
+            source.avatar_url,
+            now
+        ],
+    )?;
+
+    Ok(BrowserProfileRecord {
+        id: new_id,
+        name: new_name,
+        kind: "custom".into(),
+        user_data_dir: dst_str,
+        last_url: source.last_url,
+        browser_family: source.browser_family,
+        profile_directory: target_sub_dir,
+        executable_path: source.executable_path,
+        account_email: source.account_email,
+        avatar_url: source.avatar_url,
+        is_detected: false,
+        last_detected_at: None,
+        lock_status: Some("available".into()),
+        created_at: now.clone(),
+        updated_at: now,
+    })
+}
+
+pub fn evaluate_bot_browser_permission(
+    db: &Database,
+    bot_id: &str,
+    profile_id: &str,
+) -> Result<String> {
+    let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+    if let Ok(perm) = conn.query_row(
+        "SELECT permission FROM bot_browser_permissions WHERE bot_id = ?1 AND profile_id = ?2 LIMIT 1",
+        params![bot_id, profile_id],
+        |r| r.get::<_, String>(0),
+    ) {
+        return Ok(perm);
+    }
+    let is_detected: Option<i64> = conn
+        .query_row(
+            "SELECT is_detected FROM browser_profiles WHERE id = ?1 LIMIT 1",
+            params![profile_id],
+            |r| r.get(0),
+        )
+        .ok();
+    match is_detected {
+        Some(0) => Ok("allow".into()),
+        Some(_) => Ok("ask".into()),
+        None => Ok("ask".into()),
+    }
+}
+
+pub fn set_bot_browser_permission(
+    db: &Database,
+    bot_id: &str,
+    profile_id: &str,
+    permission: &str,
+    granted_by: &str,
+) -> Result<BotBrowserPermissionRecord> {
+    let b = bot_id.trim();
+    let p = profile_id.trim();
+    let perm = permission.trim().to_ascii_lowercase();
+    if b.is_empty() || p.is_empty() {
+        return Err(anyhow!("bot_id and profile_id are required"));
+    }
+    if !matches!(perm.as_str(), "allow" | "ask" | "deny") {
+        return Err(anyhow!(
+            "Invalid browser permission '{permission}' (expected allow, ask, or deny)"
+        ));
+    }
+    let granter = if granted_by.trim().is_empty() {
+        "user"
+    } else {
+        granted_by.trim()
+    };
+    let now = Utc::now().to_rfc3339();
+    let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+    conn.execute(
+        "INSERT INTO bot_browser_permissions(bot_id, profile_id, permission, granted_by, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+         ON CONFLICT(bot_id, profile_id) DO UPDATE SET
+            permission = excluded.permission,
+            granted_by = excluded.granted_by,
+            updated_at = excluded.updated_at",
+        params![b, p, perm, granter, now],
+    )?;
+    let created_at: String = conn
+        .query_row(
+            "SELECT created_at FROM bot_browser_permissions WHERE bot_id = ?1 AND profile_id = ?2",
+            params![b, p],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| now.clone());
+    Ok(BotBrowserPermissionRecord {
+        bot_id: b.to_string(),
+        profile_id: p.to_string(),
+        permission: perm,
+        granted_by: granter.to_string(),
+        created_at,
+        updated_at: now,
+    })
+}
+
+pub fn list_bot_browser_permissions(
+    db: &Database,
+    bot_id: Option<&str>,
+) -> Result<Vec<BotBrowserPermissionRecord>> {
+    let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+    let mut out = Vec::new();
+    if let Some(bid) = bot_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut stmt = conn.prepare(
+            "SELECT bot_id, profile_id, permission, granted_by, created_at, updated_at
+             FROM bot_browser_permissions
+             WHERE bot_id = ?1
+             ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt.query_map(params![bid], |r| {
+            Ok(BotBrowserPermissionRecord {
+                bot_id: r.get(0)?,
+                profile_id: r.get(1)?,
+                permission: r.get(2)?,
+                granted_by: r.get(3)?,
+                created_at: r.get(4)?,
+                updated_at: r.get(5)?,
+            })
+        })?;
+        for r in rows.flatten() {
+            out.push(r);
+        }
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT bot_id, profile_id, permission, granted_by, created_at, updated_at
+             FROM bot_browser_permissions
+             ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(BotBrowserPermissionRecord {
+                bot_id: r.get(0)?,
+                profile_id: r.get(1)?,
+                permission: r.get(2)?,
+                granted_by: r.get(3)?,
+                created_at: r.get(4)?,
+                updated_at: r.get(5)?,
+            })
+        })?;
+        for r in rows.flatten() {
+            out.push(r);
+        }
+    }
+    Ok(out)
+}
+
+pub fn reset_bot_browser_permission(
+    db: &Database,
+    bot_id: &str,
+    profile_id: Option<&str>,
+) -> Result<usize> {
+    let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+    let changed = if let Some(pid) = profile_id.map(str::trim).filter(|s| !s.is_empty()) {
+        conn.execute(
+            "DELETE FROM bot_browser_permissions WHERE bot_id = ?1 AND profile_id = ?2",
+            params![bot_id.trim(), pid],
+        )?
+    } else {
+        conn.execute(
+            "DELETE FROM bot_browser_permissions WHERE bot_id = ?1",
+            params![bot_id.trim()],
+        )?
+    };
+    Ok(changed)
 }
 
 pub fn is_localhost_url(raw_url: &str) -> bool {
@@ -519,6 +1330,10 @@ pub fn read_devtools_active_port(profile_dir: &Path) -> Option<(u16, String)> {
 pub struct BrowserRunProfileResolution {
     pub profile_id: Option<String>,
     pub profile_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_directory: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_path: Option<String>,
     pub cdp_url: Option<String>,
     pub lock_collision_avoided: bool,
     pub strategy: String,
@@ -561,6 +1376,25 @@ pub async fn check_cdp_port_alive(port: u16) -> bool {
         }
     }
     false
+}
+
+#[cfg(windows)]
+fn is_pid_alive_win(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    const STILL_ACTIVE_CODE: u32 = 259;
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let mut exit_code: u32 = 0;
+        let ok = GetExitCodeProcess(h, &mut exit_code);
+        let _ = CloseHandle(h);
+        ok != 0 && exit_code == STILL_ACTIVE_CODE
+    }
 }
 
 fn is_chromium_profile_locked(profile_dir: &Path) -> bool {
@@ -643,6 +1477,12 @@ pub async fn resolve_browser_run_profile_target(
     let target_dir = req_dir
         .map(String::from)
         .or_else(|| matched_profile.as_ref().map(|p| p.user_data_dir.clone()));
+    let target_profile_directory = matched_profile
+        .as_ref()
+        .and_then(|p| p.profile_directory.clone());
+    let target_executable_path = matched_profile
+        .as_ref()
+        .and_then(|p| p.executable_path.clone());
 
     let sess_opt = mgr.session.lock().await.clone();
     if let Some(sess) = sess_opt {
@@ -658,6 +1498,8 @@ pub async fn resolve_browser_run_profile_target(
                 return BrowserRunProfileResolution {
                     profile_id: target_pid,
                     profile_dir: None,
+                    profile_directory: None,
+                    executable_path: target_executable_path,
                     cdp_url: Some(format!("http://127.0.0.1:{}", sess.port)),
                     lock_collision_avoided: true,
                     strategy: "cdp_attach".into(),
@@ -668,6 +1510,8 @@ pub async fn resolve_browser_run_profile_target(
                     return BrowserRunProfileResolution {
                         profile_id: target_pid,
                         profile_dir: None,
+                        profile_directory: None,
+                        executable_path: target_executable_path,
                         cdp_url: Some(format!("http://127.0.0.1:{dt_port}")),
                         lock_collision_avoided: true,
                         strategy: "cdp_attach".into(),
@@ -679,6 +1523,8 @@ pub async fn resolve_browser_run_profile_target(
             return BrowserRunProfileResolution {
                 profile_id: target_pid,
                 profile_dir: None,
+                profile_directory: None,
+                executable_path: target_executable_path,
                 cdp_url: None,
                 lock_collision_avoided: true,
                 strategy: "ephemeral_fallback".into(),
@@ -693,6 +1539,8 @@ pub async fn resolve_browser_run_profile_target(
                 return BrowserRunProfileResolution {
                     profile_id: target_pid,
                     profile_dir: None,
+                    profile_directory: None,
+                    executable_path: target_executable_path,
                     cdp_url: Some(format!("http://127.0.0.1:{dt_port}")),
                     lock_collision_avoided: true,
                     strategy: "cdp_attach".into(),
@@ -703,6 +1551,8 @@ pub async fn resolve_browser_run_profile_target(
             return BrowserRunProfileResolution {
                 profile_id: target_pid,
                 profile_dir: None,
+                profile_directory: None,
+                executable_path: target_executable_path,
                 cdp_url: None,
                 lock_collision_avoided: true,
                 strategy: "ephemeral_fallback".into(),
@@ -713,6 +1563,8 @@ pub async fn resolve_browser_run_profile_target(
     BrowserRunProfileResolution {
         profile_id: target_pid,
         profile_dir: target_dir,
+        profile_directory: target_profile_directory,
+        executable_path: target_executable_path,
         cdp_url: None,
         lock_collision_avoided: false,
         strategy: "persistent_dir".into(),
@@ -1051,7 +1903,16 @@ pub async fn open_browser_session(
         .find(|p| p.id == pid_key || p.name.eq_ignore_ascii_case(pid_key))
         .ok_or_else(|| anyhow!("Browser profile '{pid_key}' not found"))?;
     let profile_dir = PathBuf::from(&profile.user_data_dir);
-    std::fs::create_dir_all(&profile_dir)?;
+    if profile.is_detected {
+        if !profile_dir.is_dir() {
+            return Err(anyhow!(
+                "Detected browser profile directory no longer exists: {}",
+                profile_dir.display()
+            ));
+        }
+    } else {
+        std::fs::create_dir_all(&profile_dir)?;
+    }
 
     // If current session uses a different profile, close it cleanly without deleting its profile folder.
     let same_profile_open = {
@@ -1105,21 +1966,38 @@ pub async fn open_browser_session(
         }
         #[cfg(windows)]
         {
-            let browser_exe = crate::computer_use::find_installed_browser_path()
+            let explicit_exe = profile
+                .executable_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let browser_exe = explicit_exe
+                .map(PathBuf::from)
+                .filter(|p| p.exists())
+                .or_else(crate::computer_use::find_installed_browser_path)
                 .ok_or_else(|| anyhow!("No Chrome, Edge, or Brave browser executable found"))?;
             let cdp_port = std::net::TcpListener::bind("127.0.0.1:0")
                 .and_then(|l| l.local_addr())
                 .map(|a| a.port())
                 .unwrap_or(9233);
-            let spawned_pid = crate::computer_use::launch_visible_cdp_browser(
+            let spawned_pid = crate::computer_use::launch_visible_cdp_browser_with_profile(
                 &browser_exe,
                 cdp_port,
                 &profile_dir,
                 &target_url,
+                profile.profile_directory.as_deref(),
+                explicit_exe,
             )?;
+            if spawned_pid != 0 {
+                if let Some(guard) = crate::tools::attach_to_kill_on_close_job(spawned_pid) {
+                    if let Ok(mut jg) = mgr.job_guard.lock() {
+                        *jg = Some(guard);
+                    }
+                }
+            }
 
             let mut found: Option<(u16, (String, String, String))> = None;
-            for _ in 0..25 {
+            for step in 0..25 {
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 if let Ok(info) = fetch_cdp_page_ws(cdp_port).await {
                     found = Some((cdp_port, info));
@@ -1131,10 +2009,30 @@ pub async fn open_browser_session(
                         break;
                     }
                 }
+                if step >= 2 && spawned_pid != 0 && !is_pid_alive_win(spawned_pid) {
+                    break;
+                }
             }
-            let (chosen_port, (ws_url, cur_u, cur_t)) = found.ok_or_else(|| {
-                anyhow!("Browser launched for profile '{}' but CDP port did not become ready", profile.name)
-            })?;
+            let (chosen_port, (ws_url, cur_u, cur_t)) = match found {
+                Some(ok) => ok,
+                None => {
+                    if spawned_pid != 0 && is_pid_alive_win(spawned_pid) {
+                        if let Ok(mut jg) = mgr.job_guard.lock() {
+                            *jg = None;
+                        }
+                    }
+                    if profile.is_detected || is_default_chromium_user_data_dir(&profile_dir) {
+                        return Err(anyhow!(
+                            "{}",
+                            format_chrome_136_cdp_refusal_message(&profile.name)
+                        ));
+                    }
+                    return Err(anyhow!(
+                        "Browser launched for profile '{}' but CDP port did not become ready",
+                        profile.name
+                    ));
+                }
+            };
 
             active_sess = Some(ActiveCdpBrowserSession {
                 profile_id: profile.id.clone(),
@@ -1785,5 +2683,228 @@ mod tests {
         assert!(res_fallback.lock_collision_avoided);
         assert!(res_fallback.profile_dir.is_none());
         assert!(res_fallback.cdp_url.is_none());
+    }
+
+    #[tokio::test]
+    async fn discovers_synthetic_chrome_edge_profiles_preserves_permissions_and_clones_safely() {
+        use axum::{routing::get, Json, Router};
+        use std::sync::Mutex as StdMutex;
+
+        static ENV_LOCK: StdMutex<()> = StdMutex::new(());
+
+        let dir = tempdir().unwrap();
+        let db = Database::open_with_migrations(&dir.path().join("studio.db")).unwrap();
+
+        // Synthetic Chrome User Data with Default (live CDP), Profile 1 (avatar <= 256KB), and Guest (ephemeral -> skipped)
+        let chrome_ud = dir.path().join("Google").join("Chrome").join("User Data");
+        std::fs::create_dir_all(chrome_ud.join("Default")).unwrap();
+        std::fs::create_dir_all(chrome_ud.join("Profile 1")).unwrap();
+        std::fs::create_dir_all(chrome_ud.join("Profile 1").join("Cache")).unwrap();
+        std::fs::create_dir_all(chrome_ud.join("Guest Profile")).unwrap();
+
+        let tiny_png: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        std::fs::write(chrome_ud.join("Profile 1").join("Google Profile Picture.png"), tiny_png).unwrap();
+        std::fs::write(chrome_ud.join("Profile 1").join("Cookies"), b"cookie-db-bytes").unwrap();
+        std::fs::write(chrome_ud.join("Profile 1").join("Cache").join("big.bin"), b"skip-me").unwrap();
+
+        // Oversized avatar (>256KB) in Default must be ignored
+        let mut oversized = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        oversized.resize(260 * 1024, 0);
+        std::fs::write(chrome_ud.join("Default").join("Google Profile Picture.png"), oversized).unwrap();
+
+        std::fs::write(
+            chrome_ud.join("Local State"),
+            json!({
+                "profile": {
+                    "info_cache": {
+                        "Default": {
+                            "name": "Personal",
+                            "gaia_name": "Kai Primary",
+                            "user_name": "kai@example.com",
+                            "gaia_picture_file_name": "Google Profile Picture.png",
+                            "is_ephemeral": false
+                        },
+                        "Profile 1": {
+                            "name": "Work Sync",
+                            "gaia_picture_file_name": "Google Profile Picture.png",
+                            "is_ephemeral": false
+                        },
+                        "Guest Profile": {
+                            "name": "Guest",
+                            "is_ephemeral": true
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            chrome_ud.join("Default").join("Preferences"),
+            json!({
+                "account_info": [{ "email": "kai@example.com", "full_name": "Kai Primary" }],
+                "profile": { "name": "Personal" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            chrome_ud.join("Profile 1").join("Preferences"),
+            json!({
+                "account_info": [{ "email": "work@company.test" }],
+                "profile": { "name": "Company Work" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Mock live CDP for Chrome User Data
+        let mock_cdp = Router::new().route(
+            "/json/version",
+            get(|| async { Json(json!({ "Browser": "Chrome/136.0" })) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cdp_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_cdp).await;
+        });
+        std::fs::write(
+            chrome_ud.join("DevToolsActivePort"),
+            format!("{cdp_port}\n/devtools/browser/abc\n"),
+        )
+        .unwrap();
+
+        // Synthetic Edge User Data (locked without CDP on Windows when lockfile exclusively held)
+        let edge_ud = dir.path().join("Microsoft").join("Edge").join("User Data");
+        std::fs::create_dir_all(edge_ud.join("Default")).unwrap();
+        std::fs::write(
+            edge_ud.join("Local State"),
+            json!({
+                "profile": {
+                    "info_cache": {
+                        "Default": { "name": "Edge Work", "user_name": "edge@company.test" }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(edge_ud.join("Default").join("Preferences"), "{}").unwrap();
+        #[cfg(windows)]
+        let _locked_edge_handle = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .share_mode(0)
+                .open(edge_ud.join("lockfile"))
+                .unwrap()
+        };
+
+        let found = {
+            let _env_guard = ENV_LOCK.lock().unwrap();
+            std::env::set_var(
+                "GEMINI_BOTS_CHROME_USER_DATA_DIRS",
+                format!(
+                    "chrome={};edge={}",
+                    chrome_ud.to_string_lossy(),
+                    edge_ud.to_string_lossy()
+                ),
+            );
+            let res = discover_local_browser_profiles(&db).await.unwrap();
+            std::env::remove_var("GEMINI_BOTS_CHROME_USER_DATA_DIRS");
+            res
+        };
+
+        // Ephemeral Guest Profile must be skipped -> 3 detected profiles total
+        assert_eq!(found.len(), 3);
+        let p_def = found
+            .iter()
+            .find(|p| p.browser_family.as_deref() == Some("chrome") && p.profile_directory.as_deref() == Some("Default"))
+            .unwrap();
+        assert!(p_def.id.starts_with("det_"));
+        assert_eq!(p_def.id.len(), 16);
+        assert_eq!(p_def.account_email.as_deref(), Some("kai@example.com"));
+        assert_eq!(p_def.lock_status.as_deref(), Some("cdp_attachable"));
+        assert!(p_def.avatar_url.is_none(), "Oversized avatar >256KB must be ignored");
+
+        let p_work_chrome = found
+            .iter()
+            .find(|p| p.browser_family.as_deref() == Some("chrome") && p.profile_directory.as_deref() == Some("Profile 1"))
+            .unwrap();
+        assert_eq!(p_work_chrome.account_email.as_deref(), Some("work@company.test"));
+        assert!(
+            p_work_chrome
+                .avatar_url
+                .as_deref()
+                .is_some_and(|u| u.starts_with("data:image/png;base64,"))
+        );
+
+        let p_edge = found
+            .iter()
+            .find(|p| p.browser_family.as_deref() == Some("edge"))
+            .unwrap();
+        #[cfg(windows)]
+        assert_eq!(p_edge.lock_status.as_deref(), Some("locked_without_cdp"));
+
+        // Default permissions: Studio profiles = allow, detected profiles = ask
+        assert_eq!(
+            evaluate_bot_browser_permission(&db, "bot_koordinator", "prof_work").unwrap(),
+            "allow"
+        );
+        assert_eq!(
+            evaluate_bot_browser_permission(&db, "bot_koordinator", &p_def.id).unwrap(),
+            "ask"
+        );
+
+        // Set explicit permission and confirm re-running discovery does NOT wipe the FK row!
+        let set_rec = set_bot_browser_permission(&db, "bot_koordinator", &p_def.id, "allow", "user").unwrap();
+        assert_eq!(set_rec.permission, "allow");
+        assert!(set_bot_browser_permission(&db, "bot_koordinator", &p_def.id, "bogus", "user").is_err());
+
+        let found_again = discover_local_browser_profiles_in_roots(
+            &db,
+            &[BrowserDiscoveryRoot {
+                family: "chrome".into(),
+                user_data_dir: chrome_ud.clone(),
+                executable_path: None,
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(found_again.len(), 2);
+        assert_eq!(
+            evaluate_bot_browser_permission(&db, "bot_koordinator", &p_def.id).unwrap(),
+            "allow",
+            "Re-running discovery must preserve existing bot_browser_permissions FK!"
+        );
+        assert_eq!(
+            list_bot_browser_permissions(&db, Some("bot_koordinator")).unwrap().len(),
+            1
+        );
+
+        // Clone detected profile to Studio Safe Copy
+        let cloned = clone_browser_profile_to_safe_copy(&db, &p_work_chrome.id).unwrap();
+        assert!(!cloned.is_detected);
+        assert_eq!(cloned.kind, "custom");
+        assert_eq!(cloned.profile_directory.as_deref(), Some("Default"));
+        assert!(cloned.name.contains("Studio Copy"));
+        assert!(Path::new(&cloned.user_data_dir).join("Default").join("Cookies").exists());
+        assert!(!Path::new(&cloned.user_data_dir).join("Default").join("Cache").exists());
+        assert_eq!(
+            evaluate_bot_browser_permission(&db, "bot_koordinator", &cloned.id).unwrap(),
+            "allow"
+        );
+
+        // Chrome 136+ default User Data refusal helper
+        assert!(is_default_chromium_user_data_dir(&chrome_ud));
+        assert!(!is_default_chromium_user_data_dir(Path::new(&cloned.user_data_dir)));
+        assert!(format_chrome_136_cdp_refusal_message(&p_def.name).contains("Chrome 136+"));
     }
 }

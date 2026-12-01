@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   ClipboardCheck,
@@ -27,6 +27,9 @@ import {
 
 type ClipboardMode = 'explain' | 'translate' | 'fix';
 
+export const PET_IDLE_SLEEP_MS = 45_000;
+export const PET_CELEBRATE_MS = 2_200;
+
 function parseBotAvatar(botId: string, raw?: { shape: string; finish: string } | string | null): BotAvatarConfig {
   if (raw) {
     try {
@@ -42,15 +45,55 @@ function parseBotAvatar(botId: string, raw?: { shape: string; finish: string } |
   return getDefaultAvatarForBot(botId);
 }
 
-function mapPetMood(status?: PetStatusInfo | null): BotMood {
-  const m = (status?.mood || '').toLowerCase();
-  if (m === 'thinking') return 'thinking';
-  if (m === 'working' || m === 'executing') return 'working';
-  if (m === 'waiting' || m === 'awaiting_approval') return 'waiting';
-  if (m === 'error' || m === 'failed') return 'error';
-  if (m === 'listening') return 'listening';
-  if (m === 'happy' || m === 'completed') return 'happy';
+export function mapPetMood(status?: PetStatusInfo | null): BotMood {
+  const rawMood = (status?.mood || '').trim().toLowerCase();
+  const runStatus = (status?.run?.status || '').trim().toLowerCase();
+
+  if (runStatus === 'queued' || runStatus === 'retrying') return 'thinking';
+  if (runStatus === 'running') return 'working';
+  if (runStatus === 'waiting_approval' || runStatus === 'waiting_handover') return 'waiting';
+  if (runStatus === 'failed' || runStatus === 'interrupted') return 'error';
+
+  if (rawMood === 'thinking' || rawMood === 'queued' || rawMood === 'retrying') return 'thinking';
+  if (rawMood === 'working' || rawMood === 'executing' || rawMood === 'running') return 'working';
+  if (
+    rawMood === 'waiting' ||
+    rawMood === 'awaiting_approval' ||
+    rawMood === 'waiting_approval' ||
+    rawMood === 'waiting_handover'
+  ) {
+    return 'waiting';
+  }
+  if (rawMood === 'error' || rawMood === 'failed' || rawMood === 'interrupted') return 'error';
+  if (rawMood === 'listening') return 'listening';
+  if (rawMood === 'sleeping') return 'sleeping';
+  if (rawMood === 'happy' || rawMood === 'completed') return 'happy';
+
+  if (runStatus === 'completed') return 'happy';
   return 'idle';
+}
+
+function getPetStatusLabel(mood: BotMood, celebrating: boolean, computerActive?: boolean): string {
+  if (celebrating) return 'Done!';
+  if (computerActive && (mood === 'working' || mood === 'thinking')) return 'Controlling OS';
+  switch (mood) {
+    case 'working':
+      return 'Working';
+    case 'thinking':
+      return 'Thinking';
+    case 'waiting':
+      return 'Waiting';
+    case 'listening':
+      return 'Listening';
+    case 'happy':
+      return 'Happy';
+    case 'error':
+      return 'Attention';
+    case 'sleeping':
+      return 'Sleeping';
+    default:
+      return 'Ready';
+  }
 }
 
 async function startPetWindowDrag() {
@@ -109,17 +152,54 @@ export function buildClipboardMicroReply(rawText: string, mode: ClipboardMode): 
   return `**${kindLabel}** (${lineCount} line${lineCount > 1 ? 's' : ''}, ${text.length} chars):\n\n\`${preview}\``;
 }
 
-export const PetCompanion: React.FC = () => {
+export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
+  initialPet = null,
+}) => {
   const clientRef = useRef<RuntimeApiClient | null>(null);
-  const [pet, setPet] = useState<PetStatusInfo | null>(null);
+  const [pet, setPet] = useState<PetStatusInfo | null>(initialPet);
   const [dismissedStamp, setDismissedStamp] = useState<string>('');
   const [hovering, setHovering] = useState(false);
+  const [isSleeping, setIsSleeping] = useState(() => mapPetMood(initialPet) === 'sleeping');
+  const [celebrating, setCelebrating] = useState(false);
+  const [settledHappyRunId, setSettledHappyRunId] = useState<string | null>(() => {
+    if (!initialPet?.run || initialPet.run.status?.toLowerCase() !== 'completed') return null;
+    const endedAtMs = initialPet.run.ended_at ? Date.parse(initialPet.run.ended_at) : NaN;
+    return Number.isFinite(endedAtMs) && Date.now() - endedAtMs > 15_000
+      ? initialPet.run.id
+      : null;
+  });
 
   const [clipOpen, setClipOpen] = useState(false);
   const [clipBusy, setClipBusy] = useState(false);
   const [clipText, setClipText] = useState('');
   const [clipMode, setClipMode] = useState<ClipboardMode>('explain');
   const [clipError, setClipError] = useState('');
+
+  const lastActiveAtRef = useRef<number>(Date.now());
+  const celebrateTimerRef = useRef<number | null>(null);
+  const settleHappyTimerRef = useRef<number | null>(null);
+  const lastSeenReplyStampRef = useRef<string>('');
+  const prevRunRef = useRef<{ runId: string | null; status: string; mood: BotMood }>({
+    runId: initialPet?.run?.id || null,
+    status: (initialPet?.run?.status || '').toLowerCase(),
+    mood: mapPetMood(initialPet),
+  });
+
+  const dragTiltWrapRef = useRef<HTMLDivElement | null>(null);
+  const lastDownAtRef = useRef<number>(0);
+  const dragPhysRef = useRef({
+    dragging: false,
+    lastX: 0,
+    targetTilt: 0,
+    tilt: 0,
+    rafId: 0,
+    reducedMotion: false,
+  });
+
+  const markActivity = useCallback(() => {
+    lastActiveAtRef.current = Date.now();
+    setIsSleeping(false);
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -145,20 +225,282 @@ export const PetCompanion: React.FC = () => {
     return () => {
       active = false;
       if (timer) window.clearTimeout(timer);
+      if (celebrateTimerRef.current) window.clearTimeout(celebrateTimerRef.current);
+      if (settleHappyTimerRef.current) window.clearTimeout(settleHappyTimerRef.current);
     };
   }, []);
+
+  // Track reduced motion preference for drag inertia tilt
+  useEffect(() => {
+    const syncReduced = () => {
+      const domReduced = document.documentElement.getAttribute('data-reduced-motion') === 'true';
+      const mqReduced =
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      dragPhysRef.current.reducedMotion = domReduced || mqReduced;
+      if (dragPhysRef.current.reducedMotion && dragTiltWrapRef.current) {
+        dragPhysRef.current.tilt = 0;
+        dragPhysRef.current.targetTilt = 0;
+        dragTiltWrapRef.current.style.transform = 'rotate(0deg)';
+      }
+    };
+    syncReduced();
+    const obs = new MutationObserver(syncReduced);
+    obs.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-reduced-motion'],
+    });
+    const mq =
+      typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-reduced-motion: reduce)')
+        : null;
+    if (mq) {
+      if (typeof mq.addEventListener === 'function') {
+        mq.addEventListener('change', syncReduced);
+      } else if (typeof mq.addListener === 'function') {
+        mq.addListener(syncReduced);
+      }
+    }
+    return () => {
+      obs.disconnect();
+      if (mq) {
+        if (typeof mq.removeEventListener === 'function') {
+          mq.removeEventListener('change', syncReduced);
+        } else if (typeof mq.removeListener === 'function') {
+          mq.removeListener(syncReduced);
+        }
+      }
+    };
+  }, []);
+
+  // Pointer-drag inertia tilt physics (±8deg)
+  const ensureDragLoop = useCallback(() => {
+    const dp = dragPhysRef.current;
+    if (dp.rafId || dp.reducedMotion) return;
+    let prevMs = performance.now();
+
+    const step = (nowMs: number) => {
+      const dt = Math.min(0.05, Math.max(0.001, (nowMs - prevMs) / 1000));
+      prevMs = nowMs;
+
+      if (dp.reducedMotion) {
+        dp.tilt = 0;
+        dp.targetTilt = 0;
+        dp.rafId = 0;
+        if (dragTiltWrapRef.current) {
+          dragTiltWrapRef.current.style.transform = 'rotate(0deg)';
+        }
+        return;
+      }
+
+      const tiltLerp = 1 - Math.exp(-dt * 18);
+      dp.tilt += (dp.targetTilt - dp.tilt) * tiltLerp;
+      const decayRate = dp.dragging ? 8 : 14;
+      dp.targetTilt *= Math.exp(-dt * decayRate);
+
+      if (dragTiltWrapRef.current) {
+        dragTiltWrapRef.current.style.transform = `rotate(${dp.tilt.toFixed(2)}deg)`;
+      }
+
+      if (Math.abs(dp.tilt) < 0.05 && Math.abs(dp.targetTilt) < 0.05) {
+        dp.tilt = 0;
+        dp.targetTilt = 0;
+        dp.rafId = 0;
+        if (dragTiltWrapRef.current) {
+          dragTiltWrapRef.current.style.transform = 'rotate(0deg)';
+        }
+        return;
+      }
+
+      dp.rafId = requestAnimationFrame(step);
+    };
+
+    dp.rafId = requestAnimationFrame(step);
+  }, []);
+
+  useEffect(() => {
+    const onPointerMove = (e: PointerEvent) => {
+      const dp = dragPhysRef.current;
+      if (!dp.dragging || dp.reducedMotion) return;
+      const dx = e.clientX - dp.lastX;
+      dp.lastX = e.clientX;
+      dp.targetTilt = Math.max(-8, Math.min(8, dx * 0.65));
+      ensureDragLoop();
+    };
+    const endDrag = () => {
+      const dp = dragPhysRef.current;
+      if (!dp.dragging) return;
+      dp.dragging = false;
+      dp.targetTilt = 0;
+      ensureDragLoop();
+    };
+    window.addEventListener('pointermove', onPointerMove, { passive: true });
+    window.addEventListener('pointerup', endDrag);
+    window.addEventListener('pointercancel', endDrag);
+    window.addEventListener('blur', endDrag);
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', endDrag);
+      window.removeEventListener('pointercancel', endDrag);
+      window.removeEventListener('blur', endDrag);
+      if (dragPhysRef.current.rafId) {
+        cancelAnimationFrame(dragPhysRef.current.rafId);
+        dragPhysRef.current.rafId = 0;
+      }
+    };
+  }, [ensureDragLoop]);
+
+  const rawBackendMood = useMemo(() => mapPetMood(pet), [pet]);
+  const replyStamp = pet?.latest_reply
+    ? `${pet.latest_reply.conversation_id}:${pet.latest_reply.created_at}`
+    : '';
+
+  // Detect working -> completed/happy transition for 2.2s celebratory sparkle burst + happy settle
+  useEffect(() => {
+    const runId = pet?.run?.id || null;
+    const runStatus = (pet?.run?.status || '').toLowerCase();
+    const prev = prevRunRef.current;
+
+    const wasActive =
+      prev.mood === 'working' ||
+      prev.mood === 'thinking' ||
+      prev.mood === 'waiting' ||
+      ['running', 'queued', 'retrying', 'waiting_approval', 'waiting_handover'].includes(prev.status);
+    const isCompletedNow = rawBackendMood === 'happy' || runStatus === 'completed';
+
+    if (wasActive && isCompletedNow) {
+      markActivity();
+      setSettledHappyRunId(null);
+      setCelebrating(true);
+      if (celebrateTimerRef.current) window.clearTimeout(celebrateTimerRef.current);
+      celebrateTimerRef.current = window.setTimeout(() => {
+        celebrateTimerRef.current = null;
+        setCelebrating(false);
+      }, PET_CELEBRATE_MS);
+
+      if (runId) {
+        if (settleHappyTimerRef.current) window.clearTimeout(settleHappyTimerRef.current);
+        settleHappyTimerRef.current = window.setTimeout(() => {
+          settleHappyTimerRef.current = null;
+          setSettledHappyRunId(runId);
+        }, 5500);
+      }
+    } else if (runStatus === 'completed' && runId) {
+      const endedAtMs = pet?.run?.ended_at ? Date.parse(pet.run.ended_at) : NaN;
+      if (Number.isFinite(endedAtMs) && Date.now() - endedAtMs > 15_000) {
+        setSettledHappyRunId(runId);
+      } else if (settledHappyRunId !== runId && !settleHappyTimerRef.current) {
+        settleHappyTimerRef.current = window.setTimeout(() => {
+          settleHappyTimerRef.current = null;
+          setSettledHappyRunId(runId);
+        }, 5500);
+      }
+    } else if (
+      (runStatus && runStatus !== 'completed') ||
+      rawBackendMood === 'working' ||
+      rawBackendMood === 'thinking' ||
+      rawBackendMood === 'waiting' ||
+      rawBackendMood === 'error'
+    ) {
+      setSettledHappyRunId(null);
+      if (settleHappyTimerRef.current) {
+        window.clearTimeout(settleHappyTimerRef.current);
+        settleHappyTimerRef.current = null;
+      }
+      if (celebrateTimerRef.current) {
+        window.clearTimeout(celebrateTimerRef.current);
+        celebrateTimerRef.current = null;
+      }
+      setCelebrating(false);
+    }
+
+    if (replyStamp && replyStamp !== lastSeenReplyStampRef.current) {
+      const hadPrior = lastSeenReplyStampRef.current !== '';
+      lastSeenReplyStampRef.current = replyStamp;
+      if (hadPrior) {
+        markActivity();
+      }
+    }
+
+    if (rawBackendMood !== 'idle' && rawBackendMood !== 'sleeping' && !(runStatus === 'completed' && runId === settledHappyRunId)) {
+      lastActiveAtRef.current = Date.now();
+      setIsSleeping(false);
+    }
+
+    prevRunRef.current = { runId, status: runStatus, mood: rawBackendMood };
+  }, [pet, rawBackendMood, replyStamp, settledHappyRunId, markActivity]);
+
+  const baseMood: BotMood = useMemo(() => {
+    const runId = pet?.run?.id || null;
+    const runStatus = (pet?.run?.status || '').toLowerCase();
+    if (
+      rawBackendMood === 'happy' &&
+      runStatus === 'completed' &&
+      runId &&
+      settledHappyRunId === runId &&
+      !celebrating
+    ) {
+      return 'idle';
+    }
+    return rawBackendMood;
+  }, [pet?.run?.id, pet?.run?.status, rawBackendMood, settledHappyRunId, celebrating]);
+
+  const effectiveMood: BotMood = useMemo(() => {
+    if (clipBusy) return 'working';
+    if (clipOpen) {
+      if (clipError) return 'error';
+      if (clipText.trim().length > 0) return 'happy';
+      return 'listening';
+    }
+    if (celebrating) return 'happy';
+    if (isSleeping && baseMood === 'idle') return 'sleeping';
+    return baseMood;
+  }, [clipBusy, clipOpen, clipError, clipText, celebrating, isSleeping, baseMood]);
+
+  // Auto-transition to 'sleeping' after 45s of continuous idle
+  useEffect(() => {
+    const canSleep =
+      baseMood === 'idle' &&
+      !hovering &&
+      !clipOpen &&
+      !clipBusy &&
+      !pet?.computer_active &&
+      !celebrating;
+
+    if (!canSleep) {
+      if (isSleeping && baseMood !== 'sleeping') {
+        setIsSleeping(false);
+      }
+      return;
+    }
+
+    if (isSleeping) return;
+
+    let timer: number | undefined;
+    const schedule = () => {
+      const elapsed = Date.now() - lastActiveAtRef.current;
+      const remaining = PET_IDLE_SLEEP_MS - elapsed;
+      if (remaining <= 20) {
+        setIsSleeping(true);
+      } else {
+        timer = window.setTimeout(schedule, Math.max(50, remaining));
+      }
+    };
+    schedule();
+
+    return () => {
+      if (timer) window.clearTimeout(timer);
+    };
+  }, [baseMood, hovering, clipOpen, clipBusy, pet?.computer_active, celebrating, isSleeping]);
 
   const avatar = useMemo(
     () => parseBotAvatar(pet?.bot_id || 'bot_koordinator', pet?.avatar),
     [pet?.bot_id, pet?.avatar],
   );
 
-  const mood = useMemo(() => mapPetMood(pet), [pet]);
-  const replyStamp = pet?.latest_reply
-    ? `${pet.latest_reply.conversation_id}:${pet.latest_reply.created_at}`
-    : '';
-
-  const showWorking = Boolean(pet?.run && ['running', 'queued', 'paused'].includes(pet.run.status));
+  const showWorking = Boolean(
+    pet?.run && ['running', 'queued', 'retrying', 'paused'].includes(pet.run.status),
+  );
   const showReplyBubble = Boolean(
     !clipOpen && pet?.latest_reply?.preview && replyStamp && replyStamp !== dismissedStamp,
   );
@@ -178,6 +520,7 @@ export const PetCompanion: React.FC = () => {
   }, [clipOpen, clipError, clipText, clipMode]);
 
   const handleOpenChat = async () => {
+    markActivity();
     const convId = pet?.run?.conversation_id || pet?.latest_reply?.conversation_id || null;
     await openMainWindowFromPet(convId);
   };
@@ -189,12 +532,14 @@ export const PetCompanion: React.FC = () => {
 
   const handleDismissBubble = (e: React.MouseEvent) => {
     e.stopPropagation();
+    markActivity();
     if (replyStamp) {
       setDismissedStamp(replyStamp);
     }
   };
 
   const handleAnalyzeClipboardClick = async (modeOverride?: ClipboardMode) => {
+    markActivity();
     if (modeOverride) {
       setClipMode(modeOverride);
     }
@@ -223,34 +568,83 @@ export const PetCompanion: React.FC = () => {
     }
   };
 
-  const handleDragMouseDown = (e: React.MouseEvent) => {
-    if (e.button !== 0) return;
-    if ((e.target as HTMLElement)?.closest('button, a')) return;
-    e.preventDefault();
+  const startDragInteraction = (clientX: number, target: EventTarget | null, button: number, preventDefault?: () => void) => {
+    if (button !== 0) return;
+    if ((target as HTMLElement | null)?.closest('button, a')) return;
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (now - lastDownAtRef.current < 32) return;
+    lastDownAtRef.current = now;
+    preventDefault?.();
+    markActivity();
+    const dp = dragPhysRef.current;
+    dp.dragging = true;
+    dp.lastX = clientX;
+    if (!dp.reducedMotion) {
+      dp.targetTilt = -2.4;
+      ensureDragLoop();
+    }
     void startPetWindowDrag();
   };
+
+  const handleDragMouseDown = (e: React.MouseEvent) => {
+    startDragInteraction(e.clientX, e.target, e.button, () => e.preventDefault());
+  };
+
+  const handleDragPointerDown = (e: React.PointerEvent) => {
+    startDragInteraction(e.clientX, e.target, e.button);
+  };
+
+  const statusLabel = getPetStatusLabel(effectiveMood, celebrating, pet?.computer_active);
+  const workingText = pet?.computer_active
+    ? 'Controlling real Windows desktop...'
+    : pet?.run?.status === 'queued'
+      ? 'Queued in Studio...'
+      : pet?.run?.status === 'retrying'
+        ? 'Retrying current step...'
+        : 'Executing current task...';
 
   return (
     <div
       className="pet-stage"
       data-testid="pet-companion-stage"
-      onMouseEnter={() => setHovering(true)}
+      data-mood={effectiveMood}
+      data-celebrating={celebrating ? 'true' : 'false'}
+      onMouseEnter={() => {
+        setHovering(true);
+        markActivity();
+      }}
       onMouseLeave={() => setHovering(false)}
+      onPointerDown={handleDragPointerDown}
       onMouseDown={handleDragMouseDown}
     >
+      {!clipOpen && !showWorking && !showReplyBubble && (
+        <div
+          className={`pet-status-pill ${celebrating ? 'celebrating' : effectiveMood}`}
+          data-testid="pet-status-pill"
+        >
+          <span className={`pet-status-dot ${celebrating ? 'celebrating' : effectiveMood}`} />
+          <span>{statusLabel}</span>
+        </div>
+      )}
+
       {clipOpen && (
         <div className="pet-bubble pet-clipboard-bubble" data-testid="pet-clipboard-bubble">
           <div className="pet-bubble-header" onMouseDown={handleDragMouseDown}>
             <span className="pet-bubble-title">
               <ClipboardCheck size={11} />
-              Clipboard Pet
+              <span className="pet-bubble-title-text">
+                <span className="pet-bubble-title-name">Clipboard Pet</span>
+              </span>
             </span>
             <button
               type="button"
               className="pet-mini-icon-btn"
               aria-label="Close clipboard micro-reply"
               data-testid="pet-clipboard-close-btn"
-              onClick={() => setClipOpen(false)}
+              onClick={() => {
+                markActivity();
+                setClipOpen(false);
+              }}
             >
               <X size={11} />
             </button>
@@ -263,7 +657,10 @@ export const PetCompanion: React.FC = () => {
                 type="button"
                 className={`pet-clip-mode-btn ${clipMode === m ? 'active' : ''}`}
                 data-testid={`pet-clip-mode-${m}`}
-                onClick={() => setClipMode(m)}
+                onClick={() => {
+                  markActivity();
+                  setClipMode(m);
+                }}
               >
                 {m === 'explain' ? 'Explain' : m === 'translate' ? 'Translate' : 'Fix'}
               </button>
@@ -282,15 +679,21 @@ export const PetCompanion: React.FC = () => {
         </div>
       )}
 
-      {(showWorking || showReplyBubble) && (
+      {!clipOpen && (showWorking || showReplyBubble) && (
         <div
           className={`pet-bubble ${showWorking ? 'working' : 'completed'}`}
           data-testid="pet-speech-bubble"
         >
           <div className="pet-bubble-header" onMouseDown={handleDragMouseDown} title="Drag to move pet">
-            <span className="pet-bubble-title">
+            <span
+              className="pet-bubble-title"
+              title={showWorking ? `${pet?.bot_name || 'Gemini'} is working` : `${pet?.bot_name || 'Gemini'} replied`}
+            >
               {showWorking ? <Sparkles size={11} /> : <CheckCircle2 size={11} />}
-              {showWorking ? `${pet?.bot_name || 'Gemini'} is working` : `${pet?.bot_name || 'Gemini'} replied`}
+              <span className="pet-bubble-title-text">
+                <span className="pet-bubble-title-name">{pet?.bot_name || 'Gemini'}</span>
+                <span className="pet-bubble-title-verb">{showWorking ? ' is working' : ' replied'}</span>
+              </span>
             </span>
             {!showWorking && (
               <button
@@ -304,9 +707,7 @@ export const PetCompanion: React.FC = () => {
             )}
           </div>
           {showWorking ? (
-            <div className="pet-bubble-body">
-              {pet?.computer_active ? 'Controlling real Windows desktop...' : 'Executing current task...'}
-            </div>
+            <div className="pet-bubble-body">{workingText}</div>
           ) : (
             <div
               className="pet-bubble-body pet-bubble-markdown reading-prose"
@@ -324,17 +725,29 @@ export const PetCompanion: React.FC = () => {
       <div
         className="pet-character-wrap"
         onMouseDown={handleDragMouseDown}
+        onClick={markActivity}
         title="Drag to move Gemini companion anywhere on your desktop"
       >
-        <div className={`pet-float-motion ${mood}`}>
-          <GeminiBot3D
-            shape={avatar.shape}
-            finish={avatar.finish}
-            mood={mood}
-            size={92}
-            interactive
-            label={pet?.bot_name || 'Gemini'}
-          />
+        {celebrating && (
+          <div className="pet-celebrate-burst" data-testid="pet-celebrate-burst" aria-hidden="true">
+            <span className="pet-celebrate-spark s1" />
+            <span className="pet-celebrate-spark s2" />
+            <span className="pet-celebrate-spark s3" />
+            <span className="pet-celebrate-spark s4" />
+          </div>
+        )}
+        <div className={`pet-float-motion ${effectiveMood}`}>
+          <div ref={dragTiltWrapRef} className="pet-drag-tilt">
+            <GeminiBot3D
+              shape={avatar.shape}
+              finish={avatar.finish}
+              mood={effectiveMood}
+              size={104}
+              interactive
+              celebrating={celebrating}
+              label={pet?.bot_name || 'Gemini'}
+            />
+          </div>
         </div>
       </div>
 
@@ -358,12 +771,16 @@ export const PetCompanion: React.FC = () => {
         </button>
         <button
           type="button"
-          className="pet-dock-btn"
+          className="pet-dock-btn pet-dock-studio-btn"
           data-testid="pet-open-studio-btn"
           onClick={handleOpenChat}
-          title="Open Gemini Bots Studio"
+          title={pet?.bot_name ? `Open Gemini Bots Studio (${pet.bot_name})` : 'Open Gemini Bots Studio'}
         >
-          <ExternalLink size={11} /> {pet?.bot_name || 'Gemini'}
+          <span
+            className={`pet-status-dot ${celebrating ? 'celebrating' : effectiveMood}`}
+            aria-hidden="true"
+          />
+          <span className="pet-dock-bot-name">{pet?.bot_name || 'Gemini'}</span>
         </button>
         <button
           type="button"

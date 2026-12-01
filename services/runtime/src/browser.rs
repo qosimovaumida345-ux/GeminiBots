@@ -118,11 +118,15 @@ pub async fn run_isolated_browser_session(
     let mut child = cmd
         .spawn()
         .context("Failed to start browser worker (node + playwright)")?;
+    #[cfg(windows)]
+    let _job_guard = child.id().and_then(crate::tools::attach_to_kill_on_close_job);
     if let Some(mut stdin) = child.stdin.take() {
         use tokio::io::AsyncWriteExt;
         stdin.write_all(input_json.as_bytes()).await?;
     }
     let output = child.wait_with_output().await?;
+    #[cfg(windows)]
+    drop(_job_guard);
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
         return Err(anyhow!("Browser worker error: {err}"));

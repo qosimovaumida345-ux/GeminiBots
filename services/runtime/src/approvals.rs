@@ -1,5 +1,5 @@
 use crate::db::Database;
-use crate::models::{ApprovalRequestPayload, ExecutionMode, PermissionProfile};
+use crate::models::{ApprovalRequestPayload, BrowserProfileSummary, ExecutionMode, PermissionProfile};
 use crate::security::{sha256_bytes, sha256_file};
 use anyhow::{anyhow, Result};
 use chrono::Utc;
@@ -168,6 +168,47 @@ pub fn create_pending_approval(
     estimated_cost_usd: Option<f64>,
     scope_nonce: &str,
 ) -> Result<ApprovalRequestPayload> {
+    create_pending_approval_with_context(
+        db,
+        run_id,
+        tool_call_id,
+        bot_name,
+        goal,
+        workspace_root,
+        tool_name,
+        canonical_args,
+        files,
+        diff_preview,
+        command_preview,
+        external_target,
+        estimated_cost_usd,
+        scope_nonce,
+        None,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn create_pending_approval_with_context(
+    db: &Database,
+    run_id: &str,
+    tool_call_id: &str,
+    bot_name: &str,
+    goal: &str,
+    workspace_root: &Path,
+    tool_name: &str,
+    canonical_args: &Value,
+    files: Vec<String>,
+    diff_preview: Option<String>,
+    command_preview: Option<String>,
+    external_target: Option<String>,
+    estimated_cost_usd: Option<f64>,
+    scope_nonce: &str,
+    approval_kind: Option<String>,
+    bot_id: Option<String>,
+    browser_profile: Option<BrowserProfileSummary>,
+) -> Result<ApprovalRequestPayload> {
     let pre_hashes = collect_file_hashes(workspace_root, &files);
     let approval_hash = compute_approval_hash(
         tool_name,
@@ -193,6 +234,9 @@ pub fn create_pending_approval(
         approval_hash: approval_hash.clone(),
         stale: false,
         status: "pending".to_string(),
+        approval_kind,
+        bot_id,
+        browser_profile,
     };
     let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
     conn.execute(

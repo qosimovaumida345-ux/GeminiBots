@@ -53,10 +53,12 @@ import {
   getPetWindowVisible,
   isTauriEnvironment,
   openExternalUrl,
+  prepareSidecarForRestartOrUpdate,
   relaunchAfterUpdate,
   RuntimeApiClient,
   setPetWindowVisible,
   type ActionFrameItem,
+  type ApprovalDecisionScope,
   type ApprovalRequestPayload,
   type BotComputerState,
   type BotProfile,
@@ -962,7 +964,14 @@ export function App() {
     setInstallingUpdate(true);
     try {
       if (updateInfo.tauri_update) {
-        await updateInfo.tauri_update.downloadAndInstall();
+        if (updateInfo.tauri_update.download && updateInfo.tauri_update.install) {
+          await updateInfo.tauri_update.download();
+          await prepareSidecarForRestartOrUpdate();
+          await updateInfo.tauri_update.install();
+        } else {
+          await prepareSidecarForRestartOrUpdate();
+          await updateInfo.tauri_update.downloadAndInstall();
+        }
         await relaunchAfterUpdate();
         return;
       }
@@ -1162,13 +1171,40 @@ export function App() {
 
   useEffect(() => {
     if (!client || (!botComputerState?.active && !hasAnyActiveRun)) return;
-    const timer = window.setInterval(() => {
+    let cancelled = false;
+    const pollFast = async () => {
+      try {
+        const res = await client.getComputerOverlayState();
+        if (cancelled || !res?.state) return;
+        setBotComputerState((prev) =>
+          prev
+            ? { ...prev, ...res.state }
+            : (res.state as BotComputerState),
+        );
+      } catch {
+        try {
+          const full = await client.getComputerState();
+          if (!cancelled && full?.state) setBotComputerState(full.state);
+        } catch {}
+      }
+    };
+    const fastMs = botComputerState?.active ? 90 : 500;
+    const fastTimer = window.setInterval(() => {
+      void pollFast();
+    }, fastMs);
+    const fullTimer = window.setInterval(() => {
       client
         .getComputerState()
-        .then((r) => setBotComputerState(r.state))
+        .then((r) => {
+          if (!cancelled && r?.state) setBotComputerState(r.state);
+        })
         .catch(() => {});
-    }, 1200);
-    return () => window.clearInterval(timer);
+    }, 1500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(fastTimer);
+      window.clearInterval(fullTimer);
+    };
   }, [client, botComputerState?.active, hasAnyActiveRun]);
 
   useEffect(() => {
@@ -2897,7 +2933,7 @@ export function App() {
     handleTerminalRunOutcome(client, stoppingRunId, convId, 'canceled', workspaceRoot, 'Canceled');
   };
 
-  const handleApprovalDecision = async (approve: boolean) => {
+  const handleApprovalDecision = async (approve: boolean, decisionScope?: ApprovalDecisionScope) => {
     const convId = activeConvIdRef.current;
     const current = pendingApprovalByConvRef.current[convId] || pendingApproval;
     if (!client || !current) return;
@@ -2907,13 +2943,11 @@ export function App() {
       text: approve ? 'Approved — executing...' : 'Rejected — notified agent...',
     });
     try {
-      const res = await client.req<{ resumed_loop?: boolean; execution_output?: string }>(`/api/approvals/${current.id}`, {
-        method: 'POST',
-        body: JSON.stringify({
-          approve,
-          approval_hash: current.approval_hash,
-          workspace_root: current.workspace_root,
-        }),
+      const res = await client.decideApproval(current.id, {
+        approve,
+        approval_hash: current.approval_hash,
+        workspace_root: current.workspace_root,
+        ...(decisionScope ? { decision_scope: decisionScope } : {}),
       });
       if (!res.resumed_loop) {
         setMessagesForConv(convId, (prev) => [

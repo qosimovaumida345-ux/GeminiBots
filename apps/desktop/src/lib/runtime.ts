@@ -1,4 +1,4 @@
-export const APP_VERSION = '1.0.2';
+export const APP_VERSION = '1.0.3';
 
 export type ExecutionMode = 'plan_only' | 'execute';
 export type PermissionProfile = 'ask_every_time' | 'auto_approve' | 'full_access';
@@ -56,7 +56,7 @@ export interface BotProfile {
   preferred_provider_id: string | null;
   preferred_model_id: string | null;
   enabled_skills: string[];
-  version: number;
+  version?: number;
 }
 
 export interface FolderTreeNode {
@@ -65,6 +65,17 @@ export interface FolderTreeNode {
   relative_path: string;
   size_bytes: number | null;
   children: FolderTreeNode[];
+}
+
+export type ApprovalDecisionScope = 'allow_once' | 'always_allow' | 'deny' | 'deny_always';
+
+export interface ApprovalBrowserProfileSummary {
+  id: string;
+  name: string;
+  browser_family?: string | null;
+  profile_directory?: string | null;
+  account_email?: string | null;
+  is_detected?: boolean;
 }
 
 export interface ApprovalRequestPayload {
@@ -83,6 +94,9 @@ export interface ApprovalRequestPayload {
   approval_hash: string;
   stale: boolean;
   status: string;
+  approval_kind?: 'tool_approval' | 'browser_profile_access' | string | null;
+  bot_id?: string | null;
+  browser_profile?: ApprovalBrowserProfileSummary | null;
 }
 
 export type RunEventKind =
@@ -267,6 +281,8 @@ export interface UpdateCheckInfo {
   tauri_update?: {
     version: string;
     body?: string;
+    download?: (onEvent?: (ev: any) => void) => Promise<void>;
+    install?: () => Promise<void>;
     downloadAndInstall: (onEvent?: (ev: any) => void) => Promise<void>;
   } | null;
 }
@@ -946,6 +962,349 @@ export class RuntimeApiClient {
     });
   }
 
+  async getComputerOverlayState(): Promise<{ state: BotComputerState }> {
+    return this.req('/api/computer/overlay-state');
+  }
+
+  async discoverBrowserProfiles(): Promise<{ ok: boolean; profiles: BrowserProfileRecord[] }> {
+    return this.req('/api/browser/profiles/discover', { method: 'POST', body: '{}' });
+  }
+
+  async cloneBrowserProfile(id: string): Promise<{ ok: boolean; profile: BrowserProfileRecord }> {
+    return this.req(`/api/browser/profiles/${encodeURIComponent(id)}/clone`, {
+      method: 'POST',
+      body: '{}',
+    });
+  }
+
+  async listAllBrowserPermissions(): Promise<{ permissions: BotBrowserPermissionRecord[] }> {
+    return this.req('/api/browser/permissions');
+  }
+
+  async listBotBrowserPermissions(botId: string): Promise<{ permissions: BotBrowserPermissionRecord[] }> {
+    return this.req(`/api/bots/${encodeURIComponent(botId)}/browser-permissions`);
+  }
+
+  async setBotBrowserPermission(
+    botId: string,
+    payload: { profile_id: string; permission: BotBrowserPermissionValue; granted_by?: string },
+  ): Promise<{ ok: boolean; permission: BotBrowserPermissionRecord }> {
+    return this.req(`/api/bots/${encodeURIComponent(botId)}/browser-permissions`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async resetBotBrowserPermission(botId: string, profileId?: string): Promise<{ ok: boolean; removed: number }> {
+    const qs = profileId ? `?profile_id=${encodeURIComponent(profileId)}` : '';
+    return this.req(`/api/bots/${encodeURIComponent(botId)}/browser-permissions${qs}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async decideApproval(
+    approvalId: string,
+    payload: {
+      approve: boolean;
+      approval_hash: string;
+      workspace_root: string;
+      decision_scope?: ApprovalDecisionScope;
+    },
+  ): Promise<{ approval?: any; resumed_loop?: boolean; execution_output?: string; decision_scope?: string }> {
+    return this.req(`/api/approvals/${encodeURIComponent(approvalId)}`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  // --- External Service Connectors (GitHub, Render, Vercel, Supabase, Neon, Cloudflare, Linear, Slack/Discord) ---
+
+  async listConnectors(): Promise<{ connectors: ServiceConnectorRecord[] }> {
+    return this.req('/api/connectors');
+  }
+
+  async listConnectorBindings(workspaceRoot: string): Promise<{
+    bindings: ConnectorWorkspaceBinding[];
+    detected: Record<string, any>;
+  }> {
+    return this.req(`/api/connectors/bindings?workspace_root=${encodeURIComponent(workspaceRoot)}`);
+  }
+
+  async upsertConnectorBinding(payload: {
+    workspace_root: string;
+    connector_id: string;
+    target_id: string;
+    target_name: string;
+    config?: Record<string, any>;
+  }): Promise<{ ok: boolean; binding: ConnectorWorkspaceBinding }> {
+    return this.req('/api/connectors/bindings', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async deleteConnectorBinding(connectorId: string, workspaceRoot: string): Promise<{ ok: boolean; id: string }> {
+    return this.req(
+      `/api/connectors/bindings/${encodeURIComponent(connectorId)}?workspace_root=${encodeURIComponent(workspaceRoot)}`,
+      { method: 'DELETE' },
+    );
+  }
+
+  async startGitHubDeviceFlow(payload: {
+    client_id: string;
+    scopes?: string[];
+  }): Promise<GitHubDeviceFlowStartResponse> {
+    return this.req('/api/connectors/github/device/start', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async pollGitHubDeviceFlow(payload: {
+    client_id: string;
+    device_code: string;
+  }): Promise<GitHubDeviceFlowPollResponse> {
+    return this.req('/api/connectors/github/device/poll', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async connectGitHubPat(token: string): Promise<{ ok: boolean; connector: ServiceConnectorRecord }> {
+    return this.req('/api/connectors/github/pat', {
+      method: 'POST',
+      body: JSON.stringify({ token }),
+    });
+  }
+
+  async listGitHubRepos(page = 1, perPage = 30): Promise<{ repos: any[] }> {
+    return this.req(`/api/connectors/github/repos?page=${page}&per_page=${perPage}`);
+  }
+
+  async getGitHubWorkspaceStatus(workspaceRoot: string): Promise<GitHubWorkspaceStatus> {
+    return this.req(`/api/connectors/github/status?workspace_root=${encodeURIComponent(workspaceRoot)}`);
+  }
+
+  async githubCommit(payload: {
+    workspace_root: string;
+    message: string;
+    files?: string[];
+    stage_all?: boolean;
+  }): Promise<{ ok: boolean; pushed?: boolean; output?: string }> {
+    return this.req('/api/connectors/github/commit', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async githubPush(payload: {
+    workspace_root: string;
+    remote?: string;
+    branch?: string;
+    set_upstream?: boolean;
+    confirmed: boolean;
+  }): Promise<{ ok: boolean; remote?: string; branch?: string; remote_url?: string; stdout?: string; stderr?: string }> {
+    return this.req('/api/connectors/github/push', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async githubCreatePr(payload: {
+    workspace_root: string;
+    owner?: string;
+    repo?: string;
+    title: string;
+    head?: string;
+    base?: string;
+    body?: string;
+    draft?: boolean;
+  }): Promise<any> {
+    return this.req('/api/connectors/github/pr', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async connectRender(token: string): Promise<{ ok: boolean; connector: ServiceConnectorRecord }> {
+    return this.req('/api/connectors/render/connect', {
+      method: 'POST',
+      body: JSON.stringify({ token }),
+    });
+  }
+
+  async listRenderServices(): Promise<{ services: any[] }> {
+    return this.req('/api/connectors/render/services');
+  }
+
+  async listRenderDeploys(serviceId: string): Promise<{ deploys: any[] }> {
+    return this.req(`/api/connectors/render/deploys?service_id=${encodeURIComponent(serviceId)}`);
+  }
+
+  async getRenderLogs(serviceId: string, deployId?: string): Promise<{ logs: any }> {
+    const d = deployId ? `&deploy_id=${encodeURIComponent(deployId)}` : '';
+    return this.req(`/api/connectors/render/logs?service_id=${encodeURIComponent(serviceId)}${d}`);
+  }
+
+  async listRenderEnvVars(serviceId: string): Promise<{ env_vars: { key: string; masked_value: string; is_empty: boolean }[] }> {
+    return this.req(`/api/connectors/render/env?service_id=${encodeURIComponent(serviceId)}`);
+  }
+
+  async triggerRenderDeploy(payload: { service_id: string; clear_cache?: boolean }): Promise<{ ok: boolean; deploy: any }> {
+    return this.req('/api/connectors/render/deploy', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async syncRenderEnvVars(payload: {
+    service_id: string;
+    entries?: { key: string; value?: string }[];
+    secret_keys?: string[];
+    workspace_root?: string;
+  }): Promise<{ ok: boolean; service_id: string; synced_keys: string[] }> {
+    return this.req('/api/connectors/render/env/sync', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async connectVercel(payload: { token: string; team_id?: string }): Promise<{ ok: boolean; connector: ServiceConnectorRecord }> {
+    return this.req('/api/connectors/vercel/connect', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async listVercelProjects(teamId?: string): Promise<{ projects: any[] }> {
+    const q = teamId ? `?team_id=${encodeURIComponent(teamId)}` : '';
+    return this.req(`/api/connectors/vercel/projects${q}`);
+  }
+
+  async listVercelDeployments(projectId?: string, teamId?: string): Promise<{ deployments: any[] }> {
+    const qs = new URLSearchParams();
+    if (projectId) qs.set('project_id', projectId);
+    if (teamId) qs.set('team_id', teamId);
+    const s = qs.toString();
+    return this.req(`/api/connectors/vercel/deployments${s ? `?${s}` : ''}`);
+  }
+
+  async getVercelDeploymentEvents(deploymentId: string, teamId?: string): Promise<{ events: any }> {
+    const qs = new URLSearchParams({ deployment_id: deploymentId });
+    if (teamId) qs.set('team_id', teamId);
+    return this.req(`/api/connectors/vercel/logs?${qs.toString()}`);
+  }
+
+  async triggerVercelDeploy(payload: {
+    project_name: string;
+    target?: string;
+    team_id?: string;
+  }): Promise<{ ok: boolean; deployment: any }> {
+    return this.req('/api/connectors/vercel/deploy', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async syncVercelEnvVars(payload: {
+    project_id: string;
+    entries?: { key: string; value?: string }[];
+    secret_keys?: string[];
+    targets?: string[];
+    workspace_root?: string;
+    team_id?: string;
+  }): Promise<{ ok: boolean; project_id: string; synced_keys: string[] }> {
+    return this.req('/api/connectors/vercel/env/sync', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async connectServiceConnector(
+    provider: ConnectorProviderId,
+    payload: {
+      token: string;
+      team_id?: string;
+      account_id?: string;
+      webhook_url?: string;
+      channel_id?: string;
+    },
+  ): Promise<{ ok: boolean; connector: ServiceConnectorRecord }> {
+    return this.req(`/api/connectors/${encodeURIComponent(provider)}/connect`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async testServiceConnector(provider: ConnectorProviderId): Promise<{ ok: boolean; connector: ServiceConnectorRecord }> {
+    return this.req(`/api/connectors/${encodeURIComponent(provider)}/test`, {
+      method: 'POST',
+      body: '{}',
+    });
+  }
+
+  async disconnectServiceConnector(provider: ConnectorProviderId): Promise<{ ok: boolean; provider: string }> {
+    return this.req(`/api/connectors/${encodeURIComponent(provider)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async listSupabaseProjects(): Promise<{ projects: any[] }> {
+    return this.req('/api/connectors/supabase/projects');
+  }
+
+  async importSupabaseToVault(workspaceRoot: string, projectRef: string): Promise<{ ok: boolean; imported: any[] }> {
+    return this.req('/api/connectors/supabase/import-vault', {
+      method: 'POST',
+      body: JSON.stringify({ workspace_root: workspaceRoot, project_ref: projectRef }),
+    });
+  }
+
+  async listNeonProjects(): Promise<{ projects: any[] }> {
+    return this.req('/api/connectors/neon/projects');
+  }
+
+  async createNeonBranch(payload: { project_id: string; branch_name: string }): Promise<{ ok: boolean; branch: any }> {
+    return this.req('/api/connectors/neon/branches', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async listCloudflareResources(accountId?: string): Promise<{ account_id: string; pages_projects: any[]; workers_scripts: any[] }> {
+    const q = accountId ? `?account_id=${encodeURIComponent(accountId)}` : '';
+    return this.req(`/api/connectors/cloudflare/resources${q}`);
+  }
+
+  async purgeCloudflareCache(zoneId: string): Promise<{ ok: boolean; result: any }> {
+    return this.req('/api/connectors/cloudflare/purge-cache', {
+      method: 'POST',
+      body: JSON.stringify({ zone_id: zoneId, purge_everything: true }),
+    });
+  }
+
+  async listLinearIssues(): Promise<{ issues: any[] }> {
+    return this.req('/api/connectors/linear/issues');
+  }
+
+  async addLinearComment(issueId: string, body: string): Promise<{ ok: boolean; comment: any }> {
+    return this.req('/api/connectors/linear/comment', {
+      method: 'POST',
+      body: JSON.stringify({ issue_id: issueId, body }),
+    });
+  }
+
+  async sendConnectorNotification(payload: {
+    provider: 'slack' | 'discord';
+    text: string;
+    channel_id?: string;
+  }): Promise<{ ok: boolean; provider: string; mode: string }> {
+    return this.req('/api/connectors/notify', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
   async openBrowserSession(payload?: {
     profile_id?: string;
     url?: string;
@@ -1598,11 +1957,20 @@ export async function setComputerOverlayVisible(visible: boolean): Promise<boole
   }
 }
 
+export async function prepareSidecarForRestartOrUpdate(): Promise<void> {
+  if (!isTauriEnvironment()) return;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke('prepare_for_update');
+  } catch {}
+}
+
 export async function restartDesktopApp(): Promise<void> {
   if (!isTauriEnvironment()) {
     window.location.reload();
     return;
   }
+  await prepareSidecarForRestartOrUpdate();
   try {
     const { invoke } = await import('@tauri-apps/api/core');
     await invoke('restart_app');
@@ -1617,13 +1985,14 @@ export async function relaunchAfterUpdate(): Promise<void> {
     window.location.reload();
     return;
   }
+  await prepareSidecarForRestartOrUpdate();
   try {
-    const { relaunch } = await import('@tauri-apps/plugin-process');
-    await relaunch();
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke('restart_app');
     return;
   } catch {}
-  const { invoke } = await import('@tauri-apps/api/core');
-  await invoke('restart_app');
+  const { relaunch } = await import('@tauri-apps/plugin-process');
+  await relaunch();
 }
 
 export async function checkForUpdateUnified(client: RuntimeApiClient): Promise<UpdateCheckInfo> {
@@ -1632,6 +2001,7 @@ export async function checkForUpdateUnified(client: RuntimeApiClient): Promise<U
       const { check } = await import('@tauri-apps/plugin-updater');
       const update = await check({ timeout: 8000 });
       if (update) {
+        const rawUpdate = update as any;
         return {
           current_version: update.currentVersion || APP_VERSION,
           latest_version: update.version,
@@ -1640,7 +2010,24 @@ export async function checkForUpdateUnified(client: RuntimeApiClient): Promise<U
           tauri_update: {
             version: update.version,
             body: update.body,
-            downloadAndInstall: (onEvent) => update.downloadAndInstall(onEvent),
+            download:
+              typeof rawUpdate.download === 'function'
+                ? (onEvent) => rawUpdate.download(onEvent)
+                : undefined,
+            install:
+              typeof rawUpdate.install === 'function'
+                ? () => rawUpdate.install()
+                : undefined,
+            downloadAndInstall: async (onEvent) => {
+              if (typeof rawUpdate.download === 'function' && typeof rawUpdate.install === 'function') {
+                await rawUpdate.download(onEvent);
+                await prepareSidecarForRestartOrUpdate();
+                await rawUpdate.install();
+              } else {
+                await prepareSidecarForRestartOrUpdate();
+                await update.downloadAndInstall(onEvent);
+              }
+            },
           },
         };
       }
@@ -1748,8 +2135,86 @@ export interface BrowserProfileRecord {
   kind: string;
   user_data_dir: string;
   last_url: string | null;
+  browser_family?: string | null;
+  profile_directory?: string | null;
+  executable_path?: string | null;
+  account_email?: string | null;
+  avatar_url?: string | null;
+  is_detected?: boolean;
+  last_detected_at?: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export type BotBrowserPermissionValue = 'allow' | 'ask' | 'deny';
+
+export interface BotBrowserPermissionRecord {
+  bot_id: string;
+  profile_id: string;
+  permission: BotBrowserPermissionValue | string;
+  granted_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export type ConnectorProviderId =
+  | 'github'
+  | 'render'
+  | 'vercel'
+  | 'supabase'
+  | 'neon'
+  | 'cloudflare'
+  | 'linear'
+  | 'slack'
+  | 'discord';
+
+export interface ServiceConnectorRecord {
+  id: string;
+  provider: ConnectorProviderId | string;
+  auth_mode: string;
+  status: string;
+  account_label?: string | null;
+  account_meta?: Record<string, any>;
+  scopes?: string[];
+  masked_preview: string;
+  api_base_url?: string | null;
+  last_checked_at?: string | null;
+  last_error?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ConnectorWorkspaceBinding {
+  workspace_root: string;
+  connector_id: string;
+  target_id: string;
+  target_name: string;
+  config: Record<string, any>;
+  updated_at: string;
+}
+
+export interface GitHubDeviceFlowStartResponse {
+  device_code: string;
+  user_code: string;
+  verification_uri: string;
+  expires_in: number;
+  interval: number;
+}
+
+export interface GitHubDeviceFlowPollResponse {
+  status: 'connected' | 'authorization_pending' | 'slow_down' | 'error' | string;
+  error?: string | null;
+  connector?: ServiceConnectorRecord | null;
+}
+
+export interface GitHubWorkspaceStatus {
+  is_git: boolean;
+  branch?: string | null;
+  remote_url?: string | null;
+  github_repo?: { owner: string; repo: string; remote_url: string } | null;
+  status_lines: string[];
+  dirty_count: number;
+  clean: boolean;
 }
 
 export interface BrowserCdpSession {

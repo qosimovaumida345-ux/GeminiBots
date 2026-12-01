@@ -7,12 +7,14 @@ import {
   Copy,
   Crown,
   Download,
+  Globe,
   KeyRound,
   Moon,
   Plus,
   RefreshCw,
   RotateCw,
   Save,
+  Search,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -24,6 +26,10 @@ import {
   RuntimeApiClient,
   VoiceModelOption,
   restartDesktopApp,
+  type BotBrowserPermissionRecord,
+  type BotBrowserPermissionValue,
+  type BotProfile,
+  type BrowserProfileRecord,
   type CloudAccountInfo,
   type CloudAdminCodeItem,
   type CloudPlanTier,
@@ -189,10 +195,30 @@ export const SettingsView: React.FC<Props> = ({
   const [memoryRiskWarning, setMemoryRiskWarning] = useState<SafetyRiskItem[] | null>(null);
   const [updateCheckDone, setUpdateCheckDone] = useState(false);
 
+  // R4 Chrome & Browser Profile Permissions audit matrix state
+  const [browserProfiles, setBrowserProfiles] = useState<BrowserProfileRecord[]>([]);
+  const [botsList, setBotsList] = useState<BotProfile[]>([]);
+  const [allPerms, setAllPerms] = useState<BotBrowserPermissionRecord[]>([]);
+  const [chromePermBusy, setChromePermBusy] = useState(false);
+  const [chromePermNotice, setChromePermNotice] = useState('');
+
   const loadMemories = async () => {
     try {
       const res = await client.listMemories(workspaceRoot);
       setMemories(res.memories || []);
+    } catch {}
+  };
+
+  const loadChromePermissions = async () => {
+    try {
+      const [profRes, botsRes, permsRes] = await Promise.all([
+        client.listBrowserProfiles(),
+        client.req<{ bots: BotProfile[] }>('/api/bots'),
+        client.listAllBrowserPermissions(),
+      ]);
+      setBrowserProfiles(profRes.profiles || []);
+      setBotsList(botsRes.bots || []);
+      setAllPerms(permsRes.permissions || []);
     } catch {}
   };
 
@@ -202,6 +228,7 @@ export const SettingsView: React.FC<Props> = ({
       .then((res) => setVoiceModels(res.models || []))
       .catch(() => {});
     void loadMemories();
+    void loadChromePermissions();
   }, [client, workspaceRoot]);
 
   useEffect(() => {
@@ -938,6 +965,140 @@ export const SettingsView: React.FC<Props> = ({
                 );
               })
             )}
+          </div>
+        </div>
+
+        <div className="panel-card" data-testid="settings-browser-permissions-card" style={{ display: 'grid', gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <Globe size={16} color="var(--accent-blue)" />
+              <strong>Chrome &amp; Browser Profile Permissions</strong>
+            </div>
+            <button
+              type="button"
+              className="pill-btn"
+              data-testid="settings-detect-chrome-btn"
+              disabled={chromePermBusy}
+              onClick={async () => {
+                setChromePermBusy(true);
+                setChromePermNotice('');
+                try {
+                  const res = await client.discoverBrowserProfiles();
+                  setBrowserProfiles(res.profiles || []);
+                  setChromePermNotice(`Detected ${res.profiles?.length ?? 0} browser profile(s).`);
+                } catch (err: any) {
+                  setChromePermNotice(`Error: ${err?.message || 'Failed to detect browsers'}`);
+                } finally {
+                  setChromePermBusy(false);
+                }
+              }}
+            >
+              <Search size={13} /> {chromePermBusy ? 'Scanning...' : 'Detect Local Chrome'}
+            </button>
+          </div>
+          <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
+            Manage which installed Chrome, Edge, or Brave profiles each bot may open automatically, ask before opening, or clone into a safe automation copy.
+          </div>
+          {chromePermNotice && (
+            <div style={{ fontSize: 12, color: chromePermNotice.startsWith('Error') ? 'var(--danger)' : 'var(--ok)' }}>
+              {chromePermNotice}
+            </div>
+          )}
+          <div style={{ display: 'grid', gap: 8 }}>
+            {browserProfiles.map((prof) => (
+              <div
+                key={prof.id}
+                data-testid={`settings-profile-row-${prof.id}`}
+                style={{
+                  display: 'grid',
+                  gap: 6,
+                  padding: 8,
+                  borderRadius: 9,
+                  background: 'var(--chrome)',
+                  border: '1px solid var(--border)',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <strong>{prof.name}</strong>
+                    {prof.browser_family && <span className="badge">{prof.browser_family}</span>}
+                    {prof.is_detected && <span className="badge blue">Detected</span>}
+                    {prof.kind === 'user_chrome_clone' && <span className="badge ok">Safe Copy</span>}
+                    {prof.account_email && (
+                      <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>{prof.account_email}</span>
+                    )}
+                  </div>
+                  {prof.is_detected && (
+                    <button
+                      type="button"
+                      className="pill-btn"
+                      style={{ minHeight: 24, fontSize: 11 }}
+                      data-testid={`settings-clone-profile-${prof.id}`}
+                      onClick={async () => {
+                        setChromePermBusy(true);
+                        try {
+                          const cloned = await client.cloneBrowserProfile(prof.id);
+                          await loadChromePermissions();
+                          setChromePermNotice(`Cloned safe automation copy: ${cloned.profile.name}`);
+                        } catch (err: any) {
+                          setChromePermNotice(`Error: ${err?.message || 'Clone failed'}`);
+                        } finally {
+                          setChromePermBusy(false);
+                        }
+                      }}
+                    >
+                      <Copy size={11} /> Clone Safe Copy
+                    </button>
+                  )}
+                </div>
+                {botsList.length > 0 && (
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    {botsList.map((b) => {
+                      const entry = allPerms.find((p) => p.bot_id === b.id && p.profile_id === prof.id);
+                      const eff: BotBrowserPermissionValue =
+                        (entry?.permission as BotBrowserPermissionValue) || (prof.is_detected ? 'ask' : 'allow');
+                      return (
+                        <div
+                          key={b.id}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 5,
+                            padding: '3px 6px',
+                            borderRadius: 8,
+                            background: 'var(--surface)',
+                            border: '1px solid var(--border)',
+                            fontSize: 11.5,
+                          }}
+                        >
+                          <span>{b.name}:</span>
+                          <div className="tab-bar" role="group" aria-label={`${b.name} access to ${prof.name}`}>
+                            {(['allow', 'ask', 'deny'] as BotBrowserPermissionValue[]).map((pval) => (
+                              <button
+                                key={pval}
+                                type="button"
+                                className={`tab-btn ${eff === pval ? 'active' : ''}`}
+                                data-testid={`settings-perm-${b.id}-${prof.id}-${pval}`}
+                                onClick={async () => {
+                                  await client.setBotBrowserPermission(b.id, {
+                                    profile_id: prof.id,
+                                    permission: pval,
+                                    granted_by: 'settings_matrix',
+                                  });
+                                  await loadChromePermissions();
+                                }}
+                              >
+                                {pval}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            ))}
           </div>
         </div>
 

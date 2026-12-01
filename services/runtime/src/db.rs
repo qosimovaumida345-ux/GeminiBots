@@ -353,6 +353,45 @@ CREATE TABLE IF NOT EXISTS vault_secrets (
     updated_at TEXT NOT NULL,
     UNIQUE (workspace_root, key_name)
 );
+
+CREATE TABLE IF NOT EXISTS bot_browser_permissions (
+    bot_id TEXT NOT NULL,
+    profile_id TEXT NOT NULL,
+    permission TEXT NOT NULL CHECK (permission IN ('allow', 'ask', 'deny')),
+    granted_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (bot_id, profile_id),
+    FOREIGN KEY (bot_id) REFERENCES bots(id) ON DELETE CASCADE,
+    FOREIGN KEY (profile_id) REFERENCES browser_profiles(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS service_connectors (
+    id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    auth_mode TEXT NOT NULL,
+    status TEXT NOT NULL,
+    account_label TEXT,
+    account_meta_json TEXT NOT NULL DEFAULT '{}',
+    scopes_json TEXT NOT NULL DEFAULT '[]',
+    api_base_url TEXT,
+    encrypted_credentials TEXT NOT NULL,
+    masked_preview TEXT NOT NULL,
+    last_checked_at TEXT,
+    last_error TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS connector_workspace_bindings (
+    workspace_root TEXT NOT NULL,
+    connector_id TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    target_name TEXT NOT NULL,
+    config_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (workspace_root, connector_id)
+);
 "#;
 
 impl Database {
@@ -475,12 +514,48 @@ impl Database {
                 )?;
             }
         }
+        // Idempotent browser_profiles upgrades (R4)
+        let bp_cols: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(browser_profiles)")?;
+            let mapped = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            mapped.filter_map(|x| x.ok()).collect()
+        };
+        for (col, def) in [
+            ("browser_family", "TEXT"),
+            ("profile_directory", "TEXT"),
+            ("executable_path", "TEXT"),
+            ("account_email", "TEXT"),
+            ("avatar_url", "TEXT"),
+            ("is_detected", "INTEGER NOT NULL DEFAULT 0"),
+            ("last_detected_at", "TEXT"),
+        ] {
+            if !bp_cols.iter().any(|c| c == col) {
+                let sql = format!("ALTER TABLE browser_profiles ADD COLUMN {col} {def}");
+                conn.execute_batch(&sql)?;
+            }
+        }
+        conn.execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_browser_profiles_dir_sub ON browser_profiles(LOWER(user_data_dir), COALESCE(profile_directory, ''));",
+        )?;
+
         let current: i64 = conn
             .query_row("SELECT COALESCE(MAX(version), 0) FROM schema_version", [], |r| r.get(0))
             .unwrap_or(0);
         if current < 1 {
             conn.execute(
                 "INSERT INTO schema_version(version, applied_at) VALUES (1, ?1)",
+                params![Utc::now().to_rfc3339()],
+            )?;
+        }
+        if current < 2 {
+            // Non-destructive R5 migration: keep bots.version and runs.bot_version columns intact,
+            // normalize all bots to version=1, and clear write-only bot_versions rows.
+            conn.execute_batch(
+                "UPDATE bots SET version = 1 WHERE version != 1;\
+                 DELETE FROM bot_versions;",
+            )?;
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_version(version, applied_at) VALUES (2, ?1)",
                 params![Utc::now().to_rfc3339()],
             )?;
         }
@@ -701,16 +776,10 @@ impl Database {
         )];
 
         for (id, slug, name, role, prompt, policy) in bots {
-            let inserted = conn.execute(
+            conn.execute(
                 "INSERT OR IGNORE INTO bots(id, slug, name, role, system_prompt, model_policy, enabled_skills_json, version, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,'[]',1,?7,?7)",
                 params![id, slug, name, role, prompt, policy, now],
             )?;
-            if inserted > 0 {
-                conn.execute(
-                    "INSERT OR IGNORE INTO bot_versions(bot_id, version, name, role, system_prompt, model_policy, enabled_skills_json, created_at) VALUES (?1,1,?2,?3,?4,?5,'[]',?6)",
-                    params![id, name, role, prompt, policy, now],
-                )?;
-            }
         }
 
         // Seed default persistent system prompt if unset.
@@ -803,5 +872,174 @@ mod tests {
             .query_row("SELECT value FROM settings WHERE scope='global' AND key='custom_note'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(val, "saqlangan");
+    }
+
+    #[test]
+    fn schema_v2_migration_normalizes_legacy_version_5_bots_and_preserves_data() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v1.db");
+        {
+            // Simulate a v1 database with legacy version=5 custom bot, bot_versions, avatars, conversations, runs
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(MIGRATION_V1).unwrap();
+            let ts = "2026-10-01T00:00:00Z";
+            conn.execute(
+                "INSERT INTO schema_version(version, applied_at) VALUES (1, ?1)",
+                params![ts],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bots(id, slug, name, role, system_prompt, model_policy, enabled_skills_json, version, created_at, updated_at)
+                 VALUES ('bot_custom_5', 'custom-five', 'Custom Five', 'specialist', 'Legacy v5 prompt', 'balanced', '[]', 5, ?1, ?1)",
+                params![ts],
+            )
+            .unwrap();
+            for v in 1..=5 {
+                conn.execute(
+                    "INSERT INTO bot_versions(bot_id, version, name, role, system_prompt, model_policy, enabled_skills_json, created_at)
+                     VALUES ('bot_custom_5', ?1, 'Custom Five', 'specialist', 'Prompt snap', 'balanced', '[]', ?2)",
+                    params![v, ts],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO settings(scope, key, value, updated_at) VALUES ('global', 'bot_avatar:bot_custom_5', '{\"shape\":\"owl\",\"finish\":\"cobalt_glass\"}', ?1)",
+                params![ts],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversations(id, title, bot_id, bot_version, created_at, updated_at)
+                 VALUES ('conv_leg', 'Legacy Chat', 'bot_custom_5', 5, ?1, ?1)",
+                params![ts],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO runs(id, conversation_id, bot_id, bot_version, execution_mode, permission_profile, provider_id, model_id, goal, success_criteria, max_steps, status, started_at)
+                 VALUES ('run_leg', 'conv_leg', 'bot_custom_5', 5, 'execute', 'auto_approve', 'gemini_studio', 'gemini-4-argon', 'goal', 'ok', 8, 'completed', ?1)",
+                params![ts],
+            )
+            .unwrap();
+        }
+
+        let db = Database::open_with_migrations(&db_path).unwrap();
+        assert!(!db.degraded_readonly, "R5 migration must never trigger degraded_readonly: {:?}", db.migration_error);
+
+        let conn = db.conn.lock().unwrap();
+        let max_schema_ver: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(max_schema_ver, 2);
+
+        let (bot_name, bot_ver): (String, i64) = conn
+            .query_row(
+                "SELECT name, version FROM bots WHERE id = 'bot_custom_5'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(bot_name, "Custom Five");
+        assert_eq!(bot_ver, 1);
+
+        let bv_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM bot_versions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(bv_count, 0);
+
+        let avatar_val: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE scope = 'global' AND key = 'bot_avatar:bot_custom_5'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(avatar_val.contains("owl"));
+
+        let run_ver: i64 = conn
+            .query_row("SELECT bot_version FROM runs WHERE id = 'run_leg'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(run_ver, 5, "Historical run rows must remain untouched");
+
+        let conv_title: String = conn
+            .query_row("SELECT title FROM conversations WHERE id = 'conv_leg'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(conv_title, "Legacy Chat");
+
+        // Re-opening is idempotent
+        drop(conn);
+        drop(db);
+        let db_again = Database::open_with_migrations(&db_path).unwrap();
+        assert!(!db_again.degraded_readonly);
+    }
+
+    #[test]
+    fn browser_profile_columns_unique_index_and_permission_cascade_work() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_with_migrations(&dir.path().join("studio.db")).unwrap();
+        let conn = db.conn.lock().unwrap();
+
+        // Check extended columns exist on browser_profiles
+        let cols: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(browser_profiles)").unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .filter_map(Result::ok)
+                .collect()
+        };
+        for expected in [
+            "browser_family",
+            "profile_directory",
+            "executable_path",
+            "account_email",
+            "avatar_url",
+            "is_detected",
+            "last_detected_at",
+        ] {
+            assert!(cols.iter().any(|c| c == expected), "missing column {expected}");
+        }
+
+        // Seeded prof_work & prof_personal exist cleanly
+        let work_dir: String = conn
+            .query_row("SELECT user_data_dir FROM browser_profiles WHERE id='prof_work'", [], |r| r.get(0))
+            .unwrap();
+        assert!(!work_dir.is_empty());
+
+        // Unique index blocks duplicate (LOWER(user_data_dir), COALESCE(profile_directory,''))
+        let now = Utc::now().to_rfc3339();
+        let dup_res = conn.execute(
+            "INSERT INTO browser_profiles(id, name, kind, user_data_dir, profile_directory, created_at, updated_at)
+             VALUES ('prof_dup', 'Dup', 'custom', ?1, NULL, ?2, ?2)",
+            params![work_dir.to_uppercase(), now],
+        );
+        assert!(dup_res.is_err());
+
+        // bot_browser_permissions enforces CHECK and ON DELETE CASCADE
+        conn.execute(
+            "INSERT INTO browser_profiles(id, name, kind, user_data_dir, profile_directory, is_detected, created_at, updated_at)
+             VALUES ('det_abc', 'Chrome Default', 'detected', 'C:/Fake/User Data', 'Default', 1, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        let bad_perm = conn.execute(
+            "INSERT INTO bot_browser_permissions(bot_id, profile_id, permission, granted_by, created_at, updated_at)
+             VALUES ('bot_koordinator', 'det_abc', 'invalid_mode', 'user', ?1, ?1)",
+            params![now],
+        );
+        assert!(bad_perm.is_err());
+
+        conn.execute(
+            "INSERT INTO bot_browser_permissions(bot_id, profile_id, permission, granted_by, created_at, updated_at)
+             VALUES ('bot_koordinator', 'det_abc', 'allow', 'user', ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM browser_profiles WHERE id='det_abc'", []).unwrap();
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM bot_browser_permissions WHERE profile_id='det_abc'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0);
     }
 }

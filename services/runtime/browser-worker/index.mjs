@@ -34,7 +34,11 @@ async function readStdin() {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-function findInstalledBrowser() {
+function findInstalledBrowser(preferredExecutable) {
+  const requested = preferredExecutable && String(preferredExecutable).trim();
+  if (requested && fs.existsSync(requested)) {
+    return requested;
+  }
   const candidates = [
     'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
     'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
@@ -57,7 +61,12 @@ function redactAuditString(raw) {
 async function run() {
   const inputRaw = await readStdin();
   const req = JSON.parse(inputRaw);
-  const exe = findInstalledBrowser();
+  const exe = findInstalledBrowser(req.executable_path);
+  const baseArgs = ['--no-first-run', '--no-default-browser-check'];
+  const profileDirName = req.profile_directory && String(req.profile_directory).trim();
+  const persistentArgs = profileDirName
+    ? [...baseArgs, `--profile-directory=${profileDirName}`]
+    : baseArgs;
 
   const hasDisplay = process.platform === 'win32' || Boolean(process.env.DISPLAY || process.env.WAYLAND_DISPLAY);
   const envHeadless =
@@ -87,7 +96,7 @@ async function run() {
       browser = await chromium.launch({
         headless: wantsHeadless,
         executablePath: exe,
-        args: ['--no-first-run', '--no-default-browser-check'],
+        args: baseArgs,
       });
       context = await browser.newContext({ viewport });
       page = await context.newPage();
@@ -98,14 +107,14 @@ async function run() {
       headless: wantsHeadless,
       executablePath: exe,
       viewport,
-      args: ['--no-first-run', '--no-default-browser-check'],
+      args: persistentArgs,
     });
     page = context.pages()[0] || (await context.newPage());
   } else {
     browser = await chromium.launch({
       headless: wantsHeadless,
       executablePath: exe,
-      args: ['--no-first-run', '--no-default-browser-check'],
+      args: baseArgs,
     });
     context = await browser.newContext({ viewport });
     page = await context.newPage();

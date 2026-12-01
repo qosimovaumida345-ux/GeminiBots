@@ -164,13 +164,16 @@ pub fn scan_local_workflows(workspace_root: &Path) -> Vec<LocalWorkflowSummary> 
 }
 
 fn resolve_github_pat(db: &Database, workspace_root: &Path) -> Option<String> {
-    get_vault_secret_by_key(
-        db,
-        Some(&workspace_root.to_string_lossy()),
-        &["GITHUB_TOKEN", "GH_TOKEN", "GITHUB_PAT"],
-    )
-    .or_else(|| std::env::var("GITHUB_TOKEN").ok().filter(|s| !s.trim().is_empty()))
-    .or_else(|| std::env::var("GH_TOKEN").ok().filter(|s| !s.trim().is_empty()))
+    crate::connectors::load_connector_secret(db, "github")
+        .or_else(|| {
+            get_vault_secret_by_key(
+                db,
+                Some(&workspace_root.to_string_lossy()),
+                &["GITHUB_TOKEN", "GH_TOKEN", "GITHUB_PAT"],
+            )
+        })
+        .or_else(|| std::env::var("GITHUB_TOKEN").ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| std::env::var("GH_TOKEN").ok().filter(|s| !s.trim().is_empty()))
 }
 
 fn github_api_base(override_base: Option<&str>) -> Result<String> {

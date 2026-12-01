@@ -321,22 +321,16 @@ pub fn update_bot_profile(
     }
     let trimmed_role = if role.trim().is_empty() { "specialist" } else { role.trim() };
     let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
-    let prev_ver: i64 = conn
-        .query_row("SELECT version FROM bots WHERE id = ?1", params![id], |r| r.get(0))
-        .map_err(|_| anyhow!("Bot not found: {id}"))?;
-    let new_ver = prev_ver + 1;
     let now = Utc::now().to_rfc3339();
     let skills_json = serde_json::to_string(enabled_skills)?;
-    conn.execute(
-        "UPDATE bots SET name=?2, role=?3, system_prompt=?4, model_policy=?5, enabled_skills_json=?6, version=?7, updated_at=?8 WHERE id=?1",
-        params![id, trimmed_name, trimmed_role, system_prompt, model_policy, skills_json, new_ver, now],
+    let updated = conn.execute(
+        "UPDATE bots SET name=?2, role=?3, system_prompt=?4, model_policy=?5, enabled_skills_json=?6, version=1, updated_at=?7 WHERE id=?1",
+        params![id, trimmed_name, trimmed_role, system_prompt, model_policy, skills_json, now],
     )?;
-    // Old bot_versions rows remain immutable so historical runs still reference their exact version instructions!
-    conn.execute(
-        "INSERT INTO bot_versions(bot_id, version, name, role, system_prompt, model_policy, enabled_skills_json, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-        params![id, new_ver, trimmed_name, trimmed_role, system_prompt, model_policy, skills_json, now],
-    )?;
-    Ok(new_ver)
+    if updated == 0 {
+        return Err(anyhow!("Bot not found: {id}"));
+    }
+    Ok(1)
 }
 
 pub fn rename_bot_profile(db: &Database, id: &str, new_name: &str) -> Result<crate::models::BotProfile> {
@@ -348,7 +342,7 @@ pub fn rename_bot_profile(db: &Database, id: &str, new_name: &str) -> Result<cra
         .into_iter()
         .find(|b| b.id == id)
         .ok_or_else(|| anyhow!("Bot not found: {id}"))?;
-    let new_ver = update_bot_profile(
+    let ver = update_bot_profile(
         db,
         id,
         trimmed_name,
@@ -359,7 +353,7 @@ pub fn rename_bot_profile(db: &Database, id: &str, new_name: &str) -> Result<cra
     )?;
     Ok(crate::models::BotProfile {
         name: trimmed_name.to_string(),
-        version: new_ver,
+        version: ver,
         ..existing
     })
 }
@@ -396,10 +390,6 @@ pub fn create_bot_profile(
     conn.execute(
         "INSERT INTO bots(id, slug, name, role, system_prompt, model_policy, enabled_skills_json, version, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,1,?8,?8)",
         params![id, slug, trimmed, role.trim(), system_prompt, model_policy, skills_json, now],
-    )?;
-    conn.execute(
-        "INSERT INTO bot_versions(bot_id, version, name, role, system_prompt, model_policy, enabled_skills_json, created_at) VALUES (?1,1,?2,?3,?4,?5,?6,?7)",
-        params![id, trimmed, role.trim(), system_prompt, model_policy, skills_json, now],
     )?;
     Ok(crate::models::BotProfile {
         id,
@@ -602,12 +592,54 @@ mod tests {
     fn updating_bot_preserves_old_version_snapshot() {
         let dir = tempdir().unwrap();
         let db = Database::open_with_migrations(&dir.path().join("studio.db")).unwrap();
-        let v2 = update_bot_profile(&db, "bot_koordinator", "Gemini", "coordinator", "Updated prompt v2", "fast", &[]).unwrap();
-        assert_eq!(v2, 2);
+
+        // Update in-place without incrementing version or writing bot_versions
+        let ver = update_bot_profile(
+            &db,
+            "bot_koordinator",
+            "Gemini Updated",
+            "coordinator",
+            "Updated prompt in place",
+            "fast",
+            &["tdd-verifier".into()],
+        )
+        .unwrap();
+        assert_eq!(ver, 1);
+
+        let renamed = rename_bot_profile(&db, "bot_koordinator", "Gemini Pro").unwrap();
+        assert_eq!(renamed.name, "Gemini Pro");
+        assert_eq!(renamed.version, 1);
+
+        let created = create_bot_profile(
+            &db,
+            "Helper Bot",
+            "specialist",
+            "You help cleanly.",
+            "balanced",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(created.version, 1);
+
+        // JSON serialization omits `"version"`
+        let serialized = serde_json::to_value(&renamed).unwrap();
+        assert!(serialized.get("version").is_none());
+
         let conn = db.conn.lock().unwrap();
-        let v1_prompt: String = conn
-            .query_row("SELECT system_prompt FROM bot_versions WHERE bot_id='bot_koordinator' AND version=1", [], |r| r.get(0))
+        let bv_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM bot_versions", [], |r| r.get(0))
             .unwrap();
-        assert!(v1_prompt.contains("Gemini"));
+        assert_eq!(bv_count, 0);
+
+        let (db_name, db_prompt, db_ver): (String, String, i64) = conn
+            .query_row(
+                "SELECT name, system_prompt, version FROM bots WHERE id='bot_koordinator'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(db_name, "Gemini Pro");
+        assert_eq!(db_prompt, "Updated prompt in place");
+        assert_eq!(db_ver, 1);
     }
 }

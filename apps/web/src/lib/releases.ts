@@ -194,18 +194,17 @@ export function parseReleasePayload(payload: GitHubReleasePayload): ResolvedRele
 }
 
 export const DEFAULT_RELEASE_HIGHLIGHTS: string[] = [
-  'High-speed >40 tok/s Gemini 4 coding lineup (Step-5 Preview, Nemotron 3 Ultra 550B, MiniMax M3.1 Flash, Laguna XS 2.1, GLM-5.3-Flash)',
-  'Reasoning Level selector (Low / Medium / High) directly in the chat composer and Model Configure drawer',
-  'Persistent MCP Session Manager (Roblox StudioMCP bridge, Paste JSON importer, live reconnect & mcp_list_tools)',
-  'Visible Persistent Browser (Chrome & Edge profiles) with 2FA Live Handover, Element Picker & Desktop/Mobile Auto-Verify',
-  'Safe Undo & Visual Diff review alongside Parallel Chats, @Ping mentions, /council debates & JoinSet /swarm lanes',
-  'Pure-Blue Windows Computer Use aura, zero-key Render Cloud proxy (UZS plans) & signed Tauri v2 updates',
+  'Faster Computer Use with smart Vision timeout/bypass, DPI/scrollbar precision & 1.2x smooth Codex-style desktop cursor',
+  'Clean Restart & Update lifecycle (parent PID watchdog, graceful shutdown & SQLite WAL checkpoint — zero lingering runtime.exe locks)',
+  'Detected Chrome/Edge/Brave Profiles with Chrome 136+ Safe Copy cloning, per-bot Allow/Ask/Deny permissions & 4-choice Approval Card',
+  'Connected Services (DPAPI GitHub Device Flow/PAT push & PR, Render, Vercel, Supabase, Neon, Cloudflare, Linear, Slack, Discord) + versionless Bot saves',
+  'Richer animated Pet Companion (8 moods) alongside high-speed >40 tok/s Gemini 4 coding models & Reasoning Level selector',
 ];
 
 export const INITIAL_RELEASE_INFO: ResolvedReleaseInfo = {
   status: 'loading',
-  tagName: 'v1.0.2',
-  releaseName: 'Gemini Bots v1.0.2',
+  tagName: 'v1.0.3',
+  releaseName: 'Gemini Bots v1.0.3',
   releaseUrl: RELEASES_FALLBACK_URL,
   publishedAt: null,
   installer: null,

@@ -1,37 +1,87 @@
 import React, { useEffect } from 'react';
-import { ShieldAlert, Check, X } from 'lucide-react';
-import type { ApprovalRequestPayload } from '../lib/runtime';
+import { ShieldAlert, Check, Globe, ShieldCheck, Ban, X } from 'lucide-react';
+import type { ApprovalDecisionScope, ApprovalRequestPayload } from '../lib/runtime';
 
 interface Props {
   approval: ApprovalRequestPayload;
-  onDecide: (approve: boolean) => void;
+  onDecide: (approve: boolean, decisionScope?: ApprovalDecisionScope) => void;
 }
 
 export const ApprovalCard: React.FC<Props> = ({ approval, onDecide }) => {
+  const isBrowserProfilePrompt =
+    approval.approval_kind === 'browser_profile_access' || Boolean(approval.browser_profile);
+
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if (e.altKey && e.key.toLowerCase() === 'a') {
         e.preventDefault();
-        onDecide(true);
+        onDecide(true, isBrowserProfilePrompt ? 'allow_once' : undefined);
       } else if (e.altKey && e.key.toLowerCase() === 'r') {
         e.preventDefault();
-        onDecide(false);
+        onDecide(false, isBrowserProfilePrompt ? 'deny' : undefined);
       }
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [onDecide]);
+  }, [onDecide, isBrowserProfilePrompt]);
+
+  const prof = approval.browser_profile;
+  const familyLabel = prof?.browser_family
+    ? prof.browser_family.charAt(0).toUpperCase() + prof.browser_family.slice(1)
+    : 'Browser';
 
   return (
     <div className="approval-card" data-testid="approval-card" role="region" aria-label="Approval Request Card">
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10, flexWrap: 'wrap', gap: 8 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
-          <ShieldAlert size={18} color="var(--text)" style={{ flexShrink: 0 }} />
-          <strong>Approval Required: {approval.tool_name}</strong>
+          {isBrowserProfilePrompt ? (
+            <Globe size={18} color="var(--accent-blue)" style={{ flexShrink: 0 }} />
+          ) : (
+            <ShieldAlert size={18} color="var(--text)" style={{ flexShrink: 0 }} />
+          )}
+          <strong>
+            {isBrowserProfilePrompt
+              ? 'Browser Profile Permission Required'
+              : `Approval Required: ${approval.tool_name}`}
+          </strong>
           <span className="badge">{approval.bot_name}</span>
         </div>
         {approval.stale && <span className="badge danger">Stale (File modified externally)</span>}
       </div>
+
+      {isBrowserProfilePrompt && prof && (
+        <div
+          data-testid="approval-browser-profile-box"
+          style={{
+            padding: '8px 10px',
+            borderRadius: 9,
+            background: 'var(--chrome)',
+            border: '1px solid var(--border)',
+            marginBottom: 10,
+            fontSize: 12.5,
+            display: 'grid',
+            gap: 3,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            <span className="badge blue">{familyLabel}</span>
+            <strong>{prof.name}</strong>
+            {prof.profile_directory && (
+              <span className="badge" style={{ fontFamily: 'var(--font-mono)' }}>
+                {prof.profile_directory}
+              </span>
+            )}
+          </div>
+          {prof.account_email && (
+            <div style={{ color: 'var(--text-muted)' }}>
+              Signed-in profile email: <code>{prof.account_email}</code>
+            </div>
+          )}
+          <div style={{ color: 'var(--text-subtle)', fontSize: 11.5 }}>
+            Choose whether <strong>{approval.bot_name}</strong> can use this browser profile once or every time.
+          </div>
+        </div>
+      )}
 
       <div style={{ fontSize: 12.5, color: 'var(--text-muted)', marginBottom: 10, display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 4, minWidth: 0 }}>
         <div style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}><strong>Goal:</strong> {approval.goal}</div>
@@ -69,20 +119,59 @@ export const ApprovalCard: React.FC<Props> = ({ approval, onDecide }) => {
         </div>
       )}
 
-      <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
-        <button type="button" className="pill-btn" data-testid="approval-reject-btn" onClick={() => onDecide(false)}>
-          <X size={14} /> Reject (Alt+R)
-        </button>
-        <button
-          type="button"
-          className="pill-btn primary"
-          data-testid="approval-approve-btn"
-          disabled={approval.stale}
-          onClick={() => onDecide(true)}
-        >
-          <Check size={14} /> Approve (Alt+A)
-        </button>
-      </div>
+      {isBrowserProfilePrompt ? (
+        <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className="pill-btn"
+            data-testid="approval-deny-always-btn"
+            onClick={() => onDecide(false, 'deny_always')}
+          >
+            <Ban size={14} /> Deny Always
+          </button>
+          <button
+            type="button"
+            className="pill-btn"
+            data-testid="approval-reject-btn"
+            onClick={() => onDecide(false, 'deny')}
+          >
+            <X size={14} /> Deny Once (Alt+R)
+          </button>
+          <button
+            type="button"
+            className="pill-btn"
+            data-testid="approval-approve-btn"
+            disabled={approval.stale}
+            onClick={() => onDecide(true, 'allow_once')}
+          >
+            <Check size={14} /> Allow Once (Alt+A)
+          </button>
+          <button
+            type="button"
+            className="pill-btn primary"
+            data-testid="approval-always-allow-btn"
+            disabled={approval.stale}
+            onClick={() => onDecide(true, 'always_allow')}
+          >
+            <ShieldCheck size={14} /> Always Allow
+          </button>
+        </div>
+      ) : (
+        <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+          <button type="button" className="pill-btn" data-testid="approval-reject-btn" onClick={() => onDecide(false)}>
+            <X size={14} /> Reject (Alt+R)
+          </button>
+          <button
+            type="button"
+            className="pill-btn primary"
+            data-testid="approval-approve-btn"
+            disabled={approval.stale}
+            onClick={() => onDecide(true)}
+          >
+            <Check size={14} /> Approve (Alt+A)
+          </button>
+        </div>
+      )}
     </div>
   );
 };

@@ -1,8 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import {
   CalendarClock,
+  CheckCircle2,
+  Cloud,
   ExternalLink,
+  GitBranch,
   Globe,
+  KeyRound,
   Pause,
   Play,
   Plus,
@@ -10,15 +14,20 @@ import {
   RotateCw,
   Search,
   Send,
+  ShieldCheck,
   Trash2,
 } from 'lucide-react';
 import {
   ConnectorPreset,
+  ConnectorProviderId,
   FreeApiCallResult,
   FreePublicApiEntry,
+  GitHubDeviceFlowStartResponse,
   HttpRequestInput,
   HttpRequestResult,
   RuntimeApiClient,
+  ServiceConnectorRecord,
+  openExternalUrl,
   restartDesktopApp,
 } from '../lib/runtime';
 import { StudioSelect } from './StudioSelect';
@@ -150,18 +159,142 @@ export const ExtensionsView: React.FC<{
   const [notice, setNotice] = useState('');
   const [needsRestart, setNeedsRestart] = useState(false);
 
+  // R6 External Service Connectors (GitHub, Render, Vercel, Supabase, Neon, Cloudflare, Linear, Slack, Discord)
+  const [serviceConnectors, setServiceConnectors] = useState<ServiceConnectorRecord[]>([]);
+  const [svcBusy, setSvcBusy] = useState<string | null>(null);
+  const [ghAuthTab, setGhAuthTab] = useState<'device' | 'pat'>('device');
+  const [ghClientId, setGhClientId] = useState('');
+  const [ghDeviceFlow, setGhDeviceFlow] = useState<GitHubDeviceFlowStartResponse | null>(null);
+  const [ghPatInput, setGhPatInput] = useState('');
+  const [tokenInputs, setTokenInputs] = useState<Record<string, string>>({});
+  const [extraFieldInputs, setExtraFieldInputs] = useState<Record<string, string>>({});
+
   const loadAll = async () => {
     const q = workspaceRoot ? `?workspace_root=${encodeURIComponent(workspaceRoot)}` : '';
-    const [s, m, p, c] = await Promise.all([
+    const [s, m, p, c, svc] = await Promise.all([
       client.req<{ skills: any[] }>(`/api/skills${q}`),
       client.req<{ servers: any[] }>('/api/mcp/servers'),
       client.req<{ plugins: any[] }>('/api/plugins'),
       client.getConnectorPresets().catch(() => ({ presets: [] })),
+      client.listConnectors().catch(() => ({ connectors: [] })),
     ]);
     setSkills(s.skills);
     setMcpServers(m.servers);
     setPlugins(p.plugins);
     setPresets(c.presets || []);
+    setServiceConnectors(svc.connectors || []);
+  };
+
+  const handleGitHubDeviceStart = async () => {
+    if (!ghClientId.trim()) return;
+    setSvcBusy('github');
+    try {
+      const res = await client.startGitHubDeviceFlow({ client_id: ghClientId.trim() });
+      setGhDeviceFlow(res);
+      setNotice(`Enter code ${res.user_code} on GitHub, then click Check Status.`);
+      await openExternalUrl(res.verification_uri);
+    } catch (err: any) {
+      setNotice(`GitHub Device Flow error: ${err?.message || 'Failed to start'}`);
+    } finally {
+      setSvcBusy(null);
+    }
+  };
+
+  const handleGitHubDevicePoll = async () => {
+    if (!ghClientId.trim() || !ghDeviceFlow?.device_code) return;
+    setSvcBusy('github');
+    try {
+      const res = await client.pollGitHubDeviceFlow({
+        client_id: ghClientId.trim(),
+        device_code: ghDeviceFlow.device_code,
+      });
+      if (res.status === 'connected') {
+        setGhDeviceFlow(null);
+        setNotice(`GitHub connected: ${res.connector?.account_label || 'authenticated'}`);
+        await loadAll();
+      } else {
+        setNotice(`GitHub status: ${res.status}${res.error ? ` — ${res.error}` : ' (finish login on GitHub)'}`);
+      }
+    } catch (err: any) {
+      setNotice(`GitHub poll error: ${err?.message || 'Failed'}`);
+    } finally {
+      setSvcBusy(null);
+    }
+  };
+
+  const handleConnectGitHubPat = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!ghPatInput.trim()) return;
+    setSvcBusy('github');
+    try {
+      const res = await client.connectGitHubPat(ghPatInput.trim());
+      setGhPatInput('');
+      setNotice(`GitHub connected (${res.connector.account_label || res.connector.masked_preview})`);
+      await loadAll();
+    } catch (err: any) {
+      setNotice(`GitHub PAT error: ${err?.message || 'Failed'}`);
+    } finally {
+      setSvcBusy(null);
+    }
+  };
+
+  const handleConnectTokenService = async (provider: ConnectorProviderId) => {
+    const tok = (tokenInputs[provider] || '').trim();
+    const extra = (extraFieldInputs[provider] || '').trim();
+    if (!tok && !extra) return;
+    setSvcBusy(provider);
+    try {
+      const payload: {
+        token: string;
+        team_id?: string;
+        account_id?: string;
+        webhook_url?: string;
+        channel_id?: string;
+      } = { token: tok };
+      if (provider === 'vercel' && extra) payload.team_id = extra;
+      if (provider === 'cloudflare' && extra) payload.account_id = extra;
+      if (provider === 'slack' || provider === 'discord') {
+        if (tok.startsWith('https://') || tok.startsWith('http://')) {
+          payload.webhook_url = tok;
+          payload.token = '';
+        }
+        if (extra) payload.channel_id = extra;
+      }
+      const res = await client.connectServiceConnector(provider, payload);
+      setTokenInputs((prev) => ({ ...prev, [provider]: '' }));
+      setNotice(`${provider} connected: ${res.connector.account_label || res.connector.masked_preview}`);
+      await loadAll();
+    } catch (err: any) {
+      setNotice(`${provider} error: ${err?.message || 'Connection failed'}`);
+    } finally {
+      setSvcBusy(null);
+    }
+  };
+
+  const handleTestServiceConnector = async (provider: ConnectorProviderId) => {
+    setSvcBusy(provider);
+    try {
+      const res = await client.testServiceConnector(provider);
+      setNotice(`${provider}: ${res.connector.status} (${res.connector.account_label || res.connector.masked_preview})`);
+      await loadAll();
+    } catch (err: any) {
+      setNotice(`${provider} test failed: ${err?.message || 'Error'}`);
+    } finally {
+      setSvcBusy(null);
+    }
+  };
+
+  const handleDisconnectServiceConnector = async (provider: ConnectorProviderId) => {
+    setSvcBusy(provider);
+    try {
+      await client.disconnectServiceConnector(provider);
+      setNotice(`Disconnected ${provider}.`);
+      await loadAll();
+    } catch (err: any) {
+      setNotice(`${provider} disconnect failed: ${err?.message || 'Error'}`);
+    } finally {
+      setSvcBusy(null);
+    }
   };
 
   const loadFreeApis = async (q = apiQuery, cat = apiCategory) => {
@@ -582,6 +715,249 @@ export const ExtensionsView: React.FC<{
 
         {tab === 'mcp' && (
           <div style={{ display: 'grid', gap: 12 }}>
+            {/* R6: External Service Connectors (GitHub, Render, Vercel + Companion Services) */}
+            <div className="panel-card" data-testid="service-connectors-card" style={{ display: 'grid', gap: 12 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <Cloud size={15} color="var(--accent-blue)" />
+                  <strong>Cloud &amp; Developer Service Connectors</strong>
+                </div>
+                <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                  Encrypted in Windows DPAPI · GitHub push stays approval-gated
+                </span>
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 10 }}>
+                {/* GitHub Card */}
+                {(() => {
+                  const gh = serviceConnectors.find((c) => c.provider === 'github');
+                  const connected = gh?.status === 'connected';
+                  return (
+                    <div
+                      data-testid="service-connector-github"
+                      style={{
+                        display: 'grid',
+                        gap: 8,
+                        padding: 10,
+                        borderRadius: 10,
+                        background: 'var(--chrome)',
+                        border: '1px solid var(--border)',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <GitBranch size={14} color="var(--accent-blue)" />
+                          <strong>GitHub</strong>
+                        </div>
+                        <span className={`badge ${connected ? 'ok' : ''}`}>
+                          {connected ? gh?.account_label || 'Connected' : 'Not Connected'}
+                        </span>
+                      </div>
+
+                      {connected && gh ? (
+                        <div style={{ display: 'grid', gap: 6 }}>
+                          <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                            {gh.auth_mode} · <code>{gh.masked_preview}</code>
+                          </div>
+                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                            <button
+                              type="button"
+                              className="pill-btn"
+                              disabled={svcBusy === 'github'}
+                              onClick={() => void handleTestServiceConnector('github')}
+                            >
+                              Test
+                            </button>
+                            <button
+                              type="button"
+                              className="pill-btn"
+                              disabled={svcBusy === 'github'}
+                              onClick={() => void handleDisconnectServiceConnector('github')}
+                            >
+                              Disconnect
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <>
+                          <div className="tab-bar" role="group" aria-label="GitHub Auth Mode">
+                            <button
+                              type="button"
+                              className={`tab-btn ${ghAuthTab === 'device' ? 'active' : ''}`}
+                              onClick={() => setGhAuthTab('device')}
+                            >
+                              Device Flow
+                            </button>
+                            <button
+                              type="button"
+                              className={`tab-btn ${ghAuthTab === 'pat' ? 'active' : ''}`}
+                              onClick={() => setGhAuthTab('pat')}
+                            >
+                              PAT Token
+                            </button>
+                          </div>
+                          {ghAuthTab === 'device' ? (
+                            <div style={{ display: 'grid', gap: 6 }}>
+                              <input
+                                className="studio-input compact"
+                                placeholder="GitHub OAuth Client ID"
+                                value={ghClientId}
+                                onChange={(e) => setGhClientId(e.target.value)}
+                              />
+                              {ghDeviceFlow ? (
+                                <div style={{ display: 'grid', gap: 6, fontSize: 12 }}>
+                                  <div>
+                                    Code: <strong className="badge blue">{ghDeviceFlow.user_code}</strong>
+                                  </div>
+                                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                                    <button
+                                      type="button"
+                                      className="pill-btn"
+                                      onClick={() => void openExternalUrl(ghDeviceFlow.verification_uri)}
+                                    >
+                                      <ExternalLink size={12} /> Open GitHub
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="pill-btn primary"
+                                      disabled={svcBusy === 'github'}
+                                      onClick={() => void handleGitHubDevicePoll()}
+                                    >
+                                      Check Status
+                                    </button>
+                                  </div>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="pill-btn primary"
+                                  disabled={!ghClientId.trim() || svcBusy === 'github'}
+                                  onClick={() => void handleGitHubDeviceStart()}
+                                >
+                                  Start Device Login
+                                </button>
+                              )}
+                            </div>
+                          ) : (
+                            <form onSubmit={handleConnectGitHubPat} style={{ display: 'flex', gap: 6 }}>
+                              <input
+                                type="password"
+                                className="studio-input compact"
+                                placeholder="ghp_..."
+                                value={ghPatInput}
+                                onChange={(e) => setGhPatInput(e.target.value)}
+                              />
+                              <button
+                                type="submit"
+                                className="pill-btn primary"
+                                disabled={!ghPatInput.trim() || svcBusy === 'github'}
+                              >
+                                Connect
+                              </button>
+                            </form>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  );
+                })()}
+
+                {/* Render, Vercel + Companion Cards */}
+                {(
+                  [
+                    { id: 'render', title: 'Render', placeholder: 'rnd_ API key' },
+                    { id: 'vercel', title: 'Vercel', placeholder: 'Vercel token', extraPlaceholder: 'Team ID (optional)' },
+                    { id: 'supabase', title: 'Supabase', placeholder: 'sbp_ access token' },
+                    { id: 'neon', title: 'Neon', placeholder: 'napi_ API key' },
+                    { id: 'cloudflare', title: 'Cloudflare', placeholder: 'API Token', extraPlaceholder: 'Account ID (optional)' },
+                    { id: 'linear', title: 'Linear', placeholder: 'lin_api_ key' },
+                    { id: 'slack', title: 'Slack', placeholder: 'Webhook URL or xoxb- token', extraPlaceholder: 'Channel ID (if bot)' },
+                    { id: 'discord', title: 'Discord', placeholder: 'Webhook URL or bot token', extraPlaceholder: 'Channel ID (if bot)' },
+                  ] as const
+                ).map((meta) => {
+                  const rec = serviceConnectors.find((c) => c.provider === meta.id);
+                  const connected = rec?.status === 'connected';
+                  return (
+                    <div
+                      key={meta.id}
+                      data-testid={`service-connector-${meta.id}`}
+                      style={{
+                        display: 'grid',
+                        gap: 8,
+                        padding: 10,
+                        borderRadius: 10,
+                        background: 'var(--chrome)',
+                        border: '1px solid var(--border)',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                        <strong>{meta.title}</strong>
+                        <span className={`badge ${connected ? 'ok' : ''}`}>
+                          {connected ? rec?.account_label || 'Connected' : 'Not Connected'}
+                        </span>
+                      </div>
+                      {connected && rec ? (
+                        <div style={{ display: 'grid', gap: 6 }}>
+                          <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                            <code>{rec.masked_preview}</code>
+                          </div>
+                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                            <button
+                              type="button"
+                              className="pill-btn"
+                              disabled={svcBusy === meta.id}
+                              onClick={() => void handleTestServiceConnector(meta.id)}
+                            >
+                              Test
+                            </button>
+                            <button
+                              type="button"
+                              className="pill-btn"
+                              disabled={svcBusy === meta.id}
+                              onClick={() => void handleDisconnectServiceConnector(meta.id)}
+                            >
+                              Disconnect
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div style={{ display: 'grid', gap: 6 }}>
+                          <input
+                            type="password"
+                            className="studio-input compact"
+                            placeholder={meta.placeholder}
+                            value={tokenInputs[meta.id] || ''}
+                            onChange={(e) =>
+                              setTokenInputs((prev) => ({ ...prev, [meta.id]: e.target.value }))
+                            }
+                          />
+                          {'extraPlaceholder' in meta && meta.extraPlaceholder && (
+                            <input
+                              type="text"
+                              className="studio-input compact"
+                              placeholder={meta.extraPlaceholder}
+                              value={extraFieldInputs[meta.id] || ''}
+                              onChange={(e) =>
+                                setExtraFieldInputs((prev) => ({ ...prev, [meta.id]: e.target.value }))
+                              }
+                            />
+                          )}
+                          <button
+                            type="button"
+                            className="pill-btn primary"
+                            disabled={svcBusy === meta.id || !(tokenInputs[meta.id] || '').trim()}
+                            onClick={() => void handleConnectTokenService(meta.id)}
+                          >
+                            <KeyRound size={12} /> Connect {meta.title}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
             <div className="panel-card" style={{ display: 'grid', gap: 10 }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
                 <strong>{presets.length > 0 ? '1-Click Connector Presets' : 'MCP Connectors'}</strong>
