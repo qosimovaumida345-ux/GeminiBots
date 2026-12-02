@@ -3,19 +3,25 @@ import {
   Archive,
   ArchiveRestore,
   ArrowUp,
+  BarChart3,
+  BookmarkPlus,
   Bot,
   CalendarClock,
-  Camera,
   ChevronDown,
   Code2,
   Cpu,
+  Crop,
   Download,
   ExternalLink,
   FileDown,
   Film,
+  FolderGit2,
   FolderOpen,
   Gauge,
+  GitBranch,
+  GitMerge,
   Globe,
+  History,
   Image as ImageIcon,
   Lock,
   MessageSquarePlus,
@@ -25,12 +31,13 @@ import {
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
   Paperclip,
   Plus,
   Puzzle,
   RotateCw,
   Scale,
-  Scissors,
   Search,
   Settings,
   Shield,
@@ -64,19 +71,28 @@ import {
   type BotProfile,
   type ChatMessage,
   type CloudAccountInfo,
+  type CompareCandidateSpec,
+  type CompareRunsResponse,
   type ContextBreakdown,
   type DesktopWindowInfo,
   type ExecutionMode,
+  type ExternalEditItem,
   type FolderTreeNode,
   type ModelMetadata,
   type PermissionProfile,
   type ProviderConfig,
   type QueuedRunInfo,
   type RunEvent,
+  type RunUsageMetrics,
+  type SaveSkillPayload,
   type SearchCitation,
+  type SubmitUserChoicePayload,
   type UndoRunResult,
   type UpdateCheckInfo,
+  type UserChoiceRequestPayload,
   type WorkerReportItem,
+  type WorkspacePromptCommand,
+  type WorktreeInfo,
 } from './lib/runtime';
 import { buildSafeResearchExportHtml } from './lib/exportHtml';
 import { collectWorkspacePaths, scanContentForRisks } from './lib/safetyGuard';
@@ -92,10 +108,16 @@ import { ActionFilmstripDrawer, mergeFilmstripFrames } from './components/Action
 import { ChatMinimapRail } from './components/ChatMinimapRail';
 import { renderSafeMarkdown, splitContextAndBotMentions } from './lib/markdown';
 import { ApprovalCard } from './components/ApprovalCard';
+import { UserChoiceCard } from './components/UserChoiceCard';
 import { FolderTreeViewer } from './components/FolderTreeViewer';
 import { ActivityVisualizer } from './components/ActivityVisualizer';
-import { ThinkingDrawer } from './components/ThinkingDrawer';
+import { ThinkingDrawer, type ThinkingStepTelemetry } from './components/ThinkingDrawer';
 import { LivePlanAndSubagents, type PlanStepItem, type SubagentLaneItem } from './components/LivePlanAndSubagents';
+import { AnalyticsView } from './components/AnalyticsView';
+import { CheckpointsDrawer } from './components/CheckpointsDrawer';
+import { CompareArenaView } from './components/CompareArenaView';
+import { RegionSnipOverlay } from './components/RegionSnipOverlay';
+import { SaveSkillModal } from './components/SaveSkillModal';
 import {
   GeminiBot3D,
   getDefaultAvatarForBot,
@@ -114,13 +136,22 @@ import { StudioSelect } from './components/StudioSelect';
 import { ProjectFolderModal } from './components/ProjectFolderModal';
 import { WindowTitleBar } from './components/WindowTitleBar';
 
-type ActiveView = 'chat' | 'bots' | 'models' | 'extensions' | 'schedules' | 'settings';
+type ActiveView =
+  | 'chat'
+  | 'bots'
+  | 'models'
+  | 'extensions'
+  | 'schedules'
+  | 'analytics'
+  | 'compare'
+  | 'settings';
 
 export type ConvRunStatusState =
   | 'idle'
   | 'running'
   | 'waiting'
   | 'waiting_handover'
+  | 'waiting_choice'
   | 'queued'
   | 'error';
 
@@ -158,6 +189,7 @@ const SLASH_COMMANDS = [
   { cmd: '/nightshift', title: 'Nightshift Mode', desc: 'Extended autonomous unattended verification sweep' },
   { cmd: '/browser', title: 'Browser Mode', desc: 'Launch Playwright web automation & DOM inspection workflow' },
   { cmd: '/computer', title: 'Bot Computer', desc: 'Enable real-desktop Computer Use (Blue glow & real OS cursor)' },
+  { cmd: '/compare', title: 'Compare Models A/B', desc: 'Run prompt side-by-side across two models in A/B Arena' },
   { cmd: '/learn', title: 'Learn Memory', desc: 'Save a persistent rule to Memory Brain (e.g. /learn Always run tests)' },
   { cmd: '/execute', title: 'Execute Mode', desc: 'Switch execution mode back to Execute' },
   { cmd: '/full', title: 'Full Access', desc: 'Grant Full Access permission profile immediately' },
@@ -311,7 +343,40 @@ const CONTEXT_SHORTCUTS: { token: string; subtitle: string }[] = [
   { token: '@git', subtitle: 'Attach current git branch, status & diff summary' },
   { token: '@port', subtitle: 'Attach listening OS TCP ports & preview servers' },
   { token: '@file', subtitle: 'Attach a workspace file path (@file path/to/file)' },
+  { token: '@browser', subtitle: 'Attach live browser console/network errors & active URL' },
 ];
+
+export function buildSlashPaletteItems(params: {
+  draft: string;
+  workspacePrompts: WorkspacePromptCommand[];
+}): { token: string; items: ComposerPaletteItem[] } | null {
+  const slashMatch = params.draft.match(/(?:^|\s)(\/[a-z0-9_:-]*)$/i);
+  if (!slashMatch) return null;
+  const q = slashMatch[1].toLowerCase();
+  const builtinItems: ComposerPaletteItem[] = SLASH_COMMANDS
+    .filter((c) => c.cmd.startsWith(q))
+    .map((c) => ({
+      kind: 'slash',
+      key: c.cmd,
+      label: c.cmd,
+      subtitle: c.desc,
+    }));
+  const seen = new Set(builtinItems.map((i) => i.label.toLowerCase()));
+  const customItems: ComposerPaletteItem[] = params.workspacePrompts
+    .map((p) => ({
+      cmd: `/${p.slug}`,
+      desc: p.argument_hint ? `${p.description} — ${p.argument_hint}` : p.description,
+      slug: p.slug,
+    }))
+    .filter((p) => !seen.has(p.cmd.toLowerCase()) && p.cmd.toLowerCase().startsWith(q))
+    .map((p) => ({
+      kind: 'slash',
+      key: `prompt:${p.slug}`,
+      label: p.cmd,
+      subtitle: p.desc,
+    }));
+  return { token: slashMatch[1], items: [...builtinItems, ...customItems] };
+}
 
 export function buildMentionPaletteItems(params: {
   draft: string;
@@ -433,10 +498,22 @@ export function clampSplitDimension(
   return Math.round(Math.min(maxAllowed, Math.max(minPanelPx, rawPx)));
 }
 
+export function resolveBackgroundRunStatus(opts: {
+  hasPendingHandover: boolean;
+  hasPendingChoice: boolean;
+  hasPendingApproval: boolean;
+}): 'waiting_handover' | 'waiting_choice' | 'waiting_approval' | 'running' {
+  if (opts.hasPendingHandover) return 'waiting_handover';
+  if (opts.hasPendingChoice) return 'waiting_choice';
+  if (opts.hasPendingApproval) return 'waiting_approval';
+  return 'running';
+}
+
 export function App() {
   const [client, setClient] = useState<RuntimeApiClient | null>(null);
   const [view, setView] = useState<ActiveView>('chat');
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [rightToolsOpen, setRightToolsOpen] = useState(false);
   const [fontMode, setFontMode] = useState<'sans' | 'serif' | 'mono'>('sans');
   const [fontSize, setFontSize] = useState<string>('14px');
   const [reducedMotion, setReducedMotion] = useState(false);
@@ -476,7 +553,7 @@ export function App() {
   const [selectedModelId, setSelectedModelId] = useState<string>('gemini-4-ultra');
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>(() => {
     const saved = localStorage.getItem('gemini_bots_reasoning_effort');
-    return saved === 'medium' || saved === 'high' ? saved : 'low';
+    return saved === 'medium' || saved === 'high' || saved === 'adaptive' ? saved : 'low';
   });
   const [executionMode, setExecutionMode] = useState<ExecutionMode>('execute');
   const [permissionProfile, setPermissionProfile] = useState<PermissionProfile>('ask_every_time');
@@ -485,6 +562,7 @@ export function App() {
   const [workspaceSystemPrompt, setWorkspaceSystemPrompt] = useState('');
   const [workspaceRulesText, setWorkspaceRulesText] = useState('');
   const [workspaceRulesLoaded, setWorkspaceRulesLoaded] = useState(false);
+  const [workspacePrompts, setWorkspacePrompts] = useState<WorkspacePromptCommand[]>([]);
   const [rulesRefreshNonce, setRulesRefreshNonce] = useState(0);
 
   const [activeRunIdByConv, setActiveRunIdByConv] = useState<Record<string, string | null>>({});
@@ -500,6 +578,10 @@ export function App() {
   const [pendingHandoverByConv, setPendingHandoverByConv] = useState<
     Record<string, PendingBrowserHandover | null>
   >({});
+  const [pendingChoiceByConv, setPendingChoiceByConv] = useState<
+    Record<string, UserChoiceRequestPayload | null>
+  >({});
+  const [choiceBusy, setChoiceBusy] = useState(false);
   const [queuedRunsByConv, setQueuedRunsByConv] = useState<Record<string, QueuedRunInfo[]>>({});
   const [filmstripByConv, setFilmstripByConv] = useState<Record<string, ActionFrameItem[]>>({});
   const [loadedSkillsByConv, setLoadedSkillsByConv] = useState<
@@ -589,12 +671,15 @@ export function App() {
     {
       convId: string;
       title: string;
-      status: 'completed' | 'failed' | 'waiting_approval' | 'waiting_handover';
+      status: 'completed' | 'failed' | 'waiting_approval' | 'waiting_handover' | 'waiting_choice';
       preview?: string;
     }[]
   >([]);
   const [convBadgeMap, setConvBadgeMap] = useState<
-    Record<string, 'running' | 'waiting_approval' | 'waiting_handover' | 'queued' | 'completed' | 'failed'>
+    Record<
+      string,
+      'running' | 'waiting_approval' | 'waiting_handover' | 'waiting_choice' | 'queued' | 'completed' | 'failed'
+    >
   >({});
   const backgroundRunsRef = useRef<
     Map<string, { runId: string; convId: string; title: string; status: string }>
@@ -608,6 +693,7 @@ export function App() {
   const queuedRunsByConvRef = useRef<Record<string, QueuedRunInfo[]>>({});
   const pendingApprovalByConvRef = useRef<Record<string, ApprovalRequestPayload | null>>({});
   const pendingHandoverByConvRef = useRef<Record<string, PendingBrowserHandover | null>>({});
+  const pendingChoiceByConvRef = useRef<Record<string, UserChoiceRequestPayload | null>>({});
   const [installedSkills, setInstalledSkills] = useState<
     { id: string; name: string; description: string; source_scope: string; active_winner: boolean }[]
   >([]);
@@ -621,6 +707,54 @@ export function App() {
   const [voiceBusy, setVoiceBusy] = useState(false);
   const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
   const [speakingError, setSpeakingError] = useState<{ msgId: string; error: string } | null>(null);
+
+  // M2-M4 Feature States (Telemetry, Compare Arena, Save Skill, Worktrees, Region Snip, Checkpoints, External Edits)
+  const [runTelemetryByMsgId, setRunTelemetryByMsgId] = useState<
+    Record<
+      string,
+      {
+        startedAtMs?: number;
+        modelId?: string | null;
+        reasoningEffort?: string | null;
+        adaptiveMode?: boolean;
+        tokensPerSec?: number | null;
+        ttftMs?: number | null;
+        thinkingMs?: number | null;
+        llmMs?: number | null;
+        toolMs?: number | null;
+        totalMs?: number | null;
+        usage?: RunUsageMetrics | null;
+        steps: ThinkingStepTelemetry[];
+      }
+    >
+  >({});
+
+  const [comparePrompt, setComparePrompt] = useState('');
+  const [compareArena, setCompareArena] = useState<CompareRunsResponse | null>(null);
+  const [compareLoading, setCompareLoading] = useState(false);
+  const [compareError, setCompareError] = useState('');
+  const [compareApplyingWinner, setCompareApplyingWinner] = useState<'a' | 'b' | null>(null);
+  const [compareAppliedNotice, setCompareAppliedNotice] = useState('');
+  const [compareCandidateA, setCompareCandidateA] = useState<CompareCandidateSpec>({
+    provider_id: 'gemini_studio',
+    model_id: 'gemini-4-ultra',
+    reasoning_effort: 'low',
+  });
+  const [compareCandidateB, setCompareCandidateB] = useState<CompareCandidateSpec>({
+    provider_id: 'gemini_studio',
+    model_id: 'gemini-4-neon',
+    reasoning_effort: 'high',
+  });
+
+  const [saveSkillModalOpen, setSaveSkillModalOpen] = useState(false);
+  const [isolateWorktreeByConv, setIsolateWorktreeByConv] = useState<Record<string, boolean>>({});
+  const [worktrees, setWorktrees] = useState<WorktreeInfo[]>([]);
+  const [worktreeBusy, setWorktreeBusy] = useState<string | null>(null);
+  const [worktreeNotice, setWorktreeNotice] = useState('');
+
+  const [regionSnipOpen, setRegionSnipOpen] = useState(false);
+  const [checkpointsOpen, setCheckpointsOpen] = useState(false);
+  const [externalEdits, setExternalEdits] = useState<ExternalEditItem[]>([]);
 
   const sseUnsubsByConvRef = useRef<Map<string, () => void>>(new Map());
   const sseRunIdByConvRef = useRef<Map<string, string>>(new Map());
@@ -670,6 +804,7 @@ export function App() {
   );
   const pendingApproval = pendingApprovalByConv[activeConvId] ?? null;
   const pendingHandover = pendingHandoverByConv[activeConvId] ?? null;
+  const pendingChoice = pendingChoiceByConv[activeConvId] ?? null;
   const queuedRuns = useMemo(
     () => queuedRunsByConv[activeConvId] ?? EMPTY_QUEUE,
     [queuedRunsByConv, activeConvId],
@@ -688,7 +823,7 @@ export function App() {
   const runStatusState = activeRunStatus.state;
   const runStatusText = activeRunStatus.text;
   const visualizerStatusState: 'idle' | 'running' | 'waiting' | 'error' =
-    runStatusState === 'waiting_handover'
+    runStatusState === 'waiting_handover' || runStatusState === 'waiting_choice'
       ? 'waiting'
       : runStatusState === 'queued'
         ? 'running'
@@ -802,6 +937,14 @@ export function App() {
     setPendingHandoverByConv((prev) => {
       const out = { ...prev, [convId]: val };
       pendingHandoverByConvRef.current = out;
+      return out;
+    });
+  };
+  const setPendingChoiceForConv = (convId: string, val: UserChoiceRequestPayload | null) => {
+    pendingChoiceByConvRef.current = { ...pendingChoiceByConvRef.current, [convId]: val };
+    setPendingChoiceByConv((prev) => {
+      const out = { ...prev, [convId]: val };
+      pendingChoiceByConvRef.current = out;
       return out;
     });
   };
@@ -943,6 +1086,37 @@ export function App() {
     } catch {}
   };
 
+  const refreshWorktrees = async (apiClient = clientRef.current, wsRoot = workspaceRootRef.current) => {
+    if (!apiClient || !wsRoot || !wsRoot.trim()) {
+      setWorktrees([]);
+      return;
+    }
+    try {
+      const res = await apiClient.listWorktrees(wsRoot);
+      setWorktrees(Array.isArray(res?.worktrees) ? res.worktrees : []);
+    } catch {
+      // Optional runtime route
+    }
+  };
+
+  const refreshExternalEdits = async (apiClient = clientRef.current, wsRoot = workspaceRootRef.current) => {
+    if (!apiClient || !wsRoot || !wsRoot.trim()) {
+      setExternalEdits([]);
+      return;
+    }
+    try {
+      const res = await apiClient.getExternalEdits(wsRoot);
+      const list = Array.isArray(res?.external_edits)
+        ? res.external_edits
+        : Array.isArray(res?.edits)
+          ? res.edits
+          : [];
+      setExternalEdits(list);
+    } catch {
+      // Optional runtime route
+    }
+  };
+
   const runUpdateCheck = async (apiClient = clientRef.current) => {
     if (!apiClient) return;
     setCheckingUpdates(true);
@@ -1005,7 +1179,7 @@ export function App() {
     await loadInitialData(api);
   };
 
-  const loadInitialData = async (api: RuntimeApiClient) => {
+  const loadInitialData = async (api: RuntimeApiClient, syncActiveBotEffort = false) => {
     const [provRes, modRes, botRes, convRes, setRes, authRes, wsRes, compRes, skRes, cloudRes] = await Promise.all([
       api.req<{ providers: ProviderConfig[] }>('/api/providers'),
       api.req<{ models: ModelMetadata[] }>('/api/models'),
@@ -1022,6 +1196,12 @@ export function App() {
     setProviders(provRes.providers);
     setModels(modRes.models);
     setBots(botRes.bots);
+    if (syncActiveBotEffort || !localStorage.getItem('gemini_bots_reasoning_effort')) {
+      const curBot = botRes.bots.find((b) => b.id === selectedBotId);
+      if (curBot?.reasoning_effort) {
+        handleChangeReasoningEffort(curBot.reasoning_effort as ReasoningEffort);
+      }
+    }
     setConversations(convRes.conversations);
     setRecentWorkspaces(wsRes.workspaces || []);
     setInstalledSkills((skRes.skills || []).filter((s) => s.active_winner));
@@ -1085,6 +1265,50 @@ export function App() {
         setSelectedModelId(studioDefault.id);
       }
     }
+    if (modRes.models.length > 0) {
+      const pickPair = () => {
+        const customOrKeyed = new Set(
+          (provRes.providers || [])
+            .filter((p) => (p.has_key || p.is_custom) && p.id !== 'gemini_studio')
+            .map((p) => p.id),
+        );
+        const keyedModels = modRes.models.filter((m) => customOrKeyed.has(m.provider_id));
+        const readyProviders = new Set(
+          (provRes.providers || [])
+            .filter((p) => p.has_key || String(p.status || '').toLowerCase() === 'ready')
+            .map((p) => p.id),
+        );
+        const readyModels = modRes.models.filter((m) => readyProviders.has(m.provider_id));
+        const pool =
+          keyedModels.length > 0
+            ? keyedModels
+            : readyModels.length > 0
+              ? readyModels
+              : modRes.models;
+        const fastMock = pool.find((m) => m.id === 'mock-fast');
+        const thoroughMock = pool.find((m) => m.id === 'mock-thorough');
+        const mA =
+          fastMock ||
+          pool.find((m) => m.provider_id === selectedProviderId && m.id === selectedModelId) ||
+          pool[0];
+        const mB =
+          (thoroughMock && thoroughMock.id !== mA.id ? thoroughMock : undefined) ||
+          pool.find((m) => m.id !== mA.id || m.provider_id !== mA.provider_id) ||
+          modRes.models.find((m) => m.id !== mA.id || m.provider_id !== mA.provider_id) ||
+          mA;
+        setCompareCandidateA({
+          provider_id: mA.provider_id,
+          model_id: mA.id,
+          reasoning_effort: 'low',
+        });
+        setCompareCandidateB({
+          provider_id: mB.provider_id,
+          model_id: mB.id,
+          reasoning_effort: 'high',
+        });
+      };
+      pickPair();
+    }
 
     const isGoogleSignedIn = Boolean(authRes?.auth?.signed_in);
     if (!isGoogleSignedIn && !localStorage.getItem('gemini_bots_onboarding_dismissed')) {
@@ -1110,6 +1334,28 @@ export function App() {
       void refreshCloudAccount(client);
     }
   }, [client, view, workspaceRoot]);
+
+  // F17 Worktrees & F21 External Edit Watcher polling
+  useEffect(() => {
+    if (!client || !workspaceRoot || !workspaceRoot.trim()) {
+      setWorktrees([]);
+      setExternalEdits([]);
+      return;
+    }
+    void refreshWorktrees(client, workspaceRoot);
+    void refreshExternalEdits(client, workspaceRoot);
+    const timer = window.setInterval(() => {
+      void refreshExternalEdits(client, workspaceRoot);
+    }, 2500);
+    const onFocus = () => {
+      void refreshExternalEdits(client, workspaceRoot);
+    };
+    window.addEventListener('focus', onFocus);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [client, workspaceRoot, activeConvId]);
 
   useEffect(() => {
     if (!showModelPopover) return;
@@ -1237,6 +1483,32 @@ export function App() {
                   title: entry.title,
                   status: 'waiting_handover',
                   preview: 'Browser handover required (login / CAPTCHA / 2FA)',
+                },
+              ]);
+            }
+          } else if (st === 'waiting_choice') {
+            const snapChoice =
+              (snap as any)?.pending_choice || (runObj as any)?.pending_choice || null;
+            if (
+              snapChoice &&
+              pendingChoiceByConvRef.current[convId]?.choice_id !== snapChoice.choice_id
+            ) {
+              setPendingChoiceForConv(convId, snapChoice);
+            }
+            if (entry.status !== 'waiting_choice') {
+              backgroundRunsRef.current.set(convId, { ...entry, status: 'waiting_choice' });
+              setConvBadgeMap((prev) => ({ ...prev, [convId]: 'waiting_choice' }));
+              setRunStatusForConv(convId, (cur) => ({
+                state: 'waiting_choice',
+                text: cur.text || 'Waiting for your choice',
+              }));
+              setBgNotifications((prev) => [
+                ...prev.filter((n) => n.convId !== convId),
+                {
+                  convId,
+                  title: entry.title,
+                  status: 'waiting_choice',
+                  preview: 'Bot is waiting for your selection',
                 },
               ]);
             }
@@ -1385,7 +1657,7 @@ export function App() {
 
   const activeBotMood: BotMood = useMemo(() => {
     if (runStatusState === 'error') return 'error';
-    if (pendingApproval || pendingHandover) return 'waiting';
+    if (pendingApproval || pendingHandover || pendingChoice) return 'waiting';
     if (activeRunId) {
       const last = runEvents[runEvents.length - 1];
       if (last && (last.kind === 'tool_started' || last.kind === 'subagent_started' || last.kind === 'vision_analyzing')) {
@@ -1396,12 +1668,13 @@ export function App() {
     if (justFinishedHappy) return 'happy';
     if (currentDraft.trim().length > 0) return 'listening';
     return 'idle';
-  }, [runStatusState, pendingApproval, pendingHandover, activeRunId, runEvents, justFinishedHappy, currentDraft]);
+  }, [runStatusState, pendingApproval, pendingHandover, pendingChoice, activeRunId, runEvents, justFinishedHappy, currentDraft]);
 
   useEffect(() => {
     if (!client || !workspaceRoot) {
       setWorkspaceRulesText('');
       setWorkspaceRulesLoaded(false);
+      setWorkspacePrompts([]);
       return;
     }
     let cancelled = false;
@@ -1418,6 +1691,18 @@ export function App() {
         if (!cancelled) {
           setWorkspaceRulesText('');
           setWorkspaceRulesLoaded(false);
+        }
+      });
+    client
+      .getWorkspacePrompts(workspaceRoot)
+      .then((res) => {
+        if (!cancelled) {
+          setWorkspacePrompts(Array.isArray(res?.prompts) ? res.prompts : []);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setWorkspacePrompts([]);
         }
       });
     return () => {
@@ -1663,6 +1948,7 @@ export function App() {
     backgroundRunsRef.current.delete(targetConvId);
     setPendingApprovalForConv(targetConvId, null);
     setPendingHandoverForConv(targetConvId, null);
+    setPendingChoiceForConv(targetConvId, null);
     setSubagentsForConv(targetConvId, []);
 
     const queuedList = queuedRunsByConvRef.current[targetConvId] ?? [];
@@ -1792,6 +2078,10 @@ export function App() {
     void apiClient.getComputerState().then((r) => setBotComputerState(r.state)).catch(() => {});
     void refreshConversations(apiClient);
     void refreshCloudAccount(apiClient);
+    if (wsRootSnapshot) {
+      void refreshWorktrees(apiClient, wsRootSnapshot);
+      void refreshExternalEdits(apiClient, wsRootSnapshot);
+    }
   };
 
   const attachRunStream = (
@@ -1844,13 +2134,29 @@ export function App() {
       }
 
       if (ev.kind === 'run_started') {
+        setRunTelemetryByMsgId((prev) => ({
+          ...prev,
+          [streamMsgId]: {
+            ...(prev[streamMsgId] || { steps: [] }),
+            startedAtMs: prev[streamMsgId]?.startedAtMs ?? Date.now(),
+            modelId: (ev.payload?.model_id || ev.payload?.model || selectedModelId) as string,
+            reasoningEffort: (ev.payload?.reasoning_effort || reasoningEffort) as string,
+            adaptiveMode: Boolean(ev.payload?.adaptive_mode || reasoningEffort === 'adaptive'),
+          },
+        }));
         setRunStatusForConv(targetConvId, (cur) =>
-          cur.state === 'waiting' || cur.state === 'waiting_handover'
+          cur.state === 'waiting' || cur.state === 'waiting_handover' || cur.state === 'waiting_choice'
             ? cur
             : { ...cur, state: 'running' },
         );
         if ((queuedRunsByConvRef.current[targetConvId] ?? []).some((q) => q.run_id === runId)) {
           setQueuedRunsForConv(targetConvId, (prev) => prev.filter((q) => q.run_id !== runId));
+        }
+      } else if (ev.kind === 'external_edit') {
+        if (wsRootSnapshot) {
+          void refreshExternalEdits(apiClient, wsRootSnapshot);
+        } else if (Array.isArray(ev.payload?.external_edits)) {
+          setExternalEdits(ev.payload.external_edits);
         }
       } else if (ev.kind === 'token_delta') {
         if (isReplayedText) return;
@@ -2150,12 +2456,67 @@ export function App() {
           ),
         );
       } else if (ev.kind === 'turn_thinking' || ev.kind === 'turn_started') {
-        // Never overwrite 'waiting' or 'waiting_handover' or wipe pendingApproval/pendingHandover on turn_thinking/turn_started
+        const p = ev.payload || {};
+        if (p.model || p.model_id || p.reasoning_effort || p.adaptive_mode !== undefined || typeof p.tokens_per_sec === 'number') {
+          setRunTelemetryByMsgId((prev) => {
+            const cur = prev[streamMsgId] || { startedAtMs: Date.now(), steps: [] };
+            return {
+              ...prev,
+              [streamMsgId]: {
+                ...cur,
+                startedAtMs: cur.startedAtMs ?? Date.now(),
+                modelId: (p.model_id || p.model || cur.modelId) as string | null,
+                reasoningEffort: (p.reasoning_effort || cur.reasoningEffort) as string | null,
+                adaptiveMode: p.adaptive_mode !== undefined ? Boolean(p.adaptive_mode) : cur.adaptiveMode,
+                tokensPerSec: typeof p.tokens_per_sec === 'number' ? p.tokens_per_sec : cur.tokensPerSec,
+                ttftMs: typeof p.ttft_ms === 'number' ? p.ttft_ms : cur.ttftMs,
+              },
+            };
+          });
+        }
+        // Never overwrite 'waiting' or 'waiting_handover' or 'waiting_choice' on turn_thinking/turn_started
         setRunStatusForConv(targetConvId, (cur) =>
-          cur.state === 'waiting' || cur.state === 'waiting_handover'
+          cur.state === 'waiting' || cur.state === 'waiting_handover' || cur.state === 'waiting_choice'
             ? cur
             : { ...cur, state: 'running' },
         );
+      } else if (ev.kind === 'step_completed' || ev.kind === 'run_telemetry') {
+        const p = ev.payload || {};
+        setRunTelemetryByMsgId((prev) => {
+          const cur = prev[streamMsgId] || { startedAtMs: Date.now(), steps: [] };
+          const stepIdx = typeof p.step_index === 'number' ? p.step_index : cur.steps.length;
+          const nextStep: ThinkingStepTelemetry = {
+            step_index: stepIdx,
+            model: (p.model || p.model_id || cur.modelId || null) as string | null,
+            reasoning_effort: (p.reasoning_effort || cur.reasoningEffort || null) as string | null,
+            adaptive_mode: p.adaptive_mode !== undefined ? Boolean(p.adaptive_mode) : cur.adaptiveMode,
+            tokens_per_sec: typeof p.tokens_per_sec === 'number' ? p.tokens_per_sec : null,
+            ttft_ms: typeof p.ttft_ms === 'number' ? p.ttft_ms : null,
+            thinking_ms: typeof p.thinking_ms === 'number' ? p.thinking_ms : null,
+            llm_ms: typeof p.llm_ms === 'number' ? p.llm_ms : null,
+            tool_ms: typeof p.tool_ms === 'number' ? p.tool_ms : null,
+            total_ms: typeof p.total_ms === 'number' ? p.total_ms : null,
+            usage: p.usage || null,
+          };
+          const filtered = cur.steps.filter((s) => s.step_index !== stepIdx);
+          return {
+            ...prev,
+            [streamMsgId]: {
+              ...cur,
+              modelId: nextStep.model ?? cur.modelId,
+              reasoningEffort: nextStep.reasoning_effort ?? cur.reasoningEffort,
+              adaptiveMode: nextStep.adaptive_mode ?? cur.adaptiveMode,
+              tokensPerSec: nextStep.tokens_per_sec ?? cur.tokensPerSec,
+              ttftMs: nextStep.ttft_ms ?? cur.ttftMs,
+              thinkingMs: nextStep.thinking_ms ?? cur.thinkingMs,
+              llmMs: nextStep.llm_ms ?? cur.llmMs,
+              toolMs: nextStep.tool_ms ?? cur.toolMs,
+              totalMs: nextStep.total_ms ?? cur.totalMs,
+              usage: nextStep.usage ?? cur.usage,
+              steps: [...filtered, nextStep],
+            },
+          };
+        });
       } else if (
         ev.kind === 'tool_started' ||
         ev.kind === 'tool_completed' ||
@@ -2363,6 +2724,39 @@ export function App() {
             ]);
           }
         }
+      } else if (ev.kind === 'user_choice_requested') {
+        const choicePayload = ev.payload as unknown as UserChoiceRequestPayload;
+        if (choicePayload?.choice_id) {
+          setPendingChoiceForConv(targetConvId, choicePayload);
+          setRunStatusForConv(targetConvId, {
+            state: 'waiting_choice',
+            text: choicePayload.title || 'Waiting for your choice',
+          });
+          if (!isForeground) {
+            const convTitle =
+              conversationsRef.current.find((c) => c.id === targetConvId)?.title ||
+              'Background Chat';
+            setConvBadgeMap((prev) => ({ ...prev, [targetConvId]: 'waiting_choice' }));
+            setBgNotifications((prev) => [
+              ...prev.filter((n) => n.convId !== targetConvId),
+              {
+                convId: targetConvId,
+                title: convTitle,
+                status: 'waiting_choice',
+                preview: choicePayload.question || 'Bot is waiting for your choice',
+              },
+            ]);
+          }
+        }
+      } else if (ev.kind === 'user_choice_resolved') {
+        setPendingChoiceForConv(targetConvId, null);
+        setRunStatusForConv(targetConvId, (cur) => ({
+          state: cur.state === 'waiting_choice' ? 'running' : cur.state,
+          text: String(ev.summary || 'Choice submitted — continuing...'),
+        }));
+        if (!isForeground) {
+          setConvBadgeMap((prev) => ({ ...prev, [targetConvId]: 'running' }));
+        }
       } else if (ev.kind === 'run_completed') {
         const finalContent = String(ev.payload?.content || '');
         const finalReason = ev.payload?.reasoning_summary ? String(ev.payload.reasoning_summary) : null;
@@ -2372,6 +2766,35 @@ export function App() {
         const finalReports = Array.isArray(ev.payload?.worker_reports)
           ? (ev.payload.worker_reports as WorkerReportItem[])
           : undefined;
+        const p = ev.payload || {};
+        const finalMsgId = ev.payload?.message_id ? String(ev.payload.message_id) : streamMsgId;
+        setRunTelemetryByMsgId((prev) => {
+          const cur = prev[streamMsgId] || { steps: [] };
+          const elapsedFallback =
+            typeof cur.startedAtMs === 'number' ? Math.max(0, Date.now() - cur.startedAtMs) : null;
+          const merged = {
+            ...cur,
+            modelId: (p.model_id || p.model || cur.modelId || null) as string | null,
+            reasoningEffort: (p.reasoning_effort || cur.reasoningEffort || null) as string | null,
+            adaptiveMode: p.adaptive_mode !== undefined ? Boolean(p.adaptive_mode) : cur.adaptiveMode,
+            tokensPerSec:
+              typeof p.tokens_per_sec === 'number' ? p.tokens_per_sec : cur.tokensPerSec ?? null,
+            ttftMs: typeof p.ttft_ms === 'number' ? p.ttft_ms : cur.ttftMs ?? null,
+            thinkingMs: typeof p.thinking_ms === 'number' ? p.thinking_ms : cur.thinkingMs ?? null,
+            llmMs: typeof p.llm_ms === 'number' ? p.llm_ms : cur.llmMs ?? null,
+            toolMs: typeof p.tool_ms === 'number' ? p.tool_ms : cur.toolMs ?? null,
+            totalMs:
+              typeof p.total_ms === 'number'
+                ? p.total_ms
+                : cur.totalMs ?? elapsedFallback,
+            usage: p.usage || cur.usage || null,
+          };
+          return {
+            ...prev,
+            [streamMsgId]: merged,
+            [finalMsgId]: merged,
+          };
+        });
         setMessagesForConv(targetConvId, (prev) =>
           prev.map((m) =>
             m.id === streamMsgId
@@ -2379,9 +2802,22 @@ export function App() {
                   ...m,
                   id: ev.payload?.message_id ? String(ev.payload.message_id) : m.id,
                   content: finalContent || m.content,
-                  reasoning_summary: finalReason || m.reasoning_summary || null,
+                  reasoning_summary:
+                    finalReason && finalReason.trim().length >= (m.reasoning_summary?.trim().length ?? 0)
+                      ? finalReason
+                      : m.reasoning_summary || finalReason || null,
                   citations: finalCitations && finalCitations.length > 0 ? finalCitations : m.citations,
                   worker_reports: finalReports && finalReports.length > 0 ? finalReports : m.worker_reports,
+                  model_id: (p.model_id || p.model || m.model_id || null) as string | null,
+                  reasoning_effort: (p.reasoning_effort || m.reasoning_effort || null) as string | null,
+                  adaptive_mode: p.adaptive_mode !== undefined ? Boolean(p.adaptive_mode) : m.adaptive_mode,
+                  tokens_per_sec: typeof p.tokens_per_sec === 'number' ? p.tokens_per_sec : m.tokens_per_sec,
+                  ttft_ms: typeof p.ttft_ms === 'number' ? p.ttft_ms : m.ttft_ms,
+                  thinking_ms: typeof p.thinking_ms === 'number' ? p.thinking_ms : m.thinking_ms,
+                  llm_ms: typeof p.llm_ms === 'number' ? p.llm_ms : m.llm_ms,
+                  tool_ms: typeof p.tool_ms === 'number' ? p.tool_ms : m.tool_ms,
+                  total_ms: typeof p.total_ms === 'number' ? p.total_ms : m.total_ms,
+                  usage: p.usage || m.usage || null,
                   streaming: false,
                 }
               : m,
@@ -2404,6 +2840,18 @@ export function App() {
                   ? fetched[lastAsstIdx - 1]
                   : undefined;
               if (lastAsst?.id) {
+                setRunTelemetryByMsgId((prev) => {
+                  const cur = prev[streamMsgId] || prev[lastAsst.id];
+                  if (!cur) return prev;
+                  return {
+                    ...prev,
+                    [lastAsst.id]: {
+                      ...cur,
+                      modelId: cur.modelId || lastAsst.model_id || null,
+                      reasoningEffort: cur.reasoningEffort || lastAsst.reasoning_effort || null,
+                    },
+                  };
+                });
                 setMessagesForConv(targetConvId, (prev) => {
                   const alreadyHasAsstId = prev.some((x) => x.id === lastAsst.id);
                   const alreadyHasUserId = prevUser?.id ? prev.some((x) => x.id === prevUser.id) : true;
@@ -2413,6 +2861,8 @@ export function App() {
                       return {
                         ...m,
                         id: alreadyHasAsstId ? m.id : lastAsst.id,
+                        model_id: m.model_id || lastAsst.model_id || null,
+                        reasoning_effort: m.reasoning_effort || lastAsst.reasoning_effort || null,
                         worker_reports:
                           lastAsst.worker_reports && lastAsst.worker_reports.length > 0
                             ? lastAsst.worker_reports
@@ -2492,17 +2942,33 @@ export function App() {
     }
   };
 
-  const handleSend = async () => {
+  const handleSend = async (_ev?: unknown, overridePrompt?: string) => {
     const sendingConvId = activeConvIdRef.current;
     const convAttachments = attachmentsByConv[sendingConvId] ?? [];
+    const rawDraft = typeof overridePrompt === 'string' ? overridePrompt : currentDraft;
     if (
       !client ||
-      (!currentDraft.trim() && convAttachments.length === 0) ||
+      (!rawDraft.trim() && convAttachments.length === 0) ||
       Boolean(inFlightCreateRunRef.current[sendingConvId])
     ) {
       return;
     }
-    const trimmedDraft = currentDraft.trim();
+    const trimmedDraft = rawDraft.trim();
+    if (/^\/compare(?:\s+|$)/i.test(trimmedDraft)) {
+      const arenaPrompt = trimmedDraft.replace(/^\/compare\s*/i, '').trim();
+      if (!arenaPrompt) {
+        setCurrentDraft('/compare ');
+        setComparePrompt('');
+        setView('compare');
+        setRunStatusText('Enter a prompt after /compare or click Run Compare in the Arena');
+        return;
+      }
+      setCurrentDraft('');
+      setComparePrompt(arenaPrompt);
+      setView('compare');
+      void runCompareArena(arenaPrompt);
+      return;
+    }
     if (/^\/learn(?:\s+|$)/i.test(trimmedDraft)) {
       const rawRule = trimmedDraft.replace(/^\/learn\s*/i, '').trim();
       if (!rawRule) {
@@ -2624,7 +3090,9 @@ export function App() {
       parsed.cleanedPrompt || 'Explain the attached image(s) and help me with them.';
     const isQueueSend = Boolean(activeRunIdByConvRef.current[sendingConvId]);
 
-    setDraftByConv((prev) => ({ ...prev, [sendingConvId]: '' }));
+    if (typeof overridePrompt !== 'string') {
+      setDraftByConv((prev) => ({ ...prev, [sendingConvId]: '' }));
+    }
     const sentAtts = convAttachments.map((a) => ({
       name: a.name,
       size: a.size,
@@ -2699,6 +3167,7 @@ export function App() {
       setFailedTermForConv(sendingConvId, null);
       setPendingApprovalForConv(sendingConvId, null);
       setPendingHandoverForConv(sendingConvId, null);
+      setPendingChoiceForConv(sendingConvId, null);
       setRunStatusForConv(sendingConvId, {
         state: 'running',
         text: parsed.councilMode
@@ -2756,6 +3225,9 @@ export function App() {
             browser_profile_id: selectedBrowserProfileId || null,
             auto_verify: parsed.autoVerify,
             queue_if_busy: true,
+            isolate_worktree: Boolean(isolateWorktreeByConv[sendingConvId]),
+            worktree_path:
+              worktrees.find((w) => w.conversation_id === sendingConvId)?.worktree_path || undefined,
           }),
         });
 
@@ -2807,7 +3279,7 @@ export function App() {
           if (!activeRunIdByConvRef.current[resolvedConvId]) {
             const runsRes = await client.listConversationRuns(resolvedConvId).catch(() => ({ runs: [] as any[] }));
             const activeServerRun = (runsRes.runs || []).find((r: any) =>
-              ['running', 'waiting', 'waiting_approval', 'waiting_handover', 'retrying'].includes(
+              ['running', 'waiting', 'waiting_approval', 'waiting_handover', 'waiting_choice', 'retrying'].includes(
                 String(r.status || '').toLowerCase(),
               ),
             );
@@ -2974,6 +3446,26 @@ export function App() {
     }
   };
 
+  const handleUserChoiceSubmit = async (payload: SubmitUserChoicePayload) => {
+    const convId = activeConvIdRef.current;
+    const current = pendingChoiceByConvRef.current[convId] || pendingChoice;
+    const targetRunId = current?.run_id || activeRunIdByConvRef.current[convId];
+    if (!client || !targetRunId) return;
+    setChoiceBusy(true);
+    try {
+      await client.submitUserChoice(targetRunId, payload);
+      setPendingChoiceForConv(convId, null);
+      setRunStatusForConv(convId, {
+        state: 'running',
+        text: 'Choice submitted — continuing...',
+      });
+    } catch (err: any) {
+      setRunStatusForConv(convId, { state: 'error', text: err.message });
+    } finally {
+      setChoiceBusy(false);
+    }
+  };
+
   const resetRunModeToggles = () => {
     setExecutionMode('execute');
     setGoalMode(false);
@@ -2992,11 +3484,11 @@ export function App() {
     if (!runningId || !convId) return;
     const convObj = conversationsRef.current.find((c) => c.id === convId);
     const title = convObj?.title || 'Background Task';
-    const nextStatus = pendingHandoverByConvRef.current[convId]
-      ? 'waiting_handover'
-      : pendingApprovalByConvRef.current[convId]
-        ? 'waiting_approval'
-        : 'running';
+    const nextStatus = resolveBackgroundRunStatus({
+      hasPendingHandover: Boolean(pendingHandoverByConvRef.current[convId]),
+      hasPendingChoice: Boolean(pendingChoiceByConvRef.current[convId]),
+      hasPendingApproval: Boolean(pendingApprovalByConvRef.current[convId]),
+    });
     backgroundRunsRef.current.set(convId, {
       runId: runningId,
       convId,
@@ -3141,6 +3633,32 @@ export function App() {
     if (c.provider_id) setSelectedProviderId(c.provider_id);
     if (c.model_id) setSelectedModelId(c.model_id);
     if (c.bot_id) setSelectedBotId(c.bot_id);
+    if (c.provider_id && models.length > 0) {
+      const provPool = models.filter((m) => m.provider_id === c.provider_id);
+      if (provPool.length > 0) {
+        const fastMock = provPool.find((m) => m.id === 'mock-fast');
+        const thoroughMock = provPool.find((m) => m.id === 'mock-thorough');
+        const mA =
+          fastMock ||
+          (c.model_id ? provPool.find((m) => m.id === c.model_id) : undefined) ||
+          provPool[0];
+        const mB =
+          (thoroughMock && thoroughMock.id !== mA.id ? thoroughMock : undefined) ||
+          provPool.find((m) => m.id !== mA.id) ||
+          models.find((m) => m.id !== mA.id || m.provider_id !== mA.provider_id) ||
+          mA;
+        setCompareCandidateA({
+          provider_id: mA.provider_id,
+          model_id: mA.id,
+          reasoning_effort: 'low',
+        });
+        setCompareCandidateB({
+          provider_id: mB.provider_id,
+          model_id: mB.id,
+          reasoning_effort: 'high',
+        });
+      }
+    }
 
     if (client) {
       const pendingCreate = inFlightCreateRunRef.current[c.id];
@@ -3161,6 +3679,7 @@ export function App() {
           setActiveRunIdForConv(c.id, null);
           setPendingApprovalForConv(c.id, null);
           setPendingHandoverForConv(c.id, null);
+          setPendingChoiceForConv(c.id, null);
           setRunStatusForConv(c.id, {
             state: liveSt === 'failed' ? 'error' : 'idle',
             text:
@@ -3175,6 +3694,14 @@ export function App() {
             const snapAppr = liveSnap?.pending_approval || liveSnap?.run?.pending_approval || null;
             if (snapAppr) setPendingApprovalForConv(c.id, snapAppr);
             setRunStatusForConv(c.id, { state: 'waiting', text: 'Waiting for approval...' });
+          } else if (liveSt === 'waiting_choice') {
+            const snapChoice =
+              (liveSnap as any)?.pending_choice || (liveSnap?.run as any)?.pending_choice || null;
+            if (snapChoice) setPendingChoiceForConv(c.id, snapChoice);
+            setRunStatusForConv(c.id, {
+              state: 'waiting_choice',
+              text: snapChoice?.title || 'Waiting for your choice',
+            });
           } else if (liveSt === 'waiting_handover') {
             const snapHo =
               (liveSnap as any)?.pending_handover ||
@@ -3229,7 +3756,7 @@ export function App() {
 
       const runningRun =
         allRuns.find((r: any) =>
-          ['running', 'waiting', 'waiting_approval', 'waiting_handover', 'retrying'].includes(
+          ['running', 'waiting', 'waiting_approval', 'waiting_handover', 'waiting_choice', 'retrying'].includes(
             String(r.status || '').toLowerCase(),
           ),
         ) ||
@@ -3249,6 +3776,14 @@ export function App() {
           null;
         if (snapApproval && (runSt === 'waiting' || runSt === 'waiting_approval')) {
           setPendingApprovalForConv(c.id, snapApproval);
+        }
+        const snapChoice =
+          (runSnap as any)?.pending_choice ||
+          (runObj as any)?.pending_choice ||
+          (runningRun as any)?.pending_choice ||
+          null;
+        if (snapChoice && runSt === 'waiting_choice') {
+          setPendingChoiceForConv(c.id, snapChoice);
         }
 
         const { reuseTrailingAssistant, replayCutoffSeq } = computeReplayCutoffSeq({
@@ -3297,6 +3832,11 @@ export function App() {
             text: handover.reason || 'Waiting for browser handover',
           });
           setBrowserDockOpen(true);
+        } else if (runSt === 'waiting_choice') {
+          setRunStatusForConv(c.id, {
+            state: 'waiting_choice',
+            text: snapChoice?.title || 'Waiting for your choice...',
+          });
         } else if (runSt === 'waiting' || runSt === 'waiting_approval') {
           setRunStatusForConv(c.id, { state: 'waiting', text: 'Waiting for approval...' });
         } else if (runSt === 'queued') {
@@ -3315,9 +3855,17 @@ export function App() {
           replayCutoffSeq,
         );
       } else {
+        if (
+          pendingSendConvIdsRef.current.has(c.id) ||
+          Boolean(inFlightCreateRunRef.current[c.id]) ||
+          Boolean(activeRunIdByConvRef.current[c.id])
+        ) {
+          return;
+        }
         setActiveRunIdForConv(c.id, null);
         setPendingApprovalForConv(c.id, null);
         setPendingHandoverForConv(c.id, null);
+        setPendingChoiceForConv(c.id, null);
         setRunStatusForConv(c.id, { state: 'idle', text: '' });
         setMessagesForConv(c.id, loadedMessages);
       }
@@ -3401,6 +3949,12 @@ export function App() {
       const next = { ...prev };
       delete next[targetId];
       pendingHandoverByConvRef.current = next;
+      return next;
+    });
+    setPendingChoiceByConv((prev) => {
+      const next = { ...prev };
+      delete next[targetId];
+      pendingChoiceByConvRef.current = next;
       return next;
     });
     await client.deleteConversation(targetId);
@@ -3728,6 +4282,207 @@ export function App() {
     localStorage.setItem('gemini_bots_reasoning_effort', nextEffort);
   };
 
+  const handleSelectBot = (botId: string) => {
+    setSelectedBotId(botId);
+    const bot = bots.find((b) => b.id === botId);
+    if (bot?.reasoning_effort) {
+      handleChangeReasoningEffort(bot.reasoning_effort as ReasoningEffort);
+    }
+  };
+
+  const runCompareArena = async (
+    promptStr: string,
+    overrideA = compareCandidateA,
+    overrideB = compareCandidateB,
+  ) => {
+    if (!client || !promptStr.trim()) return;
+    setComparePrompt(promptStr.trim());
+    setCompareLoading(true);
+    setCompareError('');
+    setCompareAppliedNotice('');
+    try {
+      const res = await client.compareRuns({
+        conversation_id: activeConvIdRef.current || undefined,
+        workspace_root: workspaceRoot || undefined,
+        prompt: promptStr.trim(),
+        candidate_a: overrideA,
+        candidate_b: overrideB,
+      });
+      setCompareArena(res);
+    } catch (err: any) {
+      setCompareError(err?.message || 'Failed to compare models');
+    } finally {
+      setCompareLoading(false);
+    }
+  };
+
+  const handleApplyCompareWinner = async (arenaId: string, winner: 'a' | 'b') => {
+    if (!client || !arenaId) return;
+    setCompareApplyingWinner(winner);
+    setCompareError('');
+    setCompareAppliedNotice('');
+    try {
+      const res = await client.applyCompareWinner(arenaId, {
+        winner,
+        conversation_id: activeConvIdRef.current || undefined,
+        workspace_root: workspaceRoot || undefined,
+      });
+      setCompareArena((prev) => (prev ? { ...prev, winner } : prev));
+      const touched = res.applied_files || res.changed_files || [];
+      const winnerDiffs = Array.isArray((res as any)?.diffs) ? ((res as any).diffs as any[]) : [];
+      if (touched.length > 0 || winnerDiffs.length > 0) {
+        const targetCid = activeConvIdRef.current;
+        if (res.run_id) {
+          setLastEditRunIdForConv(targetCid, res.run_id);
+        }
+        if (winnerDiffs.length > 0) {
+          setChangedFilesForConv(targetCid, (prev) => {
+            const next = { ...prev };
+            for (const d of winnerDiffs) {
+              const dp = String(d?.path || '').trim();
+              if (!dp) continue;
+              next[dp] = {
+                unifiedDiff: d?.diff || d?.unified_diff || next[dp]?.unifiedDiff,
+                content: d?.new_content !== undefined ? String(d.new_content) : next[dp]?.content,
+              };
+            }
+            return next;
+          });
+        }
+        const firstPath = touched[0] || String(winnerDiffs[0]?.path || '');
+        if (firstPath) {
+          setActiveCodeFile(firstPath);
+          setRequestedCodeTab('code');
+          setCodeTabNonce((n) => n + 1);
+          setCodePanelOpen(true);
+          setView('chat');
+        }
+      }
+      setCodeRefreshNonce((n) => n + 1);
+      if (workspaceRoot) {
+        void refreshWorkspaceTree(client, workspaceRoot);
+      }
+      setCompareAppliedNotice(
+        `Applied Candidate ${winner.toUpperCase()} as winner${touched.length > 0 ? ` (${touched.join(', ')})` : ''}.`,
+      );
+    } catch (err: any) {
+      setCompareError(err?.message || 'Failed to apply compare winner');
+    } finally {
+      setCompareApplyingWinner(null);
+    }
+  };
+
+  const handleSaveWorkflowAsSkill = async (payload: SaveSkillPayload) => {
+    if (!client) return;
+    await client.saveWorkflowAsSkill(payload);
+    const q = workspaceRoot ? `?workspace_root=${encodeURIComponent(workspaceRoot)}` : '';
+    try {
+      const skRes = await client.req<{ skills: any[] }>(`/api/skills${q}`);
+      setInstalledSkills((skRes.skills || []).filter((s) => s.active_winner));
+    } catch {}
+    setRunStatusText(`Saved reusable skill "${payload.name}"`);
+  };
+
+  const handleMergeWorktree = async (wt: WorktreeInfo) => {
+    if (!client || !workspaceRoot) return;
+    setWorktreeBusy(`merge:${wt.id}`);
+    setWorktreeNotice('');
+    try {
+      const res = await client.mergeWorktree({
+        workspace_root: workspaceRoot,
+        worktree_id: wt.id,
+      });
+      await refreshWorktrees(client, workspaceRoot);
+      await refreshWorkspaceTree(client, workspaceRoot);
+      setCodeRefreshNonce((n) => n + 1);
+      const hasConflicts =
+        (Array.isArray(res.conflicts) && res.conflicts.length > 0) ||
+        (Array.isArray(res.conflict_files) && res.conflict_files.length > 0) ||
+        res.merged === false;
+      if (hasConflicts) {
+        setWorktreeNotice(`Merge conflict detected while merging ${wt.branch} — resolve in Visual Diff.`);
+        setRequestedCodeTab('diff');
+        setCodeTabNonce((n) => n + 1);
+        setCodePanelOpen(true);
+      } else {
+        setWorktreeNotice(`Merged worktree branch ${wt.branch} into main workspace.`);
+      }
+    } catch (err: any) {
+      setWorktreeNotice(`Worktree merge issue: ${err?.message || 'Conflict or error'}`);
+      setRequestedCodeTab('diff');
+      setCodeTabNonce((n) => n + 1);
+      setCodePanelOpen(true);
+    } finally {
+      setWorktreeBusy(null);
+    }
+  };
+
+  const handleDiscardWorktree = async (wt: WorktreeInfo) => {
+    if (!client || !workspaceRoot) return;
+    setWorktreeBusy(`discard:${wt.id}`);
+    setWorktreeNotice('');
+    try {
+      await client.deleteWorktree(wt.id, workspaceRoot);
+      await refreshWorktrees(client, workspaceRoot);
+      setWorktreeNotice(`Discarded isolated worktree ${wt.branch}.`);
+    } catch (err: any) {
+      setWorktreeNotice(`Discard worktree failed: ${err?.message || 'Error'}`);
+    } finally {
+      setWorktreeBusy(null);
+    }
+  };
+
+  const handleIncludeExternalEdits = async () => {
+    if (!client || !workspaceRoot || externalEdits.length === 0) return;
+    const targetConvId = activeConvIdRef.current;
+    const paths = externalEdits.map((e) => e.path);
+    const blocks: string[] = [];
+    const includedFiles: { path: string; text: string }[] = [];
+    for (const item of externalEdits.slice(0, 4)) {
+      let snippet = item.preview || '';
+      try {
+        const rd = await client.req<{ content?: string }>('/api/workspaces/file/read', {
+          method: 'POST',
+          body: JSON.stringify({ workspace_root: workspaceRoot, path: item.path }),
+        });
+        if (typeof rd?.content === 'string') {
+          snippet = rd.content;
+        }
+      } catch {}
+      includedFiles.push({ path: item.path, text: snippet || item.path });
+      blocks.push(
+        `@file ${item.path}${snippet ? `\n\`\`\`\n${snippet.slice(0, 2000)}\n\`\`\`` : ''}`,
+      );
+    }
+    const attDrafts = includedFiles.map(({ path, text }) => ({
+      name: path,
+      size: Math.max(1, text.length),
+      kind: 'file' as const,
+      mime_type: 'text/plain',
+      content: text.slice(0, 4000),
+    }));
+    setCurrentAttachments((prev) => [...prev, ...attDrafts], targetConvId);
+    const insertion = `Updated external file(s):\n${blocks.join('\n')}`;
+    setDraftByConv((prev) => {
+      const existing = (prev[targetConvId] ?? '').trim();
+      return { ...prev, [targetConvId]: existing ? `${existing}\n\n${insertion}` : insertion };
+    });
+    setView('chat');
+    window.setTimeout(() => composerInputRef.current?.focus(), 20);
+    setExternalEdits([]);
+    await client.ackExternalEdits(workspaceRoot, paths).catch(() => {});
+  };
+
+  const handleDismissExternalEdits = async () => {
+    if (!client || !workspaceRoot) {
+      setExternalEdits([]);
+      return;
+    }
+    const paths = externalEdits.map((e) => e.path);
+    setExternalEdits([]);
+    await client.ackExternalEdits(workspaceRoot, paths).catch(() => {});
+  };
+
   const handleChangeExecutionMode = (nextMode: ExecutionMode) => {
     setExecutionMode(nextMode);
     if (nextMode === 'plan_only') {
@@ -3876,24 +4631,18 @@ export function App() {
   }, [isResizingSplit]);
 
   const paletteState = useMemo(() => {
-    const slashMatch = currentDraft.match(/(?:^|\s)(\/[a-z]*)$/i);
-    if (slashMatch) {
-      const q = slashMatch[1].toLowerCase();
-      const items: ComposerPaletteItem[] = SLASH_COMMANDS.filter((c) => c.cmd.startsWith(q)).map((c) => ({
-        kind: 'slash',
-        key: c.cmd,
-        label: c.cmd,
-        subtitle: c.desc,
-      }));
-      return { token: slashMatch[1], items };
-    }
+    const slashRes = buildSlashPaletteItems({
+      draft: currentDraft,
+      workspacePrompts,
+    });
+    if (slashRes) return slashRes;
     return buildMentionPaletteItems({
       draft: currentDraft,
       bots,
       installedSkills,
       workspaceTree,
     });
-  }, [currentDraft, installedSkills, bots, workspaceTree]);
+  }, [currentDraft, installedSkills, bots, workspaceTree, workspacePrompts]);
 
   const botNamesList = useMemo(() => bots.map((b) => b.name), [bots]);
 
@@ -3971,6 +4720,13 @@ export function App() {
         handleChangeExecutionMode('execute');
         setCurrentDraft(cleaned);
         setRunStatusText('Computer Use Mode active — enter desktop task (Blue glow & real OS cursor)');
+      } else {
+        const base = suffixStrip(currentDraft, paletteState.token);
+        setCurrentDraft(`${base}${item.label} `);
+        const matchedPrompt = workspacePrompts.find((p) => `/${p.slug}` === item.label);
+        if (matchedPrompt?.argument_hint) {
+          setRunStatusText(`${item.label} ${matchedPrompt.argument_hint}`);
+        }
       }
     } else if (item.kind === 'context' && item.label === '@file') {
       const base = suffixStrip(currentDraft, paletteState.token);
@@ -4002,6 +4758,26 @@ export function App() {
         action: () => {
           setView('chat');
           applyPaletteSelection({ kind: 'slash', key: s.cmd, label: s.cmd });
+        },
+      });
+    }
+
+    for (const p of workspacePrompts) {
+      items.push({
+        id: `prompt:${p.slug}`,
+        group: 'Workspace Prompts',
+        label: `/${p.slug} — ${p.name}`,
+        desc: p.argument_hint ? `${p.description} (${p.argument_hint})` : p.description,
+        keywords: `/${p.slug} ${p.name} ${p.description} ${p.argument_hint || ''} prompt`,
+        action: () => {
+          setView('chat');
+          setCurrentDraft(
+            currentDraft.trim() ? `${currentDraft.trimEnd()} /${p.slug} ` : `/${p.slug} `,
+          );
+          if (p.argument_hint) {
+            setRunStatusText(`/${p.slug} ${p.argument_hint}`);
+          }
+          composerInputRef.current?.focus();
         },
       });
     }
@@ -4095,6 +4871,8 @@ export function App() {
 
     const viewEntries: { id: ActiveView; label: string; desc: string }[] = [
       { id: 'chat', label: 'Go to Chat Workspace', desc: 'Main agent conversation & canvas' },
+      { id: 'compare', label: 'Go to A/B Compare Arena', desc: 'Compare two models side-by-side and apply winner' },
+      { id: 'analytics', label: 'Go to Analytics', desc: 'Token usage, tok/s throughput, latency & model metrics' },
       { id: 'bots', label: 'Go to Bot Studio & Squads', desc: 'Customize bots and deploy 1-click Squad presets' },
       { id: 'models', label: 'Go to Models', desc: 'Configure Gemini 4 and cloud models' },
       { id: 'extensions', label: 'Go to Skills & MCP', desc: 'Manage workspace/global skills and connectors' },
@@ -4120,7 +4898,7 @@ export function App() {
         desc: b.role,
         keywords: `bot switch ${b.name} ${b.role}`,
         action: () => {
-          setSelectedBotId(b.id);
+          handleSelectBot(b.id);
           setView('chat');
         },
       });
@@ -4165,6 +4943,7 @@ export function App() {
     failedTerminalOutput,
     trimBusy,
     windowSnapOpen,
+    workspacePrompts,
   ]);
 
   const filteredCommandItems = useMemo(() => {
@@ -4185,7 +4964,7 @@ export function App() {
     return conversations.filter((c) => !c.archived_at);
   }, [conversations, chatFilter]);
 
-  const isHomeEmpty = view === 'chat' && messages.length === 0 && !pendingApproval;
+  const isHomeEmpty = view === 'chat' && messages.length === 0 && !pendingApproval && !pendingChoice;
   const changedCount = Object.keys(changedFiles).length;
   const isSignedIn = Boolean(googleAuthStatus?.signed_in);
 
@@ -4207,7 +4986,11 @@ export function App() {
                   ? 'Skills, Connectors & Free APIs'
                   : view === 'schedules'
                     ? 'Schedules'
-                    : 'Settings'
+                    : view === 'analytics'
+                      ? 'Analytics'
+                      : view === 'compare'
+                        ? 'A/B Compare Arena'
+                        : 'Settings'
         }
       />
       <div className="studio-shell">
@@ -4262,7 +5045,7 @@ export function App() {
                   style={{ flex: 1, minWidth: 0 }}
                   title={`${b.name} (${b.role})`}
                   onClick={() => {
-                    setSelectedBotId(b.id);
+                    handleSelectBot(b.id);
                     setView('chat');
                   }}
                 >
@@ -4301,6 +5084,15 @@ export function App() {
         <button type="button" className={`nav-btn ${view === 'schedules' ? 'active' : ''}`} onClick={() => setView('schedules')}>
           <CalendarClock size={16} />
           {sidebarOpen && <span>Schedules</span>}
+        </button>
+        <button
+          type="button"
+          className={`nav-btn ${view === 'analytics' ? 'active' : ''}`}
+          data-testid="nav-analytics-btn"
+          onClick={() => setView('analytics')}
+        >
+          <BarChart3 size={16} />
+          {sidebarOpen && <span>Analytics</span>}
         </button>
 
         {sidebarOpen && conversations.length > 0 && (
@@ -4351,13 +5143,15 @@ export function App() {
                         ? 'Needs Approval'
                         : bgBadge === 'waiting_handover'
                           ? 'Handover'
-                          : bgBadge === 'queued'
-                            ? 'Queued'
-                            : bgBadge === 'running'
-                              ? 'Running'
-                              : bgBadge === 'completed'
-                                ? 'Done'
-                                : 'Failed'}
+                          : bgBadge === 'waiting_choice'
+                            ? 'Choice Needed'
+                            : bgBadge === 'queued'
+                              ? 'Queued'
+                              : bgBadge === 'running'
+                                ? 'Running'
+                                : bgBadge === 'completed'
+                                  ? 'Done'
+                                  : 'Failed'}
                     </span>
                   )}
                 </button>
@@ -4465,6 +5259,7 @@ export function App() {
               onClick={async () => {
                 const next = !codePanelOpen;
                 setCodePanelOpen(next);
+                if (next) setRightToolsOpen(false);
                 if (next && client && workspaceRoot) {
                   await refreshWorkspaceTree(client, workspaceRoot);
                 }
@@ -4494,42 +5289,6 @@ export function App() {
               <span>Browser</span>
               {pendingHandover && <span className="bot-dot" />}
             </button>
-
-            <button
-              type="button"
-              className={`pill-btn ${filmstripOpen ? 'primary' : ''}`}
-              data-testid="toggle-filmstrip-btn"
-              aria-pressed={filmstripOpen}
-              title="Toggle live Action Filmstrip Replay"
-              onClick={() => {
-                setView('chat');
-                setFilmstripOpen((prev) => !prev);
-              }}
-            >
-              <Film size={14} />
-              <span>Filmstrip</span>
-              {mergedFilmstripCount > 0 && (
-                <span className="badge" style={{ marginLeft: 2 }}>
-                  {mergedFilmstripCount}
-                </span>
-              )}
-            </button>
-
-            <button
-              type="button"
-              className="pill-btn"
-              data-testid="command-palette-trigger-btn"
-              title="Open Command Palette (Ctrl+P)"
-              onClick={() => {
-                setCommandPaletteQuery('');
-                setCommandPaletteIdx(0);
-                setCommandPaletteOpen(true);
-              }}
-            >
-              <Search size={13} />
-              <span>Commands</span>
-              <kbd className="kbd-hint">Ctrl+P</kbd>
-            </button>
           </div>
 
           <div className="topbar-group">
@@ -4543,18 +5302,6 @@ export function App() {
             >
               {privacyBlur ? <ShieldOff size={14} /> : <Shield size={14} />}
               <span>{privacyBlur ? 'Privacy On' : 'Privacy'}</span>
-            </button>
-
-            <button
-              type="button"
-              className={`pill-btn ${computerMode || botComputerState?.active ? 'primary' : ''}`}
-              data-testid="topbar-computer-btn"
-              onClick={() => void handleToggleBotComputer()}
-              title="Enable real-desktop Computer Use (Blue glow & real OS cursor)"
-            >
-              <Monitor size={14} />
-              <span>Bot Computer</span>
-              {botComputerState?.active && <span className="bot-dot" />}
             </button>
 
             <button
@@ -4584,14 +5331,20 @@ export function App() {
 
             <button
               type="button"
-              className="pill-btn"
-              data-testid="context-trim-btn"
-              disabled={trimBusy || messages.length === 0}
-              onClick={() => void handleContextTrim()}
-              title="Compress older turns cleanly to free context"
+              className={`pill-btn ${rightToolsOpen ? 'primary' : ''}`}
+              data-testid="right-tools-toggle-btn"
+              aria-expanded={rightToolsOpen}
+              aria-label={rightToolsOpen ? 'Hide Tools Sidebar' : 'Open Tools Sidebar'}
+              title="Toggle Tools Sidebar (Commands, Filmstrip, Checkpoints, Bot Computer, Region Snip)"
+              onClick={() => setRightToolsOpen((v) => !v)}
             >
-              <Scissors size={13} />
-              <span>{trimBusy ? 'Trimming...' : 'Trim'}</span>
+              {rightToolsOpen ? <PanelRightClose size={14} /> : <PanelRightOpen size={14} />}
+              <span>Tools</span>
+              {(filmstripOpen ||
+                checkpointsOpen ||
+                computerMode ||
+                botComputerState?.active ||
+                Boolean(isolateWorktreeByConv[activeConvId])) && <span className="bot-dot" />}
             </button>
           </div>
         </header>
@@ -4637,9 +5390,11 @@ export function App() {
                 ? 'Approval Needed'
                 : notif.status === 'waiting_handover'
                   ? 'Handover Needed'
-                  : notif.status === 'completed'
-                    ? 'Completed'
-                    : 'Failed'}
+                  : notif.status === 'waiting_choice'
+                    ? 'Choice Needed'
+                    : notif.status === 'completed'
+                      ? 'Completed'
+                      : 'Failed'}
             </span>
             <span style={{ fontWeight: 600 }}>{notif.title}</span>
             {notif.preview && <span style={{ color: 'var(--text-muted)', fontSize: 12 }}>{notif.preview}</span>}
@@ -4684,6 +5439,109 @@ export function App() {
             >
               <X size={12} />
             </button>
+          </div>
+        )}
+
+        {worktreeNotice && (
+          <div className="bg-run-toast completed" data-testid="worktree-notice-banner">
+            <GitBranch size={14} />
+            <span>{worktreeNotice}</span>
+            <button
+              type="button"
+              className="pill-btn"
+              style={{ marginLeft: 'auto' }}
+              aria-label="Close worktree notice"
+              onClick={() => setWorktreeNotice('')}
+            >
+              <X size={12} />
+            </button>
+          </div>
+        )}
+
+        {(() => {
+          const activeWt =
+            worktrees.find((w) => w.conversation_id === activeConvId) ||
+            (worktrees.length > 0 && isolateWorktreeByConv[activeConvId] ? worktrees[0] : null);
+          if (!activeWt || !workspaceRoot) return null;
+          return (
+            <div className="worktree-active-bar" data-testid="worktree-active-badge">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
+                <GitBranch size={14} color="var(--accent-blue)" />
+                <strong style={{ fontSize: 12 }}>Worktree: {activeWt.branch}</strong>
+                <span style={{ fontSize: 11, color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}>
+                  {activeWt.worktree_path}
+                </span>
+              </div>
+              <div style={{ display: 'flex', gap: 6, marginLeft: 'auto' }}>
+                <button
+                  type="button"
+                  className="pill-btn primary"
+                  style={{ minHeight: 24, fontSize: 11.5 }}
+                  data-testid="worktree-merge-btn"
+                  disabled={worktreeBusy !== null}
+                  onClick={() => void handleMergeWorktree(activeWt)}
+                >
+                  <GitMerge size={12} /> Merge
+                </button>
+                <button
+                  type="button"
+                  className="pill-btn"
+                  style={{ minHeight: 24, fontSize: 11.5 }}
+                  data-testid="worktree-discard-btn"
+                  disabled={worktreeBusy !== null}
+                  onClick={() => void handleDiscardWorktree(activeWt)}
+                >
+                  <Trash2 size={12} /> Discard
+                </button>
+              </div>
+            </div>
+          );
+        })()}
+
+        {client && checkpointsOpen && (
+          <CheckpointsDrawer
+            open={checkpointsOpen}
+            client={client}
+            workspaceRoot={workspaceRoot}
+            onClose={() => setCheckpointsOpen(false)}
+            onRestored={() => {
+              setCodeRefreshNonce((n) => n + 1);
+              if (workspaceRoot) void refreshWorkspaceTree(client, workspaceRoot);
+            }}
+          />
+        )}
+
+        {externalEdits.length > 0 && (
+          <div className="external-edits-banner" data-testid="external-edits-banner" role="status">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
+              <span className="badge blue">External Edits ({externalEdits.length})</span>
+              <span style={{ fontSize: 12 }}>
+                Modified on disk:{' '}
+                <code style={{ fontFamily: 'var(--font-mono)' }}>
+                  {externalEdits.map((e) => e.path).join(', ')}
+                </code>
+              </span>
+            </div>
+            <div style={{ display: 'flex', gap: 6, marginLeft: 'auto', flexShrink: 0 }}>
+              <button
+                type="button"
+                className="pill-btn primary"
+                style={{ minHeight: 25, fontSize: 11.5 }}
+                data-testid="external-edit-include-btn"
+                onClick={() => void handleIncludeExternalEdits()}
+              >
+                Include in Context
+              </button>
+              <button
+                type="button"
+                className="pill-btn"
+                style={{ minHeight: 25, fontSize: 11.5 }}
+                data-testid="external-edit-dismiss-btn"
+                onClick={() => void handleDismissExternalEdits()}
+              >
+                Dismiss
+              </button>
+            </div>
           </div>
         )}
 
@@ -4771,6 +5629,9 @@ export function App() {
                       onSendPrompt={(promptStr) => {
                         setCurrentDraft(promptStr);
                         composerInputRef.current?.focus();
+                      }}
+                      onDispatchPrompt={(promptStr) => {
+                        void handleSend(undefined, promptStr);
                       }}
                       defaultUrl={previewDefaultUrl || undefined}
                       compact
@@ -4869,10 +5730,37 @@ export function App() {
                                   </>
                                 )}
                               </div>
-                            ) : (
+                            ) : (() => {
+                              const msgTelemetry = runTelemetryByMsgId[m.id];
+                              const showThinkingDrawer = Boolean(
+                                m.streaming ||
+                                  m.reasoning_summary?.trim() ||
+                                  msgTelemetry ||
+                                  m.tokens_per_sec ||
+                                  m.ttft_ms ||
+                                  m.total_ms ||
+                                  m.usage,
+                              );
+                              return (
                               <div key={m.id} className="msg-assistant">
-                                {m.reasoning_summary && (
-                                  <ThinkingDrawer reasoning={m.reasoning_summary} isStreaming={Boolean(m.streaming)} />
+                                {showThinkingDrawer && (
+                                  <ThinkingDrawer
+                                    reasoning={m.reasoning_summary}
+                                    isStreaming={Boolean(m.streaming)}
+                                    activeStepText={m.streaming ? runStatusText : ''}
+                                    modelId={msgTelemetry?.modelId ?? m.model_id ?? null}
+                                    reasoningEffort={msgTelemetry?.reasoningEffort ?? m.reasoning_effort ?? null}
+                                    adaptiveMode={Boolean(msgTelemetry?.adaptiveMode ?? m.adaptive_mode)}
+                                    tokensPerSec={msgTelemetry?.tokensPerSec ?? m.tokens_per_sec ?? null}
+                                    ttftMs={msgTelemetry?.ttftMs ?? m.ttft_ms ?? null}
+                                    thinkingMs={msgTelemetry?.thinkingMs ?? m.thinking_ms ?? null}
+                                    llmMs={msgTelemetry?.llmMs ?? m.llm_ms ?? null}
+                                    toolMs={msgTelemetry?.toolMs ?? m.tool_ms ?? null}
+                                    totalMs={msgTelemetry?.totalMs ?? m.total_ms ?? null}
+                                    usage={msgTelemetry?.usage ?? m.usage ?? null}
+                                    steps={msgTelemetry?.steps || []}
+                                    startedAtMs={msgTelemetry?.startedAtMs ?? null}
+                                  />
                                 )}
                                 {m.content && (
                                   <div
@@ -5044,7 +5932,8 @@ export function App() {
                                   </div>
                                 )}
                               </div>
-                            ),
+                              );
+                            })(),
                           )}
 
                           <LivePlanAndSubagents
@@ -5059,6 +5948,13 @@ export function App() {
 
                           {pendingApproval && (
                             <ApprovalCard approval={pendingApproval} onDecide={handleApprovalDecision} />
+                          )}
+                          {pendingChoice && (
+                            <UserChoiceCard
+                              choice={pendingChoice}
+                              busy={choiceBusy}
+                              onSubmit={(p) => void handleUserChoiceSubmit(p)}
+                            />
                           )}
 
                           <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, maxWidth: '100%' }}>
@@ -5347,64 +6243,6 @@ export function App() {
                             <Paperclip size={13} /> Attach
                           </button>
 
-                          <div ref={windowSnapRef} style={{ position: 'relative' }}>
-                            <button
-                              type="button"
-                              className={`pill-btn ${windowSnapOpen ? 'primary' : ''}`}
-                              style={{ minHeight: 29, fontSize: 12 }}
-                              aria-label="Snap open desktop window"
-                              data-testid="snap-window-btn"
-                              onClick={() => void handleOpenWindowSnap()}
-                            >
-                              <Camera size={13} /> Snap Window
-                            </button>
-
-                            {windowSnapOpen && (
-                              <div className="window-snap-popover" data-testid="window-snap-picker">
-                                <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-muted)', padding: '2px 6px' }}>
-                                  Capture Open Desktop Window
-                                </div>
-                                <button
-                                  type="button"
-                                  className="nav-btn"
-                                  style={{ minHeight: 30, padding: '4px 8px', fontSize: 12.5 }}
-                                  data-testid="snap-full-screen-btn"
-                                  onClick={() => void handleCaptureWindowSnap()}
-                                >
-                                  <Monitor size={13} />
-                                  <span>Full Desktop Screen</span>
-                                </button>
-                                {windowSnapLoading ? (
-                                  <div style={{ fontSize: 12, padding: '6px 8px', color: 'var(--text-muted)' }}>
-                                    Scanning open windows...
-                                  </div>
-                                ) : desktopWindows.length === 0 ? (
-                                  <div style={{ fontSize: 12, padding: '6px 8px', color: 'var(--text-muted)' }}>
-                                    No open desktop windows reported
-                                  </div>
-                                ) : (
-                                  desktopWindows.map((winItem) => (
-                                    <button
-                                      key={winItem.hwnd}
-                                      type="button"
-                                      className="nav-btn"
-                                      style={{ minHeight: 30, padding: '4px 8px', fontSize: 12.5 }}
-                                      data-testid={`snap-win-${winItem.hwnd}`}
-                                      onClick={() => void handleCaptureWindowSnap(winItem)}
-                                    >
-                                      <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                        {winItem.title || winItem.process_name}
-                                      </span>
-                                      <span className="badge" style={{ fontSize: 10 }}>
-                                        {winItem.process_name}
-                                      </span>
-                                    </button>
-                                  ))
-                                )}
-                              </div>
-                            )}
-                          </div>
-
                           <StudioSelect
                             compact
                             placement="up"
@@ -5526,6 +6364,7 @@ export function App() {
                               { value: 'low', label: 'Low (Fast)' },
                               { value: 'medium', label: 'Medium' },
                               { value: 'high', label: 'High' },
+                              { value: 'adaptive', label: 'Adaptive' },
                             ]}
                           />
                         </div>
@@ -5602,7 +6441,7 @@ export function App() {
               syncConvMeta(client, activeConvId, { provider_id: pid, model_id: mid });
               setView('chat');
             }}
-            onReload={() => loadInitialData(client)}
+            onReload={() => loadInitialData(client, true)}
           />
         )}
 
@@ -5614,10 +6453,33 @@ export function App() {
             avatarMap={avatarMap}
             onAvatarChange={handleAvatarChange}
             onSelectForChat={(botId) => {
-              setSelectedBotId(botId);
+              handleSelectBot(botId);
               setView('chat');
             }}
-            onReload={() => loadInitialData(client)}
+            onReload={() => loadInitialData(client, true)}
+          />
+        )}
+
+        {view === 'analytics' && client && (
+          <AnalyticsView client={client} workspaceRoot={workspaceRoot} />
+        )}
+
+        {view === 'compare' && client && (
+          <CompareArenaView
+            prompt={comparePrompt}
+            arena={compareArena}
+            loading={compareLoading}
+            error={compareError}
+            models={models}
+            candidateA={compareCandidateA}
+            candidateB={compareCandidateB}
+            applyingWinner={compareApplyingWinner}
+            appliedNotice={compareAppliedNotice}
+            onChangeCandidateA={setCompareCandidateA}
+            onChangeCandidateB={setCompareCandidateB}
+            onRerunCompare={(p) => void runCompareArena(p)}
+            onApplyWinner={(arenaId, winner) => void handleApplyCompareWinner(arenaId, winner)}
+            onBackToChat={() => setView('chat')}
           />
         )}
 
@@ -5708,24 +6570,28 @@ export function App() {
                     const isNarrow =
                       typeof window !== 'undefined' && window.matchMedia('(max-width: 680px)').matches;
                     const delta = e.key === 'ArrowUp' ? 24 : -24;
-                    const nextH = clampSplitDimension(
-                      codePanelHeight + delta,
-                      rect.height,
-                      isNarrow ? 160 : 180,
-                      isNarrow ? 160 : 220,
-                    );
-                    setCodePanelHeight(nextH);
-                    try {
-                      localStorage.setItem('gemini_bots_code_panel_height', String(nextH));
-                    } catch {}
+                    setCodePanelHeight((prev) => {
+                      const nextH = clampSplitDimension(
+                        prev + delta,
+                        rect.height,
+                        isNarrow ? 160 : 180,
+                        isNarrow ? 160 : 220,
+                      );
+                      try {
+                        localStorage.setItem('gemini_bots_code_panel_height', String(nextH));
+                      } catch {}
+                      return nextH;
+                    });
                   } else if (!isStacked && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
                     e.preventDefault();
                     const delta = e.key === 'ArrowLeft' ? 24 : -24;
-                    const nextW = clampSplitDimension(codePanelWidth + delta, rect.width, 320, 340);
-                    setCodePanelWidth(nextW);
-                    try {
-                      localStorage.setItem('gemini_bots_code_panel_width', String(nextW));
-                    } catch {}
+                    setCodePanelWidth((prev) => {
+                      const nextW = clampSplitDimension(prev + delta, rect.width, 320, 340);
+                      try {
+                        localStorage.setItem('gemini_bots_code_panel_width', String(nextW));
+                      } catch {}
+                      return nextW;
+                    });
                   }
                 }}
               />
@@ -5769,6 +6635,10 @@ export function App() {
                   if (workspaceRoot) await refreshWorkspaceTree(client, workspaceRoot);
                 }}
                 onRulesMutated={() => setRulesRefreshNonce((n) => n + 1)}
+                onConflictsResolved={() => {
+                  setCodeRefreshNonce((n) => n + 1);
+                  if (workspaceRoot) void refreshWorkspaceTree(client, workspaceRoot);
+                }}
                 onPreviewUrlChange={setPreviewDefaultUrl}
                 onSendSnippetToChat={(snippetPrompt) => {
                   setCurrentDraft(snippetPrompt);
@@ -5783,12 +6653,283 @@ export function App() {
         </div>
       </main>
 
+      {rightToolsOpen && (
+        <aside className="right-tools-sidebar" data-testid="right-tools-sidebar" aria-label="Workspace & Desktop Tools">
+          <div className="right-tools-header">
+            <span>Tools</span>
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="Close Tools Sidebar"
+              onClick={() => setRightToolsOpen(false)}
+            >
+              <X size={14} />
+            </button>
+          </div>
+
+          <div className="right-tools-section-label">Workspace Tools</div>
+          <button
+            type="button"
+            className="nav-btn"
+            data-testid="command-palette-trigger-btn"
+            title="Open Command Palette (Ctrl+P)"
+            onClick={() => {
+              setCommandPaletteQuery('');
+              setCommandPaletteIdx(0);
+              setCommandPaletteOpen(true);
+              setRightToolsOpen(false);
+            }}
+          >
+            <Search size={14} />
+            <span style={{ flex: 1 }}>Commands</span>
+            <kbd className="kbd-hint">Ctrl+P</kbd>
+          </button>
+
+          <button
+            type="button"
+            className={`nav-btn ${filmstripOpen ? 'active' : ''}`}
+            data-testid="toggle-filmstrip-btn"
+            aria-pressed={filmstripOpen}
+            title="Toggle live Action Filmstrip Replay"
+            onClick={() => {
+              setView('chat');
+              setFilmstripOpen((prev) => {
+                if (!prev) setRightToolsOpen(false);
+                return !prev;
+              });
+            }}
+          >
+            <Film size={14} />
+            <span style={{ flex: 1 }}>Filmstrip</span>
+            {mergedFilmstripCount > 0 && <span className="badge">{mergedFilmstripCount}</span>}
+          </button>
+
+          <button
+            type="button"
+            className={`nav-btn ${checkpointsOpen ? 'active' : ''}`}
+            data-testid="checkpoints-drawer-toggle-btn"
+            aria-pressed={checkpointsOpen}
+            onClick={() =>
+              setCheckpointsOpen((v) => {
+                if (!v) setRightToolsOpen(false);
+                return !v;
+              })
+            }
+            title="Manage named workspace checkpoints"
+          >
+            <History size={14} />
+            <span>Checkpoints</span>
+          </button>
+
+          <button
+            type="button"
+            className={`nav-btn ${view === 'compare' ? 'active' : ''}`}
+            data-testid="right-tools-compare-btn"
+            onClick={() => {
+              setView('compare');
+              setRightToolsOpen(false);
+            }}
+            title="Open A/B Model Compare Arena"
+          >
+            <Scale size={14} />
+            <span>Compare Arena</span>
+          </button>
+
+          {workspaceRoot && (
+            <button
+              type="button"
+              className={`nav-btn ${isolateWorktreeByConv[activeConvId] ? 'active' : ''}`}
+              data-testid="worktree-isolate-toggle-btn"
+              aria-pressed={Boolean(isolateWorktreeByConv[activeConvId])}
+              onClick={() =>
+                setIsolateWorktreeByConv((prev) => ({
+                  ...prev,
+                  [activeConvId]: !prev[activeConvId],
+                }))
+              }
+              title="Isolate this conversation's edits in a separate git worktree branch"
+            >
+              <FolderGit2 size={14} />
+              <span>Isolate Worktree</span>
+            </button>
+          )}
+
+          {view === 'chat' && messages.length > 0 && (
+            <button
+              type="button"
+              className="nav-btn"
+              data-testid="save-workflow-skill-btn"
+              onClick={() => {
+                setSaveSkillModalOpen(true);
+                setRightToolsOpen(false);
+              }}
+              title="Save this workflow as a reusable SKILL.md"
+            >
+              <BookmarkPlus size={14} />
+              <span>Save Workflow as Skill</span>
+            </button>
+          )}
+
+          <div className="right-tools-section-label">Desktop &amp; Capture</div>
+          <button
+            type="button"
+            className={`nav-btn ${computerMode || botComputerState?.active ? 'active' : ''}`}
+            data-testid="topbar-computer-btn"
+            onClick={() => void handleToggleBotComputer()}
+            title="Enable real-desktop Computer Use (Blue glow & real OS cursor)"
+          >
+            <Monitor size={14} />
+            <span style={{ flex: 1 }}>Bot Computer</span>
+            {botComputerState?.active && <span className="bot-dot" />}
+          </button>
+
+          <button
+            type="button"
+            className={`nav-btn ${regionSnipOpen ? 'active' : ''}`}
+            data-testid="region-snip-btn"
+            onClick={() => {
+              setRegionSnipOpen(true);
+              setRightToolsOpen(false);
+            }}
+            title="Snip screen region and attach to prompt"
+          >
+            <Crop size={14} />
+            <span>Region Snip</span>
+          </button>
+        </aside>
+      )}
+
+      {windowSnapOpen && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-label="Capture Open Desktop Window"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setWindowSnapOpen(false);
+          }}
+        >
+          <div className="modal-dialog" ref={windowSnapRef} data-testid="window-snap-picker" style={{ width: 'min(420px, 100%)' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+              <strong style={{ fontSize: 13 }}>Capture Open Desktop Window</strong>
+              <button type="button" className="icon-btn" onClick={() => setWindowSnapOpen(false)} aria-label="Close">
+                <X size={14} />
+              </button>
+            </div>
+            <div style={{ display: 'grid', gap: 6, maxHeight: 320, overflowY: 'auto' }}>
+              <button
+                type="button"
+                className="nav-btn"
+                style={{ minHeight: 32, padding: '4px 8px', fontSize: 12.5 }}
+                data-testid="snap-full-screen-btn"
+                onClick={() => void handleCaptureWindowSnap()}
+              >
+                <Monitor size={13} />
+                <span>Full Desktop Screen</span>
+              </button>
+              {windowSnapLoading ? (
+                <div style={{ fontSize: 12, padding: '6px 8px', color: 'var(--text-muted)' }}>
+                  Scanning open windows...
+                </div>
+              ) : desktopWindows.length === 0 ? (
+                <div style={{ fontSize: 12, padding: '6px 8px', color: 'var(--text-muted)' }}>
+                  No open desktop windows reported
+                </div>
+              ) : (
+                desktopWindows.map((winItem) => (
+                  <button
+                    key={winItem.hwnd}
+                    type="button"
+                    className="nav-btn"
+                    style={{ minHeight: 32, padding: '4px 8px', fontSize: 12.5 }}
+                    data-testid={`snap-win-${winItem.hwnd}`}
+                    onClick={() => void handleCaptureWindowSnap(winItem)}
+                  >
+                    <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {winItem.title || winItem.process_name}
+                    </span>
+                    <span className="badge" style={{ fontSize: 10 }}>
+                      {winItem.process_name}
+                    </span>
+                  </button>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {showProjectModal && client && (
         <ProjectFolderModal
           currentRoot={workspaceRoot}
           recentWorkspaces={recentWorkspaces}
           onSelectPath={applyWorkspacePath}
           onClose={() => setShowProjectModal(false)}
+        />
+      )}
+
+      {saveSkillModalOpen && (
+        <SaveSkillModal
+          open={saveSkillModalOpen}
+          workspaceRoot={workspaceRoot}
+          conversationId={activeConvId}
+          runId={lastRunId || activeRunId || null}
+          defaultDescription={
+            messages.find((m) => m.role === 'user')?.content.slice(0, 120) ||
+            'Reusable Studio workflow skill'
+          }
+          defaultInstructions={(() => {
+            const toolNames = Array.from(
+              new Set(
+                runEvents
+                  .map((ev) =>
+                    String(
+                      (ev.payload as any)?.tool ||
+                        (ev.payload as any)?.tool_name ||
+                        (ev.payload as any)?.name ||
+                        '',
+                    ).trim(),
+                  )
+                  .filter(Boolean),
+              ),
+            );
+            const turns = messages
+              .slice(-8)
+              .map((m) => `### ${m.role === 'user' ? 'Goal' : 'Steps'}\n${m.content}`)
+              .join('\n\n');
+            return [
+              toolNames.length > 0 ? `Detected tools: ${toolNames.join(', ')}` : '',
+              turns || 'Follow the captured workspace steps cleanly and verify outputs.',
+            ]
+              .filter(Boolean)
+              .join('\n\n');
+          })()}
+          onClose={() => setSaveSkillModalOpen(false)}
+          onSave={handleSaveWorkflowAsSkill}
+        />
+      )}
+
+      {client && (
+        <RegionSnipOverlay
+          open={regionSnipOpen}
+          client={client}
+          onClose={() => setRegionSnipOpen(false)}
+          onCaptured={({ name, data_url }) => {
+            setCurrentAttachments(
+              (prev) => [
+                ...prev,
+                {
+                  name,
+                  size: Math.max(1024, Math.round((data_url.length || 1024) * 0.75)),
+                  kind: 'image',
+                  mime_type: 'image/png',
+                  content: data_url,
+                },
+              ],
+              activeConvIdRef.current,
+            );
+            setRunStatusText('Attached screen region snip');
+            composerInputRef.current?.focus();
+          }}
         />
       )}
 

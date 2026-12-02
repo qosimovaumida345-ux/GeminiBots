@@ -47,6 +47,7 @@ export interface BrowserDockBarProps {
   onHandoverResumed?: (resumedRunIds: string[]) => void;
   onElementPicked?: (element: PickedElementInfo, promptSnippet: string) => void;
   onSendPrompt?: (prompt: string) => void;
+  onDispatchPrompt?: (prompt: string) => void;
   defaultUrl?: string | null;
   compact?: boolean;
 }
@@ -84,6 +85,7 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
   onHandoverResumed,
   onElementPicked,
   onSendPrompt,
+  onDispatchPrompt,
   defaultUrl = '',
   compact = false,
 }) => {
@@ -437,6 +439,25 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
       .join('\n');
   };
 
+  const formatBrowserErrorsPrompt = (): string => {
+    const pageUrl = inspect?.url || urlInput || 'current browser page';
+    const ceText = consoleErrors
+      .slice(0, 8)
+      .map((c) => `- [${c.level || 'error'}] ${c.text}`)
+      .join('\n');
+    const nfText = networkFailures
+      .slice(0, 8)
+      .map((n) => `- ${n.method} ${n.url} (${n.status ?? n.reason ?? 'failed'})`)
+      .join('\n');
+    return [
+      `@browser Fix these live browser runtime errors on ${pageUrl}:`,
+      ceText ? `Console Errors:\n${ceText}` : '',
+      nfText ? `Network Failures:\n${nfText}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+  };
+
   return (
     <div
       data-testid="browser-dock-bar"
@@ -458,7 +479,7 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
           flexWrap: 'wrap',
         }}
       >
-        {/* Profile Switcher (no native <select>) */}
+        {/* Profile Switcher (no native select controls) */}
         <div
           className="tab-bar"
           role="tablist"
@@ -654,6 +675,18 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
             {totalErrors}
           </span>
         </button>
+
+        {!inspectOpen && totalErrors > 0 && onSendPrompt && (
+          <button
+            type="button"
+            className="pill-btn primary"
+            style={{ minHeight: 28, padding: '0 9px', fontSize: 11.5 }}
+            data-testid="browser-inspect-fix-btn"
+            onClick={() => onSendPrompt(formatBrowserErrorsPrompt())}
+          >
+            <Send size={12} /> Fix Error with Bot
+          </button>
+        )}
 
         <button
           type="button"
@@ -990,27 +1023,19 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
               >
                 Clear
               </button>
-              {totalErrors > 0 && onSendPrompt && (
+              {totalErrors > 0 && (onDispatchPrompt || onSendPrompt) && (
                 <button
                   type="button"
                   className="pill-btn primary"
                   style={{ minHeight: 24, fontSize: 11 }}
                   data-testid="browser-inspect-fix-btn"
                   onClick={() => {
-                    const ceText = consoleErrors
-                      .slice(0, 8)
-                      .map((c) => `- [${c.level}] ${c.text}`)
-                      .join('\n');
-                    const nfText = networkFailures
-                      .slice(0, 8)
-                      .map((n) => `- ${n.method} ${n.url} (${n.status ?? n.reason})`)
-                      .join('\n');
-                    onSendPrompt(
-                      `Fix these live browser runtime errors on ${inspect?.url || urlInput}:\n${ceText}\n${nfText}`.trim(),
-                    );
+                    const prompt = formatBrowserErrorsPrompt();
+                    if (onDispatchPrompt) onDispatchPrompt(prompt);
+                    else onSendPrompt?.(prompt);
                   }}
                 >
-                  <Send size={11} /> Fix Errors with Bot
+                  <Send size={11} /> Fix Error with Bot
                 </button>
               )}
             </div>

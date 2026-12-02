@@ -400,7 +400,48 @@ pub fn is_readonly_sql(sql: &str) -> bool {
         return true;
     }
     if first_word == "PRAGMA" {
-        return !upper.contains('=') && !upper.contains("WRITABLE_SCHEMA");
+        if upper.contains('=') {
+            return false;
+        }
+        let rest = upper["PRAGMA".len()..].trim();
+        let head = rest
+            .split(|c: char| c == '(' || c.is_whitespace())
+            .next()
+            .unwrap_or("");
+        let pragma_name = head.rsplit('.').next().unwrap_or("");
+        if matches!(
+            pragma_name,
+            "TABLE_INFO"
+                | "TABLE_XINFO"
+                | "TABLE_LIST"
+                | "INDEX_LIST"
+                | "INDEX_INFO"
+                | "INDEX_XINFO"
+                | "FOREIGN_KEY_LIST"
+                | "INTEGRITY_CHECK"
+                | "QUICK_CHECK"
+                | "FOREIGN_KEY_CHECK"
+        ) {
+            return true;
+        }
+        let has_args_or_parens = rest.len() > head.len();
+        return !has_args_or_parens
+            && matches!(
+                pragma_name,
+                "DATABASE_LIST"
+                    | "COMPILE_OPTIONS"
+                    | "COLLATION_LIST"
+                    | "FUNCTION_LIST"
+                    | "MODULE_LIST"
+                    | "PRAGMA_LIST"
+                    | "ENCODING"
+                    | "PAGE_SIZE"
+                    | "PAGE_COUNT"
+                    | "FREELIST_COUNT"
+                    | "SCHEMA_VERSION"
+                    | "USER_VERSION"
+                    | "DATA_VERSION"
+            );
     }
     if first_word == "WITH" {
         for forbidden in ["INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "TRUNCATE", "REPLACE", "MERGE", "CALL", "DO"] {
@@ -865,6 +906,21 @@ mod tests {
         assert!(!is_readonly_sql("SELECT 1; DROP TABLE users;"));
         assert!(!is_readonly_sql("DELETE FROM users WHERE id = 1"));
         assert!(!is_readonly_sql("PRAGMA writable_schema = ON"));
+        assert!(!is_readonly_sql("PRAGMA wal_checkpoint(TRUNCATE)"));
+        assert!(!is_readonly_sql("PRAGMA optimize"));
+        assert!(!is_readonly_sql("PRAGMA shrink_memory"));
+        assert!(!is_readonly_sql("PRAGMA user_version = 99"));
+        assert!(!is_readonly_sql("PRAGMA user_version(99)"));
+        assert!(!is_readonly_sql("PRAGMA user_version (99)"));
+        assert!(!is_readonly_sql("PRAGMA schema_version(99)"));
+        assert!(!is_readonly_sql("PRAGMA page_size(8192)"));
+        assert!(!is_readonly_sql("PRAGMA main.user_version(99)"));
+        assert!(is_readonly_sql("PRAGMA user_version"));
+        assert!(is_readonly_sql("PRAGMA table_info(users)"));
+        assert!(is_readonly_sql("PRAGMA table_info(items)"));
+        assert!(is_readonly_sql("PRAGMA main.table_info(items)"));
+        assert!(is_readonly_sql("PRAGMA main.table_info('users')"));
+        assert!(is_readonly_sql("PRAGMA database_list"));
         assert!(!mask_db_url("host=localhost dbname=prod password=MySecret99").contains("MySecret99"));
 
         let blocked = execute_sql_query(

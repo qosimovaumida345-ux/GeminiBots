@@ -7,6 +7,7 @@ import {
   GitBranch,
   Globe,
   KeyRound,
+  Link2,
   Pause,
   Play,
   Plus,
@@ -16,6 +17,7 @@ import {
   Send,
   ShieldCheck,
   Trash2,
+  X,
 } from 'lucide-react';
 import {
   ConnectorPreset,
@@ -31,6 +33,7 @@ import {
   restartDesktopApp,
 } from '../lib/runtime';
 import { StudioSelect } from './StudioSelect';
+import { ConnectorLogo } from './ConnectorLogo';
 
 export const FREE_API_TESTER_METHODS = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH'] as const;
 export type FreeApiTesterMethod = (typeof FREE_API_TESTER_METHODS)[number];
@@ -137,6 +140,7 @@ export const ExtensionsView: React.FC<{
   const [mcpTransport, setMcpTransport] = useState('stdio');
   const [mcpCmdUrl, setMcpCmdUrl] = useState('');
   const [mcpArgs, setMcpArgs] = useState('');
+  const [mcpSecretId, setMcpSecretId] = useState('');
 
   const [apiQuery, setApiQuery] = useState('');
   const [apiCategory, setApiCategory] = useState('All');
@@ -351,6 +355,7 @@ export const ExtensionsView: React.FC<{
   const addMcpServer = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!mcpName.trim() || !mcpCmdUrl.trim()) return;
+    const boundSecret = mcpSecretId.trim();
     const res = await client.req<{
       ok: boolean;
       connected?: boolean;
@@ -366,6 +371,7 @@ export const ExtensionsView: React.FC<{
           .split(/\s+/)
           .map((x) => x.trim())
           .filter(Boolean),
+        ...(boundSecret ? { secret_id: boundSecret, auto_link_connector: true } : {}),
       }),
     });
     const statusLabel = res.last_status || (res.connected ? `Connected (${res.tools_count ?? 0} tools)` : 'Saved');
@@ -373,6 +379,7 @@ export const ExtensionsView: React.FC<{
     setMcpName('');
     setMcpCmdUrl('');
     setMcpArgs('');
+    setMcpSecretId('');
     setShowAddMcp(false);
     await loadAll();
   };
@@ -415,18 +422,48 @@ export const ExtensionsView: React.FC<{
     }
   };
 
-  const installPresetConnector = async (preset: ConnectorPreset) => {
-    await client.req('/api/mcp/servers', {
-      method: 'POST',
-      body: JSON.stringify({
-        name: preset.name,
-        transport: preset.transport,
-        command_or_url: preset.command_or_url,
-        args: preset.args,
-      }),
-    });
-    setNotice(`Installed connector: ${preset.name}`);
+  const installPresetConnector = async (preset: ConnectorPreset, overrideSecretId?: string) => {
+    const secretId = overrideSecretId || preset.suggested_secret_id || undefined;
+    try {
+      await client.installMcpPreset(preset.id, {
+        ...(secretId ? { secret_id: secretId, auto_link_connector: true } : {}),
+      });
+      setNotice(
+        secretId
+          ? `Installed & linked MCP connector: ${preset.name} (${secretId})`
+          : `Installed connector: ${preset.name}`,
+      );
+    } catch {
+      await client.req('/api/mcp/servers', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: preset.name,
+          transport: preset.transport,
+          command_or_url: preset.command_or_url,
+          args: preset.args,
+          ...(secretId ? { secret_id: secretId, auto_link_connector: true } : {}),
+        }),
+      });
+      setNotice(`Installed connector: ${preset.name}`);
+    }
     await loadAll();
+  };
+
+  const handleAutoLinkConnectorMcp = async (providerId: string, preset: ConnectorPreset) => {
+    setSvcBusy(providerId);
+    try {
+      const secretId = preset.suggested_secret_id || `conn_${providerId}`;
+      await client.installMcpPreset(preset.id, {
+        secret_id: secretId,
+        auto_link_connector: true,
+      });
+      setNotice(`Linked ${providerId} connector to MCP preset ${preset.name} (${secretId}).`);
+      await loadAll();
+    } catch (err: any) {
+      setNotice(`MCP link error for ${providerId}: ${err?.message || 'Failed'}`);
+    } finally {
+      setSvcBusy(null);
+    }
   };
 
   const handleToggleMcp = async (id: string, nextEnabled: boolean) => {
@@ -732,6 +769,20 @@ export const ExtensionsView: React.FC<{
                 {(() => {
                   const gh = serviceConnectors.find((c) => c.provider === 'github');
                   const connected = gh?.status === 'connected';
+                  const matchingPreset = presets.find(
+                    (p) =>
+                      p.id === gh?.linked_mcp_preset ||
+                      p.provider_id === 'github' ||
+                      p.id === 'github',
+                  );
+                  const linkedServer = matchingPreset
+                    ? mcpServers.find(
+                        (m) =>
+                          m.name?.toLowerCase() === matchingPreset.name.toLowerCase() ||
+                          m.id === matchingPreset.id ||
+                          m.secret_id === 'conn_github',
+                      )
+                    : undefined;
                   return (
                     <div
                       data-testid="service-connector-github"
@@ -744,14 +795,21 @@ export const ExtensionsView: React.FC<{
                         border: '1px solid var(--border)',
                       }}
                     >
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                          <GitBranch size={14} color="var(--accent-blue)" />
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                          <ConnectorLogo id="github" name="GitHub" size={22} />
                           <strong>GitHub</strong>
                         </div>
-                        <span className={`badge ${connected ? 'ok' : ''}`}>
-                          {connected ? gh?.account_label || 'Connected' : 'Not Connected'}
-                        </span>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                          {(gh?.linked_mcp_preset || linkedServer) && (
+                            <span className="badge blue" data-testid="connector-mcp-linked-github">
+                              <Link2 size={10} /> MCP: {gh?.linked_mcp_preset || matchingPreset?.id}
+                            </span>
+                          )}
+                          <span className={`badge ${connected ? 'ok' : ''}`}>
+                            {connected ? gh?.account_label || 'Connected' : 'Not Connected'}
+                          </span>
+                        </div>
                       </div>
 
                       {connected && gh ? (
@@ -768,6 +826,17 @@ export const ExtensionsView: React.FC<{
                             >
                               Test
                             </button>
+                            {matchingPreset && !linkedServer && (
+                              <button
+                                type="button"
+                                className="pill-btn primary"
+                                disabled={svcBusy === 'github'}
+                                data-testid="connector-install-mcp-github"
+                                onClick={() => void handleAutoLinkConnectorMcp('github', matchingPreset)}
+                              >
+                                <Link2 size={11} /> Install Matching MCP
+                              </button>
+                            )}
                             <button
                               type="button"
                               className="pill-btn"
@@ -877,6 +946,20 @@ export const ExtensionsView: React.FC<{
                 ).map((meta) => {
                   const rec = serviceConnectors.find((c) => c.provider === meta.id);
                   const connected = rec?.status === 'connected';
+                  const matchingPreset = presets.find(
+                    (p) =>
+                      p.id === rec?.linked_mcp_preset ||
+                      p.provider_id === meta.id ||
+                      p.id === meta.id,
+                  );
+                  const linkedServer = matchingPreset
+                    ? mcpServers.find(
+                        (m) =>
+                          m.name?.toLowerCase() === matchingPreset.name.toLowerCase() ||
+                          m.id === matchingPreset.id ||
+                          m.secret_id === `conn_${meta.id}`,
+                      )
+                    : undefined;
                   return (
                     <div
                       key={meta.id}
@@ -890,11 +973,21 @@ export const ExtensionsView: React.FC<{
                         border: '1px solid var(--border)',
                       }}
                     >
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-                        <strong>{meta.title}</strong>
-                        <span className={`badge ${connected ? 'ok' : ''}`}>
-                          {connected ? rec?.account_label || 'Connected' : 'Not Connected'}
-                        </span>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                          <ConnectorLogo id={meta.id} name={meta.title} size={22} />
+                          <strong>{meta.title}</strong>
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                          {(rec?.linked_mcp_preset || linkedServer) && (
+                            <span className="badge blue" data-testid={`connector-mcp-linked-${meta.id}`}>
+                              <Link2 size={10} /> MCP: {rec?.linked_mcp_preset || matchingPreset?.id}
+                            </span>
+                          )}
+                          <span className={`badge ${connected ? 'ok' : ''}`}>
+                            {connected ? rec?.account_label || 'Connected' : 'Not Connected'}
+                          </span>
+                        </div>
                       </div>
                       {connected && rec ? (
                         <div style={{ display: 'grid', gap: 6 }}>
@@ -910,6 +1003,17 @@ export const ExtensionsView: React.FC<{
                             >
                               Test
                             </button>
+                            {matchingPreset && !linkedServer && (
+                              <button
+                                type="button"
+                                className="pill-btn primary"
+                                disabled={svcBusy === meta.id}
+                                data-testid={`connector-install-mcp-${meta.id}`}
+                                onClick={() => void handleAutoLinkConnectorMcp(meta.id, matchingPreset)}
+                              >
+                                <Link2 size={11} /> Install Matching MCP
+                              </button>
+                            )}
                             <button
                               type="button"
                               className="pill-btn"
@@ -997,9 +1101,15 @@ export const ExtensionsView: React.FC<{
                     return (
                       <div key={p.id} className="preset-card">
                         <div>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+                            <ConnectorLogo id={p.id} name={p.name} url={p.command_or_url} size={20} />
                             <strong>{p.name}</strong>
                             <span className="badge">{p.transport}</span>
+                            {p.connected && p.suggested_secret_id && (
+                              <span className="badge blue" data-testid={`preset-secret-hint-${p.id}`}>
+                                <Link2 size={10} /> {p.suggested_secret_id}
+                              </span>
+                            )}
                             {installedServer && (
                               <span className="badge ok" data-testid={`preset-installed-${p.id}`}>
                                 Installed
@@ -1067,9 +1177,52 @@ export const ExtensionsView: React.FC<{
               </form>
             )}
 
-            {showAddMcp && (
-              <form className="panel-card" onSubmit={addMcpServer} style={{ display: 'grid', gap: 10 }}>
+            {showAddMcp && (() => {
+              const suggestionMap = new Map<string, { label: string; secretId: string }>();
+              for (const p of presets) {
+                if (p.connected && p.suggested_secret_id) {
+                  suggestionMap.set(p.suggested_secret_id, {
+                    label: p.provider_id || p.name,
+                    secretId: p.suggested_secret_id,
+                  });
+                }
+              }
+              for (const c of serviceConnectors) {
+                if (c.status === 'connected' && c.provider) {
+                  const sid = `conn_${c.provider}`;
+                  if (!suggestionMap.has(sid)) {
+                    suggestionMap.set(sid, { label: String(c.provider), secretId: sid });
+                  }
+                }
+              }
+              const secretSuggestions = Array.from(suggestionMap.values());
+              return (
+              <form className="panel-card" onSubmit={addMcpServer} data-testid="add-mcp-form" style={{ display: 'grid', gap: 10 }}>
                 <strong>New MCP Connector (stdio / Streamable HTTP)</strong>
+                {secretSuggestions.length > 0 && (
+                  <div style={{ display: 'grid', gap: 6 }} data-testid="mcp-secret-suggestions">
+                    <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                      Bind credential from connected services:
+                    </span>
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      {secretSuggestions.map((s) => {
+                        const isSelected = mcpSecretId === s.secretId;
+                        return (
+                          <button
+                            key={s.secretId}
+                            type="button"
+                            className={`pill-btn ${isSelected ? 'primary' : ''}`}
+                            style={{ minHeight: 26, fontSize: 11.5 }}
+                            data-testid={`mcp-secret-suggestion-${s.secretId}`}
+                            onClick={() => setMcpSecretId(isSelected ? '' : s.secretId)}
+                          >
+                            <Link2 size={11} /> Use {s.label} token ({s.secretId})
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
                 <div className="grid-2">
                   <input
                     className="studio-input"
@@ -1101,6 +1254,35 @@ export const ExtensionsView: React.FC<{
                     onChange={(e) => setMcpArgs(e.target.value)}
                   />
                 </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <input
+                    className="studio-input compact"
+                    style={{ maxWidth: 280, fontFamily: 'var(--font-mono)', fontSize: 12 }}
+                    placeholder="Bound Secret ID (optional, e.g. conn_github)"
+                    value={mcpSecretId}
+                    onChange={(e) => setMcpSecretId(e.target.value)}
+                  />
+                  {mcpSecretId.trim() && (
+                    <span className="badge blue" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                      <Link2 size={11} /> Auto-linked: {mcpSecretId.trim()}
+                      <button
+                        type="button"
+                        aria-label="Clear bound secret"
+                        onClick={() => setMcpSecretId('')}
+                        style={{
+                          border: 'none',
+                          background: 'transparent',
+                          color: 'inherit',
+                          cursor: 'pointer',
+                          padding: 0,
+                          display: 'inline-flex',
+                        }}
+                      >
+                        <X size={11} />
+                      </button>
+                    </span>
+                  )}
+                </div>
                 <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
                   <button type="button" className="pill-btn" onClick={() => setShowAddMcp(false)}>
                     Cancel
@@ -1110,7 +1292,8 @@ export const ExtensionsView: React.FC<{
                   </button>
                 </div>
               </form>
-            )}
+              );
+            })()}
 
             <div className="panel-card" style={{ display: 'grid', gap: 8 }}>
               <h3 style={{ margin: 0 }}>Connected MCP Servers ({mcpServers.length})</h3>
@@ -1135,7 +1318,8 @@ export const ExtensionsView: React.FC<{
                       }}
                     >
                       <div style={{ minWidth: 0 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+                          <ConnectorLogo id={m.id} name={m.name} url={m.command_or_url} size={20} />
                           <strong>{m.name}</strong>
                           <span className="badge">{m.transport}</span>
                           {m.enabled && m.connected && (

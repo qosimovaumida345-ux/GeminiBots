@@ -29,6 +29,7 @@ import type {
   FolderTreeNode,
   InlineAiPatchResult,
   PreviewStatus,
+  RunFileDiffItem,
   RuntimeApiClient,
   TerminalExecResult,
   UndoRunResult,
@@ -68,11 +69,58 @@ interface Props {
   onSelectFile: (path: string) => void;
   onRefreshTree: () => Promise<void>;
   onSendSnippetToChat: (snippetPrompt: string) => void;
+  onDispatchSnippetToChat?: (snippetPrompt: string) => void;
   onPickWorkspace: () => void;
   onClose: () => void;
   onUndoComplete?: (result: UndoRunResult) => void;
   onRulesMutated?: () => void;
   onPreviewUrlChange?: (url: string | null) => void;
+  onConflictsResolved?: () => void;
+}
+
+interface FloatingDiffHunk {
+  header: string;
+  startLine: number;
+  endLine: number;
+  lines: string[];
+}
+
+function parseFloatingDiffHunks(unifiedDiff?: string | null): FloatingDiffHunk[] {
+  const raw = String(unifiedDiff || '').trim();
+  if (!raw) return [];
+  const rawLines = raw.split(/\r?\n/);
+  const hunks: FloatingDiffHunk[] = [];
+  let current: FloatingDiffHunk | null = null;
+
+  for (const line of rawLines) {
+    if (line.startsWith('---') || line.startsWith('+++') || line.startsWith('diff --git') || line.startsWith('index ')) {
+      continue;
+    }
+    const m = /^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@(.*)$/.exec(line);
+    if (m) {
+      if (current) hunks.push(current);
+      const newStart = Math.max(1, Number(m[3] || 1));
+      const newCount = Math.max(1, Number(m[4] || 1));
+      current = {
+        header: line,
+        startLine: newStart,
+        endLine: newStart + newCount - 1,
+        lines: [line],
+      };
+      continue;
+    }
+    if (!current) {
+      current = {
+        header: '@@ -1,1 +1,1 @@',
+        startLine: 1,
+        endLine: 30,
+        lines: [],
+      };
+    }
+    current.lines.push(line);
+  }
+  if (current) hunks.push(current);
+  return hunks;
 }
 
 function detectLang(path: string | null): string | null {
@@ -160,11 +208,13 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
   onSelectFile,
   onRefreshTree,
   onSendSnippetToChat,
+  onDispatchSnippetToChat,
   onPickWorkspace,
   onClose,
   onUndoComplete,
   onRulesMutated,
   onPreviewUrlChange,
+  onConflictsResolved,
 }) => {
   const [viewMode, setViewMode] = useState<'code' | 'diff' | 'preview' | 'tools'>(
     requestedTab || 'code',
@@ -186,15 +236,20 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
   const [showNewFile, setShowNewFile] = useState(false);
   const [newFilePath, setNewFilePath] = useState('');
 
-  // Ctrl+K Inline AI Diff state
+  // Ctrl+K Inline AI Diff & F11 Floating Diff Bar state
   const [inlineBarOpen, setInlineBarOpen] = useState(false);
   const [inlineInstruction, setInlineInstruction] = useState('');
   const [inlineBusy, setInlineBusy] = useState(false);
   const [inlineError, setInlineError] = useState('');
   const [inlinePatch, setInlinePatch] = useState<InlineAiPatchResult | null>(null);
+  const [activeHunkIndex, setActiveHunkIndex] = useState(0);
+  const [runDiffItems, setRunDiffItems] = useState<RunFileDiffItem[]>([]);
+  const [dismissedDiffKeys, setDismissedDiffKeys] = useState<Record<string, boolean>>({});
+  const [autoDiffBusy, setAutoDiffBusy] = useState(false);
   const inlineInputRef = useRef<HTMLInputElement | null>(null);
   const editorTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const openInlineEditRef = useRef<() => void>(() => {});
+  const codeViewerRef = useRef<HTMLDivElement | null>(null);
 
   // Safety & Hallucination Guard state
   const [pendingRiskConfirm, setPendingRiskConfirm] = useState<{
@@ -233,6 +288,111 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
     [activeFilePath],
   );
   const knownWorkspacePaths = useMemo(() => collectWorkspacePaths(tree), [tree]);
+
+  const diffLookupRunId = useMemo(
+    () =>
+      activeRunId && (!conversationId || activeRunId === latestRunId)
+        ? activeRunId
+        : latestRunId || (!conversationId ? activeRunId || null : null),
+    [activeRunId, conversationId, latestRunId],
+  );
+
+  useEffect(() => {
+    if (typeof client.getRunDiffs !== 'function') {
+      setRunDiffItems([]);
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      let items: RunFileDiffItem[] = [];
+      if (diffLookupRunId) {
+        try {
+          const res = await client.getRunDiffs(diffLookupRunId);
+          if (Array.isArray(res?.diffs)) items = res.diffs;
+        } catch {}
+      }
+      if (items.length === 0 && conversationId && typeof client.getConversationDiffs === 'function') {
+        try {
+          const res = await client.getConversationDiffs(conversationId);
+          if (Array.isArray(res?.diffs)) items = res.diffs;
+        } catch {}
+      }
+      if (items.length === 0 && workspaceRoot && typeof client.getWorkspaceDiffs === 'function') {
+        try {
+          const res = await client.getWorkspaceDiffs(workspaceRoot);
+          if (Array.isArray(res?.diffs)) items = res.diffs;
+        } catch {}
+      }
+      if (!cancelled) {
+        setRunDiffItems(items);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [client, diffLookupRunId, conversationId, workspaceRoot, codeRefreshNonce, localRefreshNonce, activeFilePath]);
+
+  useEffect(() => {
+    if (!activeFilePath && viewMode === 'code') {
+      const firstActive = runDiffItems.find((d) => !d.reverted)?.path || changedPaths[0];
+      if (firstActive) {
+        onSelectFile(firstActive);
+      }
+    }
+  }, [activeFilePath, viewMode, runDiffItems, changedPaths, onSelectFile]);
+
+  const activeRunDiffItem = useMemo(() => {
+    if (!activeFilePath) return null;
+    const norm = activeFilePath.replace(/\\/g, '/');
+    return (
+      runDiffItems.find(
+        (d) => !d.reverted && (d.path === activeFilePath || d.path.replace(/\\/g, '/') === norm),
+      ) || null
+    );
+  }, [runDiffItems, activeFilePath]);
+
+  const autoDiffKey = useMemo(
+    () => `${activeRunDiffItem?.run_id || diffLookupRunId || 'changed'}:${activeFilePath || ''}`,
+    [activeRunDiffItem, diffLookupRunId, activeFilePath],
+  );
+
+  const autoDiffHunks = useMemo(() => {
+    const rawDiff = activeRunDiffItem?.unified_diff || activeChanged?.unifiedDiff || '';
+    return parseFloatingDiffHunks(rawDiff);
+  }, [activeRunDiffItem, activeChanged]);
+
+  const patchDiffHunks = useMemo(() => {
+    if (!inlinePatch?.diff) return [];
+    return parseFloatingDiffHunks(inlinePatch.diff);
+  }, [inlinePatch]);
+
+  const autoRunDiffVisible = Boolean(
+    !inlineBarOpen &&
+      activeFilePath &&
+      viewMode === 'code' &&
+      !editing &&
+      autoDiffHunks.length > 0 &&
+      !dismissedDiffKeys[autoDiffKey],
+  );
+
+  const visibleHunks = inlineBarOpen ? patchDiffHunks : autoRunDiffVisible ? autoDiffHunks : [];
+  const safeHunkIndex =
+    visibleHunks.length > 0 ? Math.min(Math.max(0, activeHunkIndex), visibleHunks.length - 1) : 0;
+  const activeFloatingHunk = visibleHunks.length > 0 ? visibleHunks[safeHunkIndex] : null;
+
+  useEffect(() => {
+    setActiveHunkIndex(0);
+  }, [activeFilePath, inlinePatch, autoDiffKey]);
+
+  useEffect(() => {
+    if (!activeFloatingHunk || !codeViewerRef.current) return;
+    const target = codeViewerRef.current.querySelector(
+      `[data-line-number="${activeFloatingHunk.startLine}"]`,
+    ) as HTMLElement | null;
+    if (target && typeof target.scrollIntoView === 'function') {
+      target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    }
+  }, [activeFloatingHunk, safeHunkIndex]);
 
   useEffect(() => {
     if (requestedToolsTab) {
@@ -349,6 +509,10 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
   }, [inlineBarOpen]);
 
   const lines = useMemo(() => (editing ? draft : content).split(/\r?\n/), [editing, draft, content]);
+  const effectiveLineCount = useMemo(
+    () => (lines.length > 1 && lines[lines.length - 1] === '' ? lines.length - 1 : lines.length),
+    [lines],
+  );
 
   const performWriteToDisk = async (targetContent: string, msg: string) => {
     if (!workspaceRoot || !activeFilePath) return;
@@ -370,6 +534,9 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
       setInlineBarOpen(false);
       setInlinePatch(null);
       setPendingRiskConfirm(null);
+      if (activeFilePath) {
+        setDismissedDiffKeys((prev) => ({ ...prev, [autoDiffKey]: true }));
+      }
       setStatusMsg(msg);
       await onRefreshTree();
     } catch (e: any) {
@@ -468,7 +635,7 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
     e.preventDefault();
     if (!workspaceRoot || !activeFilePath || !inlineInstruction.trim()) return;
     const sLine = selStart ?? 1;
-    const eLine = selEnd ?? Math.min(Math.max(lines.length, 1), sLine + 30);
+    const eLine = selEnd ?? Math.min(Math.max(effectiveLineCount, 1), sLine + 30);
     setInlineBusy(true);
     setInlineError('');
     setInlinePatch(null);
@@ -520,6 +687,36 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
     setInlineError('');
     setPendingRiskConfirm(null);
     setInlineBarOpen(false);
+    if (activeFilePath) {
+      setDismissedDiffKeys((prev) => ({ ...prev, [autoDiffKey]: true }));
+    }
+  };
+
+  const handleDismissAutoDiff = () => {
+    setDismissedDiffKeys((prev) => ({ ...prev, [autoDiffKey]: true }));
+    setStatusMsg(`Accepted changes in ${activeFilePath}.`);
+  };
+
+  const handleRevertAutoDiff = async () => {
+    if (!activeFilePath) return;
+    if (!activeRunDiffItem?.run_id || typeof client.undoRunChanges !== 'function') {
+      setDismissedDiffKeys((prev) => ({ ...prev, [autoDiffKey]: true }));
+      return;
+    }
+    setAutoDiffBusy(true);
+    setErrMsg('');
+    try {
+      const res = await client.undoRunChanges(activeRunDiffItem.run_id, activeFilePath);
+      setDismissedDiffKeys((prev) => ({ ...prev, [autoDiffKey]: true }));
+      setLocalRefreshNonce((n) => n + 1);
+      await onRefreshTree();
+      onUndoComplete?.(res);
+      setStatusMsg(`Reverted bot changes in ${activeFilePath}.`);
+    } catch (err: any) {
+      setErrMsg(err?.message || `Failed to revert ${activeFilePath}`);
+    } finally {
+      setAutoDiffBusy(false);
+    }
   };
 
   const handleStartPreview = async () => {
@@ -673,45 +870,45 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
           <div className="tab-bar" role="tablist" aria-label="Workspace panel tabs">
             {workspaceRoot && (
-              <>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={viewMode === 'code'}
-                  className={`tab-btn ${viewMode === 'code' ? 'active' : ''}`}
-                  data-testid="code-tab-code"
-                  onClick={() => setViewMode('code')}
-                >
-                  Code
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={viewMode === 'diff'}
-                  className={`tab-btn ${viewMode === 'diff' ? 'active' : ''}`}
-                  data-testid="code-tab-diff"
-                  onClick={() => setViewMode('diff')}
-                >
-                  <GitCompareArrows size={11} style={{ verticalAlign: 'middle', marginRight: 3 }} />
-                  Diff
-                  {changedPaths.length > 0 && (
-                    <span className="badge ok num-tabular" style={{ marginLeft: 4, padding: '0 5px', fontSize: 10 }}>
-                      {changedPaths.length}
-                    </span>
-                  )}
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={viewMode === 'preview'}
-                  className={`tab-btn ${viewMode === 'preview' ? 'active' : ''}`}
-                  data-testid="code-tab-preview"
-                  onClick={() => setViewMode('preview')}
-                >
-                  <Globe size={11} style={{ verticalAlign: 'middle', marginRight: 3 }} />
-                  Preview
-                </button>
-              </>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={viewMode === 'code'}
+                className={`tab-btn ${viewMode === 'code' ? 'active' : ''}`}
+                data-testid="code-tab-code"
+                onClick={() => setViewMode('code')}
+              >
+                Code
+              </button>
+            )}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === 'diff'}
+              className={`tab-btn ${viewMode === 'diff' ? 'active' : ''}`}
+              data-testid="code-tab-diff"
+              onClick={() => setViewMode('diff')}
+            >
+              <GitCompareArrows size={11} style={{ verticalAlign: 'middle', marginRight: 3 }} />
+              Diff
+              {changedPaths.length > 0 && (
+                <span className="badge ok num-tabular" style={{ marginLeft: 4, padding: '0 5px', fontSize: 10 }}>
+                  {changedPaths.length}
+                </span>
+              )}
+            </button>
+            {workspaceRoot && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={viewMode === 'preview'}
+                className={`tab-btn ${viewMode === 'preview' ? 'active' : ''}`}
+                data-testid="code-tab-preview"
+                onClick={() => setViewMode('preview')}
+              >
+                <Globe size={11} style={{ verticalAlign: 'middle', marginRight: 3 }} />
+                Preview
+              </button>
             )}
             <button
               type="button"
@@ -891,6 +1088,34 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
               setLocalRefreshNonce((n) => n + 1);
               if (workspaceRoot) void onRefreshTree();
               onRulesMutated?.();
+            }}
+          />
+        </div>
+      ) : viewMode === 'diff' ? (
+        <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 10 }}>
+          <VisualDiffPanel
+            client={client}
+            workspaceRoot={workspaceRoot}
+            runId={
+              activeRunId && (!conversationId || activeRunId === latestRunId)
+                ? activeRunId
+                : latestRunId || (!conversationId ? activeRunId || undefined : undefined)
+            }
+            conversationId={conversationId || undefined}
+            refreshNonce={(codeRefreshNonce || 0) + localRefreshNonce}
+            onSelectFile={(p) => {
+              onSelectFile(p);
+              setViewMode('code');
+            }}
+            onConflictsResolved={() => {
+              setLocalRefreshNonce((n) => n + 1);
+              if (workspaceRoot) void onRefreshTree();
+              onConflictsResolved?.();
+            }}
+            onUndoComplete={(res) => {
+              setLocalRefreshNonce((n) => n + 1);
+              if (workspaceRoot) void onRefreshTree();
+              onUndoComplete?.(res);
             }}
           />
         </div>
@@ -1109,118 +1334,226 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
               </div>
             )}
 
-            {inlineBarOpen && activeFilePath && (
-              <div className="inline-ai-diff-bar" data-testid="inline-ai-diff-bar">
-                <form onSubmit={handleSubmitInlineAi} style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-                  <span className="badge blue num-tabular">
-                    Ctrl+K · L{selStart ?? 1}-{selEnd ?? Math.min(Math.max(lines.length, 1), (selStart ?? 1) + 30)}
-                  </span>
-                  <input
-                    ref={inlineInputRef}
-                    className="studio-input compact"
-                    style={{ flex: 1, minWidth: 160 }}
-                    data-testid="inline-ai-instruction-input"
-                    value={inlineInstruction}
-                    onChange={(e) => setInlineInstruction(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Escape') {
-                        e.preventDefault();
-                        handleRejectInlinePatch();
-                      }
-                    }}
-                    placeholder="Describe inline code edit (e.g. Add null check and return error)..."
-                  />
-                  <button
-                    type="submit"
-                    className="pill-btn primary"
-                    style={{ minHeight: 28, fontSize: 12 }}
-                    data-testid="inline-ai-submit-btn"
-                    disabled={inlineBusy || !inlineInstruction.trim()}
-                  >
-                    <Sparkles size={12} /> {inlineBusy ? 'Generating...' : 'Generate'}
-                  </button>
-                  <button
-                    type="button"
-                    className="pill-btn"
-                    style={{ minHeight: 28, fontSize: 12 }}
-                    data-testid="inline-ai-cancel-btn"
-                    onClick={handleRejectInlinePatch}
-                  >
-                    <X size={12} />
-                  </button>
-                </form>
-
-                {inlineError && (
-                  <div style={{ fontSize: 12, color: 'var(--danger)' }}>{inlineError}</div>
-                )}
-
-                {inlinePatch && (
-                  <div style={{ display: 'grid', gap: 8 }}>
-                    <pre className="diff-view" data-testid="inline-ai-diff-preview" style={{ maxHeight: 180, margin: 0 }}>
-                      {(inlinePatch.diff || '').split('\n').map((l, i) => (
-                        <div
-                          key={i}
-                          className={
-                            l.startsWith('+') && !l.startsWith('+++')
-                              ? 'diff-line-add'
-                              : l.startsWith('-') && !l.startsWith('---')
-                                ? 'diff-line-del'
-                                : ''
+            {(inlineBarOpen || autoRunDiffVisible) && activeFilePath && (
+              <div
+                className="inline-ai-diff-bar inline-diff-bar floating-diff-bar"
+                data-testid="inline-ai-diff-bar"
+              >
+                {inlineBarOpen ? (
+                  <>
+                    <form onSubmit={handleSubmitInlineAi} style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                      <span className="badge blue num-tabular">
+                        Ctrl+K · L{selStart ?? 1}-{selEnd ?? Math.min(Math.max(effectiveLineCount, 1), (selStart ?? 1) + 30)}
+                      </span>
+                      <input
+                        ref={inlineInputRef}
+                        className="studio-input compact"
+                        style={{ flex: 1, minWidth: 160 }}
+                        data-testid="inline-ai-instruction-input"
+                        value={inlineInstruction}
+                        onChange={(e) => setInlineInstruction(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Escape') {
+                            e.preventDefault();
+                            handleRejectInlinePatch();
                           }
-                        >
-                          {l}
-                        </div>
-                      ))}
-                    </pre>
-                    <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+                        }}
+                        placeholder="Describe inline code edit (e.g. Add null check and return error)..."
+                      />
+                      <button
+                        type="submit"
+                        className="pill-btn primary"
+                        style={{ minHeight: 28, fontSize: 12 }}
+                        data-testid="inline-ai-submit-btn"
+                        disabled={inlineBusy || !inlineInstruction.trim()}
+                      >
+                        <Sparkles size={12} /> {inlineBusy ? 'Generating...' : 'Generate'}
+                      </button>
                       <button
                         type="button"
                         className="pill-btn"
-                        style={{ minHeight: 26, fontSize: 11.5 }}
-                        data-testid="inline-ai-reject-btn"
+                        style={{ minHeight: 28, fontSize: 12 }}
+                        data-testid="inline-ai-cancel-btn"
                         onClick={handleRejectInlinePatch}
                       >
-                        <X size={12} /> Reject
+                        <X size={12} />
                       </button>
-                      <button
-                        type="button"
-                        className="pill-btn primary"
-                        style={{ minHeight: 26, fontSize: 11.5 }}
-                        data-testid="inline-ai-accept-btn"
-                        disabled={saving}
-                        onClick={() => void handleAcceptInlinePatch()}
-                      >
-                        <Check size={12} /> Accept
-                      </button>
+                    </form>
+
+                    {inlineError && (
+                      <div style={{ fontSize: 12, color: 'var(--danger)' }}>{inlineError}</div>
+                    )}
+
+                    {inlinePatch && (
+                      <div style={{ display: 'grid', gap: 8 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                            <span className="badge num-tabular" data-testid="inline-diff-hunk-counter">
+                              Hunk {visibleHunks.length > 0 ? safeHunkIndex + 1 : 1}/{Math.max(1, visibleHunks.length)}
+                            </span>
+                            {visibleHunks.length > 1 && (
+                              <>
+                                <button
+                                  type="button"
+                                  className="pill-btn"
+                                  style={{ minHeight: 24, fontSize: 11 }}
+                                  data-testid="inline-diff-prev-hunk-btn"
+                                  onClick={() =>
+                                    setActiveHunkIndex((idx) => (idx - 1 + visibleHunks.length) % visibleHunks.length)
+                                  }
+                                >
+                                  Prev Hunk
+                                </button>
+                                <button
+                                  type="button"
+                                  className="pill-btn"
+                                  style={{ minHeight: 24, fontSize: 11 }}
+                                  data-testid="inline-diff-next-hunk-btn"
+                                  onClick={() =>
+                                    setActiveHunkIndex((idx) => (idx + 1) % visibleHunks.length)
+                                  }
+                                >
+                                  Next Hunk
+                                </button>
+                              </>
+                            )}
+                          </div>
+                          <div style={{ display: 'flex', gap: 6 }}>
+                            <button
+                              type="button"
+                              className="pill-btn"
+                              style={{ minHeight: 26, fontSize: 11.5 }}
+                              data-testid="inline-ai-reject-btn"
+                              onClick={handleRejectInlinePatch}
+                            >
+                              <X size={12} /> Reject
+                            </button>
+                            <button
+                              type="button"
+                              className="pill-btn primary"
+                              style={{ minHeight: 26, fontSize: 11.5 }}
+                              data-testid="inline-ai-accept-btn"
+                              disabled={saving}
+                              onClick={() => void handleAcceptInlinePatch()}
+                            >
+                              <Check size={12} /> Accept
+                            </button>
+                          </div>
+                        </div>
+                        <pre className="diff-view" data-testid="inline-ai-diff-preview" style={{ maxHeight: 180, margin: 0 }}>
+                          {((activeFloatingHunk ? activeFloatingHunk.lines.join('\n') : inlinePatch.diff) || '').split('\n').map((l, i) => (
+                            <div
+                              key={i}
+                              className={
+                                l.startsWith('+') && !l.startsWith('+++')
+                                  ? 'diff-line-add'
+                                  : l.startsWith('-') && !l.startsWith('---')
+                                    ? 'diff-line-del'
+                                    : ''
+                              }
+                            >
+                              {l}
+                            </div>
+                          ))}
+                        </pre>
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div style={{ display: 'grid', gap: 8 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <span className="badge blue">Inline Diff</span>
+                        <span className="badge num-tabular" data-testid="inline-diff-hunk-counter">
+                          Hunk {safeHunkIndex + 1}/{Math.max(1, visibleHunks.length)}
+                        </span>
+                        {activeFloatingHunk && (
+                          <span className="num-tabular" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                            L{activeFloatingHunk.startLine}-{activeFloatingHunk.endLine}
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          className="pill-btn"
+                          style={{ minHeight: 24, fontSize: 11 }}
+                          data-testid="inline-diff-prev-hunk-btn"
+                          disabled={visibleHunks.length <= 1}
+                          onClick={() =>
+                            setActiveHunkIndex((idx) => (idx - 1 + visibleHunks.length) % visibleHunks.length)
+                          }
+                        >
+                          Prev Hunk
+                        </button>
+                        <button
+                          type="button"
+                          className="pill-btn"
+                          style={{ minHeight: 24, fontSize: 11 }}
+                          data-testid="inline-diff-next-hunk-btn"
+                          disabled={visibleHunks.length <= 1}
+                          onClick={() =>
+                            setActiveHunkIndex((idx) => (idx + 1) % visibleHunks.length)
+                          }
+                        >
+                          Next Hunk
+                        </button>
+                      </div>
+
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className="pill-btn"
+                          style={{ minHeight: 26, fontSize: 11.5 }}
+                          onClick={openInlineEditBar}
+                        >
+                          <Sparkles size={12} /> Ctrl+K
+                        </button>
+                        <button
+                          type="button"
+                          className="pill-btn"
+                          style={{ minHeight: 26, fontSize: 11.5 }}
+                          data-testid="inline-ai-reject-btn"
+                          disabled={autoDiffBusy}
+                          onClick={() => void handleRevertAutoDiff()}
+                        >
+                          <X size={12} /> Reject
+                        </button>
+                        <button
+                          type="button"
+                          className="pill-btn primary"
+                          style={{ minHeight: 26, fontSize: 11.5 }}
+                          data-testid="inline-ai-accept-btn"
+                          disabled={autoDiffBusy}
+                          onClick={handleDismissAutoDiff}
+                        >
+                          <Check size={12} /> Accept
+                        </button>
+                      </div>
                     </div>
+
+                    {activeFloatingHunk && (
+                      <pre className="diff-view" data-testid="inline-ai-diff-preview" style={{ maxHeight: 150, margin: 0 }}>
+                        {activeFloatingHunk.lines.map((l, i) => (
+                          <div
+                            key={i}
+                            className={
+                              l.startsWith('+') && !l.startsWith('+++')
+                                ? 'diff-line-add'
+                                : l.startsWith('-') && !l.startsWith('---')
+                                  ? 'diff-line-del'
+                                  : ''
+                            }
+                          >
+                            {l}
+                          </div>
+                        ))}
+                      </pre>
+                    )}
                   </div>
                 )}
               </div>
             )}
 
-            {viewMode === 'diff' ? (
-              <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 10 }}>
-                <VisualDiffPanel
-                  client={client}
-                  runId={
-                    activeRunId && (!conversationId || activeRunId === latestRunId)
-                      ? activeRunId
-                      : latestRunId || (!conversationId ? activeRunId || undefined : undefined)
-                  }
-                  conversationId={conversationId || undefined}
-                  refreshNonce={(codeRefreshNonce || 0) + localRefreshNonce}
-                  onSelectFile={(p) => {
-                    onSelectFile(p);
-                    setViewMode('code');
-                  }}
-                  onUndoComplete={(res) => {
-                    setLocalRefreshNonce((n) => n + 1);
-                    void onRefreshTree();
-                    onUndoComplete?.(res);
-                  }}
-                />
-              </div>
-            ) : !activeFilePath ? (
+            {!activeFilePath ? (
               <div style={{ padding: 24, color: 'var(--text-muted)', fontSize: 13, display: 'flex', alignItems: 'center', gap: 8 }}>
                 <Code2 size={16} /> Select a file on the left or ask the agent to edit code.
               </div>
@@ -1271,17 +1604,26 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
                     </div>
                   </div>
                 )}
-                <div className={`code-viewer-lines ${isSensitiveFile ? 'privacy-sensitive' : ''}`} data-testid="code-viewer-lines">
+                <div
+                  ref={codeViewerRef}
+                  className={`code-viewer-lines ${isSensitiveFile ? 'privacy-sensitive' : ''}`}
+                  data-testid="code-viewer-lines"
+                >
                   {lines.map((lnText, idx) => {
                     const lineNo = idx + 1;
                     const isSel = selStart !== null && selEnd !== null && lineNo >= selStart && lineNo <= selEnd;
                     const isAi =
-                      highlightRange !== null &&
-                      lineNo >= highlightRange.start &&
-                      lineNo <= highlightRange.end;
+                      (highlightRange !== null &&
+                        lineNo >= highlightRange.start &&
+                        lineNo <= highlightRange.end) ||
+                      (autoRunDiffVisible &&
+                        activeFloatingHunk !== null &&
+                        lineNo >= activeFloatingHunk.startLine &&
+                        lineNo <= activeFloatingHunk.endLine);
                     return (
                       <div
                         key={lineNo}
+                        data-line-number={lineNo}
                         className={`code-line-row ${isSel ? 'selected' : ''} ${isAi ? 'ai-highlight' : ''}`}
                         onClick={(ev) => handleLineClick(lineNo, ev.shiftKey)}
                       >
@@ -1300,7 +1642,7 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
         </div>
       )}
 
-      {terminalOpen && workspaceRoot && (
+      {terminalOpen && workspaceRoot && !(viewMode === 'tools' && toolsTab === 'terminal') && (
         <div className="code-terminal-drawer" data-testid="code-terminal-drawer">
           <form onSubmit={handleRunQuickTerminal} style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
             <Terminal size={13} color="var(--text-muted)" />
@@ -1351,9 +1693,9 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
                     style={{ minHeight: 24, padding: '0 10px', fontSize: 11.5 }}
                     data-testid="terminal-fix-error-btn"
                     onClick={() => {
-                      onSendSnippetToChat(
-                        `Fix this failing command \`${terminalCmdInput}\` (exit code ${terminalResult.exit_code ?? 'error'}):\n\`\`\`\n${fixOutput.slice(0, 2400)}\n\`\`\`\n`,
-                      );
+                      const prompt = `Fix this failing command \`${terminalCmdInput}\` (exit code ${terminalResult.exit_code ?? 'error'}):\n\`\`\`\n${fixOutput.slice(0, 2400)}\n\`\`\`\n`;
+                      if (onDispatchSnippetToChat) onDispatchSnippetToChat(prompt);
+                      else onSendSnippetToChat(prompt);
                     }}
                   >
                     <Wrench size={12} /> Fix Error with Bot

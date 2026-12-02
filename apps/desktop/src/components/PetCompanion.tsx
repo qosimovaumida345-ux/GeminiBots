@@ -1,10 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { listen as tauriListen } from '@tauri-apps/api/event';
 import {
+  Camera,
   CheckCircle2,
   ClipboardCheck,
   EyeOff,
   ExternalLink,
   GripHorizontal,
+  Mic,
   Sparkles,
   X,
 } from 'lucide-react';
@@ -16,6 +19,7 @@ import {
   normalizeBotFinish,
 } from './GeminiBot3D';
 import { renderSafeMarkdown } from '../lib/markdown';
+import { playVoiceDataUrl, startVoiceCapture } from '../lib/voiceRecorder';
 import {
   PetStatusInfo,
   RuntimeApiClient,
@@ -51,7 +55,7 @@ export function mapPetMood(status?: PetStatusInfo | null): BotMood {
 
   if (runStatus === 'queued' || runStatus === 'retrying') return 'thinking';
   if (runStatus === 'running') return 'working';
-  if (runStatus === 'waiting_approval' || runStatus === 'waiting_handover') return 'waiting';
+  if (runStatus === 'waiting_approval' || runStatus === 'waiting_handover' || runStatus === 'waiting_choice') return 'waiting';
   if (runStatus === 'failed' || runStatus === 'interrupted') return 'error';
 
   if (rawMood === 'thinking' || rawMood === 'queued' || rawMood === 'retrying') return 'thinking';
@@ -60,7 +64,8 @@ export function mapPetMood(status?: PetStatusInfo | null): BotMood {
     rawMood === 'waiting' ||
     rawMood === 'awaiting_approval' ||
     rawMood === 'waiting_approval' ||
-    rawMood === 'waiting_handover'
+    rawMood === 'waiting_handover' ||
+    rawMood === 'waiting_choice'
   ) {
     return 'waiting';
   }
@@ -174,6 +179,15 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
   const [clipText, setClipText] = useState('');
   const [clipMode, setClipMode] = useState<ClipboardMode>('explain');
   const [clipError, setClipError] = useState('');
+
+  // F19 Quick Macros & F20 Hands-Free Voice state
+  const [macroBusy, setMacroBusy] = useState(false);
+  const [macroNotice, setMacroNotice] = useState('');
+  const [macroError, setMacroError] = useState('');
+  const [handsfreeStage, setHandsfreeStage] = useState<'idle' | 'listening' | 'working' | 'happy' | 'error'>('idle');
+  const [handsfreeText, setHandsfreeText] = useState('');
+  const handsfreeInFlightRef = useRef(false);
+  const triggerHandsfreeRef = useRef<() => Promise<void>>(async () => {});
 
   const lastActiveAtRef = useRef<number>(Date.now());
   const celebrateTimerRef = useRef<number | null>(null);
@@ -365,7 +379,7 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
       prev.mood === 'working' ||
       prev.mood === 'thinking' ||
       prev.mood === 'waiting' ||
-      ['running', 'queued', 'retrying', 'waiting_approval', 'waiting_handover'].includes(prev.status);
+      ['running', 'queued', 'retrying', 'waiting_approval', 'waiting_handover', 'waiting_choice'].includes(prev.status);
     const isCompletedNow = rawBackendMood === 'happy' || runStatus === 'completed';
 
     if (wasActive && isCompletedNow) {
@@ -445,8 +459,274 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
     return rawBackendMood;
   }, [pet?.run?.id, pet?.run?.status, rawBackendMood, settledHappyRunId, celebrating]);
 
+  const ensurePetClient = useCallback(async (): Promise<RuntimeApiClient> => {
+    if (!clientRef.current) {
+      const conn = await detectRuntimeConnection();
+      clientRef.current = new RuntimeApiClient(conn);
+    }
+    return clientRef.current;
+  }, []);
+
+  const triggerHandsfreeVoice = useCallback(async () => {
+    if (handsfreeInFlightRef.current) return;
+    handsfreeInFlightRef.current = true;
+    markActivity();
+    setMacroError('');
+    setMacroNotice('');
+    setClipOpen(false);
+    setHandsfreeStage('listening');
+    setHandsfreeText('Listening...');
+
+    try {
+      const client = await ensurePetClient();
+      const capture = await startVoiceCapture();
+      await new Promise((r) => window.setTimeout(r, 450));
+      const clip = await capture.stop();
+      if (!clip.wavBase64) {
+        setHandsfreeStage('error');
+        setHandsfreeText('No audio captured from microphone.');
+        return;
+      }
+
+      const sttRes = await client.transcribeVoice({
+        audio_base64: clip.wavBase64,
+        format: 'wav',
+        hint_lang: 'en',
+      });
+      const transcript = String(sttRes?.transcript?.text || '').trim();
+      if (!transcript) {
+        setHandsfreeStage('idle');
+        setHandsfreeText('');
+        setMacroNotice('No speech detected.');
+        return;
+      }
+
+      setHandsfreeStage('working');
+      setHandsfreeText(`Heard: "${transcript}"`);
+
+      // Resolve bot, model, and conversation
+      const botId = pet?.bot_id || 'bot_koordinator';
+      let providerId = 'gemini_studio';
+      let modelId = 'gemini-4-hydrogen';
+
+      try {
+        const botsRes = await client.req<{ bots?: any[] }>('/api/bots');
+        const matchedBot = (botsRes?.bots || []).find((b) => b.id === botId) || (botsRes?.bots || [])[0];
+        if (matchedBot?.preferred_provider_id) providerId = matchedBot.preferred_provider_id;
+        if (matchedBot?.preferred_model_id) modelId = matchedBot.preferred_model_id;
+      } catch {}
+
+      try {
+        const [providersRes, modelsRes, googleAuthRes] = await Promise.all([
+          client.req<{ providers?: any[] }>('/api/providers').catch(() => ({ providers: [] })),
+          client.req<{ models?: any[] }>('/api/models').catch(() => ({ models: [] })),
+          client.req<{ auth?: { signed_in?: boolean } }>('/api/auth/google/status').catch(() => ({
+            auth: { signed_in: false },
+          })),
+        ]);
+        const providersList = providersRes?.providers || [];
+        const modelsList = modelsRes?.models || [];
+        const googleSignedIn = Boolean(googleAuthRes?.auth?.signed_in);
+        const isProvReady = (p: any): boolean => {
+          if (!p) return false;
+          if (p.id === 'gemini_studio') {
+            return googleSignedIn || Boolean(p.has_key);
+          }
+          return Boolean(p.has_key || p.status === 'Ready' || p.status === 'Verified');
+        };
+        const currentProv = providersList.find((p) => p.id === providerId);
+        const currentOk = currentProv
+          ? isProvReady(currentProv)
+          : providerId !== 'gemini_studio' || googleSignedIn;
+
+        if (!currentOk || (modelsList.length > 0 && !modelsList.some((m) => m.id === modelId))) {
+          const fallbackProv =
+            providersList.find((p) => p.is_custom && isProvReady(p)) ||
+            providersList.find((p) => isProvReady(p));
+          if (fallbackProv) {
+            providerId = fallbackProv.id;
+            const matchedModel =
+              modelsList.find((m) => m.provider_id === fallbackProv.id) || null;
+            modelId = matchedModel?.id || fallbackProv.default_model || modelId;
+          } else if (modelsList.length > 0 && !modelsList.some((m) => m.id === modelId)) {
+            providerId = modelsList[0].provider_id || providerId;
+            modelId = modelsList[0].id || modelId;
+          }
+        }
+        (triggerHandsfreeRef as any).isProvReady = isProvReady;
+        (triggerHandsfreeRef as any).providersList = providersList;
+      } catch {}
+
+      let convId = pet?.run?.conversation_id || pet?.latest_reply?.conversation_id || null;
+      if (!convId) {
+        try {
+          const convList = await client.listConversations();
+          if (convList?.conversations?.length > 0) {
+            const firstConv = convList.conversations[0];
+            convId = firstConv.id;
+            const readyFn = (triggerHandsfreeRef as any).isProvReady as ((p: any) => boolean) | undefined;
+            const provList = ((triggerHandsfreeRef as any).providersList as any[] | undefined) || [];
+            const convProv = provList.find((p) => p.id === firstConv.provider_id);
+            if (
+              firstConv.provider_id &&
+              firstConv.model_id &&
+              (!readyFn || !convProv || readyFn(convProv))
+            ) {
+              providerId = firstConv.provider_id;
+              modelId = firstConv.model_id;
+            }
+          } else {
+            const created = await client.req<{ id?: string; conversation?: { id: string } }>('/api/conversations', {
+              method: 'POST',
+              body: JSON.stringify({
+                title: 'Hands-Free Voice',
+                bot_id: botId,
+                provider_id: providerId,
+                model_id: modelId,
+              }),
+            });
+            convId = created?.id || created?.conversation?.id || null;
+          }
+        } catch {}
+      }
+
+      if (!convId) {
+        throw new Error('Could not resolve an active conversation for voice run.');
+      }
+
+      const started = await client.startRun({
+        conversation_id: convId,
+        bot_id: botId,
+        execution_mode: 'execute',
+        permission_profile: 'full_access',
+        provider_id: providerId,
+        model_id: modelId,
+        user_prompt: transcript,
+        async_mode: true,
+      });
+
+      let replyText = '';
+      for (let i = 0; i < 60; i++) {
+        await new Promise((r) => window.setTimeout(r, 250));
+        try {
+          const runRes = await client.getRun(started.run_id);
+          const runObj = (runRes as any)?.run || runRes;
+          const st = String(runObj?.status || '').toLowerCase();
+          if (st === 'completed') {
+            replyText = String(
+              runObj?.assistant_message?.content ||
+                runObj?.output_text ||
+                runObj?.summary ||
+                runObj?.partial_response ||
+                '',
+            ).trim();
+            if (!replyText) {
+              try {
+                const convMsgs = await client.req<{ messages?: any[] }>(
+                  `/api/conversations/${encodeURIComponent(convId)}/messages`,
+                );
+                const lastAssistant = [...(convMsgs?.messages || [])]
+                  .reverse()
+                  .find((m) => m.role === 'assistant');
+                replyText = String(lastAssistant?.content || '').trim();
+              } catch {
+                // Ignore message fallback errors; break cleanly with any replyText already present.
+              }
+            }
+            break;
+          }
+          if (st === 'failed' || st === 'canceled') {
+            throw new Error(String(runObj?.error || `Voice run ${st}`));
+          }
+        } catch (pollErr) {
+          if (pollErr instanceof Error && /Voice run/i.test(pollErr.message)) {
+            throw pollErr;
+          }
+        }
+      }
+
+      if (!replyText) {
+        replyText = 'Done.';
+      }
+
+      const ttsRes = await client.synthesizeVoice({
+        text: replyText,
+        voice: 'noelle',
+      });
+      const dataUrl = ttsRes?.tts?.data_url;
+      if (dataUrl) {
+        await playVoiceDataUrl(dataUrl);
+      }
+
+      setHandsfreeStage('happy');
+      setHandsfreeText(replyText);
+      try {
+        const refreshed = await client.getPetStatus();
+        setPet(refreshed);
+      } catch {}
+    } catch (err: any) {
+      setHandsfreeStage('error');
+      setHandsfreeText(err?.message || 'Hands-free voice failed');
+    } finally {
+      handsfreeInFlightRef.current = false;
+    }
+  }, [ensurePetClient, markActivity, pet?.bot_id, pet?.latest_reply?.conversation_id, pet?.run?.conversation_id]);
+
+  triggerHandsfreeRef.current = triggerHandsfreeVoice;
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let disposed = false;
+
+    const attach = async () => {
+      if (!isTauriEnvironment() && !(window as any).__TAURI_INTERNALS__) return;
+      try {
+        const fn = await tauriListen('pet-handsfree-trigger', () => {
+          void triggerHandsfreeRef.current();
+        });
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      } catch {
+        // Ignore when event listener unavailable
+      }
+    };
+
+    void attach();
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  const handleCaptureScreenMacro = async () => {
+    markActivity();
+    setMacroBusy(true);
+    setMacroError('');
+    setMacroNotice('');
+    setHandsfreeStage('idle');
+    try {
+      const client = await ensurePetClient();
+      const res = await client.captureScreenRegion({ x: 64, y: 64, width: 420, height: 260 });
+      if (!res?.data_url) {
+        throw new Error('Empty screen capture');
+      }
+      setMacroNotice('Captured region snapshot cleanly.');
+    } catch (err: any) {
+      setMacroError(err?.message || 'Screen capture failed');
+    } finally {
+      setMacroBusy(false);
+    }
+  };
+
   const effectiveMood: BotMood = useMemo(() => {
-    if (clipBusy) return 'working';
+    if (handsfreeStage === 'listening') return 'listening';
+    if (handsfreeStage === 'working') return 'working';
+    if (handsfreeStage === 'error' || Boolean(macroError)) return 'error';
+    if (handsfreeStage === 'happy') return 'happy';
+    if (clipBusy || macroBusy) return 'working';
     if (clipOpen) {
       if (clipError) return 'error';
       if (clipText.trim().length > 0) return 'happy';
@@ -455,7 +735,18 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
     if (celebrating) return 'happy';
     if (isSleeping && baseMood === 'idle') return 'sleeping';
     return baseMood;
-  }, [clipBusy, clipOpen, clipError, clipText, celebrating, isSleeping, baseMood]);
+  }, [
+    handsfreeStage,
+    macroError,
+    clipBusy,
+    macroBusy,
+    clipOpen,
+    clipError,
+    clipText,
+    celebrating,
+    isSleeping,
+    baseMood,
+  ]);
 
   // Auto-transition to 'sleeping' after 45s of continuous idle
   useEffect(() => {
@@ -679,7 +970,49 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
         </div>
       )}
 
-      {!clipOpen && (showWorking || showReplyBubble) && (
+      {!clipOpen && (handsfreeStage !== 'idle' || macroError || macroNotice) && (
+        <div
+          className={`pet-bubble ${handsfreeStage === 'error' || macroError ? 'error' : handsfreeStage === 'working' ? 'working' : 'completed'}`}
+          data-testid="pet-macro-status-bubble"
+        >
+          <div className="pet-bubble-header" onMouseDown={handleDragMouseDown}>
+            <span className="pet-bubble-title">
+              <Mic size={11} />
+              <span className="pet-bubble-title-text">
+                <span className="pet-bubble-title-name">
+                  {macroError
+                    ? 'Macro Error'
+                    : handsfreeStage === 'listening'
+                      ? 'Listening...'
+                      : handsfreeStage === 'working'
+                        ? 'Thinking...'
+                        : handsfreeStage === 'error'
+                          ? 'Voice Error'
+                          : 'Companion'}
+                </span>
+              </span>
+            </span>
+            <button
+              type="button"
+              className="pet-mini-icon-btn"
+              aria-label="Dismiss companion notice"
+              onClick={() => {
+                setHandsfreeStage('idle');
+                setHandsfreeText('');
+                setMacroError('');
+                setMacroNotice('');
+              }}
+            >
+              <X size={11} />
+            </button>
+          </div>
+          <div className="pet-bubble-body">
+            {macroError || handsfreeText || macroNotice}
+          </div>
+        </div>
+      )}
+
+      {!clipOpen && !macroError && handsfreeStage === 'idle' && (showWorking || showReplyBubble) && (
         <div
           className={`pet-bubble ${showWorking ? 'working' : 'completed'}`}
           data-testid="pet-speech-bubble"
@@ -749,6 +1082,46 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
             />
           </div>
         </div>
+      </div>
+
+      <div className="pet-quick-macros" data-testid="pet-quick-macros">
+        <button
+          type="button"
+          className="pet-macro-btn"
+          data-testid="pet-macro-snip"
+          disabled={macroBusy}
+          onClick={() => void handleCaptureScreenMacro()}
+          title="Capture Screen Region"
+        >
+          <Camera size={11} /> Capture
+        </button>
+        <button
+          type="button"
+          className="pet-macro-btn"
+          data-testid="pet-macro-clipboard"
+          onClick={() => void handleAnalyzeClipboardClick()}
+          title="Analyze Clipboard"
+        >
+          <ClipboardCheck size={11} /> Clipboard
+        </button>
+        <button
+          type="button"
+          className="pet-macro-btn"
+          data-testid="pet-macro-voice"
+          onClick={() => void triggerHandsfreeVoice()}
+          title="Hands-Free Voice (Ctrl+Shift+Space)"
+        >
+          <Mic size={11} /> Voice
+        </button>
+        <button
+          type="button"
+          className="pet-macro-btn"
+          data-testid="pet-macro-studio"
+          onClick={() => void handleOpenChat()}
+          title="Open Main Studio"
+        >
+          <ExternalLink size={11} /> Studio
+        </button>
       </div>
 
       <div className={`pet-dock-bar ${hovering || !showReplyBubble ? 'visible' : ''}`}>

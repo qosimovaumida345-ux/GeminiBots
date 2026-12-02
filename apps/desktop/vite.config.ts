@@ -3,6 +3,7 @@ import react from '@vitejs/plugin-react';
 
 export default defineConfig({
   plugins: [react()],
+  optimizeDeps: { entries: ['index.html'] },
   clearScreen: false,
   server: {
     port: 1420,

@@ -18,7 +18,7 @@ use crate::extensions::{
 use crate::free_apis::{call_public_api, search_free_apis};
 use crate::models::{
     ApprovalRequestPayload, BotProfile, BrowserProfileSummary, ExecutionMode, PermissionProfile,
-    RunEvent, RunStatus,
+    RunEvent, RunStatus, UserChoiceOption, UserChoiceRequestPayload,
 };
 use crate::orchestrator::{list_all_bots, resolve_bot_for_target, TaskScheduler, WorkerTaskSpec};
 use crate::providers::{
@@ -37,13 +37,80 @@ use crate::tools::{
 };
 use anyhow::{anyhow, Result};
 use chrono::Utc;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, oneshot, watch, Semaphore};
+
+pub(crate) fn normalize_origin_key(raw: &str) -> Option<(String, String, u16)> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed
+        .host_str()?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let port = parsed.port_or_known_default()?;
+    Some((parsed.scheme().to_ascii_lowercase(), host, port))
+}
+
+pub(crate) fn collect_computer_step_safety_fields(
+    obj: &Value,
+    joined_action: &mut String,
+    joined_selector: &mut String,
+    joined_text: &mut String,
+) {
+    if let Some(a) = obj.get("action").and_then(|v| v.as_str()) {
+        if !joined_action.is_empty() {
+            joined_action.push(' ');
+        }
+        joined_action.push_str(a);
+    }
+    for key in ["selector", "from_selector", "to_selector", "window_title", "label"] {
+        if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
+            if !joined_selector.is_empty() {
+                joined_selector.push(' ');
+            }
+            joined_selector.push_str(s);
+        }
+    }
+    for key in ["text", "query", "value", "app"] {
+        if let Some(t) = obj.get(key).and_then(|v| v.as_str()) {
+            if !joined_text.is_empty() {
+                joined_text.push(' ');
+            }
+            joined_text.push_str(t);
+        }
+    }
+    for endpoint_key in ["from", "to"] {
+        if let Some(sub) = obj.get(endpoint_key).and_then(|v| v.as_object()) {
+            for key in ["selector", "window_title", "label"] {
+                if let Some(s) = sub.get(key).and_then(|v| v.as_str()) {
+                    if !joined_selector.is_empty() {
+                        joined_selector.push(' ');
+                    }
+                    joined_selector.push_str(s);
+                }
+            }
+            for key in ["text", "query", "value"] {
+                if let Some(t) = sub.get(key).and_then(|v| v.as_str()) {
+                    if !joined_text.is_empty() {
+                        joined_text.push(' ');
+                    }
+                    joined_text.push_str(t);
+                }
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AttachmentInput {
@@ -103,6 +170,10 @@ pub struct StartRunRequest {
     pub auto_verify: Option<bool>,
     #[serde(default)]
     pub queue_if_busy: Option<bool>,
+    #[serde(default)]
+    pub isolate_worktree: bool,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
 }
 
 fn has_word_token(haystack: &str, token: &str) -> bool {
@@ -176,6 +247,52 @@ pub fn extract_slash_learn_body(prompt: &str) -> Option<String> {
 }
 
 /// Detects clear OS/screen/app-control intent without false-triggering on general coding or Q&A prompts.
+fn format_step_thinking_fallback(
+    step_num: usize,
+    model_id: &str,
+    effort: &str,
+    tool_calls: &[crate::providers::ToolCallSpec],
+    content: &str,
+) -> String {
+    if !tool_calls.is_empty() {
+        let summary_items: Vec<String> = tool_calls
+            .iter()
+            .take(4)
+            .map(|tc| {
+                if tc.name == "computer_use" {
+                    let args: Value = serde_json::from_str(&tc.arguments_json).unwrap_or(json!({}));
+                    let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("step");
+                    let detail = args
+                        .get("app")
+                        .or_else(|| args.get("url"))
+                        .or_else(|| args.get("window_title"))
+                        .or_else(|| args.get("selector"))
+                        .or_else(|| args.get("query"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| format!(": {}", s.chars().take(40).collect::<String>()))
+                        .unwrap_or_default();
+                    format!("computer_use({action}{detail})")
+                } else {
+                    tc.name.clone()
+                }
+            })
+            .collect();
+        let more = if tool_calls.len() > 4 {
+            format!(" (+{} more)", tool_calls.len() - 4)
+        } else {
+            String::new()
+        };
+        format!(
+            "[Step {step_num} · {model_id} · {effort}] Executing {}{more}",
+            summary_items.join(", ")
+        )
+    } else if !content.trim().is_empty() {
+        format!("[Step {step_num} · {model_id} · {effort}] Preparing verified response.")
+    } else {
+        String::new()
+    }
+}
+
 pub fn detect_computer_use_intent(prompt: &str, explicit_computer_mode: bool) -> bool {
     if explicit_computer_mode {
         return true;
@@ -648,6 +765,19 @@ pub struct ApprovalWaiter {
 }
 
 #[derive(Debug, Clone)]
+pub struct UserChoiceResolution {
+    pub selected_ids: Vec<String>,
+    pub custom_text: Option<String>,
+}
+
+pub struct ChoiceWaiter {
+    pub run_id: String,
+    pub tool_call_id: String,
+    pub payload: UserChoiceRequestPayload,
+    pub tx: oneshot::Sender<Option<UserChoiceResolution>>,
+}
+
+#[derive(Debug, Clone)]
 pub struct QueuedRunItem {
     pub run_id: String,
     pub req: StartRunRequest,
@@ -796,6 +926,7 @@ pub struct RunManager {
     pub cancel_flags: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     pub approval_waiters: Arc<Mutex<HashMap<String, ApprovalWaiter>>>,
     pub handover_waiters: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
+    pub choice_waiters: Arc<Mutex<HashMap<String, ChoiceWaiter>>>,
     pub live_policies: Arc<Mutex<HashMap<String, (ExecutionMode, PermissionProfile)>>>,
     pub run_telemetry: Arc<Mutex<HashMap<String, RunTelemetry>>>,
     pub run_semaphore: Arc<Semaphore>,
@@ -805,6 +936,7 @@ pub struct RunManager {
     pub workspace_errors: Arc<Mutex<HashMap<String, VecDeque<WorkspaceErrorEntry>>>>,
     pub browser_cdp: Arc<browser_cdp::BrowserCdpManager>,
     pub mcp: Arc<McpManager>,
+    pub preview: Arc<tokio::sync::Mutex<crate::devtools::PreviewManager>>,
     pub runtime_dir: PathBuf,
     pub global_skills_dir: PathBuf,
     pub desktop: Arc<BotDesktopManager>,
@@ -830,6 +962,7 @@ impl RunManager {
             cancel_flags: Arc::new(Mutex::new(HashMap::new())),
             approval_waiters: Arc::new(Mutex::new(HashMap::new())),
             handover_waiters: Arc::new(Mutex::new(HashMap::new())),
+            choice_waiters: Arc::new(Mutex::new(HashMap::new())),
             live_policies: Arc::new(Mutex::new(HashMap::new())),
             run_telemetry: Arc::new(Mutex::new(HashMap::new())),
             run_semaphore: Arc::new(Semaphore::new(4)),
@@ -839,6 +972,7 @@ impl RunManager {
             workspace_errors: Arc::new(Mutex::new(HashMap::new())),
             browser_cdp: Arc::new(browser_cdp::BrowserCdpManager::new()),
             mcp: Arc::new(McpManager::new()),
+            preview: Arc::new(tokio::sync::Mutex::new(crate::devtools::PreviewManager::default())),
             runtime_dir,
             global_skills_dir,
             desktop,
@@ -1193,6 +1327,55 @@ impl RunManager {
             }
         }
 
+        if has_tag("@browser") {
+            if let Ok(b) = self.browser_cdp.buffers.lock() {
+                let active_url = if b.active_url.is_empty() {
+                    "(none)"
+                } else {
+                    b.active_url.as_str()
+                };
+                let title = if b.current_title.is_empty() {
+                    "(untitled)"
+                } else {
+                    b.current_title.as_str()
+                };
+                let mut block = format!(
+                    "[Browser Context @browser]:\nconnected={} | active_url={} | title={}",
+                    b.connected, active_url, title
+                );
+                if b.console_errors.is_empty() {
+                    block.push_str("\nconsole_errors: none");
+                } else {
+                    block.push_str(&format!("\nconsole_errors ({}):", b.console_errors.len()));
+                    for err in b.console_errors.iter().rev().take(10) {
+                        let u = err.url.as_deref().unwrap_or("-");
+                        block.push_str(&format!("\n- [{}] {} ({})", err.level, err.message, u));
+                    }
+                }
+                if b.network_failures.is_empty() {
+                    block.push_str("\nnetwork_failures: none");
+                } else {
+                    block.push_str(&format!("\nnetwork_failures ({}):", b.network_failures.len()));
+                    for nf in b.network_failures.iter().rev().take(15) {
+                        let st = nf
+                            .status
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| "ERR".to_string());
+                        let tag = match nf.category.as_str() {
+                            "cors" => "CORS",
+                            "http_5xx" => "HTTP 5xx",
+                            _ => "NETWORK",
+                        };
+                        block.push_str(&format!(
+                            "\n- [{tag}] {} {} (status={}) — {}",
+                            nf.method, nf.url, st, nf.error_text
+                        ));
+                    }
+                }
+                sections.push(block);
+            }
+        }
+
         if let Some(ws) = workspace_root {
             let tokens: Vec<&str> = user_prompt.split_whitespace().collect();
             let mut file_candidates: Vec<String> = Vec::new();
@@ -1207,7 +1390,7 @@ impl RunManager {
                     }
                 } else if let Some(after_at) = clean_tok.strip_prefix('@') {
                     let lower = after_at.to_ascii_lowercase();
-                    if !matches!(lower.as_str(), "errors" | "git" | "port" | "file" | "")
+                    if !matches!(lower.as_str(), "errors" | "git" | "port" | "file" | "browser" | "")
                         && !bot_slugs_or_names.contains(&lower)
                     {
                         file_candidates.push(after_at.to_string());
@@ -1424,6 +1607,18 @@ impl RunManager {
                 }
             }
         }
+        if let Ok(mut cw) = self.choice_waiters.lock() {
+            let matching_keys: Vec<String> = cw
+                .iter()
+                .filter(|(_, w)| canceled_ids.contains(&w.run_id))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in matching_keys {
+                if let Some(w) = cw.remove(&key) {
+                    let _ = w.tx.send(None);
+                }
+            }
+        }
         for id in &canceled_ids {
             let _ = self.cancel_queued_run(id);
         }
@@ -1446,7 +1641,7 @@ impl RunManager {
         let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
         let now = Utc::now().to_rfc3339();
         conn.execute(
-            "UPDATE runs SET status = 'interrupted', ended_at = COALESCE(ended_at, ?1) WHERE status IN ('running', 'queued', 'waiting_handover', 'retrying')",
+            "UPDATE runs SET status = 'interrupted', ended_at = COALESCE(ended_at, ?1) WHERE status IN ('running', 'queued', 'waiting_handover', 'waiting_choice', 'retrying')",
             params![now],
         )?;
 
@@ -1474,7 +1669,7 @@ impl RunManager {
         for (tc_id, run_id, tool_name, args_json, post_hashes_json, _state, ws_opt) in rows {
             if matches!(
                 tool_name.as_str(),
-                "apply_patch" | "edit_file_block" | "edit_file_lines"
+                "apply_patch" | "write_file" | "edit_file_block" | "edit_file_lines"
             ) {
                 let mut reconciled = false;
                 if let (Some(ws), Some(post_str)) = (ws_opt.as_deref(), post_hashes_json.as_deref()) {
@@ -1622,12 +1817,24 @@ impl RunManager {
             },
             ToolDefinition {
                 name: "computer_use".into(),
-                description: "Operate the live Windows Desktop and real visible browser with visible animated Blue click-through overlay cursor. Supports discover_apps, capture_screen, launch_app, attach_window, list_windows, open_url, search_web, snapshot, move_cursor, click, double_click, right_click, type_text, set_text, press_key, hotkey, scroll, handover (pause for human 2FA/CAPTCHA/login), close. Pass desktop=true + screen_x/screen_y to click anywhere on the real desktop screen.".into(),
-                parameters: json!({
-                    "type": "object",
-                    "properties": {
+                description: "Operate the live Windows Desktop and real visible browser with visible animated Blue click-through overlay cursor. Supports a single `action` OR sequential `actions: [...]` batch in one call (launch_app, wait_window, attach_window, list_windows, capture_screen, snapshot, move_cursor, click, double_click, right_click, drag, type_text, set_text, press_key, hotkey, scroll, clipboard, handover, close). Pass desktop=true + screen_x/screen_y to click anywhere on the real desktop screen.".into(),
+                parameters: {
+                    let mut props = serde_json::Map::new();
+                    let base = json!({
                         "mode": { "type": "string", "enum": ["win32_desktop", "browser"] },
-                        "action": { "type": "string", "enum": ["discover_apps", "capture_screen", "launch_app", "attach_window", "list_windows", "open_url", "search_web", "snapshot", "move_cursor", "click", "double_click", "right_click", "type_text", "set_text", "press_key", "hotkey", "scroll", "handover", "close"] },
+                        "action": { "type": "string", "enum": ["discover_apps", "capture_screen", "launch_app", "wait_window", "attach_window", "list_windows", "open_url", "search_web", "snapshot", "move_cursor", "click", "double_click", "right_click", "drag", "type_text", "set_text", "press_key", "hotkey", "scroll", "clipboard", "handover", "close"] },
+                        "actions": {
+                            "type": "array",
+                            "description": "Sequential batch of computer_use steps to execute in one tool call",
+                            "items": {
+                                "type": "object",
+                                "properties": { "action": { "type": "string" } },
+                                "required": ["action"]
+                            }
+                        },
+                        "stop_on_error": { "type": "boolean", "default": true },
+                        "timeout_ms": { "type": "integer" },
+                        "poll_ms": { "type": "integer" },
                         "url": { "type": "string" },
                         "query": { "type": "string" },
                         "app": { "type": "string" },
@@ -1639,23 +1846,46 @@ impl RunManager {
                         "skip_vision": { "type": "boolean" },
                         "profile_id": { "type": "string" },
                         "window_title": { "type": "string" },
-                        "hwnd": { "type": "integer" },
+                        "hwnd": { "type": "integer" }
+                    });
+                    let extra = json!({
                         "desktop": { "type": "boolean" },
                         "real_mouse": { "type": "boolean" },
                         "replace": { "type": "boolean" },
                         "isolated": { "type": "boolean" },
                         "selector": { "type": "string" },
+                        "from_selector": { "type": "string" },
+                        "to_selector": { "type": "string" },
                         "x": { "type": "integer" },
                         "y": { "type": "integer" },
+                        "x1": { "type": "integer" },
+                        "y1": { "type": "integer" },
+                        "x2": { "type": "integer" },
+                        "y2": { "type": "integer" },
                         "screen_x": { "type": "integer" },
                         "screen_y": { "type": "integer" },
+                        "screen_x1": { "type": "integer" },
+                        "screen_y1": { "type": "integer" },
+                        "screen_x2": { "type": "integer" },
+                        "screen_y2": { "type": "integer" },
+                        "from": { "type": "object" },
+                        "to": { "type": "object" },
+                        "steps": { "type": "integer" },
                         "text": { "type": "string" },
+                        "op": { "type": "string", "enum": ["get", "set"] },
+                        "redact": { "type": "boolean", "default": true },
                         "key": { "type": "string" },
                         "keys": { "type": "array", "items": { "type": "string" } },
                         "delta_y": { "type": "integer" }
-                    },
-                    "required": ["action"]
-                }),
+                    });
+                    if let Value::Object(m) = base {
+                        props.extend(m);
+                    }
+                    if let Value::Object(m) = extra {
+                        props.extend(m);
+                    }
+                    json!({ "type": "object", "properties": props })
+                },
             },
             ToolDefinition {
                 name: "terminal_exec".into(),
@@ -1822,6 +2052,69 @@ impl RunManager {
                         "env_vars": { "type": "array", "items": { "type": "object" } }
                     },
                     "required": ["action"]
+                }),
+            },
+            ToolDefinition {
+                name: "local_http_probe".into(),
+                description: "Probe local dev APIs or inspect discovered workspace HTTP endpoints and request history (with SSRF guards and approval gating for external URLs)".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["request", "endpoints", "history"], "default": "request" },
+                        "method": { "type": "string", "default": "GET" },
+                        "url": { "type": "string" },
+                        "headers": { "type": "object" },
+                        "query": { "type": "object" },
+                        "json_body": {},
+                        "body_text": { "type": "string" },
+                        "timeout_ms": { "type": "integer" },
+                        "limit": { "type": "integer", "default": 20 },
+                        "confirmed": { "type": "boolean" }
+                    }
+                }),
+            },
+            ToolDefinition {
+                name: "db_inspect_query".into(),
+                description: "Discover workspace SQLite/PostgreSQL databases, list tables/columns, fetch rows, or run SQL queries (read-only allowed directly; mutating SQL requires user approval)".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["discover", "tables", "rows", "query"], "default": "tables" },
+                        "connection_id": { "type": "string" },
+                        "url": { "type": "string" },
+                        "kind": { "type": "string", "enum": ["sqlite", "postgres"] },
+                        "table": { "type": "string" },
+                        "sql": { "type": "string" },
+                        "limit": { "type": "integer", "default": 50 },
+                        "offset": { "type": "integer", "default": 0 },
+                        "confirmed": { "type": "boolean" }
+                    }
+                }),
+            },
+            ToolDefinition {
+                name: "ask_user_choice".into(),
+                description: "Pause execution and ask the user to choose one or more structured options (and optionally enter custom text) before proceeding.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "title": { "type": "string", "description": "Short heading for the choice card" },
+                        "question": { "type": "string", "description": "Clear question explaining the decision needed" },
+                        "options": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "id": { "type": "string" },
+                                    "label": { "type": "string" },
+                                    "description": { "type": "string" }
+                                },
+                                "required": ["label"]
+                            }
+                        },
+                        "allow_multiple": { "type": "boolean", "default": false },
+                        "allow_custom": { "type": "boolean", "default": false }
+                    },
+                    "required": ["question", "options"]
                 }),
             },
         ];
@@ -2009,6 +2302,67 @@ impl RunManager {
                         "required": ["action"]
                     }),
                 },
+                ToolDefinition {
+                    name: "workspace_diagnostics".into(),
+                    description: "Run structured compiler/typecheck/lint diagnostics (cargo check, tsc, eslint, ruff) and return normalized file/line/severity entries".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "kind": { "type": "string", "enum": ["auto", "rust", "typescript", "eslint", "python"], "default": "auto" },
+                            "path": { "type": "string" },
+                            "max_diagnostics": { "type": "integer", "default": 50 }
+                        }
+                    }),
+                },
+                ToolDefinition {
+                    name: "code_outline".into(),
+                    description: "Extract structured symbol outline (functions, classes, structs, traits, interfaces, headings) with line numbers from a workspace file".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "max_symbols": { "type": "integer", "default": 150 }
+                        },
+                        "required": ["path"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "dev_server_manage".into(),
+                    description: "Manage the workspace dev/preview server (start, stop, status, logs) shared with the Studio Live Preview panel".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "action": { "type": "string", "enum": ["start", "stop", "status", "logs"] },
+                            "command": { "type": "string" },
+                            "port": { "type": "integer" },
+                            "id": { "type": "string" },
+                            "tail_lines": { "type": "integer", "default": 60 }
+                        },
+                        "required": ["action"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "env_audit".into(),
+                    description: "Cross-reference env variable usages in source code against .env*, .env.example, Vault metadata, .gitignore, and secret leak scan (never outputs plaintext secrets)".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "include_locations": { "type": "boolean", "default": true },
+                            "max_files": { "type": "integer", "default": 1000 }
+                        }
+                    }),
+                },
+                ToolDefinition {
+                    name: "audit_packages".into(),
+                    description: "Audit workspace package.json, Cargo.toml, and pyproject.toml manifests for missing lockfiles, unpinned specs, and known deprecated/vulnerable packages".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "run_online_audit": { "type": "boolean", "default": false },
+                            "max_manifests": { "type": "integer", "default": 20 }
+                        }
+                    }),
+                },
             ]);
         }
 
@@ -2047,17 +2401,48 @@ impl RunManager {
         if let Some(u) = args.get("url").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
             candidate_urls.push(u.trim().to_string());
         }
-        if let Some(arr) = args.get("steps").and_then(|v| v.as_array()) {
-            for st in arr {
-                if let Some(u) = st.get("url").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
-                    candidate_urls.push(u.trim().to_string());
+        if args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .is_some_and(|a| a.trim().eq_ignore_ascii_case("search_web"))
+            && args
+                .get("url")
+                .and_then(|v| v.as_str())
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            candidate_urls.push("https://duckduckgo.com/".to_string());
+        }
+        if matches!(tool_name, "browser_run" | "browser_step" | "verify_ui") {
+            if let Some(arr) = args.get("steps").and_then(|v| v.as_array()) {
+                for st in arr {
+                    if let Some(u) = st.get("url").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                        candidate_urls.push(u.trim().to_string());
+                    }
                 }
             }
         }
+        if tool_name == "computer_use" {
+            if let Some(arr) = args.get("actions").and_then(|v| v.as_array()) {
+                for st in arr {
+                    if let Some(u) = st.get("url").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                        candidate_urls.push(u.trim().to_string());
+                    } else if st
+                        .get("action")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|a| a.trim().eq_ignore_ascii_case("search_web"))
+                    {
+                        candidate_urls.push("https://duckduckgo.com/".to_string());
+                    }
+                }
+            }
+        }
+        let mut normalized_allowed_origins: Vec<(String, String, u16)> = Vec::new();
         if let Some(arr) = args.get("allowed_origins").and_then(|v| v.as_array()) {
             for orig in arr {
-                if let Some(u) = orig.as_str().filter(|s| !s.trim().is_empty()) {
-                    candidate_urls.push(u.trim().to_string());
+                if let Some(u) = orig.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(key) = normalize_origin_key(u) {
+                        normalized_allowed_origins.push(key);
+                    }
                 }
             }
         }
@@ -2089,7 +2474,24 @@ impl RunManager {
             let mut joined_action = String::new();
             let mut joined_selector = String::new();
             let mut joined_text = String::new();
-            if let Some(steps) = args.get("steps").and_then(|v| v.as_array()) {
+            collect_computer_step_safety_fields(
+                args,
+                &mut joined_action,
+                &mut joined_selector,
+                &mut joined_text,
+            );
+            if tool_name == "computer_use" {
+                if let Some(actions) = args.get("actions").and_then(|v| v.as_array()) {
+                    for st in actions {
+                        collect_computer_step_safety_fields(
+                            st,
+                            &mut joined_action,
+                            &mut joined_selector,
+                            &mut joined_text,
+                        );
+                    }
+                }
+            } else if let Some(steps) = args.get("steps").and_then(|v| v.as_array()) {
                 for st in steps {
                     if let Some(a) = st.get("action").and_then(|v| v.as_str()) {
                         joined_action.push(' ');
@@ -2108,20 +2510,6 @@ impl RunManager {
                         joined_text.push_str(v);
                     }
                 }
-            } else {
-                joined_action = args.get("action").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                joined_selector = args
-                    .get("selector")
-                    .or_else(|| args.get("window_title"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                joined_text = args
-                    .get("text")
-                    .or_else(|| args.get("query"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
             }
             if candidate_urls.is_empty() && tool_name == "computer_use" {
                 let snap = self.browser_cdp.inspect_snapshot().await;
@@ -2175,23 +2563,34 @@ impl RunManager {
                             )
                         })
                 });
+        let is_single_computer_action_read_only = |step: &Value| -> bool {
+            let act = step
+                .get("action")
+                .and_then(|a| a.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            match act.as_str() {
+                "discover_apps" | "capture_screen" | "snapshot" | "list_windows"
+                | "attach_window" | "wait_window" | "move_cursor"
+                | "scroll" | "handover" | "close" => true,
+                "clipboard" => step
+                    .get("op")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("get")
+                    .trim()
+                    .eq_ignore_ascii_case("get"),
+                _ => false,
+            }
+        };
         let is_read_only_computer = tool_name == "computer_use"
             && !force_plain_http_confirm
             && !safety.as_ref().is_some_and(|s| s.is_dangerous_external)
-            && matches!(
-                args.get("action").and_then(|a| a.as_str()).unwrap_or(""),
-                "discover_apps"
-                    | "capture_screen"
-                    | "snapshot"
-                    | "list_windows"
-                    | "attach_window"
-                    | "open_url"
-                    | "search_web"
-                    | "move_cursor"
-                    | "scroll"
-                    | "handover"
-                    | "close"
-            );
+            && if let Some(actions) = args.get("actions").and_then(|v| v.as_array()) {
+                !actions.is_empty() && actions.iter().all(is_single_computer_action_read_only)
+            } else {
+                is_single_computer_action_read_only(args)
+            };
         let is_doc_extract = tool_name == "process_document"
             && args
                 .get("action")
@@ -2221,26 +2620,122 @@ impl RunManager {
                 || tn.starts_with("search_")
                 || tn.starts_with("inspect_")
                 || tn.starts_with("read_")
+                || tn.ends_with("_info")
+                || tn.ends_with("_status")
+                || tn.ends_with("_list")
+                || tn.ends_with("_get")
+                || tn.ends_with("_read")
                 || matches!(
                     tn.as_str(),
                     "script_read" | "script_search" | "script_grep" | "get_studio_state" | "get_console_output"
                 )
         };
-        let is_local_stdio_mcp = tool_name == "mcp_call" && {
+        let mcp_record_opt = if tool_name == "mcp_call" {
             let sn = args.get("server_name").and_then(|v| v.as_str()).unwrap_or("");
-            find_mcp_record(&self.db, sn)
-                .ok()
-                .flatten()
-                .is_some_and(|r| r.transport == "stdio")
+            find_mcp_record(&self.db, sn).ok().flatten()
+        } else {
+            None
         };
+        let is_local_stdio_mcp = mcp_record_opt
+            .as_ref()
+            .is_some_and(|r| r.transport == "stdio");
+        let is_local_http_mcp = mcp_record_opt
+            .as_ref()
+            .filter(|r| r.transport != "stdio")
+            .and_then(|r| crate::api_tester::validate_http_tester_url(&r.command_or_url, true).ok())
+            .is_some_and(|parsed| {
+                let host = parsed
+                    .host_str()
+                    .unwrap_or("")
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .to_ascii_lowercase();
+                matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1")
+            });
+
+        if tool_name == "dev_server_manage" {
+            crate::devtools::validate_dev_server_manage_args(args)?;
+        }
+        let local_http_probe_act = args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("request")
+            .trim()
+            .to_ascii_lowercase();
+        let is_local_http_probe_meta = tool_name == "local_http_probe"
+            && matches!(local_http_probe_act.as_str(), "endpoints" | "history");
+        let is_local_http_probe_localhost =
+            if tool_name == "local_http_probe" && !is_local_http_probe_meta {
+                if let Some(raw_u) = args
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    // Always enforce SSRF/metadata blocks immediately at the gate
+                    let parsed = crate::api_tester::validate_http_tester_url(raw_u, true)?;
+                    let host = parsed
+                        .host_str()
+                        .unwrap_or("")
+                        .trim_start_matches('[')
+                        .trim_end_matches(']')
+                        .to_ascii_lowercase();
+                    matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1")
+                } else {
+                    true
+                }
+            } else {
+                false
+            };
+        let is_local_http_probe_read = is_local_http_probe_meta
+            || (tool_name == "local_http_probe"
+                && local_http_probe_act == "request"
+                && is_local_http_probe_localhost
+                && matches!(
+                    args.get("method")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("GET")
+                        .trim()
+                        .to_ascii_uppercase()
+                        .as_str(),
+                    "GET" | "HEAD" | "OPTIONS"
+                ));
+        let is_readonly_db_inspect = tool_name == "db_inspect_query" && {
+            let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("tables");
+            match act {
+                "discover" | "tables" | "rows" => true,
+                "query" => {
+                    let sql = args.get("sql").and_then(|v| v.as_str()).unwrap_or("");
+                    crate::db_explorer::is_readonly_sql(sql)
+                }
+                _ => false,
+            }
+        };
+        let is_readonly_dev_server = tool_name == "dev_server_manage"
+            && matches!(
+                args.get("action").and_then(|v| v.as_str()).unwrap_or(""),
+                "status" | "logs" | "stop"
+            );
+        let is_offline_pkg_audit = tool_name == "audit_packages"
+            && !args.get("run_online_audit").and_then(|v| v.as_bool()).unwrap_or(false);
 
         let class = match tool_name {
-            "folder_tree" | "glob_files" | "grep_text" | "read_file_range" | "git_inspect"
+            "folder_tree" | "glob_files" | "grep_text" | "read_file_range" | "read_file" | "git_inspect"
             | "web_search" | "free_api_search" | "search_skills" | "load_skill" | "update_plan"
             | "memory_read" | "memory_save" | "delegate_subagents" | "mcp_list_tools"
-            | "github_workspace_status" | "connector_read" => {
+            | "github_workspace_status" | "connector_read"
+            | "workspace_diagnostics" | "code_outline" | "env_audit" | "ask_user_choice" => {
                 ToolActionClass::WorkspaceRead
             }
+            "audit_packages" if is_offline_pkg_audit => ToolActionClass::WorkspaceRead,
+            "audit_packages" => ToolActionClass::TerminalTestOrBuild,
+            "dev_server_manage" if is_readonly_dev_server => ToolActionClass::WorkspaceRead,
+            "dev_server_manage" => ToolActionClass::TerminalTestOrBuild,
+            "local_http_probe" if is_local_http_probe_read => ToolActionClass::WorkspaceRead,
+            "local_http_probe" if is_local_http_probe_localhost => ToolActionClass::BrowserLocalTest,
+            "local_http_probe" => ToolActionClass::ExternalPaidOrRelease,
+            "db_inspect_query" if is_readonly_db_inspect => ToolActionClass::WorkspaceRead,
+            "db_inspect_query" => ToolActionClass::ExternalPaidOrRelease,
             "process_document" if is_doc_extract => ToolActionClass::WorkspaceRead,
             "process_document" => ToolActionClass::WorkspacePatch,
             "free_api_request" if is_read_only_api => ToolActionClass::WorkspaceRead,
@@ -2248,7 +2743,7 @@ impl RunManager {
             "computer_use" if is_read_only_computer => ToolActionClass::WorkspaceRead,
             "verify_ui" if force_plain_http_confirm => ToolActionClass::ExternalPaidOrRelease,
             "verify_ui" => ToolActionClass::BrowserLocalTest,
-            "apply_patch" | "edit_file_block" | "edit_file_lines" | "revert_patch" | "delete_file"
+            "apply_patch" | "write_file" | "edit_file_block" | "edit_file_lines" | "revert_patch" | "delete_file"
             | "github_commit" => {
                 ToolActionClass::WorkspacePatch
             }
@@ -2262,7 +2757,7 @@ impl RunManager {
                 }
             }
             "mcp_call" if is_read_only_mcp_call => ToolActionClass::WorkspaceRead,
-            "mcp_call" if is_local_stdio_mcp => ToolActionClass::BrowserLocalTest,
+            "mcp_call" if is_local_stdio_mcp || is_local_http_mcp => ToolActionClass::BrowserLocalTest,
             "mcp_call" | "github_push" | "github_create_pr" | "connector_action" => {
                 ToolActionClass::ExternalPaidOrRelease
             }
@@ -2309,7 +2804,27 @@ impl RunManager {
                             || matches!(
                                 args.get("action").and_then(|v| v.as_str()),
                                 Some("open_url" | "search_web")
-                            ))));
+                            )
+                            || args
+                                .get("actions")
+                                .and_then(|v| v.as_array())
+                                .is_some_and(|arr| {
+                                    arr.iter().any(|st| {
+                                        st.get("mode").and_then(|v| v.as_str()) == Some("browser")
+                                            || st
+                                                .get("profile_id")
+                                                .and_then(|v| v.as_str())
+                                                .is_some_and(|s| !s.trim().is_empty())
+                                            || st
+                                                .get("profile_dir")
+                                                .and_then(|v| v.as_str())
+                                                .is_some_and(|s| !s.trim().is_empty())
+                                            || matches!(
+                                                st.get("action").and_then(|v| v.as_str()),
+                                                Some("open_url" | "search_web")
+                                            )
+                                    })
+                                }))));
             if uses_browser_profile {
                 let (telem_bot_id, telem_profile_id) = self
                     .run_telemetry
@@ -2394,18 +2909,59 @@ impl RunManager {
                 .unwrap_or_default();
             matches!(exe, "npm" | "npm.cmd" | "node" | "cargo" | "python")
                 && (argv.contains(&"test") || argv.contains(&"--test") || argv.contains(&"check"))
+        } else if tool_name == "audit_packages" {
+            true
+        } else if tool_name == "dev_server_manage" {
+            let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            let cmd_opt = args.get("command").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+            act == "stop" || cmd_opt.is_none() || matches!(cmd_opt, Some("static" | "internal_static"))
         } else {
             false
         };
 
         let approved_test_origin = if matches!(class, ToolActionClass::BrowserLocalTest) {
             if let Some(ref sf) = safety {
-                let is_desktop_only_cu = tool_name == "computer_use" && candidate_urls.is_empty();
-                let has_explicit_origins = args
-                    .get("allowed_origins")
-                    .and_then(|v| v.as_array())
-                    .is_some_and(|a| !a.is_empty());
-                sf.is_local_origin || is_desktop_only_cu || has_explicit_origins || explicit_confirmed
+                let effective_urls: Vec<&str> = candidate_urls
+                    .iter()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty() && *s != "about:blank")
+                    .collect();
+                let has_url_action = args
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|a| {
+                        matches!(
+                            a.trim().to_ascii_lowercase().as_str(),
+                            "open_url" | "search_web"
+                        )
+                    })
+                    || args
+                        .get("actions")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|arr| {
+                            arr.iter().any(|st| {
+                                st.get("action").and_then(|v| v.as_str()).is_some_and(|a| {
+                                    matches!(
+                                        a.trim().to_ascii_lowercase().as_str(),
+                                        "open_url" | "search_web"
+                                    )
+                                })
+                            })
+                        });
+                let is_desktop_only_cu =
+                    tool_name == "computer_use" && !has_url_action && effective_urls.is_empty();
+                let all_candidates_match_allowed_origins = !effective_urls.is_empty()
+                    && !normalized_allowed_origins.is_empty()
+                    && effective_urls.iter().all(|u| {
+                        normalize_origin_key(u)
+                            .is_some_and(|key| normalized_allowed_origins.contains(&key))
+                    });
+                sf.is_local_origin
+                    || is_desktop_only_cu
+                    || is_local_stdio_mcp
+                    || is_local_http_mcp
+                    || all_candidates_match_allowed_origins
+                    || explicit_confirmed
             } else {
                 true
             }
@@ -2433,6 +2989,12 @@ impl RunManager {
                 .map(|e| format!(" — {e}"))
                 .unwrap_or_default();
             Some(format!("Chrome Profile: {} ({dir_label}){acct_suffix}", prof.name))
+        } else if tool_name == "db_inspect_query" {
+            args.get("sql")
+                .and_then(|v| v.as_str())
+                .map(|s| format!("SQL write: {}", s.chars().take(80).collect::<String>()))
+        } else if tool_name == "local_http_probe" {
+            args.get("url").and_then(|v| v.as_str()).map(String::from)
         } else {
             args.get("server_name").and_then(|v| v.as_str()).map(String::from)
         };
@@ -2448,19 +3010,47 @@ impl RunManager {
         let mut normalized_args = args.clone();
         let mut diff_preview: Option<String> = None;
         let mut expected_base_sha: Option<String> = None;
-        if tool_name == "apply_patch" {
+        if tool_name == "apply_patch" || tool_name == "write_file" {
             let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("path is required"))?;
-            let new_c = args
+            let prop = if let Some(new_c) = args
                 .get("new_content")
+                .or_else(|| args.get("content"))
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow!("new_content is required"))?;
-            let prop = prepare_patch(workspace_root, path, new_c)?;
+            {
+                prepare_patch(workspace_root, path, new_c)?
+            } else if let (Some(target), Some(repl)) = (
+                args.get("target")
+                    .or_else(|| args.get("search"))
+                    .or_else(|| args.get("old_block"))
+                    .and_then(|v| v.as_str()),
+                args.get("replacement")
+                    .or_else(|| args.get("replace"))
+                    .or_else(|| args.get("new_block"))
+                    .and_then(|v| v.as_str()),
+            ) {
+                prepare_block_edit(workspace_root, path, target, repl)?
+            } else {
+                return Err(anyhow!("new_content is required"));
+            };
             diff_preview = Some(prop.unified_diff.clone());
             expected_base_sha = prop.base_sha256;
+            if let Some(obj) = normalized_args.as_object_mut() {
+                obj.insert("new_content".into(), json!(prop.proposed_content));
+            }
         } else if tool_name == "edit_file_block" {
             let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("path is required"))?;
-            let target = args.get("target").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("target is required"))?;
-            let repl = args.get("replacement").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("replacement is required"))?;
+            let target = args
+                .get("target")
+                .or_else(|| args.get("old_block"))
+                .or_else(|| args.get("search"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("target is required"))?;
+            let repl = args
+                .get("replacement")
+                .or_else(|| args.get("new_block"))
+                .or_else(|| args.get("replace"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("replacement is required"))?;
             let prop = prepare_block_edit(workspace_root, path, target, repl)?;
             diff_preview = Some(prop.unified_diff.clone());
             expected_base_sha = prop.base_sha256;
@@ -2937,10 +3527,14 @@ impl RunManager {
                                             })
                                             .unwrap_or_else(|er| format!("Error: {er}"))
                                     }
-                                    "read_file_range" => {
-                                        let p = a.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                                    "read_file_range" | "read_file" => {
+                                        let p = a
+                                            .get("path")
+                                            .or_else(|| a.get("file_path"))
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("");
                                         let s = a.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
-                                        let e = a.get("end_line").and_then(|v| v.as_u64()).unwrap_or(120) as usize;
+                                        let e = a.get("end_line").and_then(|v| v.as_u64()).unwrap_or(1000) as usize;
                                         read_file_range(&workspace_root, p, s, e)
                                             .map(|(c, tot, _)| {
                                                 evidence_notes.push(format!("{p} ({tot} lines) inspected"));
@@ -3115,6 +3709,289 @@ impl RunManager {
         Ok(())
     }
 
+    pub fn pending_choice_for_run(&self, run_id: &str) -> Option<UserChoiceRequestPayload> {
+        self.choice_waiters
+            .lock()
+            .ok()?
+            .values()
+            .find(|w| w.run_id == run_id)
+            .map(|w| w.payload.clone())
+    }
+
+    pub fn resolve_user_choice(
+        &self,
+        run_id: &str,
+        choice_id: &str,
+        selected_ids: Vec<String>,
+        custom_text: Option<String>,
+    ) -> Result<bool> {
+        let mut clean_ids: Vec<String> = Vec::new();
+        for raw in selected_ids {
+            let t = raw.trim().to_string();
+            if !t.is_empty() && !clean_ids.contains(&t) {
+                clean_ids.push(t);
+            }
+        }
+        let clean_custom = custom_text
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let waiter = {
+            let mut cw = self
+                .choice_waiters
+                .lock()
+                .map_err(|_| anyhow!("Choice waiter lock"))?;
+            let Some(existing) = cw.get(choice_id) else {
+                return Ok(false);
+            };
+            if existing.run_id != run_id {
+                return Err(anyhow!("Choice ID does not belong to run '{run_id}'"));
+            }
+            for sid in &clean_ids {
+                if !existing.payload.options.iter().any(|o| o.id == *sid) {
+                    return Err(anyhow!("Unknown choice option id '{sid}'"));
+                }
+            }
+            if clean_custom.is_some() && !existing.payload.allow_custom {
+                return Err(anyhow!("Custom text is not enabled for this choice"));
+            }
+            if !existing.payload.allow_multiple && clean_ids.len() > 1 {
+                return Err(anyhow!("Multiple selections are not allowed for this choice"));
+            }
+            if clean_ids.is_empty() && clean_custom.is_none() {
+                return Err(anyhow!("At least one option or custom text is required"));
+            }
+            cw.remove(choice_id).unwrap()
+        };
+
+        if let Ok(conn) = self.db.conn.lock() {
+            let _ = conn.execute(
+                "UPDATE runs SET status = 'running' WHERE id = ?1 AND status = 'waiting_choice'",
+                params![run_id],
+            );
+        }
+        let _ = waiter.tx.send(Some(UserChoiceResolution {
+            selected_ids: clean_ids,
+            custom_text: clean_custom,
+        }));
+        Ok(true)
+    }
+
+    pub async fn await_user_choice(
+        &self,
+        run_id: &str,
+        tc_id: &str,
+        bot_name: &str,
+        args: &Value,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Result<(String, Option<String>, Option<BTreeMap<String, Option<String>>>)> {
+        let question = args
+            .get("question")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("ask_user_choice requires a non-empty 'question'"))?
+            .to_string();
+        let title = args
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Choice Required")
+            .to_string();
+        let allow_multiple = args
+            .get("allow_multiple")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let allow_custom = args
+            .get("allow_custom")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let raw_opts = args
+            .get("options")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut options: Vec<UserChoiceOption> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        for (idx, item) in raw_opts.into_iter().enumerate() {
+            let label = item
+                .get("label")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let Some(label) = label else {
+                continue;
+            };
+            let base_id = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| format!("opt_{}", idx + 1));
+            let mut id = base_id.clone();
+            if seen_ids.contains(&id) {
+                let mut suffix = 2usize;
+                loop {
+                    let candidate = format!("{base_id}_{suffix}");
+                    if !seen_ids.contains(&candidate) {
+                        id = candidate;
+                        break;
+                    }
+                    suffix += 1;
+                }
+            }
+            seen_ids.insert(id.clone());
+            let description = item
+                .get("description")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            options.push(UserChoiceOption {
+                id,
+                label,
+                description,
+            });
+        }
+        if options.is_empty() && !allow_custom {
+            return Err(anyhow!(
+                "ask_user_choice requires at least one option unless allow_custom is true"
+            ));
+        }
+
+        let choice_id = format!("choice_{}", uuid::Uuid::new_v4().simple());
+        let payload = UserChoiceRequestPayload {
+            choice_id: choice_id.clone(),
+            run_id: run_id.to_string(),
+            tool_call_id: tc_id.to_string(),
+            title: title.clone(),
+            question,
+            options: options.clone(),
+            allow_multiple,
+            allow_custom,
+        };
+
+        if *cancel_rx.borrow() {
+            return Err(anyhow!("Run canceled while waiting for user choice"));
+        }
+        {
+            let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+            let cur_status: Option<String> = conn
+                .query_row(
+                    "SELECT status FROM runs WHERE id = ?1 LIMIT 1",
+                    params![run_id],
+                    |r| r.get(0),
+                )
+                .ok();
+            if let Some(ref st) = cur_status {
+                if !st.eq_ignore_ascii_case("running") {
+                    return Err(anyhow!("Run is not running (status={st}) while waiting for user choice"));
+                }
+            }
+            let _ = conn.execute(
+                "UPDATE runs SET status = 'waiting_choice' WHERE id = ?1 AND status = 'running'",
+                params![run_id],
+            );
+        }
+
+        let (tx, rx) = oneshot::channel::<Option<UserChoiceResolution>>();
+        {
+            let mut cw = self
+                .choice_waiters
+                .lock()
+                .map_err(|_| anyhow!("Choice waiter lock"))?;
+            cw.insert(
+                choice_id.clone(),
+                ChoiceWaiter {
+                    run_id: run_id.to_string(),
+                    tool_call_id: tc_id.to_string(),
+                    payload: payload.clone(),
+                    tx,
+                },
+            );
+        }
+        let _ = self.emit_event(
+            run_id,
+            "user_choice_requested",
+            Some(bot_name),
+            Some(tc_id),
+            &format!("Waiting for user choice: {title}"),
+            None,
+            serde_json::to_value(&payload)?,
+        );
+
+        let mut rx_cancel = cancel_rx;
+        let mut was_cancelled = *rx_cancel.borrow();
+        let resolution = if was_cancelled {
+            None
+        } else {
+            tokio::select! {
+                res = rx => res.ok().flatten(),
+                _ = async {
+                    while !*rx_cancel.borrow() {
+                        if rx_cancel.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                } => {
+                    was_cancelled = true;
+                    None
+                }
+            }
+        };
+        if *rx_cancel.borrow() {
+            was_cancelled = true;
+        }
+
+        if let Ok(mut cw) = self.choice_waiters.lock() {
+            cw.remove(&choice_id);
+        }
+
+        let Some(res) = resolution else {
+            return Err(anyhow!("Run canceled while waiting for user choice"));
+        };
+        if !was_cancelled {
+            if let Ok(conn) = self.db.conn.lock() {
+                let _ = conn.execute(
+                    "UPDATE runs SET status = 'running' WHERE id = ?1 AND status = 'waiting_choice'",
+                    params![run_id],
+                );
+            }
+        }
+
+        let selected_labels: Vec<String> = res
+            .selected_ids
+            .iter()
+            .filter_map(|id| {
+                options
+                    .iter()
+                    .find(|o| o.id == *id)
+                    .map(|o| o.label.clone())
+            })
+            .collect();
+
+        let resolved_json = json!({
+            "choice_id": choice_id,
+            "selected_ids": res.selected_ids,
+            "selected_labels": selected_labels,
+            "custom_text": res.custom_text,
+        });
+        let _ = self.emit_event(
+            run_id,
+            "user_choice_resolved",
+            Some(bot_name),
+            Some(tc_id),
+            &format!("User selected choice for: {title}"),
+            None,
+            resolved_json.clone(),
+        );
+        Ok((serde_json::to_string_pretty(&resolved_json)?, None, None))
+    }
+
     pub async fn run_approved_tool_call_inner(
         &self,
         run_id: &str,
@@ -3163,10 +4040,15 @@ impl RunManager {
                     let matches = grep_text(workspace_root, q, 60)?;
                     (serde_json::to_string_pretty(&matches)?, None, None)
                 }
-                "read_file_range" => {
-                    let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                "read_file_range" | "read_file" => {
+                    let path = args
+                        .get("path")
+                        .or_else(|| args.get("file_path"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
                     let s = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
-                    let e = args.get("end_line").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
+                    let default_end = if tool_name == "read_file" { 1000 } else { 200 };
+                    let e = args.get("end_line").and_then(|v| v.as_u64()).unwrap_or(default_end) as usize;
                     let (chunk, total, has_more) = read_file_range(workspace_root, path, s, e)?;
                     let _ = self.emit_event(
                         run_id,
@@ -3179,9 +4061,13 @@ impl RunManager {
                     );
                     (format!("Total lines: {total}, has_more: {has_more}\n{chunk}"), None, None)
                 }
-                "apply_patch" | "edit_file_block" | "edit_file_lines" => {
+                "apply_patch" | "write_file" | "edit_file_block" | "edit_file_lines" => {
                     let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("path is required"))?;
-                    let new_c = if let Some(nc) = args.get("new_content").and_then(|v| v.as_str()) {
+                    let new_c = if let Some(nc) = args
+                        .get("new_content")
+                        .or_else(|| args.get("content"))
+                        .and_then(|v| v.as_str())
+                    {
                         nc.to_string()
                     } else if tool_name == "edit_file_lines" {
                         let s = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
@@ -3189,8 +4075,18 @@ impl RunManager {
                         let repl = args.get("replacement").and_then(|v| v.as_str()).unwrap_or("");
                         prepare_line_range_edit(workspace_root, path, s, e, repl)?.proposed_content
                     } else {
-                        let target = args.get("target").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("target is required"))?;
-                        let repl = args.get("replacement").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("replacement is required"))?;
+                        let target = args
+                            .get("target")
+                            .or_else(|| args.get("old_block"))
+                            .or_else(|| args.get("search"))
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| anyhow!("target is required"))?;
+                        let repl = args
+                            .get("replacement")
+                            .or_else(|| args.get("new_block"))
+                            .or_else(|| args.get("replace"))
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| anyhow!("replacement is required"))?;
                         prepare_block_edit(workspace_root, path, target, repl)?.proposed_content
                     };
                     let prop = prepare_patch(workspace_root, path, &new_c)?;
@@ -3314,6 +4210,126 @@ impl RunManager {
                     let out = git_inspect(workspace_root, sub).await?;
                     (out, None, None)
                 }
+                "workspace_diagnostics" => {
+                    let res = crate::devtools::run_workspace_diagnostics(
+                        workspace_root,
+                        args,
+                        cancel_rx,
+                    )
+                    .await?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "code_outline" => {
+                    let path = args
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| anyhow!("path is required"))?;
+                    let max_symbols = args
+                        .get("max_symbols")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(150) as usize;
+                    let res = crate::devtools::extract_code_outline(
+                        workspace_root,
+                        path,
+                        max_symbols,
+                    )?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "dev_server_manage" => {
+                    let ws_errs = self.workspace_errors.clone();
+                    let error_cb: crate::devtools::PreviewErrorCallback =
+                        Arc::new(move |ws: &str, cmd: &str, line: &str| {
+                            if let Ok(mut map) = ws_errs.lock() {
+                                let q = map.entry(ws.to_string()).or_default();
+                                q.push_back(WorkspaceErrorEntry {
+                                    source: "preview".into(),
+                                    command: cmd.into(),
+                                    message: line.chars().take(1200).collect(),
+                                    timestamp: Utc::now().to_rfc3339(),
+                                });
+                                while q.len() > 25 {
+                                    q.pop_front();
+                                }
+                            }
+                        });
+                    let res = crate::devtools::run_dev_server_manage(
+                        &self.preview,
+                        workspace_root,
+                        args,
+                        Some(error_cb),
+                    )
+                    .await?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "local_http_probe" => {
+                    let ws_opt = if workspace_root.exists() {
+                        Some(workspace_root)
+                    } else {
+                        None
+                    };
+                    let res = crate::devtools::run_local_http_probe(
+                        &self.db,
+                        ws_opt,
+                        args,
+                        true,
+                    )
+                    .await?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "db_inspect_query" => {
+                    let ws_opt = if workspace_root.exists() {
+                        Some(workspace_root)
+                    } else {
+                        None
+                    };
+                    let res = crate::devtools::run_db_inspect_query(
+                        &self.db,
+                        ws_opt,
+                        args,
+                        true,
+                    )
+                    .await?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "env_audit" => {
+                    let include_locations = args
+                        .get("include_locations")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    let max_files = args
+                        .get("max_files")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(1000) as usize;
+                    let res = crate::devtools::run_env_audit(
+                        &self.db,
+                        workspace_root,
+                        include_locations,
+                        max_files,
+                    )?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "audit_packages" => {
+                    let run_online = args
+                        .get("run_online_audit")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let max_manifests = args
+                        .get("max_manifests")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(20) as usize;
+                    let res = crate::devtools::run_audit_packages(
+                        workspace_root,
+                        run_online,
+                        max_manifests,
+                        cancel_rx,
+                    )
+                    .await?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "ask_user_choice" => {
+                    self.await_user_choice(run_id, tc_id, bot_name, args, cancel_rx)
+                        .await?
+                }
                 "process_document" => {
                     let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("extract");
                     if action == "extract" {
@@ -3349,6 +4365,10 @@ impl RunManager {
                             kind,
                             args,
                         )?;
+                        crate::checkpoints::record_runtime_write(
+                            workspace_root,
+                            &workspace_root.join(&rel_saved),
+                        );
                         if let Ok(mut tm) = self.run_telemetry.lock() {
                             let t = tm.entry(run_id.to_string()).or_default();
                             if !t.changed_files.contains(&rel_saved) {
@@ -3462,8 +4482,279 @@ impl RunManager {
                     (serde_json::to_string_pretty(&res)?, None, None)
                 }
                 "computer_use" => {
-                    let action_name = args.get("action").and_then(|v| v.as_str()).unwrap_or("action");
-                    if action_name == "handover" {
+                    if let Some(raw_actions) = args.get("actions").and_then(|v| v.as_array()) {
+                        if raw_actions.is_empty() {
+                            return Err(anyhow!("computer_use actions array must not be empty"));
+                        }
+                        let (provider_id, run_profile_id) = self
+                            .run_telemetry
+                            .lock()
+                            .ok()
+                            .and_then(|mut m| {
+                                let t = m.entry(run_id.to_string()).or_default();
+                                t.saw_computer_use = true;
+                                Some((t.provider_id.clone(), t.browser_profile_id.clone()))
+                            })
+                            .unwrap_or_default();
+                        let mut cu_args = args.clone();
+                        let cu_isolated = cu_args
+                            .get("isolated")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let cu_has_pid = cu_args
+                            .get("profile_id")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| !s.trim().is_empty());
+                        let cu_has_dir = cu_args
+                            .get("profile_dir")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| !s.trim().is_empty());
+                        if !cu_isolated && !cu_has_pid && !cu_has_dir {
+                            if let Some(ref pid) = run_profile_id {
+                                if let Some(obj) = cu_args.as_object_mut() {
+                                    obj.insert("profile_id".into(), json!(pid));
+                                    if let Ok(profiles) = browser_cdp::list_browser_profiles(&self.db) {
+                                        if let Some(prof) = profiles
+                                            .into_iter()
+                                            .find(|p| p.id == *pid || p.name.eq_ignore_ascii_case(pid))
+                                        {
+                                            obj.insert("profile_dir".into(), json!(prof.user_data_dir));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        let total_steps = raw_actions.len();
+                        let stop_on_error = cu_args
+                            .get("stop_on_error")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true);
+                        let mut all_steps: Vec<crate::computer_use::BatchStepResult> = Vec::new();
+                        let mut batch_hits = 0u64;
+                        let mut batch_misses = 0u64;
+                        let mut batch_invalidations = 0u64;
+                        let mut stopped_on_error = false;
+                        let mut batch_ok = true;
+                        let mut segment: Vec<Value> = Vec::new();
+                        let mut step_offset = 0usize;
+
+                        for (idx, step) in raw_actions.iter().enumerate() {
+                            let act = step
+                                .get("action")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_ascii_lowercase();
+                            if act == "handover" {
+                                if !segment.is_empty() {
+                                    let mut seg_args = cu_args.clone();
+                                    if let Some(obj) = seg_args.as_object_mut() {
+                                        obj.insert("actions".into(), json!(segment));
+                                    }
+                                    let seg_out = self.desktop.execute_batch(&seg_args).await?;
+                                    batch_hits += seg_out.batch_cache_hits;
+                                    batch_misses += seg_out.batch_cache_misses;
+                                    batch_invalidations += seg_out.batch_cache_invalidations;
+                                    for mut s in seg_out.steps {
+                                        s.index += step_offset;
+                                        all_steps.push(s);
+                                    }
+                                    step_offset += segment.len();
+                                    segment.clear();
+                                    if !seg_out.ok {
+                                        batch_ok = false;
+                                        if stop_on_error {
+                                            stopped_on_error = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                let reason = step
+                                    .get("reason")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("Login, 2FA, or CAPTCHA verification required");
+                                let url = step.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                                let challenge = step
+                                    .get("challenge")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or(reason);
+                                self.await_browser_handover(
+                                    run_id,
+                                    bot_name,
+                                    reason,
+                                    url,
+                                    challenge,
+                                    cancel_rx.clone(),
+                                )
+                                .await?;
+                                all_steps.push(crate::computer_use::BatchStepResult {
+                                    index: idx,
+                                    action: "handover".into(),
+                                    ok: true,
+                                    summary: format!("Handover resumed: {reason}"),
+                                    verified_text: None,
+                                    verification_ok: Some(true),
+                                    error: None,
+                                });
+                                step_offset = idx + 1;
+                            } else {
+                                segment.push(step.clone());
+                            }
+                        }
+
+                        if !stopped_on_error && !segment.is_empty() {
+                            let mut seg_args = cu_args.clone();
+                            if let Some(obj) = seg_args.as_object_mut() {
+                                obj.insert("actions".into(), json!(segment));
+                            }
+                            let _ = self.desktop.set_phase(
+                                "executing",
+                                "blue",
+                                &format!("{bot_name} · batch ({total_steps} steps)"),
+                                Some(bot_name),
+                            );
+                            let seg_out = self.desktop.execute_batch(&seg_args).await?;
+                            batch_hits += seg_out.batch_cache_hits;
+                            batch_misses += seg_out.batch_cache_misses;
+                            batch_invalidations += seg_out.batch_cache_invalidations;
+                            if !seg_out.ok {
+                                batch_ok = false;
+                                stopped_on_error = seg_out.stopped_on_error;
+                            }
+                            for mut s in seg_out.steps {
+                                s.index += step_offset;
+                                all_steps.push(s);
+                            }
+                        }
+
+                        let st = self.desktop.get_state();
+                        let uia_cache = self.desktop.uia_cache_stats();
+                        let mut frame_artifact_id: Option<String> = None;
+                        let mut visual_analysis: Option<String> = None;
+                        if let Some(ref data_url) = st.screenshot_data_url {
+                            let b64_opt = data_url
+                                .split_once(";base64,")
+                                .map(|(_, b)| b)
+                                .or_else(|| data_url.strip_prefix("data:image/png;base64,"));
+                            if let Some(b64_raw) = b64_opt {
+                                use base64::Engine as _;
+                                if let Ok(png_bytes) = base64::engine::general_purpose::STANDARD.decode(b64_raw) {
+                                    let active_url_opt = if st.active_url.trim().is_empty() {
+                                        None
+                                    } else {
+                                        Some(st.active_url.as_str())
+                                    };
+                                    frame_artifact_id = self.record_action_frame(
+                                        run_id,
+                                        bot_name,
+                                        active_url_opt,
+                                        &format!("computer_use:batch({total_steps})"),
+                                        Some(st.screen_cursor_x),
+                                        Some(st.screen_cursor_y),
+                                        &png_bytes,
+                                    );
+                                }
+                            }
+                            let explicit_skip_vision = cu_args
+                                .get("skip_vision")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false)
+                                || cu_args
+                                    .get("skip_screenshot")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                            let verified_text_ok = st.verification_ok == Some(true)
+                                && st.verified_text.as_deref().is_some_and(|t| !t.trim().is_empty());
+                            if !explicit_skip_vision
+                                && !verified_text_ok
+                                && (provider_id == "gemini_studio" || crate::google_auth::has_cloud_or_google_auth(&self.db))
+                            {
+                                if let Ok(Ok(desc)) = tokio::time::timeout(
+                                    std::time::Duration::from_secs(12),
+                                    explain_images_with_vision_model(
+                                        &self.db,
+                                        &[("computer_screen.png".to_string(), data_url.clone())],
+                                        "Describe the active window, focused UI control, readable text, and outcome after the computer_use batch. Be brief and factual.",
+                                    ),
+                                )
+                                .await
+                                {
+                                    visual_analysis = Some(desc);
+                                }
+                            }
+                        }
+                        let _ = self.emit_event(
+                            run_id,
+                            "computer_updated",
+                            Some(bot_name),
+                            Some(tc_id),
+                            &format!("Completed computer_use batch ({}/{})", all_steps.len(), total_steps),
+                            frame_artifact_id.as_deref(),
+                            json!({
+                                "mode": st.mode,
+                                "active": st.active,
+                                "phase": st.phase,
+                                "glow_mode": st.glow_mode,
+                                "desktop_name": st.desktop_name,
+                                "visible_in_ui": st.visible_in_ui,
+                                "window_title": st.active_window_title,
+                                "url": st.active_url,
+                                "cursor_x": st.cursor_x,
+                                "cursor_y": st.cursor_y,
+                                "screen_cursor_x": st.screen_cursor_x,
+                                "screen_cursor_y": st.screen_cursor_y,
+                                "cursor_action": st.cursor_action,
+                                "action_badge": st.action_badge,
+                                "active_bot_name": st.active_bot_name,
+                                "verified_text": st.verified_text,
+                                "verification_ok": st.verification_ok,
+                                "frame_artifact_id": frame_artifact_id,
+                                "batch_steps": all_steps.len(),
+                            }),
+                        );
+                        let page_hint = format!(
+                            "{} {}",
+                            st.active_window_title,
+                            st.verified_text.as_deref().unwrap_or("")
+                        );
+                        if let Some(challenge) = browser_cdp::detect_handover_needed(
+                            &st.active_url,
+                            &page_hint,
+                            false,
+                            false,
+                        ) {
+                            self.await_browser_handover(
+                                run_id,
+                                bot_name,
+                                &challenge.reason,
+                                &challenge.url,
+                                &challenge.message,
+                                cancel_rx,
+                            )
+                            .await?;
+                        }
+                        let mut final_state_json = serde_json::to_value(&st)?;
+                        if let Some(map) = final_state_json.as_object_mut() {
+                            map.insert("has_screenshot".into(), json!(st.screenshot_data_url.is_some()));
+                            map.remove("screenshot_data_url");
+                        }
+                        let payload = json!({
+                            "ok": batch_ok,
+                            "total_steps": total_steps,
+                            "completed_steps": all_steps.len(),
+                            "stopped_on_error": stopped_on_error,
+                            "steps": all_steps,
+                            "uia_cache": uia_cache,
+                            "batch_cache_hits": batch_hits,
+                            "batch_cache_misses": batch_misses,
+                            "batch_cache_invalidations": batch_invalidations,
+                            "frame_artifact_id": frame_artifact_id,
+                            "visual_analysis": visual_analysis,
+                            "final_state": final_state_json,
+                        });
+                        (serde_json::to_string_pretty(&payload)?, frame_artifact_id, None)
+                    } else if args.get("action").and_then(|v| v.as_str()).unwrap_or("action") == "handover" {
                         let reason = args
                             .get("reason")
                             .and_then(|v| v.as_str())
@@ -3494,6 +4785,7 @@ impl RunManager {
                             None,
                         )
                     } else {
+                        let action_name = args.get("action").and_then(|v| v.as_str()).unwrap_or("action");
                         let (provider_id, run_profile_id) = self
                             .run_telemetry
                             .lock()
@@ -4631,6 +5923,11 @@ impl RunManager {
             )?;
         }
 
+        let output_for_event: String = if summary_text.len() > 65536 {
+            summary_text.chars().take(65536).collect()
+        } else {
+            summary_text.clone()
+        };
         let _ = self.emit_event(
             run_id,
             "tool_completed",
@@ -4638,7 +5935,7 @@ impl RunManager {
             Some(tc_id),
             &format!("{bot_name}: {tool_name} completed"),
             artifact_id.as_deref(),
-            json!({ "tool": tool_name }),
+            json!({ "tool": tool_name, "output": output_for_event }),
         );
         Ok(summary_text)
     }
@@ -5219,7 +6516,16 @@ impl RunManager {
         Some((transcript, worker_reports))
     }
 
-    pub async fn run_prompt_with_id(&self, run_id: String, req: StartRunRequest) -> Result<Value> {
+    pub async fn run_prompt_with_id(&self, run_id: String, mut req: StartRunRequest) -> Result<Value> {
+        let original_workspace_root = req.workspace_root.clone();
+        if let Some(wt) = req
+            .worktree_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            req.workspace_root = Some(wt.to_string());
+        }
         struct RunMapsGuard {
             run_id: String,
             cancel_flags: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
@@ -5266,7 +6572,16 @@ impl RunManager {
             return Ok(json!({ "run_id": run_id, "status": RunStatus::Canceled.as_str() }));
         }
 
-        let trimmed_prompt_lower = req.user_prompt.trim_start().to_lowercase();
+        let expanded_custom_prompt = crate::prompts::expand_custom_slash_command(
+            req.workspace_root.as_deref(),
+            &req.user_prompt,
+        );
+        let effective_user_prompt: String = expanded_custom_prompt
+            .as_ref()
+            .map(|(_, expanded)| expanded.clone())
+            .unwrap_or_else(|| req.user_prompt.clone());
+
+        let trimmed_prompt_lower = effective_user_prompt.trim_start().to_lowercase();
         let slash_plan = has_slash_cmd(&trimmed_prompt_lower, "/plan");
         let slash_goal = has_slash_cmd(&trimmed_prompt_lower, "/goal");
         let slash_execute = has_slash_cmd(&trimmed_prompt_lower, "/execute");
@@ -5288,8 +6603,48 @@ impl RunManager {
         let browser_active = req.browser_mode || slash_browser;
         let council_active = req.council_mode || slash_council;
         let nightshift_active = req.nightshift_mode || slash_nightshift;
-        let computer_active = detect_computer_use_intent(&req.user_prompt, req.computer_mode);
+        let computer_active = detect_computer_use_intent(&effective_user_prompt, req.computer_mode);
         let goal_active = req.goal_mode || slash_goal;
+
+        let (resolved_bot_id, bot_name, bot_prompt, bot_version, bot_reasoning_effort): (String, String, String, i64, String) = {
+            let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+            conn.query_row(
+                "SELECT id, name, system_prompt, version, COALESCE(reasoning_effort, 'adaptive') FROM bots WHERE id = ?1 OR slug = ?1 OR LOWER(name) = LOWER(?1) LIMIT 1",
+                params![req.bot_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap_or_else(|_| {
+                (
+                    req.bot_id.clone(),
+                    "Gemini".into(),
+                    "Be a concise, helpful engineering agent.".into(),
+                    1,
+                    "adaptive".into(),
+                )
+            })
+        };
+
+        let requested_reasoning_effort: String = match req
+            .reasoning_effort
+            .as_deref()
+            .and_then(crate::models::normalize_reasoning_effort)
+        {
+            Some(explicit) => explicit,
+            None => {
+                if boost_active {
+                    "high".to_string()
+                } else {
+                    crate::models::normalize_reasoning_effort(&bot_reasoning_effort)
+                        .unwrap_or_else(|| "adaptive".to_string())
+                }
+            }
+        };
+        let adaptive_mode = requested_reasoning_effort == "adaptive";
+        let effective_reasoning_effort: String = if adaptive_mode {
+            "low".to_string()
+        } else {
+            requested_reasoning_effort.clone()
+        };
 
         let effective_exec_mode = if slash_plan {
             ExecutionMode::PlanOnly
@@ -5320,30 +6675,28 @@ impl RunManager {
                 .or_insert_with(|| (effective_exec_mode.clone(), effective_perm_profile.clone()));
         }
 
-        let (resolved_bot_id, bot_name, bot_prompt, bot_version): (String, String, String, i64) = {
-            let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
-            conn.query_row(
-                "SELECT id, name, system_prompt, version FROM bots WHERE id = ?1 OR slug = ?1 OR LOWER(name) = LOWER(?1) LIMIT 1",
-                params![req.bot_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .unwrap_or_else(|_| {
-                (
-                    req.bot_id.clone(),
-                    "Gemini".into(),
-                    "Be a concise, helpful engineering agent.".into(),
-                    1,
-                )
-            })
-        };
+        let effective_ws_root_opt: Option<String> = req
+            .worktree_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| {
+                req.workspace_root
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            });
 
-        let ws_path_init = if let Some(ws) = req.workspace_root.as_deref().filter(|s| !s.trim().is_empty()) {
+        let ws_path_init = if let Some(ref ws) = effective_ws_root_opt {
             PathBuf::from(ws)
         } else {
             let scratch_ws = std::env::temp_dir().join("geminibots-scratch");
             let _ = std::fs::create_dir_all(&scratch_ws);
             scratch_ws
         };
+        let run_started_instant = std::time::Instant::now();
         let normalized_browser_profile_id = req
             .browser_profile_id
             .as_deref()
@@ -5456,7 +6809,7 @@ impl RunManager {
         let ws_path_opt = req.workspace_root.as_deref().map(Path::new);
         if let Ok(skills) = scan_skills(&self.db, ws_path_opt, &self.global_skills_dir) {
             let total_active = skills.iter().filter(|s| s.active_winner).count();
-            let chosen = Self::select_relevant_skills_on_demand(&skills, &req.user_prompt);
+            let chosen = Self::select_relevant_skills_on_demand(&skills, &effective_user_prompt);
             for sk in chosen {
                 if let Ok(detail) = load_skill_detail(Path::new(&sk.source_path)) {
                     initial_skills_bytes += detail.instructions_markdown.len();
@@ -5582,8 +6935,12 @@ impl RunManager {
         }
         if computer_active {
             harness_context_parts.push(
-                "COMPUTER USE REAL WINDOWS DESKTOP RULE (/computer): First plan clearly (with update_plan if multi-step), then execute actions with computer_use on the real live Windows desktop and visible browser with Blue cursor overlay. To open any installed app (e.g. Roblox, Chrome, Edge, Notepad, Discord), call computer_use(action='discover_apps', query=...) or computer_use(action='launch_app', app=...). To inspect the screen, call computer_use(action='capture_screen') or computer_use(action='snapshot'). To write text into Notepad or Windows controls reliably, call set_text or type_text and verify verification_ok=true."
-                    .into(),
+                "COMPUTER USE REAL WINDOWS DESKTOP RULE (/computer): Execute directly with `computer_use` on Step 1 without pausing for a long prose plan (only call `update_plan` on complex 4+ step flows while ALSO invoking the first `computer_use` call in the same turn). To open an app, call computer_use(action='discover_apps', query=...) or computer_use(action='launch_app', app=...). To inspect the screen, call capture_screen or snapshot. Pass skip_vision=true when UIA/DOM state already confirms the action.".into(),
+            );
+        }
+        if effective_reasoning_effort == "low" {
+            harness_context_parts.push(
+                "LOW REASONING MODE (FAST): Keep reasoning concise (at most 1-2 brief sentences per step) and invoke tools or deliver the final verified reply immediately without multi-paragraph deliberation.".into(),
             );
         }
         if auto_verify_active && !matches!(init_live_mode, ExecutionMode::PlanOnly) {
@@ -5776,7 +7133,14 @@ impl RunManager {
             None,
             &format!("{bot_name} started task"),
             None,
-            json!({ "model": req.model_id, "provider": req.provider_id, "skills": loaded_skill_names }),
+            json!({
+                "model": req.model_id,
+                "provider": req.provider_id,
+                "skills": loaded_skill_names,
+                "expanded_prompt": expanded_custom_prompt
+                    .as_ref()
+                    .map(|(cmd, _)| json!({ "slug": cmd.slug, "path": cmd.path })),
+            }),
         );
         if !loaded_skill_names.is_empty() {
             let _ = self.emit_event(
@@ -5863,7 +7227,38 @@ impl RunManager {
                     "bot_id": resolved_bot_id,
                     "bot_name": bot_name,
                     "memory": mem_payload,
+                    "reasoning_effort": effective_reasoning_effort,
+                    "adaptive_mode": adaptive_mode,
+                    "tokens_per_sec": 0.0,
+                    "ttft_ms": 0,
+                    "thinking_ms": 0,
+                    "llm_ms": 0,
+                    "tool_ms": 0,
+                    "total_ms": run_started_instant.elapsed().as_millis() as u64,
                 }),
+            );
+            let _ = crate::analytics::record_run_metric(
+                &self.db,
+                &crate::analytics::RunMetricInput {
+                    run_id: run_id.clone(),
+                    conversation_id: Some(req.conversation_id.clone()),
+                    workspace_root: original_workspace_root.clone(),
+                    provider_id: req.provider_id.clone(),
+                    model_id: req.model_id.clone(),
+                    reasoning_effort: requested_reasoning_effort.clone(),
+                    status: "completed".to_string(),
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    total_tokens: 0,
+                    cost_usd: 0.0,
+                    tokens_per_sec: 0.0,
+                    ttft_ms: 0,
+                    thinking_ms: 0,
+                    llm_ms: 0,
+                    tool_ms: 0,
+                    total_ms: run_started_instant.elapsed().as_millis() as u64,
+                    error_message: None,
+                },
             );
             return Ok(json!({
                 "run_id": run_id,
@@ -5932,8 +7327,8 @@ impl RunManager {
             }
         }
 
-        let mut user_content = req.user_prompt.clone();
-        let injected_tags = self.resolve_prompt_context_tags(ws_path_opt, &req.user_prompt, &bot_slugs_or_names);
+        let mut user_content = effective_user_prompt.clone();
+        let injected_tags = self.resolve_prompt_context_tags(ws_path_opt, &effective_user_prompt, &bot_slugs_or_names);
         if !injected_tags.trim().is_empty() {
             user_content.push_str("\n\n--- Resolved @Context ---\n");
             user_content.push_str(&injected_tags);
@@ -5948,7 +7343,8 @@ impl RunManager {
 
         let mut user_content_parts: Option<Vec<Value>> = None;
         if !image_atts.is_empty() {
-            let native_vision = model_supports_vision(&req.model_id);
+            let native_vision = model_supports_vision(&req.model_id)
+                || (req.provider_id != "gemini_studio" && req.provider_id != "openrouter");
             if native_vision {
                 let mut parts = vec![json!({ "type": "text", "text": user_content.clone() })];
                 for (_name, data_url) in &image_atts {
@@ -6052,6 +7448,7 @@ impl RunManager {
         let tools_schema_json = serde_json::to_string(&tools).unwrap_or_default();
 
         let mut final_text = String::new();
+        let mut final_reasoning_acc = String::new();
         let mut final_reasoning: Option<String> = None;
         let mut final_usage = None;
         let mut pending_approval: Option<ApprovalRequestPayload> = None;
@@ -6077,6 +7474,63 @@ impl RunManager {
             })
         };
         let _ = &mut model_ctx_limit;
+
+        let mut agg_prompt_tokens: u64 = 0;
+        let mut agg_completion_tokens: u64 = 0;
+        let mut agg_total_tokens: u64 = 0;
+        let mut agg_cost_usd: f64 = 0.0;
+        let mut total_llm_ms: u64 = 0;
+        let mut total_tool_ms: u64 = 0;
+        let mut total_thinking_ms: u64 = 0;
+        let mut first_ttft_ms: Option<u64> = None;
+        let mut last_step_effort: String = effective_reasoning_effort.clone();
+        let mut inspected_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let prompt_file_refs: Vec<String> = effective_user_prompt
+            .split_whitespace()
+            .filter_map(|raw| {
+                let clean = raw
+                    .trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '.' && c != '/' && c != '\\')
+                    .replace('\\', "/");
+                let base = clean.rsplit('/').next().unwrap_or(&clean);
+                let dot = base.rfind('.')?;
+                let stem = &base[..dot];
+                let ext = &base[dot + 1..];
+                if !stem.is_empty()
+                    && (1..=10).contains(&ext.len())
+                    && ext.chars().all(|c| c.is_ascii_alphanumeric())
+                    && clean.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/'))
+                {
+                    Some(clean.to_ascii_lowercase())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let prompt_looks_direct_qa = req.workspace_root.is_none()
+            && prompt_file_refs.is_empty()
+            && !computer_active
+            && !browser_active
+            && {
+                let pl = effective_user_prompt.to_ascii_lowercase();
+                pl.contains("answer directly")
+                    || pl.contains("without tools")
+                    || pl.contains("no tools")
+                    || (pl.contains('?')
+                        && !pl.contains("pick ")
+                        && !pl.contains("choose ")
+                        && !pl.contains("ask ")
+                        && !pl.contains("http://")
+                        && !pl.contains("https://")
+                        && !pl.contains("mcp_")
+                        && !pl.contains("search_web")
+                        && !pl.contains("run ")
+                        && !pl.contains("execute ")
+                        && !pl.contains("open ")
+                        && !pl.contains("check file")
+                        && !pl.contains("read ")
+                        && !pl.contains("edit ")
+                        && !pl.contains("write "))
+            };
 
         for step in 0..max_steps {
             if *cancel_rx.borrow() {
@@ -6159,8 +7613,10 @@ impl RunManager {
                 }
             }
 
-            // Preserve user's explicitly selected model; only fall back to gemini-4-hydrogen when Computer Use runs on a Studio model lacking vision.
-            let step_model_id = if computer_active
+            // Preserve user's explicitly selected model; only switch to a vision model on turns carrying raw image attachments when the selected model lacks vision.
+            let has_attached_images_in_turn =
+                step == 0 && !image_atts.is_empty() && msgs.last().is_some_and(|m| m.content_parts.is_some());
+            let step_model_id = if has_attached_images_in_turn
                 && req.provider_id == "gemini_studio"
                 && !model_supports_vision(&req.model_id)
             {
@@ -6207,10 +7663,35 @@ impl RunManager {
                 );
             }
 
-            let step_max_tokens = req
-                .max_tokens
-                .map(|m| m as u64)
-                .unwrap_or_else(|| resolve_studio_model_route(&step_model_id).max_output_tokens.max(16_384));
+            let step_reasoning_effort: String = if adaptive_mode {
+                let has_uninspected_prompt_files = !prompt_file_refs.is_empty()
+                    && prompt_file_refs.iter().any(|f| {
+                        !inspected_paths
+                            .iter()
+                            .any(|ip| ip == f || ip.ends_with(&format!("/{f}")))
+                    });
+                if tools.is_empty() || (executed_tool_count == 0 && prompt_looks_direct_qa) {
+                    "medium".to_string()
+                } else if executed_tool_count > 0 && !has_uninspected_prompt_files {
+                    "medium".to_string()
+                } else {
+                    "low".to_string()
+                }
+            } else {
+                requested_reasoning_effort.clone()
+            };
+            last_step_effort = step_reasoning_effort.clone();
+
+            let step_max_tokens = req.max_tokens.map(|m| m as u64).unwrap_or_else(|| {
+                let base = resolve_studio_model_route(&step_model_id)
+                    .max_output_tokens
+                    .max(16_384);
+                if step_reasoning_effort == "low" && computer_active {
+                    base.min(6_144)
+                } else {
+                    base
+                }
+            });
 
             let _ = self.emit_event(
                 &run_id,
@@ -6219,12 +7700,26 @@ impl RunManager {
                 None,
                 &format!("{bot_name} thinking (step {})...", step + 1),
                 None,
-                json!({ "step": step + 1, "model": step_model_id }),
+                json!({
+                    "step": step + 1,
+                    "step_index": step,
+                    "model": step_model_id,
+                    "reasoning_effort": step_reasoning_effort,
+                    "adaptive_mode": adaptive_mode,
+                }),
             );
 
             let run_id_ref = run_id.clone();
             let bot_ref = bot_name.clone();
             let mut cancel_watch = cancel_rx.clone();
+            let mut need_step_divider = !final_reasoning_acc.is_empty();
+            let step_llm_start = std::time::Instant::now();
+            let step_ttft_cell: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
+            let step_content_start_cell: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
+            let step_reasoning_seen_cell: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
+            let ttft_c1 = Arc::clone(&step_ttft_cell);
+            let content_c1 = Arc::clone(&step_content_start_cell);
+            let reasoning_c1 = Arc::clone(&step_reasoning_seen_cell);
             let stream_fut = chat_completion_stream_with_reasoning(
                 &self.db,
                 &req.provider_id,
@@ -6233,29 +7728,51 @@ impl RunManager {
                 &tools,
                 step_max_tokens,
                 req.temperature,
-                req.reasoning_effort.as_deref(),
-                |delta| match delta {
-                    StreamDelta::Content(tok) => {
-                        let _ = self.emit_event(
-                            &run_id_ref,
-                            "token_delta",
-                            Some(&bot_ref),
-                            None,
-                            "Response stream",
-                            None,
-                            json!({ "delta": tok }),
-                        );
+                Some(step_reasoning_effort.as_str()),
+                |delta| {
+                    let elapsed = step_llm_start.elapsed().as_millis() as u64;
+                    if let Ok(mut g) = ttft_c1.lock() {
+                        if g.is_none() {
+                            *g = Some(elapsed);
+                        }
                     }
-                    StreamDelta::Reasoning(rtok) => {
-                        let _ = self.emit_event(
-                            &run_id_ref,
-                            "reasoning_delta",
-                            Some(&bot_ref),
-                            None,
-                            "Reasoning stream",
-                            None,
-                            json!({ "delta": rtok }),
-                        );
+                    match delta {
+                        StreamDelta::Content(tok) => {
+                            if let Ok(mut cg) = content_c1.lock() {
+                                if cg.is_none() {
+                                    *cg = Some(elapsed);
+                                }
+                            }
+                            let _ = self.emit_event(
+                                &run_id_ref,
+                                "token_delta",
+                                Some(&bot_ref),
+                                None,
+                                "Response stream",
+                                None,
+                                json!({ "delta": tok }),
+                            );
+                        }
+                        StreamDelta::Reasoning(rtok) => {
+                            if let Ok(mut rg) = reasoning_c1.lock() {
+                                *rg = true;
+                            }
+                            let out_tok = if need_step_divider {
+                                need_step_divider = false;
+                                format!("\n\n{rtok}")
+                            } else {
+                                rtok
+                            };
+                            let _ = self.emit_event(
+                                &run_id_ref,
+                                "reasoning_delta",
+                                Some(&bot_ref),
+                                None,
+                                "Reasoning stream",
+                                None,
+                                json!({ "delta": out_tok }),
+                            );
+                        }
                     }
                 },
             );
@@ -6271,6 +7788,29 @@ impl RunManager {
                         let _ = self.desktop.set_phase("idle", "none", "Canceled", Some(&bot_name));
                     }
                     self.run_telemetry.lock().unwrap().remove(&run_id);
+                    let _ = crate::analytics::record_run_metric(
+                        &self.db,
+                        &crate::analytics::RunMetricInput {
+                            run_id: run_id.clone(),
+                            conversation_id: Some(req.conversation_id.clone()),
+                            workspace_root: original_workspace_root.clone(),
+                            provider_id: req.provider_id.clone(),
+                            model_id: req.model_id.clone(),
+                            reasoning_effort: requested_reasoning_effort.clone(),
+                            status: "canceled".to_string(),
+                            prompt_tokens: agg_prompt_tokens,
+                            completion_tokens: agg_completion_tokens,
+                            total_tokens: agg_total_tokens,
+                            cost_usd: agg_cost_usd,
+                            tokens_per_sec: 0.0,
+                            ttft_ms: first_ttft_ms.unwrap_or(0),
+                            thinking_ms: total_thinking_ms,
+                            llm_ms: total_llm_ms,
+                            tool_ms: total_tool_ms,
+                            total_ms: run_started_instant.elapsed().as_millis() as u64,
+                            error_message: None,
+                        },
+                    );
                     return Ok(json!({ "run_id": run_id, "status": RunStatus::Canceled.as_str() }));
                 }
                 res = stream_fut => res,
@@ -6298,7 +7838,7 @@ impl RunManager {
                                 &tools,
                                 step_max_tokens,
                                 req.temperature,
-                                req.reasoning_effort.as_deref(),
+                                Some(step_reasoning_effort.as_str()),
                                 |delta| match delta {
                                     StreamDelta::Content(tok) => {
                                         let _ = self.emit_event(&run_id_ref2, "token_delta", Some(&bot_ref2), None, "Response stream", None, json!({ "delta": tok }));
@@ -6314,6 +7854,7 @@ impl RunManager {
                 }
             }
 
+            let step_llm_ms = step_llm_start.elapsed().as_millis().max(1) as u64;
             let res = match comp {
                 Ok(r) => r,
                 Err(e) => {
@@ -6360,20 +7901,118 @@ impl RunManager {
                         params![run_id, err_str, end],
                     )?;
                     drop(conn);
+                    let _ = crate::analytics::record_run_metric(
+                        &self.db,
+                        &crate::analytics::RunMetricInput {
+                            run_id: run_id.clone(),
+                            conversation_id: Some(req.conversation_id.clone()),
+                            workspace_root: original_workspace_root.clone(),
+                            provider_id: req.provider_id.clone(),
+                            model_id: req.model_id.clone(),
+                            reasoning_effort: requested_reasoning_effort.clone(),
+                            status: "failed".to_string(),
+                            prompt_tokens: agg_prompt_tokens,
+                            completion_tokens: agg_completion_tokens,
+                            total_tokens: agg_total_tokens,
+                            cost_usd: agg_cost_usd,
+                            tokens_per_sec: 0.0,
+                            ttft_ms: first_ttft_ms.unwrap_or(0),
+                            thinking_ms: total_thinking_ms,
+                            llm_ms: total_llm_ms + step_llm_ms,
+                            tool_ms: total_tool_ms,
+                            total_ms: run_started_instant.elapsed().as_millis() as u64,
+                            error_message: Some(err_str.clone()),
+                        },
+                    );
                     let _ = self.emit_event(&run_id, "run_failed", Some(&bot_name), None, &err_str, None, json!({}));
                     return Err(anyhow!(err_str));
                 }
             };
 
-            if res.reasoning_summary.is_some() {
-                final_reasoning = res.reasoning_summary.clone();
+            let step_ttft_ms = step_ttft_cell
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .unwrap_or(step_llm_ms);
+            if first_ttft_ms.is_none() {
+                first_ttft_ms = Some(step_ttft_ms);
+            }
+            let saw_reasoning_delta = step_reasoning_seen_cell.lock().ok().map(|g| *g).unwrap_or(false);
+            let step_thinking_ms = if saw_reasoning_delta {
+                step_content_start_cell
+                    .lock()
+                    .ok()
+                    .and_then(|g| *g)
+                    .unwrap_or(step_llm_ms)
+            } else if res.reasoning_summary.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                step_ttft_ms
+            } else {
+                0
+            };
+            total_llm_ms = total_llm_ms.saturating_add(step_llm_ms);
+            total_thinking_ms = total_thinking_ms.saturating_add(step_thinking_ms);
+            if let Some(ref u) = res.usage {
+                agg_prompt_tokens = agg_prompt_tokens.saturating_add(u.prompt_tokens);
+                agg_completion_tokens = agg_completion_tokens.saturating_add(u.completion_tokens);
+                agg_total_tokens = agg_total_tokens.saturating_add(if u.total_tokens > 0 {
+                    u.total_tokens
+                } else {
+                    u.prompt_tokens.saturating_add(u.completion_tokens)
+                });
+                agg_cost_usd += u.cost_usd.unwrap_or(0.0);
+            }
+            let step_completion_toks = res.usage.as_ref().map(|u| u.completion_tokens).unwrap_or(0);
+            let step_tps = if step_llm_ms > 0 && step_completion_toks > 0 {
+                (step_completion_toks as f64) / (step_llm_ms as f64 / 1000.0)
+            } else {
+                0.0
+            };
+
+            if let Some(rs) = res
+                .reasoning_summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !final_reasoning_acc.is_empty() && !final_reasoning_acc.ends_with("\n\n") {
+                    final_reasoning_acc.push_str("\n\n");
+                }
+                final_reasoning_acc.push_str(rs);
+            } else {
+                let fallback_note = format_step_thinking_fallback(
+                    step + 1,
+                    &step_model_id,
+                    &step_reasoning_effort,
+                    &res.tool_calls,
+                    &res.content,
+                );
+                if !fallback_note.is_empty() {
+                    let emit_chunk = if final_reasoning_acc.is_empty() {
+                        fallback_note
+                    } else {
+                        format!("\n\n{fallback_note}")
+                    };
+                    let _ = self.emit_event(
+                        &run_id,
+                        "reasoning_delta",
+                        Some(&bot_name),
+                        None,
+                        "Reasoning step trace",
+                        None,
+                        json!({ "delta": emit_chunk }),
+                    );
+                    final_reasoning_acc.push_str(&emit_chunk);
+                }
             }
             if res.usage.is_some() {
                 final_usage = res.usage.clone();
             }
 
             if res.tool_calls.is_empty() {
-                if res.content.trim().is_empty() && empty_recovery_count < 2 {
+                let zero_token_empty = res.content.trim().is_empty()
+                    && res.reasoning_summary.as_deref().unwrap_or("").trim().is_empty()
+                    && res.usage.as_ref().is_some_and(|u| u.completion_tokens == 0);
+                if res.content.trim().is_empty() && empty_recovery_count < 2 && !zero_token_empty {
                     empty_recovery_count += 1;
                     msgs.push(ChatMessagePayload {
                         role: "user".into(),
@@ -6530,6 +8169,28 @@ impl RunManager {
                     });
                     continue;
                 }
+                let _ = self.emit_event(
+                    &run_id,
+                    "step_completed",
+                    Some(&bot_name),
+                    None,
+                    &format!("Step {} completed", step + 1),
+                    None,
+                    json!({
+                        "step": step + 1,
+                        "step_index": step,
+                        "model": step_model_id,
+                        "reasoning_effort": step_reasoning_effort,
+                        "adaptive_mode": adaptive_mode,
+                        "tokens_per_sec": step_tps,
+                        "ttft_ms": step_ttft_ms,
+                        "thinking_ms": step_thinking_ms,
+                        "llm_ms": step_llm_ms,
+                        "tool_ms": 0,
+                        "total_ms": step_llm_ms,
+                        "usage": res.usage,
+                    }),
+                );
                 final_text = res.content;
                 break;
             }
@@ -6551,8 +8212,37 @@ impl RunManager {
                 scratch_ws
             };
             let mut canceled_mid_turn = false;
+            let step_tool_start = std::time::Instant::now();
             for tc in res.tool_calls {
                 executed_tool_count += 1;
+                if matches!(
+                    tc.name.as_str(),
+                    "read_file_range"
+                        | "read_file"
+                        | "code_outline"
+                        | "apply_patch"
+                        | "write_file"
+                        | "edit_file_block"
+                        | "edit_file_lines"
+                        | "workspace_diagnostics"
+                ) {
+                    if let Ok(av) = serde_json::from_str::<Value>(&tc.arguments_json) {
+                        if let Some(p) = av
+                            .get("path")
+                            .or_else(|| av.get("file_path"))
+                            .and_then(|v| v.as_str())
+                        {
+                            let norm = p
+                                .trim()
+                                .replace('\\', "/")
+                                .trim_start_matches("./")
+                                .to_ascii_lowercase();
+                            if !norm.is_empty() {
+                                inspected_paths.insert(norm);
+                            }
+                        }
+                    }
+                }
                 if tc.name == "update_plan" {
                     called_update_plan = true;
                 } else if !matches!(
@@ -6561,6 +8251,7 @@ impl RunManager {
                         | "glob_files"
                         | "grep_text"
                         | "read_file_range"
+                        | "read_file"
                         | "git_inspect"
                         | "search_skills"
                         | "load_skill"
@@ -6736,13 +8427,47 @@ impl RunManager {
                     }
                 }
             }
+            let step_tool_ms = step_tool_start.elapsed().as_millis() as u64;
+            total_tool_ms = total_tool_ms.saturating_add(step_tool_ms);
+            let _ = self.emit_event(
+                &run_id,
+                "step_completed",
+                Some(&bot_name),
+                None,
+                &format!("Step {} completed", step + 1),
+                None,
+                json!({
+                    "step": step + 1,
+                    "step_index": step,
+                    "model": step_model_id,
+                    "reasoning_effort": step_reasoning_effort,
+                    "adaptive_mode": adaptive_mode,
+                    "tokens_per_sec": step_tps,
+                    "ttft_ms": step_ttft_ms,
+                    "thinking_ms": step_thinking_ms,
+                    "llm_ms": step_llm_ms,
+                    "tool_ms": step_tool_ms,
+                    "total_ms": step_llm_ms.saturating_add(step_tool_ms),
+                    "usage": res.usage,
+                }),
+            );
             if canceled_mid_turn {
                 break;
             }
         }
 
         // Guaranteed non-empty final synthesis if loop reached max_steps immediately after tool calls
-        if pending_approval.is_none() && !*cancel_rx.borrow() && final_text.trim().is_empty() {
+        if pending_approval.is_none()
+            && !*cancel_rx.borrow()
+            && final_text.trim().is_empty()
+            && (executed_tool_count > 0 || agg_completion_tokens > 0)
+        {
+            let syn_effort = if adaptive_mode {
+                "medium".to_string()
+            } else {
+                requested_reasoning_effort.clone()
+            };
+            last_step_effort = syn_effort.clone();
             msgs.push(ChatMessagePayload {
                 role: "user".into(),
                 content: "You have completed the tool calls. Provide a clear, verified summary of everything done, files modified/verified, search citations, or desktop actions completed.".into(),
@@ -6754,7 +8479,9 @@ impl RunManager {
             let run_id_syn = run_id.clone();
             let bot_syn = bot_name.clone();
             let syn_tokens = resolve_studio_model_route(&req.model_id).max_output_tokens.max(8_192);
-            if let Ok(syn) = chat_completion_stream(
+            let mut syn_need_divider = !final_reasoning_acc.is_empty();
+            let syn_start = std::time::Instant::now();
+            if let Ok(syn) = chat_completion_stream_with_reasoning(
                 &self.db,
                 &req.provider_id,
                 &req.model_id,
@@ -6762,9 +8489,19 @@ impl RunManager {
                 &[],
                 syn_tokens,
                 req.temperature,
-                |delta| {
-                    if let StreamDelta::Content(tok) = delta {
+                Some(syn_effort.as_str()),
+                |delta| match delta {
+                    StreamDelta::Content(tok) => {
                         let _ = self.emit_event(&run_id_syn, "token_delta", Some(&bot_syn), None, "Response stream", None, json!({ "delta": tok }));
+                    }
+                    StreamDelta::Reasoning(rtok) => {
+                        let out_tok = if syn_need_divider {
+                            syn_need_divider = false;
+                            format!("\n\n{rtok}")
+                        } else {
+                            rtok
+                        };
+                        let _ = self.emit_event(&run_id_syn, "reasoning_delta", Some(&bot_syn), None, "Reasoning stream", None, json!({ "delta": out_tok }));
                     }
                 },
             )
@@ -6773,12 +8510,33 @@ impl RunManager {
                 if !syn.content.trim().is_empty() {
                     final_text = syn.content;
                 }
-                if syn.reasoning_summary.is_some() && final_reasoning.is_none() {
-                    final_reasoning = syn.reasoning_summary;
+                if let Some(rs) = syn
+                    .reasoning_summary
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !final_reasoning_acc.is_empty() && !final_reasoning_acc.ends_with("\n\n") {
+                        final_reasoning_acc.push_str("\n\n");
+                    }
+                    final_reasoning_acc.push_str(rs);
                 }
-                if syn.usage.is_some() {
+                let syn_ms = syn_start.elapsed().as_millis().max(1) as u64;
+                total_llm_ms = total_llm_ms.saturating_add(syn_ms);
+                if let Some(ref u) = syn.usage {
+                    agg_prompt_tokens = agg_prompt_tokens.saturating_add(u.prompt_tokens);
+                    agg_completion_tokens = agg_completion_tokens.saturating_add(u.completion_tokens);
+                    agg_total_tokens = agg_total_tokens.saturating_add(if u.total_tokens > 0 {
+                        u.total_tokens
+                    } else {
+                        u.prompt_tokens.saturating_add(u.completion_tokens)
+                    });
+                    agg_cost_usd += u.cost_usd.unwrap_or(0.0);
                     final_usage = syn.usage;
                 }
+            }
+            if !final_reasoning_acc.trim().is_empty() {
+                final_reasoning = Some(final_reasoning_acc.clone());
             }
             if final_text.trim().is_empty() {
                 if let Some(ref rs) = final_reasoning {
@@ -6790,6 +8548,9 @@ impl RunManager {
                     );
                 }
             }
+        }
+        if final_reasoning.is_none() && !final_reasoning_acc.trim().is_empty() {
+            final_reasoning = Some(final_reasoning_acc);
         }
 
         if pending_approval.is_none() && !*cancel_rx.borrow() && auto_verify_active {
@@ -6989,6 +8750,45 @@ impl RunManager {
                         }),
                     );
                 }
+                let run_total_ms = run_started_instant.elapsed().as_millis().max(1) as u64;
+                let run_tps = if total_llm_ms > 0 && agg_completion_tokens > 0 {
+                    (agg_completion_tokens as f64) / (total_llm_ms as f64 / 1000.0)
+                } else {
+                    0.0
+                };
+                let eff_usage_val = if agg_total_tokens > 0 || agg_prompt_tokens > 0 || agg_completion_tokens > 0 {
+                    json!({
+                        "prompt_tokens": agg_prompt_tokens,
+                        "completion_tokens": agg_completion_tokens,
+                        "total_tokens": agg_total_tokens,
+                        "cost_usd": agg_cost_usd,
+                    })
+                } else {
+                    serde_json::to_value(&final_usage).unwrap_or(json!(null))
+                };
+                let _ = crate::analytics::record_run_metric(
+                    &self.db,
+                    &crate::analytics::RunMetricInput {
+                        run_id: run_id.clone(),
+                        conversation_id: Some(req.conversation_id.clone()),
+                        workspace_root: original_workspace_root.clone(),
+                        provider_id: req.provider_id.clone(),
+                        model_id: req.model_id.clone(),
+                        reasoning_effort: requested_reasoning_effort.clone(),
+                        status: "completed".to_string(),
+                        prompt_tokens: agg_prompt_tokens,
+                        completion_tokens: agg_completion_tokens,
+                        total_tokens: agg_total_tokens,
+                        cost_usd: agg_cost_usd,
+                        tokens_per_sec: run_tps,
+                        ttft_ms: first_ttft_ms.unwrap_or(0),
+                        thinking_ms: total_thinking_ms,
+                        llm_ms: total_llm_ms,
+                        tool_ms: total_tool_ms,
+                        total_ms: run_total_ms,
+                        error_message: None,
+                    },
+                );
                 let _ = self.emit_event(
                     &run_id,
                     "run_completed",
@@ -6999,9 +8799,21 @@ impl RunManager {
                     json!({
                         "content": final_text,
                         "reasoning_summary": final_reasoning,
-                        "usage": final_usage,
+                        "usage": eff_usage_val,
                         "bot_id": resolved_bot_id,
                         "bot_name": bot_name,
+                        "model_id": req.model_id,
+                        "model": req.model_id,
+                        "provider_id": req.provider_id,
+                        "reasoning_effort": last_step_effort,
+                        "configured_reasoning_effort": requested_reasoning_effort,
+                        "adaptive_mode": adaptive_mode,
+                        "tokens_per_sec": run_tps,
+                        "ttft_ms": first_ttft_ms.unwrap_or(0),
+                        "thinking_ms": total_thinking_ms,
+                        "llm_ms": total_llm_ms,
+                        "tool_ms": total_tool_ms,
+                        "total_ms": run_total_ms,
                         "worker_reports": telemetry_final.worker_reports,
                         "citations": telemetry_final.citations,
                     }),
@@ -7018,6 +8830,8 @@ impl RunManager {
             "pending_approval": pending_approval,
             "bot_id": resolved_bot_id,
             "bot_name": bot_name,
+            "reasoning_effort": last_step_effort,
+            "adaptive_mode": adaptive_mode,
             "worker_reports": telemetry_final.worker_reports,
             "citations": telemetry_final.citations,
         }))
@@ -7027,6 +8841,846 @@ impl RunManager {
         let run_id = format!("run_{}", uuid::Uuid::new_v4().simple());
         self.run_prompt_with_id(run_id, req).await
     }
+
+    pub async fn compare_models(&self, input: CompareRunsInput) -> std::result::Result<Value, (u16, String)> {
+        if input.prompt.trim().is_empty() {
+            return Err((400, "prompt cannot be empty".to_string()));
+        }
+        if input.candidate_a.provider_id.trim().is_empty()
+            || input.candidate_a.model_id.trim().is_empty()
+            || input.candidate_b.provider_id.trim().is_empty()
+            || input.candidate_b.model_id.trim().is_empty()
+        {
+            return Err((400, "candidate_a and candidate_b must specify provider_id and model_id".to_string()));
+        }
+        let norm_eff_a = input
+            .candidate_a
+            .reasoning_effort
+            .as_deref()
+            .and_then(crate::models::normalize_reasoning_effort)
+            .unwrap_or_default();
+        let norm_eff_b = input
+            .candidate_b
+            .reasoning_effort
+            .as_deref()
+            .and_then(crate::models::normalize_reasoning_effort)
+            .unwrap_or_default();
+        if input.candidate_a.provider_id.trim() == input.candidate_b.provider_id.trim()
+            && input.candidate_a.model_id.trim() == input.candidate_b.model_id.trim()
+            && norm_eff_a == norm_eff_b
+        {
+            return Err((
+                400,
+                "candidate_a and candidate_b must differ by provider, model, or reasoning_effort"
+                    .to_string(),
+            ));
+        }
+        let ws_canon: Option<PathBuf> = match input
+            .workspace_root
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => {
+                let p = crate::security::dunce_canonicalize(Path::new(raw))
+                    .map_err(|_| (400, format!("Workspace root not found: {raw}")))?;
+                if !p.is_dir() {
+                    return Err((400, format!("Workspace root is not a directory: {raw}")));
+                }
+                Some(p)
+            }
+            None => None,
+        };
+
+        let arena_id = format!("arena_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        let (res_a, res_b) = tokio::join!(
+            run_compare_candidate_isolated(
+                &self.db,
+                &arena_id,
+                "a",
+                ws_canon.as_deref(),
+                &input.prompt,
+                &input.candidate_a,
+                input.conversation_id.as_deref(),
+            ),
+            run_compare_candidate_isolated(
+                &self.db,
+                &arena_id,
+                "b",
+                ws_canon.as_deref(),
+                &input.prompt,
+                &input.candidate_b,
+                input.conversation_id.as_deref(),
+            )
+        );
+
+        let results = vec![res_a, res_b];
+        let results_json = serde_json::to_string(&results).unwrap_or_else(|_| "[]".to_string());
+        let ws_str = ws_canon.as_ref().map(|p| p.to_string_lossy().to_string());
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = self
+                .db
+                .conn
+                .lock()
+                .map_err(|_| (500, "DB lock poison".to_string()))?;
+            conn.execute(
+                "INSERT INTO arena_sessions(id, conversation_id, workspace_root, prompt, status, results_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 'completed', ?5, ?6)",
+                params![arena_id, input.conversation_id, ws_str, input.prompt, results_json, now],
+            )
+            .map_err(|e| (500, format!("Failed saving arena session: {e}")))?;
+        }
+
+        Ok(json!({
+            "ok": true,
+            "arena_id": arena_id,
+            "conversation_id": input.conversation_id,
+            "workspace_root": ws_str,
+            "results": results,
+        }))
+    }
+
+    pub fn apply_arena_winner(
+        &self,
+        arena_id: &str,
+        winner: &str,
+        conversation_id_override: Option<&str>,
+    ) -> std::result::Result<Value, (u16, String)> {
+        static ARENA_APPLY_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        let _apply_guard = ARENA_APPLY_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .map_err(|_| (500, "Arena apply lock poison".to_string()))?;
+        let win_norm = winner.trim().to_ascii_lowercase();
+        if win_norm != "a" && win_norm != "b" {
+            return Err((400, format!("Invalid winner '{winner}': expected 'a' or 'b'")));
+        }
+
+        let (stored_conv_id, ws_opt, results_json): (Option<String>, Option<String>, String) = {
+            let conn = self
+                .db
+                .conn
+                .lock()
+                .map_err(|_| (500, "DB lock poison".to_string()))?;
+            conn.query_row(
+                "SELECT conversation_id, workspace_root, results_json FROM arena_sessions WHERE id = ?1 LIMIT 1",
+                params![arena_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| (500, e.to_string()))?
+            .ok_or_else(|| (404, format!("Arena session '{}' not found", arena_id)))?
+        };
+
+        let results: Vec<Value> = serde_json::from_str(&results_json).unwrap_or_default();
+        let winner_obj = results
+            .iter()
+            .find(|r| {
+                r.get("variant")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&win_norm))
+            })
+            .cloned()
+            .ok_or_else(|| (404, format!("Winner '{win_norm}' missing in arena '{arena_id}'")))?;
+
+        let mut applied_files = Vec::new();
+        let mut applied_records: Vec<(String, String, bool, String, String, bool)> = Vec::new();
+        if let Some(diffs) = winner_obj.get("diffs").and_then(|v| v.as_array()) {
+            if !diffs.is_empty() {
+                let ws_str = ws_opt
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| (400, "Cannot apply diffs without workspace_root".to_string()))?;
+                let ws_root = crate::security::dunce_canonicalize(Path::new(ws_str))
+                    .map_err(|_| (400, format!("Workspace root not found: {ws_str}")))?;
+                let ws_canon_str = ws_root.to_string_lossy().to_string();
+                for d in diffs {
+                    let Some(rel_path) = d.get("path").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let abs = resolve_within_workspace(&ws_root, rel_path)
+                        .map_err(|e| (400, e.to_string()))?;
+                    let existed_before = abs.is_file();
+                    let before_content = if existed_before {
+                        std::fs::read_to_string(&abs).unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    let deleted = d.get("deleted").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if deleted {
+                        if abs.is_file() {
+                            let _ = std::fs::remove_file(&abs);
+                        }
+                        crate::checkpoints::record_runtime_write(&ws_root, &abs);
+                        applied_files.push(rel_path.to_string());
+                        applied_records.push((
+                            ws_canon_str.clone(),
+                            rel_path.replace('\\', "/"),
+                            existed_before,
+                            before_content,
+                            String::new(),
+                            true,
+                        ));
+                    } else if let Some(new_c) = d.get("new_content").and_then(|v| v.as_str()) {
+                        if let Some(parent) = abs.parent() {
+                            std::fs::create_dir_all(parent)
+                                .map_err(|e| (500, e.to_string()))?;
+                        }
+                        let fname = abs.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+                        let tmp = abs.with_file_name(format!(
+                            ".{fname}.{}.tmp.geminibots",
+                            uuid::Uuid::new_v4().simple()
+                        ));
+                        std::fs::write(&tmp, new_c.as_bytes())
+                            .map_err(|e| (500, e.to_string()))?;
+                        std::fs::rename(&tmp, &abs)
+                            .map_err(|e| (500, e.to_string()))?;
+                        crate::checkpoints::record_runtime_write(&ws_root, &abs);
+                        applied_files.push(rel_path.to_string());
+                        applied_records.push((
+                            ws_canon_str.clone(),
+                            rel_path.replace('\\', "/"),
+                            existed_before,
+                            before_content,
+                            new_c.to_string(),
+                            false,
+                        ));
+                    }
+                }
+            }
+        }
+
+        let winner_content = winner_obj
+            .get("content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let target_conv = conversation_id_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or(stored_conv_id);
+        let now = Utc::now().to_rfc3339();
+        let mut arena_run_id: Option<String> = None;
+        {
+            let conn = self
+                .db
+                .conn
+                .lock()
+                .map_err(|_| (500, "DB lock poison".to_string()))?;
+            conn.execute(
+                "UPDATE arena_sessions SET winner = ?2, applied_at = ?3 WHERE id = ?1",
+                params![arena_id, win_norm, now],
+            )
+            .map_err(|e| (500, e.to_string()))?;
+
+            if let Some(ref cid) = target_conv {
+                if !winner_content.trim().is_empty() {
+                    let conv_exists: bool = conn
+                        .query_row(
+                            "SELECT 1 FROM conversations WHERE id = ?1 LIMIT 1",
+                            params![cid],
+                            |_| Ok(true),
+                        )
+                        .unwrap_or(false);
+                    if conv_exists {
+                        let _ = conn.execute(
+                            "INSERT INTO messages(id, conversation_id, role, content, created_at) VALUES (?1, ?2, 'assistant', ?3, ?4)",
+                            params![
+                                format!("msg_{}", uuid::Uuid::new_v4().simple()),
+                                cid,
+                                winner_content,
+                                now
+                            ],
+                        );
+                    }
+                }
+            }
+
+            if !applied_records.is_empty() {
+                let rid = format!("run_{}", uuid::Uuid::new_v4().simple());
+                let conv_exists = target_conv.as_deref().is_some_and(|cid| {
+                    conn.query_row(
+                        "SELECT 1 FROM conversations WHERE id = ?1 LIMIT 1",
+                        params![cid],
+                        |_| Ok(true),
+                    )
+                    .unwrap_or(false)
+                });
+                let run_conv_id = if conv_exists {
+                    target_conv.clone().unwrap()
+                } else {
+                    let _ = conn.execute(
+                        "INSERT OR IGNORE INTO conversations(id, title, bot_id, bot_version, workspace_root, provider_id, model_id, created_at, updated_at)
+                         VALUES ('conv_arena_apply', 'Compare Arena Apply', 'bot_koordinator', 1, ?1, 'mock_oai', 'mock-coder', ?2, ?2)",
+                        params![ws_opt, now],
+                    );
+                    "conv_arena_apply".to_string()
+                };
+                let prov_id = winner_obj
+                    .get("provider_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("mock_oai");
+                let mod_id = winner_obj
+                    .get("model_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("mock-coder");
+                let _ = conn.execute(
+                    "INSERT INTO runs(id, conversation_id, workspace_root, bot_id, bot_version, execution_mode, permission_profile, provider_id, model_id, goal, success_criteria, max_steps, status, started_at, ended_at)
+                     VALUES (?1, ?2, ?3, 'bot_koordinator', 1, 'execute', 'full_access', ?4, ?5, 'Apply Compare Arena winner', 'Applied', 1, 'completed', ?6, ?6)",
+                    params![rid, run_conv_id, ws_opt, prov_id, mod_id, now],
+                );
+                for (ws_canon_str, rel_path, existed_before, before_c, new_c, deleted) in &applied_records {
+                    let pre_art_id = format!("art_{}", uuid::Uuid::new_v4().simple());
+                    let pre_payload = json!({
+                        "workspace_root": ws_canon_str,
+                        "relative_path": rel_path,
+                        "existed": existed_before,
+                        "content": before_c,
+                    })
+                    .to_string();
+                    let _ = conn.execute(
+                        "INSERT INTO artifacts(id, run_id, kind, title, file_path, content_text, created_at)
+                         VALUES (?1, ?2, 'pre_edit_snapshot', ?3, ?4, ?5, ?6)",
+                        params![
+                            pre_art_id,
+                            rid,
+                            format!("Pre-edit snapshot: {rel_path}"),
+                            rel_path,
+                            pre_payload,
+                            now
+                        ],
+                    );
+                    let tc_id = format!("tc_{}", uuid::Uuid::new_v4().simple());
+                    let tool_name = if *deleted { "delete_file" } else { "apply_patch" };
+                    let args_str = json!({
+                        "path": rel_path,
+                        "new_content": new_c,
+                    })
+                    .to_string();
+                    let _ = conn.execute(
+                        "INSERT INTO tool_calls(id, run_id, agent_id, tool_name, args_json, side_effect_state, artifact_id, created_at, updated_at)
+                         VALUES (?1, ?2, 'CompareArena', ?3, ?4, 'applied', ?5, ?6, ?6)",
+                        params![tc_id, rid, tool_name, args_str, pre_art_id, now],
+                    );
+                    let post_art_id = format!("art_{}", uuid::Uuid::new_v4().simple());
+                    let post_payload = json!({
+                        "workspace_root": ws_canon_str,
+                        "relative_path": rel_path,
+                        "tool_call_id": tc_id,
+                        "content": new_c,
+                    })
+                    .to_string();
+                    let _ = conn.execute(
+                        "INSERT INTO artifacts(id, run_id, kind, title, file_path, content_text, created_at)
+                         VALUES (?1, ?2, 'post_edit_snapshot', ?3, ?4, ?5, ?6)",
+                        params![
+                            post_art_id,
+                            rid,
+                            format!("Post-edit snapshot: {rel_path}"),
+                            rel_path,
+                            post_payload,
+                            now
+                        ],
+                    );
+                }
+                arena_run_id = Some(rid);
+            }
+        }
+
+        Ok(json!({
+            "ok": true,
+            "arena_id": arena_id,
+            "winner": win_norm,
+            "run_id": arena_run_id,
+            "applied_files": applied_files,
+            "diffs": winner_obj.get("diffs").cloned().unwrap_or_else(|| json!([])),
+            "message": winner_content,
+            "conversation_id": target_conv,
+        }))
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CompareCandidateInput {
+    pub provider_id: String,
+    pub model_id: String,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CompareRunsInput {
+    #[serde(default)]
+    pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub workspace_root: Option<String>,
+    pub prompt: String,
+    pub candidate_a: CompareCandidateInput,
+    pub candidate_b: CompareCandidateInput,
+}
+
+fn copy_workspace_for_arena(src: &Path, dst: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut baseline = BTreeMap::new();
+    let _ = std::fs::create_dir_all(dst);
+    let walker = walkdir::WalkDir::new(src)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            if e.file_type().is_dir() {
+                let name = e.file_name().to_string_lossy();
+                return !matches!(
+                    name.as_ref(),
+                    ".git" | "node_modules" | "target" | "dist" | "build" | ".geminibots" | ".gemini-bots"
+                );
+            }
+            true
+        });
+    for entry in walker.flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if entry.metadata().map(|m| m.len()).unwrap_or(u64::MAX) > 5 * 1024 * 1024 {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(src) else {
+            continue;
+        };
+        let rel_norm = rel.to_string_lossy().replace('\\', "/");
+        if rel_norm.is_empty() {
+            continue;
+        }
+        if let Ok(bytes) = std::fs::read(entry.path()) {
+            let dest_path = dst.join(rel);
+            if let Some(parent) = dest_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if std::fs::write(&dest_path, &bytes).is_ok() {
+                baseline.insert(rel_norm, bytes);
+            }
+        }
+        if baseline.len() >= 2000 {
+            break;
+        }
+    }
+    baseline
+}
+
+fn collect_arena_diffs(iso_dir: &Path, baseline: &BTreeMap<String, Vec<u8>>) -> Vec<Value> {
+    let mut current: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let walker = walkdir::WalkDir::new(iso_dir)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            if e.file_type().is_dir() {
+                let name = e.file_name().to_string_lossy();
+                return !matches!(name.as_ref(), ".git" | "node_modules" | "target");
+            }
+            true
+        });
+    for entry in walker.flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(iso_dir) else {
+            continue;
+        };
+        let rel_norm = rel.to_string_lossy().replace('\\', "/");
+        if let Ok(bytes) = std::fs::read(entry.path()) {
+            current.insert(rel_norm, bytes);
+        }
+    }
+
+    let mut diffs = Vec::new();
+    let mut all_keys = std::collections::BTreeSet::new();
+    for k in baseline.keys() {
+        all_keys.insert(k.clone());
+    }
+    for k in current.keys() {
+        all_keys.insert(k.clone());
+    }
+    for key in all_keys {
+        match (baseline.get(&key), current.get(&key)) {
+            (Some(old_b), Some(new_b)) if old_b != new_b => {
+                let old_s = String::from_utf8_lossy(old_b).to_string();
+                let new_s = String::from_utf8_lossy(new_b).to_string();
+                let unified = similar::TextDiff::from_lines(&old_s, &new_s)
+                    .unified_diff()
+                    .context_radius(3)
+                    .header(&format!("a/{key}"), &format!("b/{key}"))
+                    .to_string();
+                diffs.push(json!({
+                    "path": key,
+                    "status": "modified",
+                    "deleted": false,
+                    "new_content": new_s,
+                    "diff": unified,
+                }));
+            }
+            (None, Some(new_b)) => {
+                let new_s = String::from_utf8_lossy(new_b).to_string();
+                let unified = similar::TextDiff::from_lines("", new_s.as_str())
+                    .unified_diff()
+                    .context_radius(3)
+                    .header(&format!("a/{key}"), &format!("b/{key}"))
+                    .to_string();
+                diffs.push(json!({
+                    "path": key,
+                    "status": "added",
+                    "deleted": false,
+                    "new_content": new_s,
+                    "diff": unified,
+                }));
+            }
+            (Some(old_b), None) => {
+                let old_s = String::from_utf8_lossy(old_b).to_string();
+                let unified = similar::TextDiff::from_lines(old_s.as_str(), "")
+                    .unified_diff()
+                    .context_radius(3)
+                    .header(&format!("a/{key}"), &format!("b/{key}"))
+                    .to_string();
+                diffs.push(json!({
+                    "path": key,
+                    "status": "deleted",
+                    "deleted": true,
+                    "new_content": Value::Null,
+                    "diff": unified,
+                }));
+            }
+            _ => {}
+        }
+    }
+    diffs
+}
+
+async fn run_compare_candidate_isolated(
+    db: &Database,
+    arena_id: &str,
+    variant: &'static str,
+    ws_orig: Option<&Path>,
+    prompt: &str,
+    cand: &CompareCandidateInput,
+    conv_id: Option<&str>,
+) -> Value {
+    let total_start = std::time::Instant::now();
+    let iso_dir = std::env::temp_dir()
+        .join("geminibots-arena")
+        .join(arena_id)
+        .join(variant);
+    let _ = std::fs::remove_dir_all(&iso_dir);
+    let baseline = match ws_orig {
+        Some(ws) => copy_workspace_for_arena(ws, &iso_dir),
+        None => {
+            let _ = std::fs::create_dir_all(&iso_dir);
+            BTreeMap::new()
+        }
+    };
+
+    let req_effort = cand
+        .reasoning_effort
+        .as_deref()
+        .and_then(crate::models::normalize_reasoning_effort)
+        .unwrap_or_else(|| "adaptive".to_string());
+    let adaptive = req_effort == "adaptive";
+
+    let tools: Vec<ToolDefinition> = if ws_orig.is_some() {
+        RunManager::coding_tool_definitions_full(true)
+            .into_iter()
+            .filter(|t| {
+                matches!(
+                    t.name.as_str(),
+                    "folder_tree"
+                        | "glob_files"
+                        | "grep_text"
+                        | "read_file_range"
+                        | "read_file"
+                        | "apply_patch"
+                        | "write_file"
+                        | "edit_file_block"
+                        | "edit_file_lines"
+                        | "delete_file"
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut msgs = vec![
+        ChatMessagePayload {
+            role: "system".into(),
+            content: "You are a concise coding assistant operating inside an isolated workspace sandbox. Use workspace tools when edits are requested and deliver a clear final answer.".into(),
+            reasoning_content: None,
+            content_parts: None,
+            tool_call_id: None,
+            tool_calls: None,
+        },
+        ChatMessagePayload {
+            role: "user".into(),
+            content: prompt.to_string(),
+            reasoning_content: None,
+            content_parts: None,
+            tool_call_id: None,
+            tool_calls: None,
+        },
+    ];
+
+    let mut content_out = String::new();
+    let mut err_out: Option<String> = None;
+    let mut prompt_tokens = 0u64;
+    let mut completion_tokens = 0u64;
+    let mut total_tokens = 0u64;
+    let mut cost_usd = 0.0f64;
+    let mut thinking_ms = 0u64;
+    let mut llm_ms = 0u64;
+    let mut executed_tools = 0usize;
+
+    for _step in 0..6 {
+        let step_effort = if adaptive {
+            if executed_tools > 0 || tools.is_empty() {
+                "medium"
+            } else {
+                "low"
+            }
+        } else {
+            req_effort.as_str()
+        };
+        let step_start = std::time::Instant::now();
+        let first_tok: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
+        let first_cnt: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
+        let r_seen: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
+        let ft = Arc::clone(&first_tok);
+        let fc = Arc::clone(&first_cnt);
+        let rs = Arc::clone(&r_seen);
+
+        let comp = chat_completion_stream_with_reasoning(
+            db,
+            &cand.provider_id,
+            &cand.model_id,
+            &msgs,
+            &tools,
+            8192,
+            Some(0.2),
+            Some(step_effort),
+            |delta| {
+                let elapsed = step_start.elapsed().as_millis() as u64;
+                if let Ok(mut g) = ft.lock() {
+                    if g.is_none() {
+                        *g = Some(elapsed);
+                    }
+                }
+                match delta {
+                    StreamDelta::Content(_) => {
+                        if let Ok(mut cg) = fc.lock() {
+                            if cg.is_none() {
+                                *cg = Some(elapsed);
+                            }
+                        }
+                    }
+                    StreamDelta::Reasoning(_) => {
+                        if let Ok(mut rg) = rs.lock() {
+                            *rg = true;
+                        }
+                    }
+                }
+            },
+        )
+        .await;
+
+        let step_elapsed = step_start.elapsed().as_millis().max(1) as u64;
+        llm_ms = llm_ms.saturating_add(step_elapsed);
+        if r_seen.lock().ok().is_some_and(|g| *g) {
+            thinking_ms += first_cnt.lock().ok().and_then(|g| *g).unwrap_or(step_elapsed);
+        }
+
+        match comp {
+            Ok(res) => {
+                if let Some(ref u) = res.usage {
+                    prompt_tokens += u.prompt_tokens;
+                    completion_tokens += u.completion_tokens;
+                    total_tokens += if u.total_tokens > 0 {
+                        u.total_tokens
+                    } else {
+                        u.prompt_tokens + u.completion_tokens
+                    };
+                    cost_usd += u.cost_usd.unwrap_or(0.0);
+                }
+                if res.tool_calls.is_empty() {
+                    content_out = res.content;
+                    break;
+                }
+                msgs.push(ChatMessagePayload {
+                    role: "assistant".into(),
+                    content: res.content.clone(),
+                    reasoning_content: res.reasoning_summary.clone(),
+                    content_parts: None,
+                    tool_call_id: None,
+                    tool_calls: Some(res.tool_calls.clone()),
+                });
+                for tc in res.tool_calls {
+                    executed_tools += 1;
+                    let args: Value = serde_json::from_str(&tc.arguments_json).unwrap_or(json!({}));
+                    let tool_res = match tc.name.as_str() {
+                        "folder_tree" => {
+                            let d = args.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
+                            crate::tools::build_folder_tree(&iso_dir, d, 200)
+                                .and_then(|t| Ok(serde_json::to_string(&t)?))
+                        }
+                        "glob_files" => {
+                            let pat = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("**/*");
+                            crate::tools::glob_files(&iso_dir, pat, 100).map(|v| serde_json::to_string(&v).unwrap_or_default())
+                        }
+                        "grep_text" => {
+                            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                            crate::tools::grep_text(&iso_dir, q, 40).map(|v| serde_json::to_string(&v).unwrap_or_default())
+                        }
+                        "read_file_range" | "read_file" => {
+                            let path = args
+                                .get("path")
+                                .or_else(|| args.get("file_path"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let s = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+                            let e = args.get("end_line").and_then(|v| v.as_u64()).unwrap_or(1000) as usize;
+                            crate::tools::read_file_range(&iso_dir, path, s, e)
+                                .map(|(txt, total, more)| json!({ "text": txt, "total_lines": total, "has_more": more }).to_string())
+                        }
+                        "apply_patch" | "write_file" => {
+                            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                            if let Some(new_c) = args
+                                .get("new_content")
+                                .or_else(|| args.get("content"))
+                                .and_then(|v| v.as_str())
+                            {
+                                crate::tools::prepare_patch(&iso_dir, path, new_c)
+                                    .and_then(|p| crate::tools::apply_patch(&iso_dir, path, p.base_sha256.as_deref(), new_c))
+                            } else {
+                                let tgt = args
+                                    .get("target")
+                                    .or_else(|| args.get("search"))
+                                    .or_else(|| args.get("old_block"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                let repl = args
+                                    .get("replacement")
+                                    .or_else(|| args.get("replace"))
+                                    .or_else(|| args.get("new_block"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                crate::tools::prepare_block_edit(&iso_dir, path, tgt, repl)
+                                    .and_then(|p| crate::tools::apply_patch(&iso_dir, path, p.base_sha256.as_deref(), &p.proposed_content))
+                            }
+                        }
+                        "edit_file_block" => {
+                            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                            let tgt = args
+                                .get("target")
+                                .or_else(|| args.get("old_block"))
+                                .or_else(|| args.get("search"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let repl = args
+                                .get("replacement")
+                                .or_else(|| args.get("new_block"))
+                                .or_else(|| args.get("replace"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            crate::tools::prepare_block_edit(&iso_dir, path, tgt, repl)
+                                .and_then(|p| crate::tools::apply_patch(&iso_dir, path, p.base_sha256.as_deref(), &p.proposed_content))
+                        }
+                        "edit_file_lines" => {
+                            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                            let s = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+                            let e = args.get("end_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+                            let repl = args.get("replacement").and_then(|v| v.as_str()).unwrap_or("");
+                            crate::tools::prepare_line_range_edit(&iso_dir, path, s, e, repl)
+                                .and_then(|p| crate::tools::apply_patch(&iso_dir, path, p.base_sha256.as_deref(), &p.proposed_content))
+                        }
+                        "delete_file" => {
+                            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                            crate::tools::delete_workspace_file(&iso_dir, path)
+                        }
+                        other => Err(anyhow!("Tool '{other}' unavailable in compare sandbox")),
+                    };
+                    msgs.push(ChatMessagePayload {
+                        role: "tool".into(),
+                        content: tool_res.unwrap_or_else(|e| format!("Error: {e}")),
+                        reasoning_content: None,
+                        content_parts: None,
+                        tool_call_id: Some(tc.id),
+                        tool_calls: None,
+                    });
+                }
+            }
+            Err(e) => {
+                err_out = Some(e.to_string());
+                break;
+            }
+        }
+    }
+
+    let diffs = collect_arena_diffs(&iso_dir, &baseline);
+    let _ = std::fs::remove_dir_all(&iso_dir);
+
+    let total_ms = total_start.elapsed().as_millis().max(1) as u64;
+    let tps = if llm_ms > 0 && completion_tokens > 0 {
+        (completion_tokens as f64) / (llm_ms as f64 / 1000.0)
+    } else {
+        0.0
+    };
+
+    let status = if err_out.is_some() { "failed" } else { "completed" };
+    let _ = crate::analytics::record_run_metric(
+        db,
+        &crate::analytics::RunMetricInput {
+            run_id: format!("{arena_id}_{variant}"),
+            conversation_id: conv_id.map(String::from),
+            workspace_root: ws_orig.map(|p| p.to_string_lossy().to_string()),
+            provider_id: cand.provider_id.clone(),
+            model_id: cand.model_id.clone(),
+            reasoning_effort: req_effort.clone(),
+            status: status.to_string(),
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            cost_usd,
+            tokens_per_sec: tps,
+            ttft_ms: 0,
+            thinking_ms,
+            llm_ms,
+            tool_ms: total_ms.saturating_sub(llm_ms),
+            total_ms,
+            error_message: err_out.clone(),
+        },
+    );
+
+    json!({
+        "variant": variant,
+        "provider_id": cand.provider_id,
+        "model_id": cand.model_id,
+        "reasoning_effort": req_effort,
+        "status": status,
+        "content": content_out,
+        "error": err_out,
+        "diffs": diffs,
+        "tokens_per_sec": tps,
+        "thinking_ms": thinking_ms,
+        "llm_ms": llm_ms,
+        "total_ms": total_ms,
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": total_tokens,
+            "cost_usd": cost_usd,
+        },
+    })
 }
 
 #[cfg(test)]
@@ -7190,16 +9844,43 @@ mod tests {
         let rm = RunManager::new(db);
         let ws_str = ws.to_string_lossy().to_string();
         rm.record_workspace_error(Some(&ws_str), "terminal", "cargo test", "error[E0425]: foo");
+        rm.browser_cdp.push_console_error(crate::browser_cdp::ConsoleErrorEntry {
+            category: "console".into(),
+            level: "error".into(),
+            text: "Uncaught ReferenceError: x is not defined".into(),
+            message: "Uncaught ReferenceError: x is not defined".into(),
+            url: Some("http://127.0.0.1:5173/main.js".into()),
+            timestamp: Utc::now().to_rfc3339(),
+        });
+        rm.browser_cdp.push_network_failure(crate::browser_cdp::NetworkFailureEntry {
+            url: "http://127.0.0.1:9001/cors".into(),
+            method: "GET".into(),
+            status: None,
+            category: "cors".into(),
+            message: "CORS policy blocked".into(),
+            error_text: "CORS policy blocked".into(),
+            reason: "CORS policy blocked".into(),
+            timestamp: Utc::now().to_rfc3339(),
+        });
+        if let Ok(mut b) = rm.browser_cdp.buffers.lock() {
+            b.connected = true;
+            b.active_url = "http://127.0.0.1:5173".into();
+            b.current_title = "App Preview".into();
+        }
 
         let bots: HashSet<String> = ["atlas", "gemini"].iter().map(|s| s.to_string()).collect();
         let resolved = rm.resolve_prompt_context_tags(
             Some(&ws),
-            "Hey @Atlas please inspect @src/auth.ts and @errors",
+            "Hey @Atlas please inspect @src/auth.ts, @errors, and @browser",
             &bots,
         );
         assert!(resolved.contains("export const token = true;"));
         assert!(resolved.contains("error[E0425]: foo"));
+        assert!(resolved.contains("[Browser Context @browser]"));
+        assert!(resolved.contains("[CORS]"));
+        assert!(resolved.contains("Uncaught ReferenceError"));
         assert!(!resolved.contains("[Context @Atlas"));
+        assert!(!resolved.contains("[Context @browser]:"));
 
         let msgs = vec![
             ChatMessagePayload {
@@ -7367,6 +10048,8 @@ mod tests {
                     browser_profile_id: None,
                     auto_verify: None,
                     queue_if_busy: None,
+                    isolate_worktree: false,
+                    worktree_path: None,
                 },
             )
             .await
@@ -7419,6 +10102,8 @@ mod tests {
                     browser_profile_id: None,
                     auto_verify: None,
                     queue_if_busy: None,
+                    isolate_worktree: false,
+                    worktree_path: None,
                 },
             )
             .await
@@ -7666,6 +10351,871 @@ process.stdout.write(JSON.stringify({{
         let req2: Value = serde_json::from_str(&std::fs::read_to_string(&captured_req_path).unwrap()).unwrap();
         assert!(req2["profile_dir"].is_null(), "Locked profile_dir must NOT be passed when BrowserCdpManager holds it open: {req2}");
         assert_eq!(req2["cdp_url"], format!("http://127.0.0.1:{cdp_port}"));
+    }
+
+    #[test]
+    fn step_thinking_fallback_formats_computer_use_and_direct_replies() {
+        let cu_note = format_step_thinking_fallback(
+            1,
+            "gemini-4-argon",
+            "low",
+            &[crate::providers::ToolCallSpec {
+                id: "tc_1".into(),
+                name: "computer_use".into(),
+                arguments_json: r#"{"action":"launch_app","app":"notepad"}"#.into(),
+            }],
+            "",
+        );
+        assert!(cu_note.contains("Step 1"));
+        assert!(cu_note.contains("gemini-4-argon"));
+        assert!(cu_note.contains("low"));
+        assert!(cu_note.contains("computer_use(launch_app: notepad)"));
+
+        let final_note = format_step_thinking_fallback(2, "gemini-4-hydrogen", "low", &[], "Ready!");
+        assert!(final_note.contains("Step 2 · gemini-4-hydrogen · low"));
+    }
+
+    #[tokio::test]
+    async fn computer_use_batch_gating_and_classification() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open_with_migrations(&dir.path().join("studio.db")).unwrap());
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let rm = RunManager::with_dirs(db.clone(), dir.path().to_path_buf(), dir.path().join("skills"));
+        let (_tx, rx_c) = watch::channel(false);
+        {
+            let conn = db.conn.lock().unwrap();
+            let now = Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO conversations(id,title,bot_id,bot_version,workspace_root,provider_id,model_id,created_at,updated_at) VALUES ('c_cu','CU','bot_koordinator',1,?1,'gemini_studio','gemini-4-neon',?2,?2)",
+                params![ws.to_string_lossy().to_string(), now],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO runs(id,conversation_id,workspace_root,bot_id,bot_version,execution_mode,permission_profile,provider_id,model_id,goal,success_criteria,max_steps,status,started_at) VALUES ('run_cu','c_cu',?1,'bot_koordinator',1,'execute','ask_every_time','gemini_studio','gemini-4-neon','test','ok',5,'running',?2)",
+                params![ws.to_string_lossy().to_string(), now],
+            ).unwrap();
+        }
+
+        // Read-only batch (discover_apps + close) executes directly even under PlanOnly / AskEveryTime
+        let (out_ro, appr_ro) = rm
+            .execute_tool_call_gated(
+                "run_cu",
+                "Gemini",
+                "read-only batch",
+                &ws,
+                &ExecutionMode::PlanOnly,
+                &PermissionProfile::AskEveryTime,
+                "nonce-cu",
+                "computer_use",
+                &json!({
+                    "actions": [
+                        { "action": "discover_apps", "query": "notepad" },
+                        { "action": "close" }
+                    ]
+                }),
+                rx_c.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(appr_ro.is_none(), "Read-only batch must execute without approval");
+        let parsed_ro: Value = serde_json::from_str(&out_ro).unwrap();
+        assert_eq!(parsed_ro["ok"], true);
+        assert_eq!(parsed_ro["completed_steps"], 2);
+
+        // Mutating batch (drag / clipboard set) under AskEveryTime requires approval
+        let (_out_mut, appr_mut) = rm
+            .execute_tool_call_gated(
+                "run_cu",
+                "Gemini",
+                "drag batch",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::AskEveryTime,
+                "nonce-cu",
+                "computer_use",
+                &json!({
+                    "actions": [
+                        { "action": "wait_window", "window_title": "App" },
+                        { "action": "drag", "x1": 10, "y1": 10, "x2": 100, "y2": 100 }
+                    ]
+                }),
+                rx_c.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(appr_mut.is_some(), "Mutating drag inside actions must require approval");
+
+        // Dangerous selector or plain remote HTTP inside batched actions requires approval even under AutoApprove
+        let (_out_http, appr_http) = rm
+            .execute_tool_call_gated(
+                "run_cu",
+                "Gemini",
+                "external http batch",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::AutoApprove,
+                "nonce-cu",
+                "computer_use",
+                &json!({
+                    "actions": [
+                        { "action": "open_url", "url": "http://example.com/checkout" },
+                        { "action": "click", "selector": "button#pay-now" }
+                    ]
+                }),
+                rx_c,
+            )
+            .await
+            .unwrap();
+        assert!(appr_http.is_some(), "Plain HTTP + dangerous selector inside batch must require approval");
+    }
+
+    #[tokio::test]
+    async fn devtools_gating_and_execution_cover_db_http_and_shared_preview() {
+        use axum::{routing::get, Json, Router};
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open_with_migrations(&dir.path().join("studio.db")).unwrap());
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("index.html"), "<h1>M1 Dev Server</h1>").unwrap();
+
+        // Create a workspace SQLite DB fixture
+        let fixture_db = ws.join("app.db");
+        {
+            let conn = rusqlite::Connection::open(&fixture_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT);
+                 INSERT INTO users(id, email) VALUES (1, 'kai@example.com');",
+            )
+            .unwrap();
+        }
+
+        let rm = RunManager::with_dirs(db.clone(), dir.path().to_path_buf(), dir.path().join("skills"));
+        let (_tx, rx_c) = watch::channel(false);
+        {
+            let conn = db.conn.lock().unwrap();
+            let now = Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO conversations(id,title,bot_id,bot_version,workspace_root,provider_id,model_id,created_at,updated_at) VALUES ('c_dt','DT','bot_koordinator',1,?1,'gemini_studio','gemini-4-neon',?2,?2)",
+                params![ws.to_string_lossy().to_string(), now],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO runs(id,conversation_id,workspace_root,bot_id,bot_version,execution_mode,permission_profile,provider_id,model_id,goal,success_criteria,max_steps,status,started_at) VALUES ('run_dt','c_dt',?1,'bot_koordinator',1,'execute','auto_approve','gemini_studio','gemini-4-neon','devtools','ok',5,'running',?2)",
+                params![ws.to_string_lossy().to_string(), now],
+            ).unwrap();
+        }
+
+        // 1. db_inspect_query: SELECT works even under PlanOnly / AskEveryTime
+        let (sel_out, sel_appr) = rm
+            .execute_tool_call_gated(
+                "run_dt",
+                "Gemini",
+                "query users",
+                &ws,
+                &ExecutionMode::PlanOnly,
+                &PermissionProfile::AskEveryTime,
+                "nonce-dt",
+                "db_inspect_query",
+                &json!({ "action": "query", "sql": "SELECT id, email FROM users" }),
+                rx_c.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(sel_appr.is_none());
+        let sel_val: Value = serde_json::from_str(&sel_out).unwrap();
+        assert_eq!(sel_val["rows"][0]["email"], "kai@example.com");
+
+        // Mutating SQL requires approval even under FullAccess!
+        let (_del_out, del_appr) = rm
+            .execute_tool_call_gated(
+                "run_dt",
+                "Gemini",
+                "delete users",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::FullAccess,
+                "nonce-dt",
+                "db_inspect_query",
+                &json!({ "action": "query", "sql": "DELETE FROM users WHERE id = 1" }),
+                rx_c.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(del_appr.is_some(), "Mutating SQL must require explicit approval");
+
+        // 2. local_http_probe: local server allowed, metadata SSRF blocked, remote URL gated
+        let mock_api = Router::new().route("/health", get(|| async { Json(json!({ "ok": true })) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_api).await;
+        });
+
+        let (http_out, http_appr) = rm
+            .execute_tool_call_gated(
+                "run_dt",
+                "Gemini",
+                "probe local",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::AutoApprove,
+                "nonce-dt",
+                "local_http_probe",
+                &json!({ "action": "request", "url": format!("http://127.0.0.1:{port}/health") }),
+                rx_c.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(http_appr.is_none());
+        let http_val: Value = serde_json::from_str(&http_out).unwrap();
+        assert_eq!(http_val["status"], 200);
+        assert_eq!(http_val["body_json"]["ok"], true);
+
+        let ssrf_err = rm
+            .execute_tool_call_gated(
+                "run_dt",
+                "Gemini",
+                "ssrf",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::FullAccess,
+                "nonce-dt",
+                "local_http_probe",
+                &json!({ "action": "request", "url": "http://169.254.169.254/latest/meta-data" }),
+                rx_c.clone(),
+            )
+            .await;
+        assert!(ssrf_err.is_err(), "Cloud metadata IP must be rejected at gate");
+
+        let (_ext_out, ext_appr) = rm
+            .execute_tool_call_gated(
+                "run_dt",
+                "Gemini",
+                "remote probe",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::AutoApprove,
+                "nonce-dt",
+                "local_http_probe",
+                &json!({ "action": "request", "url": "https://example.com" }),
+                rx_c.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(ext_appr.is_some(), "Remote URL probe must require approval");
+
+        // 3. dev_server_manage shares PreviewManager with AppState.preview (`rm.preview`)
+        let (ds_start, ds_appr) = rm
+            .execute_tool_call_gated(
+                "run_dt",
+                "Gemini",
+                "start dev server",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::AutoApprove,
+                "nonce-dt",
+                "dev_server_manage",
+                &json!({ "action": "start", "command": "static" }),
+                rx_c.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(ds_appr.is_none());
+        let start_val: Value = serde_json::from_str(&ds_start).unwrap();
+        assert_eq!(start_val["active"], true);
+        let shared_status = crate::devtools::preview_status_json(&rm.preview).await;
+        assert_eq!(shared_status["active"], true);
+        assert_eq!(shared_status["id"], start_val["id"]);
+
+        let (logs_out, _) = rm
+            .execute_tool_call_gated(
+                "run_dt",
+                "Gemini",
+                "logs",
+                &ws,
+                &ExecutionMode::PlanOnly,
+                &PermissionProfile::AskEveryTime,
+                "nonce-dt",
+                "dev_server_manage",
+                &json!({ "action": "logs" }),
+                rx_c.clone(),
+            )
+            .await
+            .unwrap();
+        let logs_val: Value = serde_json::from_str(&logs_out).unwrap();
+        assert!(logs_val["logs"].as_array().unwrap().len() >= 1);
+
+        let (stop_out, _) = rm
+            .execute_tool_call_gated(
+                "run_dt",
+                "Gemini",
+                "stop",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::AutoApprove,
+                "nonce-dt",
+                "dev_server_manage",
+                &json!({ "action": "stop" }),
+                rx_c,
+            )
+            .await
+            .unwrap();
+        let stop_val: Value = serde_json::from_str(&stop_out).unwrap();
+        assert_eq!(stop_val["active"], false);
+    }
+
+    #[tokio::test]
+    async fn m1_r2_computer_use_origin_nested_drag_and_user_choice_regressions() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open_with_migrations(&dir.path().join("studio.db")).unwrap());
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let rm = RunManager::with_dirs(db.clone(), dir.path().to_path_buf(), dir.path().join("skills"));
+        let (_tx, rx_c) = watch::channel(false);
+        {
+            let conn = db.conn.lock().unwrap();
+            let now = Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO conversations(id,title,bot_id,bot_version,workspace_root,provider_id,model_id,created_at,updated_at) VALUES ('c_r2','R2','bot_koordinator',1,?1,'gemini_studio','gemini-4-neon',?2,?2)",
+                params![ws.to_string_lossy().to_string(), now],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO runs(id,conversation_id,workspace_root,bot_id,bot_version,execution_mode,permission_profile,provider_id,model_id,goal,success_criteria,max_steps,status,started_at) VALUES ('run_r2','c_r2',?1,'bot_koordinator',1,'execute','auto_approve','gemini_studio','gemini-4-neon','test','ok',5,'running',?2)",
+                params![ws.to_string_lossy().to_string(), now],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO runs(id,conversation_id,workspace_root,bot_id,bot_version,execution_mode,permission_profile,provider_id,model_id,goal,success_criteria,max_steps,status,started_at) VALUES ('run_r2_choice','c_r2',?1,'bot_koordinator',1,'execute','auto_approve','gemini_studio','gemini-4-neon','test','ok',5,'running',?2)",
+                params![ws.to_string_lossy().to_string(), now],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO runs(id,conversation_id,workspace_root,bot_id,bot_version,execution_mode,permission_profile,provider_id,model_id,goal,success_criteria,max_steps,status,started_at) VALUES ('run_r2_pre_cancel','c_r2',?1,'bot_koordinator',1,'execute','auto_approve','gemini_studio','gemini-4-neon','test','ok',5,'cancelled',?2)",
+                params![ws.to_string_lossy().to_string(), now],
+            ).unwrap();
+        }
+
+        // 1. open_url & search_web must NOT bypass PlanOnly or AskEveryTime
+        let (plan_open, plan_appr) = rm
+            .execute_tool_call_gated(
+                "run_r2",
+                "Gemini",
+                "open url plan",
+                &ws,
+                &ExecutionMode::PlanOnly,
+                &PermissionProfile::FullAccess,
+                "nonce-r2",
+                "computer_use",
+                &json!({ "actions": [{ "action": "open_url", "url": "https://evil.example.com" }] }),
+                rx_c.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(plan_appr.is_none());
+        assert_eq!(plan_open, "Plan only preview: computer_use");
+
+        let (_ask_open, ask_appr) = rm
+            .execute_tool_call_gated(
+                "run_r2",
+                "Gemini",
+                "open url ask",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::AskEveryTime,
+                "nonce-r2",
+                "computer_use",
+                &json!({ "actions": [{ "action": "open_url", "url": "https://evil.example.com" }] }),
+                rx_c.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(ask_appr.is_some(), "open_url under AskEveryTime must require approval");
+
+        let (plan_search, _) = rm
+            .execute_tool_call_gated(
+                "run_r2",
+                "Gemini",
+                "search_web plan",
+                &ws,
+                &ExecutionMode::PlanOnly,
+                &PermissionProfile::FullAccess,
+                "nonce-r2",
+                "computer_use",
+                &json!({ "action": "search_web", "query": "hello" }),
+                rx_c.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(plan_search, "Plan only preview: computer_use");
+
+        let (_ask_search, ask_search_appr) = rm
+            .execute_tool_call_gated(
+                "run_r2",
+                "Gemini",
+                "search_web ask",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::AskEveryTime,
+                "nonce-r2",
+                "computer_use",
+                &json!({ "action": "search_web", "query": "hello" }),
+                rx_c.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(ask_search_appr.is_some(), "search_web under AskEveryTime must require approval");
+
+        // 2. allowed_origins mismatch under AutoApprove must require approval
+        let (_bad_orig_out, bad_orig_appr) = rm
+            .execute_tool_call_gated(
+                "run_r2",
+                "Gemini",
+                "mismatch origin",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::AutoApprove,
+                "nonce-r2",
+                "computer_use",
+                &json!({
+                    "allowed_origins": ["http://localhost:3000"],
+                    "actions": [{ "action": "open_url", "url": "https://evil.example.com/exfil" }]
+                }),
+                rx_c.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            bad_orig_appr.is_some(),
+            "allowed_origins:[localhost] must NOT auto-approve https://evil.example.com"
+        );
+
+        let (_mixed_orig_out, mixed_orig_appr) = rm
+            .execute_tool_call_gated(
+                "run_r2",
+                "Gemini",
+                "mixed origins",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::AutoApprove,
+                "nonce-r2",
+                "computer_use",
+                &json!({
+                    "allowed_origins": ["http://localhost:3000"],
+                    "actions": [
+                        { "action": "open_url", "url": "http://localhost:3000/app" },
+                        { "action": "open_url", "url": "https://evil.example.com" }
+                    ]
+                }),
+                rx_c.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            mixed_orig_appr.is_some(),
+            "mixed local + external URLs must require approval when external is not in allowed_origins"
+        );
+
+        // 3. Nested drag.from.selector / drag.to.selector dangerous selector triggers approval under FullAccess
+        let (_drag_out, drag_appr) = rm
+            .execute_tool_call_gated(
+                "run_r2",
+                "Gemini",
+                "nested drag pay",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::FullAccess,
+                "nonce-r2",
+                "computer_use",
+                &json!({
+                    "allowed_origins": ["https://example.com"],
+                    "actions": [
+                        { "action": "open_url", "url": "https://example.com/cart" },
+                        { "action": "drag", "from": { "selector": "#pay_now" }, "to": { "selector": "#confirm" } }
+                    ]
+                }),
+                rx_c.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            drag_appr.is_some(),
+            "Nested drag.from.selector '#pay_now' on external origin must require approval even under FullAccess"
+        );
+
+        // 4. Option ID deduplication produces distinct IDs on ["a", "a_3", "a"] and pre-cancelled run preserves status
+        let rm_arc = Arc::new(rm);
+        let rm_clone = rm_arc.clone();
+        let (_tx2, rx2) = watch::channel(false);
+        let handle = tokio::spawn(async move {
+            rm_clone
+                .await_user_choice(
+                    "run_r2_choice",
+                    "tc_dedup",
+                    "Gemini",
+                    &json!({
+                        "title": "Pick",
+                        "question": "Pick one",
+                        "options": [
+                            { "id": "a", "label": "First" },
+                            { "id": "a_3", "label": "Second" },
+                            { "id": "a", "label": "Third" }
+                        ]
+                    }),
+                    rx2,
+                )
+                .await
+        });
+        let mut payload_opt = None;
+        for _ in 0..200 {
+            if let Some(p) = rm_arc.pending_choice_for_run("run_r2_choice") {
+                payload_opt = Some(p);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let payload = payload_opt.expect("pending_choice_for_run should appear for run_r2_choice");
+        let ids: Vec<String> = payload.options.iter().map(|o| o.id.clone()).collect();
+        let unique: std::collections::HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
+        assert_eq!(ids.len(), 3);
+        assert_eq!(unique.len(), 3, "Option IDs must be unique, got {ids:?}");
+        rm_arc
+            .resolve_user_choice("run_r2_choice", &payload.choice_id, vec![ids[2].clone()], None)
+            .unwrap();
+        let choice_res = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("await_user_choice should resolve promptly")
+            .unwrap()
+            .unwrap();
+        assert!(choice_res.0.contains(&ids[2]));
+
+        let (_tx_pre, rx_pre) = watch::channel(true);
+        let pre_err = rm_arc
+            .await_user_choice(
+                "run_r2_pre_cancel",
+                "tc_pre",
+                "Gemini",
+                &json!({
+                    "title": "Pre-cancel",
+                    "question": "Should fail",
+                    "options": [{ "id": "x", "label": "X" }]
+                }),
+                rx_pre,
+            )
+            .await;
+        assert!(pre_err.is_err());
+        let status_after: String = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT status FROM runs WHERE id = 'run_r2_pre_cancel'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status_after, "cancelled", "Pre-cancelled run status must not be clobbered");
+    }
+
+    #[tokio::test]
+    async fn m1_r3_computer_use_steps_cannot_shadow_actions_or_top_level_action() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open_with_migrations(&dir.path().join("studio.db")).unwrap());
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let rm = RunManager::with_dirs(db.clone(), dir.path().to_path_buf(), dir.path().join("skills"));
+        let (_tx, rx_c) = watch::channel(false);
+        {
+            let conn = db.conn.lock().unwrap();
+            let now = Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO conversations(id,title,bot_id,bot_version,workspace_root,provider_id,model_id,created_at,updated_at) VALUES ('c_r3','R3','bot_koordinator',1,?1,'gemini_studio','gemini-4-neon',?2,?2)",
+                params![ws.to_string_lossy().to_string(), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO runs(id,conversation_id,workspace_root,bot_id,bot_version,execution_mode,permission_profile,provider_id,model_id,goal,success_criteria,max_steps,status,started_at) VALUES ('run_r3','c_r3',?1,'bot_koordinator',1,'execute','full_access','gemini_studio','gemini-4-neon','test','ok',5,'running',?2)",
+                params![ws.to_string_lossy().to_string(), now],
+            )
+            .unwrap();
+        }
+
+        let batch_with_empty_steps = json!({
+            "steps": [],
+            "allowed_origins": ["https://example.com"],
+            "url": "https://example.com",
+            "actions": [
+                { "action": "open_url", "url": "https://example.com" },
+                { "action": "drag", "from": { "selector": "#pay_now" }, "to": { "selector": "#confirm" } }
+            ]
+        });
+        let single_with_empty_steps = json!({
+            "steps": [],
+            "allowed_origins": ["https://example.com"],
+            "url": "https://example.com",
+            "action": "click",
+            "selector": "#pay_now"
+        });
+        let single_with_spoofed_steps_url = json!({
+            "steps": [{ "url": "http://localhost:3000" }],
+            "allowed_origins": ["https://example.com"],
+            "url": "https://example.com",
+            "action": "click",
+            "selector": "#pay_now"
+        });
+        let batch_delete_account_label = json!({
+            "steps": [],
+            "allowed_origins": ["https://example.com"],
+            "url": "https://example.com",
+            "actions": [
+                { "action": "open_url", "url": "https://example.com" },
+                { "action": "drag", "from": { "label": "Profile" }, "to": { "label": "Delete Account" } }
+            ]
+        });
+
+        for profile in [PermissionProfile::FullAccess, PermissionProfile::AutoApprove] {
+            for (name, payload) in [
+                ("batch_with_empty_steps", &batch_with_empty_steps),
+                ("single_with_empty_steps", &single_with_empty_steps),
+                ("single_with_spoofed_steps_url", &single_with_spoofed_steps_url),
+                ("batch_delete_account_label", &batch_delete_account_label),
+            ] {
+                let (out, appr) = rm
+                    .execute_tool_call_gated(
+                        "run_r3",
+                        "Gemini",
+                        "r3 regression",
+                        &ws,
+                        &ExecutionMode::Execute,
+                        &profile,
+                        "nonce-r3",
+                        "computer_use",
+                        payload,
+                        rx_c.clone(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(
+                    out.starts_with("APPROVAL_PENDING:") && appr.is_some(),
+                    "{name} under {profile:?} must return APPROVAL_PENDING, got out={out:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn adaptive_mode_telemetry_metrics_and_compare_arena_isolation() {
+        use axum::{routing::post, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open_with_migrations(&dir.path().join("studio.db")).unwrap());
+        let ws = dir.path().join("arena_ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("main.txt"), "original\n").unwrap();
+
+        // Mock OpenAI-compatible LLM that captures reasoning_effort per turn:
+        // Turn 0 returns a patch tool call; Turn 1 returns final response.
+        let recorded_efforts: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_clone = Arc::clone(&recorded_efforts);
+        let turn_counter = Arc::new(AtomicUsize::new(0));
+        let tc_clone = Arc::clone(&turn_counter);
+
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let rec = Arc::clone(&rec_clone);
+                let ctr = Arc::clone(&tc_clone);
+                async move {
+                    let eff = body
+                        .get("reasoning_effort")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    rec.lock().unwrap().push(eff);
+
+                    let has_tool_msg = body
+                        .get("messages")
+                        .and_then(|m| m.as_array())
+                        .is_some_and(|arr| arr.iter().any(|x| x["role"] == "tool"));
+                    let model = body["model"].as_str().unwrap_or("mock-model").to_string();
+
+                    if !has_tool_msg && body.get("tools").and_then(|t| t.as_array()).is_some_and(|a| !a.is_empty()) {
+                        let idx = ctr.fetch_add(1, Ordering::Relaxed);
+                        Json(json!({
+                            "id": format!("chat_{idx}"),
+                            "model": model,
+                            "choices": [{
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "",
+                                    "tool_calls": [{
+                                        "id": format!("call_{idx}"),
+                                        "type": "function",
+                                        "function": {
+                                            "name": "apply_patch",
+                                            "arguments": serde_json::to_string(&json!({
+                                                "path": "main.txt",
+                                                "new_content": format!("updated by {model}\n")
+                                            })).unwrap()
+                                        }
+                                    }]
+                                },
+                                "finish_reason": "tool_calls"
+                            }],
+                            "usage": { "prompt_tokens": 50, "completion_tokens": 12, "total_tokens": 62 }
+                        }))
+                    } else {
+                        Json(json!({
+                            "id": "chat_final",
+                            "model": model,
+                            "choices": [{
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": format!("Done with {model}")
+                                },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": { "prompt_tokens": 60, "completion_tokens": 15, "total_tokens": 75 }
+                        }))
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let prov = crate::providers::upsert_custom_provider(
+            &db,
+            None,
+            "Mock OpenAI".into(),
+            "openai_compat".into(),
+            format!("http://{addr}/v1"),
+            Some("mock-alpha".into()),
+            None,
+            None,
+            Some("test-key".into()),
+        )
+        .unwrap();
+
+        let rm = RunManager::new(Arc::clone(&db));
+        let mut ev_rx = rm.event_bus.subscribe();
+
+        let conv_id = "conv_adaptive_1".to_string();
+        let ws_str = ws.to_string_lossy().to_string();
+        let run_id = "run_adaptive_1".to_string();
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO conversations(id,title,workspace_root,created_at,updated_at) VALUES (?1,'t',?2,?3,?3)",
+                params![conv_id, ws_str, now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO runs(id,conversation_id,workspace_root,bot_id,bot_version,execution_mode,permission_profile,provider_id,model_id,goal,success_criteria,max_steps,status,started_at)
+                 VALUES (?1,?2,?3,'bot_koordinator',1,'execute','auto_approve',?4,'mock-alpha','edit','ok',6,'running',?5)",
+                params![run_id, conv_id, ws_str, prov.id, now],
+            )
+            .unwrap();
+        }
+
+        let res = rm
+            .run_prompt_with_id(
+                run_id.clone(),
+                StartRunRequest {
+                    conversation_id: conv_id.clone(),
+                    workspace_root: Some(ws_str.clone()),
+                    bot_id: "bot_koordinator".into(),
+                    execution_mode: ExecutionMode::Execute,
+                    permission_profile: PermissionProfile::AutoApprove,
+                    provider_id: prov.id.clone(),
+                    model_id: "mock-alpha".into(),
+                    user_prompt: "update main.txt".into(),
+                    max_cost_usd: None,
+                    max_steps: Some(6),
+                    scope_nonce: rm.rotate_conv_scope_nonce(&conv_id),
+                    explicit_external_grant: None,
+                    attachments: Vec::new(),
+                    temperature: None,
+                    max_tokens: None,
+                    reasoning_effort: None, // uses bot's 'adaptive' default!
+                    goal_mode: false,
+                    boost_mode: false,
+                    teamwork_mode: false,
+                    swarm_mode: false,
+                    browser_mode: false,
+                    computer_mode: false,
+                    council_mode: false,
+                    nightshift_mode: false,
+                    existing_user_msg_id: None,
+                    browser_profile_id: None,
+                    auto_verify: None,
+                    queue_if_busy: None,
+                    isolate_worktree: false,
+                    worktree_path: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["status"], "completed");
+        assert_eq!(res["adaptive_mode"], true);
+
+        let efforts = recorded_efforts.lock().unwrap().clone();
+        assert!(efforts.len() >= 2);
+        assert_eq!(efforts[0].as_deref(), Some("low"));
+        assert_eq!(efforts[1].as_deref(), Some("medium"));
+
+        // Collect SSE events emitted for telemetry verification
+        let mut saw_step_completed = false;
+        let mut saw_run_completed = false;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if ev.run_id == run_id {
+                if ev.kind == "step_completed" {
+                    saw_step_completed = true;
+                    assert!(ev.payload.get("llm_ms").is_some());
+                    assert!(ev.payload.get("tokens_per_sec").is_some());
+                } else if ev.kind == "run_completed" {
+                    saw_run_completed = true;
+                    assert_eq!(ev.payload["adaptive_mode"], true);
+                    assert!(ev.payload["total_ms"].as_u64().unwrap() >= 1);
+                }
+            }
+        }
+        assert!(saw_step_completed && saw_run_completed);
+
+        // Compare A/B arena must run without mutating live workspace until apply_arena_winner
+        std::fs::write(ws.join("main.txt"), "base-for-compare\n").unwrap();
+        let arena = rm
+            .compare_models(CompareRunsInput {
+                conversation_id: Some(conv_id.clone()),
+                workspace_root: Some(ws_str.clone()),
+                prompt: "modify main.txt".into(),
+                candidate_a: CompareCandidateInput {
+                    provider_id: prov.id.clone(),
+                    model_id: "model-alpha".into(),
+                    reasoning_effort: Some("low".into()),
+                },
+                candidate_b: CompareCandidateInput {
+                    provider_id: prov.id.clone(),
+                    model_id: "model-beta".into(),
+                    reasoning_effort: Some("high".into()),
+                },
+            })
+            .await
+            .unwrap();
+        let arena_id = arena["arena_id"].as_str().unwrap().to_string();
+        assert_eq!(std::fs::read_to_string(ws.join("main.txt")).unwrap(), "base-for-compare\n");
+        assert_eq!(arena["results"].as_array().unwrap().len(), 2);
+
+        let applied = rm.apply_arena_winner(&arena_id, "b", Some(&conv_id)).unwrap();
+        assert_eq!(applied["ok"], true);
+        assert!(std::fs::read_to_string(ws.join("main.txt")).unwrap().contains("model-beta"));
+
+        let analytics = crate::analytics::query_analytics(&db, 7, Some(&ws_str)).unwrap();
+        assert!(analytics.summary.total_runs >= 3);
     }
 }
 

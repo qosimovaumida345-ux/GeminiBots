@@ -3,7 +3,7 @@ import { CheckCircle2, RefreshCw, Search, Sliders } from 'lucide-react';
 import { formatModelDisplayName, type ModelMetadata, type ProviderConfig, type RuntimeApiClient } from '../lib/runtime';
 import { StudioSelect } from './StudioSelect';
 
-export type ReasoningEffort = 'low' | 'medium' | 'high';
+export type ReasoningEffort = 'low' | 'medium' | 'high' | 'adaptive';
 
 export interface ModelPreference {
   temperature: number;
@@ -204,6 +204,7 @@ export const ModelsStudioView: React.FC<Props> = ({
                     { value: 'low', label: 'Low (Fast, >40 tok/s)' },
                     { value: 'medium', label: 'Medium (Balanced)' },
                     { value: 'high', label: 'High (Deep Thinking)' },
+                    { value: 'adaptive', label: 'Adaptive (Auto-Scale Effort)' },
                   ]}
                 />
               </label>

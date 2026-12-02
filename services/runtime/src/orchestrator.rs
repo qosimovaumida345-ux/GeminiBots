@@ -258,12 +258,13 @@ impl ModelRouter {
 pub fn list_all_bots(db: &Database) -> Result<Vec<crate::models::BotProfile>> {
     let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
     let mut stmt = conn.prepare(
-        "SELECT id, slug, name, role, system_prompt, model_policy, preferred_provider_id, preferred_model_id, enabled_skills_json, version
+        "SELECT id, slug, name, role, system_prompt, model_policy, preferred_provider_id, preferred_model_id, enabled_skills_json, version, COALESCE(reasoning_effort, 'adaptive')
          FROM bots ORDER BY created_at ASC",
     )?;
     let bots = stmt
         .query_map([], |r| {
             let skills_str: String = r.get(8)?;
+            let effort: String = r.get::<_, String>(10).unwrap_or_else(|_| "adaptive".to_string());
             Ok(crate::models::BotProfile {
                 id: r.get(0)?,
                 slug: r.get(1)?,
@@ -274,6 +275,8 @@ pub fn list_all_bots(db: &Database) -> Result<Vec<crate::models::BotProfile>> {
                 preferred_provider_id: r.get(6)?,
                 preferred_model_id: r.get(7)?,
                 enabled_skills: serde_json::from_str(&skills_str).unwrap_or_default(),
+                reasoning_effort: crate::models::normalize_reasoning_effort(&effort)
+                    .unwrap_or_else(|| "adaptive".to_string()),
                 version: r.get(9)?,
                 last_run_at: None,
                 last_run_status: None,
@@ -315,18 +318,45 @@ pub fn update_bot_profile(
     model_policy: &str,
     enabled_skills: &[String],
 ) -> Result<i64> {
+    update_bot_profile_with_reasoning(db, id, name, role, system_prompt, model_policy, enabled_skills, None)
+}
+
+pub fn update_bot_profile_with_reasoning(
+    db: &Database,
+    id: &str,
+    name: &str,
+    role: &str,
+    system_prompt: &str,
+    model_policy: &str,
+    enabled_skills: &[String],
+    reasoning_effort: Option<&str>,
+) -> Result<i64> {
     let trimmed_name = name.trim();
     if trimmed_name.is_empty() {
         return Err(anyhow!("Bot name cannot be empty"));
     }
+    let normalized_effort = match reasoning_effort {
+        Some(raw) => Some(
+            crate::models::normalize_reasoning_effort(raw)
+                .ok_or_else(|| anyhow!("Invalid reasoning_effort '{}': expected low|medium|high|adaptive", raw))?,
+        ),
+        None => None,
+    };
     let trimmed_role = if role.trim().is_empty() { "specialist" } else { role.trim() };
     let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
     let now = Utc::now().to_rfc3339();
     let skills_json = serde_json::to_string(enabled_skills)?;
-    let updated = conn.execute(
-        "UPDATE bots SET name=?2, role=?3, system_prompt=?4, model_policy=?5, enabled_skills_json=?6, version=1, updated_at=?7 WHERE id=?1",
-        params![id, trimmed_name, trimmed_role, system_prompt, model_policy, skills_json, now],
-    )?;
+    let updated = if let Some(effort) = normalized_effort {
+        conn.execute(
+            "UPDATE bots SET name=?2, role=?3, system_prompt=?4, model_policy=?5, enabled_skills_json=?6, reasoning_effort=?7, version=1, updated_at=?8 WHERE id=?1",
+            params![id, trimmed_name, trimmed_role, system_prompt, model_policy, skills_json, effort, now],
+        )?
+    } else {
+        conn.execute(
+            "UPDATE bots SET name=?2, role=?3, system_prompt=?4, model_policy=?5, enabled_skills_json=?6, version=1, updated_at=?7 WHERE id=?1",
+            params![id, trimmed_name, trimmed_role, system_prompt, model_policy, skills_json, now],
+        )?
+    };
     if updated == 0 {
         return Err(anyhow!("Bot not found: {id}"));
     }
@@ -366,10 +396,27 @@ pub fn create_bot_profile(
     model_policy: &str,
     enabled_skills: &[String],
 ) -> Result<crate::models::BotProfile> {
+    create_bot_profile_with_reasoning(db, name, role, system_prompt, model_policy, enabled_skills, None)
+}
+
+pub fn create_bot_profile_with_reasoning(
+    db: &Database,
+    name: &str,
+    role: &str,
+    system_prompt: &str,
+    model_policy: &str,
+    enabled_skills: &[String],
+    reasoning_effort: Option<&str>,
+) -> Result<crate::models::BotProfile> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
         return Err(anyhow!("Bot nomi bo'sh bo'lishi mumkin emas"));
     }
+    let effort = match reasoning_effort {
+        Some(raw) => crate::models::normalize_reasoning_effort(raw)
+            .ok_or_else(|| anyhow!("Invalid reasoning_effort '{}': expected low|medium|high|adaptive", raw))?,
+        None => "adaptive".to_string(),
+    };
     let slug_base: String = trimmed
         .to_lowercase()
         .chars()
@@ -388,8 +435,8 @@ pub fn create_bot_profile(
     let skills_json = serde_json::to_string(enabled_skills)?;
     let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
     conn.execute(
-        "INSERT INTO bots(id, slug, name, role, system_prompt, model_policy, enabled_skills_json, version, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,1,?8,?8)",
-        params![id, slug, trimmed, role.trim(), system_prompt, model_policy, skills_json, now],
+        "INSERT INTO bots(id, slug, name, role, system_prompt, model_policy, enabled_skills_json, reasoning_effort, version, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,1,?9,?9)",
+        params![id, slug, trimmed, role.trim(), system_prompt, model_policy, skills_json, effort, now],
     )?;
     Ok(crate::models::BotProfile {
         id,
@@ -401,6 +448,7 @@ pub fn create_bot_profile(
         preferred_provider_id: None,
         preferred_model_id: None,
         enabled_skills: enabled_skills.to_vec(),
+        reasoning_effort: effort,
         version: 1,
         last_run_at: None,
         last_run_status: None,

@@ -65,8 +65,10 @@ pub struct BotBrowserPermissionRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConsoleErrorEntry {
+    pub category: String, // "console"
     pub level: String,
     pub text: String,
+    pub message: String,
     pub url: Option<String>,
     pub timestamp: String,
 }
@@ -76,6 +78,9 @@ pub struct NetworkFailureEntry {
     pub url: String,
     pub method: String,
     pub status: Option<i64>,
+    pub category: String, // "cors" | "http_5xx" | "network"
+    pub message: String,
+    pub error_text: String,
     pub reason: String,
     pub timestamp: String,
 }
@@ -124,6 +129,9 @@ pub struct ActiveCdpBrowserSession {
 
 #[derive(Default)]
 pub struct CdpTelemetryBuffers {
+    pub connected: bool,
+    pub active_url: String,
+    pub current_title: String,
     pub console_errors: VecDeque<ConsoleErrorEntry>,
     pub network_failures: VecDeque<NetworkFailureEntry>,
     pub handover_required: bool,
@@ -191,7 +199,7 @@ impl BrowserCdpManager {
 
     pub async fn inspect_snapshot(&self) -> Value {
         let sess = self.session.lock().await.clone();
-        let (console_errors, network_failures, handover_required, handover_challenge, picker_active) =
+        let (console_errors, network_failures, handover_required, handover_challenge, picker_active, buf_url, buf_title) =
             if let Ok(b) = self.buffers.lock() {
                 (
                     b.console_errors.iter().cloned().collect::<Vec<_>>(),
@@ -199,16 +207,31 @@ impl BrowserCdpManager {
                     b.handover_required,
                     b.handover_challenge.clone(),
                     b.picker_active,
+                    b.active_url.clone(),
+                    b.current_title.clone(),
                 )
             } else {
-                (Vec::new(), Vec::new(), false, None, false)
+                (Vec::new(), Vec::new(), false, None, false, String::new(), String::new())
             };
 
+        let active_url = sess
+            .as_ref()
+            .map(|s| s.current_url.clone())
+            .filter(|u| !u.is_empty())
+            .unwrap_or(buf_url);
+        let active_title = sess
+            .as_ref()
+            .map(|s| s.current_title.clone())
+            .filter(|t| !t.is_empty())
+            .unwrap_or(buf_title);
+
         json!({
+            "connected": sess.is_some(),
             "active": sess.is_some(),
             "profile_id": sess.as_ref().map(|s| s.profile_id.clone()),
-            "url": sess.as_ref().map(|s| s.current_url.clone()).unwrap_or_default(),
-            "title": sess.as_ref().map(|s| s.current_title.clone()).unwrap_or_default(),
+            "active_url": active_url,
+            "url": active_url,
+            "title": active_title,
             "port": sess.as_ref().map(|s| s.port),
             "console_errors": console_errors,
             "network_failures": network_failures,
@@ -229,6 +252,9 @@ impl BrowserCdpManager {
             guard.take()
         };
         if let Ok(mut b) = self.buffers.lock() {
+            b.connected = false;
+            b.active_url.clear();
+            b.current_title.clear();
             b.picker_active = false;
             b.handover_required = false;
             b.handover_challenge = None;
@@ -476,39 +502,47 @@ fn find_executable_for_family(family: &str) -> Option<String> {
         .map(|p| p.to_string_lossy().to_string())
 }
 
+fn parse_discovery_roots_override(raw_override: &str) -> Vec<BrowserDiscoveryRoot> {
+    let trimmed = raw_override.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut roots = Vec::new();
+    for part in trimmed.split([';', '\n']) {
+        let entry = part.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (family, path_str) = if let Some((fam, p)) = entry.split_once('=') {
+            let fam_clean = fam.trim().to_ascii_lowercase();
+            if fam_clean.len() <= 24
+                && !fam_clean.contains('\\')
+                && !fam_clean.contains('/')
+                && !fam_clean.contains(':')
+            {
+                (Some(fam_clean), p.trim())
+            } else {
+                (None, entry)
+            }
+        } else {
+            (None, entry)
+        };
+        let pb = PathBuf::from(path_str);
+        let fam_resolved = family.unwrap_or_else(|| infer_browser_family_from_path(&pb));
+        let exe = find_executable_for_family(&fam_resolved);
+        roots.push(BrowserDiscoveryRoot {
+            family: fam_resolved,
+            user_data_dir: pb,
+            executable_path: exe,
+        });
+    }
+    roots
+}
+
 fn default_discovery_roots() -> Vec<BrowserDiscoveryRoot> {
     if let Ok(raw_override) = std::env::var("GEMINI_BOTS_CHROME_USER_DATA_DIRS") {
-        let trimmed = raw_override.trim();
-        if !trimmed.is_empty() {
-            let mut roots = Vec::new();
-            for part in trimmed.split([';', '\n']) {
-                let entry = part.trim();
-                if entry.is_empty() {
-                    continue;
-                }
-                let (family, path_str) = if let Some((fam, p)) = entry.split_once('=') {
-                    let fam_clean = fam.trim().to_ascii_lowercase();
-                    if fam_clean.len() <= 24
-                        && !fam_clean.contains('\\')
-                        && !fam_clean.contains('/')
-                        && !fam_clean.contains(':')
-                    {
-                        (Some(fam_clean), p.trim())
-                    } else {
-                        (None, entry)
-                    }
-                } else {
-                    (None, entry)
-                };
-                let pb = PathBuf::from(path_str);
-                let fam_resolved = family.unwrap_or_else(|| infer_browser_family_from_path(&pb));
-                let exe = find_executable_for_family(&fam_resolved);
-                roots.push(BrowserDiscoveryRoot {
-                    family: fam_resolved,
-                    user_data_dir: pb,
-                    executable_path: exe,
-                });
-            }
+        let roots = parse_discovery_roots_override(&raw_override);
+        if !roots.is_empty() {
             return roots;
         }
     }
@@ -1285,6 +1319,8 @@ pub fn classify_browser_or_computer_action(
         "authorize",
         "oauth",
         "delete_account",
+        "delete account",
+        "delete-account",
         "drop_table",
         "btn-submit",
         "button[type=\"submit\"]",
@@ -1688,9 +1724,299 @@ pub async fn cdp_dispatch_key_press(ws_url: &str, key: &str) -> Result<()> {
     Ok(())
 }
 
-fn spawn_cdp_event_listener(ws_url: String, buffers: Arc<Mutex<CdpTelemetryBuffers>>) -> JoinHandle<()> {
+fn push_console_entry_locked(b: &mut CdpTelemetryBuffers, entry: ConsoleErrorEntry) {
+    b.console_errors.push_back(entry);
+    while b.console_errors.len() > 300 {
+        b.console_errors.pop_front();
+    }
+}
+
+fn push_network_failure_locked(b: &mut CdpTelemetryBuffers, entry: NetworkFailureEntry) {
+    if let Some(last) = b.network_failures.back_mut() {
+        if last.url == entry.url && last.category == entry.category {
+            if last.method == "FETCH" && entry.method != "FETCH" {
+                last.method = entry.method;
+            }
+            if last.error_text.len() < entry.error_text.len() {
+                last.error_text = entry.error_text;
+                last.message = entry.message;
+                last.reason = entry.reason;
+            }
+            return;
+        }
+    }
+    b.network_failures.push_back(entry);
+    while b.network_failures.len() > 300 {
+        b.network_failures.pop_front();
+    }
+}
+
+fn is_cors_indicator(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("cors")
+        || lower.contains("access-control-allow-origin")
+        || lower.contains("access-control-")
+        || lower.contains("cross-origin")
+        || lower.contains("preflight")
+}
+
+pub fn process_cdp_event(
+    method: &str,
+    params: &Value,
+    buffers: &Mutex<CdpTelemetryBuffers>,
+    req_meta: &mut std::collections::HashMap<String, (String, String)>,
+) {
+    let now = Utc::now().to_rfc3339();
+    match method {
+        "Network.requestWillBeSent" => {
+            if let (Some(rid), Some(u)) = (
+                params.get("requestId").and_then(|v| v.as_str()),
+                params.pointer("/request/url").and_then(|v| v.as_str()),
+            ) {
+                let http_method = params
+                    .pointer("/request/method")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("GET")
+                    .to_ascii_uppercase();
+                if req_meta.len() > 1000 {
+                    req_meta.clear();
+                }
+                req_meta.insert(rid.to_string(), (u.to_string(), http_method));
+            }
+        }
+        "Page.frameNavigated" => {
+            if params.pointer("/frame/parentId").is_none() {
+                if let Some(u) = params.pointer("/frame/url").and_then(|v| v.as_str()) {
+                    if let Ok(mut b) = buffers.lock() {
+                        b.active_url = u.to_string();
+                    }
+                }
+            }
+        }
+        "Runtime.consoleAPICalled" => {
+            let level = params.get("type").and_then(|v| v.as_str()).unwrap_or("log");
+            if level == "error" || level == "assert" {
+                let args_txt = params
+                    .get("args")
+                    .and_then(|a| a.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| {
+                                x.get("value")
+                                    .and_then(|v| v.as_str())
+                                    .or_else(|| x.get("description").and_then(|v| v.as_str()))
+                                    .map(String::from)
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default();
+                let url = params
+                    .pointer("/stackTrace/callFrames/0/url")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let msg: String = args_txt.chars().take(800).collect();
+                if let Ok(mut b) = buffers.lock() {
+                    push_console_entry_locked(
+                        &mut b,
+                        ConsoleErrorEntry {
+                            category: "console".to_string(),
+                            level: level.to_string(),
+                            text: msg.clone(),
+                            message: msg,
+                            url,
+                            timestamp: now,
+                        },
+                    );
+                }
+            }
+        }
+        "Runtime.exceptionThrown" => {
+            let desc = params
+                .pointer("/exceptionDetails/exception/description")
+                .or_else(|| params.pointer("/exceptionDetails/text"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Uncaught JS exception");
+            let msg: String = desc.chars().take(800).collect();
+            let url = params
+                .pointer("/exceptionDetails/url")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            if let Ok(mut b) = buffers.lock() {
+                push_console_entry_locked(
+                    &mut b,
+                    ConsoleErrorEntry {
+                        category: "console".to_string(),
+                        level: "exception".into(),
+                        text: msg.clone(),
+                        message: msg,
+                        url,
+                        timestamp: now,
+                    },
+                );
+            }
+        }
+        "Log.entryAdded" => {
+            let level = params
+                .pointer("/entry/level")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if level == "error" {
+                let text = params
+                    .pointer("/entry/text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let msg: String = text.chars().take(800).collect();
+                let entry_url = params
+                    .pointer("/entry/url")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                if let Ok(mut b) = buffers.lock() {
+                    push_console_entry_locked(
+                        &mut b,
+                        ConsoleErrorEntry {
+                            category: "console".to_string(),
+                            level: "browser_log".into(),
+                            text: msg.clone(),
+                            message: msg.clone(),
+                            url: entry_url.clone(),
+                            timestamp: now.clone(),
+                        },
+                    );
+                    if is_cors_indicator(text) {
+                        push_network_failure_locked(
+                            &mut b,
+                            NetworkFailureEntry {
+                                url: entry_url.unwrap_or_default(),
+                                method: "FETCH".into(),
+                                status: None,
+                                category: "cors".into(),
+                                message: msg.clone(),
+                                error_text: msg,
+                                reason: "CORS policy blocked request".into(),
+                                timestamp: now,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        "Network.responseReceived" => {
+            let status = params
+                .pointer("/response/status")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(200);
+            if status >= 400 {
+                let rid = params
+                    .get("requestId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let req_info = req_meta.get(rid).cloned();
+                let url = params
+                    .pointer("/response/url")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                    .or_else(|| req_info.as_ref().map(|(u, _)| u.clone()))
+                    .unwrap_or_default();
+                let http_method = req_info
+                    .map(|(_, m)| m)
+                    .unwrap_or_else(|| "GET".to_string());
+                let status_txt = params
+                    .pointer("/response/statusText")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let reason_str = if status_txt.is_empty() {
+                    format!("HTTP {status}")
+                } else {
+                    format!("HTTP {status} {status_txt}")
+                };
+                let category = if status >= 500 { "http_5xx" } else { "network" };
+                if let Ok(mut b) = buffers.lock() {
+                    push_network_failure_locked(
+                        &mut b,
+                        NetworkFailureEntry {
+                            url,
+                            method: http_method,
+                            status: Some(status),
+                            category: category.to_string(),
+                            message: reason_str.clone(),
+                            error_text: reason_str.clone(),
+                            reason: reason_str,
+                            timestamp: now,
+                        },
+                    );
+                }
+            }
+        }
+        "Network.loadingFailed" => {
+            let raw_error_text = params
+                .get("errorText")
+                .and_then(|v| v.as_str())
+                .unwrap_or("loading_failed")
+                .to_string();
+            let rid = params
+                .get("requestId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let (failed_url, http_method) = req_meta.remove(rid).unwrap_or_else(|| {
+                (
+                    rid.to_string(),
+                    params
+                        .get("type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("FETCH")
+                        .to_ascii_uppercase(),
+                )
+            });
+            if raw_error_text != "net::ERR_ABORTED" {
+                let blocked_reason = params
+                    .get("blockedReason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let has_cors_status = params.get("corsErrorStatus").is_some();
+                let is_cors = blocked_reason.eq_ignore_ascii_case("cors")
+                    || has_cors_status
+                    || is_cors_indicator(&raw_error_text);
+                let category = if is_cors { "cors" } else { "network" };
+                let desc = if is_cors && !is_cors_indicator(&raw_error_text) {
+                    format!("CORS blocked ({raw_error_text})")
+                } else {
+                    raw_error_text.clone()
+                };
+                if let Ok(mut b) = buffers.lock() {
+                    push_network_failure_locked(
+                        &mut b,
+                        NetworkFailureEntry {
+                            url: failed_url,
+                            method: http_method,
+                            status: None,
+                            category: category.to_string(),
+                            message: desc.clone(),
+                            error_text: desc.clone(),
+                            reason: desc,
+                            timestamp: now,
+                        },
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn spawn_cdp_event_listener(
+    ws_url: String,
+    buffers: Arc<Mutex<CdpTelemetryBuffers>>,
+    ready_tx: Option<tokio::sync::oneshot::Sender<()>>,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let mut ready_opt = ready_tx;
         let Ok((mut ws, _)) = connect_async(&ws_url).await else {
+            if let Some(tx) = ready_opt.take() {
+                let _ = tx.send(());
+            }
             return;
         };
         for (id, method) in [
@@ -1705,7 +2031,9 @@ fn spawn_cdp_event_listener(ws_url: String, buffers: Arc<Mutex<CdpTelemetryBuffe
                 ))
                 .await;
         }
-        let mut req_urls: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut acked_domains = 0u8;
+        let mut req_meta: std::collections::HashMap<String, (String, String)> =
+            std::collections::HashMap::new();
         while let Some(msg_res) = ws.next().await {
             let Ok(Message::Text(txt)) = msg_res else {
                 continue;
@@ -1713,165 +2041,39 @@ fn spawn_cdp_event_listener(ws_url: String, buffers: Arc<Mutex<CdpTelemetryBuffe
             let Ok(ev) = serde_json::from_str::<Value>(&txt) else {
                 continue;
             };
+            if let Some(id) = ev.get("id").and_then(|v| v.as_i64()) {
+                if (101..=104).contains(&id) {
+                    acked_domains = acked_domains.saturating_add(1);
+                    if acked_domains >= 3 {
+                        if let Some(tx) = ready_opt.take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                }
+                continue;
+            }
             let Some(method) = ev.get("method").and_then(|v| v.as_str()) else {
                 continue;
             };
             let params = ev.get("params").cloned().unwrap_or(json!({}));
-            let now = Utc::now().to_rfc3339();
-            match method {
-                "Network.requestWillBeSent" => {
-                    if let (Some(rid), Some(u)) = (
-                        params.get("requestId").and_then(|v| v.as_str()),
-                        params.pointer("/request/url").and_then(|v| v.as_str()),
-                    ) {
-                        if req_urls.len() > 1000 {
-                            req_urls.clear();
-                        }
-                        req_urls.insert(rid.to_string(), u.to_string());
-                    }
-                }
-                "Runtime.consoleAPICalled" => {
-                    let level = params.get("type").and_then(|v| v.as_str()).unwrap_or("log");
-                    if level == "error" || level == "assert" {
-                        let args_txt = params
-                            .get("args")
-                            .and_then(|a| a.as_array())
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|x| {
-                                        x.get("value")
-                                            .and_then(|v| v.as_str())
-                                            .or_else(|| x.get("description").and_then(|v| v.as_str()))
-                                            .map(String::from)
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join(" ")
-                            })
-                            .unwrap_or_default();
-                        if let Ok(mut b) = buffers.lock() {
-                            b.console_errors.push_back(ConsoleErrorEntry {
-                                level: level.to_string(),
-                                text: args_txt.chars().take(800).collect(),
-                                url: None,
-                                timestamp: now,
-                            });
-                            while b.console_errors.len() > 300 {
-                                b.console_errors.pop_front();
-                            }
-                        }
-                    }
-                }
-                "Runtime.exceptionThrown" => {
-                    let desc = params
-                        .pointer("/exceptionDetails/exception/description")
-                        .or_else(|| params.pointer("/exceptionDetails/text"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Uncaught JS exception");
-                    if let Ok(mut b) = buffers.lock() {
-                        b.console_errors.push_back(ConsoleErrorEntry {
-                            level: "exception".into(),
-                            text: desc.chars().take(800).collect(),
-                            url: params
-                                .pointer("/exceptionDetails/url")
-                                .and_then(|v| v.as_str())
-                                .map(String::from),
-                            timestamp: now,
-                        });
-                        while b.console_errors.len() > 300 {
-                            b.console_errors.pop_front();
-                        }
-                    }
-                }
-                "Log.entryAdded" => {
-                    let level = params.pointer("/entry/level").and_then(|v| v.as_str()).unwrap_or("");
-                    if level == "error" {
-                        let text = params.pointer("/entry/text").and_then(|v| v.as_str()).unwrap_or("");
-                        if let Ok(mut b) = buffers.lock() {
-                            b.console_errors.push_back(ConsoleErrorEntry {
-                                level: "browser_log".into(),
-                                text: text.chars().take(800).collect(),
-                                url: params
-                                    .pointer("/entry/url")
-                                    .and_then(|v| v.as_str())
-                                    .map(String::from),
-                                timestamp: now,
-                            });
-                            while b.console_errors.len() > 300 {
-                                b.console_errors.pop_front();
-                            }
-                        }
-                    }
-                }
-                "Network.responseReceived" => {
-                    let status = params
-                        .pointer("/response/status")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(200);
-                    if status >= 400 {
-                        let url = params
-                            .pointer("/response/url")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let status_txt = params
-                            .pointer("/response/statusText")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        if let Ok(mut b) = buffers.lock() {
-                            b.network_failures.push_back(NetworkFailureEntry {
-                                url,
-                                method: "HTTP".into(),
-                                status: Some(status),
-                                reason: if status_txt.is_empty() {
-                                    format!("HTTP {status}")
-                                } else {
-                                    status_txt
-                                },
-                                timestamp: now,
-                            });
-                            while b.network_failures.len() > 300 {
-                                b.network_failures.pop_front();
-                            }
-                        }
-                    }
-                }
-                "Network.loadingFailed" => {
-                    let reason = params
-                        .get("errorText")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("loading_failed")
-                        .to_string();
-                    let rid = params
-                        .get("requestId")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let failed_url = req_urls
-                        .remove(rid)
-                        .unwrap_or_else(|| rid.to_string());
-                    if reason != "net::ERR_ABORTED" {
-                        if let Ok(mut b) = buffers.lock() {
-                            b.network_failures.push_back(NetworkFailureEntry {
-                                url: failed_url,
-                                method: params
-                                    .get("type")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("Fetch")
-                                    .to_string(),
-                                status: None,
-                                reason,
-                                timestamp: now,
-                            });
-                            while b.network_failures.len() > 300 {
-                                b.network_failures.pop_front();
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
+            process_cdp_event(method, &params, &buffers, &mut req_meta);
         }
     })
+}
+
+async fn attach_listener_and_wait(mgr: &BrowserCdpManager, ws_url: &str) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if let Ok(mut guard) = mgr.listener_task.lock() {
+        if let Some(old_h) = guard.take() {
+            old_h.abort();
+        }
+        *guard = Some(spawn_cdp_event_listener(
+            ws_url.to_string(),
+            mgr.buffers.clone(),
+            Some(tx),
+        ));
+    }
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(1000), rx).await;
 }
 
 pub async fn open_browser_session(
@@ -1926,9 +2128,10 @@ pub async fn open_browser_session(
     let mut active_sess = mgr.session.lock().await.clone();
     if let Some(ref mut sess) = active_sess {
         if let Ok((ws_url, _cur_u, _cur_t)) = fetch_cdp_page_ws(sess.port).await {
+            attach_listener_and_wait(mgr, &ws_url).await;
             if target_url != "about:blank" {
                 let _ = cdp_call(&ws_url, "Page.navigate", json!({ "url": target_url })).await;
-                tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
             }
             sess.ws_url = ws_url;
         } else {
@@ -1940,8 +2143,10 @@ pub async fn open_browser_session(
         // Check if browser is already running with this persistent profile via DevToolsActivePort
         if let Some((existing_port, _)) = read_devtools_active_port(&profile_dir) {
             if let Ok((ws_url, cur_u, cur_t)) = fetch_cdp_page_ws(existing_port).await {
+                attach_listener_and_wait(mgr, &ws_url).await;
                 if target_url != "about:blank" {
                     let _ = cdp_call(&ws_url, "Page.navigate", json!({ "url": target_url })).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
                 }
                 active_sess = Some(ActiveCdpBrowserSession {
                     profile_id: profile.id.clone(),
@@ -1980,11 +2185,12 @@ pub async fn open_browser_session(
                 .and_then(|l| l.local_addr())
                 .map(|a| a.port())
                 .unwrap_or(9233);
+            // Launch on about:blank first so CDP Runtime/Network/Log listeners subscribe before target URL loads
             let spawned_pid = crate::computer_use::launch_visible_cdp_browser_with_profile(
                 &browser_exe,
                 cdp_port,
                 &profile_dir,
-                &target_url,
+                "about:blank",
                 profile.profile_directory.as_deref(),
                 explicit_exe,
             )?;
@@ -2034,6 +2240,12 @@ pub async fn open_browser_session(
                 }
             };
 
+            attach_listener_and_wait(mgr, &ws_url).await;
+            if target_url != "about:blank" {
+                let _ = cdp_call(&ws_url, "Page.navigate", json!({ "url": target_url })).await;
+                tokio::time::sleep(std::time::Duration::from_millis(650)).await;
+            }
+
             active_sess = Some(ActiveCdpBrowserSession {
                 profile_id: profile.id.clone(),
                 profile_dir: profile_dir.clone(),
@@ -2041,7 +2253,7 @@ pub async fn open_browser_session(
                 pid: spawned_pid,
                 spawned_by_us: true,
                 ws_url,
-                current_url: if cur_u.is_empty() { target_url.clone() } else { cur_u },
+                current_url: if target_url == "about:blank" { cur_u } else { target_url.clone() },
                 current_title: cur_t,
                 window_hwnd: None,
                 side_by_side,
@@ -2051,7 +2263,7 @@ pub async fn open_browser_session(
 
     let mut sess = active_sess.unwrap();
     if let Ok((_, cur_u, cur_t)) = fetch_cdp_page_ws(sess.port).await {
-        if !cur_u.is_empty() {
+        if !cur_u.is_empty() && cur_u != "about:blank" {
             sess.current_url = cur_u;
         }
         if !cur_t.is_empty() {
@@ -2074,11 +2286,10 @@ pub async fn open_browser_session(
         }
     }
 
-    if let Ok(mut guard) = mgr.listener_task.lock() {
-        if let Some(old_h) = guard.take() {
-            old_h.abort();
-        }
-        *guard = Some(spawn_cdp_event_listener(sess.ws_url.clone(), mgr.buffers.clone()));
+    if let Ok(mut b) = mgr.buffers.lock() {
+        b.connected = true;
+        b.active_url = sess.current_url.clone();
+        b.current_title = sess.current_title.clone();
     }
 
     {
@@ -2599,6 +2810,16 @@ mod tests {
         assert!(!ext_pay.approved_test_origin);
         assert!(ext_pay.is_dangerous_external);
 
+        let ext_del = classify_browser_or_computer_action(
+            &["https://example.com/settings"],
+            "click",
+            "Delete Account",
+            "",
+            false,
+        );
+        assert!(!ext_del.approved_test_origin);
+        assert!(ext_del.is_dangerous_external);
+
         // Plain remote HTTP blocked unless confirmed
         assert!(validate_browser_url("http://example.com/app", false).is_err());
         assert!(validate_browser_url("http://example.com/app", true).is_ok());
@@ -2688,9 +2909,6 @@ mod tests {
     #[tokio::test]
     async fn discovers_synthetic_chrome_edge_profiles_preserves_permissions_and_clones_safely() {
         use axum::{routing::get, Json, Router};
-        use std::sync::Mutex as StdMutex;
-
-        static ENV_LOCK: StdMutex<()> = StdMutex::new(());
 
         let dir = tempdir().unwrap();
         let db = Database::open_with_migrations(&dir.path().join("studio.db")).unwrap();
@@ -2807,20 +3025,18 @@ mod tests {
                 .unwrap()
         };
 
-        let found = {
-            let _env_guard = ENV_LOCK.lock().unwrap();
-            std::env::set_var(
-                "GEMINI_BOTS_CHROME_USER_DATA_DIRS",
-                format!(
-                    "chrome={};edge={}",
-                    chrome_ud.to_string_lossy(),
-                    edge_ud.to_string_lossy()
-                ),
-            );
-            let res = discover_local_browser_profiles(&db).await.unwrap();
-            std::env::remove_var("GEMINI_BOTS_CHROME_USER_DATA_DIRS");
-            res
-        };
+        let override_spec = format!(
+            "chrome={};edge={}",
+            chrome_ud.to_string_lossy(),
+            edge_ud.to_string_lossy()
+        );
+        let parsed_roots = parse_discovery_roots_override(&override_spec);
+        assert_eq!(parsed_roots.len(), 2);
+        assert_eq!(parsed_roots[0].family, "chrome");
+        assert_eq!(parsed_roots[1].family, "edge");
+        let found = discover_local_browser_profiles_in_roots(&db, &parsed_roots)
+            .await
+            .unwrap();
 
         // Ephemeral Guest Profile must be skipped -> 3 detected profiles total
         assert_eq!(found.len(), 3);
@@ -2906,5 +3122,69 @@ mod tests {
         assert!(is_default_chromium_user_data_dir(&chrome_ud));
         assert!(!is_default_chromium_user_data_dir(Path::new(&cloned.user_data_dir)));
         assert!(format_chrome_136_cdp_refusal_message(&p_def.name).contains("Chrome 136+"));
+    }
+
+    #[tokio::test]
+    async fn cdp_events_classify_console_cors_and_http_5xx_and_snapshot_fields() {
+        let mgr = BrowserCdpManager::new();
+        let mut req_meta = std::collections::HashMap::new();
+
+        // Console error
+        process_cdp_event(
+            "Runtime.consoleAPICalled",
+            &json!({
+                "type": "error",
+                "args": [{ "value": "Boom console failure" }],
+                "stackTrace": { "callFrames": [{ "url": "http://127.0.0.1:8080/app.js" }] }
+            }),
+            &mgr.buffers,
+            &mut req_meta,
+        );
+
+        // HTTP 500
+        process_cdp_event(
+            "Network.requestWillBeSent",
+            &json!({ "requestId": "req1", "request": { "url": "http://127.0.0.1:8080/api/fail", "method": "POST" } }),
+            &mgr.buffers,
+            &mut req_meta,
+        );
+        process_cdp_event(
+            "Network.responseReceived",
+            &json!({ "requestId": "req1", "response": { "url": "http://127.0.0.1:8080/api/fail", "status": 502, "statusText": "Bad Gateway" } }),
+            &mgr.buffers,
+            &mut req_meta,
+        );
+
+        // CORS failure
+        process_cdp_event(
+            "Network.requestWillBeSent",
+            &json!({ "requestId": "req2", "request": { "url": "http://127.0.0.1:9999/cors", "method": "GET" } }),
+            &mgr.buffers,
+            &mut req_meta,
+        );
+        process_cdp_event(
+            "Network.loadingFailed",
+            &json!({ "requestId": "req2", "errorText": "net::ERR_FAILED", "blockedReason": "cors" }),
+            &mgr.buffers,
+            &mut req_meta,
+        );
+
+        let snap = mgr.inspect_snapshot().await;
+        assert_eq!(snap["connected"], false);
+        assert_eq!(snap["console_errors"][0]["category"], "console");
+        assert_eq!(snap["console_errors"][0]["message"], "Boom console failure");
+
+        let nfs = snap["network_failures"].as_array().unwrap();
+        assert_eq!(nfs.len(), 2);
+        assert_eq!(nfs[0]["category"], "http_5xx");
+        assert_eq!(nfs[0]["method"], "POST");
+        assert_eq!(nfs[0]["status"], 502);
+        assert_eq!(nfs[1]["category"], "cors");
+        assert_eq!(nfs[1]["method"], "GET");
+
+        mgr.clear_inspect_buffers();
+        let cleared = mgr.inspect_snapshot().await;
+        assert_eq!(cleared["console_errors"].as_array().unwrap().len(), 0);
+        assert_eq!(cleared["network_failures"].as_array().unwrap().len(), 0);
     }
 }

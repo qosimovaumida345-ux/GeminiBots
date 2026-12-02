@@ -23,6 +23,7 @@ pub enum RunStatus {
     Running,
     WaitingApproval,
     WaitingHandover,
+    WaitingChoice,
     Retrying,
     Completed,
     Failed,
@@ -37,6 +38,7 @@ impl RunStatus {
             RunStatus::Running => "running",
             RunStatus::WaitingApproval => "waiting_approval",
             RunStatus::WaitingHandover => "waiting_handover",
+            RunStatus::WaitingChoice => "waiting_choice",
             RunStatus::Retrying => "retrying",
             RunStatus::Completed => "completed",
             RunStatus::Failed => "failed",
@@ -44,6 +46,26 @@ impl RunStatus {
             RunStatus::Interrupted => "interrupted",
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserChoiceOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserChoiceRequestPayload {
+    pub choice_id: String,
+    pub run_id: String,
+    pub tool_call_id: String,
+    pub title: String,
+    pub question: String,
+    pub options: Vec<UserChoiceOption>,
+    pub allow_multiple: bool,
+    pub allow_custom: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,6 +122,26 @@ fn default_bot_version() -> i64 {
     1
 }
 
+pub fn default_reasoning_effort() -> String {
+    "adaptive".to_string()
+}
+
+pub fn is_valid_reasoning_effort(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "low" | "medium" | "high" | "adaptive"
+    )
+}
+
+pub fn normalize_reasoning_effort(value: &str) -> Option<String> {
+    let norm = value.trim().to_ascii_lowercase();
+    if matches!(norm.as_str(), "low" | "medium" | "high" | "adaptive") {
+        Some(norm)
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BotProfile {
     pub id: String,
@@ -111,6 +153,8 @@ pub struct BotProfile {
     pub preferred_provider_id: Option<String>,
     pub preferred_model_id: Option<String>,
     pub enabled_skills: Vec<String>,
+    #[serde(default = "default_reasoning_effort")]
+    pub reasoning_effort: String,
     #[serde(default = "default_bot_version", skip_serializing)]
     pub version: i64,
     pub last_run_at: Option<String>,

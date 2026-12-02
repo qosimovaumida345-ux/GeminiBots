@@ -13,7 +13,7 @@ use gemini_bots_runtime::engine::RunManager;
 use gemini_bots_runtime::google_auth::{save_stored_tokens, GoogleAuthManager, GoogleTokenBundle};
 use gemini_bots_runtime::models::{ExecutionMode, PermissionProfile};
 use gemini_bots_runtime::providers::upsert_custom_provider;
-use gemini_bots_runtime::server::{build_router, AppState, PreviewManager};
+use gemini_bots_runtime::server::{build_router, AppState};
 use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::sync::{
@@ -141,7 +141,7 @@ async fn full_agent_harness_streams_pauses_resumes_and_enforces_safety_hooks() {
         runtime_dir: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
         global_skills_dir,
         scope_nonce: Arc::new(Mutex::new("nonce-harness".into())),
-        preview: Arc::new(tokio::sync::Mutex::new(PreviewManager::default())),
+        preview: runs.preview.clone(),
     };
     let app = build_router(state);
     let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -514,7 +514,7 @@ async fn v070_lazy_skills_multibot_rename_dedup_chat_and_clean_providers() {
         runtime_dir: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
         global_skills_dir: skills_dir,
         scope_nonce: Arc::new(Mutex::new("nonce-v070".into())),
-        preview: Arc::new(tokio::sync::Mutex::new(PreviewManager::default())),
+        preview: runs.preview.clone(),
     };
     let app = build_router(state);
     let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -757,7 +757,7 @@ async fn v070_workspace_plan_stall_nudges_and_completes_write() {
         runtime_dir: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
         global_skills_dir: skills_dir,
         scope_nonce: Arc::new(Mutex::new("nonce-stall".into())),
-        preview: Arc::new(tokio::sync::Mutex::new(PreviewManager::default())),
+        preview: runs.preview.clone(),
     };
     let app = build_router(state);
     let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -917,7 +917,7 @@ async fn sync_user_message_persistence_and_worker_caller_metadata() {
         runtime_dir: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
         global_skills_dir: skills_dir,
         scope_nonce: Arc::new(Mutex::new("nonce-sync".into())),
-        preview: Arc::new(tokio::sync::Mutex::new(PreviewManager::default())),
+        preview: runs.preview.clone(),
     };
     let app = build_router(state);
     let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1346,7 +1346,7 @@ async fn cloud_proxy_auth_retry_quota_voice_account_admin_and_zero_keys() {
         runtime_dir: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
         global_skills_dir: skills_dir,
         scope_nonce: Arc::new(Mutex::new("nonce-cloud".into())),
-        preview: Arc::new(tokio::sync::Mutex::new(PreviewManager::default())),
+        preview: runs.preview.clone(),
     };
     let app = build_router(state);
     let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1795,7 +1795,7 @@ async fn v090_council_three_round_debate_and_ctrl_k_inline_patch() {
         runtime_dir: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
         global_skills_dir: skills_dir,
         scope_nonce: Arc::new(Mutex::new("nonce-v090".into())),
-        preview: Arc::new(tokio::sync::Mutex::new(PreviewManager::default())),
+        preview: runs.preview.clone(),
     };
     let app = build_router(state);
     let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2075,7 +2075,7 @@ async fn test_delegate_subagents_dedup_self_ping_and_concise_status() {
         runtime_dir: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
         global_skills_dir: dir.path().join("skills"),
         scope_nonce: Arc::new(Mutex::new("nonce-dedup".into())),
-        preview: Arc::new(tokio::sync::Mutex::new(PreviewManager::default())),
+        preview: runs.preview.clone(),
     };
     let app = build_router(state);
     let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2294,7 +2294,7 @@ async fn test_wave1_parallel_chats_fifo_queue_nonces_and_sse_lag_catchup() {
         runtime_dir: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
         global_skills_dir: dir.path().join("skills"),
         scope_nonce: Arc::new(Mutex::new("global-nonce".into())),
-        preview: Arc::new(tokio::sync::Mutex::new(PreviewManager::default())),
+        preview: runs.preview.clone(),
     };
     let app = build_router(state);
     let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2627,7 +2627,7 @@ async fn test_wave1_multi_slash_rules_diff_safe_undo_and_preview_scrub() {
         runtime_dir: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
         global_skills_dir: dir.path().join("skills"),
         scope_nonce: Arc::new(Mutex::new("nonce-undo".into())),
-        preview: Arc::new(tokio::sync::Mutex::new(PreviewManager::default())),
+        preview: runs.preview.clone(),
     };
     let app = build_router(state);
     let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2908,7 +2908,7 @@ async fn test_wave1_external_browser_gating_handover_filmstrip_ci_and_git_push_g
         runtime_dir: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
         global_skills_dir: dir.path().join("skills"),
         scope_nonce: Arc::new(Mutex::new("nonce-gate".into())),
-        preview: Arc::new(tokio::sync::Mutex::new(PreviewManager::default())),
+        preview: runs.preview.clone(),
     };
     let app = build_router(state);
     let rt_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3229,7 +3229,7 @@ async fn test_wave2_prep_api_start_run_wiring_auto_verify_queue_bypass_and_block
         runtime_dir: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
         global_skills_dir: dir.path().join("skills"),
         scope_nonce: Arc::new(Mutex::new("nonce-w2".into())),
-        preview: Arc::new(tokio::sync::Mutex::new(PreviewManager::default())),
+        preview: runs.preview.clone(),
     };
     let app = build_router(state);
     let rt_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3427,4 +3427,358 @@ async fn test_wave2_prep_api_start_run_wiring_auto_verify_queue_bypass_and_block
         std::fs::read_to_string(ws.join("src/b.ts")).unwrap(),
         "export const b1 = 'one';\nexport const b2 = 'old';\nexport const b3 = 'three';\nexport const userB = 9;\n"
     );
+}
+
+#[tokio::test]
+async fn test_m1_ask_user_choice_roundtrip_and_cancel_unblock() {
+    async fn mock_choice_llm(
+        State(st): State<MockLlmState>,
+        Json(body): Json<Value>,
+    ) -> Sse<impl futures::stream::Stream<Item = Result<Event, Infallible>>> {
+        let idx = st.turn.fetch_add(1, Ordering::SeqCst);
+        st.seen_prompts.lock().unwrap().push(body.to_string());
+        let chunks: Vec<String> = match idx {
+            0 => vec![
+                json!({"choices":[{"delta":{"tool_calls":[
+                    {"index":0,"id":"tc_choice_1","function":{"name":"ask_user_choice","arguments":"{\"title\":\"Auth Provider\",\"question\":\"Which auth provider should we configure?\",\"options\":[{\"id\":\"oauth\",\"label\":\"OAuth2\"},{\"id\":\"jwt\",\"label\":\"JWT\"}],\"allow_multiple\":false,\"allow_custom\":true}"}}
+                ]}}]}).to_string(),
+                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}).to_string(),
+            ],
+            _ => vec![
+                json!({"choices":[{"delta":{"content":"Configured selected auth provider."}}]}).to_string(),
+                json!({"choices":[{"delta":{},"finish_reason":"stop"}]}).to_string(),
+            ],
+        };
+        let s = async_stream::stream! {
+            for c in chunks {
+                yield Ok(Event::default().data(c));
+            }
+            yield Ok(Event::default().data("[DONE]"));
+        };
+        Sse::new(s)
+    }
+
+    let mock_state = MockLlmState {
+        turn: Arc::new(AtomicUsize::new(0)),
+        seen_prompts: Arc::new(Mutex::new(Vec::new())),
+    };
+    let mock_app = Router::new()
+        .route("/v1/chat/completions", post(mock_choice_llm))
+        .with_state(mock_state.clone());
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_app).await;
+    });
+
+    let dir = tempdir().unwrap();
+    let db = Arc::new(Database::open_with_migrations(&dir.path().join("studio.db")).unwrap());
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    upsert_custom_provider(
+        &db,
+        Some("mock_choice".into()),
+        "Mock Choice".into(),
+        "openai_compat".into(),
+        format!("http://{mock_addr}/v1"),
+        None,
+        None,
+        None,
+        Some("sk-choice-test".into()),
+    )
+    .unwrap();
+
+    let global_skills_dir = dir.path().join("skills");
+    let runs = Arc::new(RunManager::with_dirs(
+        db.clone(),
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        global_skills_dir.clone(),
+    ));
+    let state = AppState {
+        db: db.clone(),
+        runs: runs.clone(),
+        google_auth: Arc::new(GoogleAuthManager::new()),
+        auth_token: None,
+        runtime_dir: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        global_skills_dir,
+        scope_nonce: Arc::new(Mutex::new("nonce-choice".into())),
+        preview: runs.preview.clone(),
+    };
+    let app = build_router(state);
+    let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rt_addr = rt_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(rt_listener, app).await;
+    });
+    let client = reqwest::Client::new();
+    let base = format!("http://{rt_addr}");
+
+    let started: Value = client
+        .post(format!("{base}/api/runs"))
+        .json(&json!({
+            "conversation_id": "conv_choice_1",
+            "workspace_root": ws.to_string_lossy(),
+            "bot_id": "bot_koordinator",
+            "execution_mode": "plan_only",
+            "permission_profile": "ask_every_time",
+            "provider_id": "mock_choice",
+            "model_id": "mock-gpt",
+            "user_prompt": "Set up auth",
+            "async_mode": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let run_id = started["run_id"].as_str().unwrap().to_string();
+
+    // Poll until waiting_choice & pending_choice is hydrated
+    let mut pending_choice: Option<Value> = None;
+    for _ in 0..80 {
+        let snap: Value = client
+            .get(format!("{base}/api/runs/{run_id}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if snap["run"]["status"] == "waiting_choice" {
+            pending_choice = Some(snap["pending_choice"].clone());
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    }
+    let pc = pending_choice.expect("run must enter waiting_choice with hydrated pending_choice");
+    let choice_id = pc["choice_id"].as_str().unwrap();
+    assert_eq!(pc["title"], "Auth Provider");
+
+    let submit_res = client
+        .post(format!("{base}/api/runs/{run_id}/choice"))
+        .json(&json!({
+            "choice_id": choice_id,
+            "selected_ids": ["oauth"],
+            "custom_text": "Use PKCE"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(submit_res.status(), reqwest::StatusCode::OK);
+
+    let mut completed = false;
+    for _ in 0..80 {
+        let snap: Value = client
+            .get(format!("{base}/api/runs/{run_id}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if snap["run"]["status"] == "completed" {
+            completed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    }
+    assert!(completed, "run must complete after submitting user choice");
+
+    {
+        let prompts = mock_state.seen_prompts.lock().unwrap();
+        assert!(prompts.len() >= 2);
+        assert!(prompts[1].contains("OAuth2"));
+        assert!(prompts[1].contains("Use PKCE"));
+    }
+
+    // Verify cancel unblocks waiting_choice cleanly
+    mock_state.turn.store(0, Ordering::SeqCst);
+    let started2: Value = client
+        .post(format!("{base}/api/runs"))
+        .json(&json!({
+            "conversation_id": "conv_choice_cancel",
+            "workspace_root": ws.to_string_lossy(),
+            "bot_id": "bot_koordinator",
+            "execution_mode": "execute",
+            "permission_profile": "auto_approve",
+            "provider_id": "mock_choice",
+            "model_id": "mock-gpt",
+            "user_prompt": "Set up auth again",
+            "async_mode": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let run_id2 = started2["run_id"].as_str().unwrap().to_string();
+    let mut is_waiting2 = false;
+    for _ in 0..80 {
+        let snap: Value = client
+            .get(format!("{base}/api/runs/{run_id2}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if snap["run"]["status"] == "waiting_choice" {
+            is_waiting2 = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    }
+    assert!(is_waiting2);
+    let cancel_resp = client
+        .post(format!("{base}/api/runs/{run_id2}/cancel"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancel_resp.status(), reqwest::StatusCode::OK);
+    let mut final_st2 = String::new();
+    for _ in 0..50 {
+        let snap: Value = client
+            .get(format!("{base}/api/runs/{run_id2}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        final_st2 = snap["run"]["status"].as_str().unwrap_or("").to_string();
+        if final_st2 == "canceled" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+    assert_eq!(final_st2, "canceled");
+}
+
+#[tokio::test]
+async fn test_m1_custom_slash_prompts_load_and_expand_in_run() {
+    async fn mock_prompt_llm(
+        State(st): State<MockLlmState>,
+        Json(body): Json<Value>,
+    ) -> Sse<impl futures::stream::Stream<Item = Result<Event, Infallible>>> {
+        st.turn.fetch_add(1, Ordering::SeqCst);
+        st.seen_prompts.lock().unwrap().push(body.to_string());
+        let chunks = vec![
+            json!({"choices":[{"delta":{"content":"Reviewed auth flow."}}]}).to_string(),
+            json!({"choices":[{"delta":{},"finish_reason":"stop"}]}).to_string(),
+        ];
+        let s = async_stream::stream! {
+            for c in chunks {
+                yield Ok(Event::default().data(c));
+            }
+            yield Ok(Event::default().data("[DONE]"));
+        };
+        Sse::new(s)
+    }
+
+    let mock_state = MockLlmState {
+        turn: Arc::new(AtomicUsize::new(0)),
+        seen_prompts: Arc::new(Mutex::new(Vec::new())),
+    };
+    let mock_app = Router::new()
+        .route("/v1/chat/completions", post(mock_prompt_llm))
+        .with_state(mock_state.clone());
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_app).await;
+    });
+
+    let dir = tempdir().unwrap();
+    let db = Arc::new(Database::open_with_migrations(&dir.path().join("studio.db")).unwrap());
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(ws.join(".geminibots").join("prompts")).unwrap();
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(ws.join("src").join("app.ts"), "export const authToken = 'demo';\n").unwrap();
+    std::fs::write(
+        ws.join(".geminibots").join("prompts").join("review-pr.md"),
+        "---\nname: review-pr\ndescription: Security PR review\nargument-hint: <scope>\n---\nPlease audit $ARGUMENTS and check @src/app.ts carefully.\n",
+    )
+    .unwrap();
+
+    upsert_custom_provider(
+        &db,
+        Some("mock_prompt".into()),
+        "Mock Prompt".into(),
+        "openai_compat".into(),
+        format!("http://{mock_addr}/v1"),
+        None,
+        None,
+        None,
+        Some("sk-prompt-test".into()),
+    )
+    .unwrap();
+
+    let global_skills_dir = dir.path().join("skills");
+    let runs = Arc::new(RunManager::with_dirs(
+        db.clone(),
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        global_skills_dir.clone(),
+    ));
+    let state = AppState {
+        db: db.clone(),
+        runs: runs.clone(),
+        google_auth: Arc::new(GoogleAuthManager::new()),
+        auth_token: None,
+        runtime_dir: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        global_skills_dir,
+        scope_nonce: Arc::new(Mutex::new("nonce-prompt".into())),
+        preview: runs.preview.clone(),
+    };
+    let app = build_router(state);
+    let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rt_addr = rt_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(rt_listener, app).await;
+    });
+    let client = reqwest::Client::new();
+    let base = format!("http://{rt_addr}");
+
+    let list_res: Value = client
+        .get(format!(
+            "{base}/api/workspaces/prompts?workspace_root={}",
+            url::form_urlencoded::byte_serialize(ws.to_string_lossy().as_bytes()).collect::<String>()
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let prompts_arr = list_res["prompts"].as_array().unwrap();
+    assert_eq!(prompts_arr.len(), 1);
+    assert_eq!(prompts_arr[0]["slug"], "review-pr");
+
+    let run_res: Value = client
+        .post(format!("{base}/api/runs"))
+        .json(&json!({
+            "conversation_id": "conv_prompt_1",
+            "workspace_root": ws.to_string_lossy(),
+            "bot_id": "bot_koordinator",
+            "execution_mode": "execute",
+            "permission_profile": "auto_approve",
+            "provider_id": "mock_prompt",
+            "model_id": "mock-gpt",
+            "user_prompt": "/review-pr auth flow",
+            "async_mode": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(run_res["status"], "completed");
+
+    let seen = mock_state.seen_prompts.lock().unwrap();
+    assert!(seen[0].contains("Please audit auth flow"));
+    assert!(seen[0].contains("authToken"));
 }

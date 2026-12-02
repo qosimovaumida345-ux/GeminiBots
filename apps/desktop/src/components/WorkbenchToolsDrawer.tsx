@@ -21,6 +21,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Table2,
+  Terminal,
   Trash2,
   Upload,
   Wrench,
@@ -49,8 +50,9 @@ import type {
   VaultEnvOverview,
 } from '../lib/runtime';
 import { StudioSelect } from './StudioSelect';
+import { ConnectorLogo } from './ConnectorLogo';
 
-export type WorkbenchTabId = 'ports' | 'ci' | 'api' | 'db' | 'vault' | 'rules_docs';
+export type WorkbenchTabId = 'ports' | 'ci' | 'api' | 'db' | 'vault' | 'rules_docs' | 'terminal';
 
 export interface WorkbenchToolsDrawerProps {
   client: RuntimeApiClient;
@@ -144,6 +146,7 @@ const WORKBENCH_TABS: { id: WorkbenchTabId; label: string; Icon: React.FC<{ size
   { id: 'db', label: 'DB', Icon: Database },
   { id: 'vault', label: '.env Vault', Icon: KeyRound },
   { id: 'rules_docs', label: 'Rules & Docs', Icon: BookOpen },
+  { id: 'terminal', label: 'Terminal', Icon: Terminal },
 ];
 
 export const WorkbenchToolsDrawer: React.FC<WorkbenchToolsDrawerProps> = ({
@@ -256,6 +259,166 @@ export const WorkbenchToolsDrawer: React.FC<WorkbenchToolsDrawerProps> = ({
   const [docsResults, setDocsResults] = useState<BatchDocumentResultItem[]>([]);
   const [docsDragOver, setDocsDragOver] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // --- Interactive Terminal State (F9) ---
+  const [termShell, setTermShell] = useState<'powershell' | 'cmd'>('powershell');
+  const [termOutput, setTermOutput] = useState<string>('');
+  const [termInput, setTermInput] = useState<string>('');
+  const [termStatus, setTermStatus] = useState<'disconnected' | 'connecting' | 'connected' | 'error'>('disconnected');
+  const [termError, setTermError] = useState<string>('');
+  const [termReconnectNonce, setTermReconnectNonce] = useState<number>(0);
+  const termWsRef = useRef<WebSocket | null>(null);
+  const termQueueRef = useRef<string[]>([]);
+  const termViewportRef = useRef<HTMLPreElement | null>(null);
+
+  useEffect(() => {
+    if (!open || activeTab !== 'terminal') {
+      if (termWsRef.current) {
+        try {
+          termWsRef.current.close();
+        } catch {}
+        termWsRef.current = null;
+      }
+      setTermStatus('disconnected');
+      return;
+    }
+
+    if (typeof WebSocket === 'undefined') {
+      setTermStatus('error');
+      setTermError('WebSocket unavailable in this runtime.');
+      return;
+    }
+
+    let cancelled = false;
+    setTermError('');
+    setTermStatus('connecting');
+    const wsUrl = client.getTerminalWsUrl(workspaceRoot || '', termShell);
+
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(wsUrl);
+    } catch (err: any) {
+      setTermStatus('error');
+      setTermError(err?.message || 'Failed to open WebSocket terminal');
+      return;
+    }
+    termWsRef.current = ws;
+
+    const sendResize = () => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      const el = termViewportRef.current;
+      const cols = el && el.clientWidth > 0 ? Math.max(60, Math.floor(el.clientWidth / 7.5)) : 120;
+      const rows = el && el.clientHeight > 0 ? Math.max(16, Math.floor(el.clientHeight / 16)) : 28;
+      try {
+        ws.send(JSON.stringify({ type: 'resize', cols, rows }));
+      } catch {}
+    };
+
+    ws.onopen = () => {
+      if (cancelled || termWsRef.current !== ws) return;
+      setTermStatus('connected');
+      setTermError('');
+      sendResize();
+      while (termQueueRef.current.length > 0) {
+        const queued = termQueueRef.current.shift();
+        if (queued !== undefined) {
+          try {
+            ws.send(JSON.stringify({ type: 'input', data: queued }));
+          } catch {}
+        }
+      }
+    };
+
+    ws.onmessage = (ev) => {
+      if (cancelled || termWsRef.current !== ws) return;
+      try {
+        const parsed = typeof ev.data === 'string' ? JSON.parse(ev.data) : null;
+        if (parsed && parsed.type === 'output' && typeof parsed.data === 'string') {
+          const cleanChunk = parsed.data.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+          setTermOutput((prev) => (prev + cleanChunk).slice(-50000));
+        } else if (parsed && parsed.type === 'error') {
+          const msg = String(parsed.message || parsed.error || 'Terminal session error');
+          setTermError(msg);
+          setTermOutput((prev) => (prev + `\n[error] ${msg}\n`).slice(-50000));
+        } else if (parsed && parsed.type === 'exit') {
+          setTermOutput((prev) => (prev + `\n[process exited (${parsed.code ?? 0})]\n`).slice(-50000));
+        } else if (typeof ev.data === 'string') {
+          setTermOutput((prev) => (prev + ev.data).slice(-50000));
+        }
+      } catch {
+        if (typeof ev.data === 'string') {
+          setTermOutput((prev) => (prev + ev.data).slice(-50000));
+        }
+      }
+    };
+
+    ws.onerror = () => {
+      if (cancelled || termWsRef.current !== ws) return;
+      setTermStatus('error');
+      setTermError('Terminal WebSocket connection interrupted.');
+    };
+
+    ws.onclose = () => {
+      if (cancelled || termWsRef.current !== ws) return;
+      setTermStatus((prev) => (prev === 'error' ? 'error' : 'disconnected'));
+    };
+
+    const ro =
+      typeof ResizeObserver !== 'undefined' && termViewportRef.current
+        ? new ResizeObserver(() => sendResize())
+        : null;
+    if (ro && termViewportRef.current) {
+      ro.observe(termViewportRef.current);
+    }
+
+    return () => {
+      cancelled = true;
+      ro?.disconnect();
+      if (termWsRef.current === ws) {
+        termWsRef.current = null;
+      }
+      try {
+        ws.close();
+      } catch {}
+    };
+  }, [open, activeTab, client, workspaceRoot, termShell, termReconnectNonce]);
+
+  useEffect(() => {
+    const el = termViewportRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [termOutput]);
+
+  const sendTerminalCommand = (cmd: string) => {
+    const line = cmd.endsWith('\n') ? cmd : `${cmd}\r\n`;
+    const ws = termWsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'input', data: line }));
+    } else {
+      termQueueRef.current.push(line);
+      if (termStatus === 'disconnected' || termStatus === 'error') {
+        setTermReconnectNonce((n) => n + 1);
+      }
+    }
+  };
+
+  const handleTerminalSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cmd = termInput;
+    if (!cmd.trim()) return;
+    setTermOutput((prev) => (prev + `$ ${cmd}\n`).slice(-50000));
+    sendTerminalCommand(cmd);
+    setTermInput('');
+  };
+
+  const handleSendTerminalOutputToChat = () => {
+    const snippet = termOutput.trim().slice(-4000);
+    const header = snippet
+      ? `Analyze and fix any errors in this ${termShell.toUpperCase()} terminal output${workspaceRoot ? ` (${workspaceRoot})` : ''}:`
+      : `Inspect workspace terminal session (${termShell.toUpperCase()})${workspaceRoot ? ` at \`${workspaceRoot}\`` : ''} and diagnose recent build/test/runtime output.`;
+    onSendPrompt(snippet ? `${header}\n\`\`\`\n${snippet}\n\`\`\`` : header);
+  };
 
   // Reset workspace-scoped secrets and state whenever workspaceRoot changes
   useEffect(() => {
@@ -1385,7 +1548,10 @@ export const WorkbenchToolsDrawer: React.FC<WorkbenchToolsDrawerProps> = ({
                   }}
                 >
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
-                    <strong style={{ fontSize: 12.5 }}>Git Commit, Gated Push &amp; Cloud Deploy</strong>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                      <ConnectorLogo id="github" name="GitHub" size={18} />
+                      <strong style={{ fontSize: 12.5 }}>Git Commit, Gated Push &amp; Cloud Deploy</strong>
+                    </div>
                     {ghStatus?.branch && (
                       <span className="badge blue" style={{ fontFamily: 'var(--font-mono)' }}>
                         {ghStatus.branch} ({ghStatus.dirty_count} change{ghStatus.dirty_count === 1 ? '' : 's'})
@@ -1463,7 +1629,7 @@ export const WorkbenchToolsDrawer: React.FC<WorkbenchToolsDrawerProps> = ({
                             disabled={deployBusy || !selectedRenderSvc}
                             onClick={() => void handleTriggerRenderDeploy()}
                           >
-                            Deploy Render
+                            <ConnectorLogo id="render" name="Render" size={16} /> Deploy Render
                           </button>
                         </div>
                       )}
@@ -1484,7 +1650,7 @@ export const WorkbenchToolsDrawer: React.FC<WorkbenchToolsDrawerProps> = ({
                             disabled={deployBusy || !selectedVercelProj}
                             onClick={() => void handleTriggerVercelDeploy()}
                           >
-                            Deploy Vercel
+                            <ConnectorLogo id="vercel" name="Vercel" size={16} /> Deploy Vercel
                           </button>
                         </div>
                       )}
@@ -1541,7 +1707,7 @@ export const WorkbenchToolsDrawer: React.FC<WorkbenchToolsDrawerProps> = ({
               </div>
             )}
 
-            {/* Request Builder (Zero native <select>!) */}
+            {/* Request Builder (Zero native select controls!) */}
             <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
               <div style={{ width: 112 }}>
                 <StudioSelect
@@ -2584,7 +2750,7 @@ export const WorkbenchToolsDrawer: React.FC<WorkbenchToolsDrawerProps> = ({
                     </div>
                     <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
                       {renderServices.length > 0 && (
-                        <button
+                          <button
                           type="button"
                           className="pill-btn primary"
                           style={{ minHeight: 26, fontSize: 11.5 }}
@@ -2592,7 +2758,7 @@ export const WorkbenchToolsDrawer: React.FC<WorkbenchToolsDrawerProps> = ({
                           data-testid="vault-sync-render-btn"
                           onClick={() => void handleSyncVaultToService('render')}
                         >
-                          Sync to Render ({selectedRenderSvc})
+                          <ConnectorLogo id="render" name="Render" size={15} /> Sync to Render ({selectedRenderSvc})
                         </button>
                       )}
                       {vercelProjects.length > 0 && (
@@ -2604,7 +2770,7 @@ export const WorkbenchToolsDrawer: React.FC<WorkbenchToolsDrawerProps> = ({
                           data-testid="vault-sync-vercel-btn"
                           onClick={() => void handleSyncVaultToService('vercel')}
                         >
-                          Sync to Vercel ({selectedVercelProj})
+                          <ConnectorLogo id="vercel" name="Vercel" size={15} /> Sync to Vercel ({selectedVercelProj})
                         </button>
                       )}
                     </div>
@@ -2913,6 +3079,117 @@ export const WorkbenchToolsDrawer: React.FC<WorkbenchToolsDrawerProps> = ({
                 </div>
               )}
             </div>
+          </div>
+        )}
+
+        {/* ================= 7. INTERACTIVE TERMINAL TAB ================= */}
+        {activeTab === 'terminal' && (
+          <div data-testid="workbench-pane-terminal" style={{ display: 'grid', gap: 10 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <strong style={{ fontSize: 12.5 }}>Interactive Shell</strong>
+                <div style={{ display: 'inline-flex', gap: 4 }} role="group" aria-label="Shell runtime selector">
+                  <button
+                    type="button"
+                    aria-pressed={termShell === 'powershell'}
+                    className={`pill-btn ${termShell === 'powershell' ? 'primary' : ''}`}
+                    style={{ minHeight: 24, fontSize: 11, padding: '0 9px' }}
+                    data-testid="terminal-shell-powershell-btn"
+                    onClick={() => setTermShell('powershell')}
+                  >
+                    PowerShell
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={termShell === 'cmd'}
+                    className={`pill-btn ${termShell === 'cmd' ? 'primary' : ''}`}
+                    style={{ minHeight: 24, fontSize: 11, padding: '0 9px' }}
+                    data-testid="terminal-shell-cmd-btn"
+                    onClick={() => setTermShell('cmd')}
+                  >
+                    CMD
+                  </button>
+                </div>
+                <span
+                  className={`badge ${termStatus === 'connected' ? 'ok' : termStatus === 'error' ? 'danger' : ''}`}
+                  data-testid="terminal-connection-badge"
+                >
+                  {termStatus === 'connected'
+                    ? 'Connected'
+                    : termStatus === 'connecting'
+                      ? 'Connecting...'
+                      : termStatus === 'error'
+                        ? 'Error'
+                        : 'Disconnected'}
+                </span>
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="pill-btn"
+                  style={{ minHeight: 24, fontSize: 11 }}
+                  onClick={() => setTermReconnectNonce((n) => n + 1)}
+                >
+                  <RefreshCw size={11} /> Reconnect
+                </button>
+                <button
+                  type="button"
+                  className="pill-btn"
+                  style={{ minHeight: 24, fontSize: 11 }}
+                  onClick={() => setTermOutput('')}
+                >
+                  Clear
+                </button>
+                <button
+                  type="button"
+                  className="pill-btn primary"
+                  style={{ minHeight: 24, fontSize: 11 }}
+                  data-testid="terminal-fix-error-btn"
+                  title="Send captured terminal output / errors to chat bot"
+                  onClick={handleSendTerminalOutputToChat}
+                >
+                  <Send size={11} /> Send Output to Chat
+                </button>
+              </div>
+            </div>
+
+            {termError && (
+              <div className="badge danger" style={{ justifySelf: 'start' }}>
+                <AlertTriangle size={12} /> {termError}
+              </div>
+            )}
+
+            <pre
+              ref={termViewportRef}
+              className="terminal-shell-output"
+              data-testid="workbench-terminal-output"
+            >
+              {termOutput || `[${termShell}] Ready in ${workspaceRoot || 'workspace'}. Run a command below...`}
+            </pre>
+
+            <form
+              onSubmit={handleTerminalSubmit}
+              style={{ display: 'flex', gap: 6, alignItems: 'center' }}
+            >
+              <input
+                type="text"
+                className="studio-input compact"
+                style={{ flex: 1, fontFamily: 'var(--font-mono)', fontSize: 12 }}
+                data-testid="workbench-terminal-input"
+                placeholder={`Run ${termShell === 'powershell' ? 'PowerShell' : 'CMD'} command...`}
+                value={termInput}
+                onChange={(e) => setTermInput(e.target.value)}
+              />
+              <button
+                type="submit"
+                className="pill-btn primary"
+                style={{ minHeight: 30, padding: '0 12px' }}
+                data-testid="workbench-terminal-run-btn"
+              >
+                <Play size={12} /> Run
+              </button>
+            </form>
           </div>
         )}
       </div>

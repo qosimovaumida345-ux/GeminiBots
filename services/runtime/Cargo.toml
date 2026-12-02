@@ -5,7 +5,7 @@ edition = "2021"
 description = "Gemini Bots local agent runtime sidecar for Windows"
 
 [dependencies]
-axum = { version = "0.7", features = ["macros", "multipart"] }
+axum = { version = "0.7", features = ["macros", "multipart", "ws"] }
 tokio = { version = "1.40", features = ["full"] }
 tokio-stream = "0.1"
 tokio-tungstenite = "0.24"

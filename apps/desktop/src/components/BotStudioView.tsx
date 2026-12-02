@@ -5,6 +5,7 @@ import type {
   BotBrowserPermissionValue,
   BotProfile,
   BrowserProfileRecord,
+  ReasoningEffortLevel,
   RuntimeApiClient,
   SquadPresetId,
 } from '../lib/runtime';
@@ -87,6 +88,7 @@ export const BotStudioView: React.FC<Props> = ({
   const [nameInput, setNameInput] = useState('');
   const [roleInput, setRoleInput] = useState('coordinator');
   const [policyInput, setPolicyInput] = useState('balanced');
+  const [reasoningEffortInput, setReasoningEffortInput] = useState<ReasoningEffortLevel>('low');
   const [promptInput, setPromptInput] = useState('');
   const [shapeInput, setShapeInput] = useState<BotShape>('squircle');
   const [finishInput, setFinishInput] = useState<BotFinish>('studio_obsidian');
@@ -102,6 +104,7 @@ export const BotStudioView: React.FC<Props> = ({
     setNameInput(focusedBot.name);
     setRoleInput(focusedBot.role);
     setPolicyInput(focusedBot.model_policy);
+    setReasoningEffortInput((focusedBot.reasoning_effort as ReasoningEffortLevel) || 'low');
     setPromptInput(focusedBot.system_prompt);
     const av = avatarMap[focusedBot.id] || getDefaultAvatarForBot(focusedBot.id, focusedBot.role);
     setShapeInput(av.shape);
@@ -165,6 +168,7 @@ export const BotStudioView: React.FC<Props> = ({
     setNameInput('');
     setRoleInput('specialist');
     setPolicyInput('coding_strong');
+    setReasoningEffortInput('low');
     setPromptInput(
       'You are a specialized coding bot inside Gemini Bots Studio. Inspect files first, make minimal verified patches, and prove results with tests.',
     );
@@ -209,6 +213,7 @@ export const BotStudioView: React.FC<Props> = ({
             name: nameInput.trim(),
             role: roleInput.trim() || 'specialist',
             model_policy: policyInput,
+            reasoning_effort: reasoningEffortInput,
             system_prompt: promptInput,
             enabled_skills: [],
           }),
@@ -224,6 +229,7 @@ export const BotStudioView: React.FC<Props> = ({
             name: nameInput.trim(),
             role: roleInput.trim(),
             model_policy: policyInput,
+            reasoning_effort: reasoningEffortInput,
             system_prompt: promptInput,
             enabled_skills: focusedBot.enabled_skills || [],
           }),
@@ -328,8 +334,15 @@ export const BotStudioView: React.FC<Props> = ({
                   >
                     <GeminiBot3D shape={av.shape} finish={normalizeBotFinish(av.finish)} mood="idle" size={40} />
                     <div style={{ minWidth: 0, flex: 1, textAlign: 'left' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                         <strong style={{ fontSize: 13.5 }}>{b.name}</strong>
+                        <span
+                          aria-hidden="true"
+                          className={`badge ${b.reasoning_effort === 'adaptive' ? 'blue' : ''}`}
+                          style={{ fontSize: 10 }}
+                        >
+                          {b.reasoning_effort || 'low'}
+                        </span>
                       </div>
                       <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
                         {b.role} | {b.model_policy}
@@ -481,6 +494,36 @@ export const BotStudioView: React.FC<Props> = ({
               />
             </div>
 
+            <div style={{ display: 'grid', gap: 6 }} data-testid="bot-reasoning-effort-group">
+              <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                Thinking Mode / Reasoning Effort
+              </span>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }} role="group" aria-label="Thinking Mode">
+                {(
+                  [
+                    { value: 'low', label: 'Low' },
+                    { value: 'medium', label: 'Medium' },
+                    { value: 'high', label: 'High' },
+                    { value: 'adaptive', label: 'Adaptive' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    aria-pressed={reasoningEffortInput === opt.value}
+                    className={`pill-btn ${reasoningEffortInput === opt.value ? 'primary' : ''}`}
+                    data-testid={`bot-thinking-pill-${opt.value}`}
+                    onClick={() => setReasoningEffortInput(opt.value)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+              <span style={{ fontSize: 11, color: 'var(--text-subtle)' }}>
+                Adaptive automatically routes fast tool turns at low effort and final synthesis at medium/deep effort.
+              </span>
+            </div>
+
             <label style={{ display: 'grid', gap: 4 }}>
               <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
                 System Prompt
@@ -616,6 +659,7 @@ export const BotStudioView: React.FC<Props> = ({
               <button
                 type="submit"
                 className="pill-btn primary"
+                data-testid="bot-studio-submit-btn"
                 disabled={saving || !nameInput.trim()}
               >
                 <Save size={14} /> {creating ? 'Create Bot' : 'Save Bot'}

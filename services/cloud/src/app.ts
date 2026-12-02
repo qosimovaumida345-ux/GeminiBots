@@ -44,11 +44,17 @@ export const GEMINI_4_NIM_MODEL_MAP: Record<string, string> = {
 const LOW_LATENCY_REASONING_MODELS = new Set([
   'stepfun-ai/step-5-preview',
   'nvidia/nemotron-3-ultra-550b-a55b',
+  'poolside/laguna-xs-2.1',
   'z-ai/glm-5.3-flash',
 ]);
 
-const DISABLE_THINKING_TEMPLATE_MODELS = new Set([
+const MINIMAX_THINKING_TEMPLATE_MODELS = new Set([
   'minimaxai/minimax-m3.1-flash',
+]);
+
+const GLM_OR_NEMOTRON_TEMPLATE_MODELS = new Set([
+  'z-ai/glm-5.3-flash',
+  'nvidia/nemotron-3-ultra-550b-a55b',
 ]);
 
 export function resolveNimUpstreamModel(requestedModel: string): string {
@@ -390,22 +396,28 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       ...body,
       model: upstreamModel,
     };
-    const requestedEffort =
+    const rawRequestedEffort =
       typeof upstreamPayload.reasoning_effort === 'string'
         ? upstreamPayload.reasoning_effort.trim().toLowerCase()
         : '';
-    if (
-      LOW_LATENCY_REASONING_MODELS.has(upstreamModel) &&
-      upstreamPayload.reasoning_effort === undefined
-    ) {
-      upstreamPayload.reasoning_effort = 'low';
+    const effectiveEffort =
+      rawRequestedEffort === 'medium' || rawRequestedEffort === 'high'
+        ? rawRequestedEffort
+        : 'low';
+    if (LOW_LATENCY_REASONING_MODELS.has(upstreamModel)) {
+      upstreamPayload.reasoning_effort = effectiveEffort;
     }
-    if (
-      DISABLE_THINKING_TEMPLATE_MODELS.has(upstreamModel) &&
-      upstreamPayload.chat_template_kwargs === undefined
-    ) {
-      const enableThinking = requestedEffort === 'medium' || requestedEffort === 'high';
-      upstreamPayload.chat_template_kwargs = { enable_thinking: enableThinking };
+    if (upstreamPayload.chat_template_kwargs === undefined) {
+      if (MINIMAX_THINKING_TEMPLATE_MODELS.has(upstreamModel)) {
+        const enableThinking = effectiveEffort === 'medium' || effectiveEffort === 'high';
+        upstreamPayload.chat_template_kwargs = { enable_thinking: enableThinking };
+      } else if (GLM_OR_NEMOTRON_TEMPLATE_MODELS.has(upstreamModel)) {
+        const enableThinking = effectiveEffort === 'medium' || effectiveEffort === 'high';
+        upstreamPayload.chat_template_kwargs = {
+          enable_thinking: enableThinking,
+          clear_thinking: !enableThinking,
+        };
+      }
     }
     if (body.stream === true) {
       upstreamPayload.stream_options = {

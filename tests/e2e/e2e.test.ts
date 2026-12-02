@@ -45,6 +45,7 @@ async function waitForHealth(url: string, timeoutMs = 20000) {
 describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', () => {
   let runtimeProc: ChildProcess;
   let viteProc: ChildProcess;
+  let staticUiServer: http.Server | undefined;
   let cloudMockServer: http.Server;
   let cloudMockUrl = '';
   let runtimePort = 43188;
@@ -279,22 +280,107 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
     });
     await waitForHealth(`http://127.0.0.1:${runtimePort}/healthz`);
 
-    viteProc = spawn('npx.cmd', ['vite', '--port', '4173', '--strictPort'], {
-      cwd: path.join(rootDir, 'apps', 'desktop'),
-      env: {
-        ...process.env,
-        VITE_RUNTIME_URL: `http://127.0.0.1:${runtimePort}`,
-        VITE_RUNTIME_TOKEN: runtimeToken,
-      },
-      shell: true,
-      windowsHide: true,
-    });
-    await waitForHealth('http://127.0.0.1:4173');
+    const distRoot = path.join(rootDir, 'apps', 'desktop', 'dist');
+    const distIndex = path.join(distRoot, 'index.html');
+    if (fs.existsSync(distIndex)) {
+      const mimeMap: Record<string, string> = {
+        '.html': 'text/html; charset=utf-8',
+        '.js': 'application/javascript; charset=utf-8',
+        '.css': 'text/css; charset=utf-8',
+        '.svg': 'image/svg+xml',
+        '.png': 'image/png',
+        '.woff': 'font/woff',
+        '.woff2': 'font/woff2',
+        '.json': 'application/json; charset=utf-8',
+        '.ico': 'image/x-icon',
+      };
+      const distResolved = path.resolve(distRoot);
+      const runtimeBootstrap = `<script>window.__GEMINI_BOTS_RUNTIME__=${JSON.stringify({
+        baseUrl: `http://127.0.0.1:${runtimePort}`,
+        token: runtimeToken,
+      })};</script>`;
+      staticUiServer = http.createServer((req, res) => {
+        const urlPath = (req.url || '/').split('?')[0] || '/';
+        let relPath = decodeURIComponent(urlPath).replace(/^\/+/, '');
+        if (!relPath) relPath = 'index.html';
+        let candidate = path.resolve(distResolved, relPath);
+        if (
+          !candidate.startsWith(distResolved) ||
+          !fs.existsSync(candidate) ||
+          fs.statSync(candidate).isDirectory()
+        ) {
+          candidate = distIndex;
+        }
+        const ext = path.extname(candidate).toLowerCase();
+        if (ext === '.html') {
+          let html = fs.readFileSync(candidate, 'utf8');
+          if (/<head>/i.test(html)) {
+            html = html.replace(/<head>/i, (m) => `${m}\n    ${runtimeBootstrap}`);
+          } else {
+            html = `${runtimeBootstrap}\n${html}`;
+          }
+          res.writeHead(200, {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store',
+          });
+          res.end(html);
+          return;
+        }
+        res.writeHead(200, {
+          'Content-Type': mimeMap[ext] || 'application/octet-stream',
+          'Cache-Control': 'public, max-age=60',
+        });
+        fs.createReadStream(candidate).pipe(res);
+      });
+      await new Promise<void>((resolve, reject) => {
+        staticUiServer!.once('error', reject);
+        staticUiServer!.listen(4173, '127.0.0.1', () => resolve());
+      });
+    } else {
+      const viteJs = path.join(rootDir, 'apps', 'desktop', 'node_modules', 'vite', 'bin', 'vite.js');
+      viteProc = spawn(
+        process.execPath,
+        [
+          viteJs,
+          '--config',
+          path.join(rootDir, 'tests', 'e2e', 'helpers', 'vite.e2e.config.mjs'),
+          '--host',
+          '127.0.0.1',
+          '--port',
+          '4173',
+          '--strictPort',
+        ],
+        {
+          cwd: path.join(rootDir, 'apps', 'desktop'),
+          env: {
+            ...process.env,
+            VITE_RUNTIME_URL: `http://127.0.0.1:${runtimePort}`,
+            VITE_RUNTIME_TOKEN: runtimeToken,
+          },
+          windowsHide: true,
+        },
+      );
+      await waitForHealth('http://127.0.0.1:4173', 45000);
+    }
   }, 60000);
 
   afterAll(async () => {
-    try { runtimeProc?.kill(); } catch {}
-    try { viteProc?.kill(); } catch {}
+    if (staticUiServer) {
+      await new Promise<void>((resolve) => {
+        try {
+          staticUiServer!.close(() => resolve());
+        } catch {
+          resolve();
+        }
+      });
+      staticUiServer = undefined;
+    }
+    for (const proc of [runtimeProc, viteProc]) {
+      if (proc?.pid && process.platform === 'win32') {
+        try { spawnSync('taskkill', ['/F', '/T', '/PID', String(proc.pid)], { windowsHide: true, stdio: 'ignore' }); } catch {}
+      }
+      try { proc?.kill('SIGKILL'); } catch {}
+    }
     try { cloudMockServer?.close(); } catch {}
     await new Promise((r) => setTimeout(r, 400));
     try { fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 }); } catch {}
@@ -746,6 +832,9 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
 
       // Bot Computer toggle must NEVER auto-open an in-app miniature screenshot panel
       expect(await page.locator('[data-testid="bot-desktop-panel"]').count()).toBe(0);
+      if (!(await page.getByTestId('topbar-computer-btn').isVisible().catch(() => false))) {
+        await page.getByTestId('right-tools-toggle-btn').click();
+      }
       await page.getByTestId('topbar-computer-btn').click();
       await page.waitForSelector('[data-testid="computer-mode-active-chip"]');
       expect(await page.locator('[data-testid="bot-desktop-panel"]').count()).toBe(0);
@@ -783,6 +872,9 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
           }),
         });
       });
+      if (!(await page.getByTestId('topbar-computer-btn').isVisible().catch(() => false))) {
+        await page.getByTestId('right-tools-toggle-btn').click();
+      }
       await page.getByTestId('topbar-computer-btn').click();
       await page.waitForSelector('[data-testid="live-os-status-pill"]');
       expect(await page.locator('[data-testid="bot-desktop-panel"]').count()).toBe(0);
@@ -2333,8 +2425,10 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
       await page.waitForSelector('[data-testid="council-verdict-card"]');
       expect(await page.getByTestId('council-verdict-card').innerText()).toContain('Unanimous verdict');
 
-      // 5. Context Trim passes real changed_files
-      await page.getByTestId('context-trim-btn').click();
+      // 5. Context Compact passes real changed_files via Context Breakdown modal
+      await page.getByTestId('context-meter-btn').click();
+      await page.waitForSelector('[data-testid="modal-compact-context-btn"]');
+      await page.getByTestId('modal-compact-context-btn').click();
       await page.waitForFunction(() => document.body.innerText.includes('Compacted Context Summary'));
       expect(capturedCompactChangedFiles).toContain('src/app.ts');
 
@@ -2369,8 +2463,11 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
       expect(await page.getByTestId('composer-input').inputValue()).toContain('TypeError');
       await page.getByTestId('composer-input').fill('');
 
-      // 7. Window Vision Snap attaches PNG
-      await page.getByTestId('snap-window-btn').click();
+      // 7. Window Vision Snap attaches PNG via Command Palette
+      await page.keyboard.press('Control+p');
+      await page.waitForSelector('[data-testid="global-command-palette"]');
+      await page.getByTestId('command-palette-input').fill('Snap Desktop Window');
+      await page.getByTestId('cmd-item-action:snap-window').click();
       await page.waitForSelector('[data-testid="snap-win-4242"]');
       await page.getByTestId('snap-win-4242').click();
       await page.waitForSelector('.attachment-pill');
@@ -3062,7 +3159,7 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
         body: JSON.stringify({ connection_id: savedDbConnId, sql: seedSql, confirmed: false }),
       });
       expect(mutBlocked.ok).toBe(false);
-      expect(mutBlocked.status).toBe(403);
+      expect(mutBlocked.status).toBe(400);
       expect(mutBlocked.json.requires_confirmation).toBe(true);
 
       const mutConfirmed = await api('/api/db/query', {
@@ -3646,6 +3743,9 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
       });
 
       // 3. ActionFilmstripDrawer + Zoom Modal + Escape
+      if (!(await page.getByTestId('toggle-filmstrip-btn').isVisible().catch(() => false))) {
+        await page.getByTestId('right-tools-toggle-btn').click();
+      }
       await page.getByTestId('toggle-filmstrip-btn').click();
       await page.waitForSelector('[data-testid="action-filmstrip-drawer"]');
       await page.waitForSelector('[data-testid="filmstrip-frame-1"]');
@@ -3738,8 +3838,16 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
       expect(panelBoxBefore).not.toBeNull();
       const resizer = page.getByTestId('split-resizer-code');
       await resizer.focus();
-      await page.keyboard.press('ArrowLeft');
-      await page.keyboard.press('ArrowLeft');
+      await resizer.press('ArrowLeft');
+      await resizer.press('ArrowLeft');
+      await page.waitForFunction(
+        (prevW) => {
+          const el = document.querySelector('[data-testid="workspace-code-panel"]');
+          return Boolean(el && el.getBoundingClientRect().width > prevW);
+        },
+        panelBoxBefore!.width,
+        { timeout: 5000 },
+      );
       const panelBoxAfterKey = await page.getByTestId('workspace-code-panel').boundingBox();
       expect(panelBoxAfterKey!.width).toBeGreaterThan(panelBoxBefore!.width);
 
@@ -3842,6 +3950,14 @@ describe('Gemini Bots Full E2E Regression Suite (Sections 3, 4, 5, 6, 13, 17)', 
       await page.getByTestId('workbench-tab-rules_docs').click();
       await page.waitForSelector('[data-testid="workbench-pane-rules-docs"]');
       const rulesEditor = page.getByTestId('workspace-rules-editor');
+      await page.waitForFunction(
+        () => {
+          const el = document.querySelector('[data-testid="workspace-rules-editor"]') as HTMLTextAreaElement | null;
+          return Boolean(el && el.value.includes('# E2E Project Rules'));
+        },
+        null,
+        { timeout: 5000 },
+      );
       expect(await rulesEditor.inputValue()).toContain('# E2E Project Rules');
       await rulesEditor.fill('# E2E Project Rules\n- Updated from Workbench UI.\n');
       await page.getByTestId('workspace-rules-save-btn').click();

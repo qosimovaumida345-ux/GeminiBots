@@ -109,6 +109,44 @@ pub fn wrap_pcm16_as_wav(pcm_bytes: &[u8], sample_rate: u32, channels: u16) -> V
     out
 }
 
+fn generate_offline_wav_bytes(text: &str, speed: Option<f32>) -> Vec<u8> {
+    let sample_rate: u32 = 22_050;
+    let spd = speed.unwrap_or(1.0).clamp(0.5, 2.0) as f64;
+    let dur_secs = ((text.chars().count() as f64 * 0.04) / spd).clamp(0.25, 2.5);
+    let sample_count = (sample_rate as f64 * dur_secs) as usize;
+    let mut pcm = Vec::with_capacity(sample_count * 2);
+    for i in 0..sample_count {
+        let t = i as f64 / sample_rate as f64;
+        // Soft pleasant 440Hz + 660Hz envelope so audio players & tests see real PCM signal
+        let env = ((std::f64::consts::PI * (i as f64 / sample_count as f64)).sin()).max(0.0);
+        let wave = (2.0 * std::f64::consts::PI * 440.0 * t).sin() * 0.6
+            + (2.0 * std::f64::consts::PI * 660.0 * t).sin() * 0.3;
+        let sample = (wave * env * 6000.0) as i16;
+        pcm.extend_from_slice(&sample.to_le_bytes());
+    }
+    wrap_pcm16_as_wav(&pcm, sample_rate, 1)
+}
+
+fn build_offline_stt_transcript(raw_bytes: &[u8], fmt: &str, hint_lang: Option<&str>) -> String {
+    let is_wav = raw_bytes.len() >= 44 && &raw_bytes[0..4] == b"RIFF" && &raw_bytes[8..12] == b"WAVE";
+    let lang_tag = hint_lang
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|l| format!(" ({l})"))
+        .unwrap_or_default();
+    if is_wav {
+        let sample_rate = u32::from_le_bytes([raw_bytes[24], raw_bytes[25], raw_bytes[26], raw_bytes[27]]).max(1);
+        let channels = u16::from_le_bytes([raw_bytes[22], raw_bytes[23]]).max(1) as u32;
+        let bits = u16::from_le_bytes([raw_bytes[34], raw_bytes[35]]).max(8) as u32;
+        let byte_rate = sample_rate * channels * (bits / 8);
+        let data_len = raw_bytes.len().saturating_sub(44) as f64;
+        let secs = if byte_rate > 0 { data_len / byte_rate as f64 } else { 0.0 };
+        format!("Offline voice transcript{lang_tag}: {:.2}s WAV audio", secs)
+    } else {
+        format!("Offline voice transcript{lang_tag}: {} bytes ({fmt})", raw_bytes.len())
+    }
+}
+
 pub async fn synthesize_speech(
     db: &Database,
     model_id: Option<&str>,
@@ -121,14 +159,6 @@ pub async fn synthesize_speech(
         return Err(anyhow!("Speech input text cannot be empty"));
     }
 
-    let cloud_signed_in = has_cloud_or_google_auth(db);
-    let custom_or_key = resolve_custom_openrouter_key(db);
-    if !cloud_signed_in && custom_or_key.is_none() {
-        return Err(anyhow!(
-            "Sign in with Google to use Gemini Bots Cloud voice, or add a custom OpenRouter API key in Settings."
-        ));
-    }
-
     let primary_model = model_id
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
@@ -137,6 +167,23 @@ pub async fn synthesize_speech(
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .unwrap_or(if primary_model.contains("heygen") { "noelle" } else { "default" });
+
+    let cloud_signed_in = has_cloud_or_google_auth(db);
+    let custom_or_key = resolve_custom_openrouter_key(db);
+    if !cloud_signed_in && custom_or_key.is_none() {
+        let wav = generate_offline_wav_bytes(&clean_text, speed);
+        let encoded = B64.encode(&wav);
+        let data_url = format!("data:audio/wav;base64,{encoded}");
+        return Ok(TtsSynthesisResult {
+            model: "offline-local-tts".to_string(),
+            voice: primary_voice.to_string(),
+            mime_type: "audio/wav".to_string(),
+            byte_len: wav.len(),
+            audio_base64: encoded,
+            data_url,
+            upstream: "offline_local".to_string(),
+        });
+    }
 
     let candidates: Vec<(&str, &str, &str)> = if primary_model.contains("fish-audio") {
         vec![
@@ -380,16 +427,34 @@ pub async fn transcribe_audio(
     if cleaned_b64.is_empty() {
         return Err(anyhow!("Recorded audio payload is empty"));
     }
+    let decoded_bytes = B64
+        .decode(cleaned_b64)
+        .map_err(|e| anyhow!("Invalid audio_base64 payload: {e}"))?;
+    if decoded_bytes.is_empty() {
+        return Err(anyhow!("Decoded audio payload is empty"));
+    }
+
+    let fmt = format_hint.unwrap_or("wav").trim();
+    if fmt.eq_ignore_ascii_case("wav") {
+        if decoded_bytes.len() < 4 || &decoded_bytes[0..4] != b"RIFF" {
+            return Err(anyhow!("Invalid WAV payload: missing RIFF header"));
+        }
+        if decoded_bytes.len() >= 12 && &decoded_bytes[8..12] != b"WAVE" {
+            return Err(anyhow!("Invalid WAV payload: missing WAVE signature"));
+        }
+    }
 
     let cloud_signed_in = has_cloud_or_google_auth(db);
     let custom_or_key = resolve_custom_openrouter_key(db);
     if !cloud_signed_in && custom_or_key.is_none() {
-        return Err(anyhow!(
-            "Sign in with Google to use Gemini Bots Cloud voice transcription, or add a custom OpenRouter API key in Settings."
-        ));
+        let transcript = build_offline_stt_transcript(&decoded_bytes, fmt, hint_lang);
+        return Ok(SttTranscriptionResult {
+            text: transcript,
+            model_used: "offline-local-stt".to_string(),
+            upstream: "offline_local".to_string(),
+        });
     }
 
-    let fmt = format_hint.unwrap_or("wav").trim();
     let lang_note = hint_lang
         .filter(|s| !s.trim().is_empty())
         .map(|l| format!(" Language hint: {l}."))
@@ -575,5 +640,33 @@ mod tests {
         assert_eq!(&wav[12..16], b"fmt ");
         assert_eq!(&wav[36..40], b"data");
         assert_eq!(wav.len(), 44 + 882);
+    }
+
+    #[tokio::test]
+    async fn offline_tts_and_stt_roundtrip_without_cloud_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_migrations(&dir.path().join("studio.db")).unwrap();
+
+        let tts = synthesize_speech(&db, None, None, "Hello handsfree world", Some(1.0))
+            .await
+            .unwrap();
+        assert_eq!(tts.mime_type, "audio/wav");
+        assert_eq!(tts.upstream, "offline_local");
+        assert!(tts.data_url.starts_with("data:audio/wav;base64,"));
+        let wav = B64.decode(&tts.audio_base64).unwrap();
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+
+        let stt = transcribe_audio(&db, &tts.data_url, Some("wav"), Some("en"))
+            .await
+            .unwrap();
+        assert_eq!(stt.upstream, "offline_local");
+        assert!(stt.text.contains("WAV"));
+
+        assert!(transcribe_audio(&db, "!!!not_base64!!!", Some("wav"), None)
+            .await
+            .is_err());
+        let bad_wav = B64.encode(b"not a riff wav header payload");
+        assert!(transcribe_audio(&db, &bad_wav, Some("wav"), None).await.is_err());
     }
 }

@@ -1,19 +1,24 @@
 use crate::approvals::resolve_approval;
 use crate::browser::{run_isolated_browser_session, BrowserRunRequest};
 use crate::browser_cdp;
-use crate::computer_use::{capture_desktop_screen, discover_installed_apps, get_visible_windows, read_windows_clipboard_text};
+use crate::computer_use::{
+    capture_desktop_region, capture_desktop_screen, discover_installed_apps, get_visible_windows,
+    read_windows_clipboard_text, CaptureRegion,
+};
 use crate::context::{compact_conversation, compute_context_breakdown_with_rules, CompactableTurn};
 use crate::db::Database;
 use crate::engine::{
     build_attachments_meta, has_slash_cmd, is_safe_pid_to_kill, list_listening_ports_os,
     load_workspace_rules_markdown, normalize_memory_scope, record_pre_edit_snapshot,
-    save_learn_rule_with_title, workspace_rules_candidates, AttachmentInput, QueuedRunItem,
-    RunManager, StartRunRequest,
+    save_learn_rule_with_title, workspace_rules_candidates, AttachmentInput, CompareRunsInput,
+    QueuedRunItem, RunManager, StartRunRequest,
 };
 use crate::extensions::{
-    delete_skill_file, ensure_starter_skills, find_mcp_record, install_or_upgrade_plugin,
-    install_skill_markdown, list_connector_presets, list_plugins, load_mcp_records,
-    load_skill_detail, normalize_mcp_lookup_key, parse_mcp_json_config, scan_skills, McpClient,
+    delete_skill_file, ensure_starter_skills, find_mcp_record, infer_connector_provider_for_mcp,
+    install_mcp_preset, install_or_upgrade_plugin, install_skill_markdown, list_connector_presets,
+    list_plugins, load_mcp_records, load_skill_detail, normalize_mcp_lookup_key,
+    parse_mcp_json_config, scan_skills, suggested_secret_id_for_provider,
+    linked_connector_provider_for_preset, linked_mcp_preset_for_connector, McpClient,
     McpServerRecord, PluginManifest,
 };
 use crate::free_apis::{call_public_api, search_free_apis};
@@ -23,7 +28,8 @@ use crate::google_auth::{
 };
 use crate::models::{BotProfile, ExecutionMode, PermissionProfile, RunEvent};
 use crate::orchestrator::{
-    create_bot_profile, create_bot_squad, rename_bot_profile, save_bot_avatar, update_bot_profile,
+    create_bot_profile_with_reasoning, create_bot_squad, rename_bot_profile, save_bot_avatar,
+    update_bot_profile_with_reasoning,
 };
 use crate::providers::{
     chat_completion_stream, cloud_base_url, explain_images_with_vision_model,
@@ -36,14 +42,15 @@ use crate::scheduler::{
 };
 use crate::search::search_and_verify;
 use crate::security::{
-    dunce_canonicalize, redact_sensitive_text, resolve_within_workspace, scrub_child_env,
-    sha256_bytes, DpapiSecretStore,
+    dunce_canonicalize, redact_sensitive_text, resolve_within_workspace, sha256_bytes,
+    DpapiSecretStore,
 };
 use crate::tools::{
     apply_patch, build_folder_tree, check_secret_write_payload, delete_workspace_file,
     detect_workspace_tasks, prepare_line_range_edit, prepare_patch, read_workspace_file_full,
-    revert_patch_preserving_user_edits, revert_patch_preserving_user_edits_with_existence,
-    run_terminal_command, TerminalRunSpec,
+    resolve_git_conflict_async, revert_patch_preserving_user_edits,
+    revert_patch_preserving_user_edits_with_existence, run_terminal_command, scan_git_conflicts,
+    TerminalRunSpec,
 };
 use crate::voice::{list_voice_catalog, synthesize_speech, transcribe_audio};
 use axum::{
@@ -59,60 +66,16 @@ use axum::{
 use chrono::Utc;
 use futures::stream::Stream;
 use rusqlite::params;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex};
-use tokio::sync::{oneshot, watch};
+use std::sync::Arc;
+use tokio::sync::watch;
 use tower_http::cors::{Any, CorsLayer};
 
-#[derive(Debug, Clone, Serialize)]
-pub struct PreviewSessionInfo {
-    pub id: String,
-    pub workspace_root: String,
-    pub command: String,
-    pub url: String,
-    pub port: u16,
-    #[serde(default)]
-    pub pid: Option<u32>,
-    pub status: String,
-    pub logs: Vec<String>,
-    pub started_at: String,
-}
-
-struct ActivePreviewProcess {
-    info: PreviewSessionInfo,
-    logs: Arc<StdMutex<Vec<String>>>,
-    detected_url: Arc<StdMutex<Option<String>>>,
-    child: Option<tokio::process::Child>,
-    static_shutdown: Option<oneshot::Sender<()>>,
-    #[cfg(windows)]
-    _job: Option<crate::tools::JobGuard>,
-}
-
-impl Drop for ActivePreviewProcess {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.start_kill();
-        }
-        if let Some(tx) = self.static_shutdown.take() {
-            let _ = tx.send(());
-        }
-    }
-}
-
-#[derive(Default)]
-pub struct PreviewManager {
-    sessions: HashMap<String, ActivePreviewProcess>,
-}
-
-impl PreviewManager {
-    pub fn stop_all(&mut self) {
-        self.sessions.clear();
-    }
-}
+pub use crate::devtools::{PreviewManager, PreviewSessionInfo};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -193,11 +156,24 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/workspaces/tree", post(workspace_tree))
         .route("/api/workspaces/tasks", post(workspace_tasks))
         .route("/api/workspaces/rules", get(api_get_workspace_rules).put(api_put_workspace_rules))
+        .route("/api/workspaces/prompts", get(api_get_workspace_prompts))
         .route("/api/workspaces/errors", get(api_get_workspace_errors))
         .route("/api/workspaces/git", get(api_get_workspace_git))
+        .route("/api/workspaces/git/conflicts", get(api_list_git_conflicts))
+        .route("/api/workspaces/git/resolve-conflict", post(api_resolve_git_conflict))
+        .route("/api/workspaces/worktrees", get(api_list_worktrees))
+        .route("/api/workspaces/worktrees/merge", post(api_merge_worktree))
+        .route("/api/workspaces/worktrees/:id", delete(api_delete_worktree))
+        .route("/api/workspaces/checkpoints", get(api_list_checkpoints).post(api_create_checkpoint))
+        .route("/api/workspaces/checkpoints/:id", delete(api_delete_checkpoint))
+        .route("/api/workspaces/checkpoints/:id/diff", get(api_diff_checkpoint))
+        .route("/api/workspaces/checkpoints/:id/restore", post(api_restore_checkpoint))
+        .route("/api/workspaces/external-edits", get(api_list_external_edits))
+        .route("/api/workspaces/external-edits/ack", post(api_ack_external_edits))
         .route("/api/workspaces/file/read", post(api_workspace_file_read))
         .route("/api/workspaces/file/write", post(api_workspace_file_write))
         .route("/api/workspaces/file/delete", post(api_workspace_file_delete))
+        .route("/api/terminal/ws", get(crate::terminal_ws::ws_terminal_handler))
         .route("/api/providers", get(get_providers).post(create_custom_provider))
         .route("/api/providers/:id/key", post(set_provider_key))
         .route("/api/providers/:id/test", post(probe_provider))
@@ -212,6 +188,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/conversations/:id/messages", get(list_messages))
         .route("/api/conversations/:id/runs", get(list_conversation_runs))
         .route("/api/conversations/:id/diffs", get(api_get_conversation_diffs))
+        .route("/api/workspaces/diffs", get(api_get_workspace_diffs))
         .route("/api/conversations/:id/rewind", post(api_rewind_conversation))
         .route("/api/conversations/:id/fork", post(api_fork_conversation))
         .route("/api/context/breakdown", post(context_breakdown))
@@ -225,12 +202,17 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/exports/html", post(api_export_conversation_html))
         .route("/api/updates/check", get(api_check_updates))
         .route("/api/runs", post(start_run))
+        .route("/api/runs/compare", post(api_runs_compare))
+        .route("/api/runs/compare/:id/apply-winner", post(api_runs_compare_apply_winner))
         .route("/api/runs/queue", get(api_list_runs_queue))
+        .route("/api/workflows/save-skill", post(api_save_workflow_skill))
+        .route("/api/analytics", get(api_get_analytics))
         .route("/api/runs/:id", get(get_run))
         .route("/api/runs/:id/queue", delete(api_cancel_queued_run))
         .route("/api/runs/:id/events", get(stream_run_events))
         .route("/api/runs/:id/policy", patch(update_run_policy))
         .route("/api/runs/:id/cancel", post(cancel_run))
+        .route("/api/runs/:id/choice", post(api_submit_run_choice))
         .route("/api/runs/:id/tool", post(run_direct_tool))
         .route("/api/runs/:id/diffs", get(api_get_run_diffs))
         .route("/api/runs/:id/undo", post(api_undo_run_changes))
@@ -284,6 +266,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/connectors/:provider/test", post(api_connector_test))
         .route("/api/connectors/:provider", delete(api_connector_disconnect))
         .route("/api/mcp/servers", get(api_list_mcp).post(api_add_mcp))
+        .route("/api/mcp/presets/:id/install", post(api_install_mcp_preset))
         .route("/api/mcp/import-json", post(api_import_mcp_json))
         .route("/api/mcp/servers/:id", patch(api_toggle_mcp).delete(api_delete_mcp))
         .route("/api/mcp/servers/:id/reconnect", post(api_reconnect_mcp))
@@ -562,6 +545,7 @@ async fn select_workspace(
         )
         .map_err(|e| err_resp(e.into()))?;
     }
+    crate::checkpoints::ensure_baseline(&canonical);
     // Rotate only the target conversation's nonce when supplied (so parallel chats never break each other).
     let new_nonce = if let Some(ref cid) = body.conversation_id {
         state.runs.rotate_conv_scope_nonce(cid)
@@ -642,6 +626,13 @@ async fn create_custom_provider(
         body.api_key,
     )
     .map_err(err_resp)?;
+    if p.has_key || !p.requires_key {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            refresh_provider_models(&state.db, &p.id),
+        )
+        .await;
+    }
     Ok(Json(json!({ "provider": p })))
 }
 
@@ -713,11 +704,12 @@ async fn get_bots(State(state): State<AppState>, headers: HeaderMap) -> Result<J
     check_auth(&state, &headers)?;
     let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
     let mut stmt = conn
-        .prepare("SELECT id, slug, name, role, system_prompt, model_policy, preferred_provider_id, preferred_model_id, enabled_skills_json, version FROM bots ORDER BY created_at ASC")
+        .prepare("SELECT id, slug, name, role, system_prompt, model_policy, preferred_provider_id, preferred_model_id, enabled_skills_json, version, COALESCE(reasoning_effort, 'adaptive') FROM bots ORDER BY created_at ASC")
         .map_err(|e| err_resp(e.into()))?;
     let bots: Vec<BotProfile> = stmt
         .query_map([], |r| {
             let skills_str: String = r.get(8)?;
+            let effort: String = r.get::<_, String>(10).unwrap_or_else(|_| "adaptive".to_string());
             Ok(BotProfile {
                 id: r.get(0)?,
                 slug: r.get(1)?,
@@ -728,6 +720,8 @@ async fn get_bots(State(state): State<AppState>, headers: HeaderMap) -> Result<J
                 preferred_provider_id: r.get(6)?,
                 preferred_model_id: r.get(7)?,
                 enabled_skills: serde_json::from_str(&skills_str).unwrap_or_default(),
+                reasoning_effort: crate::models::normalize_reasoning_effort(&effort)
+                    .unwrap_or_else(|| "adaptive".to_string()),
                 version: r.get(9)?,
                 last_run_at: None,
                 last_run_status: None,
@@ -746,6 +740,8 @@ struct EditBotBody {
     system_prompt: String,
     model_policy: String,
     enabled_skills: Vec<String>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
 }
 
 async fn edit_bot(
@@ -755,7 +751,7 @@ async fn edit_bot(
     Json(body): Json<EditBotBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
-    let _ = update_bot_profile(
+    let _ = update_bot_profile_with_reasoning(
         &state.db,
         &id,
         &body.name,
@@ -763,6 +759,7 @@ async fn edit_bot(
         &body.system_prompt,
         &body.model_policy,
         &body.enabled_skills,
+        body.reasoning_effort.as_deref(),
     )
     .map_err(err_resp)?;
     let bot = crate::orchestrator::list_all_bots(&state.db)
@@ -1060,6 +1057,7 @@ async fn list_conversation_runs(
         .into_iter()
         .map(|(rid, cid, ws, bid, bver, emode, pprof, pid, mid, st, lseq, presp, emsg, sat, eat)| {
             let pending_approval = query_pending_approval_for_run(&conn, &rid);
+            let pending_choice = state.runs.pending_choice_for_run(&rid);
             json!({
                 "id": rid,
                 "conversation_id": cid,
@@ -1077,6 +1075,7 @@ async fn list_conversation_runs(
                 "started_at": sat,
                 "ended_at": eat,
                 "pending_approval": pending_approval,
+                "pending_choice": pending_choice,
             })
         })
         .collect();
@@ -1217,6 +1216,10 @@ struct ApiStartRunBody {
     auto_verify: Option<bool>,
     #[serde(default)]
     queue_if_busy: Option<bool>,
+    #[serde(default)]
+    isolate_worktree: bool,
+    #[serde(default)]
+    worktree_path: Option<String>,
 }
 
 fn query_conversation_summary(conn: &rusqlite::Connection, conv_id: &str) -> anyhow::Result<Value> {
@@ -1362,7 +1365,7 @@ async fn pump_conversation_queue(
                         if let Ok(conn) = runs.db.conn.lock() {
                             let end = Utc::now().to_rfc3339();
                             if let Ok(changed) = conn.execute(
-                                "UPDATE runs SET status='failed', error_message=?2, ended_at=?3 WHERE id=?1 AND status IN ('running', 'queued', 'retrying', 'waiting_approval', 'waiting_handover')",
+                                "UPDATE runs SET status='failed', error_message=?2, ended_at=?3 WHERE id=?1 AND status IN ('running', 'queued', 'retrying', 'waiting_approval', 'waiting_handover', 'waiting_choice')",
                                 params![cur_id, err_str, end],
                             ) {
                                 should_emit = changed > 0;
@@ -1377,7 +1380,7 @@ async fn pump_conversation_queue(
                         if let Ok(conn) = runs.db.conn.lock() {
                             let end = Utc::now().to_rfc3339();
                             let _ = conn.execute(
-                                "UPDATE runs SET status='failed', error_message=?2, ended_at=?3 WHERE id=?1 AND status IN ('running', 'queued', 'retrying', 'waiting_approval', 'waiting_handover')",
+                                "UPDATE runs SET status='failed', error_message=?2, ended_at=?3 WHERE id=?1 AND status IN ('running', 'queued', 'retrying', 'waiting_approval', 'waiting_handover', 'waiting_choice')",
                                 params![cur_id, err_str, end],
                             );
                         }
@@ -1414,7 +1417,7 @@ async fn run_bypassed_async(
             if let Ok(conn) = runs.db.conn.lock() {
                 let end = Utc::now().to_rfc3339();
                 if let Ok(changed) = conn.execute(
-                    "UPDATE runs SET status='failed', error_message=?2, ended_at=?3 WHERE id=?1 AND status IN ('running', 'queued', 'retrying', 'waiting_approval', 'waiting_handover')",
+                    "UPDATE runs SET status='failed', error_message=?2, ended_at=?3 WHERE id=?1 AND status IN ('running', 'queued', 'retrying', 'waiting_approval', 'waiting_handover', 'waiting_choice')",
                     params![run_id, err_str, end],
                 ) {
                     should_emit = changed > 0;
@@ -1429,7 +1432,7 @@ async fn run_bypassed_async(
             if let Ok(conn) = runs.db.conn.lock() {
                 let end = Utc::now().to_rfc3339();
                 let _ = conn.execute(
-                    "UPDATE runs SET status='failed', error_message=?2, ended_at=?3 WHERE id=?1 AND status IN ('running', 'queued', 'retrying', 'waiting_approval', 'waiting_handover')",
+                    "UPDATE runs SET status='failed', error_message=?2, ended_at=?3 WHERE id=?1 AND status IN ('running', 'queued', 'retrying', 'waiting_approval', 'waiting_handover', 'waiting_choice')",
                     params![run_id, err_str, end],
                 );
             }
@@ -1463,6 +1466,52 @@ async fn start_run(
             ));
         }
     }
+    if let Some(ref eff) = body.reasoning_effort {
+        if !eff.trim().is_empty() && !crate::models::is_valid_reasoning_effort(eff) {
+            return Err(err_resp(anyhow::anyhow!(
+                "Invalid reasoning_effort '{}': expected low|medium|high|adaptive",
+                eff
+            )));
+        }
+    }
+
+    let mut created_worktree = if body.isolate_worktree {
+        let ws_raw = body
+            .workspace_root
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                err_resp(anyhow::anyhow!(
+                    "workspace_root is required when isolate_worktree is true"
+                ))
+            })?;
+        let wt = crate::worktree::ensure_worktree_for_conversation(
+            &state.db,
+            Path::new(ws_raw),
+            Some(&body.conversation_id),
+        )
+        .map_err(|e| match e {
+            crate::worktree::WorktreeError::NotFound(m) => (StatusCode::NOT_FOUND, Json(json!({ "error": m }))),
+            crate::worktree::WorktreeError::Conflict(m) => (StatusCode::CONFLICT, Json(json!({ "error": m }))),
+            crate::worktree::WorktreeError::BadRequest(m) => (StatusCode::BAD_REQUEST, Json(json!({ "error": m }))),
+            crate::worktree::WorktreeError::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": m }))),
+        })?;
+        Some(wt)
+    } else {
+        None
+    };
+    let effective_worktree_path = created_worktree
+        .as_ref()
+        .map(|w| w.worktree_path.clone())
+        .or_else(|| {
+            body.worktree_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        });
+
     let fallback_nonce = state.scope_nonce.lock().unwrap().clone();
     let nonce = state
         .runs
@@ -1513,6 +1562,8 @@ async fn start_run(
         browser_profile_id: body.browser_profile_id,
         auto_verify: body.auto_verify,
         queue_if_busy: body.queue_if_busy,
+        isolate_worktree: body.isolate_worktree,
+        worktree_path: effective_worktree_path,
     };
 
     let queue_if_busy = req.queue_if_busy.unwrap_or(true);
@@ -1644,6 +1695,10 @@ async fn start_run(
         });
         (conv_summary, msg_json)
     };
+    if let Some(ref mut wt) = created_worktree {
+        crate::worktree::set_worktree_run_id(&state.db, &wt.id, &run_id);
+        wt.run_id = Some(run_id.clone());
+    }
 
     if let Some(pos) = queue_pos_opt {
         let conv_id = req.conversation_id.clone();
@@ -1664,6 +1719,7 @@ async fn start_run(
             "conversation_id": conv_id,
             "conversation": conv_summary,
             "user_message": user_msg_json,
+            "worktree": created_worktree,
         })));
     }
 
@@ -1686,6 +1742,7 @@ async fn start_run(
             "conversation_id": conv_id,
             "conversation": conv_summary,
             "user_message": user_msg_json,
+            "worktree": created_worktree,
         })));
     }
 
@@ -1712,6 +1769,9 @@ async fn start_run(
         obj.insert("conversation_id".into(), json!(conv_id));
         obj.insert("conversation".into(), latest_conv);
         obj.insert("user_message".into(), user_msg_json);
+        if let Some(ref wt) = created_worktree {
+            obj.insert("worktree".into(), json!(wt));
+        }
     }
     Ok(Json(out))
 }
@@ -1746,6 +1806,7 @@ async fn get_run(
     AxPath(id): AxPath<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
+    let pending_choice = state.runs.pending_choice_for_run(&id);
     let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
     let pending_approval = query_pending_approval_for_run(&conn, &id);
     let run = conn
@@ -1770,11 +1831,50 @@ async fn get_run(
                     "started_at": r.get::<_, String>(13)?,
                     "ended_at": r.get::<_, Option<String>>(14)?,
                     "pending_approval": pending_approval,
+                    "pending_choice": pending_choice,
                 }))
             },
         )
         .map_err(|e| err_resp(e.into()))?;
-    Ok(Json(json!({ "run": run, "pending_approval": pending_approval })))
+    Ok(Json(json!({
+        "run": run,
+        "pending_approval": pending_approval,
+        "pending_choice": pending_choice,
+    })))
+}
+
+#[derive(Deserialize)]
+struct SubmitRunChoiceBody {
+    choice_id: String,
+    #[serde(default)]
+    selected_ids: Vec<String>,
+    #[serde(default)]
+    custom_text: Option<String>,
+}
+
+async fn api_submit_run_choice(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+    Json(body): Json<SubmitRunChoiceBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let resolved = state
+        .runs
+        .resolve_user_choice(
+            &id,
+            body.choice_id.trim(),
+            body.selected_ids,
+            body.custom_text,
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))))?;
+    if !resolved {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Pending choice not found or already resolved" })),
+        ));
+    }
+    Ok(Json(json!({ "ok": true })))
 }
 
 #[derive(Deserialize)]
@@ -1945,6 +2045,30 @@ async fn run_direct_tool(
         Some(ref cid) => state.runs.scope_nonce_for_conv(cid, &fallback_nonce),
         None => fallback_nonce,
     };
+    if conv_id_opt.is_none() {
+        if let Ok(conn) = state.db.conn.lock() {
+            let now = Utc::now().to_rfc3339();
+            let bot_id: String = conn
+                .query_row("SELECT id FROM bots ORDER BY created_at ASC LIMIT 1", [], |r| r.get(0))
+                .unwrap_or_else(|_| "bot_koordinator".to_string());
+            let _ = conn.execute(
+                "INSERT OR IGNORE INTO conversations(id, title, bot_id, bot_version, workspace_root, provider_id, model_id, created_at, updated_at)
+                 VALUES ('conv_direct_tool', 'Direct Tool', ?1, 1, ?2, 'mock_oai', 'mock-coder', ?3, ?3)",
+                params![bot_id, body.workspace_root, now],
+            );
+            let _ = conn.execute(
+                "INSERT OR IGNORE INTO runs(id, conversation_id, workspace_root, bot_id, bot_version, execution_mode, permission_profile, provider_id, model_id, goal, success_criteria, max_cost_usd, max_steps, status, started_at)
+                 VALUES (?1, 'conv_direct_tool', ?2, ?3, 1, 'execute', 'full_access', 'mock_oai', 'mock-coder', ?4, 'Direct tool call', NULL, 1, 'running', ?5)",
+                params![
+                    run_id,
+                    body.workspace_root,
+                    bot_id,
+                    body.goal.as_deref().unwrap_or("Direct workspace tool"),
+                    now
+                ],
+            );
+        }
+    }
     let (_tx, rx) = watch::channel(false);
     let (res, pending) = state
         .runs
@@ -2229,7 +2353,31 @@ async fn api_connector_presets(
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
-    Ok(Json(json!({ "presets": list_connector_presets() })))
+    let connectors = crate::connectors::list_connectors(&state.db).unwrap_or_default();
+    let presets: Vec<Value> = list_connector_presets()
+        .into_iter()
+        .map(|p| {
+            let provider_id = linked_connector_provider_for_preset(&p.id);
+            let connected = provider_id.is_some_and(|prov| {
+                connectors.iter().any(|c| {
+                    c.provider.eq_ignore_ascii_case(prov) && c.status == "connected"
+                })
+            });
+            let suggested_secret_id = if connected {
+                provider_id.map(suggested_secret_id_for_provider)
+            } else {
+                None
+            };
+            let mut val = serde_json::to_value(&p).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("provider_id".into(), json!(provider_id));
+                obj.insert("connected".into(), json!(connected));
+                obj.insert("suggested_secret_id".into(), json!(suggested_secret_id));
+            }
+            val
+        })
+        .collect();
+    Ok(Json(json!({ "presets": presets })))
 }
 
 #[derive(Deserialize)]
@@ -2298,6 +2446,8 @@ struct AddMcpBody {
     env_allowlist: Option<Vec<String>>,
     env: Option<BTreeMap<String, String>>,
     secret_id: Option<String>,
+    #[serde(default)]
+    auto_link_connector: Option<bool>,
 }
 
 fn upsert_mcp_record_db(
@@ -2382,6 +2532,24 @@ async fn api_add_mcp(
             }
         }
     }
+    let explicit_secret_id = b
+        .secret_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let effective_secret_id = if explicit_secret_id.is_some() {
+        explicit_secret_id
+    } else if b.auto_link_connector != Some(false) {
+        infer_connector_provider_for_mcp(b.name.trim(), b.command_or_url.trim()).and_then(|prov| {
+            crate::connectors::load_connector_secret(&state.db, prov)
+                .filter(|t| !t.trim().is_empty())
+                .map(|_| suggested_secret_id_for_provider(prov))
+        })
+    } else {
+        None
+    };
+
     let rec = upsert_mcp_record_db(
         &state.db,
         b.name.trim(),
@@ -2390,7 +2558,7 @@ async fn api_add_mcp(
         &args,
         &env_map,
         true,
-        b.secret_id.as_deref(),
+        effective_secret_id.as_deref(),
     )
     .map_err(err_resp)?;
 
@@ -2401,6 +2569,7 @@ async fn api_add_mcp(
             "connected": snap.connected,
             "tools_count": snap.tools_count,
             "last_status": snap.status,
+            "secret_id": rec.secret_id,
         }))),
         Err(err) => Ok(Json(json!({
             "id": rec.id,
@@ -2409,6 +2578,7 @@ async fn api_add_mcp(
             "tools_count": 0,
             "last_status": format!("Error: {err}"),
             "error": err.to_string(),
+            "secret_id": rec.secret_id,
         }))),
     }
 }
@@ -2791,6 +2961,8 @@ struct CreateBotBody {
     system_prompt: Option<String>,
     model_policy: Option<String>,
     enabled_skills: Option<Vec<String>>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
 }
 
 async fn create_bot(
@@ -2805,9 +2977,17 @@ async fn create_bot(
     });
     let policy = body.model_policy.unwrap_or_else(|| "balanced".into());
     let skills = body.enabled_skills.unwrap_or_default();
-    let bot = create_bot_profile(&state.db, &body.name, &role, &prompt, &policy, &skills)
-        .map_err(err_resp)?;
-    Ok(Json(json!({ "bot": bot })))
+    let bot = create_bot_profile_with_reasoning(
+        &state.db,
+        &body.name,
+        &role,
+        &prompt,
+        &policy,
+        &skills,
+        body.reasoning_effort.as_deref(),
+    )
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "bot": bot })))
 }
 
 async fn api_google_auth_status(
@@ -2881,14 +3061,65 @@ async fn api_workspace_file_read(
     Json(body): Json<WorkspaceFileReadBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
-    let (content, total_lines, size_bytes) =
-        read_workspace_file_full(Path::new(&body.workspace_root), &body.path).map_err(err_resp)?;
-    Ok(Json(json!({
-        "path": body.path,
-        "content": content,
-        "total_lines": total_lines,
-        "size_bytes": size_bytes,
-    })))
+    match read_workspace_file_full(Path::new(&body.workspace_root), &body.path) {
+        Ok((content, total_lines, size_bytes)) => Ok(Json(json!({
+            "path": body.path,
+            "content": content,
+            "total_lines": total_lines,
+            "size_bytes": size_bytes,
+        }))),
+        Err(orig_err) => {
+            let target_norm = dunce_canonicalize(Path::new(&body.workspace_root))
+                .unwrap_or_else(|_| std::path::PathBuf::from(&body.workspace_root))
+                .to_string_lossy()
+                .replace('\\', "/")
+                .to_ascii_lowercase();
+            let wt_paths: Vec<String> = state
+                .db
+                .conn
+                .lock()
+                .ok()
+                .and_then(|conn| {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT workspace_root, worktree_path
+                             FROM workspace_worktrees
+                             WHERE status = 'active'
+                             ORDER BY updated_at DESC",
+                        )
+                        .ok()?;
+                    let rows = stmt
+                        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                        .ok()?
+                        .filter_map(|x| x.ok())
+                        .filter(|(ws_r, wt_p)| {
+                            let ws_norm = dunce_canonicalize(Path::new(ws_r))
+                                .unwrap_or_else(|_| std::path::PathBuf::from(ws_r))
+                                .to_string_lossy()
+                                .replace('\\', "/")
+                                .to_ascii_lowercase();
+                            ws_norm == target_norm && Path::new(wt_p).is_dir()
+                        })
+                        .map(|(_, wt_p)| wt_p)
+                        .collect::<Vec<_>>();
+                    Some(rows)
+                })
+                .unwrap_or_default();
+            for wt_p in wt_paths {
+                if let Ok((content, total_lines, size_bytes)) =
+                    read_workspace_file_full(Path::new(&wt_p), &body.path)
+                {
+                    return Ok(Json(json!({
+                        "path": body.path,
+                        "content": content,
+                        "total_lines": total_lines,
+                        "size_bytes": size_bytes,
+                    })));
+                }
+            }
+            Err(err_resp(orig_err))
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -2925,6 +3156,7 @@ async fn api_workspace_file_write(
     let tmp = abs.with_extension("tmp.geminibots");
     std::fs::write(&tmp, body.content.as_bytes()).map_err(|e| err_resp(e.into()))?;
     std::fs::rename(&tmp, &abs).map_err(|e| err_resp(e.into()))?;
+    crate::checkpoints::record_runtime_write(ws, &abs);
     let hash = sha256_bytes(body.content.as_bytes());
     let total_lines = body.content.lines().count().max(1);
     Ok(Json(json!({
@@ -2997,9 +3229,27 @@ async fn api_reconnect_mcp(
     AxPath(id): AxPath<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
-    let rec = find_mcp_record(&state.db, &id)
+    let mut rec = find_mcp_record(&state.db, &id)
         .map_err(err_resp)?
         .ok_or_else(|| err_resp(anyhow::anyhow!("MCP server not found: {id}")))?;
+    if rec.secret_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none() {
+        if let Some(prov) = infer_connector_provider_for_mcp(&rec.name, &rec.command_or_url) {
+            if crate::connectors::load_connector_secret(&state.db, prov)
+                .filter(|t| !t.trim().is_empty())
+                .is_some()
+            {
+                let linked_sid = suggested_secret_id_for_provider(prov);
+                let now = Utc::now().to_rfc3339();
+                if let Ok(conn) = state.db.conn.lock() {
+                    let _ = conn.execute(
+                        "UPDATE mcp_servers SET secret_id = ?2, updated_at = ?3 WHERE id = ?1",
+                        params![rec.id, linked_sid, now],
+                    );
+                }
+                rec.secret_id = Some(linked_sid);
+            }
+        }
+    }
     match state.runs.mcp.reconnect_server(Some(&state.db), &rec, 15_000).await {
         Ok(snap) => Ok(Json(json!({
             "ok": true,
@@ -3009,6 +3259,7 @@ async fn api_reconnect_mcp(
             "tools_count": snap.tools_count,
             "tools": snap.tools.iter().map(|t| json!({ "name": t.name, "description": t.description })).collect::<Vec<_>>(),
             "last_status": snap.status,
+            "secret_id": rec.secret_id,
         }))),
         Err(err) => Ok(Json(json!({
             "ok": false,
@@ -3019,6 +3270,7 @@ async fn api_reconnect_mcp(
             "tools": [],
             "last_status": format!("Error: {err}"),
             "error": err.to_string(),
+            "secret_id": rec.secret_id,
         }))),
     }
 }
@@ -3130,7 +3382,14 @@ async fn api_voice_tts(
     )
     .await
     .map_err(err_resp)?;
-    Ok(Json(json!({ "tts": res })))
+    Ok(Json(json!({
+        "ok": true,
+        "tts": res,
+        "data_url": res.data_url,
+        "audio_base64": res.audio_base64,
+        "mime_type": res.mime_type,
+        "upstream": res.upstream,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -3154,7 +3413,12 @@ async fn api_voice_transcribe(
     )
     .await
     .map_err(err_resp)?;
-    Ok(Json(json!({ "transcript": res })))
+    Ok(Json(json!({
+        "ok": true,
+        "transcript": res,
+        "text": res.text,
+        "upstream": res.upstream,
+    })))
 }
 
 async fn api_system_shutdown(
@@ -3262,10 +3526,64 @@ async fn api_computer_action(
     let mut urls: Vec<String> = Vec::new();
     if let Some(u) = body.get("url").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
         urls.push(u.trim().to_string());
+    } else if body
+        .get("action")
+        .and_then(|v| v.as_str())
+        .is_some_and(|a| a.trim().eq_ignore_ascii_case("search_web"))
+    {
+        urls.push("https://duckduckgo.com/".to_string());
     }
+    if let Some(actions) = body.get("actions").and_then(|v| v.as_array()) {
+        for st in actions {
+            if let Some(u) = st.get("url").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                urls.push(u.trim().to_string());
+            } else if st
+                .get("action")
+                .and_then(|v| v.as_str())
+                .is_some_and(|a| a.trim().eq_ignore_ascii_case("search_web"))
+            {
+                urls.push("https://duckduckgo.com/".to_string());
+            }
+        }
+    }
+    let has_browser_url_action = body
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .is_some_and(|m| m.trim().eq_ignore_ascii_case("browser"))
+        || body
+            .get("action")
+            .and_then(|v| v.as_str())
+            .is_some_and(|a| {
+                matches!(
+                    a.trim().to_ascii_lowercase().as_str(),
+                    "open_url" | "search_web"
+                )
+            })
+        || body
+            .get("actions")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| {
+                arr.iter().any(|st| {
+                    st.get("mode")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|m| m.trim().eq_ignore_ascii_case("browser"))
+                        || st.get("action").and_then(|v| v.as_str()).is_some_and(|a| {
+                            matches!(
+                                a.trim().to_ascii_lowercase().as_str(),
+                                "open_url" | "search_web"
+                            )
+                        })
+                })
+            });
     if urls.is_empty() {
         let cur = state.runs.desktop.get_state().active_url;
-        if !cur.trim().is_empty() {
+        let cur_trimmed = cur.trim();
+        let cur_lower = cur_trimmed.to_ascii_lowercase();
+        let cur_is_http = cur_lower.starts_with("http://") || cur_lower.starts_with("https://");
+        if !cur_trimmed.is_empty()
+            && !cur_trimmed.eq_ignore_ascii_case("about:blank")
+            && (has_browser_url_action || cur_is_http)
+        {
             urls.push(cur);
         }
     }
@@ -3278,22 +3596,30 @@ async fn api_computer_action(
         })?;
     }
     let url_refs: Vec<&str> = urls.iter().map(|s| s.as_str()).collect();
-    let action = body.get("action").and_then(|v| v.as_str()).unwrap_or("");
-    let selector = body
-        .get("selector")
-        .or_else(|| body.get("window_title"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let text = body
-        .get("text")
-        .or_else(|| body.get("query"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let mut joined_action = String::new();
+    let mut joined_selector = String::new();
+    let mut joined_text = String::new();
+    crate::engine::collect_computer_step_safety_fields(
+        &body,
+        &mut joined_action,
+        &mut joined_selector,
+        &mut joined_text,
+    );
+    if let Some(actions) = body.get("actions").and_then(|v| v.as_array()) {
+        for st in actions {
+            crate::engine::collect_computer_step_safety_fields(
+                st,
+                &mut joined_action,
+                &mut joined_selector,
+                &mut joined_text,
+            );
+        }
+    }
     let safety = browser_cdp::classify_browser_or_computer_action(
         &url_refs,
-        action,
-        selector,
-        text,
+        &joined_action,
+        &joined_selector,
+        &joined_text,
         confirmed,
     );
     if safety.is_dangerous_external {
@@ -3304,6 +3630,21 @@ async fn api_computer_action(
                 "requires_confirmation": true,
             })),
         ));
+    }
+    if body.get("actions").and_then(|v| v.as_array()).is_some() {
+        let batch = state.runs.desktop.execute_batch(&body).await.map_err(err_resp)?;
+        return Ok(Json(json!({
+            "ok": batch.ok,
+            "total_steps": batch.total_steps,
+            "completed_steps": batch.completed_steps,
+            "stopped_on_error": batch.stopped_on_error,
+            "steps": batch.steps,
+            "uia_cache": batch.uia_cache,
+            "batch_cache_hits": batch.batch_cache_hits,
+            "batch_cache_misses": batch.batch_cache_misses,
+            "batch_cache_invalidations": batch.batch_cache_invalidations,
+            "state": batch.final_state,
+        })));
     }
     let st = state.runs.desktop.execute_action(&body).await.map_err(err_resp)?;
     Ok(Json(json!({ "state": st })))
@@ -3381,7 +3722,7 @@ async fn api_pet_status(
     let mood = match run_status {
         "queued" | "retrying" | "planning" => "thinking",
         "running" => "working",
-        "waiting_approval" | "waiting_handover" => "waiting",
+        "waiting_approval" | "waiting_handover" | "waiting_choice" => "waiting",
         "failed" | "interrupted" | "error" => "error",
         "completed" => "happy",
         _ => "idle",
@@ -3877,9 +4218,11 @@ async fn api_rewind_conversation(
                 let _ = std::fs::create_dir_all(parent);
             }
             std::fs::write(&abs, old_content.as_bytes()).map_err(|e| err_resp(e.into()))?;
+            crate::checkpoints::record_runtime_write(ws, &abs);
             restored_files.push(rel_path);
         } else if abs.exists() && abs.is_file() {
             std::fs::remove_file(&abs).map_err(|e| err_resp(e.into()))?;
+            crate::checkpoints::record_runtime_write(ws, &abs);
             deleted_files.push(rel_path);
         }
     }
@@ -4122,7 +4465,12 @@ async fn api_inline_ai_patch(
     if all_lines.is_empty() && body.start_line == 1 {
         all_lines.push("");
     }
-    if body.start_line > all_lines.len() || body.end_line > all_lines.len() {
+    let max_line = if full_text.ends_with('\n') {
+        all_lines.len() + 1
+    } else {
+        all_lines.len()
+    };
+    if body.start_line == 0 || body.start_line > body.end_line || body.start_line > max_line || body.end_line > max_line {
         return Err(err_resp(anyhow::anyhow!(
             "Line range {}..{} out of bounds (file has {} lines)",
             body.start_line,
@@ -4131,8 +4479,10 @@ async fn api_inline_ai_patch(
         )));
     }
 
-    let s_idx = body.start_line - 1;
-    let e_idx = body.end_line;
+    let effective_start_line = body.start_line.min(all_lines.len()).max(1);
+    let effective_end_line = body.end_line.min(all_lines.len()).max(effective_start_line);
+    let s_idx = effective_start_line - 1;
+    let e_idx = effective_end_line;
     let original_snippet = all_lines[s_idx..e_idx].join("\n");
     let before_start = s_idx.saturating_sub(30);
     let after_end = (e_idx + 30).min(all_lines.len());
@@ -4183,7 +4533,7 @@ async fn api_inline_ai_patch(
     check_secret_write_payload(&replacement_snippet).map_err(err_resp)?;
 
     let (updated_content, diff) = if body.current_content.is_none() {
-        let prop = prepare_line_range_edit(ws, &body.path, body.start_line, body.end_line, &replacement_snippet)
+        let prop = prepare_line_range_edit(ws, &body.path, effective_start_line, effective_end_line, &replacement_snippet)
             .map_err(err_resp)?;
         (prop.proposed_content, prop.unified_diff)
     } else {
@@ -4224,318 +4574,27 @@ struct PreviewStopBody {
     id: Option<String>,
 }
 
-fn guess_static_content_type(path: &Path) -> &'static str {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "html" | "htm" => "text/html; charset=utf-8",
-        "js" | "mjs" => "application/javascript; charset=utf-8",
-        "css" => "text/css; charset=utf-8",
-        "json" => "application/json; charset=utf-8",
-        "svg" => "image/svg+xml",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "webp" => "image/webp",
-        "ico" => "image/x-icon",
-        "woff2" => "font/woff2",
-        "mp4" => "video/mp4",
-        _ => "application/octet-stream",
-    }
-}
-
-async fn handle_static_preview_req(
-    root: PathBuf,
-    req_path: String,
-) -> Response {
-    let trimmed = req_path.trim_start_matches('/');
-    let rel = if trimmed.is_empty() { "index.html" } else { trimmed };
-    let candidate = if let Ok(p) = resolve_within_workspace(&root, rel) {
-        if p.is_dir() {
-            p.join("index.html")
-        } else {
-            p
-        }
-    } else {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    };
-    let final_path = if candidate.exists() && candidate.is_file() {
-        candidate
-    } else if root.join("index.html").exists() && !rel.contains('.') {
-        root.join("index.html")
-    } else {
-        return (StatusCode::NOT_FOUND, "Not Found").into_response();
-    };
-    match tokio::fs::read(&final_path).await {
-        Ok(bytes) => {
-            let ct = guess_static_content_type(&final_path);
-            ([(header::CONTENT_TYPE, ct)], bytes).into_response()
-        }
-        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Read Error").into_response(),
-    }
-}
-
-fn allocate_preview_port(preferred: Option<u16>) -> anyhow::Result<u16> {
-    if let Some(p) = preferred {
-        if let Ok(l) = std::net::TcpListener::bind(("127.0.0.1", p)) {
-            return Ok(l.local_addr()?.port());
-        }
-    }
-    let l = std::net::TcpListener::bind(("127.0.0.1", 0))?;
-    Ok(l.local_addr()?.port())
-}
-
-fn extract_localhost_url(line: &str) -> Option<String> {
-    let re = regex::Regex::new(r"https?://(?:127\.0\.0\.1|localhost|\[::1\]):\d{2,5}").ok()?;
-    re.find(line).map(|m| {
-        m.as_str()
-            .replace("localhost", "127.0.0.1")
-            .replace("[::1]", "127.0.0.1")
-    })
-}
-
 async fn api_preview_start(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(body): Json<PreviewStartBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
-    let ws = dunce_canonicalize(Path::new(&body.workspace_root)).map_err(|e| err_resp(e.into()))?;
-    if !ws.is_dir() {
-        return Err(err_resp(anyhow::anyhow!("workspace_root is not a directory")));
-    }
-    let ws_str = ws.to_string_lossy().to_string();
-
-    // Stop any prior preview session for the same workspace before launching
-    {
-        let mut mgr = state.preview.lock().await;
-        let stale_ids: Vec<String> = mgr
-            .sessions
-            .iter()
-            .filter(|(_, s)| s.info.workspace_root == ws_str)
-            .map(|(k, _)| k.clone())
-            .collect();
-        for sid in stale_ids {
-            mgr.sessions.remove(&sid);
-        }
-    }
-
-    let port = allocate_preview_port(body.port).map_err(err_resp)?;
-    let preview_id = format!("prev_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-    let started_at = Utc::now().to_rfc3339();
-    let logs = Arc::new(StdMutex::new(Vec::<String>::new()));
-    let detected_url = Arc::new(StdMutex::new(None::<String>));
-
-    let tasks = detect_workspace_tasks(&ws);
-    let chosen_cmd: Option<String> = match body.command.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some("static") | Some("internal_static") => None,
-        Some(explicit) => Some(explicit.to_string()),
-        None => tasks
-            .iter()
-            .find(|t| t.kind == "preview" && t.executable != "internal_static")
-            .map(|t| format!("{} {}", t.executable, t.args.join(" "))),
-    };
-
-    let mut default_url = format!("http://127.0.0.1:{port}");
-    if let Some(cmd_str) = chosen_cmd {
-        let mut cmd = if cfg!(windows) {
-            let mut c = tokio::process::Command::new("cmd");
-            c.args(["/C", &cmd_str]);
-            c
-        } else {
-            let mut c = tokio::process::Command::new("sh");
-            c.args(["-lc", &cmd_str]);
-            c
-        };
-        let mut extra_env = BTreeMap::new();
-        extra_env.insert("PORT".to_string(), port.to_string());
-        extra_env.insert("HOST".to_string(), "127.0.0.1".to_string());
-        extra_env.insert("BROWSER".to_string(), "none".to_string());
-        let scrubbed_env = scrub_child_env(&extra_env);
-        cmd.current_dir(&ws)
-            .env_clear()
-            .envs(&scrubbed_env)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        #[cfg(windows)]
-        {
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        let mut child = cmd.spawn().map_err(|e| err_resp(e.into()))?;
-        let child_pid = child.id();
-        #[cfg(windows)]
-        let job_guard = child.id().and_then(crate::tools::attach_to_kill_on_close_job);
-
-        if let Some(stdout) = child.stdout.take() {
-            let logs_c = logs.clone();
-            let url_c = detected_url.clone();
-            tokio::spawn(async move {
-                use tokio::io::{AsyncBufReadExt, BufReader};
-                let mut lines = BufReader::new(stdout).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    if let Some(found) = extract_localhost_url(&line) {
-                        *url_c.lock().unwrap() = Some(found);
-                    }
-                    let mut guard = logs_c.lock().unwrap();
-                    guard.push(line);
-                    if guard.len() > 120 {
-                        let excess = guard.len() - 120;
-                        guard.drain(0..excess);
-                    }
-                }
-            });
-        }
-        if let Some(stderr) = child.stderr.take() {
-            let logs_c = logs.clone();
-            let url_c = detected_url.clone();
-            let runs_err = state.runs.clone();
-            let ws_err = ws_str.clone();
-            let cmd_err = cmd_str.clone();
-            tokio::spawn(async move {
-                use tokio::io::{AsyncBufReadExt, BufReader};
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    if let Some(found) = extract_localhost_url(&line) {
-                        *url_c.lock().unwrap() = Some(found);
-                    }
-                    runs_err.record_workspace_error(Some(&ws_err), "preview", &cmd_err, &line);
-                    let mut guard = logs_c.lock().unwrap();
-                    guard.push(format!("[err] {line}"));
-                    if guard.len() > 120 {
-                        let excess = guard.len() - 120;
-                        guard.drain(0..excess);
-                    }
-                }
-            });
-        }
-
-        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
-        if let Ok(Some(status)) = child.try_wait() {
-            let recent = logs.lock().unwrap().join("\n");
-            return Err(err_resp(anyhow::anyhow!(
-                "Preview command `{cmd_str}` exited early ({status}): {recent}"
-            )));
-        }
-        if let Some(found) = detected_url.lock().unwrap().clone() {
-            default_url = found;
-        }
-        let info = PreviewSessionInfo {
-            id: preview_id.clone(),
-            workspace_root: ws_str,
-            command: cmd_str,
-            url: default_url,
-            port,
-            pid: child_pid,
-            status: "running".into(),
-            logs: logs.lock().unwrap().clone(),
-            started_at,
-        };
-        state.preview.lock().await.sessions.insert(
-            preview_id,
-            ActivePreviewProcess {
-                info: info.clone(),
-                logs,
-                detected_url,
-                child: Some(child),
-                static_shutdown: None,
-                #[cfg(windows)]
-                _job: job_guard,
-            },
-        );
-        return Ok(Json(json!({
-            "ok": true,
-            "active": true,
-            "id": info.id,
-            "url": info.url,
-            "port": info.port,
-            "command": info.command,
-            "logs": info.logs,
-            "preview": info,
-        })));
-    }
-
-    // Built-in pure-Rust static preview server (works with zero Node/npm dependencies)
-    let static_root = tasks
-        .iter()
-        .find(|t| t.kind == "preview" && t.executable == "internal_static")
-        .and_then(|t| t.args.first())
-        .map(|rel| ws.join(rel))
-        .filter(|p| p.is_dir())
-        .unwrap_or_else(|| ws.clone());
-
-    let root_for_root = static_root.clone();
-    let root_for_path = static_root.clone();
-    let static_app = Router::new()
-        .route(
-            "/",
-            get(move || {
-                let r = root_for_root.clone();
-                async move { handle_static_preview_req(r, String::new()).await }
-            }),
-        )
-        .route(
-            "/*path",
-            get(move |AxPath(p): AxPath<String>| {
-                let r = root_for_path.clone();
-                async move { handle_static_preview_req(r, p).await }
-            }),
-        );
-
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
-        .await
-        .map_err(|e| err_resp(e.into()))?;
-    let bound_port = listener.local_addr().map_err(|e| err_resp(e.into()))?.port();
-    let (tx, rx) = oneshot::channel::<()>();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, static_app)
-            .with_graceful_shutdown(async move {
-                let _ = rx.await;
-            })
-            .await;
-    });
-
-    let url = format!("http://127.0.0.1:{bound_port}");
-    *logs.lock().unwrap() = vec![format!(
-        "Static preview serving {} on {url}",
-        static_root.to_string_lossy()
-    )];
-    let info = PreviewSessionInfo {
-        id: preview_id.clone(),
-        workspace_root: ws_str,
-        command: format!("static ({})", static_root.to_string_lossy()),
-        url,
-        port: bound_port,
-        pid: None,
-        status: "running".into(),
-        logs: logs.lock().unwrap().clone(),
-        started_at,
-    };
-    state.preview.lock().await.sessions.insert(
-        preview_id,
-        ActivePreviewProcess {
-            info: info.clone(),
-            logs,
-            detected_url,
-            child: None,
-            static_shutdown: Some(tx),
-            #[cfg(windows)]
-            _job: None,
-        },
-    );
-    Ok(Json(json!({
-        "ok": true,
-        "active": true,
-        "id": info.id,
-        "url": info.url,
-        "port": info.port,
-        "command": info.command,
-        "logs": info.logs,
-        "preview": info,
-    })))
+    let runs_err = state.runs.clone();
+    let error_cb: crate::devtools::PreviewErrorCallback =
+        Arc::new(move |ws: &str, cmd: &str, line: &str| {
+            runs_err.record_workspace_error(Some(ws), "preview", cmd, line);
+        });
+    let res = crate::devtools::start_preview_session(
+        &state.preview,
+        &body.workspace_root,
+        body.command.as_deref(),
+        body.port,
+        Some(error_cb),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(res))
 }
 
 async fn api_preview_stop(
@@ -4544,43 +4603,9 @@ async fn api_preview_stop(
     body: Option<Json<PreviewStopBody>>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
-    let mut mgr = state.preview.lock().await;
     let id_opt = body.and_then(|Json(b)| b.id);
-    let stopped: Vec<String> = if let Some(id) = id_opt {
-        if mgr.sessions.remove(&id).is_some() {
-            vec![id]
-        } else {
-            vec![]
-        }
-    } else {
-        let ids: Vec<String> = mgr.sessions.keys().cloned().collect();
-        mgr.sessions.clear();
-        ids
-    };
-    let remaining = mgr.sessions.values().next().map(|s| s.info.clone());
-    if let Some(rem) = remaining {
-        Ok(Json(json!({
-            "ok": true,
-            "stopped": stopped,
-            "active": rem.status == "running",
-            "id": rem.id,
-            "url": rem.url,
-            "port": rem.port,
-            "command": rem.command,
-            "logs": rem.logs,
-        })))
-    } else {
-        Ok(Json(json!({
-            "ok": true,
-            "stopped": stopped,
-            "active": false,
-            "id": null,
-            "url": null,
-            "port": null,
-            "command": null,
-            "logs": [],
-        })))
-    }
+    let res = crate::devtools::stop_preview_session(&state.preview, id_opt.as_deref()).await;
+    Ok(Json(res))
 }
 
 async fn api_preview_status(
@@ -4588,46 +4613,8 @@ async fn api_preview_status(
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
-    let mut mgr = state.preview.lock().await;
-    let mut list = Vec::new();
-    for s in mgr.sessions.values_mut() {
-        if let Some(child) = s.child.as_mut() {
-            if let Ok(Some(exit)) = child.try_wait() {
-                s.info.status = format!("stopped ({exit})");
-            }
-        }
-        if let Some(found) = s.detected_url.lock().unwrap().clone() {
-            s.info.url = found;
-        }
-        s.info.logs = s.logs.lock().unwrap().clone();
-        list.push(s.info.clone());
-    }
-    let primary = list
-        .iter()
-        .find(|i| i.status == "running")
-        .or_else(|| list.first())
-        .cloned();
-    if let Some(p) = primary {
-        Ok(Json(json!({
-            "active": p.status == "running",
-            "id": p.id,
-            "url": p.url,
-            "port": p.port,
-            "command": p.command,
-            "logs": p.logs,
-            "sessions": list,
-        })))
-    } else {
-        Ok(Json(json!({
-            "active": false,
-            "id": null,
-            "url": null,
-            "port": null,
-            "command": null,
-            "logs": [],
-            "sessions": list,
-        })))
-    }
+    let res = crate::devtools::preview_status_json(&state.preview).await;
+    Ok(Json(res))
 }
 
 #[derive(Deserialize)]
@@ -5153,7 +5140,16 @@ async fn api_computer_windows(
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
-    let windows = get_visible_windows();
+    let mut windows = get_visible_windows();
+    if state.runs.desktop.get_state().desktop_name == "GeminiBotsDesktop" {
+        let mut seen: std::collections::HashSet<isize> =
+            windows.iter().map(|w| w.hwnd).collect();
+        for w in crate::computer_use::get_visible_windows_for_desktop(true) {
+            if seen.insert(w.hwnd) {
+                windows.push(w);
+            }
+        }
+    }
     Ok(Json(json!({ "windows": windows })))
 }
 
@@ -5178,6 +5174,8 @@ struct CaptureBody {
     title: Option<String>,
     analyze: Option<bool>,
     prompt: Option<String>,
+    #[serde(default)]
+    region: Option<CaptureRegion>,
 }
 
 fn parse_opt_hwnd_val(val: &Option<Value>) -> Option<isize> {
@@ -5199,20 +5197,24 @@ async fn api_computer_capture(
         title: None,
         analyze: None,
         prompt: None,
+        region: None,
     });
-    let target_hwnd = if let Some(h) = parse_opt_hwnd_val(&body.hwnd) {
-        Some(h)
-    } else if let Some(ref title_q) = body.title {
-        let lower = title_q.trim().to_ascii_lowercase();
-        get_visible_windows()
-            .into_iter()
-            .find(|w| w.title.to_ascii_lowercase().contains(&lower))
-            .map(|w| w.hwnd)
+    let capture = if let Some(reg) = body.region {
+        capture_desktop_region(reg).map_err(err_resp)?
     } else {
-        None
+        let target_hwnd = if let Some(h) = parse_opt_hwnd_val(&body.hwnd) {
+            Some(h)
+        } else if let Some(ref title_q) = body.title {
+            let lower = title_q.trim().to_ascii_lowercase();
+            get_visible_windows()
+                .into_iter()
+                .find(|w| w.title.to_ascii_lowercase().contains(&lower))
+                .map(|w| w.hwnd)
+        } else {
+            None
+        };
+        capture_desktop_screen(target_hwnd, None).map_err(err_resp)?
     };
-
-    let capture = capture_desktop_screen(target_hwnd, None).map_err(err_resp)?;
     let analysis = if body.analyze.unwrap_or(false) {
         let prompt = body
             .prompt
@@ -5338,6 +5340,8 @@ pub async fn run_due_schedules_once(state: &AppState) -> usize {
             browser_profile_id: None,
             auto_verify: None,
             queue_if_busy: None,
+            isolate_worktree: false,
+            worktree_path: None,
         };
         match state.runs.run_prompt(req).await {
             Ok(val) => {
@@ -5454,6 +5458,17 @@ async fn api_put_workspace_rules(
 #[derive(Deserialize)]
 struct WorkspaceOptionalQuery {
     workspace_root: Option<String>,
+}
+
+async fn api_get_workspace_prompts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<WorkspaceOptionalQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let prompts = crate::prompts::load_workspace_prompts(q.workspace_root.as_deref())
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "prompts": prompts })))
 }
 
 async fn api_get_workspace_errors(
@@ -5891,6 +5906,58 @@ async fn api_get_conversation_diffs(
     Ok(Json(json!({ "diffs": diffs })))
 }
 
+async fn api_get_workspace_diffs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<WorkspaceOptionalQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let ws_raw = q
+        .workspace_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| err_resp(anyhow::anyhow!("workspace_root query parameter is required")))?;
+    let norm_path = |raw: &str| -> String {
+        dunce_canonicalize(Path::new(raw))
+            .unwrap_or_else(|_| PathBuf::from(raw))
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase()
+    };
+    let target_norm = norm_path(ws_raw);
+    let all_runs: Vec<(String, String)> = {
+        let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+        let mut stmt = conn
+            .prepare("SELECT id, COALESCE(workspace_root, '') FROM runs ORDER BY started_at ASC, rowid ASC")
+            .map_err(|e| err_resp(e.into()))?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| err_resp(e.into()))?
+            .filter_map(|x| x.ok())
+            .collect();
+        rows
+    };
+    let mut run_ids = Vec::new();
+    for (id, ws) in all_runs {
+        if ws.trim().is_empty() {
+            continue;
+        }
+        let direct_match = norm_path(&ws) == target_norm;
+        let worktree_match = !direct_match
+            && crate::worktree::resolve_main_repo_for_worktree_path(&state.db, Path::new(&ws))
+                .map(|mr| norm_path(&mr.to_string_lossy()) == target_norm)
+                .unwrap_or(false);
+        if direct_match || worktree_match {
+            run_ids.push(id);
+        }
+    }
+    let diffs = collect_run_file_diffs_internal(&state.db, &run_ids).map_err(err_resp)?;
+    let latest_run_id = run_ids.last().cloned();
+    Ok(Json(json!({ "diffs": diffs, "latest_run_id": latest_run_id })))
+}
+
 #[derive(Deserialize, Default)]
 struct UndoRunBody {
     path: Option<String>,
@@ -5945,7 +6012,10 @@ async fn api_undo_run_changes(
                             let _ = std::fs::create_dir_all(parent);
                         }
                         std::fs::write(&abs, before.as_bytes())
-                            .map(|_| sha256_bytes(before.as_bytes()))
+                            .map(|_| {
+                                crate::checkpoints::record_runtime_write(ws_p, &abs);
+                                sha256_bytes(before.as_bytes())
+                            })
                             .map_err(|e| anyhow::anyhow!(e))
                     }
                 }
@@ -6388,11 +6458,13 @@ struct GitHubDevicePollBody {
 
 #[derive(Deserialize)]
 struct TokenConnectBody {
+    #[serde(default)]
     token: String,
     team_id: Option<String>,
     account_id: Option<String>,
     webhook_url: Option<String>,
     channel_id: Option<String>,
+    #[serde(alias = "api_base_url")]
     api_base: Option<String>,
 }
 
@@ -6588,7 +6660,20 @@ async fn api_list_connectors(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
     let connectors = crate::connectors::list_connectors(&state.db).map_err(err_resp)?;
-    Ok(Json(json!({ "connectors": connectors })))
+    let enriched: Vec<Value> = connectors
+        .into_iter()
+        .map(|c| {
+            let linked_mcp_preset = linked_mcp_preset_for_connector(&c.provider);
+            let suggested_secret_id = suggested_secret_id_for_provider(&c.provider);
+            let mut val = serde_json::to_value(&c).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("linked_mcp_preset".into(), json!(linked_mcp_preset));
+                obj.insert("suggested_secret_id".into(), json!(suggested_secret_id));
+            }
+            val
+        })
+        .collect();
+    Ok(Json(json!({ "connectors": enriched })))
 }
 
 async fn api_list_connector_bindings(
@@ -7270,7 +7355,9 @@ async fn api_browser_inspect(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
     let snap = state.runs.browser_cdp.inspect_snapshot().await;
-    Ok(Json(json!({ "inspect": snap })))
+    let mut obj = snap.as_object().cloned().unwrap_or_default();
+    obj.insert("inspect".to_string(), snap);
+    Ok(Json(Value::Object(obj)))
 }
 
 async fn api_browser_inspect_clear(
@@ -7831,7 +7918,7 @@ async fn api_db_query(
             let msg = err.to_string();
             if msg.contains("CONFIRMATION_REQUIRED") || msg.contains("confirmed: true") || msg.contains("confirmed=true") || msg.contains("requires confirmation") {
                 Err((
-                    StatusCode::FORBIDDEN,
+                    StatusCode::BAD_REQUEST,
                     Json(json!({ "error": msg, "requires_confirmation": true })),
                 ))
             } else {
@@ -7949,9 +8036,812 @@ async fn api_vault_install_hook(
     Ok(Json(json!({ "ok": true, "installed": install, "hook_path": hook_path })))
 }
 
+fn status_err(code: u16, msg: String) -> (StatusCode, Json<Value>) {
+    let status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (status, Json(json!({ "error": msg })))
+}
+
+fn app_data_dir(state: &AppState) -> PathBuf {
+    state
+        .db
+        .path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| state.runtime_dir.clone())
+}
+
+// ---------- F10: AI Merge-Conflict Resolver ----------
+
+fn dir_is_git_worktree(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    if dir.join(".git").exists() {
+        return true;
+    }
+    let mut cmd = std::process::Command::new("git");
+    cmd.current_dir(dir).args(["rev-parse", "--is-inside-work-tree"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.output()
+        .ok()
+        .is_some_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
+}
+
+async fn api_list_git_conflicts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<WorkspaceOptionalQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let ws_raw = q
+        .workspace_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| err_resp(anyhow::anyhow!("workspace_root query parameter is required")))?;
+    let ws_path = Path::new(ws_raw);
+    let main_repo_opt =
+        crate::worktree::resolve_main_repo_for_worktree_path(&state.db, ws_path);
+    let mut conflicts = scan_git_conflicts(ws_path).map_err(err_resp)?;
+    if conflicts.is_empty() {
+        if let Some(ref main_repo) = main_repo_opt {
+            if let Ok(main_conflicts) = scan_git_conflicts(main_repo) {
+                if !main_conflicts.is_empty() {
+                    conflicts = main_conflicts;
+                }
+            }
+        }
+    }
+    if conflicts.is_empty()
+        && !dir_is_git_worktree(ws_path)
+        && !main_repo_opt.as_deref().is_some_and(dir_is_git_worktree)
+    {
+        return Err(err_resp(anyhow::anyhow!(
+            "Workspace is not a git repository: {ws_raw}"
+        )));
+    }
+    Ok(Json(json!({ "ok": true, "conflicts": conflicts })))
+}
+
+#[derive(Deserialize)]
+struct ResolveGitConflictBody {
+    workspace_root: String,
+    path: String,
+    hunk_index: Option<usize>,
+    strategy: String,
+    instruction: Option<String>,
+    apply: Option<bool>,
+}
+
+async fn api_resolve_git_conflict(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<ResolveGitConflictBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let apply = b.apply.unwrap_or(true);
+    let res = match resolve_git_conflict_async(
+        Some(&state.db),
+        Path::new(&b.workspace_root),
+        &b.path,
+        b.hunk_index,
+        &b.strategy,
+        b.instruction.as_deref(),
+        apply,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(first_err) => {
+            if let Some(main_repo) = crate::worktree::resolve_main_repo_for_worktree_path(
+                &state.db,
+                Path::new(&b.workspace_root),
+            ) {
+                resolve_git_conflict_async(
+                    Some(&state.db),
+                    &main_repo,
+                    &b.path,
+                    b.hunk_index,
+                    &b.strategy,
+                    b.instruction.as_deref(),
+                    apply,
+                )
+                .await
+                .map_err(|(c, m)| status_err(c, m))?
+            } else {
+                return Err(status_err(first_err.0, first_err.1));
+            }
+        }
+    };
+    Ok(Json(res))
+}
+
+// ---------- F14: /compare A/B Model Arena ----------
+
+async fn api_runs_compare(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<CompareRunsInput>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let res = state
+        .runs
+        .compare_models(body)
+        .await
+        .map_err(|(c, m)| status_err(c, m))?;
+    Ok(Json(res))
+}
+
+#[derive(Deserialize)]
+struct ApplyArenaWinnerBody {
+    winner: String,
+    #[serde(default)]
+    conversation_id: Option<String>,
+}
+
+async fn api_runs_compare_apply_winner(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+    Json(b): Json<ApplyArenaWinnerBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let res = state
+        .runs
+        .apply_arena_winner(&id, &b.winner, b.conversation_id.as_deref())
+        .map_err(|(c, m)| status_err(c, m))?;
+    Ok(Json(res))
+}
+
+// ---------- F15: Save Workflow as Skill ----------
+
+#[derive(Deserialize)]
+struct SaveWorkflowSkillBody {
+    #[serde(default)]
+    conversation_id: Option<String>,
+    #[serde(default)]
+    run_id: Option<String>,
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    workspace_root: Option<String>,
+    #[serde(default)]
+    instructions: Option<String>,
+    #[serde(default)]
+    create_schedule: Option<bool>,
+    #[serde(default)]
+    cron_expr: Option<String>,
+    #[serde(default)]
+    timezone: Option<String>,
+}
+
+fn slugify_skill_name(raw: &str) -> String {
+    let mapped: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    mapped
+        .split('-')
+        .filter(|seg| !seg.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+async fn api_save_workflow_skill(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<SaveWorkflowSkillBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let raw_name = b.name.trim();
+    if raw_name.contains("..")
+        || raw_name.contains('/')
+        || raw_name.contains('\\')
+        || raw_name.contains('\0')
+    {
+        return Err(status_err(
+            400,
+            "Invalid skill name: path traversal or path separators are not allowed".to_string(),
+        ));
+    }
+    let slug = slugify_skill_name(raw_name);
+    if slug.is_empty() {
+        return Err(err_resp(anyhow::anyhow!(
+            "Skill name cannot be empty and must include alphanumeric characters"
+        )));
+    }
+    let scope = b
+        .scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("workspace")
+        .to_ascii_lowercase();
+    if scope != "workspace" && scope != "global" {
+        return Err(err_resp(anyhow::anyhow!(
+            "Invalid scope '{scope}': expected 'workspace' or 'global'"
+        )));
+    }
+
+    let ws_canon: Option<PathBuf> = if scope == "workspace" {
+        let raw_ws = b
+            .workspace_root
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                err_resp(anyhow::anyhow!(
+                    "workspace_root is required when scope is 'workspace'"
+                ))
+            })?;
+        let canon = dunce_canonicalize(Path::new(raw_ws))
+            .map_err(|_| err_resp(anyhow::anyhow!("Workspace root not found: {raw_ws}")))?;
+        if !canon.is_dir() {
+            return Err(err_resp(anyhow::anyhow!(
+                "workspace_root must be a directory: {raw_ws}"
+            )));
+        }
+        Some(canon)
+    } else {
+        b.workspace_root
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|raw| dunce_canonicalize(Path::new(raw)).ok())
+    };
+
+    let derived_instructions = {
+        let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+        let conv_id_clean = b
+            .conversation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(cid) = conv_id_clean {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT 1 FROM conversations WHERE id = ?1",
+                    params![cid],
+                    |_| Ok(true),
+                )
+                .unwrap_or(false);
+            if !exists {
+                return Err(status_err(404, format!("Conversation '{cid}' not found")));
+            }
+        }
+        let target_run_id: Option<String> = b
+            .run_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| {
+                conv_id_clean.and_then(|cid| {
+                    conn.query_row(
+                        "SELECT id FROM runs WHERE conversation_id = ?1 ORDER BY started_at DESC LIMIT 1",
+                        params![cid],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .ok()
+                })
+            });
+        let mut tool_names: Vec<String> = Vec::new();
+        let mut tools_used: Vec<String> = Vec::new();
+        if let Some(ref rid) = target_run_id {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT tool_name, args_json FROM tool_calls WHERE run_id = ?1 ORDER BY created_at ASC LIMIT 25",
+            ) {
+                if let Ok(rows) = stmt.query_map(params![rid], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                }) {
+                    for item in rows.flatten() {
+                        tool_names.push(item.0.clone());
+                        tools_used.push(format!(
+                            "- Call `{}` with `{}`",
+                            item.0,
+                            item.1.chars().take(160).collect::<String>()
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(explicit) = b
+            .instructions
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let missing_tools = !tools_used.is_empty()
+                && tool_names.iter().any(|t| !explicit.contains(t.as_str()));
+            if missing_tools {
+                format!("{explicit}\n\n## Workflow Steps\n{}", tools_used.join("\n"))
+            } else {
+                explicit.to_string()
+            }
+        } else {
+            let mut lines = Vec::new();
+            if !tools_used.is_empty() {
+                lines.push("## Workflow Steps".to_string());
+                lines.extend(tools_used);
+            }
+            if let Some(cid) = conv_id_clean {
+                if let Ok(mut stmt) = conn.prepare(
+                    "SELECT role, content FROM messages WHERE conversation_id = ?1 ORDER BY created_at ASC LIMIT 12",
+                ) {
+                    let trace: Vec<String> = stmt
+                        .query_map(params![cid], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        })
+                        .ok()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|x| x.ok())
+                        .filter(|(_, c)| !c.trim().is_empty())
+                        .map(|(role, content)| {
+                            format!(
+                                "- **{}**: {}",
+                                role,
+                                content.trim().chars().take(240).collect::<String>().replace('\n', " ")
+                            )
+                        })
+                        .collect();
+                    if !trace.is_empty() {
+                        lines.push("## Source Context".to_string());
+                        lines.extend(trace);
+                    }
+                }
+            }
+            if lines.is_empty() {
+                format!(
+                    "## Workflow\n\nExecute `{}` carefully inside the active workspace and verify all outputs before finishing.",
+                    b.name.trim()
+                )
+            } else {
+                lines.join("\n")
+            }
+        }
+    };
+
+    let desc = b
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace('\n', " "))
+        .unwrap_or_else(|| format!("Saved workflow skill for {}", b.name.trim()));
+
+    let target_dir = if scope == "workspace" {
+        ws_canon
+            .as_ref()
+            .unwrap()
+            .join(".geminibots")
+            .join("skills")
+            .join(&slug)
+    } else {
+        state.global_skills_dir.join(&slug)
+    };
+    std::fs::create_dir_all(&target_dir).map_err(|e| err_resp(e.into()))?;
+    let skill_md = target_dir.join("SKILL.md");
+    let yaml_content = format!(
+        "---\nname: {slug}\ndescription: {desc}\nsource_scope: {scope}\nmetadata:\n  version: \"1.0.0\"\n---\n\n{}\n",
+        derived_instructions.trim()
+    );
+    std::fs::write(&skill_md, &yaml_content).map_err(|e| err_resp(e.into()))?;
+    if let Some(ref ws) = ws_canon {
+        if scope == "workspace" {
+            crate::checkpoints::record_runtime_write(ws, &skill_md);
+        }
+    }
+
+    let wants_schedule = b.create_schedule.unwrap_or(false)
+        || b.cron_expr.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let schedule_created = if wants_schedule {
+        let cron_raw = b
+            .cron_expr
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                err_resp(anyhow::anyhow!(
+                    "cron_expr is required when create_schedule is true"
+                ))
+            })?;
+        let tz = b
+            .timezone
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("UTC");
+        let ws_str = ws_canon.as_ref().map(|p| p.to_string_lossy().to_string());
+        let sched = create_local_schedule(
+            &state.db,
+            &format!("Workflow: {slug}"),
+            ws_str.as_deref(),
+            "bot_koordinator",
+            &format!("Run saved workflow skill `{slug}`: {desc}"),
+            Some(cron_raw),
+            None,
+            tz,
+            "skip",
+        )
+        .map_err(err_resp)?;
+        Some(sched)
+    } else {
+        None
+    };
+
+    let skill_path_str = skill_md.to_string_lossy().to_string();
+    Ok(Json(json!({
+        "ok": true,
+        "name": slug,
+        "slug": slug,
+        "description": desc,
+        "scope": scope,
+        "path": skill_path_str,
+        "skill_path": skill_path_str,
+        "skill": {
+            "id": format!("{scope}:{slug}"),
+            "name": slug,
+            "description": desc,
+            "source_scope": scope,
+            "source_path": skill_path_str,
+        },
+        "schedule": schedule_created,
+    })))
+}
+
+// ---------- F16: Token, Speed & Error Analytics Dashboard ----------
+
+#[derive(Deserialize, Default)]
+struct AnalyticsQuery {
+    days: Option<i64>,
+    workspace_root: Option<String>,
+}
+
+async fn api_get_analytics(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<AnalyticsQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let days = q.days.unwrap_or(30);
+    if days <= 0 {
+        return Err(err_resp(anyhow::anyhow!("days must be a positive integer")));
+    }
+    let report = crate::analytics::query_analytics(
+        &state.db,
+        days,
+        q.workspace_root.as_deref(),
+    )
+    .map_err(err_resp)?;
+    let mut val = serde_json::to_value(&report).map_err(|e| err_resp(e.into()))?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("ok".into(), json!(true));
+    }
+    Ok(Json(val))
+}
+
+// ---------- F17: Git Worktree Parallel Chat Isolation ----------
+
+async fn api_list_worktrees(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<WorkspaceOptionalQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let ws_opt = q
+        .workspace_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Path::new);
+    let list = crate::worktree::list_worktrees(&state.db, ws_opt).map_err(|e| match e {
+        crate::worktree::WorktreeError::BadRequest(m) => status_err(400, m),
+        crate::worktree::WorktreeError::NotFound(m) => status_err(404, m),
+        crate::worktree::WorktreeError::Conflict(m) => status_err(409, m),
+        crate::worktree::WorktreeError::Internal(m) => status_err(500, m),
+    })?;
+    Ok(Json(json!({ "ok": true, "worktrees": list })))
+}
+
+#[derive(Deserialize)]
+struct MergeWorktreeBody {
+    #[serde(default)]
+    worktree_id: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    workspace_root: Option<String>,
+    #[serde(default)]
+    commit_message: Option<String>,
+}
+
+async fn api_merge_worktree(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<MergeWorktreeBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let wt_id = b
+        .worktree_id
+        .as_deref()
+        .or(b.id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| err_resp(anyhow::anyhow!("worktree_id is required")))?;
+    let ws_from_db: Option<String> = b
+        .workspace_root
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            state.db.conn.lock().ok().and_then(|conn| {
+                conn.query_row(
+                    "SELECT workspace_root FROM workspace_worktrees WHERE id = ?1",
+                    rusqlite::params![wt_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+            })
+        });
+    let res = crate::worktree::merge_worktree(&state.db, wt_id, b.commit_message.as_deref())
+        .map_err(|e| match e {
+            crate::worktree::WorktreeError::BadRequest(m) => status_err(400, m),
+            crate::worktree::WorktreeError::NotFound(m) => status_err(404, m),
+            crate::worktree::WorktreeError::Conflict(m) => {
+                let conflicts = ws_from_db
+                    .as_deref()
+                    .and_then(|ws| scan_git_conflicts(Path::new(ws)).ok())
+                    .unwrap_or_default();
+                let conflict_files: Vec<String> =
+                    conflicts.iter().map(|c| c.path.clone()).collect();
+                (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "ok": false,
+                        "has_conflicts": true,
+                        "worktree_id": wt_id,
+                        "error": m,
+                        "message": m,
+                        "conflicts": conflicts,
+                        "conflict_files": conflict_files,
+                    })),
+                )
+            }
+            crate::worktree::WorktreeError::Internal(m) => status_err(500, m),
+        })?;
+    Ok(Json(res))
+}
+
+async fn api_delete_worktree(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let res = crate::worktree::delete_worktree(&state.db, &id).map_err(|e| match e {
+        crate::worktree::WorktreeError::BadRequest(m) => status_err(400, m),
+        crate::worktree::WorktreeError::NotFound(m) => status_err(404, m),
+        crate::worktree::WorktreeError::Conflict(m) => status_err(409, m),
+        crate::worktree::WorktreeError::Internal(m) => status_err(500, m),
+    })?;
+    Ok(Json(res))
+}
+
+// ---------- F18: MCP Preset One-Click Install ----------
+
+#[derive(Deserialize, Default)]
+struct InstallMcpPresetBody {
+    #[serde(default)]
+    secret_id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    command_or_url: Option<String>,
+}
+
+async fn api_install_mcp_preset(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+    body: Option<Json<InstallMcpPresetBody>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let b = body.map(|Json(v)| v).unwrap_or_default();
+    let (rec, snap) = install_mcp_preset(
+        &state.db,
+        &state.runs.mcp,
+        &id,
+        b.secret_id.as_deref(),
+        b.name.as_deref(),
+        b.command_or_url.as_deref(),
+    )
+    .await
+    .map_err(|(c, m)| status_err(c, m))?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "id": rec.id,
+        "secret_id": rec.secret_id,
+        "connected": snap.connected,
+        "tools_count": snap.tools_count,
+        "last_status": snap.status,
+        "last_error": snap.last_error,
+        "server": {
+            "id": rec.id,
+            "name": rec.name,
+            "transport": rec.transport,
+            "command_or_url": rec.command_or_url,
+            "args": rec.args,
+            "enabled": rec.enabled,
+            "secret_id": rec.secret_id,
+            "connected": snap.connected,
+            "tools_count": snap.tools_count,
+            "last_status": snap.status,
+            "last_error": snap.last_error,
+        }
+    })))
+}
+
+// ---------- F21: Named Snapshot Checkpoints & External Edit Watcher ----------
+
+fn map_checkpoint_err(e: crate::checkpoints::CheckpointError) -> (StatusCode, Json<Value>) {
+    match e {
+        crate::checkpoints::CheckpointError::BadRequest(m) => status_err(400, m),
+        crate::checkpoints::CheckpointError::NotFound(m) => status_err(404, m),
+        crate::checkpoints::CheckpointError::Internal(m) => status_err(500, m),
+    }
+}
+
+async fn api_list_checkpoints(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<WorkspaceOptionalQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let ws_opt = q
+        .workspace_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Path::new);
+    let list = crate::checkpoints::list_checkpoints(&state.db, ws_opt).map_err(map_checkpoint_err)?;
+    Ok(Json(json!({ "ok": true, "checkpoints": list })))
+}
+
+#[derive(Deserialize)]
+struct CreateCheckpointBody {
+    workspace_root: String,
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+async fn api_create_checkpoint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<CreateCheckpointBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let data_dir = app_data_dir(&state);
+    let cp = crate::checkpoints::create_checkpoint(
+        &state.db,
+        &data_dir,
+        Path::new(&b.workspace_root),
+        &b.name,
+        b.description.as_deref(),
+    )
+    .map_err(map_checkpoint_err)?;
+    Ok(Json(json!({ "ok": true, "checkpoint": cp })))
+}
+
+async fn api_diff_checkpoint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+    Query(q): Query<WorkspaceOptionalQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let ws_override = q
+        .workspace_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Path::new);
+    let report =
+        crate::checkpoints::diff_checkpoint(&state.db, &id, ws_override).map_err(map_checkpoint_err)?;
+    let mut val = serde_json::to_value(&report).map_err(|e| err_resp(e.into()))?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("ok".into(), json!(true));
+        obj.insert("diff".into(), serde_json::to_value(&report).unwrap_or(json!({})));
+    }
+    Ok(Json(val))
+}
+
+#[derive(Deserialize, Default)]
+struct RestoreCheckpointBody {
+    #[serde(default)]
+    workspace_root: Option<String>,
+}
+
+async fn api_restore_checkpoint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+    body: Option<Json<RestoreCheckpointBody>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let b = body.map(|Json(v)| v).unwrap_or_default();
+    let ws_override = b
+        .workspace_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Path::new);
+    let res = crate::checkpoints::restore_checkpoint(&state.db, &id, ws_override)
+        .map_err(map_checkpoint_err)?;
+    Ok(Json(res))
+}
+
+async fn api_delete_checkpoint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    crate::checkpoints::delete_checkpoint(&state.db, &id).map_err(map_checkpoint_err)?;
+    Ok(Json(json!({ "ok": true, "deleted": true, "id": id })))
+}
+
+async fn api_list_external_edits(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<WorkspaceOptionalQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let ws_raw = q
+        .workspace_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| err_resp(anyhow::anyhow!("workspace_root query parameter is required")))?;
+    let edits = crate::checkpoints::scan_external_edits(Path::new(ws_raw)).map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "edits": edits })))
+}
+
+#[derive(Deserialize)]
+struct AckExternalEditsBody {
+    workspace_root: String,
+    #[serde(default)]
+    paths: Option<Vec<String>>,
+}
+
+async fn api_ack_external_edits(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<AckExternalEditsBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let acked = crate::checkpoints::ack_external_edits(
+        Path::new(&b.workspace_root),
+        b.paths.as_deref(),
+    )
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "acknowledged": acked })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use axum::body::Body;
     use axum::http::Request;
     use http_body_util::BodyExt;
@@ -7963,6 +8853,7 @@ mod tests {
         let skills_dir = dir.join("skills");
         std::fs::create_dir_all(&skills_dir).unwrap();
         let runs = Arc::new(RunManager::with_dirs(db.clone(), dir.to_path_buf(), skills_dir.clone()));
+        let preview = runs.preview.clone();
         AppState {
             db,
             runs,
@@ -7971,7 +8862,7 @@ mod tests {
             runtime_dir: dir.to_path_buf(),
             global_skills_dir: skills_dir,
             scope_nonce: Arc::new(std::sync::Mutex::new("test_nonce".into())),
-            preview: Arc::new(tokio::sync::Mutex::new(PreviewManager::default())),
+            preview,
         }
     }
 
@@ -8603,7 +9494,7 @@ Active Connections\n\
             Some(json!({ "workspace_root": ws_str, "url": "app.sqlite", "sql": "DELETE FROM users WHERE id=1", "confirmed": false })),
         )
         .await;
-        assert_eq!(st_dq_wr_block, StatusCode::FORBIDDEN);
+        assert_eq!(st_dq_wr_block, StatusCode::BAD_REQUEST);
         assert_eq!(dq_wr_block["requires_confirmation"], true);
 
         let (st_dq_wr_ok, _) = json_req(
@@ -9273,9 +10164,9 @@ rl.on('line', (line) => {
         std::fs::create_dir_all(&ws_dir).unwrap();
         assert!(std::process::Command::new("git").args(["init", "--bare"]).current_dir(&bare_dir).status().unwrap().success());
         assert!(std::process::Command::new("git").args(["init", "-b", "main"]).current_dir(&ws_dir).status().unwrap().success());
-        std::process::Command::new("git").args(["config", "user.email", "kai@example.com"]).current_dir(&ws_dir).status().unwrap();
-        std::process::Command::new("git").args(["config", "user.name", "Kai"]).current_dir(&ws_dir).status().unwrap();
-        std::process::Command::new("git").args(["remote", "add", "origin", &bare_dir.to_string_lossy()]).current_dir(&ws_dir).status().unwrap();
+        assert!(std::process::Command::new("git").args(["config", "user.email", "kai@example.com"]).current_dir(&ws_dir).status().unwrap().success());
+        assert!(std::process::Command::new("git").args(["config", "user.name", "Kai"]).current_dir(&ws_dir).status().unwrap().success());
+        assert!(std::process::Command::new("git").args(["remote", "add", "origin", &bare_dir.to_string_lossy()]).current_dir(&ws_dir).status().unwrap().success());
         std::fs::write(ws_dir.join("README.md"), "# Studio App\n").unwrap();
 
         let mock_srv = axum::Router::new()
@@ -9337,14 +10228,14 @@ rl.on('line', (line) => {
         assert_eq!(st_svcs, StatusCode::OK);
         assert_eq!(svcs["services"][0]["service"]["id"], "srv_1");
 
-        let (st_cmt, _) = json_req(
+        let (st_cmt, cmt_res) = json_req(
             &app,
             "POST",
             "/api/connectors/github/commit",
             Some(json!({ "workspace_root": ws_dir.to_string_lossy(), "message": "init repo", "stage_all": true })),
         )
         .await;
-        assert_eq!(st_cmt, StatusCode::OK);
+        assert_eq!(st_cmt, StatusCode::OK, "github/commit failed: {cmt_res}");
 
         // Push without confirmed=true must fail 403; with confirmed=true pushes to bare repo
         let (st_push_gate, push_gate) = json_req(
@@ -9369,7 +10260,7 @@ rl.on('line', (line) => {
             })),
         )
         .await;
-        assert_eq!(st_push_ok, StatusCode::OK);
+        assert_eq!(st_push_ok, StatusCode::OK, "github/push failed: {push_ok}");
         assert_eq!(push_ok["ok"], true);
 
         // Diagnostics export must scrub connector tokens if ever embedded
@@ -9385,5 +10276,569 @@ rl.on('line', (line) => {
         tokio::time::timeout(std::time::Duration::from_secs(2), notified)
             .await
             .expect("shutdown_notify must trigger after /api/system/shutdown");
+    }
+
+    #[tokio::test]
+    async fn api_computer_action_supports_actions_batch_and_nested_drag_guard() {
+        let dir = tempdir().unwrap();
+        let state = test_app_state(dir.path());
+        let app = build_router(state);
+
+        let (st_batch, batch_body) = json_req(
+            &app,
+            "POST",
+            "/api/computer/action",
+            Some(json!({ "actions": [{ "action": "list_windows" }] })),
+        )
+        .await;
+        assert_eq!(st_batch, StatusCode::OK, "batch action failed: {batch_body}");
+        assert_eq!(batch_body["ok"], true);
+        assert_eq!(batch_body["completed_steps"], 1);
+        assert_eq!(batch_body["steps"][0]["action"], "list_windows");
+        assert!(batch_body["state"].is_object());
+
+        let (st_blocked, blocked_body) = json_req(
+            &app,
+            "POST",
+            "/api/computer/action",
+            Some(json!({
+                "actions": [
+                    { "action": "open_url", "url": "https://example.com/checkout" },
+                    { "action": "drag", "from": { "selector": "#pay_now" }, "to": { "selector": "#confirm" } }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st_blocked, StatusCode::FORBIDDEN);
+        assert_eq!(blocked_body["requires_confirmation"], true);
+    }
+
+    #[tokio::test]
+    async fn api_computer_action_desktop_only_batch_ignores_stale_non_http_active_url() {
+        let dir = tempdir().unwrap();
+        let state = test_app_state(dir.path());
+        let app = build_router(state.clone());
+
+        for stale_url in ["chrome-error://chromewebdata/", "edge://settings/"] {
+            state.runs.desktop.update_state(|st| {
+                st.active_url = stale_url.into();
+            });
+            let (st_ok, ok_body) = json_req(
+                &app,
+                "POST",
+                "/api/computer/action",
+                Some(json!({
+                    "actions": [
+                        { "action": "list_windows" },
+                        { "action": "snapshot" }
+                    ]
+                })),
+            )
+            .await;
+            assert_eq!(
+                st_ok, StatusCode::OK,
+                "desktop-only batch should succeed with stale active_url '{stale_url}': {ok_body}"
+            );
+            assert_eq!(ok_body["ok"], true);
+            assert_eq!(ok_body["completed_steps"], 2);
+        }
+
+        // Explicit invalid schemes must still be rejected
+        for bad_url in ["file:///C:/Windows/win.ini", "javascript:alert(1)"] {
+            let (st_bad, bad_body) = json_req(
+                &app,
+                "POST",
+                "/api/computer/action",
+                Some(json!({
+                    "actions": [{ "action": "open_url", "url": bad_url }]
+                })),
+            )
+            .await;
+            assert!(
+                st_bad == StatusCode::BAD_REQUEST || st_bad == StatusCode::FORBIDDEN,
+                "invalid scheme '{bad_url}' must be rejected, got {st_bad}: {bad_body}"
+            );
+        }
+
+        // Dangerous nested drag selectors must still be blocked
+        let (st_drag, drag_body) = json_req(
+            &app,
+            "POST",
+            "/api/computer/action",
+            Some(json!({
+                "actions": [
+                    { "action": "open_url", "url": "https://example.com/checkout" },
+                    { "action": "drag", "from": { "selector": "#pay_now" }, "to": { "selector": "#confirm" } }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st_drag, StatusCode::FORBIDDEN);
+        assert_eq!(drag_body["requires_confirmation"], true);
+
+        // Active http/https URL is still checked for non-URL interactive actions
+        state.runs.desktop.update_state(|st| {
+            st.active_url = "https://example.com/account".into();
+        });
+        let (st_click, click_body) = json_req(
+            &app,
+            "POST",
+            "/api/computer/action",
+            Some(json!({ "action": "click", "selector": "#pay_now" })),
+        )
+        .await;
+        assert_eq!(st_click, StatusCode::FORBIDDEN);
+        assert_eq!(st_click, StatusCode::FORBIDDEN);
+        assert_eq!(click_body["requires_confirmation"], true);
+    }
+
+    fn url_enc(raw: &str) -> String {
+        let mut out = String::new();
+        for b in raw.as_bytes() {
+            match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    out.push(*b as char);
+                }
+                _ => out.push_str(&format!("%{:02X}", b)),
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn m2_m4_endpoints_end_to_end_contracts_and_edge_cases() {
+        use axum::routing::{get as ax_get, post as ax_post};
+        use futures::{SinkExt, StreamExt};
+
+        let dir = tempdir().unwrap();
+        let mut state = test_app_state(dir.path());
+        state.auth_token = Some("test_m2_m4_secret_token".to_string());
+        let app = build_router(state.clone());
+
+        let authed = |method: &str, uri: &str, body: Option<Value>| {
+            let app_c = app.clone();
+            let method_s = method.to_string();
+            let uri_s = uri.to_string();
+            async move {
+                let b = Request::builder()
+                    .method(method_s.as_str())
+                    .uri(uri_s.as_str())
+                    .header("authorization", "Bearer test_m2_m4_secret_token")
+                    .header("content-type", "application/json");
+                let req = match body {
+                    Some(v) => b.body(Body::from(v.to_string())).unwrap(),
+                    None => b.body(Body::empty()).unwrap(),
+                };
+                let resp = app_c.oneshot(req).await.unwrap();
+                let st = resp.status();
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                let val = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+                (st, val)
+            }
+        };
+
+        // F8: /api/browser/inspect & clear
+        state.runs.browser_cdp.push_network_failure(crate::browser_cdp::NetworkFailureEntry {
+            url: "http://127.0.0.1:9999/500".into(),
+            method: "GET".into(),
+            status: Some(500),
+            category: "http_5xx".into(),
+            message: "HTTP 500".into(),
+            error_text: "HTTP 500".into(),
+            reason: "HTTP 500".into(),
+            timestamp: Utc::now().to_rfc3339(),
+        });
+        let (st_bi, bi) = authed("GET", "/api/browser/inspect", None).await;
+        assert_eq!(st_bi, StatusCode::OK);
+        assert_eq!(bi["inspect"]["network_failures"][0]["category"], "http_5xx");
+        assert_eq!(bi["network_failures"][0]["category"], "http_5xx");
+        let (st_bic, _) = authed("POST", "/api/browser/inspect/clear", Some(json!({}))).await;
+        assert_eq!(st_bic, StatusCode::OK);
+        let (_, bi2) = authed("GET", "/api/browser/inspect", None).await;
+        assert!(bi2["inspect"]["network_failures"].as_array().unwrap().is_empty());
+
+        // F13: Per-bot reasoning_effort CRUD + validation
+        let (st_bots, bots_res) = authed("GET", "/api/bots", None).await;
+        assert_eq!(st_bots, StatusCode::OK);
+        assert!(bots_res["bots"].as_array().unwrap().iter().all(|b| b["reasoning_effort"] == "adaptive"));
+
+        let (st_bad_bot, _) = authed(
+            "POST",
+            "/api/bots",
+            Some(json!({ "name": "BadBot", "reasoning_effort": "ultra" })),
+        )
+        .await;
+        assert_eq!(st_bad_bot, StatusCode::BAD_REQUEST);
+
+        let (st_new_bot, new_bot) = authed(
+            "POST",
+            "/api/bots",
+            Some(json!({ "name": "DeepThinker", "reasoning_effort": "high" })),
+        )
+        .await;
+        assert_eq!(st_new_bot, StatusCode::OK);
+        let nb_id = new_bot["bot"]["id"].as_str().unwrap().to_string();
+        assert_eq!(new_bot["bot"]["reasoning_effort"], "high");
+
+        let (st_upd_bot, upd_bot) = authed(
+            "PUT",
+            &format!("/api/bots/{nb_id}"),
+            Some(json!({
+                "name": "DeepThinker",
+                "role": "architect",
+                "system_prompt": "Think carefully",
+                "model_policy": "balanced",
+                "enabled_skills": [],
+                "reasoning_effort": "low"
+            })),
+        )
+        .await;
+        assert_eq!(st_upd_bot, StatusCode::OK);
+        assert_eq!(upd_bot["bot"]["reasoning_effort"], "low");
+
+        // F21 + F10 + F15 + F17 workspace setup
+        let ws = dir.path().join("ws_project");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("app.txt"), "v1\n").unwrap();
+        let ws_str = ws.to_string_lossy().to_string();
+        let ws_enc = url_enc(&ws_str);
+
+        // Select workspace initializes External Edit Watcher baseline
+        let (st_sel, _) = authed("POST", "/api/workspaces", Some(json!({ "root_path": ws_str }))).await;
+        assert_eq!(st_sel, StatusCode::OK);
+
+        // Runtime file write must NOT trigger external edits
+        let (st_fw, _) = authed(
+            "POST",
+            "/api/workspaces/file/write",
+            Some(json!({
+                "workspace_root": ws_str,
+                "path": "app.txt",
+                "content": "v2-runtime\n"
+            })),
+        )
+        .await;
+        assert_eq!(st_fw, StatusCode::OK);
+        let (st_ee0, ee0) = authed("GET", &format!("/api/workspaces/external-edits?workspace_root={ws_enc}"), None).await;
+        assert_eq!(st_ee0, StatusCode::OK);
+        assert!(ee0["edits"].as_array().unwrap().is_empty());
+
+        // Checkpoint create -> external edit -> diff -> restore -> clean external edits
+        let (st_cp, cp_res) = authed(
+            "POST",
+            "/api/workspaces/checkpoints",
+            Some(json!({ "workspace_root": ws_str, "name": "baseline-v2" })),
+        )
+        .await;
+        assert_eq!(st_cp, StatusCode::OK);
+        let cp_id = cp_res["checkpoint"]["id"].as_str().unwrap().to_string();
+
+        std::fs::write(ws.join("app.txt"), "external-overwrite\n").unwrap();
+        let (st_ee1, ee1) = authed("GET", &format!("/api/workspaces/external-edits?workspace_root={ws_enc}"), None).await;
+        assert_eq!(st_ee1, StatusCode::OK);
+        assert_eq!(ee1["edits"].as_array().unwrap().len(), 1);
+        assert_eq!(ee1["edits"][0]["path"], "app.txt");
+
+        let (st_ack, ack_res) = authed(
+            "POST",
+            "/api/workspaces/external-edits/ack",
+            Some(json!({ "workspace_root": ws_str })),
+        )
+        .await;
+        assert_eq!(st_ack, StatusCode::OK);
+        assert_eq!(ack_res["acknowledged"], 1);
+
+        let (st_diff, diff_res) = authed("GET", &format!("/api/workspaces/checkpoints/{cp_id}/diff"), None).await;
+        assert_eq!(st_diff, StatusCode::OK);
+        assert_eq!(diff_res["modified"], 1);
+
+        let (st_rest, _) = authed(
+            "POST",
+            &format!("/api/workspaces/checkpoints/{cp_id}/restore"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st_rest, StatusCode::OK);
+        assert_eq!(std::fs::read_to_string(ws.join("app.txt")).unwrap(), "v2-runtime\n");
+        let (_, ee_after_restore) = authed("GET", &format!("/api/workspaces/external-edits?workspace_root={ws_enc}"), None).await;
+        assert!(ee_after_restore["edits"].as_array().unwrap().is_empty());
+
+        let (st_cp_404, _) = authed("DELETE", "/api/workspaces/checkpoints/chk_missing", None).await;
+        assert_eq!(st_cp_404, StatusCode::NOT_FOUND);
+        let (st_cp_del, _) = authed("DELETE", &format!("/api/workspaces/checkpoints/{cp_id}"), None).await;
+        assert_eq!(st_cp_del, StatusCode::OK);
+
+        // F10: Git conflict scan & resolution
+        std::fs::write(
+            ws.join("merge_target.rs"),
+            "fn a() {}\n<<<<<<< HEAD\nlet x = 1;\n=======\nlet x = 2;\n>>>>>>> feat\n",
+        )
+        .unwrap();
+        let (st_gc, gc) = authed("GET", &format!("/api/workspaces/git/conflicts?workspace_root={ws_enc}"), None).await;
+        assert_eq!(st_gc, StatusCode::OK);
+        assert_eq!(gc["conflicts"].as_array().unwrap().len(), 1);
+        let (st_trav, _) = authed(
+            "POST",
+            "/api/workspaces/git/resolve-conflict",
+            Some(json!({ "workspace_root": ws_str, "path": "../escape.txt", "strategy": "current" })),
+        )
+        .await;
+        assert_eq!(st_trav, StatusCode::BAD_REQUEST);
+        let (st_res_c, res_c) = authed(
+            "POST",
+            "/api/workspaces/git/resolve-conflict",
+            Some(json!({ "workspace_root": ws_str, "path": "merge_target.rs", "strategy": "incoming", "apply": true })),
+        )
+        .await;
+        assert_eq!(st_res_c, StatusCode::OK);
+        assert_eq!(res_c["remaining_conflicts"], 0);
+        assert!(std::fs::read_to_string(ws.join("merge_target.rs")).unwrap().contains("let x = 2;"));
+
+        // F15: Save workflow as skill + optional schedule + invalid cron rejection
+        let (st_bad_sk, _) = authed(
+            "POST",
+            "/api/workflows/save-skill",
+            Some(json!({ "name": "Bad Cron", "scope": "workspace", "workspace_root": ws_str, "create_schedule": true, "cron_expr": "bad cron" })),
+        )
+        .await;
+        assert_eq!(st_bad_sk, StatusCode::BAD_REQUEST);
+
+        let (st_sk, sk) = authed(
+            "POST",
+            "/api/workflows/save-skill",
+            Some(json!({
+                "name": "Nightly Audit",
+                "description": "Audit repo cleanly",
+                "scope": "workspace",
+                "workspace_root": ws_str,
+                "instructions": "Run diagnostics.",
+                "create_schedule": true,
+                "cron_expr": "0 * * * *"
+            })),
+        )
+        .await;
+        assert_eq!(st_sk, StatusCode::OK);
+        assert!(Path::new(sk["path"].as_str().unwrap()).exists());
+        let (st_list_sk, list_sk) = authed("GET", &format!("/api/skills?workspace_root={ws_enc}"), None).await;
+        assert_eq!(st_list_sk, StatusCode::OK);
+        assert!(list_sk["skills"].as_array().unwrap().iter().any(|s| s["name"] == "nightly-audit"));
+
+        // F17: Non-git workspace worktree fail 400 + delete unknown worktree 404
+        let (st_wt_bad, _) = authed(
+            "POST",
+            "/api/runs",
+            Some(json!({
+                "conversation_id": "conv_non_git",
+                "workspace_root": ws_str,
+                "bot_id": "bot_koordinator",
+                "execution_mode": "execute",
+                "permission_profile": "auto_approve",
+                "provider_id": "openrouter",
+                "model_id": "bad",
+                "user_prompt": "hi",
+                "isolate_worktree": true
+            })),
+        )
+        .await;
+        assert_eq!(st_wt_bad, StatusCode::BAD_REQUEST);
+        let (st_wt_404, _) = authed("DELETE", "/api/workspaces/worktrees/wt_nope", None).await;
+        assert_eq!(st_wt_404, StatusCode::NOT_FOUND);
+
+        // F14: Unknown arena 404 & invalid winner 400
+        let (st_ar_404, _) = authed(
+            "POST",
+            "/api/runs/compare/arena_missing/apply-winner",
+            Some(json!({ "winner": "a" })),
+        )
+        .await;
+        assert_eq!(st_ar_404, StatusCode::NOT_FOUND);
+        let (st_ar_400, _) = authed(
+            "POST",
+            "/api/runs/compare/arena_missing/apply-winner",
+            Some(json!({ "winner": "z" })),
+        )
+        .await;
+        assert_eq!(st_ar_400, StatusCode::BAD_REQUEST);
+
+        // F16: Analytics endpoint
+        let (st_an_bad, _) = authed("GET", "/api/analytics?days=0", None).await;
+        assert_eq!(st_an_bad, StatusCode::BAD_REQUEST);
+        let (st_an, an) = authed("GET", "/api/analytics?days=7", None).await;
+        assert_eq!(st_an, StatusCode::OK);
+        assert!(an["summary"].is_object());
+
+        // F18: Mock GitHub connector -> auto-linked MCP server forwarding Bearer auth
+        let mock_app = Router::new()
+            .route(
+                "/user",
+                ax_get(|h: HeaderMap| async move {
+                    let ok = h
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|s| s.contains("ghp_auto_link_test"));
+                    if ok {
+                        (StatusCode::OK, Json(json!({ "login": "mock_octocat", "id": 1 })))
+                    } else {
+                        (StatusCode::UNAUTHORIZED, Json(json!({ "message": "bad" })))
+                    }
+                }),
+            )
+            .route(
+                "/mcp",
+                ax_post(|h: HeaderMap, Json(rpc): Json<Value>| async move {
+                    let ok = h
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        == Some("Bearer ghp_auto_link_test");
+                    if !ok {
+                        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "missing connector token" })));
+                    }
+                    let id = rpc.get("id").cloned().unwrap_or(json!(1));
+                    let method = rpc["method"].as_str().unwrap_or("");
+                    let res = match method {
+                        "initialize" => json!({ "protocolVersion": "2024-11-05", "capabilities": {} }),
+                        "tools/list" => json!({ "tools": [{ "name": "gh_ping", "description": "ping", "inputSchema": { "type": "object" } }] }),
+                        _ => json!({}),
+                    };
+                    (StatusCode::OK, Json(json!({ "jsonrpc": "2.0", "id": id, "result": res })))
+                }),
+            );
+        let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_app).await;
+        });
+
+        let (st_gh, _) = authed(
+            "POST",
+            "/api/connectors/github/connect",
+            Some(json!({ "token": "ghp_auto_link_test", "api_base": format!("http://{mock_addr}") })),
+        )
+        .await;
+        assert_eq!(st_gh, StatusCode::OK);
+
+        let (st_conns, conns) = authed("GET", "/api/connectors", None).await;
+        assert_eq!(st_conns, StatusCode::OK);
+        assert_eq!(conns["connectors"][0]["linked_mcp_preset"], "github-mcp");
+
+        let (st_presets, presets) = authed("GET", "/api/connectors/presets", None).await;
+        assert_eq!(st_presets, StatusCode::OK);
+        let gh_preset = presets["presets"].as_array().unwrap().iter().find(|p| p["id"] == "github-mcp").unwrap();
+        assert_eq!(gh_preset["provider_id"], "github");
+        assert_eq!(gh_preset["connected"], true);
+        assert_eq!(gh_preset["suggested_secret_id"], "conn_github");
+
+        let (st_mcp_404, _) = authed("POST", "/api/mcp/presets/does-not-exist/install", Some(json!({}))).await;
+        assert_eq!(st_mcp_404, StatusCode::NOT_FOUND);
+
+        let (st_mcp_add, mcp_add) = authed(
+            "POST",
+            "/api/mcp/servers",
+            Some(json!({
+                "name": "GitHub Custom MCP",
+                "transport": "streamable_http",
+                "command_or_url": format!("http://{mock_addr}/mcp"),
+                "auto_link_connector": true
+            })),
+        )
+        .await;
+        assert_eq!(st_mcp_add, StatusCode::OK);
+        assert_eq!(mcp_add["secret_id"], "conn_github");
+        assert_eq!(mcp_add["connected"], true);
+        assert_eq!(mcp_add["tools_count"], 1);
+
+        // F19: Region snip capture bounds + Windows dimensions
+        let (st_cap_bad, _) = authed(
+            "POST",
+            "/api/computer/capture",
+            Some(json!({ "region": { "x": 0, "y": 0, "width": 0, "height": 50 } })),
+        )
+        .await;
+        assert_eq!(st_cap_bad, StatusCode::BAD_REQUEST);
+        #[cfg(windows)]
+        {
+            let (st_cap_ok, cap_ok) = authed(
+                "POST",
+                "/api/computer/capture",
+                Some(json!({ "region": { "x": 0, "y": 0, "width": 64, "height": 48 } })),
+            )
+            .await;
+            assert_eq!(st_cap_ok, StatusCode::OK);
+            assert_eq!(cap_ok["width"], 64);
+            assert_eq!(cap_ok["height"], 48);
+        }
+
+        // F20: Offline voice TTS + STT over HTTP
+        let (st_tts, tts_res) = authed("POST", "/api/voice/tts", Some(json!({ "text": "Testing hands free" }))).await;
+        assert_eq!(st_tts, StatusCode::OK);
+        assert_eq!(tts_res["ok"], true);
+        let data_url = tts_res["data_url"].as_str().unwrap().to_string();
+        let (st_stt, stt_res) = authed(
+            "POST",
+            "/api/voice/transcribe",
+            Some(json!({ "audio_base64": data_url, "format": "wav" })),
+        )
+        .await;
+        assert_eq!(st_stt, StatusCode::OK);
+        assert_eq!(stt_res["ok"], true);
+        assert!(!stt_res["text"].as_str().unwrap().is_empty());
+
+        // F9: Real WS /api/terminal/ws over ephemeral TCP server (401 on bad token, cmd echo, no token leak)
+        let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rt_addr = rt_listener.local_addr().unwrap();
+        let app_srv = app.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(rt_listener, app_srv).await;
+        });
+
+        let unauth_resp = reqwest::get(format!("http://{rt_addr}/api/terminal/ws?token=wrong")).await.unwrap();
+        assert_eq!(unauth_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let unauth_ws = tokio_tungstenite::connect_async(format!("ws://{rt_addr}/api/terminal/ws?token=wrong"))
+            .await
+            .unwrap_err();
+        match unauth_ws {
+            tokio_tungstenite::tungstenite::Error::Http(resp) => {
+                assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+            }
+            other => panic!("Expected HTTP 401 rejection on bad WS auth, got: {other:?}"),
+        }
+
+        let ws_url = format!(
+            "ws://{rt_addr}/api/terminal/ws?token=test_m2_m4_secret_token&shell=cmd&workspace_root={ws_enc}"
+        );
+        let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({ "type": "input", "data": "echo TERMINAL_WS_OK\r\n" }).to_string(),
+        ))
+        .await
+        .unwrap();
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({ "type": "input", "data": "echo %GEMINI_BOTS_RUNTIME_TOKEN%\r\n" }).to_string(),
+        ))
+        .await
+        .unwrap();
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({ "type": "input", "data": "exit\r\n" }).to_string(),
+        ))
+        .await
+        .unwrap();
+
+        let mut combined_out = String::new();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(Ok(msg)) = ws.next().await {
+                if let tokio_tungstenite::tungstenite::Message::Text(txt) = msg {
+                    if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                        if v["type"] == "output" {
+                            combined_out.push_str(v["data"].as_str().unwrap_or(""));
+                        } else if v["type"] == "exit" {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        assert!(combined_out.contains("TERMINAL_WS_OK"), "got output: {combined_out}");
+        assert!(!combined_out.contains("test_m2_m4_secret_token"), "child shell leaked runtime token!");
     }
 }

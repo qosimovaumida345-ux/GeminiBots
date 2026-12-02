@@ -274,6 +274,9 @@ pub fn scrub_child_env(extra_allowed: &BTreeMap<String, String>) -> BTreeMap<Str
     ];
     let mut out = BTreeMap::new();
     for key in safe_keys {
+        if out.keys().any(|existing: &String| existing.eq_ignore_ascii_case(key)) {
+            continue;
+        }
         if let Ok(val) = std::env::var(key) {
             out.insert(key.to_string(), val);
         }
@@ -288,6 +291,14 @@ pub fn scrub_child_env(extra_allowed: &BTreeMap<String, String>) -> BTreeMap<Str
             || upper.contains("DATABASE_URL")
         {
             continue;
+        }
+        let existing_keys: Vec<String> = out
+            .keys()
+            .filter(|existing| existing.eq_ignore_ascii_case(k))
+            .cloned()
+            .collect();
+        for existing in existing_keys {
+            out.remove(&existing);
         }
         out.insert(k.clone(), v.clone());
     }

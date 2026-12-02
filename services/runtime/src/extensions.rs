@@ -132,6 +132,52 @@ pub fn list_connector_presets() -> Vec<ConnectorPreset> {
     ]
 }
 
+pub fn linked_connector_provider_for_preset(preset_id: &str) -> Option<&'static str> {
+    match preset_id.trim().to_ascii_lowercase().as_str() {
+        "github-mcp" => Some("github"),
+        "supabase-mcp" => Some("supabase"),
+        "cloudflare-mcp" => Some("cloudflare"),
+        "linear-mcp" => Some("linear"),
+        _ => None,
+    }
+}
+
+pub fn linked_mcp_preset_for_connector(provider: &str) -> Option<&'static str> {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "github" => Some("github-mcp"),
+        "supabase" => Some("supabase-mcp"),
+        "cloudflare" => Some("cloudflare-mcp"),
+        "linear" => Some("linear-mcp"),
+        _ => None,
+    }
+}
+
+pub fn infer_connector_provider_for_mcp(name: &str, command_or_url: &str) -> Option<&'static str> {
+    let n = name.to_ascii_lowercase();
+    let u = command_or_url.to_ascii_lowercase();
+    if n.contains("github") || u.contains("githubcopilot.com") || u.contains("github.com") {
+        Some("github")
+    } else if n.contains("linear") || u.contains("linear.app") {
+        Some("linear")
+    } else if n.contains("supabase") || u.contains("supabase.com") {
+        Some("supabase")
+    } else if n.contains("cloudflare") || u.contains("cloudflare.com") {
+        Some("cloudflare")
+    } else if n.contains("vercel") || u.contains("vercel.com") {
+        Some("vercel")
+    } else if n.contains("render") || u.contains("render.com") {
+        Some("render")
+    } else if n.contains("neon") || u.contains("neon.tech") {
+        Some("neon")
+    } else {
+        None
+    }
+}
+
+pub fn suggested_secret_id_for_provider(provider: &str) -> String {
+    format!("conn_{}", provider.trim().to_ascii_lowercase())
+}
+
 pub fn ensure_starter_skills(global_skills_dir: &Path) {
     let starters = [
         (
@@ -246,6 +292,7 @@ pub fn scan_skills(db: &Database, workspace_root: Option<&Path>, global_skills_d
 
     let mut dirs_with_scope: Vec<(std::path::PathBuf, &'static str)> = Vec::new();
     if let Some(ws) = workspace_root {
+        dirs_with_scope.push((ws.join(".geminibots").join("skills"), "workspace"));
         dirs_with_scope.push((ws.join(".gemini-bots").join("skills"), "workspace"));
         dirs_with_scope.push((ws.join(".agents").join("skills"), "workspace"));
         dirs_with_scope.push((ws.join(".codex").join("skills"), "workspace"));
@@ -552,6 +599,18 @@ pub fn resolve_mcp_bearer_secret(db: Option<&Database>, record: &McpServerRecord
             .map(str::trim)
             .filter(|s| !s.is_empty()),
     ) {
+        if let Some(provider) = sid
+            .strip_prefix("conn_")
+            .or_else(|| sid.strip_prefix("connector:"))
+            .or_else(|| sid.strip_prefix("connector_"))
+        {
+            if let Some(tok) = crate::connectors::load_connector_secret(database, provider) {
+                if !tok.trim().is_empty() {
+                    return Some(tok);
+                }
+            }
+        }
+
         if let Ok(conn) = database.conn.lock() {
             let enc_opt: Option<String> = conn
                 .query_row(
@@ -584,8 +643,107 @@ pub fn resolve_mcp_bearer_secret(db: Option<&Database>, record: &McpServerRecord
                 }
             }
         }
+
+        // Fallback if secret_id directly names a service connector provider
+        if let Some(tok) = crate::connectors::load_connector_secret(database, sid) {
+            if !tok.trim().is_empty() {
+                return Some(tok);
+            }
+        }
     }
     None
+}
+
+pub async fn install_mcp_preset(
+    db: &Database,
+    mcp: &McpManager,
+    preset_id: &str,
+    secret_id_override: Option<&str>,
+    name_override: Option<&str>,
+    command_or_url_override: Option<&str>,
+) -> std::result::Result<(McpServerRecord, McpServerSnapshot), (u16, String)> {
+    let presets = list_connector_presets();
+    let preset = presets
+        .into_iter()
+        .find(|p| p.id.eq_ignore_ascii_case(preset_id.trim()))
+        .ok_or_else(|| (404, format!("Unknown MCP preset '{preset_id}'")))?;
+
+    let linked_provider = linked_connector_provider_for_preset(&preset.id);
+    let auto_secret_id = linked_provider.and_then(|prov| {
+        crate::connectors::load_connector_secret(db, prov)
+            .filter(|t| !t.trim().is_empty())
+            .map(|_| suggested_secret_id_for_provider(prov))
+    });
+
+    let effective_secret_id = secret_id_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or(auto_secret_id);
+
+    let effective_name = name_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| preset.name.clone());
+
+    let effective_command_or_url = command_or_url_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| preset.command_or_url.clone());
+
+    let id = format!("mcp_preset_{}", preset.id.replace('-', "_"));
+    let args_json = serde_json::to_string(&preset.args).unwrap_or_else(|_| "[]".to_string());
+    let now = Utc::now().to_rfc3339();
+    {
+        let conn = db
+            .conn
+            .lock()
+            .map_err(|_| (500, "DB lock poison".to_string()))?;
+        conn.execute(
+            "INSERT INTO mcp_servers(id, name, transport, command_or_url, args_json, env_allowlist_json, secret_id, enabled, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, '{}', ?6, 1, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                transport = excluded.transport,
+                command_or_url = excluded.command_or_url,
+                args_json = excluded.args_json,
+                secret_id = COALESCE(excluded.secret_id, mcp_servers.secret_id),
+                enabled = 1,
+                updated_at = excluded.updated_at",
+            params![
+                id,
+                effective_name,
+                preset.transport,
+                effective_command_or_url,
+                args_json,
+                effective_secret_id,
+                now
+            ],
+        )
+        .map_err(|e| (500, format!("Failed saving MCP preset server: {e}")))?;
+    }
+
+    let record = find_mcp_record(db, &id)
+        .map_err(|e| (500, e.to_string()))?
+        .ok_or_else(|| (500, "Saved MCP preset server not found".to_string()))?;
+
+    let snapshot = mcp
+        .ensure_connected(Some(db), &record, 3000)
+        .await
+        .unwrap_or_else(|e| McpServerSnapshot {
+            id: record.id.clone(),
+            name: record.name.clone(),
+            connected: false,
+            status: format!("Error: {e}"),
+            tools_count: 0,
+            tools: Vec::new(),
+            last_error: Some(e.to_string()),
+            updated_at: Utc::now().to_rfc3339(),
+        });
+
+    Ok((record, snapshot))
 }
 
 pub fn find_mcp_record(db: &Database, name_or_id: &str) -> Result<Option<McpServerRecord>> {
@@ -1897,5 +2055,66 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(call_res["content"][0]["text"], "authorized-ok");
+    }
+
+    #[tokio::test]
+    async fn connector_secret_conn_prefix_resolves_for_mcp_and_geminibots_skills_scan() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_with_migrations(&dir.path().join("studio.db")).unwrap();
+
+        // Unknown preset must yield 404 tuple
+        let mgr = McpManager::new();
+        let missing = install_mcp_preset(&db, &mgr, "unknown-preset-xyz", None, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(missing.0, 404);
+
+        // Store a GitHub connector secret and verify conn_github resolves bearer auth cleanly
+        crate::connectors::save_connector(
+            &db,
+            "github",
+            "pat",
+            "connected",
+            Some("octocat"),
+            json!({ "login": "octocat" }),
+            &["repo".to_string()],
+            None,
+            &crate::connectors::ConnectorCredentials {
+                access_token: "ghp_connector_linked_secret_999".to_string(),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+
+        let rec = McpServerRecord {
+            id: "mcp_gh_link".to_string(),
+            name: "GitHub MCP".to_string(),
+            transport: "streamable_http".to_string(),
+            command_or_url: "http://127.0.0.1:9999/mcp".to_string(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            secret_id: Some("conn_github".to_string()),
+            enabled: true,
+            last_status: None,
+        };
+        assert_eq!(
+            resolve_mcp_bearer_secret(Some(&db), &rec).as_deref(),
+            Some("ghp_connector_linked_secret_999")
+        );
+
+        // .geminibots/skills directory discovery (F15)
+        let ws = dir.path().join("ws_skills");
+        let skill_dir = ws.join(".geminibots").join("skills").join("saved-workflow");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: saved-workflow\ndescription: Workflow test\n---\n\nRun checks.\n",
+        )
+        .unwrap();
+        let global_dir = dir.path().join("global_skills");
+        std::fs::create_dir_all(&global_dir).unwrap();
+        let skills = scan_skills(&db, Some(&ws), &global_dir).unwrap();
+        assert!(skills.iter().any(|s| s.name == "saved-workflow" && s.source_scope == "workspace"));
     }
 }

@@ -4,7 +4,9 @@ import { describe, expect, it } from 'vitest';
 import { ApprovalCard } from '../src/components/ApprovalCard';
 import { BotStudioView } from '../src/components/BotStudioView';
 import { BrowserDockBar } from '../src/components/BrowserDockBar';
+import { ConnectorLogo, resolveConnectorBrand } from '../src/components/ConnectorLogo';
 import { ExtensionsView } from '../src/components/SecondaryViews';
+import { ThinkingDrawer } from '../src/components/ThinkingDrawer';
 import { RuntimeApiClient } from '../src/lib/runtime';
 
 function makeRecorderClient() {
@@ -128,7 +130,50 @@ describe('Wave 3 R1-R6 Desktop UI & Client Wiring', () => {
     expect(extHtml).toContain('data-testid="service-connector-linear"');
     expect(extHtml).toContain('data-testid="service-connector-slack"');
     expect(extHtml).toContain('data-testid="service-connector-discord"');
+    expect(extHtml).toContain('data-testid="connector-logo-github"');
+    expect(extHtml).toContain('data-testid="connector-logo-render"');
+    expect(extHtml).toContain('data-testid="connector-logo-vercel"');
+    expect(extHtml).toContain('data-testid="connector-logo-supabase"');
+    expect(extHtml).toContain('data-testid="connector-logo-neon"');
+    expect(extHtml).toContain('data-testid="connector-logo-cloudflare"');
+    expect(extHtml).toContain('data-testid="connector-logo-linear"');
+    expect(extHtml).toContain('data-testid="connector-logo-slack"');
+    expect(extHtml).toContain('data-testid="connector-logo-discord"');
     expect(extHtml.toLowerCase()).not.toContain('<select');
+  });
+
+  it('keeps ThinkingDrawer always visible and expanded and resolves MCP ConnectorLogo brands', () => {
+    const liveEmptyHtml = renderToStaticMarkup(
+      React.createElement(ThinkingDrawer, {
+        reasoning: '',
+        isStreaming: true,
+        activeStepText: 'Opening browser window...',
+      }),
+    );
+    expect(liveEmptyHtml).toContain('data-testid="thinking-drawer"');
+    expect(liveEmptyHtml).toContain('data-testid="thinking-drawer-body"');
+    expect(liveEmptyHtml).toContain('Opening browser window...');
+
+    const completedHtml = renderToStaticMarkup(
+      React.createElement(ThinkingDrawer, {
+        reasoning: '[Step 1 · gemini-4-hydrogen · low] Executing computer_use(launch_app: notepad)',
+        isStreaming: false,
+      }),
+    );
+    expect(completedHtml).toContain('data-testid="thinking-drawer"');
+    expect(completedHtml).toContain('aria-expanded="true"');
+    expect(completedHtml).toContain('data-testid="thinking-drawer-body"');
+    expect(completedHtml).toContain('launch_app: notepad');
+
+    expect(resolveConnectorBrand({ id: 'github-mcp', name: 'GitHub MCP', url: 'https://api.githubcopilot.com/mcp/' })).toBe('github');
+    expect(resolveConnectorBrand({ id: 'playwright-mcp', name: 'Playwright Browser MCP' })).toBe('playwright');
+    expect(resolveConnectorBrand({ name: 'Roblox_Studio', url: 'http://localhost:13469/mcp' })).toBe('roblox');
+    const logoSvgHtml = renderToStaticMarkup(
+      React.createElement(ConnectorLogo, { id: 'github-mcp', name: 'GitHub MCP' }),
+    );
+    expect(logoSvgHtml).toContain('<svg');
+    expect(logoSvgHtml).not.toContain('http://');
+    expect(logoSvgHtml).not.toContain('https://');
   });
 
   it('wires RuntimeApiClient routes for overlay-state, Chrome discovery/permissions, decision_scope, and R6 connectors', async () => {

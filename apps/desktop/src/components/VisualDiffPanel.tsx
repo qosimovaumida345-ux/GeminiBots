@@ -5,15 +5,18 @@ import {
   Columns2,
   FileCode2,
   GitCompareArrows,
+  GitMerge,
   RefreshCw,
   RotateCcw,
   Rows2,
+  Sparkles,
   X,
 } from 'lucide-react';
 import type {
   RunFileDiffItem,
   RuntimeApiClient,
   UndoRunResult,
+  WorkspaceConflictFile,
 } from '../lib/runtime';
 
 export type DiffFileStatus = 'created' | 'deleted' | 'modified' | 'reverted';
@@ -199,22 +202,26 @@ export function buildSplitRows(lines: ParsedDiffLine[]): SplitDiffRow[] {
 
 export interface VisualDiffPanelProps {
   client: RuntimeApiClient;
+  workspaceRoot?: string | null;
   runId?: string | null;
   conversationId?: string | null;
   initialDiffs?: RunFileDiffItem[];
   refreshNonce?: number;
   onUndoComplete?: (result: UndoRunResult) => void;
   onSelectFile?: (path: string) => void;
+  onConflictsResolved?: () => void;
 }
 
 export const VisualDiffPanel: React.FC<VisualDiffPanelProps> = ({
   client,
+  workspaceRoot = null,
   runId = null,
   conversationId = null,
   initialDiffs,
   refreshNonce = 0,
   onUndoComplete,
   onSelectFile,
+  onConflictsResolved,
 }) => {
   const [diffs, setDiffs] = useState<RunFileDiffItem[]>(initialDiffs || []);
   const [viewLayout, setViewLayout] = useState<'unified' | 'split'>('unified');
@@ -224,6 +231,9 @@ export const VisualDiffPanel: React.FC<VisualDiffPanelProps> = ({
   const [statusMsg, setStatusMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
   const [conflicts, setConflicts] = useState<{ path: string; error: string }[]>([]);
+  const [gitConflicts, setGitConflicts] = useState<WorkspaceConflictFile[]>([]);
+  const [gitConflictBusy, setGitConflictBusy] = useState<string | null>(null);
+  const [aiConflictInstructions, setAiConflictInstructions] = useState<Record<string, string>>({});
 
   useEffect(() => {
     setSelectedPath(null);
@@ -241,8 +251,25 @@ export const VisualDiffPanel: React.FC<VisualDiffPanelProps> = ({
     }
   }, [initialDiffs]);
 
+  const loadGitConflicts = useCallback(async () => {
+    if (
+      !workspaceRoot ||
+      !workspaceRoot.trim() ||
+      typeof client.getWorkspaceConflicts !== 'function'
+    ) {
+      setGitConflicts([]);
+      return;
+    }
+    try {
+      const res = await client.getWorkspaceConflicts(workspaceRoot);
+      setGitConflicts(Array.isArray(res?.conflicts) ? res.conflicts : []);
+    } catch {
+      // Keep non-fatal if git conflicts endpoint returns unavailable
+    }
+  }, [client, workspaceRoot]);
+
   const loadDiffs = useCallback(async () => {
-    if (!runId && !conversationId) {
+    if (!runId && !conversationId && !workspaceRoot) {
       if (!initialDiffs) {
         setDiffs([]);
       }
@@ -251,20 +278,67 @@ export const VisualDiffPanel: React.FC<VisualDiffPanelProps> = ({
     setLoading(true);
     setErrorMsg('');
     try {
-      const res = runId
-        ? await client.getRunDiffs(runId)
-        : await client.getConversationDiffs(conversationId!);
-      setDiffs(res.diffs || []);
+      let items: RunFileDiffItem[] = [];
+      if (runId && typeof client.getRunDiffs === 'function') {
+        const res = await client.getRunDiffs(runId);
+        if (Array.isArray(res?.diffs)) items = res.diffs;
+      }
+      if (items.length === 0 && conversationId && typeof client.getConversationDiffs === 'function') {
+        const res = await client.getConversationDiffs(conversationId);
+        if (Array.isArray(res?.diffs)) items = res.diffs;
+      }
+      if (items.length === 0 && workspaceRoot && typeof client.getWorkspaceDiffs === 'function') {
+        const res = await client.getWorkspaceDiffs(workspaceRoot);
+        if (Array.isArray(res?.diffs)) items = res.diffs;
+      }
+      setDiffs(items);
     } catch (err: any) {
       setErrorMsg(err?.message || 'Failed to load run diffs');
     } finally {
       setLoading(false);
     }
-  }, [client, runId, conversationId, initialDiffs]);
+  }, [client, runId, conversationId, workspaceRoot, initialDiffs]);
 
   useEffect(() => {
     void loadDiffs();
-  }, [loadDiffs, refreshNonce]);
+    void loadGitConflicts();
+  }, [loadDiffs, loadGitConflicts, refreshNonce]);
+
+  const handleResolveGitConflict = async (
+    filePath: string,
+    strategy: 'current' | 'incoming' | 'both' | 'ai',
+    hunkIndex?: number,
+  ) => {
+    if (!workspaceRoot) return;
+    const key = `${filePath}:${hunkIndex ?? 'all'}:${strategy}`;
+    setGitConflictBusy(key);
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      const instruction = (aiConflictInstructions[filePath] || '').trim() || undefined;
+      const res = await client.resolveWorkspaceConflict({
+        workspace_root: workspaceRoot,
+        path: filePath,
+        ...(typeof hunkIndex === 'number' ? { hunk_index: hunkIndex } : {}),
+        strategy,
+        instruction,
+        apply: true,
+      });
+      await loadGitConflicts();
+      onConflictsResolved?.();
+      setStatusMsg(
+        `Resolved conflict in ${filePath} (${strategy === 'ai' ? 'AI Resolve' : strategy})${
+          typeof res?.remaining_conflicts === 'number'
+            ? ` · ${res.remaining_conflicts} conflict(s) remaining`
+            : ''
+        }.`,
+      );
+    } catch (err: any) {
+      setErrorMsg(err?.message || `Failed to resolve conflict in ${filePath}`);
+    } finally {
+      setGitConflictBusy(null);
+    }
+  };
 
   const latestActiveRunId = useMemo(() => {
     if (runId) return runId;
@@ -388,9 +462,12 @@ export const VisualDiffPanel: React.FC<VisualDiffPanelProps> = ({
             className="pill-btn"
             style={{ minHeight: 27, padding: '0 8px', fontSize: 11.5 }}
             data-testid="diff-refresh-btn"
-            disabled={loading || (!runId && !conversationId)}
-            onClick={() => void loadDiffs()}
-            title="Refresh diffs"
+            disabled={loading || (!runId && !conversationId && !workspaceRoot)}
+            onClick={() => {
+              void loadDiffs();
+              void loadGitConflicts();
+            }}
+            title="Refresh diffs & conflicts"
           >
             <RefreshCw size={12} className={loading ? 'studio-spin' : ''} />
           </button>
@@ -516,12 +593,228 @@ export const VisualDiffPanel: React.FC<VisualDiffPanelProps> = ({
         </div>
       )}
 
+      {/* F10: Git Merge Conflict Resolver */}
+      {gitConflicts.length > 0 && (
+        <div
+          className="git-conflicts-section"
+          data-testid="git-conflicts-section"
+          style={{ display: 'grid', gap: 10 }}
+        >
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+              flexWrap: 'wrap',
+              padding: '6px 10px',
+              borderRadius: 8,
+              background: 'rgba(251, 191, 36, 0.12)',
+              border: '1px solid rgba(251, 191, 36, 0.35)',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12.5 }}>
+              <GitMerge size={14} color="var(--warn)" />
+              <strong>Merge Conflicts ({gitConflicts.length} file{gitConflicts.length === 1 ? '' : 's'})</strong>
+            </div>
+            <button
+              type="button"
+              className="pill-btn"
+              style={{ minHeight: 24, fontSize: 11 }}
+              onClick={() => void loadGitConflicts()}
+            >
+              <RefreshCw size={11} /> Refresh Conflicts
+            </button>
+          </div>
+
+          {gitConflicts.map((conflictFile) => {
+            const hunks = Array.isArray(conflictFile.hunks) ? conflictFile.hunks : [];
+            const fileInstruction = aiConflictInstructions[conflictFile.path] || '';
+            const isAnyBusy = Boolean(gitConflictBusy && gitConflictBusy.startsWith(`${conflictFile.path}:`));
+
+            return (
+              <div
+                key={conflictFile.path}
+                className="conflict-card"
+                data-testid={`conflict-card-${conflictFile.path}`}
+              >
+                <div className="conflict-card-header">
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0, flexWrap: 'wrap' }}>
+                    <AlertTriangle size={13} color="var(--warn)" />
+                    <button
+                      type="button"
+                      onClick={() => onSelectFile?.(conflictFile.path)}
+                      style={{
+                        border: 'none',
+                        background: 'transparent',
+                        color: 'var(--text)',
+                        fontFamily: 'var(--font-mono)',
+                        fontSize: 12,
+                        fontWeight: 600,
+                        padding: 0,
+                        cursor: onSelectFile ? 'pointer' : 'default',
+                      }}
+                    >
+                      {conflictFile.path}
+                    </button>
+                    <span className="badge warn num-tabular">
+                      {hunks.length || conflictFile.marker_count || 1} hunk{(hunks.length || conflictFile.marker_count || 1) === 1 ? '' : 's'}
+                    </span>
+                  </div>
+
+                  {hunks.length !== 1 && (
+                    <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        className="pill-btn"
+                        style={{ minHeight: 24, fontSize: 11 }}
+                        disabled={isAnyBusy}
+                        onClick={() => void handleResolveGitConflict(conflictFile.path, 'current')}
+                      >
+                        Accept Current
+                      </button>
+                      <button
+                        type="button"
+                        className="pill-btn"
+                        style={{ minHeight: 24, fontSize: 11 }}
+                        disabled={isAnyBusy}
+                        onClick={() => void handleResolveGitConflict(conflictFile.path, 'incoming')}
+                      >
+                        Accept Incoming
+                      </button>
+                      <button
+                        type="button"
+                        className="pill-btn"
+                        style={{ minHeight: 24, fontSize: 11 }}
+                        disabled={isAnyBusy}
+                        onClick={() => void handleResolveGitConflict(conflictFile.path, 'both')}
+                      >
+                        Accept Both
+                      </button>
+                      <button
+                        type="button"
+                        className="pill-btn primary"
+                        style={{ minHeight: 24, fontSize: 11 }}
+                        disabled={isAnyBusy}
+                        onClick={() => void handleResolveGitConflict(conflictFile.path, 'ai')}
+                      >
+                        <Sparkles size={11} /> AI Resolve
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <div style={{ padding: '6px 10px', borderBottom: '1px solid var(--border)', display: 'flex', gap: 6, alignItems: 'center' }}>
+                  <input
+                    type="text"
+                    className="studio-input compact"
+                    style={{ flex: 1, fontSize: 11.5 }}
+                    placeholder="Optional instruction for AI Resolve (e.g. preserve both helper functions)..."
+                    value={fileInstruction}
+                    onChange={(e) =>
+                      setAiConflictInstructions((prev) => ({
+                        ...prev,
+                        [conflictFile.path]: e.target.value,
+                      }))
+                    }
+                  />
+                </div>
+
+                {hunks.length === 0 ? (
+                  <pre className="diff-view" style={{ margin: 0, maxHeight: 180 }}>
+                    {conflictFile.raw_preview || '<<<<<<< CURRENT\n=======\n>>>>>>> INCOMING'}
+                  </pre>
+                ) : (
+                  <div style={{ display: 'grid', gap: 8, padding: 8 }}>
+                    {hunks.map((hunk, hIdx) => {
+                      const anyHunk = hunk as any;
+                      const hunkNum = anyHunk.index ?? hunk.hunk_index ?? hIdx;
+                      const curText =
+                        anyHunk.current_content ??
+                        hunk.current_text ??
+                        (Array.isArray(hunk.current_lines) ? hunk.current_lines.join('\n') : '');
+                      const incText =
+                        anyHunk.incoming_content ??
+                        hunk.incoming_text ??
+                        (Array.isArray(hunk.incoming_lines) ? hunk.incoming_lines.join('\n') : '');
+                      return (
+                        <div key={`${conflictFile.path}-hunk-${hunkNum}`} className="conflict-hunk-block">
+                          <div className="conflict-hunk-toolbar">
+                            <span style={{ fontSize: 11, fontFamily: 'var(--font-mono)', color: 'var(--text-muted)' }}>
+                              Hunk #{hunkNum + 1}
+                              {typeof hunk.start_line === 'number' ? ` · line ${hunk.start_line}` : ''}
+                            </span>
+                            <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+                              <button
+                                type="button"
+                                className="pill-btn"
+                                style={{ minHeight: 23, fontSize: 11 }}
+                                disabled={isAnyBusy}
+                                onClick={() => void handleResolveGitConflict(conflictFile.path, 'current', hunkNum)}
+                              >
+                                Accept Current
+                              </button>
+                              <button
+                                type="button"
+                                className="pill-btn"
+                                style={{ minHeight: 23, fontSize: 11 }}
+                                disabled={isAnyBusy}
+                                onClick={() => void handleResolveGitConflict(conflictFile.path, 'incoming', hunkNum)}
+                              >
+                                Accept Incoming
+                              </button>
+                              <button
+                                type="button"
+                                className="pill-btn"
+                                style={{ minHeight: 23, fontSize: 11 }}
+                                disabled={isAnyBusy}
+                                onClick={() => void handleResolveGitConflict(conflictFile.path, 'both', hunkNum)}
+                              >
+                                Accept Both
+                              </button>
+                              <button
+                                type="button"
+                                className="pill-btn primary"
+                                style={{ minHeight: 23, fontSize: 11 }}
+                                disabled={isAnyBusy}
+                                onClick={() => void handleResolveGitConflict(conflictFile.path, 'ai', hunkNum)}
+                              >
+                                <Sparkles size={11} /> AI Resolve
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="conflict-hunk-sides">
+                            <div className="conflict-side is-current">
+                              <div className="conflict-side-label">
+                                {'<<<<<<< '} {hunk.current_label || 'HEAD (Current)'}
+                              </div>
+                              <pre className="conflict-code">{curText}</pre>
+                            </div>
+                            <div className="conflict-side is-incoming">
+                              <div className="conflict-side-label">
+                                {'>>>>>>> '} {hunk.incoming_label || 'Incoming'}
+                              </div>
+                              <pre className="conflict-code">{incText}</pre>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
       {/* Diff List */}
       {loading && diffs.length === 0 ? (
         <div style={{ padding: 14, fontSize: 12, color: 'var(--text-muted)' }}>
           Loading run file diffs...
         </div>
-      ) : visibleDiffs.length === 0 ? (
+      ) : visibleDiffs.length === 0 && gitConflicts.length === 0 ? (
         <div
           data-testid="visual-diff-empty"
           style={{
@@ -536,7 +829,7 @@ export const VisualDiffPanel: React.FC<VisualDiffPanelProps> = ({
         >
           No bot file modifications recorded for this run yet.
         </div>
-      ) : (
+      ) : visibleDiffs.length > 0 ? (
         <div style={{ display: 'grid', gap: 10 }}>
           {visibleDiffs.map((diff) => {
             const status = getDiffFileStatus(diff);
@@ -833,7 +1126,7 @@ export const VisualDiffPanel: React.FC<VisualDiffPanelProps> = ({
             );
           })}
         </div>
-      )}
+      ) : null}
     </div>
   );
 };

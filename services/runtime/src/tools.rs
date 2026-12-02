@@ -325,6 +325,7 @@ pub fn apply_patch(
     let tmp = abs.with_extension("tmp.geminibots");
     std::fs::write(&tmp, new_content.as_bytes())?;
     std::fs::rename(&tmp, &abs)?;
+    crate::checkpoints::record_runtime_write(workspace_root, &abs);
     Ok(sha256_bytes(new_content.as_bytes()))
 }
 
@@ -457,6 +458,7 @@ pub fn delete_workspace_file(workspace_root: &Path, requested_path: &str) -> Res
         return Err(anyhow!("Only regular files can be deleted: {requested_path}"));
     }
     std::fs::remove_file(&abs)?;
+    crate::checkpoints::record_runtime_write(workspace_root, &abs);
     let rel = abs
         .strip_prefix(&can_root)
         .unwrap_or(&abs)
@@ -746,6 +748,7 @@ pub fn revert_patch_preserving_user_edits_with_existence(
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(&abs, agent_before.as_bytes())?;
+        crate::checkpoints::record_runtime_write(workspace_root, &abs);
         return Ok(sha256_bytes(agent_before.as_bytes()));
     }
     let disk_bytes = std::fs::read(&abs)?;
@@ -755,9 +758,11 @@ pub fn revert_patch_preserving_user_edits_with_existence(
     {
         if !existed_before && agent_before.is_empty() {
             std::fs::remove_file(&abs)?;
+            crate::checkpoints::record_runtime_write(workspace_root, &abs);
             return Ok(sha256_bytes(b""));
         }
         std::fs::write(&abs, agent_before.as_bytes())?;
+        crate::checkpoints::record_runtime_write(workspace_root, &abs);
         return Ok(sha256_bytes(agent_before.as_bytes()));
     }
 
@@ -816,6 +821,7 @@ pub fn revert_patch_preserving_user_edits_with_existence(
 
     if !existed_before && agent_before.is_empty() && !agent_after.is_empty() && result_lines.is_empty() {
         std::fs::remove_file(&abs)?;
+        crate::checkpoints::record_runtime_write(workspace_root, &abs);
         return Ok(sha256_bytes(b""));
     }
 
@@ -830,6 +836,7 @@ pub fn revert_patch_preserving_user_edits_with_existence(
         format!("{}{}", result_lines.join("\n"), trailing_nl)
     };
     std::fs::write(&abs, merged.as_bytes())?;
+    crate::checkpoints::record_runtime_write(workspace_root, &abs);
     Ok(sha256_bytes(merged.as_bytes()))
 }
 
@@ -1146,6 +1153,472 @@ pub fn attach_to_kill_on_close_job(pid: u32) -> Option<JobGuard> {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitConflictHunk {
+    pub index: usize,
+    pub current_label: String,
+    pub incoming_label: String,
+    pub current_content: String,
+    pub incoming_content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_content: Option<String>,
+    pub start_line: usize,
+    pub end_line: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitConflictFile {
+    pub path: String,
+    pub hunks: Vec<GitConflictHunk>,
+}
+
+struct ParsedHunkSpan {
+    hunk: GitConflictHunk,
+    start_line_idx: usize,
+    end_line_idx: usize,
+}
+
+fn parse_conflict_spans(content: &str) -> Vec<ParsedHunkSpan> {
+    let norm = content.replace("\r\n", "\n");
+    let lines: Vec<&str> = norm.split('\n').collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+
+    while i < lines.len() {
+        if let Some(cur_rest) = lines[i].strip_prefix("<<<<<<<") {
+            let start_idx = i;
+            let current_label = cur_rest.trim().to_string();
+            let mut cur_lines: Vec<&str> = Vec::new();
+            let mut base_lines: Option<Vec<&str>> = None;
+            let mut inc_lines: Vec<&str> = Vec::new();
+            let mut state = 0u8; // 0 = current, 1 = base, 2 = incoming
+            let mut end_idx = None;
+            let mut incoming_label = String::new();
+            let mut j = i + 1;
+
+            while j < lines.len() {
+                let line = lines[j];
+                if state == 0 && line.starts_with("|||||||") {
+                    base_lines = Some(Vec::new());
+                    state = 1;
+                } else if (state == 0 || state == 1) && line.starts_with("=======") && line.trim() == "=======" {
+                    state = 2;
+                } else if state == 2 {
+                    if let Some(inc_rest) = line.strip_prefix(">>>>>>>") {
+                        incoming_label = inc_rest.trim().to_string();
+                        end_idx = Some(j);
+                        break;
+                    }
+                    inc_lines.push(line);
+                } else if state == 1 {
+                    if let Some(ref mut bl) = base_lines {
+                        bl.push(line);
+                    }
+                } else {
+                    cur_lines.push(line);
+                }
+                j += 1;
+            }
+
+            if let Some(end_line_idx) = end_idx {
+                let idx = out.len();
+                out.push(ParsedHunkSpan {
+                    hunk: GitConflictHunk {
+                        index: idx,
+                        current_label,
+                        incoming_label,
+                        current_content: cur_lines.join("\n"),
+                        incoming_content: inc_lines.join("\n"),
+                        base_content: base_lines.map(|b| b.join("\n")),
+                        start_line: start_idx + 1,
+                        end_line: end_line_idx + 1,
+                    },
+                    start_line_idx: start_idx,
+                    end_line_idx,
+                });
+                i = end_line_idx + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    out
+}
+
+pub fn parse_conflict_hunks(content: &str) -> Vec<GitConflictHunk> {
+    parse_conflict_spans(content)
+        .into_iter()
+        .map(|s| s.hunk)
+        .collect()
+}
+
+pub fn scan_git_conflicts(workspace_root: &Path) -> Result<Vec<GitConflictFile>> {
+    let canon = crate::security::dunce_canonicalize(workspace_root)
+        .map_err(|_| anyhow!("Workspace root not found: {}", workspace_root.display()))?;
+    if !canon.is_dir() {
+        return Err(anyhow!("Workspace root must be a directory"));
+    }
+
+    let mut seen_rel = std::collections::BTreeSet::<String>::new();
+
+    // 1. Check git unmerged files if workspace is inside a git repo
+    let mut git_cmd = std::process::Command::new("git");
+    git_cmd
+        .current_dir(&canon)
+        .args(["diff", "--name-only", "--diff-filter=U"]);
+    let scrubbed = scrub_child_env(&BTreeMap::new());
+    git_cmd.env_clear();
+    git_cmd.envs(&scrubbed);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        git_cmd.creation_flags(0x0800_0000);
+    }
+    if let Ok(out) = git_cmd.output() {
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let clean = line.trim().replace('\\', "/");
+                if !clean.is_empty() {
+                    seen_rel.insert(clean);
+                }
+            }
+        }
+    }
+
+    // 2. Also walk workspace text files so working-tree conflict markers are always discovered
+    let walker = WalkDir::new(&canon)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            if e.file_type().is_dir() {
+                let name = e.file_name().to_string_lossy();
+                return !matches!(
+                    name.as_ref(),
+                    ".git" | "node_modules" | "target" | "dist" | "build" | ".geminibots" | ".gemini-bots"
+                );
+            }
+            true
+        });
+
+    for entry in walker.flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.len() > 2 * 1024 * 1024 {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(entry.path()) else {
+            continue;
+        };
+        if bytes.contains(&0) {
+            continue;
+        }
+        let text = decode_lossy_utf8_or_cp1251(&bytes);
+        if text.contains("<<<<<<<") && text.contains("=======") && text.contains(">>>>>>>") {
+            if let Ok(rel) = entry.path().strip_prefix(&canon) {
+                seen_rel.insert(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+
+    let mut files = Vec::new();
+    for rel in seen_rel {
+        if let Ok(abs) = resolve_within_workspace(&canon, &rel) {
+            if let Ok(bytes) = std::fs::read(&abs) {
+                if bytes.contains(&0) {
+                    continue;
+                }
+                let text = decode_lossy_utf8_or_cp1251(&bytes);
+                let hunks = parse_conflict_hunks(&text);
+                if !hunks.is_empty() {
+                    files.push(GitConflictFile { path: rel, hunks });
+                }
+            }
+        }
+    }
+
+    Ok(files)
+}
+
+pub fn smart_merge_conflict_hunk(hunk: &GitConflictHunk, instruction: Option<&str>) -> String {
+    let inst = instruction
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if inst.contains("keep current") || inst.contains("only current") || inst.contains("prefer current") {
+        return hunk.current_content.clone();
+    }
+    if inst.contains("keep incoming") || inst.contains("only incoming") || inst.contains("prefer incoming") {
+        return hunk.incoming_content.clone();
+    }
+    if hunk.current_content.trim().is_empty() {
+        return hunk.incoming_content.clone();
+    }
+    if hunk.incoming_content.trim().is_empty() {
+        return hunk.current_content.clone();
+    }
+    if hunk.current_content == hunk.incoming_content {
+        return hunk.current_content.clone();
+    }
+
+    // Merge line-by-line preserving current lines first, appending non-duplicate incoming lines
+    let mut merged: Vec<String> = Vec::new();
+    let mut existing = std::collections::HashSet::<String>::new();
+    for line in hunk.current_content.lines() {
+        merged.push(line.to_string());
+        let trimmed = line.trim().to_string();
+        if !trimmed.is_empty() {
+            existing.insert(trimmed);
+        }
+    }
+    for line in hunk.incoming_content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if !merged.last().is_some_and(|l| l.is_empty()) {
+                merged.push(String::new());
+            }
+        } else if !existing.contains(trimmed) {
+            merged.push(line.to_string());
+            existing.insert(trimmed.to_string());
+        }
+    }
+    merged.join("\n")
+}
+
+pub async fn resolve_git_conflict_async(
+    db: Option<&crate::db::Database>,
+    workspace_root: &Path,
+    path: &str,
+    hunk_index: Option<usize>,
+    strategy: &str,
+    instruction: Option<&str>,
+    apply: bool,
+) -> std::result::Result<serde_json::Value, (u16, String)> {
+    let strat = strategy.trim().to_ascii_lowercase();
+    if !matches!(strat.as_str(), "current" | "incoming" | "both" | "ai") {
+        return Err((
+            400,
+            format!("Invalid strategy '{strategy}': expected current|incoming|both|ai"),
+        ));
+    }
+    let canon_ws = crate::security::dunce_canonicalize(workspace_root)
+        .map_err(|_| (400, format!("Workspace root not found: {}", workspace_root.display())))?;
+    let abs = resolve_within_workspace(&canon_ws, path).map_err(|e| (400, e.to_string()))?;
+    if !abs.is_file() {
+        return Err((404, format!("Conflicted file not found: {path}")));
+    }
+    let bytes = std::fs::read(&abs).map_err(|e| (500, format!("Failed reading file: {e}")))?;
+    let original = decode_lossy_utf8_or_cp1251(&bytes);
+    let spans = parse_conflict_spans(&original);
+    if spans.is_empty() {
+        return Err((400, format!("No git conflict markers found in '{path}'")));
+    }
+
+    if let Some(target_idx) = hunk_index {
+        if target_idx >= spans.len() {
+            return Err((
+                400,
+                format!("hunk_index {target_idx} out of range (found {} hunks)", spans.len()),
+            ));
+        }
+    }
+
+    let mut ai_replacements: std::collections::HashMap<usize, String> =
+        std::collections::HashMap::new();
+    if strat == "ai" {
+        // Attempt LLM resolution if a connected/configured provider is available; otherwise fallback cleanly
+        if let Some(database) = db {
+            if let Ok(mut providers) = crate::providers::list_providers(database) {
+                providers.sort_by_key(|p| {
+                    if p.is_custom && p.has_key {
+                        0u8
+                    } else if p.has_key && p.id != "gemini_studio" {
+                        1u8
+                    } else if p.has_key {
+                        2u8
+                    } else {
+                        3u8
+                    }
+                });
+                if let Some(prov) = providers.into_iter().find(|p| p.has_key || (p.status == "Ready" && p.default_model.is_some())) {
+                    let cached_models = crate::providers::list_cached_models(database, Some(&prov.id), false).unwrap_or_default();
+                    let model_id_opt = prov
+                        .default_model
+                        .clone()
+                        .or_else(|| cached_models.first().map(|m| m.id.clone()));
+                    if let Some(model_id) = model_id_opt {
+                        for span in &spans {
+                            if hunk_index.is_some_and(|idx| idx != span.hunk.index) {
+                                continue;
+                            }
+                            let user_inst = instruction.unwrap_or("Cleanly combine both changes preserving correctness.");
+                            let prompt = format!(
+                                "Resolve this git merge conflict for `{}`.\nInstruction: {}\n\nCurrent ({}):\n```\n{}\n```\n\nIncoming ({}):\n```\n{}\n```\n\nOutput ONLY the resolved code with zero conflict markers and no markdown fences.",
+                                path,
+                                user_inst,
+                                span.hunk.current_label,
+                                span.hunk.current_content,
+                                span.hunk.incoming_label,
+                                span.hunk.incoming_content
+                            );
+                            let msgs = vec![crate::providers::ChatMessagePayload {
+                                role: "user".to_string(),
+                                content: prompt,
+                                reasoning_content: None,
+                                content_parts: None,
+                                tool_call_id: None,
+                                tool_calls: None,
+                            }];
+                            if let Ok(res) = tokio::time::timeout(
+                                Duration::from_secs(10),
+                                crate::providers::chat_completion(
+                                    database,
+                                    &prov.id,
+                                    &model_id,
+                                    &msgs,
+                                    &[],
+                                    2048,
+                                ),
+                            )
+                            .await
+                            {
+                                if let Ok(completion) = res {
+                                    let cleaned = completion
+                                        .content
+                                        .trim()
+                                        .trim_start_matches("```")
+                                        .trim_end_matches("```")
+                                        .trim()
+                                        .to_string();
+                                    if !cleaned.is_empty()
+                                        && !cleaned.contains("<<<<<<<")
+                                        && !cleaned.contains(">>>>>>>")
+                                    {
+                                        ai_replacements.insert(span.hunk.index, cleaned);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let had_crlf = original.contains("\r\n");
+    let had_trailing_nl = original.ends_with('\n');
+    let norm = original.replace("\r\n", "\n");
+    let lines: Vec<&str> = norm.split('\n').collect();
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut cursor = 0usize;
+
+    for span in &spans {
+        while cursor < span.start_line_idx {
+            out_lines.push(lines[cursor].to_string());
+            cursor += 1;
+        }
+        let should_resolve = hunk_index.is_none_or(|idx| idx == span.hunk.index);
+        if should_resolve {
+            let replacement = match strat.as_str() {
+                "current" => span.hunk.current_content.clone(),
+                "incoming" => span.hunk.incoming_content.clone(),
+                "both" => {
+                    if span.hunk.current_content.is_empty() {
+                        span.hunk.incoming_content.clone()
+                    } else if span.hunk.incoming_content.is_empty() {
+                        span.hunk.current_content.clone()
+                    } else {
+                        format!(
+                            "{}\n{}",
+                            span.hunk.current_content, span.hunk.incoming_content
+                        )
+                    }
+                }
+                "ai" => ai_replacements
+                    .remove(&span.hunk.index)
+                    .unwrap_or_else(|| smart_merge_conflict_hunk(&span.hunk, instruction)),
+                _ => unreachable!(),
+            };
+            if !replacement.is_empty() {
+                for l in replacement.replace("\r\n", "\n").lines() {
+                    out_lines.push(l.to_string());
+                }
+            }
+        } else {
+            for l in &lines[span.start_line_idx..=span.end_line_idx] {
+                out_lines.push((*l).to_string());
+            }
+        }
+        cursor = span.end_line_idx + 1;
+    }
+    while cursor < lines.len() {
+        out_lines.push(lines[cursor].to_string());
+        cursor += 1;
+    }
+
+    // Avoid extra trailing empty element from split('\n') on trailing newline
+    if had_trailing_nl && out_lines.last().is_some_and(|l| l.is_empty()) {
+        out_lines.pop();
+    }
+    let sep = if had_crlf { "\r\n" } else { "\n" };
+    let mut resolved_content = out_lines.join(sep);
+    if had_trailing_nl && !resolved_content.ends_with('\n') && !resolved_content.is_empty() {
+        resolved_content.push_str(sep);
+    }
+
+    let rel_path = abs
+        .strip_prefix(&canon_ws)
+        .unwrap_or(&abs)
+        .to_string_lossy()
+        .replace('\\', "/");
+
+    let diff = TextDiff::from_lines(&original, &resolved_content)
+        .unified_diff()
+        .context_radius(3)
+        .header(&format!("a/{rel_path}"), &format!("b/{rel_path}"))
+        .to_string();
+
+    if apply {
+        let tmp = abs.with_extension("tmp.geminibots");
+        std::fs::write(&tmp, resolved_content.as_bytes())
+            .map_err(|e| (500, format!("Failed writing resolved file: {e}")))?;
+        std::fs::rename(&tmp, &abs)
+            .map_err(|e| (500, format!("Failed finalizing resolved file: {e}")))?;
+        crate::checkpoints::record_runtime_write(&canon_ws, &abs);
+        if parse_conflict_hunks(&resolved_content).is_empty() && canon_ws.join(".git").exists() {
+            let mut add_cmd = std::process::Command::new("git");
+            add_cmd.current_dir(&canon_ws).args(["add", "--", &rel_path]);
+            let scrubbed = scrub_child_env(&BTreeMap::new());
+            add_cmd.env_clear();
+            add_cmd.envs(&scrubbed);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                add_cmd.creation_flags(0x0800_0000);
+            }
+            let _ = add_cmd.output();
+        }
+    }
+
+    let remaining_conflicts = parse_conflict_hunks(&resolved_content).len();
+    Ok(serde_json::json!({
+        "ok": true,
+        "path": rel_path,
+        "strategy": strat,
+        "resolved_content": resolved_content,
+        "diff": diff,
+        "applied": apply,
+        "remaining_conflicts": remaining_conflicts,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1246,5 +1719,41 @@ mod tests {
             "Updated `src/real.ts` and referenced `src/ghost_file.ts`.",
         );
         assert_eq!(missing, vec!["src/ghost_file.ts"]);
+    }
+
+    #[tokio::test]
+    async fn merge_conflict_scanner_and_strategies_resolve_cleanly() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path();
+        let conflicted = "const a = 1;\n<<<<<<< HEAD\nconst b = 'ours';\nconst shared = true;\n=======\nconst b = 'theirs';\nconst extra = 42;\n>>>>>>> feat/branch\nconst end = 9;\n";
+        std::fs::write(ws.join("conflict.ts"), conflicted).unwrap();
+
+        let files = scan_git_conflicts(ws).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "conflict.ts");
+        assert_eq!(files[0].hunks.len(), 1);
+        assert_eq!(files[0].hunks[0].current_label, "HEAD");
+        assert_eq!(files[0].hunks[0].incoming_label, "feat/branch");
+
+        // Preview-only current strategy (apply = false)
+        let cur_preview = resolve_git_conflict_async(None, ws, "conflict.ts", Some(0), "current", None, false)
+            .await
+            .unwrap();
+        assert_eq!(cur_preview["applied"], false);
+        assert!(cur_preview["resolved_content"].as_str().unwrap().contains("ours"));
+        assert!(!cur_preview["resolved_content"].as_str().unwrap().contains("<<<<<<<"));
+        assert!(std::fs::read_to_string(ws.join("conflict.ts")).unwrap().contains("<<<<<<<"));
+
+        // Apply AI fallback merge (apply = true)
+        let ai_applied = resolve_git_conflict_async(None, ws, "conflict.ts", None, "ai", None, true)
+            .await
+            .unwrap();
+        assert_eq!(ai_applied["applied"], true);
+        assert_eq!(ai_applied["remaining_conflicts"], 0);
+        let on_disk = std::fs::read_to_string(ws.join("conflict.ts")).unwrap();
+        assert!(!on_disk.contains("<<<<<<<"));
+        assert!(!on_disk.contains("======="));
+        assert!(!on_disk.contains(">>>>>>>"));
+        assert!(on_disk.contains("extra = 42"));
     }
 }

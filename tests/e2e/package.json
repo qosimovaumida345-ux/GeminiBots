@@ -4,7 +4,15 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "vitest run"
+    "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test:baseline": "vitest run e2e.test.ts",
+    "test:infra": "vitest run suites/infra-smoke.test.ts",
+    "test:tier1": "vitest run suites/tier1-m1-m2.test.ts suites/tier1-m3-m4.test.ts",
+    "test:tier2": "vitest run suites/tier2-m1-m2.test.ts suites/tier2-m3-m4.test.ts",
+    "test:tier3": "vitest run suites/tier3-combinations.test.ts",
+    "test:tier4": "vitest run suites/tier4-scenarios.test.ts",
+    "test:tiers": "vitest run suites/tier1-m1-m2.test.ts suites/tier1-m3-m4.test.ts suites/tier2-m1-m2.test.ts suites/tier2-m3-m4.test.ts suites/tier3-combinations.test.ts suites/tier4-scenarios.test.ts"
   },
   "dependencies": {
     "playwright": "^1.51.0"

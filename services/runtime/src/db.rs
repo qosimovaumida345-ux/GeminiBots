@@ -392,6 +392,70 @@ CREATE TABLE IF NOT EXISTS connector_workspace_bindings (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (workspace_root, connector_id)
 );
+
+CREATE TABLE IF NOT EXISTS run_metrics (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    conversation_id TEXT,
+    workspace_root TEXT,
+    provider_id TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    reasoning_effort TEXT NOT NULL DEFAULT 'adaptive',
+    status TEXT NOT NULL,
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL NOT NULL DEFAULT 0.0,
+    tokens_per_sec REAL NOT NULL DEFAULT 0.0,
+    ttft_ms INTEGER NOT NULL DEFAULT 0,
+    thinking_ms INTEGER NOT NULL DEFAULT 0,
+    llm_ms INTEGER NOT NULL DEFAULT 0,
+    tool_ms INTEGER NOT NULL DEFAULT 0,
+    total_ms INTEGER NOT NULL DEFAULT 0,
+    error_message TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_run_metrics_created_at ON run_metrics(created_at);
+CREATE INDEX IF NOT EXISTS idx_run_metrics_workspace ON run_metrics(workspace_root);
+
+CREATE TABLE IF NOT EXISTS workspace_worktrees (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT,
+    run_id TEXT,
+    workspace_root TEXT NOT NULL,
+    worktree_path TEXT NOT NULL UNIQUE,
+    branch_name TEXT NOT NULL,
+    base_branch TEXT,
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_worktrees_ws_conv ON workspace_worktrees(workspace_root, conversation_id);
+
+CREATE TABLE IF NOT EXISTS workspace_checkpoints (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT,
+    workspace_root TEXT NOT NULL,
+    storage_dir TEXT NOT NULL,
+    file_count INTEGER NOT NULL DEFAULT 0,
+    total_bytes INTEGER NOT NULL DEFAULT 0,
+    manifest_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_checkpoints_workspace ON workspace_checkpoints(workspace_root, created_at);
+
+CREATE TABLE IF NOT EXISTS arena_sessions (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT,
+    workspace_root TEXT,
+    prompt TEXT NOT NULL,
+    status TEXT NOT NULL,
+    results_json TEXT NOT NULL DEFAULT '[]',
+    winner TEXT,
+    applied_at TEXT,
+    created_at TEXT NOT NULL
+);
 "#;
 
 impl Database {
@@ -537,6 +601,26 @@ impl Database {
         conn.execute_batch(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_browser_profiles_dir_sub ON browser_profiles(LOWER(user_data_dir), COALESCE(profile_directory, ''));",
         )?;
+
+        // Idempotent bots.reasoning_effort upgrade (F13)
+        let bot_cols: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(bots)")?;
+            let mapped = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            mapped.filter_map(|x| x.ok()).collect()
+        };
+        if !bot_cols.iter().any(|c| c == "reasoning_effort") {
+            let _ = conn.execute_batch(
+                "ALTER TABLE bots ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT 'adaptive';",
+            );
+        }
+        let wt_cols: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(workspace_worktrees)")?;
+            let mapped = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            mapped.filter_map(|x| x.ok()).collect()
+        };
+        if !wt_cols.is_empty() && !wt_cols.iter().any(|c| c == "run_id") {
+            let _ = conn.execute_batch("ALTER TABLE workspace_worktrees ADD COLUMN run_id TEXT;");
+        }
 
         let current: i64 = conn
             .query_row("SELECT COALESCE(MAX(version), 0) FROM schema_version", [], |r| r.get(0))

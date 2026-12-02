@@ -10,6 +10,54 @@ use tauri::{
 use tauri_plugin_shell::process::CommandChild;
 use tauri_plugin_shell::ShellExt;
 
+pub const HANDS_FREE_HOTKEY_LABEL: &str = "Ctrl+Shift+Space";
+
+pub fn build_handsfree_hotkey_payload() -> serde_json::Value {
+    serde_json::json!({
+        "hotkey": HANDS_FREE_HOTKEY_LABEL,
+        "source": "global_hotkey",
+    })
+}
+
+#[cfg(windows)]
+fn spawn_global_pet_hotkey_listener(app_handle: tauri::AppHandle) {
+    let _ = std::thread::Builder::new()
+        .name("pet-global-hotkey".to_string())
+        .spawn(move || {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                RegisterHotKey, UnregisterHotKey, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_SPACE,
+            };
+            use windows_sys::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY};
+
+            const HOTKEY_ID: i32 = 1;
+            let modifiers = MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT;
+            let registered =
+                unsafe { RegisterHotKey(std::ptr::null_mut(), HOTKEY_ID, modifiers, VK_SPACE as u32) };
+            if registered == 0 {
+                eprintln!(
+                    "[tauri] RegisterHotKey(Ctrl+Shift+Space) failed ({}); continuing without global hotkey",
+                    std::io::Error::last_os_error()
+                );
+                return;
+            }
+
+            let mut msg: MSG = unsafe { std::mem::zeroed() };
+            while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
+                if msg.message == WM_HOTKEY && msg.wParam as i32 == HOTKEY_ID {
+                    if let Some(pet) = app_handle.get_webview_window("pet") {
+                        let _ = pet.show();
+                        let _ = pet.set_focus();
+                    }
+                    let _ = app_handle.emit("pet-handsfree-trigger", build_handsfree_hotkey_payload());
+                }
+            }
+
+            unsafe {
+                UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID);
+            }
+        });
+}
+
 #[cfg(windows)]
 pub struct JobGuard(windows_sys::Win32::Foundation::HANDLE);
 
@@ -941,6 +989,9 @@ pub fn run() {
                     .build(app);
             }
 
+            #[cfg(windows)]
+            spawn_global_pet_hotkey_listener(app.handle().clone());
+
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -1129,5 +1180,13 @@ mod tests {
         let frames = parse_sse_byte_frames(&mut buf);
         assert_eq!(frames, vec!["{\"action_summary\":\"Atlas · click\"}"]);
         assert_eq!(String::from_utf8_lossy(&buf), "data: {\"phase\":\"done\"}");
+    }
+
+    #[test]
+    fn handsfree_global_hotkey_metadata_matches_spec() {
+        assert_eq!(HANDS_FREE_HOTKEY_LABEL, "Ctrl+Shift+Space");
+        let payload = build_handsfree_hotkey_payload();
+        assert_eq!(payload["hotkey"], "Ctrl+Shift+Space");
+        assert_eq!(payload["source"], "global_hotkey");
     }
 }

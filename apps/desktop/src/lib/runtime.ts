@@ -46,6 +46,8 @@ export interface ModelMetadata {
   } | null;
 }
 
+export type ReasoningEffortLevel = 'low' | 'medium' | 'high' | 'adaptive';
+
 export interface BotProfile {
   id: string;
   slug: string;
@@ -55,6 +57,7 @@ export interface BotProfile {
   model_policy: string;
   preferred_provider_id: string | null;
   preferred_model_id: string | null;
+  reasoning_effort?: ReasoningEffortLevel;
   enabled_skills: string[];
   version?: number;
 }
@@ -113,6 +116,8 @@ export type RunEventKind =
   | 'tool_started'
   | 'tool_completed'
   | 'approval_required'
+  | 'user_choice_requested'
+  | 'user_choice_resolved'
   | 'plan_preview'
   | 'plan_updated'
   | 'folder_tree_artifact'
@@ -134,13 +139,45 @@ export type RunEventKind =
   | 'hallucination_check'
   | 'context_compacted'
   | 'vision_analyzing'
+  | 'step_completed'
+  | 'external_edit'
+  | 'run_telemetry'
   | (string & {});
+
+export interface RunUsageMetrics {
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  total_tokens?: number;
+  thinking_tokens?: number;
+  cached_tokens?: number;
+  estimated_cost_usd?: number | null;
+}
+
+export interface RunEventPayload {
+  step_index?: number;
+  model?: string;
+  model_id?: string;
+  reasoning_effort?: ReasoningEffortLevel | string;
+  adaptive_mode?: boolean;
+  adaptive_reason?: string;
+  tokens_per_sec?: number | null;
+  ttft_ms?: number | null;
+  thinking_ms?: number | null;
+  llm_ms?: number | null;
+  tool_ms?: number | null;
+  total_ms?: number | null;
+  usage?: RunUsageMetrics | null;
+  external_edits?: ExternalEditItem[];
+  inline_diff?: string | null;
+  [key: string]: unknown;
+}
 
 export type RunStatus =
   | 'queued'
   | 'running'
   | 'waiting_approval'
   | 'waiting_handover'
+  | 'waiting_choice'
   | 'retrying'
   | 'completed'
   | 'failed'
@@ -182,6 +219,9 @@ export interface RunStartPayload {
   browser_profile_id?: string | null;
   auto_verify?: boolean;
   queue_if_busy?: boolean;
+  reasoning_effort?: ReasoningEffortLevel | string;
+  isolate_worktree?: boolean;
+  worktree_path?: string | null;
 }
 
 export interface RunStartResponse {
@@ -203,7 +243,7 @@ export interface RunEvent {
   tool_call_id: string | null;
   summary: string;
   artifact_id: string | null;
-  payload: Record<string, unknown>;
+  payload: RunEventPayload;
 }
 
 export interface ContextBreakdown {
@@ -285,6 +325,38 @@ export interface UpdateCheckInfo {
     install?: () => Promise<void>;
     downloadAndInstall: (onEvent?: (ev: any) => void) => Promise<void>;
   } | null;
+}
+
+export interface WorkspacePromptCommand {
+  name: string;
+  slug: string;
+  description: string;
+  argument_hint?: string | null;
+  body: string;
+  path: string;
+}
+
+export interface UserChoiceOption {
+  id: string;
+  label: string;
+  description?: string | null;
+}
+
+export interface UserChoiceRequestPayload {
+  choice_id: string;
+  run_id: string;
+  tool_call_id?: string | null;
+  title: string;
+  question: string;
+  options: UserChoiceOption[];
+  allow_multiple?: boolean;
+  allow_custom?: boolean;
+}
+
+export interface SubmitUserChoicePayload {
+  choice_id: string;
+  selected_ids: string[];
+  custom_text?: string;
 }
 
 export interface PreviewStatus {
@@ -411,6 +483,16 @@ export interface ChatMessage {
   bot_name?: string | null;
   worker_reports?: WorkerReportItem[];
   citations?: SearchCitation[];
+  model_id?: string | null;
+  reasoning_effort?: ReasoningEffortLevel | string | null;
+  adaptive_mode?: boolean;
+  tokens_per_sec?: number | null;
+  ttft_ms?: number | null;
+  thinking_ms?: number | null;
+  llm_ms?: number | null;
+  tool_ms?: number | null;
+  total_ms?: number | null;
+  usage?: RunUsageMetrics | null;
 }
 
 export interface RuntimeConnection {
@@ -427,9 +509,16 @@ export async function detectRuntimeConnection(): Promise<RuntimeConnection> {
       return info;
     } catch {}
   }
+  const runtimeOverride = win.__GEMINI_BOTS_RUNTIME__ as Partial<RuntimeConnection> | undefined;
   return {
-    baseUrl: (import.meta as any).env?.VITE_RUNTIME_URL || 'http://127.0.0.1:43111',
-    token: (import.meta as any).env?.VITE_RUNTIME_TOKEN || '',
+    baseUrl:
+      (typeof runtimeOverride?.baseUrl === 'string' && runtimeOverride.baseUrl) ||
+      (import.meta as any).env?.VITE_RUNTIME_URL ||
+      'http://127.0.0.1:43111',
+    token:
+      (typeof runtimeOverride?.token === 'string' && runtimeOverride.token) ||
+      (import.meta as any).env?.VITE_RUNTIME_TOKEN ||
+      '',
   };
 }
 
@@ -522,6 +611,21 @@ export class RuntimeApiClient {
 
   async getConnectorPresets(): Promise<{ presets: ConnectorPreset[] }> {
     return this.req('/api/connectors/presets');
+  }
+
+  async installMcpPreset(
+    id: string,
+    body?: {
+      secret_id?: string | null;
+      auto_link_connector?: boolean;
+      args?: string[];
+      env?: Record<string, string>;
+    },
+  ): Promise<{ ok: boolean; server: any }> {
+    return this.req(`/api/mcp/presets/${encodeURIComponent(id)}/install`, {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
+    });
   }
 
   async importMcpJson(rawJson: string): Promise<{
@@ -790,6 +894,31 @@ export class RuntimeApiClient {
     };
   }
 
+  async captureScreenRegion(region: CaptureRegionRect): Promise<{
+    ok?: boolean;
+    data_url: string;
+    capture?: { data_url: string; width?: number; height?: number; region?: CaptureRegionRect };
+  }> {
+    const raw = await this.req<any>('/api/computer/capture', {
+      method: 'POST',
+      body: JSON.stringify({
+        region: {
+          x: Math.round(region.x),
+          y: Math.round(region.y),
+          width: Math.max(1, Math.round(region.width)),
+          height: Math.max(1, Math.round(region.height)),
+        },
+      }),
+    });
+    const cap = raw?.capture || raw || {};
+    const dataUrl = String(cap.data_url || raw?.data_url || '');
+    return {
+      ok: raw?.ok ?? Boolean(dataUrl),
+      data_url: dataUrl,
+      capture: raw?.capture || (dataUrl ? { data_url: dataUrl, width: region.width, height: region.height, region } : undefined),
+    };
+  }
+
   async readClipboard(redact = true): Promise<{ text: string }> {
     return this.req('/api/clipboard/read', {
       method: 'POST',
@@ -1017,9 +1146,23 @@ export class RuntimeApiClient {
     });
   }
 
+  async submitUserChoice(
+    runId: string,
+    payload: SubmitUserChoicePayload,
+  ): Promise<{ ok: boolean }> {
+    return this.req(`/api/runs/${encodeURIComponent(runId)}/choice`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
   // --- External Service Connectors (GitHub, Render, Vercel, Supabase, Neon, Cloudflare, Linear, Slack/Discord) ---
 
   async listConnectors(): Promise<{ connectors: ServiceConnectorRecord[] }> {
+    return this.req('/api/connectors');
+  }
+
+  async getConnectors(): Promise<{ connectors: ServiceConnectorRecord[] }> {
     return this.req('/api/connectors');
   }
 
@@ -1424,6 +1567,15 @@ export class RuntimeApiClient {
     );
   }
 
+  async getWorkspacePrompts(
+    workspaceRoot: string,
+  ): Promise<{ prompts: WorkspacePromptCommand[] }> {
+    if (!workspaceRoot.trim()) return { prompts: [] };
+    return this.req(
+      `/api/workspaces/prompts?workspace_root=${encodeURIComponent(workspaceRoot)}`,
+    );
+  }
+
   async saveWorkspaceRules(
     workspaceRoot: string,
     content: string,
@@ -1442,6 +1594,13 @@ export class RuntimeApiClient {
 
   async getConversationDiffs(convId: string): Promise<{ diffs: RunFileDiffItem[] }> {
     return this.req(`/api/conversations/${encodeURIComponent(convId)}/diffs`);
+  }
+
+  async getWorkspaceDiffs(
+    workspaceRoot: string,
+  ): Promise<{ diffs: RunFileDiffItem[]; latest_run_id?: string | null }> {
+    if (!workspaceRoot.trim()) return { diffs: [], latest_run_id: null };
+    return this.req(`/api/workspaces/diffs?workspace_root=${encodeURIComponent(workspaceRoot)}`);
   }
 
   async undoRunChanges(runId: string, path?: string): Promise<UndoRunResult> {
@@ -1794,6 +1953,227 @@ export class RuntimeApiClient {
       body: JSON.stringify({ workspace_root: workspaceRoot, install }),
     });
   }
+
+  // --- M2-M4: Merge Conflicts, Interactive Terminal, Compare Arena, Save Skill, Analytics, Worktrees, Checkpoints, External Edits ---
+
+  async getWorkspaceConflicts(
+    workspaceRoot: string,
+  ): Promise<{ ok?: boolean; workspace_root?: string; conflicts: WorkspaceConflictFile[] }> {
+    if (!workspaceRoot.trim()) return { conflicts: [] };
+    return this.req(
+      `/api/workspaces/git/conflicts?workspace_root=${encodeURIComponent(workspaceRoot)}`,
+    );
+  }
+
+  async resolveWorkspaceConflict(
+    payload: ResolveConflictPayload,
+  ): Promise<{
+    ok: boolean;
+    applied?: boolean;
+    path?: string;
+    remaining_conflicts?: number;
+    resolved_content?: string;
+    resolved_text?: string;
+    resolution?: string;
+  }> {
+    return this.req('/api/workspaces/git/resolve-conflict', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  getTerminalWsUrl(
+    workspaceRoot: string,
+    shell: 'powershell' | 'cmd' = 'powershell',
+  ): string {
+    const base = this.conn.baseUrl.replace(/\/+$/, '').replace(/^http/i, 'ws');
+    const qs = new URLSearchParams();
+    if (this.conn.token) {
+      qs.set('token', this.conn.token);
+    }
+    if (workspaceRoot.trim()) {
+      qs.set('workspace_root', workspaceRoot);
+    }
+    qs.set('shell', shell);
+    return `${base}/api/terminal/ws?${qs.toString()}`;
+  }
+
+  async compareRuns(payload: {
+    conversation_id?: string | null;
+    workspace_root?: string | null;
+    prompt: string;
+    candidate_a: CompareCandidateSpec;
+    candidate_b: CompareCandidateSpec;
+  }): Promise<CompareRunsResponse> {
+    return this.req('/api/runs/compare', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async applyCompareWinner(
+    arenaId: string,
+    payload: {
+      winner: 'a' | 'b';
+      conversation_id?: string | null;
+      workspace_root?: string | null;
+    },
+  ): Promise<{
+    ok: boolean;
+    winner: 'a' | 'b';
+    applied_files?: string[];
+    changed_files?: string[];
+    run_id?: string | null;
+    assistant_message?: ChatMessage | null;
+  }> {
+    return this.req(`/api/runs/compare/${encodeURIComponent(arenaId)}/apply-winner`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async saveWorkflowAsSkill(
+    payload: SaveSkillPayload,
+  ): Promise<{ ok: boolean; skill?: any; schedule?: any; path?: string; skill_path?: string }> {
+    return this.req('/api/workflows/save-skill', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async getAnalytics(params: {
+    days: 7 | 30;
+    workspace_root?: string | null;
+  }): Promise<AnalyticsResponse> {
+    const qs = new URLSearchParams({ days: String(params.days) });
+    if (params.workspace_root && params.workspace_root.trim()) {
+      qs.set('workspace_root', params.workspace_root);
+    }
+    return this.req(`/api/analytics?${qs.toString()}`);
+  }
+
+  async listWorktrees(
+    workspaceRoot: string,
+  ): Promise<{ ok?: boolean; worktrees: WorktreeInfo[] }> {
+    if (!workspaceRoot.trim()) return { worktrees: [] };
+    return this.req(
+      `/api/workspaces/worktrees?workspace_root=${encodeURIComponent(workspaceRoot)}`,
+    );
+  }
+
+  async mergeWorktree(payload: {
+    workspace_root: string;
+    worktree_id: string;
+  }): Promise<{
+    ok: boolean;
+    merged?: boolean;
+    branch?: string;
+    conflicts?: WorkspaceConflictFile[] | string[];
+    conflict_files?: string[];
+    error?: string;
+    message?: string;
+  }> {
+    return this.req('/api/workspaces/worktrees/merge', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async deleteWorktree(
+    id: string,
+    workspaceRoot: string,
+  ): Promise<{ ok: boolean; removed?: boolean }> {
+    const qs = workspaceRoot.trim()
+      ? `?workspace_root=${encodeURIComponent(workspaceRoot)}`
+      : '';
+    return this.req(`/api/workspaces/worktrees/${encodeURIComponent(id)}${qs}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async listCheckpoints(
+    workspaceRoot: string,
+  ): Promise<{ ok?: boolean; checkpoints: CheckpointInfo[] }> {
+    if (!workspaceRoot.trim()) return { checkpoints: [] };
+    return this.req(
+      `/api/workspaces/checkpoints?workspace_root=${encodeURIComponent(workspaceRoot)}`,
+    );
+  }
+
+  async createCheckpoint(payload: {
+    workspace_root: string;
+    name: string;
+  }): Promise<{ ok: boolean; checkpoint: CheckpointInfo }> {
+    return this.req('/api/workspaces/checkpoints', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async diffCheckpoint(
+    id: string,
+    workspaceRoot: string,
+  ): Promise<{
+    ok?: boolean;
+    checkpoint_id?: string;
+    diff: string;
+    files?: { path: string; status: string }[];
+  }> {
+    const qs = workspaceRoot.trim()
+      ? `?workspace_root=${encodeURIComponent(workspaceRoot)}`
+      : '';
+    return this.req(
+      `/api/workspaces/checkpoints/${encodeURIComponent(id)}/diff${qs}`,
+    );
+  }
+
+  async restoreCheckpoint(
+    id: string,
+    workspaceRoot: string,
+  ): Promise<{ ok: boolean; restored_files?: string[]; message?: string }> {
+    return this.req(
+      `/api/workspaces/checkpoints/${encodeURIComponent(id)}/restore`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ workspace_root: workspaceRoot }),
+      },
+    );
+  }
+
+  async deleteCheckpoint(
+    id: string,
+    workspaceRoot: string,
+  ): Promise<{ ok: boolean; deleted?: boolean }> {
+    const qs = workspaceRoot.trim()
+      ? `?workspace_root=${encodeURIComponent(workspaceRoot)}`
+      : '';
+    return this.req(
+      `/api/workspaces/checkpoints/${encodeURIComponent(id)}${qs}`,
+      { method: 'DELETE' },
+    );
+  }
+
+  async getExternalEdits(
+    workspaceRoot: string,
+  ): Promise<{ ok?: boolean; external_edits: ExternalEditItem[]; edits?: ExternalEditItem[] }> {
+    if (!workspaceRoot.trim()) return { external_edits: [] };
+    return this.req(
+      `/api/workspaces/external-edits?workspace_root=${encodeURIComponent(workspaceRoot)}`,
+    );
+  }
+
+  async ackExternalEdits(
+    workspaceRoot: string,
+    paths?: string[],
+  ): Promise<{ ok: boolean; remaining?: number }> {
+    return this.req('/api/workspaces/external-edits/ack', {
+      method: 'POST',
+      body: JSON.stringify({
+        workspace_root: workspaceRoot,
+        ...(paths && paths.length > 0 ? { paths } : {}),
+      }),
+    });
+  }
 }
 
 export interface SkillInstallPayload {
@@ -1812,6 +2192,9 @@ export interface ConnectorPreset {
   command_or_url: string;
   args: string[];
   category: string;
+  provider_id?: string | null;
+  connected?: boolean;
+  suggested_secret_id?: string | null;
 }
 
 export interface FreePublicApiEntry {
@@ -2178,6 +2561,7 @@ export interface ServiceConnectorRecord {
   scopes?: string[];
   masked_preview: string;
   api_base_url?: string | null;
+  linked_mcp_preset?: string | null;
   last_checked_at?: string | null;
   last_error?: string | null;
   created_at: string;
@@ -2656,4 +3040,200 @@ export interface LeakScanReport {
   findings: LeakFinding[];
   tracked_env_files: string[];
   gitignore_protected: boolean;
+}
+
+// --- M2-M4 Feature Types ---
+
+export interface WorkspaceConflictHunk {
+  hunk_index?: number;
+  start_line?: number;
+  end_line?: number;
+  current_label?: string;
+  incoming_label?: string;
+  index?: number;
+  current_lines?: string[];
+  incoming_lines?: string[];
+  current_text?: string;
+  incoming_text?: string;
+  current_content?: string;
+  incoming_content?: string;
+  raw_block?: string;
+}
+
+export interface WorkspaceConflictFile {
+  path: string;
+  marker_count?: number;
+  hunks: WorkspaceConflictHunk[];
+  raw_preview?: string;
+}
+
+export interface ResolveConflictPayload {
+  workspace_root: string;
+  path: string;
+  hunk_index?: number;
+  strategy: 'current' | 'incoming' | 'both' | 'ai';
+  instruction?: string;
+  apply?: boolean;
+}
+
+export interface CompareCandidateSpec {
+  provider_id: string;
+  model_id: string;
+  reasoning_effort?: ReasoningEffortLevel | string;
+  label?: string;
+}
+
+export interface CompareCandidateResult {
+  candidate_id?: 'a' | 'b';
+  variant?: 'a' | 'b' | string;
+  run_id?: string | null;
+  provider_id: string;
+  model_id: string;
+  reasoning_effort?: string;
+  status?: string;
+  output?: string;
+  content?: string;
+  tokens_per_sec?: number | null;
+  ttft_ms?: number | null;
+  thinking_ms?: number | null;
+  llm_ms?: number | null;
+  total_ms?: number | null;
+  usage?: RunUsageMetrics | null;
+  diffs?: RunFileDiffItem[];
+  changed_files?: string[];
+  diff_preview?: string | null;
+  error?: string | null;
+}
+
+export interface CompareRunsResponse {
+  ok?: boolean;
+  arena_id: string;
+  prompt?: string;
+  results?: CompareCandidateResult[];
+  candidate_a?: CompareCandidateResult;
+  candidate_b?: CompareCandidateResult;
+  a?: CompareCandidateResult;
+  b?: CompareCandidateResult;
+  winner?: 'a' | 'b' | null;
+}
+
+export interface SaveSkillPayload {
+  conversation_id?: string | null;
+  run_id?: string | null;
+  name: string;
+  description?: string;
+  scope: 'workspace' | 'global';
+  workspace_root?: string | null;
+  instructions?: string;
+  create_schedule?: boolean;
+  cron_expr?: string;
+  timezone?: string;
+}
+
+export interface AnalyticsDailyPoint {
+  date: string;
+  runs: number;
+  completed_runs?: number;
+  failed_runs?: number;
+  total_tokens?: number;
+  tokens?: number;
+  errors?: number;
+  avg_tokens_per_sec?: number;
+  avg_tok_per_sec?: number;
+  avg_latency_ms?: number;
+  cost_usd?: number;
+}
+
+export interface AnalyticsByModelRow {
+  model_id: string;
+  provider_id?: string | null;
+  runs: number;
+  failed_runs?: number;
+  total_tokens?: number;
+  tokens?: number;
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  avg_tokens_per_sec?: number;
+  avg_tok_per_sec?: number;
+  avg_latency_ms?: number;
+  errors?: number;
+  error_rate?: number;
+  total_cost_usd?: number;
+}
+
+export interface AnalyticsByProjectRow {
+  workspace_root: string;
+  project_name?: string;
+  runs: number;
+  failed_runs?: number;
+  total_tokens?: number;
+  tokens?: number;
+  errors?: number;
+  error_rate?: number;
+  total_cost_usd?: number;
+}
+
+export interface AnalyticsSummary {
+  total_runs: number;
+  completed_runs?: number;
+  failed_runs?: number;
+  total_tokens: number;
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  avg_tokens_per_sec?: number;
+  avg_tok_per_sec?: number;
+  avg_latency_ms?: number;
+  error_rate?: number;
+  success_rate?: number;
+  total_cost_usd?: number;
+  estimated_cost_usd?: number;
+}
+
+export interface AnalyticsResponse {
+  days: number;
+  workspace_root?: string | null;
+  summary?: AnalyticsSummary;
+  totals?: AnalyticsSummary;
+  total_runs?: number;
+  total_tokens?: number;
+  avg_tok_per_sec?: number;
+  avg_tokens_per_sec?: number;
+  avg_latency_ms?: number;
+  error_rate?: number;
+  daily_series: AnalyticsDailyPoint[];
+  by_model: AnalyticsByModelRow[];
+  by_project: AnalyticsByProjectRow[];
+}
+
+export interface WorktreeInfo {
+  id: string;
+  conversation_id?: string | null;
+  workspace_root: string;
+  worktree_path: string;
+  branch: string;
+  status?: string;
+  created_at?: string;
+}
+
+export interface CheckpointInfo {
+  id: string;
+  name: string;
+  workspace_root: string;
+  created_at: string;
+  file_count?: number;
+  summary?: string | null;
+}
+
+export interface ExternalEditItem {
+  path: string;
+  kind?: 'modified' | 'created' | 'deleted' | string;
+  detected_at?: string;
+  preview?: string | null;
+}
+
+export interface CaptureRegionRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 }

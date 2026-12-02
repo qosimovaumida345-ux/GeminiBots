@@ -480,6 +480,44 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       });
       expect(quotaAfterStream.json().tokens_used_today).toBe(120);
 
+      // Verify Hydrogen (GLM-5.3-Flash) low vs high chat_template_kwargs & reasoning_effort
+      const hydroLowResp = await app.inject({
+        method: 'POST',
+        url: '/v1/ai/chat/completions',
+        headers: { authorization: `Bearer ${adminJson.access_token}` },
+        payload: {
+          model: 'gemini-4-hydrogen',
+          reasoning_effort: 'low',
+          messages: [{ role: 'user', content: 'Click start' }],
+          stream: false,
+        },
+      });
+      expect(hydroLowResp.statusCode).toBe(200);
+      expect(upstreamCalls[2].body.model).toBe('z-ai/glm-5.3-flash');
+      expect(upstreamCalls[2].body.reasoning_effort).toBe('low');
+      expect(upstreamCalls[2].body.chat_template_kwargs).toEqual({
+        enable_thinking: false,
+        clear_thinking: true,
+      });
+
+      const hydroHighResp = await app.inject({
+        method: 'POST',
+        url: '/v1/ai/chat/completions',
+        headers: { authorization: `Bearer ${adminJson.access_token}` },
+        payload: {
+          model: 'gemini-4-hydrogen',
+          reasoning_effort: 'high',
+          messages: [{ role: 'user', content: 'Plan carefully' }],
+          stream: false,
+        },
+      });
+      expect(hydroHighResp.statusCode).toBe(200);
+      expect(upstreamCalls[3].body.reasoning_effort).toBe('high');
+      expect(upstreamCalls[3].body.chat_template_kwargs).toEqual({
+        enable_thinking: true,
+        clear_thinking: false,
+      });
+
       // Exhaust Basic 5M/day cap -> 429 quota_exceeded across chat, TTS, and STT
       await recordDailyTokens(db, userJson.user.id, 5_000_000);
       const blockedChat = await app.inject({

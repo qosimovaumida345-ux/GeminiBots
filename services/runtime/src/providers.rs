@@ -876,6 +876,172 @@ pub enum StreamDelta {
     Reasoning(String),
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct CompletionRequestOptions<'a> {
+    pub reasoning_effort: Option<&'a str>,
+    pub disable_thinking: bool,
+}
+
+#[derive(Debug, Default)]
+struct ThinkTagSplitter {
+    in_think: bool,
+    pending: String,
+    emitted_content_any: bool,
+}
+
+impl ThinkTagSplitter {
+    fn push<F: FnMut(StreamDelta)>(&mut self, chunk: &str, out_content: &mut String, out_reasoning: &mut String, mut emit: F) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.pending.push_str(chunk);
+        loop {
+            let tag = if self.in_think { "</think>" } else { "<think>" };
+            let lower_pending = self.pending.to_ascii_lowercase();
+            if let Some(pos) = lower_pending.find(tag) {
+                let seg = self.pending[..pos].to_string();
+                self.emit_segment(&seg, out_content, out_reasoning, &mut emit);
+                self.pending.drain(..pos + tag.len());
+                self.in_think = !self.in_think;
+                continue;
+            }
+            let bytes = self.pending.as_bytes();
+            let tag_bytes = tag.as_bytes();
+            let max_k = (tag_bytes.len() - 1).min(bytes.len());
+            let mut hold = 0usize;
+            for k in (1..=max_k).rev() {
+                if bytes[bytes.len() - k..].eq_ignore_ascii_case(&tag_bytes[..k]) {
+                    hold = k;
+                    break;
+                }
+            }
+            let emit_len = bytes.len() - hold;
+            if emit_len > 0 && self.pending.is_char_boundary(emit_len) {
+                let seg = self.pending[..emit_len].to_string();
+                self.emit_segment(&seg, out_content, out_reasoning, &mut emit);
+                self.pending.drain(..emit_len);
+            }
+            break;
+        }
+    }
+
+    fn flush<F: FnMut(StreamDelta)>(&mut self, out_content: &mut String, out_reasoning: &mut String, mut emit: F) {
+        if !self.pending.is_empty() {
+            let tail = std::mem::take(&mut self.pending);
+            self.emit_segment(&tail, out_content, out_reasoning, &mut emit);
+        }
+    }
+
+    fn emit_segment<F: FnMut(StreamDelta)>(&mut self, seg: &str, out_content: &mut String, out_reasoning: &mut String, emit: &mut F) {
+        if seg.is_empty() {
+            return;
+        }
+        if self.in_think {
+            out_reasoning.push_str(seg);
+            emit(StreamDelta::Reasoning(seg.to_string()));
+        } else {
+            let cleaned = if !self.emitted_content_any && !out_reasoning.is_empty() {
+                seg.trim_start_matches(['\r', '\n'])
+            } else {
+                seg
+            };
+            if !cleaned.is_empty() {
+                self.emitted_content_any = true;
+                out_content.push_str(cleaned);
+                emit(StreamDelta::Content(cleaned.to_string()));
+            }
+        }
+    }
+}
+
+fn extract_reasoning_field(obj: &Value) -> Option<String> {
+    if let Some(s) = obj
+        .get("reasoning_content")
+        .or_else(|| obj.get("reasoning"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(s.to_string());
+    }
+    if let Some(arr) = obj.get("reasoning_details").and_then(|v| v.as_array()) {
+        let mut combined = String::new();
+        for item in arr {
+            if let Some(t) = item
+                .get("text")
+                .or_else(|| item.get("summary"))
+                .and_then(|v| v.as_str())
+            {
+                combined.push_str(t);
+            }
+        }
+        if !combined.is_empty() {
+            return Some(combined);
+        }
+    }
+    None
+}
+
+fn apply_studio_reasoning_params(
+    body: &mut Value,
+    effective_kind: &str,
+    effective_model_id: &str,
+    opts: &CompletionRequestOptions<'_>,
+) {
+    let eff = opts
+        .reasoning_effort
+        .map(|r| r.trim().to_ascii_lowercase())
+        .filter(|r| matches!(r.as_str(), "low" | "medium" | "high"))
+        .unwrap_or_else(|| "low".to_string());
+
+    if effective_kind == "gemini_cloud" {
+        body["reasoning_effort"] = if opts.disable_thinking {
+            json!("low")
+        } else {
+            json!(eff)
+        };
+        if opts.disable_thinking {
+            body["chat_template_kwargs"] = json!({
+                "enable_thinking": false,
+                "clear_thinking": true
+            });
+        }
+    } else if effective_kind == "nvidia_nim" {
+        let enable_thinking = if opts.disable_thinking {
+            false
+        } else {
+            matches!(eff.as_str(), "medium" | "high")
+        };
+        if effective_model_id == "minimaxai/minimax-m3.1-flash" {
+            body["chat_template_kwargs"] = json!({ "enable_thinking": enable_thinking });
+            if enable_thinking {
+                body["reasoning_effort"] = json!(eff);
+            }
+        } else if matches!(
+            effective_model_id,
+            "z-ai/glm-5.3-flash" | "nvidia/nemotron-3-ultra-550b-a55b"
+        ) {
+            body["reasoning_effort"] = json!(if opts.disable_thinking { "low" } else { eff.as_str() });
+            body["chat_template_kwargs"] = json!({
+                "enable_thinking": enable_thinking,
+                "clear_thinking": !enable_thinking
+            });
+        } else {
+            body["reasoning_effort"] = json!(if opts.disable_thinking { "low" } else { eff.as_str() });
+        }
+    } else if matches!(
+        effective_kind,
+        "openrouter" | "openai" | "openai_compat" | "azure_openai" | "deepseek" | "xai"
+    ) {
+        if let Some(explicit) = opts
+            .reasoning_effort
+            .map(|r| r.trim().to_ascii_lowercase())
+            .filter(|r| matches!(r.as_str(), "low" | "medium" | "high"))
+        {
+            body["reasoning_effort"] = json!(explicit);
+        }
+    }
+}
+
 pub async fn chat_completion(
     db: &Database,
     provider_id: &str,
@@ -914,22 +1080,26 @@ pub async fn explain_images_with_vision_model(
 
     let vision_msgs = vec![ChatMessagePayload {
         role: "user".into(),
-        content: "Explain this image.".into(),
+        content: "Describe visible controls concisely.".into(),
         reasoning_content: None,
         content_parts: Some(parts),
         tool_call_id: None,
         tool_calls: None,
     }];
 
-    // Primary vision route: Gemini 4 Hydrogen (NVIDIA NIM nvidia/nemotron-3.5-super-vl-120b-a12b)
-    let first_attempt = chat_completion_stream(
+    // Fast headless Vision route: explicit low effort + disable_thinking so screenshots never stall in internal CoT
+    let first_attempt = chat_completion_stream_with_options(
         db,
         "gemini_studio",
         "gemini-4-hydrogen",
         &vision_msgs,
         &[],
-        2048,
-        Some(0.2),
+        640,
+        Some(0.15),
+        CompletionRequestOptions {
+            reasoning_effort: Some("low"),
+            disable_thinking: true,
+        },
         |_| {},
     )
     .await;
@@ -970,8 +1140,10 @@ pub async fn explain_images_with_vision_model(
         .bearer_auth(local_key)
         .json(&json!({
             "model": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
-            "max_tokens": 1024,
-            "temperature": 0.2,
+            "max_tokens": 640,
+            "temperature": 0.15,
+            "reasoning_effort": "low",
+            "chat_template_kwargs": { "enable_thinking": false, "clear_thinking": true },
             "messages": [{ "role": "user", "content": oai_parts }]
         }))
         .send()
@@ -1034,6 +1206,37 @@ pub async fn chat_completion_stream_with_reasoning<F>(
     max_tokens: u64,
     temperature: Option<f32>,
     reasoning_effort: Option<&str>,
+    on_delta: F,
+) -> Result<CompletionResult>
+where
+    F: FnMut(StreamDelta) + Send,
+{
+    chat_completion_stream_with_options(
+        db,
+        provider_id,
+        model_id,
+        messages,
+        tools,
+        max_tokens,
+        temperature,
+        CompletionRequestOptions {
+            reasoning_effort,
+            disable_thinking: false,
+        },
+        on_delta,
+    )
+    .await
+}
+
+pub async fn chat_completion_stream_with_options<F>(
+    db: &Database,
+    provider_id: &str,
+    model_id: &str,
+    messages: &[ChatMessagePayload],
+    tools: &[ToolDefinition],
+    max_tokens: u64,
+    temperature: Option<f32>,
+    opts: CompletionRequestOptions<'_>,
     mut on_delta: F,
 ) -> Result<CompletionResult>
 where
@@ -1578,25 +1781,7 @@ where
                 "max_tokens": max_tokens,
                 "stream": true,
             });
-            let normalized_effort = reasoning_effort
-                .map(|r| r.trim().to_ascii_lowercase())
-                .filter(|r| matches!(r.as_str(), "low" | "medium" | "high"));
-            if effective_kind == "gemini_cloud" {
-                if let Some(ref eff) = normalized_effort {
-                    body["reasoning_effort"] = json!(eff);
-                }
-            } else if effective_kind == "nvidia_nim" {
-                let eff = normalized_effort.as_deref().unwrap_or("low");
-                if effective_model_id == "minimaxai/minimax-m3.1-flash" {
-                    let enable_thinking = matches!(eff, "medium" | "high");
-                    body["chat_template_kwargs"] = json!({ "enable_thinking": enable_thinking });
-                    if enable_thinking {
-                        body["reasoning_effort"] = json!(eff);
-                    }
-                } else {
-                    body["reasoning_effort"] = json!(eff);
-                }
-            }
+            apply_studio_reasoning_params(&mut body, &effective_kind, &effective_model_id, &opts);
             if let Some(temp) = temperature {
                 body["temperature"] = json!(temp);
             }
@@ -1750,19 +1935,20 @@ where
                     .and_then(|c| c.get(0))
                     .ok_or_else(|| anyhow!("Empty choices in upstream response"))?;
                 let msg = choice.get("message").unwrap_or(&Value::Null);
-                let content = msg.get("content").and_then(|c| c.as_str()).unwrap_or("").to_string();
-                let reasoning = msg
-                    .get("reasoning_content")
-                    .or_else(|| msg.get("reasoning"))
-                    .and_then(|r| r.as_str())
-                    .filter(|s| !s.trim().is_empty())
-                    .map(String::from);
-                if let Some(r) = &reasoning {
-                    on_delta(StreamDelta::Reasoning(r.clone()));
+                let raw_content = msg.get("content").and_then(|c| c.as_str()).unwrap_or("");
+                let mut content = String::new();
+                let mut reasoning_acc = extract_reasoning_field(msg).unwrap_or_default();
+                let mut splitter = ThinkTagSplitter::default();
+                if let Some(r) = (!reasoning_acc.is_empty()).then_some(reasoning_acc.clone()) {
+                    on_delta(StreamDelta::Reasoning(r));
                 }
-                if !content.is_empty() {
-                    on_delta(StreamDelta::Content(content.clone()));
-                }
+                splitter.push(raw_content, &mut content, &mut reasoning_acc, &mut on_delta);
+                splitter.flush(&mut content, &mut reasoning_acc, &mut on_delta);
+                let reasoning = if reasoning_acc.trim().is_empty() {
+                    None
+                } else {
+                    Some(reasoning_acc)
+                };
                 let mut out_tools = Vec::new();
                 if let Some(tcs) = msg.get("tool_calls").and_then(|t| t.as_array()) {
                     for tc in tcs {
@@ -1793,6 +1979,7 @@ where
             // Parse OpenAI SSE chunks live!
             let mut content = String::new();
             let mut reasoning = String::new();
+            let mut think_splitter = ThinkTagSplitter::default();
             let mut finish_reason = String::from("stop");
             let mut usage: Option<ProviderUsageRecord> = None;
             let mut tool_acc: std::collections::BTreeMap<usize, (String, String, String)> = std::collections::BTreeMap::new();
@@ -1831,20 +2018,15 @@ where
                             finish_reason = fr.to_string();
                         }
                         if let Some(delta) = choice.get("delta") {
-                            if let Some(rc) = delta
-                                .get("reasoning_content")
-                                .or_else(|| delta.get("reasoning"))
-                                .and_then(|x| x.as_str())
-                            {
+                            if let Some(rc) = extract_reasoning_field(delta) {
                                 if !rc.is_empty() {
-                                    reasoning.push_str(rc);
-                                    on_delta(StreamDelta::Reasoning(rc.to_string()));
+                                    reasoning.push_str(&rc);
+                                    on_delta(StreamDelta::Reasoning(rc));
                                 }
                             }
                             if let Some(c) = delta.get("content").and_then(|x| x.as_str()) {
                                 if !c.is_empty() {
-                                    content.push_str(c);
-                                    on_delta(StreamDelta::Content(c.to_string()));
+                                    think_splitter.push(c, &mut content, &mut reasoning, &mut on_delta);
                                 }
                             }
                             if let Some(tcs) = delta.get("tool_calls").and_then(|x| x.as_array()) {
@@ -1882,6 +2064,7 @@ where
             if !raw_buf.is_empty() {
                 process_sse_line(&raw_buf);
             }
+            think_splitter.flush(&mut content, &mut reasoning, &mut on_delta);
             if let Some(err_msg) = sse_error {
                 if content.is_empty() && tool_acc.is_empty() {
                     let cleaned = if provider.kind == "gemini_studio" {
@@ -2002,5 +2185,44 @@ mod tests {
         let (is_q2, msg2) = format_cloud_429_message(r#"{"error":"Upstream busy, slow down"}"#);
         assert!(!is_q2);
         assert_eq!(msg2, "Upstream busy, slow down");
+    }
+
+    #[test]
+    fn think_tag_splitter_and_studio_reasoning_params_work() {
+        let mut splitter = ThinkTagSplitter::default();
+        let mut out_c = String::new();
+        let mut out_r = String::new();
+        let mut streamed_r = String::new();
+        for chunk in ["<thi", "nk>Check app", " window</th", "ink>\n\nDone!"] {
+            splitter.push(chunk, &mut out_c, &mut out_r, |d| {
+                if let StreamDelta::Reasoning(s) = d {
+                    streamed_r.push_str(&s);
+                }
+            });
+        }
+        splitter.flush(&mut out_c, &mut out_r, |_| {});
+        assert_eq!(out_r, "Check app window");
+        assert_eq!(streamed_r, "Check app window");
+        assert_eq!(out_c, "Done!");
+
+        let mut hydro_low = json!({});
+        apply_studio_reasoning_params(
+            &mut hydro_low,
+            "nvidia_nim",
+            "z-ai/glm-5.3-flash",
+            &CompletionRequestOptions { reasoning_effort: Some("low"), disable_thinking: false },
+        );
+        assert_eq!(hydro_low["reasoning_effort"], "low");
+        assert_eq!(hydro_low["chat_template_kwargs"], json!({ "enable_thinking": false, "clear_thinking": true }));
+
+        let mut vision_body = json!({});
+        apply_studio_reasoning_params(
+            &mut vision_body,
+            "gemini_cloud",
+            "gemini-4-hydrogen",
+            &CompletionRequestOptions { reasoning_effort: Some("high"), disable_thinking: true },
+        );
+        assert_eq!(vision_body["reasoning_effort"], "low");
+        assert_eq!(vision_body["chat_template_kwargs"], json!({ "enable_thinking": false, "clear_thinking": true }));
     }
 }
