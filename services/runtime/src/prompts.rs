@@ -16,6 +16,7 @@ pub const RESERVED_BUILTIN_SLASH: &[&str] = &[
     "nightshift",
     "browser",
     "computer",
+    "image",
     "learn",
     "execute",
     "full",

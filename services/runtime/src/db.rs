@@ -533,7 +533,13 @@ impl Database {
             let mapped = stmt.query_map([], |r| r.get::<_, String>(1))?;
             mapped.filter_map(|x| x.ok()).collect()
         };
-        for col in ["bot_id", "bot_name", "worker_reports_json", "citations_json"] {
+        for col in [
+            "bot_id",
+            "bot_name",
+            "worker_reports_json",
+            "citations_json",
+            "generated_images_json",
+        ] {
             if !msg_cols.iter().any(|c| c == col) {
                 let sql = format!("ALTER TABLE messages ADD COLUMN {col} TEXT");
                 conn.execute_batch(&sql)?;

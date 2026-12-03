@@ -17,6 +17,7 @@ describe('Gemini Bots Web Catalog & SSR Render', () => {
     const commands = SLASH_MODES.map((m) => m.command);
     expect(commands).toEqual(
       expect.arrayContaining([
+        '/image',
         '/plan',
         '/goal',
         '/boost',
@@ -30,6 +31,8 @@ describe('Gemini Bots Web Catalog & SSR Render', () => {
 
     expect(GEMINI_MODELS.map((m) => m.id)).toEqual([
       'gemini-4-ultra',
+      'gemini-4-apex',
+      'gemini-4-vision',
       'gemini-4-carbon',
       'gemini-4-neon',
       'gemini-4-argon',

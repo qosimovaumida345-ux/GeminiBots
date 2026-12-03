@@ -39,12 +39,17 @@ pub fn sanitize_studio_error(raw: &str) -> String {
     out = out
         .replace("https://integrate.api.nvidia.com/v1", "Gemini 4 Studio")
         .replace("integrate.api.nvidia.com", "gemini-studio")
+        .replace("https://img-gen-api-5r9w.onrender.com", "Gemini Image Engine")
+        .replace("img-gen-api-5r9w.onrender.com", "image-engine")
+        .replace("IMAGE_API_KEY", "Image Engine Key")
         .replace("NVIDIA NIM", "Gemini 4 Studio")
         .replace("NVIDIA_NIM_API_KEY", "Cloud AI service key")
         .replace("OPENROUTER_API_KEY", "Cloud voice service key")
         .replace("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", "gemini-4-voice-stt")
         .replace("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning", "gemini-4-voice-stt");
     for (pat, repl) in [
+        (r"https?://img-gen-api[^\s\x22']*", "Gemini Image Engine"),
+        (r"\bgk_[A-Za-z0-9_-]{8,}\b", "[redacted-key]"),
         (r"(?i)\bmoonshotai\b", "gemini-studio"),
         (r"(?i)\bkimi[-_a-z0-9.]*", "gemini-4"),
         (r"(?i)\bnemotron[-_a-z0-9.]*", "gemini-4"),
@@ -131,6 +136,8 @@ pub fn model_supports_vision(model_id: &str) -> bool {
     let lower = model_id.trim().to_ascii_lowercase();
     lower == "gemini-4-hydrogen"
         || lower == "google/gemini-4-hydrogen"
+        || lower == "gemini-4-vision"
+        || lower == "google/gemini-4-vision"
         || lower.contains("-vl-")
         || lower.contains("vision")
         || lower.contains("omni")
@@ -240,6 +247,24 @@ pub const GEMINI_4_ROUTES: &[StudioModelRoute] = &[
         nim_upstream_model: "z-ai/glm-5.3-flash",
         openrouter_upstream_model: "z-ai/glm-5.3-flash",
         tier_order: 4,
+    },
+    StudioModelRoute {
+        display_id: "gemini-4-vision",
+        display_name: "Gemini 4 Vision",
+        context_length: 131_072,
+        max_output_tokens: 16_384,
+        nim_upstream_model: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        openrouter_upstream_model: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        tier_order: 5,
+    },
+    StudioModelRoute {
+        display_id: "gemini-4-apex",
+        display_name: "Gemini 4 Apex",
+        context_length: 1_048_576,
+        max_output_tokens: 32_768,
+        nim_upstream_model: "moonshotai/kimi-k3.1-pro",
+        openrouter_upstream_model: "moonshotai/kimi-k3.1-pro",
+        tier_order: 6,
     },
 ];
 
@@ -1087,38 +1112,40 @@ pub async fn explain_images_with_vision_model(
         tool_calls: None,
     }];
 
-    // Fast headless Vision route: explicit low effort + disable_thinking so screenshots never stall in internal CoT
-    let first_attempt = chat_completion_stream_with_options(
-        db,
-        "gemini_studio",
-        "gemini-4-hydrogen",
-        &vision_msgs,
-        &[],
-        640,
-        Some(0.15),
-        CompletionRequestOptions {
-            reasoning_effort: Some("low"),
-            disable_thinking: true,
-        },
-        |_| {},
-    )
-    .await;
-
+    // Fast headless Vision route: try native 120B VL (gemini-4-vision) then fallback to gemini-4-hydrogen
     let mut primary_err: Option<anyhow::Error> = None;
-    match first_attempt {
-        Ok(res) => {
-            let text = if !res.content.trim().is_empty() {
-                res.content.trim().to_string()
-            } else {
-                res.reasoning_summary.unwrap_or_default().trim().to_string()
-            };
-            if !text.is_empty() {
-                return Ok(text);
+    for vision_model in ["gemini-4-vision", "gemini-4-hydrogen"] {
+        let attempt = chat_completion_stream_with_options(
+            db,
+            "gemini_studio",
+            vision_model,
+            &vision_msgs,
+            &[],
+            640,
+            Some(0.15),
+            CompletionRequestOptions {
+                reasoning_effort: Some("low"),
+                disable_thinking: true,
+            },
+            |_| {},
+        )
+        .await;
+
+        match attempt {
+            Ok(res) => {
+                let text = if !res.content.trim().is_empty() {
+                    res.content.trim().to_string()
+                } else {
+                    res.reasoning_summary.unwrap_or_default().trim().to_string()
+                };
+                if !text.is_empty() {
+                    return Ok(text);
+                }
             }
-        }
-        Err(err) => {
-            tracing::warn!("Primary vision model error: {err}");
-            primary_err = Some(err);
+            Err(err) => {
+                tracing::warn!("Vision model ({vision_model}) error: {err}");
+                primary_err = Some(err);
+            }
         }
     }
 
@@ -2113,7 +2140,7 @@ mod tests {
     #[test]
     fn resolves_gemini_4_display_ids_to_real_coding_upstreams() {
         let cat = gemini_4_studio_catalog("2026-11-29T00:00:00Z");
-        assert_eq!(cat.len(), 5);
+        assert_eq!(cat.len(), 7);
         for m in &cat {
             assert_eq!(m.provider_id, "gemini_studio");
             assert!(m.id.starts_with("gemini-4-"));
@@ -2126,10 +2153,12 @@ mod tests {
             assert!(!route.openrouter_upstream_model.contains(":free"));
         }
         assert!(model_supports_vision("gemini-4-hydrogen"));
+        assert!(model_supports_vision("gemini-4-vision"));
         assert!(!model_supports_vision("gemini-4-ultra"));
         assert!(!model_supports_vision("gemini-4-carbon"));
         assert!(!model_supports_vision("gemini-4-neon"));
         assert!(!model_supports_vision("gemini-4-argon"));
+        assert!(!model_supports_vision("gemini-4-apex"));
         let ultra = cat.iter().find(|m| m.id == "gemini-4-ultra").unwrap();
         assert_eq!(ultra.name, "Gemini 4 Kripton (Leaked)");
     }

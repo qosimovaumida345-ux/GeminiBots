@@ -15,6 +15,7 @@ pub enum ToolActionClass {
     TerminalTestOrBuild,
     TerminalArbitrary,
     BrowserLocalTest,
+    ImageGeneration,
     ExternalPaidOrRelease,
 }
 
@@ -43,6 +44,7 @@ pub fn evaluate_permission_matrix(
             ToolActionClass::TerminalTestOrBuild
             | ToolActionClass::TerminalArbitrary
             | ToolActionClass::BrowserLocalTest
+            | ToolActionClass::ImageGeneration
             | ToolActionClass::ExternalPaidOrRelease => GateDecision::PreviewOnly,
         };
     }
@@ -98,6 +100,11 @@ pub fn evaluate_permission_matrix(
                 GateDecision::RequireApproval
             }
         }
+
+        (_, ToolActionClass::ImageGeneration) => match profile {
+            PermissionProfile::AskEveryTime => GateDecision::RequireApproval,
+            PermissionProfile::AutoApprove | PermissionProfile::FullAccess => GateDecision::Allow,
+        },
 
         (_, ToolActionClass::ExternalPaidOrRelease) => {
             if explicit_external_grant {
@@ -383,6 +390,54 @@ mod tests {
                 false
             ),
             GateDecision::RequireApproval
+        );
+        assert_eq!(
+            evaluate_permission_matrix(
+                &ExecutionMode::PlanOnly,
+                &PermissionProfile::FullAccess,
+                &ToolActionClass::ImageGeneration,
+                true,
+                false,
+                false,
+                false
+            ),
+            GateDecision::PreviewOnly
+        );
+        assert_eq!(
+            evaluate_permission_matrix(
+                &ExecutionMode::Execute,
+                &PermissionProfile::AskEveryTime,
+                &ToolActionClass::ImageGeneration,
+                true,
+                false,
+                false,
+                false
+            ),
+            GateDecision::RequireApproval
+        );
+        assert_eq!(
+            evaluate_permission_matrix(
+                &ExecutionMode::Execute,
+                &PermissionProfile::AutoApprove,
+                &ToolActionClass::ImageGeneration,
+                true,
+                false,
+                false,
+                false
+            ),
+            GateDecision::Allow
+        );
+        assert_eq!(
+            evaluate_permission_matrix(
+                &ExecutionMode::Execute,
+                &PermissionProfile::FullAccess,
+                &ToolActionClass::ImageGeneration,
+                true,
+                false,
+                false,
+                false
+            ),
+            GateDecision::Allow
         );
     }
 

@@ -162,6 +162,22 @@ export const GEMINI_MODELS: GeminiModelCard[] = [
     accent: '#3279F9',
   },
   {
+    id: 'gemini-4-apex',
+    name: 'Gemini 4 Apex',
+    role: 'Frontier Reasoning · Kimi K3.1 Pro',
+    context: '256K ctx',
+    summary: 'Long-horizon architectural synthesis, deep debugging, and complex multi-file coding.',
+    accent: '#2563EB',
+  },
+  {
+    id: 'gemini-4-vision',
+    name: 'Gemini 4 Vision',
+    role: 'Multimodal VL · Nemotron 3.5 Super VL',
+    context: '128K ctx',
+    summary: 'Dedicated visual UI comprehension, screenshot inspection, and high-precision Vision Bridge.',
+    accent: '#60A5FA',
+  },
+  {
     id: 'gemini-4-carbon',
     name: 'Gemini 4 Carbon',
     role: '550B Systems · 42–49 tok/s',
@@ -196,6 +212,14 @@ export const GEMINI_MODELS: GeminiModelCard[] = [
 ];
 
 export const SLASH_MODES: SlashModeSpec[] = [
+  {
+    command: '/image',
+    title: 'Nano Banana Image Gen',
+    tag: 'gemini-web-image',
+    example: '/image Minimal studio photograph of a ceramic cup on warm oak wood',
+    description:
+      'Generates high-resolution images with obsidian cobalt dot-matrix progress animation, Lightbox preview, PNG export & Save to Project.',
+  },
   {
     command: '/plan',
     title: 'Plan Mode',
@@ -320,24 +344,24 @@ export const CLOUD_TIERS: CloudTierSpec[] = [
     code: 'basic',
     name: 'Basic',
     priceLabel: 'Free (Tekin)',
-    dailyQuota: '5M tokens / day',
+    dailyQuota: '5M tokens · 3 images / day',
     multiplier: 'Starter Access',
     perks: [
       'Built-in Google OAuth 2.0 PKCE login',
       'Zero local API key setup',
-      'Full local Windows workspace, diffs & Computer Use',
+      '3 daily Nano Banana images + full local workspace',
     ],
   },
   {
     code: 'pro',
     name: 'Pro',
     priceLabel: '20k UZS / mo',
-    dailyQuota: '25M tokens / day',
+    dailyQuota: '25M tokens · 20 images / day',
     multiplier: '5x Basic',
     featured: true,
     perks: [
-      'Priority Render Cloud SSE inference proxy',
-      'Multi-bot @Ping, /teamwork & /swarm lanes',
+      'Priority Render Cloud SSE proxy across 7 Gemini 4 models',
+      'Multi-bot @Ping, /teamwork & /swarm lanes + 20 images/day',
       'OpenRouter Voice (16kHz WAV STT + TTS)',
     ],
   },
@@ -345,11 +369,11 @@ export const CLOUD_TIERS: CloudTierSpec[] = [
     code: 'max',
     name: 'Max',
     priceLabel: '100k UZS / mo',
-    dailyQuota: '125M tokens / day',
+    dailyQuota: '125M tokens · 60 images / day',
     multiplier: '5x Pro',
     perks: [
-      'Extended 1M-context repo builds with Gemini 4 Kripton (Leaked)',
-      '/council multi-bot architectural debates',
+      'Extended 1M-context repo builds & Gemini 4 Apex',
+      '60 daily Nano Banana images + /council multi-bot debates',
       'Safe Undo & Visual Diff review + Parallel Chats queue',
     ],
   },
@@ -357,11 +381,11 @@ export const CLOUD_TIERS: CloudTierSpec[] = [
     code: 'ultra',
     name: 'Ultra',
     priceLabel: '200k UZS / mo',
-    dailyQuota: '500M tokens / day',
+    dailyQuota: '500M tokens · 200 images / day',
     multiplier: '20x Pro',
     perks: [
       'Sustained autonomous /goal & /boost verification loops',
-      'Heavy real-desktop Blue Computer Use automation',
+      '200 daily Nano Banana images + Blue Computer Use automation',
       'Instant single-use activation code & Gmail grant support',
     ],
   },

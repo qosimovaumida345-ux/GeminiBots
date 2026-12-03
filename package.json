@@ -1,6 +1,6 @@
 {
   "name": "gemini-bots-monorepo",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "private": true,
   "description": "Gemini Bots — Agentic coding studio for Windows",
   "workspaces": [

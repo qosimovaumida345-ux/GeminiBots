@@ -194,17 +194,16 @@ export function parseReleasePayload(payload: GitHubReleasePayload): ResolvedRele
 }
 
 export const DEFAULT_RELEASE_HIGHLIGHTS: string[] = [
-  'Faster Computer Use with smart Vision timeout/bypass, DPI/scrollbar precision & 1.2x smooth Codex-style desktop cursor',
-  'Clean Restart & Update lifecycle (parent PID watchdog, graceful shutdown & SQLite WAL checkpoint — zero lingering runtime.exe locks)',
-  'Detected Chrome/Edge/Brave Profiles with Chrome 136+ Safe Copy cloning, per-bot Allow/Ask/Deny permissions & 4-choice Approval Card',
-  'Connected Services (DPAPI GitHub Device Flow/PAT push & PR, Render, Vercel, Supabase, Neon, Cloudflare, Linear, Slack, Discord) + versionless Bot saves',
-  'Richer animated Pet Companion (8 moods) alongside high-speed >40 tok/s Gemini 4 coding models & Reasoning Level selector',
+  'Nano Banana Image Generation (/image) with cobalt dot-matrix wave animation, gallery Lightbox, PNG export & Save to Project',
+  '7 Gemini 4 models adding Gemini 4 Vision (Nemotron 3.5 VL) and Gemini 4 Apex (Kimi K3.1 Pro) with automatic NVIDIA NIM failover',
+  'Full Connected Services API automation: GitHub init+repo+push on fresh folders, Render/Vercel/Neon/Linear provisioning & strict anti-computer_use guards',
+  'Composer UI polish with dedicated Image button, 2-line 7-model quick selector, Daily Images quota meter & frameless resize-grip cleanup',
 ];
 
 export const INITIAL_RELEASE_INFO: ResolvedReleaseInfo = {
   status: 'loading',
-  tagName: 'v1.0.3',
-  releaseName: 'Gemini Bots v1.0.3',
+  tagName: 'v1.0.4',
+  releaseName: 'Gemini Bots v1.0.4',
   releaseUrl: RELEASES_FALLBACK_URL,
   publishedAt: null,
   installer: null,

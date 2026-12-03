@@ -975,6 +975,230 @@ pub async fn github_list_repos(
     Ok(val.as_array().cloned().unwrap_or_default())
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GitHubCreateRepoSpec {
+    pub name: String,
+    pub description: Option<String>,
+    pub private: bool,
+    pub auto_init: bool,
+}
+
+pub async fn github_create_repo(
+    db: &Database,
+    spec: GitHubCreateRepoSpec,
+    api_base_override: Option<&str>,
+) -> Result<Value> {
+    let repo_name = spec.name.trim();
+    if repo_name.is_empty() || repo_name.len() > 100 {
+        return Err(anyhow!("GitHub repository name must be 1..100 characters"));
+    }
+    check_secret_write_payload(repo_name)?;
+    if let Some(ref desc) = spec.description {
+        check_secret_write_payload(desc)?;
+    }
+    let (base, creds) = require_connector_base_and_token(db, "github", api_base_override)?;
+    let client = build_http_client(20)?;
+    let mut payload = json!({
+        "name": repo_name,
+        "private": spec.private,
+        "auto_init": spec.auto_init,
+    });
+    if let Some(desc) = spec.description.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        payload.as_object_mut().unwrap().insert("description".into(), json!(desc));
+    }
+    let resp = client
+        .post(format!("{base}/user/repos"))
+        .header(ACCEPT, "application/vnd.github+json")
+        .bearer_auth(&creds.access_token)
+        .json(&payload)
+        .send()
+        .await
+        .context("GitHub create repository request failed")?;
+    let st = resp.status();
+    let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+    if !st.is_success() {
+        return Err(anyhow!("GitHub create repo returned HTTP {}: {val}", st.as_u16()));
+    }
+    Ok(val)
+}
+
+fn ensure_git_identity_fallback_with_label(workspace_root: &Path, preferred_name: Option<&str>) {
+    if let Ok((ok_n, n, _)) = run_git_sync(workspace_root, &["config", "--get", "user.name"]) {
+        if !ok_n || n.trim().is_empty() {
+            let name_val = preferred_name
+                .map(|s| s.trim_start_matches('@').trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Gemini Bots");
+            let _ = run_git_sync(workspace_root, &["config", "user.name", name_val]);
+        }
+    }
+    if let Ok((ok_e, e, _)) = run_git_sync(workspace_root, &["config", "--get", "user.email"]) {
+        if !ok_e || e.trim().is_empty() {
+            let _ = run_git_sync(workspace_root, &["config", "user.email", "bot@geminibots.local"]);
+        }
+    }
+}
+
+fn ensure_safe_gitignore_defaults(workspace_root: &Path) {
+    let gitignore_path = workspace_root.join(".gitignore");
+    if gitignore_path.exists() {
+        return;
+    }
+    let body = ".env\n.env.*\n!.env.example\nnode_modules/\ntarget/\ndist/\n";
+    let _ = std::fs::write(&gitignore_path, body);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn github_init_and_push(
+    db: &Database,
+    workspace_root: &Path,
+    repo_name: Option<&str>,
+    description: Option<&str>,
+    private: bool,
+    branch: Option<&str>,
+    commit_message: Option<&str>,
+    remote_url: Option<&str>,
+    api_base_override: Option<&str>,
+) -> Result<Value> {
+    if !workspace_root.is_dir() {
+        return Err(anyhow!("Workspace directory does not exist"));
+    }
+    let pat_available = load_connector_secret(db, "github").is_some()
+        || get_vault_secret_by_key(
+            db,
+            Some(&workspace_root.to_string_lossy()),
+            &["GITHUB_TOKEN", "GH_TOKEN", "GITHUB_PAT"],
+        )
+        .is_some();
+    if !pat_available {
+        return Err(anyhow!(
+            "GitHub connector is not connected. Open Skills & MCP -> Connected Services and connect GitHub first."
+        ));
+    }
+
+    ensure_safe_gitignore_defaults(workspace_root);
+    let scan = scan_workspace_for_leaks(workspace_root)?;
+    if !scan.ok {
+        return Err(anyhow!(
+            "Push blocked by Leak Guard: {} secret finding(s) and {} tracked .env file(s)",
+            scan.findings.len(),
+            scan.tracked_env_files.len()
+        ));
+    }
+
+    let branch_name = branch
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("main")
+        .to_string();
+    let valid_branch = validate_git_ref_arg("branch", &branch_name)?;
+
+    let mut git_initialized_now = false;
+    if !workspace_root.join(".git").exists() {
+        let (ok_init, _, err_init) = run_git_sync(workspace_root, &["init", "-b", &valid_branch])?;
+        if !ok_init {
+            let (ok_plain, _, err_plain) = run_git_sync(workspace_root, &["init"])?;
+            if !ok_plain {
+                return Err(anyhow!("git init failed: {err_init} {err_plain}"));
+            }
+            let _ = run_git_sync(workspace_root, &["checkout", "-B", &valid_branch]);
+        }
+        git_initialized_now = true;
+    }
+
+    let label_opt = get_connector(db, "github")
+        .ok()
+        .flatten()
+        .and_then(|c| c.account_label);
+    ensure_git_identity_fallback_with_label(workspace_root, label_opt.as_deref());
+
+    let mut created_repo: Option<Value> = None;
+    let (_, existing_origin, _) = run_git_sync(workspace_root, &["remote", "get-url", "origin"])?;
+    let effective_remote_url = if let Some(explicit) = remote_url.map(str::trim).filter(|s| !s.is_empty()) {
+        if existing_origin.trim().is_empty() {
+            let (ok, _, err) = run_git_sync(workspace_root, &["remote", "add", "origin", explicit])?;
+            if !ok {
+                return Err(anyhow!("Failed to add origin remote: {err}"));
+            }
+        } else if existing_origin.trim() != explicit {
+            let (ok, _, err) = run_git_sync(workspace_root, &["remote", "set-url", "origin", explicit])?;
+            if !ok {
+                return Err(anyhow!("Failed to update origin remote: {err}"));
+            }
+        }
+        explicit.to_string()
+    } else if !existing_origin.trim().is_empty() {
+        existing_origin.trim().to_string()
+    } else {
+        let derived_name = repo_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| {
+                workspace_root
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("gemini-bots-project")
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '-' })
+                    .collect::<String>()
+            });
+        let created = github_create_repo(
+            db,
+            GitHubCreateRepoSpec {
+                name: derived_name,
+                description: description.map(String::from),
+                private,
+                auto_init: false,
+            },
+            api_base_override,
+        )
+        .await?;
+        let clone_url = created
+            .get("clone_url")
+            .or_else(|| created.get("html_url"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("GitHub create repo response missing clone_url"))?
+            .to_string();
+        let (ok, _, err) = run_git_sync(workspace_root, &["remote", "add", "origin", &clone_url])?;
+        if !ok {
+            return Err(anyhow!("Failed to configure origin remote: {err}"));
+        }
+        created_repo = Some(created);
+        clone_url
+    };
+
+    let (has_head, _, _) = run_git_sync(workspace_root, &["rev-parse", "--verify", "HEAD"])?;
+    let (_, porcelain, _) = run_git_sync(workspace_root, &["status", "--porcelain"])?;
+    let mut commit_res: Option<Value> = None;
+    if !has_head || !porcelain.trim().is_empty() {
+        let msg = commit_message
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Initial commit from Gemini Bots Studio");
+        commit_res = Some(github_commit(workspace_root, msg, None, true)?);
+    }
+
+    let (_, cur_br, _) = run_git_sync(workspace_root, &["branch", "--show-current"])?;
+    if cur_br.trim().is_empty() || (branch.is_some() && cur_br.trim() != valid_branch) {
+        let _ = run_git_sync(workspace_root, &["branch", "-M", &valid_branch]);
+    }
+
+    let push_res = github_push(db, workspace_root, Some("origin"), Some(&valid_branch), true).await?;
+    Ok(json!({
+        "ok": true,
+        "git_initialized": git_initialized_now,
+        "repo_created": created_repo.is_some(),
+        "repository": created_repo,
+        "remote_url": effective_remote_url,
+        "branch": valid_branch,
+        "commit": commit_res,
+        "push": push_res,
+    }))
+}
+
 fn run_git_sync(workspace_root: &Path, args: &[&str]) -> Result<(bool, String, String)> {
     let mut cmd = std::process::Command::new("git");
     cmd.args(args).current_dir(workspace_root);
@@ -1102,6 +1326,7 @@ pub fn github_commit(
         }
     }
 
+    ensure_git_identity_fallback_with_label(workspace_root, None);
     let (ok, out, err) = run_git_sync(workspace_root, &["commit", "-m", msg])?;
     if !ok {
         return Err(anyhow!("git commit failed: {err} {out}"));
@@ -1618,6 +1843,431 @@ pub async fn sync_render_env_vars(
     Ok(json!({ "ok": true, "service_id": service_id.trim(), "synced_keys": keys }))
 }
 
+pub async fn render_list_owners(
+    db: &Database,
+    api_base_override: Option<&str>,
+) -> Result<Vec<Value>> {
+    let (base, creds) = require_connector_base_and_token(db, "render", api_base_override)?;
+    let resp = build_http_client(15)?
+        .get(format!("{base}/owners?limit=20"))
+        .bearer_auth(&creds.access_token)
+        .send()
+        .await?;
+    let st = resp.status();
+    let val: Value = resp.json().await.unwrap_or_else(|_| json!([]));
+    if !st.is_success() {
+        return Err(anyhow!("Render owners returned HTTP {}: {val}", st.as_u16()));
+    }
+    Ok(val.as_array().cloned().unwrap_or_default())
+}
+
+pub async fn render_resolve_owner_id(
+    db: &Database,
+    explicit_owner_id: Option<&str>,
+    api_base_override: Option<&str>,
+) -> Result<String> {
+    if let Some(id) = explicit_owner_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(id.to_string());
+    }
+    if let Ok(Some(rec)) = get_connector(db, "render") {
+        if let Some(id) = rec
+            .account_meta
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(id.to_string());
+        }
+    }
+    let owners = render_list_owners(db, api_base_override).await?;
+    let first_id = owners
+        .first()
+        .and_then(|item| item.get("owner").or(Some(item)))
+        .and_then(|obj| obj.get("id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("Could not resolve Render ownerId from /owners"))?;
+    Ok(first_id.to_string())
+}
+
+pub async fn render_get_service(
+    db: &Database,
+    service_id: &str,
+    api_base_override: Option<&str>,
+) -> Result<Value> {
+    let (base, creds) = require_connector_base_and_token(db, "render", api_base_override)?;
+    let resp = build_http_client(15)?
+        .get(format!("{base}/services/{}", service_id.trim()))
+        .bearer_auth(&creds.access_token)
+        .send()
+        .await?;
+    let st = resp.status();
+    let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+    if !st.is_success() {
+        return Err(anyhow!("Render service details returned HTTP {}: {val}", st.as_u16()));
+    }
+    Ok(val)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RenderCreateServiceSpec {
+    pub service_type: Option<String>,
+    pub name: String,
+    pub owner_id: Option<String>,
+    pub repo: String,
+    pub branch: Option<String>,
+    pub root_dir: Option<String>,
+    pub runtime: Option<String>,
+    pub plan: Option<String>,
+    pub region: Option<String>,
+    pub build_command: Option<String>,
+    pub start_command: Option<String>,
+    pub publish_path: Option<String>,
+    pub health_check_path: Option<String>,
+    pub dockerfile_path: Option<String>,
+    pub docker_context: Option<String>,
+    pub schedule: Option<String>,
+    pub auto_deploy: Option<bool>,
+    pub env_vars: Vec<(String, String)>,
+}
+
+pub async fn render_create_service(
+    db: &Database,
+    spec: RenderCreateServiceSpec,
+    api_base_override: Option<&str>,
+) -> Result<Value> {
+    let svc_name = spec.name.trim();
+    if svc_name.is_empty() {
+        return Err(anyhow!("Render service name is required"));
+    }
+    let repo_url = spec.repo.trim();
+    if repo_url.is_empty() {
+        return Err(anyhow!("Render service repository URL is required (e.g. https://github.com/user/repo)"));
+    }
+    let svc_type = spec
+        .service_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("web_service");
+
+    let owner_id = render_resolve_owner_id(db, spec.owner_id.as_deref(), api_base_override).await?;
+    let (base, creds) = require_connector_base_and_token(db, "render", api_base_override)?;
+
+    let details = if svc_type == "static_site" {
+        let mut obj = serde_json::Map::new();
+        if let Some(b) = spec.build_command.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("buildCommand".into(), json!(b));
+        }
+        obj.insert(
+            "publishPath".into(),
+            json!(spec.publish_path.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("dist")),
+        );
+        Value::Object(obj)
+    } else {
+        let runtime = spec
+            .runtime
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("node");
+        let plan = spec
+            .plan
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("free");
+        let region = spec
+            .region
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("oregon");
+        let mut obj = serde_json::Map::new();
+        obj.insert("runtime".into(), json!(runtime));
+        obj.insert("plan".into(), json!(plan));
+        obj.insert("region".into(), json!(region));
+        if let Some(hp) = spec.health_check_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("healthCheckPath".into(), json!(hp));
+        }
+        if let Some(sched) = spec.schedule.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("schedule".into(), json!(sched));
+        }
+        if runtime.eq_ignore_ascii_case("docker") || runtime.eq_ignore_ascii_case("image") {
+            let mut env_spec = serde_json::Map::new();
+            if let Some(dp) = spec.dockerfile_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                env_spec.insert("dockerfilePath".into(), json!(dp));
+            }
+            if let Some(dc) = spec.docker_context.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                env_spec.insert("dockerContext".into(), json!(dc));
+            }
+            if !env_spec.is_empty() {
+                obj.insert("envSpecificDetails".into(), Value::Object(env_spec));
+            }
+        } else {
+            let build_cmd = spec
+                .build_command
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("npm install");
+            let start_cmd = spec
+                .start_command
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("npm start");
+            obj.insert(
+                "envSpecificDetails".into(),
+                json!({
+                    "buildCommand": build_cmd,
+                    "startCommand": start_cmd,
+                }),
+            );
+        }
+        Value::Object(obj)
+    };
+
+    let mut payload = json!({
+        "type": svc_type,
+        "name": svc_name,
+        "ownerId": owner_id,
+        "repo": repo_url,
+        "branch": spec.branch.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("main"),
+        "autoDeploy": if spec.auto_deploy.unwrap_or(true) { "yes" } else { "no" },
+        "serviceDetails": details,
+    });
+    if let Some(rd) = spec.root_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        payload.as_object_mut().unwrap().insert("rootDir".into(), json!(rd));
+    }
+    let env_items: Vec<Value> = spec
+        .env_vars
+        .iter()
+        .filter(|(k, _)| !k.trim().is_empty())
+        .map(|(k, v)| json!({ "key": k.trim(), "value": v }))
+        .collect();
+    if !env_items.is_empty() {
+        payload.as_object_mut().unwrap().insert("envVars".into(), json!(env_items));
+    }
+
+    let resp = build_http_client(25)?
+        .post(format!("{base}/services"))
+        .bearer_auth(&creds.access_token)
+        .json(&payload)
+        .send()
+        .await?;
+    let st = resp.status();
+    let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+    if !st.is_success() {
+        return Err(anyhow!("Render create service returned HTTP {}: {val}", st.as_u16()));
+    }
+    Ok(val)
+}
+
+pub async fn render_suspend_or_resume_service(
+    db: &Database,
+    service_id: &str,
+    suspend: bool,
+    api_base_override: Option<&str>,
+) -> Result<Value> {
+    let (base, creds) = require_connector_base_and_token(db, "render", api_base_override)?;
+    let verb = if suspend { "suspend" } else { "resume" };
+    let resp = build_http_client(20)?
+        .post(format!("{base}/services/{}/{verb}", service_id.trim()))
+        .bearer_auth(&creds.access_token)
+        .send()
+        .await?;
+    let st = resp.status();
+    if !st.is_success() {
+        let txt = resp.text().await.unwrap_or_default();
+        return Err(anyhow!("Render {verb} returned HTTP {}: {txt}", st.as_u16()));
+    }
+    Ok(json!({ "ok": true, "service_id": service_id.trim(), "action": verb }))
+}
+
+pub async fn render_upsert_env_var(
+    db: &Database,
+    service_id: &str,
+    key: &str,
+    value: &str,
+    api_base_override: Option<&str>,
+) -> Result<Value> {
+    let k = key.trim();
+    if k.is_empty() {
+        return Err(anyhow!("Env var key cannot be empty"));
+    }
+    let (base, creds) = require_connector_base_and_token(db, "render", api_base_override)?;
+    let encoded_key: String = url::form_urlencoded::byte_serialize(k.as_bytes()).collect();
+    let resp = build_http_client(20)?
+        .put(format!("{base}/services/{}/env-vars/{encoded_key}", service_id.trim()))
+        .bearer_auth(&creds.access_token)
+        .json(&json!({ "value": value }))
+        .send()
+        .await?;
+    let st = resp.status();
+    if !st.is_success() {
+        let txt = resp.text().await.unwrap_or_default();
+        return Err(anyhow!("Render upsert env var returned HTTP {}: {txt}", st.as_u16()));
+    }
+    Ok(json!({ "ok": true, "service_id": service_id.trim(), "key": k }))
+}
+
+pub async fn render_list_postgres(
+    db: &Database,
+    api_base_override: Option<&str>,
+) -> Result<Vec<Value>> {
+    let (base, creds) = require_connector_base_and_token(db, "render", api_base_override)?;
+    let resp = build_http_client(15)?
+        .get(format!("{base}/postgres?limit=50"))
+        .bearer_auth(&creds.access_token)
+        .send()
+        .await?;
+    let st = resp.status();
+    let val: Value = resp.json().await.unwrap_or_else(|_| json!([]));
+    if !st.is_success() {
+        return Err(anyhow!("Render postgres list returned HTTP {}: {val}", st.as_u16()));
+    }
+    Ok(val.as_array().cloned().unwrap_or_default())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn render_create_postgres(
+    db: &Database,
+    name: &str,
+    owner_id: Option<&str>,
+    database_name: Option<&str>,
+    database_user: Option<&str>,
+    plan: Option<&str>,
+    region: Option<&str>,
+    version: Option<&str>,
+    api_base_override: Option<&str>,
+) -> Result<Value> {
+    let db_display = name.trim();
+    if db_display.is_empty() {
+        return Err(anyhow!("Render Postgres name is required"));
+    }
+    let resolved_owner = render_resolve_owner_id(db, owner_id, api_base_override).await?;
+    let (base, creds) = require_connector_base_and_token(db, "render", api_base_override)?;
+    let mut payload = json!({
+        "name": db_display,
+        "ownerId": resolved_owner,
+        "plan": plan.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("free"),
+        "region": region.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("oregon"),
+        "version": version.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("16"),
+    });
+    if let Some(dn) = database_name.map(str::trim).filter(|s| !s.is_empty()) {
+        payload.as_object_mut().unwrap().insert("databaseName".into(), json!(dn));
+    }
+    if let Some(du) = database_user.map(str::trim).filter(|s| !s.is_empty()) {
+        payload.as_object_mut().unwrap().insert("databaseUser".into(), json!(du));
+    }
+    let resp = build_http_client(25)?
+        .post(format!("{base}/postgres"))
+        .bearer_auth(&creds.access_token)
+        .json(&payload)
+        .send()
+        .await?;
+    let st = resp.status();
+    let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+    if !st.is_success() {
+        return Err(anyhow!("Render create postgres returned HTTP {}: {val}", st.as_u16()));
+    }
+    Ok(val)
+}
+
+pub async fn render_get_postgres_connection_info(
+    db: &Database,
+    postgres_id: &str,
+    api_base_override: Option<&str>,
+) -> Result<Value> {
+    let (base, creds) = require_connector_base_and_token(db, "render", api_base_override)?;
+    let resp = build_http_client(15)?
+        .get(format!("{base}/postgres/{}/connection-info", postgres_id.trim()))
+        .bearer_auth(&creds.access_token)
+        .send()
+        .await?;
+    let st = resp.status();
+    let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+    if !st.is_success() {
+        return Err(anyhow!("Render postgres connection-info returned HTTP {}: {val}", st.as_u16()));
+    }
+    let mut masked_map = serde_json::Map::new();
+    if let Some(obj) = val.as_object() {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                let is_secret = k.to_ascii_lowercase().contains("password")
+                    || k.to_ascii_lowercase().contains("string")
+                    || k.to_ascii_lowercase().contains("command");
+                masked_map.insert(
+                    k.clone(),
+                    json!(if is_secret && !s.is_empty() { DpapiSecretStore::mask_secret(s) } else { s.to_string() }),
+                );
+            } else {
+                masked_map.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    Ok(Value::Object(masked_map))
+}
+
+pub async fn render_list_key_value(
+    db: &Database,
+    api_base_override: Option<&str>,
+) -> Result<Vec<Value>> {
+    let (base, creds) = require_connector_base_and_token(db, "render", api_base_override)?;
+    let resp = build_http_client(15)?
+        .get(format!("{base}/key-value?limit=50"))
+        .bearer_auth(&creds.access_token)
+        .send()
+        .await?;
+    let st = resp.status();
+    let val: Value = resp.json().await.unwrap_or_else(|_| json!([]));
+    if !st.is_success() {
+        return Err(anyhow!("Render key-value list returned HTTP {}: {val}", st.as_u16()));
+    }
+    Ok(val.as_array().cloned().unwrap_or_default())
+}
+
+pub async fn render_create_key_value(
+    db: &Database,
+    name: &str,
+    owner_id: Option<&str>,
+    plan: Option<&str>,
+    region: Option<&str>,
+    maxmemory_policy: Option<&str>,
+    api_base_override: Option<&str>,
+) -> Result<Value> {
+    let kv_name = name.trim();
+    if kv_name.is_empty() {
+        return Err(anyhow!("Render Key-Value name is required"));
+    }
+    let resolved_owner = render_resolve_owner_id(db, owner_id, api_base_override).await?;
+    let (base, creds) = require_connector_base_and_token(db, "render", api_base_override)?;
+    let mut payload = json!({
+        "name": kv_name,
+        "ownerId": resolved_owner,
+        "plan": plan.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("free"),
+        "region": region.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("oregon"),
+    });
+    if let Some(policy) = maxmemory_policy.map(str::trim).filter(|s| !s.is_empty()) {
+        payload.as_object_mut().unwrap().insert("maxmemoryPolicy".into(), json!(policy));
+    }
+    let resp = build_http_client(25)?
+        .post(format!("{base}/key-value"))
+        .bearer_auth(&creds.access_token)
+        .json(&payload)
+        .send()
+        .await?;
+    let st = resp.status();
+    let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+    if !st.is_success() {
+        return Err(anyhow!("Render create key-value returned HTTP {}: {val}", st.as_u16()));
+    }
+    Ok(val)
+}
+
 // ============================================================================
 // Vercel Connector
 // ============================================================================
@@ -1720,6 +2370,60 @@ pub async fn vercel_list_projects(
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn vercel_create_project(
+    db: &Database,
+    name: &str,
+    framework: Option<&str>,
+    git_repo: Option<&str>,
+    root_dir: Option<&str>,
+    build_command: Option<&str>,
+    output_dir: Option<&str>,
+    team_id: Option<&str>,
+    api_base_override: Option<&str>,
+) -> Result<Value> {
+    let proj_name = name.trim();
+    if proj_name.is_empty() {
+        return Err(anyhow!("Vercel project name is required"));
+    }
+    let (base, creds) = require_connector_base_and_token(db, "vercel", api_base_override)?;
+    let tq = vercel_team_query(team_id, creds.team_id.as_deref());
+    let url = if tq.is_empty() {
+        format!("{base}/v10/projects")
+    } else {
+        format!("{base}/v10/projects?{tq}")
+    };
+    let mut payload = json!({ "name": proj_name });
+    let obj = payload.as_object_mut().unwrap();
+    if let Some(fw) = framework.map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("framework".into(), json!(fw));
+    }
+    if let Some(rd) = root_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("rootDirectory".into(), json!(rd));
+    }
+    if let Some(bc) = build_command.map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("buildCommand".into(), json!(bc));
+    }
+    if let Some(od) = output_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("outputDirectory".into(), json!(od));
+    }
+    if let Some(repo) = git_repo.map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("gitRepository".into(), json!({ "type": "github", "repo": repo }));
+    }
+    let resp = build_http_client(20)?
+        .post(url)
+        .bearer_auth(&creds.access_token)
+        .json(&payload)
+        .send()
+        .await?;
+    let st = resp.status();
+    let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+    if !st.is_success() {
+        return Err(anyhow!("Vercel create project returned HTTP {}: {val}", st.as_u16()));
+    }
+    Ok(val)
 }
 
 pub async fn vercel_list_deployments(
@@ -2115,6 +2819,38 @@ pub async fn neon_create_branch(
     Ok(val)
 }
 
+pub async fn neon_create_project(
+    db: &Database,
+    name: Option<&str>,
+    region_id: Option<&str>,
+    pg_version: Option<u64>,
+    api_base_override: Option<&str>,
+) -> Result<Value> {
+    let (base, creds) = require_connector_base_and_token(db, "neon", api_base_override)?;
+    let mut proj_obj = serde_json::Map::new();
+    if let Some(n) = name.map(str::trim).filter(|s| !s.is_empty()) {
+        proj_obj.insert("name".into(), json!(n));
+    }
+    if let Some(r) = region_id.map(str::trim).filter(|s| !s.is_empty()) {
+        proj_obj.insert("region_id".into(), json!(r));
+    }
+    if let Some(v) = pg_version {
+        proj_obj.insert("pg_version".into(), json!(v));
+    }
+    let resp = build_http_client(20)?
+        .post(format!("{base}/projects"))
+        .bearer_auth(&creds.access_token)
+        .json(&json!({ "project": Value::Object(proj_obj) }))
+        .send()
+        .await?;
+    let st = resp.status();
+    let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+    if !st.is_success() {
+        return Err(anyhow!("Neon create project returned HTTP {}: {val}", st.as_u16()));
+    }
+    Ok(val)
+}
+
 pub async fn connect_cloudflare(
     db: &Database,
     api_token: &str,
@@ -2324,6 +3060,75 @@ pub async fn linear_add_comment(
     let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
     if !st.is_success() || val.get("errors").is_some() {
         return Err(anyhow!("Linear comment failed (HTTP {}): {val}", st.as_u16()));
+    }
+    Ok(val)
+}
+
+pub async fn linear_list_teams(
+    db: &Database,
+    api_base_override: Option<&str>,
+) -> Result<Vec<Value>> {
+    let (base, creds) = require_connector_base_and_token(db, "linear", api_base_override)?;
+    let resp = build_http_client(15)?
+        .post(&base)
+        .header(AUTHORIZATION, &creds.access_token)
+        .json(&json!({ "query": "query { teams(first: 25) { nodes { id name key } } }" }))
+        .send()
+        .await?;
+    let st = resp.status();
+    let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+    if !st.is_success() || val.get("errors").is_some() {
+        return Err(anyhow!("Linear teams query failed (HTTP {}): {val}", st.as_u16()));
+    }
+    Ok(val
+        .pointer("/data/teams/nodes")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default())
+}
+
+pub async fn linear_create_issue(
+    db: &Database,
+    team_id: &str,
+    title: &str,
+    description: Option<&str>,
+    priority: Option<u64>,
+    api_base_override: Option<&str>,
+) -> Result<Value> {
+    check_secret_write_payload(title)?;
+    if let Some(d) = description {
+        check_secret_write_payload(d)?;
+    }
+    let resolved_team = if team_id.trim().is_empty() {
+        let teams = linear_list_teams(db, api_base_override).await?;
+        teams
+            .first()
+            .and_then(|t| t.get("id"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("Linear team_id could not be resolved"))?
+    } else {
+        team_id.trim().to_string()
+    };
+    let (base, creds) = require_connector_base_and_token(db, "linear", api_base_override)?;
+    let resp = build_http_client(15)?
+        .post(&base)
+        .header(AUTHORIZATION, &creds.access_token)
+        .json(&json!({
+            "query": "mutation($teamId: String!, $title: String!, $description: String, $priority: Int) { issueCreate(input: { teamId: $teamId, title: $title, description: $description, priority: $priority }) { success issue { id identifier title url } } }",
+            "variables": {
+                "teamId": resolved_team,
+                "title": title.trim(),
+                "description": description.unwrap_or(""),
+                "priority": priority,
+            }
+        }))
+        .send()
+        .await?;
+    let st = resp.status();
+    let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+    if !st.is_success() || val.get("errors").is_some() {
+        return Err(anyhow!("Linear issueCreate failed (HTTP {}): {val}", st.as_u16()));
     }
     Ok(val)
 }
@@ -3046,5 +3851,211 @@ mod tests {
         assert_eq!(tested.status, "connected");
         assert!(disconnect_connector(&db, "vercel").unwrap());
         assert!(list_workspace_bindings(&db, &ws.to_string_lossy()).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn github_init_push_and_render_vercel_neon_linear_creation_work_with_mocks() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_with_migrations(&dir.path().join("studio.db")).unwrap();
+
+        let bare_remote = dir.path().join("auto_remote.git");
+        let work_dir = dir.path().join("fresh-app");
+        std::fs::create_dir_all(&bare_remote).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::write(work_dir.join("index.js"), "console.log('ready');\n").unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "--bare"])
+            .current_dir(&bare_remote)
+            .output()
+            .unwrap()
+            .status
+            .success());
+
+        let bare_url = bare_remote.to_string_lossy().replace('\\', "/");
+        let app = Router::new()
+            .route("/user", get(|| async { Json(json!({ "login": "kai-dev" })) }))
+            .route(
+                "/user/repos",
+                post(move |Json(body): Json<Value>| {
+                    let u = bare_url.clone();
+                    async move {
+                        Json(json!({
+                            "id": 991,
+                            "name": body["name"],
+                            "full_name": format!("kai-dev/{}", body["name"].as_str().unwrap_or("app")),
+                            "html_url": format!("https://github.com/kai-dev/{}", body["name"].as_str().unwrap_or("app")),
+                            "clone_url": u,
+                            "private": body["private"],
+                            "default_branch": "main",
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/owners",
+                get(|| async { Json(json!([{ "owner": { "id": "own_99", "email": "kai@render.test" } }])) }),
+            )
+            .route(
+                "/services",
+                post(|Json(body): Json<Value>| async move {
+                    Json(json!({ "service": { "id": "srv_new_1", "name": body["name"], "ownerId": body["ownerId"], "type": body["type"] } }))
+                }),
+            )
+            .route(
+                "/services/srv_new_1/env-vars/NODE_ENV",
+                axum::routing::put(|Json(body): Json<Value>| async move {
+                    Json(json!({ "envVar": { "key": "NODE_ENV", "value": body["value"] } }))
+                }),
+            )
+            .route("/services/srv_new_1/suspend", post(|| async { StatusCode::ACCEPTED }))
+            .route("/services/srv_new_1/resume", post(|| async { StatusCode::ACCEPTED }))
+            .route(
+                "/postgres",
+                get(|| async { Json(json!([{ "postgres": { "id": "pg_1", "name": "studio-db" } }])) })
+                    .post(|Json(body): Json<Value>| async move {
+                        Json(json!({ "id": "pg_new_1", "name": body["name"], "ownerId": body["ownerId"], "plan": body["plan"] }))
+                    }),
+            )
+            .route(
+                "/postgres/pg_new_1/connection-info",
+                get(|| async {
+                    Json(json!({
+                        "externalConnectionString": "postgresql://user:secretpass@dpg-x.oregon-postgres.render.com/db",
+                        "password": "secretpass"
+                    }))
+                }),
+            )
+            .route(
+                "/key-value",
+                get(|| async { Json(json!([{ "keyValue": { "id": "kv_1", "name": "cache" } }])) })
+                    .post(|Json(body): Json<Value>| async move {
+                        Json(json!({ "id": "kv_new_1", "name": body["name"], "ownerId": body["ownerId"] }))
+                    }),
+            )
+            .route(
+                "/v10/projects",
+                post(|Json(body): Json<Value>| async move { Json(json!({ "id": "prj_new_1", "name": body["name"] })) }),
+            )
+            .route(
+                "/v2/user",
+                get(|| async { Json(json!({ "user": { "id": "u_v1", "email": "kai@vercel.test" } })) }),
+            )
+            .route(
+                "/projects",
+                get(|| async { Json(json!({ "projects": [{ "id": "neon_1" }] })) })
+                    .post(|Json(body): Json<Value>| async move {
+                        Json(json!({ "project": { "id": "neon_new_1", "name": body["project"]["name"] } }))
+                    }),
+            )
+            .route(
+                "/graphql",
+                post(|Json(body): Json<Value>| async move {
+                    let q = body.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                    if q.contains("teams") {
+                        Json(json!({ "data": { "teams": { "nodes": [{ "id": "team_lin_1", "name": "Core", "key": "COR" }] } } }))
+                    } else if q.contains("issueCreate") {
+                        Json(json!({ "data": { "issueCreate": { "success": true, "issue": { "id": "iss_9", "identifier": "COR-9", "title": body["variables"]["title"] } } } }))
+                    } else {
+                        Json(json!({ "data": { "viewer": { "id": "lin_u1", "name": "Kai", "email": "kai@linear.test" } } }))
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base = format!("http://{addr}");
+
+        connect_github_pat(&db, "ghp_init_push_token_123456", Some(&base))
+            .await
+            .unwrap();
+        let ip = github_init_and_push(
+            &db,
+            &work_dir,
+            Some("my-fresh-app"),
+            Some("Created by Gemini Bots"),
+            true,
+            Some("main"),
+            Some("feat: initial bootstrap"),
+            None,
+            Some(&base),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ip["ok"], true);
+        assert_eq!(ip["git_initialized"], true);
+        assert_eq!(ip["repo_created"], true);
+        assert_eq!(ip["branch"], "main");
+        assert!(work_dir.join(".git").exists());
+
+        connect_render(&db, "rnd_create_key_123456", Some(&base)).await.unwrap();
+        let r_svc = render_create_service(
+            &db,
+            RenderCreateServiceSpec {
+                service_type: Some("web_service".into()),
+                name: "fresh-api".into(),
+                repo: "https://github.com/kai-dev/my-fresh-app".into(),
+                runtime: Some("node".into()),
+                ..Default::default()
+            },
+            Some(&base),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_svc["service"]["id"], "srv_new_1");
+        assert_eq!(r_svc["service"]["ownerId"], "own_99");
+
+        let r_pg = render_create_postgres(&db, "fresh-pg", None, None, None, None, None, None, Some(&base))
+            .await
+            .unwrap();
+        assert_eq!(r_pg["id"], "pg_new_1");
+        assert_eq!(render_list_postgres(&db, Some(&base)).await.unwrap().len(), 1);
+
+        let pg_conn = render_get_postgres_connection_info(&db, "pg_new_1", Some(&base))
+            .await
+            .unwrap();
+        assert!(!pg_conn["externalConnectionString"].as_str().unwrap().contains("secretpass"));
+
+        let r_kv = render_create_key_value(&db, "fresh-kv", None, None, None, None, Some(&base))
+            .await
+            .unwrap();
+        assert_eq!(r_kv["id"], "kv_new_1");
+        assert_eq!(render_list_key_value(&db, Some(&base)).await.unwrap().len(), 1);
+
+        let up = render_upsert_env_var(&db, "srv_new_1", "NODE_ENV", "production", Some(&base))
+            .await
+            .unwrap();
+        assert_eq!(up["key"], "NODE_ENV");
+        assert_eq!(render_suspend_or_resume_service(&db, "srv_new_1", true, Some(&base)).await.unwrap()["action"], "suspend");
+        assert_eq!(render_suspend_or_resume_service(&db, "srv_new_1", false, Some(&base)).await.unwrap()["action"], "resume");
+
+        connect_vercel(&db, "vrc_create_123456", None, None, Some(&base)).await.unwrap();
+        let vp = vercel_create_project(&db, "fresh-web", Some("vite"), None, None, None, None, None, Some(&base))
+            .await
+            .unwrap();
+        assert_eq!(vp["id"], "prj_new_1");
+
+        connect_neon(&db, "neon_create_123456", Some(&base)).await.unwrap();
+        let np = neon_create_project(&db, Some("fresh-neon"), None, Some(16), Some(&base))
+            .await
+            .unwrap();
+        assert_eq!(np["project"]["id"], "neon_new_1");
+
+        connect_linear(&db, "lin_create_123456", Some(&format!("{base}/graphql")))
+            .await
+            .unwrap();
+        let iss = linear_create_issue(
+            &db,
+            "",
+            "Ship v1.0.4",
+            Some("Include connectors"),
+            Some(2),
+            Some(&format!("{base}/graphql")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(iss["data"]["issueCreate"]["issue"]["identifier"], "COR-9");
     }
 }

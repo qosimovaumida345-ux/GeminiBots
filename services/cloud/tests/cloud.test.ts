@@ -2,7 +2,11 @@ import crypto from 'node:crypto';
 import { describe, expect, it, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
 import Stripe from 'stripe';
 import { createDatabase, shouldUsePostgresSsl, type DbAdapter } from '../src/db.js';
-import { buildCloudApp, resolveNimUpstreamModel } from '../src/app.js';
+import { buildCloudApp, hasImageUrlParts, resolveNimFallbackModels, resolveNimUpstreamModel } from '../src/app.js';
+import {
+  ImageGenApiError,
+  generateImagesViaApi,
+} from '../src/imageGen.js';
 import {
   QUOTA_PLANS,
   applyStripeWebhookEvent,
@@ -667,7 +671,10 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
     expect(resolveNimUpstreamModel('gemini-4-neon')).toBe('minimaxai/minimax-m3.1-flash');
     expect(resolveNimUpstreamModel('gemini-4-argon')).toBe('poolside/laguna-xs-2.1');
     expect(resolveNimUpstreamModel('gemini-4-hydrogen')).toBe('z-ai/glm-5.3-flash');
+    expect(resolveNimUpstreamModel('gemini-4-vision')).toBe('nvidia/nemotron-3.5-super-vl-120b-a12b');
+    expect(resolveNimUpstreamModel('gemini-4-apex')).toBe('moonshotai/kimi-k3.1-pro');
     expect(resolveNimUpstreamModel('google/gemini-4-hydrogen')).toBe('z-ai/glm-5.3-flash');
+    expect(resolveNimUpstreamModel('google/gemini-4-vision')).toBe('nvidia/nemotron-3.5-super-vl-120b-a12b');
     expect(resolveNimUpstreamModel('custom/model-id')).toBe('custom/model-id');
 
     const app = await buildCloudApp(db, {
@@ -1292,6 +1299,259 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
     } finally {
       await app.close();
       await db.close();
+    }
+  });
+
+  it('proxies Nano Banana image generation, enforces daily tier limits, handles errors, and supports NIM failover', async () => {
+    const prevImgKey = process.env.IMAGE_API_KEY;
+    const prevImgUrl = process.env.IMAGE_API_BASE_URL;
+    const prevNimKey = process.env.NVIDIA_NIM_API_KEY;
+    const prevAdmin = process.env.ADMIN_EMAILS;
+
+    process.env.IMAGE_API_BASE_URL = 'https://img-mock.local';
+    process.env.IMAGE_API_KEY = 'gk_test_secret_not_real';
+    process.env.NVIDIA_NIM_API_KEY = 'test-nim-key';
+    process.env.ADMIN_EMAILS = 'admin@gmail.com';
+
+    const db = await createDatabase();
+    const seenImageCalls: any[] = [];
+    const seenChatModels: string[] = [];
+    let upstreamImageMode: 'ok' | 'rel_url' | '401' | '422' | '502' = 'ok';
+    let nimFailFirst = true;
+
+    const tinyPngB64 =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+
+    const app = await buildCloudApp(db, {
+      verifyGoogleToken: async ({ access_token }) => {
+        if (access_token === 'admin-tok') return { email: 'admin@gmail.com', name: 'Admin' };
+        return { email: 'freeuser@gmail.com', name: 'Free User' };
+      },
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        if (url === 'https://img-mock.local/v1/models') {
+          return new Response(JSON.stringify({ object: 'list', data: [{ id: 'gemini-web-image' }] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url === 'https://img-mock.local/health') {
+          return new Response(JSON.stringify({ status: 'ok', accounts_ready: 5 }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url === 'https://img-mock.local/images/sample.png') {
+          return new Response(Buffer.from(tinyPngB64, 'base64'), {
+            status: 200,
+            headers: { 'Content-Type': 'image/png' },
+          });
+        }
+        if (url === 'https://img-mock.local/v1/images/generations') {
+          const authHeader =
+            (init?.headers as Record<string, string>)?.Authorization ||
+            (init?.headers as Record<string, string>)?.authorization;
+          expect(authHeader).toBe('Bearer gk_test_secret_not_real');
+          const parsedBody = JSON.parse(String(init?.body || '{}'));
+          seenImageCalls.push(parsedBody);
+
+          if (upstreamImageMode === '401') {
+            return new Response(JSON.stringify({ error: { code: 'unauthorized', message: 'bad key' } }), {
+              status: 401,
+            });
+          }
+          if (upstreamImageMode === '422') {
+            return new Response(JSON.stringify({ error: { code: 'invalid_request', message: 'n must be 1-4' } }), {
+              status: 422,
+            });
+          }
+          if (upstreamImageMode === '502') {
+            return new Response(JSON.stringify({ error: { code: 'upstream_error', message: 'accounts busy' } }), {
+              status: 502,
+            });
+          }
+          if (upstreamImageMode === 'rel_url') {
+            return new Response(
+              JSON.stringify({
+                created: 123,
+                model: 'gemini-web-image',
+                provider: 'gemini-web',
+                data: [{ url: '/images/sample.png', b64_json: null, revised_prompt: null }],
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+
+          const count = Number(parsedBody.n || 1);
+          const data = Array.from({ length: count }, () => ({
+            url: null,
+            b64_json: tinyPngB64,
+            revised_prompt: null,
+          }));
+          return new Response(
+            JSON.stringify({
+              created: 1700000000,
+              model: parsedBody.model || 'gemini-web-image',
+              provider: parsedBody.provider === 'mock' ? 'mock' : 'gemini-web',
+              data,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        if (url === 'https://integrate.api.nvidia.com/v1/chat/completions') {
+          const chatBody = JSON.parse(String(init?.body || '{}'));
+          seenChatModels.push(chatBody.model);
+          if (nimFailFirst) {
+            nimFailFirst = false;
+            return new Response(JSON.stringify({ error: 'temporary 502' }), { status: 502 });
+          }
+          return new Response(
+            JSON.stringify({
+              choices: [{ message: { content: 'Failover succeeded!' } }],
+              usage: { total_tokens: 45 },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+
+    try {
+      // Health & Models endpoints
+      const healthRes = await app.inject({ method: 'GET', url: '/v1/ai/images/health?probe=1' });
+      expect(healthRes.statusCode).toBe(200);
+      expect(healthRes.json().configured).toBe(true);
+      expect(healthRes.json().upstream.accounts_ready).toBe(5);
+
+      const userLogin = await app.inject({
+        method: 'POST',
+        url: '/v1/auth/google',
+        payload: { access_token: 'free-tok' },
+      });
+      const userTok = userLogin.json().access_token;
+
+      const modelsRes = await app.inject({
+        method: 'GET',
+        url: '/v1/ai/images/models',
+        headers: { authorization: `Bearer ${userTok}` },
+      });
+      expect(modelsRes.statusCode).toBe(200);
+      expect(modelsRes.json().data[0].id).toBe('gemini-web-image');
+
+      // Basic user: 3 free images/day (generate 2, then 1, then 4th is blocked with 429)
+      const img1 = await app.inject({
+        method: 'POST',
+        url: '/v1/ai/images/generations',
+        headers: { authorization: `Bearer ${userTok}` },
+        payload: { prompt: 'A minimal ceramic cup on oak wood', n: 2 },
+      });
+      expect(img1.statusCode).toBe(200);
+      expect(img1.json().data).toHaveLength(2);
+      expect(img1.json().quota.daily_image_limit).toBe(3);
+      expect(img1.json().quota.images_used_today).toBe(2);
+      expect(img1.json().quota.images_remaining_today).toBe(1);
+      expect(seenImageCalls[0].response_format).toBe('b64_json');
+      expect(seenImageCalls[0].model).toBe('gemini-web-image');
+
+      // Test relative /images/... fallback conversion to b64_json
+      upstreamImageMode = 'rel_url';
+      const img2 = await app.inject({
+        method: 'POST',
+        url: '/v1/ai/images/generations',
+        headers: { authorization: `Bearer ${userTok}` },
+        payload: { prompt: 'Studio watch photography', n: 1 },
+      });
+      expect(img2.statusCode).toBe(200);
+      expect(img2.json().data[0].b64_json).toBe(tinyPngB64);
+      expect(img2.json().quota.images_used_today).toBe(3);
+
+      // Exceeding 3/day returns 429 image_quota_exceeded
+      upstreamImageMode = 'ok';
+      const imgBlocked = await app.inject({
+        method: 'POST',
+        url: '/v1/ai/images/generations',
+        headers: { authorization: `Bearer ${userTok}` },
+        payload: { prompt: 'One too many', n: 1 },
+      });
+      expect(imgBlocked.statusCode).toBe(429);
+      expect(imgBlocked.json().code).toBe('image_quota_exceeded');
+
+      // Admin user has unlimited image quota and can test upstream errors cleanly
+      const adminLogin = await app.inject({
+        method: 'POST',
+        url: '/v1/auth/google',
+        payload: { access_token: 'admin-tok' },
+      });
+      const adminTok = adminLogin.json().access_token;
+
+      upstreamImageMode = '401';
+      const err401 = await app.inject({
+        method: 'POST',
+        url: '/v1/ai/images/generations',
+        headers: { authorization: `Bearer ${adminTok}` },
+        payload: { prompt: 'Auth error test', n: 1 },
+      });
+      expect(err401.statusCode).toBe(502);
+      expect(err401.json().code).toBe('upstream_auth_error');
+
+      upstreamImageMode = '502';
+      const err502 = await app.inject({
+        method: 'POST',
+        url: '/v1/ai/images/generations',
+        headers: { authorization: `Bearer ${adminTok}` },
+        payload: { prompt: 'Failover busy test', n: 1 },
+      });
+      expect(err502.statusCode).toBe(502);
+      expect(err502.json().code).toBe('upstream_error');
+
+      // Timeout handling unit test
+      await expect(
+        generateImagesViaApi(
+          { prompt: 'Timeout test', n: 1 },
+          {
+            timeoutMs: 1000,
+            fetchFn: (_url, init) =>
+              new Promise((_resolve, reject) => {
+                init?.signal?.addEventListener('abort', () => reject(new Error('Aborted')));
+              }),
+          },
+        ),
+      ).rejects.toBeInstanceOf(ImageGenApiError);
+
+      // Multimodal detection & NIM automatic failover on 502
+      expect(hasImageUrlParts([{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:...' } }] }])).toBe(
+        true,
+      );
+      expect(resolveNimFallbackModels('stepfun-ai/step-5-preview', true)[1]).toBe(
+        'nvidia/nemotron-3.5-super-vl-120b-a12b',
+      );
+      const chatRes = await app.inject({
+        method: 'POST',
+        url: '/v1/ai/chat/completions',
+        headers: { authorization: `Bearer ${adminTok}` },
+        payload: {
+          model: 'gemini-4-ultra',
+          stream: false,
+          messages: [{ role: 'user', content: 'Test failover' }],
+        },
+      });
+      expect(chatRes.statusCode).toBe(200);
+      expect(chatRes.json().choices[0].message.content).toBe('Failover succeeded!');
+      expect(seenChatModels).toEqual(['stepfun-ai/step-5-preview', 'minimaxai/minimax-m3.1-flash']);
+    } finally {
+      await app.close();
+      await db.close();
+      if (prevImgKey === undefined) delete process.env.IMAGE_API_KEY;
+      else process.env.IMAGE_API_KEY = prevImgKey;
+      if (prevImgUrl === undefined) delete process.env.IMAGE_API_BASE_URL;
+      else process.env.IMAGE_API_BASE_URL = prevImgUrl;
+      if (prevNimKey === undefined) delete process.env.NVIDIA_NIM_API_KEY;
+      else process.env.NVIDIA_NIM_API_KEY = prevNimKey;
+      if (prevAdmin === undefined) delete process.env.ADMIN_EMAILS;
+      else process.env.ADMIN_EMAILS = prevAdmin;
     }
   });
 });

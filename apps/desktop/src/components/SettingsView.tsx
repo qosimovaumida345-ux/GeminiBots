@@ -47,6 +47,7 @@ const FALLBACK_PLANS: CloudPlanTier[] = [
     price_label: 'Tekin',
     price_uzs: 0,
     daily_token_limit: 5_000_000,
+    daily_image_limit: 3,
     multiplier_label: '',
   },
   {
@@ -55,6 +56,7 @@ const FALLBACK_PLANS: CloudPlanTier[] = [
     price_label: '20k UZS / mo',
     price_uzs: 20_000,
     daily_token_limit: 25_000_000,
+    daily_image_limit: 20,
     multiplier_label: '',
   },
   {
@@ -63,6 +65,7 @@ const FALLBACK_PLANS: CloudPlanTier[] = [
     price_label: '100k UZS / mo',
     price_uzs: 100_000,
     daily_token_limit: 125_000_000,
+    daily_image_limit: 60,
     multiplier_label: '5x Pro',
   },
   {
@@ -71,6 +74,7 @@ const FALLBACK_PLANS: CloudPlanTier[] = [
     price_label: '200k UZS / mo',
     price_uzs: 200_000,
     daily_token_limit: 500_000_000,
+    daily_image_limit: 200,
     multiplier_label: '20x Pro',
   },
 ];
@@ -424,6 +428,24 @@ export const SettingsView: React.FC<Props> = ({
         ? (tokensUsedToday / dailyLimit) * 100
         : 0;
   const clampedPercent = Math.min(100, Math.max(0, percentUsed));
+  const tierFallbackImages: Record<string, number> = {
+    basic: 3,
+    pro: 20,
+    max: 60,
+    ultra: 200,
+  };
+  const dailyImageLimit =
+    cloudAccount?.daily_image_limit ?? tierFallbackImages[cloudAccount?.plan_code || 'basic'] ?? 3;
+  const imagesUsedToday = cloudAccount?.images_used_today ?? 0;
+  const imagePercentUsed =
+    cloudAccount?.image_percent_used !== undefined &&
+    cloudAccount?.image_percent_used !== null &&
+    Number.isFinite(Number(cloudAccount.image_percent_used))
+      ? Number(cloudAccount.image_percent_used)
+      : dailyImageLimit > 0
+        ? (imagesUsedToday / dailyImageLimit) * 100
+        : 0;
+  const clampedImagePercent = Math.min(100, Math.max(0, imagePercentUsed));
 
   return (
     <div className="view-scroll">
@@ -491,50 +513,96 @@ export const SettingsView: React.FC<Props> = ({
               </div>
 
               {cloudAccount?.is_unlimited ? (
-                <div className="quota-meter-block">
+                <div className="quota-meter-block" style={{ display: 'grid', gap: 6 }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12.5 }}>
                     <span className="num-tabular privacy-sensitive">
                       {tokensUsedToday.toLocaleString()} tokens used today &middot; Unlimited quota active
                     </span>
                     <span className="badge ok">Unlimited (Admin)</span>
                   </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12.5 }} data-testid="image-quota-usage-numbers">
+                    <span className="num-tabular privacy-sensitive">
+                      {imagesUsedToday.toLocaleString()} images generated today &middot; Unlimited quota active
+                    </span>
+                    <span className="badge ok">Nano Banana</span>
+                  </div>
                 </div>
               ) : (
-                <div className="quota-meter-block">
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, fontSize: 12.5, flexWrap: 'wrap' }}>
-                    <span className="num-tabular privacy-sensitive" data-testid="quota-usage-numbers">
-                      {tokensUsedToday.toLocaleString()} / {dailyLimit.toLocaleString()} tokens today
-                    </span>
-                    <strong
-                      className="num-tabular privacy-sensitive"
-                      data-testid="quota-percent-text"
-                      style={{
-                        color:
-                          clampedPercent >= 95
-                            ? 'var(--danger)'
-                            : clampedPercent >= 75
-                              ? 'var(--warn)'
-                              : 'var(--accent-blue)',
-                      }}
-                    >
-                      {percentUsed.toFixed(1)}%
-                    </strong>
-                  </div>
-                  <div
-                    className="quota-progress-track"
-                    role="progressbar"
-                    aria-label="Daily token quota usage"
-                    aria-valuemin={0}
-                    aria-valuemax={100}
-                    aria-valuenow={Math.round(clampedPercent * 10) / 10}
-                    data-testid="quota-progress-bar"
-                  >
+                <div style={{ display: 'grid', gap: 10 }}>
+                  <div className="quota-meter-block">
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, fontSize: 12.5, flexWrap: 'wrap' }}>
+                      <span className="num-tabular privacy-sensitive" data-testid="quota-usage-numbers">
+                        {tokensUsedToday.toLocaleString()} / {dailyLimit.toLocaleString()} tokens today
+                      </span>
+                      <strong
+                        className="num-tabular privacy-sensitive"
+                        data-testid="quota-percent-text"
+                        style={{
+                          color:
+                            clampedPercent >= 95
+                              ? 'var(--danger)'
+                              : clampedPercent >= 75
+                                ? 'var(--warn)'
+                                : 'var(--accent-blue)',
+                        }}
+                      >
+                        {percentUsed.toFixed(1)}%
+                      </strong>
+                    </div>
                     <div
-                      className={`quota-progress-fill ${
-                        clampedPercent >= 95 ? 'danger' : clampedPercent >= 75 ? 'warn' : ''
-                      }`}
-                      style={{ width: `${clampedPercent}%` }}
-                    />
+                      className="quota-progress-track"
+                      role="progressbar"
+                      aria-label="Daily token quota usage"
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={Math.round(clampedPercent * 10) / 10}
+                      data-testid="quota-progress-bar"
+                    >
+                      <div
+                        className={`quota-progress-fill ${
+                          clampedPercent >= 95 ? 'danger' : clampedPercent >= 75 ? 'warn' : ''
+                        }`}
+                        style={{ width: `${clampedPercent}%` }}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="quota-meter-block">
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, fontSize: 12.5, flexWrap: 'wrap' }}>
+                      <span className="num-tabular privacy-sensitive" data-testid="image-quota-usage-numbers">
+                        {imagesUsedToday.toLocaleString()} / {dailyImageLimit.toLocaleString()} images today
+                      </span>
+                      <strong
+                        className="num-tabular privacy-sensitive"
+                        data-testid="image-quota-percent-text"
+                        style={{
+                          color:
+                            clampedImagePercent >= 95
+                              ? 'var(--danger)'
+                              : clampedImagePercent >= 75
+                                ? 'var(--warn)'
+                                : 'var(--accent-blue)',
+                        }}
+                      >
+                        {imagePercentUsed.toFixed(0)}%
+                      </strong>
+                    </div>
+                    <div
+                      className="quota-progress-track"
+                      role="progressbar"
+                      aria-label="Daily image quota usage"
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={Math.round(clampedImagePercent * 10) / 10}
+                      data-testid="image-quota-progress-bar"
+                    >
+                      <div
+                        className={`quota-progress-fill ${
+                          clampedImagePercent >= 95 ? 'danger' : clampedImagePercent >= 75 ? 'warn' : ''
+                        }`}
+                        style={{ width: `${clampedImagePercent}%` }}
+                      />
+                    </div>
                   </div>
                 </div>
               )}
@@ -564,6 +632,8 @@ export const SettingsView: React.FC<Props> = ({
             {plansList.map((tier) => {
               const isCurrent = isAccountSignedIn && cloudAccount?.plan_code === tier.code;
               const limitLabel = `${formatTokensCompact(tier.daily_token_limit)} tokens/kun`;
+              const imageCap =
+                tier.daily_image_limit ?? tierFallbackImages[tier.code] ?? 3;
               const cleanMult = formatTierMultiplier(tier.multiplier_label);
               return (
                 <div
@@ -579,7 +649,7 @@ export const SettingsView: React.FC<Props> = ({
                     {tier.price_label}
                   </div>
                   <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                    {limitLabel}
+                    {limitLabel} &middot; {imageCap} images/kun
                     {cleanMult ? ` · ${cleanMult}` : ''}
                   </div>
                 </div>

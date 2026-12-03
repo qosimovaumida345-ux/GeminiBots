@@ -20,6 +20,10 @@ services:
         sync: false
       - key: OPENROUTER_API_KEY
         sync: false
+      - key: IMAGE_API_BASE_URL
+        value: https://img-gen-api-5r9w.onrender.com
+      - key: IMAGE_API_KEY
+        sync: false
       - key: GOOGLE_CLIENT_ID
         sync: false
       - key: ADMIN_EMAILS

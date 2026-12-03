@@ -20,6 +20,7 @@ import {
   QUOTA_PLANS,
   applyStripeWebhookEvent,
   getAccountQuotaStatus,
+  recordDailyImages,
   recordDailyTokens,
   reserveCreditsForRun,
   resolveQuotaPlanSpec,
@@ -27,6 +28,14 @@ import {
   verifyStripeWebhookSignature,
   type QuotaPlanCode,
 } from './billing.js';
+import {
+  DEFAULT_IMAGE_MODEL,
+  ImageGenApiError,
+  fetchImageApiHealth,
+  fetchImageApiModels,
+  generateImagesViaApi,
+  resolveImageApiConfig,
+} from './imageGen.js';
 
 export interface CloudAppDeps {
   verifyGoogleToken?: (input: GoogleTokenInput) => Promise<VerifiedGoogleIdentity>;
@@ -39,6 +48,8 @@ export const GEMINI_4_NIM_MODEL_MAP: Record<string, string> = {
   'gemini-4-neon': 'minimaxai/minimax-m3.1-flash',
   'gemini-4-argon': 'poolside/laguna-xs-2.1',
   'gemini-4-hydrogen': 'z-ai/glm-5.3-flash',
+  'gemini-4-vision': 'nvidia/nemotron-3.5-super-vl-120b-a12b',
+  'gemini-4-apex': 'moonshotai/kimi-k3.1-pro',
 };
 
 const LOW_LATENCY_REASONING_MODELS = new Set([
@@ -46,6 +57,8 @@ const LOW_LATENCY_REASONING_MODELS = new Set([
   'nvidia/nemotron-3-ultra-550b-a55b',
   'poolside/laguna-xs-2.1',
   'z-ai/glm-5.3-flash',
+  'nvidia/nemotron-3.5-super-vl-120b-a12b',
+  'moonshotai/kimi-k3.1-pro',
 ]);
 
 const MINIMAX_THINKING_TEMPLATE_MODELS = new Set([
@@ -55,13 +68,93 @@ const MINIMAX_THINKING_TEMPLATE_MODELS = new Set([
 const GLM_OR_NEMOTRON_TEMPLATE_MODELS = new Set([
   'z-ai/glm-5.3-flash',
   'nvidia/nemotron-3-ultra-550b-a55b',
+  'nvidia/nemotron-3.5-super-vl-120b-a12b',
 ]);
+
+const NIM_FAILOVER_CHAIN = [
+  'minimaxai/minimax-m3.1-flash',
+  'stepfun-ai/step-5-preview',
+  'nvidia/nemotron-3-ultra-550b-a55b',
+  'z-ai/glm-5.3-flash',
+  'poolside/laguna-xs-2.1',
+];
+
+const NIM_VISION_FALLBACK_MODEL = 'nvidia/nemotron-3.5-super-vl-120b-a12b';
 
 export function resolveNimUpstreamModel(requestedModel: string): string {
   const trimmed = requestedModel.trim();
   const lower = trimmed.toLowerCase();
   const stripped = lower.startsWith('google/') ? lower.slice('google/'.length) : lower;
   return GEMINI_4_NIM_MODEL_MAP[stripped] ?? trimmed;
+}
+
+export function hasImageUrlParts(messages: unknown[]): boolean {
+  for (const msg of messages) {
+    if (!msg || typeof msg !== 'object') continue;
+    const content = (msg as Record<string, unknown>).content;
+    if (!Array.isArray(content)) continue;
+    for (const part of content) {
+      if (part && typeof part === 'object' && (part as Record<string, unknown>).type === 'image_url') {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function resolveNimFallbackModels(primaryModel: string, hasImages: boolean): string[] {
+  const candidates: string[] = [primaryModel];
+  if (hasImages && primaryModel !== NIM_VISION_FALLBACK_MODEL) {
+    candidates.push(NIM_VISION_FALLBACK_MODEL);
+  }
+  for (const fallback of NIM_FAILOVER_CHAIN) {
+    if (!candidates.includes(fallback)) {
+      candidates.push(fallback);
+    }
+  }
+  return candidates.slice(0, 3);
+}
+
+function buildNimUpstreamPayload(
+  body: Record<string, unknown>,
+  upstreamModel: string,
+  effectiveEffort: 'low' | 'medium' | 'high',
+): Record<string, unknown> {
+  const upstreamPayload: Record<string, unknown> = {
+    ...body,
+    model: upstreamModel,
+  };
+  if (LOW_LATENCY_REASONING_MODELS.has(upstreamModel)) {
+    upstreamPayload.reasoning_effort = effectiveEffort;
+  } else {
+    delete upstreamPayload.reasoning_effort;
+  }
+  if (body.chat_template_kwargs === undefined) {
+    if (MINIMAX_THINKING_TEMPLATE_MODELS.has(upstreamModel)) {
+      const enableThinking = effectiveEffort === 'medium' || effectiveEffort === 'high';
+      upstreamPayload.chat_template_kwargs = { enable_thinking: enableThinking };
+    } else if (GLM_OR_NEMOTRON_TEMPLATE_MODELS.has(upstreamModel)) {
+      const enableThinking = effectiveEffort === 'medium' || effectiveEffort === 'high';
+      upstreamPayload.chat_template_kwargs = {
+        enable_thinking: enableThinking,
+        clear_thinking: !enableThinking,
+      };
+    } else {
+      delete upstreamPayload.chat_template_kwargs;
+    }
+  }
+  if (body.stream === true) {
+    upstreamPayload.stream_options = {
+      ...((body.stream_options as Record<string, unknown>) || {}),
+      include_usage: true,
+    };
+  } else {
+    delete upstreamPayload.stream_options;
+    if (body.stream === null) {
+      delete upstreamPayload.stream;
+    }
+  }
+  return upstreamPayload;
 }
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -390,46 +483,17 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       return reply.code(503).send({ error: 'NVIDIA_NIM_API_KEY is not configured on cloud proxy' });
     }
 
-    const upstreamModel = resolveNimUpstreamModel(body.model);
+    const primaryModel = resolveNimUpstreamModel(body.model);
+    const hasImages = hasImageUrlParts(body.messages);
     const inputChars = measureInputChars(body.messages);
-    const upstreamPayload: Record<string, unknown> = {
-      ...body,
-      model: upstreamModel,
-    };
     const rawRequestedEffort =
-      typeof upstreamPayload.reasoning_effort === 'string'
-        ? upstreamPayload.reasoning_effort.trim().toLowerCase()
+      typeof body.reasoning_effort === 'string'
+        ? body.reasoning_effort.trim().toLowerCase()
         : '';
-    const effectiveEffort =
+    const effectiveEffort: 'low' | 'medium' | 'high' =
       rawRequestedEffort === 'medium' || rawRequestedEffort === 'high'
         ? rawRequestedEffort
         : 'low';
-    if (LOW_LATENCY_REASONING_MODELS.has(upstreamModel)) {
-      upstreamPayload.reasoning_effort = effectiveEffort;
-    }
-    if (upstreamPayload.chat_template_kwargs === undefined) {
-      if (MINIMAX_THINKING_TEMPLATE_MODELS.has(upstreamModel)) {
-        const enableThinking = effectiveEffort === 'medium' || effectiveEffort === 'high';
-        upstreamPayload.chat_template_kwargs = { enable_thinking: enableThinking };
-      } else if (GLM_OR_NEMOTRON_TEMPLATE_MODELS.has(upstreamModel)) {
-        const enableThinking = effectiveEffort === 'medium' || effectiveEffort === 'high';
-        upstreamPayload.chat_template_kwargs = {
-          enable_thinking: enableThinking,
-          clear_thinking: !enableThinking,
-        };
-      }
-    }
-    if (body.stream === true) {
-      upstreamPayload.stream_options = {
-        ...(body.stream_options || {}),
-        include_usage: true,
-      };
-    } else {
-      delete upstreamPayload.stream_options;
-      if (body.stream === null) {
-        delete upstreamPayload.stream;
-      }
-    }
 
     const abortController = new AbortController();
     reply.raw.on('close', () => {
@@ -438,19 +502,56 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       }
     });
 
-    let upstreamResp: Response;
-    try {
-      upstreamResp = await fetchImpl('https://integrate.api.nvidia.com/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${nimKey}`,
-        },
-        body: JSON.stringify(upstreamPayload),
-        signal: abortController.signal,
-      });
-    } catch (err: any) {
-      return reply.code(502).send({ error: `Upstream AI request failed: ${err?.message || err}` });
+    const candidateModels = resolveNimFallbackModels(primaryModel, hasImages);
+    let upstreamResp: Response | null = null;
+    let lastNetworkErr: any = null;
+    let lastFailedErrResp: Response | null = null;
+
+    for (let idx = 0; idx < candidateModels.length; idx++) {
+      const candidateModel = candidateModels[idx];
+      const hasMoreCandidates = idx + 1 < candidateModels.length;
+      const upstreamPayload = buildNimUpstreamPayload(body, candidateModel, effectiveEffort);
+      try {
+        const resp = await fetchImpl('https://integrate.api.nvidia.com/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${nimKey}`,
+          },
+          body: JSON.stringify(upstreamPayload),
+          signal: abortController.signal,
+        });
+        if (resp.ok) {
+          upstreamResp = resp;
+          break;
+        }
+        const retryableStatus =
+          resp.status === 429 ||
+          resp.status >= 500 ||
+          (hasImages && candidateModel !== NIM_VISION_FALLBACK_MODEL && (resp.status === 400 || resp.status === 422));
+        if (retryableStatus && hasMoreCandidates && !abortController.signal.aborted) {
+          void resp.body?.cancel().catch(() => {});
+          lastFailedErrResp = resp;
+          continue;
+        }
+        upstreamResp = resp;
+        break;
+      } catch (err: any) {
+        lastNetworkErr = err;
+        if (abortController.signal.aborted || !hasMoreCandidates) {
+          break;
+        }
+      }
+    }
+
+    if (!upstreamResp && lastFailedErrResp) {
+      upstreamResp = lastFailedErrResp;
+    }
+
+    if (!upstreamResp) {
+      return reply
+        .code(502)
+        .send({ error: `Upstream AI request failed: ${lastNetworkErr?.message || lastNetworkErr}` });
     }
 
     if (!upstreamResp.ok) {
@@ -849,6 +950,131 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     }
 
     return reply.code(502).send({ error: `Speech transcription unavailable: ${lastErr}` });
+  });
+
+  // Cloud Image Generation Proxy (OpenAI-compatible Nano Banana / Gemini Image API)
+  app.get('/v1/ai/images/health', async (req, reply) => {
+    const cfg = resolveImageApiConfig();
+    const probe = String((req.query as any)?.probe || '') === '1';
+    if (!probe) {
+      return reply.send({
+        ok: true,
+        configured: Boolean(cfg.apiKey),
+        model: DEFAULT_IMAGE_MODEL,
+      });
+    }
+    try {
+      const upstream = await fetchImageApiHealth({ fetchFn: fetchImpl });
+      return reply.send({
+        ok: true,
+        configured: Boolean(cfg.apiKey),
+        model: DEFAULT_IMAGE_MODEL,
+        upstream,
+      });
+    } catch (err: any) {
+      return reply.code(502).send({
+        ok: false,
+        configured: Boolean(cfg.apiKey),
+        model: DEFAULT_IMAGE_MODEL,
+        error: err?.message || 'Image upstream health check failed',
+      });
+    }
+  });
+
+  app.get('/v1/ai/images/models', async (req, reply) => {
+    requireUser(req);
+    const cfg = resolveImageApiConfig();
+    if (!cfg.apiKey) {
+      return reply.send({
+        object: 'list',
+        configured: false,
+        data: [{ id: DEFAULT_IMAGE_MODEL, object: 'model' }],
+      });
+    }
+    try {
+      const models = await fetchImageApiModels({ fetchFn: fetchImpl });
+      return reply.send({
+        object: 'list',
+        configured: true,
+        data: models.length > 0 ? models : [{ id: DEFAULT_IMAGE_MODEL, object: 'model' }],
+      });
+    } catch {
+      return reply.send({
+        object: 'list',
+        configured: true,
+        data: [{ id: DEFAULT_IMAGE_MODEL, object: 'model' }],
+      });
+    }
+  });
+
+  app.post('/v1/ai/images/generations', async (req, reply) => {
+    const { userId } = requireUser(req);
+    const body = z
+      .object({
+        prompt: z.string().trim().min(1).max(8000),
+        n: z.number().int().min(1).max(4).optional().default(1),
+        model: z.string().trim().min(1).max(120).optional(),
+        response_format: z.enum(['b64_json', 'url']).optional().default('b64_json'),
+        provider: z.enum(['web', 'mock']).optional(),
+      })
+      .parse(req.body ?? {});
+
+    const account = await getAccountQuotaStatus(db, userId);
+    const allowMock = account.is_admin || process.env.NODE_ENV !== 'production';
+    const effectiveProvider = body.provider === 'mock' && allowMock ? 'mock' : undefined;
+
+    if (
+      effectiveProvider !== 'mock' &&
+      !account.is_unlimited &&
+      account.daily_image_limit !== null &&
+      account.images_used_today + body.n > account.daily_image_limit
+    ) {
+      return reply.code(429).send({
+        error: `Daily image generation limit reached (${account.images_used_today}/${account.daily_image_limit} images used today on ${account.plan_name} plan). Upgrade your plan in Settings or wait until tomorrow UTC.`,
+        code: 'image_quota_exceeded',
+        quota: account,
+      });
+    }
+
+    const abortController = new AbortController();
+    reply.raw.on('close', () => {
+      if (!reply.raw.writableEnded) {
+        abortController.abort();
+      }
+    });
+
+    try {
+      const result = await generateImagesViaApi(
+        {
+          prompt: body.prompt,
+          n: body.n,
+          model: body.model || DEFAULT_IMAGE_MODEL,
+          response_format: body.response_format,
+          provider: effectiveProvider,
+        },
+        { fetchFn: fetchImpl, signal: abortController.signal },
+      );
+
+      if (effectiveProvider !== 'mock') {
+        await recordDailyImages(db, userId, Math.max(1, result.data.length));
+      }
+      const updatedQuota = await getAccountQuotaStatus(db, userId);
+      return reply.send({
+        ...result,
+        quota: updatedQuota,
+      });
+    } catch (err: any) {
+      if (err instanceof ImageGenApiError) {
+        return reply.code(err.statusCode).send({
+          error: err.message,
+          code: err.code,
+        });
+      }
+      return reply.code(502).send({
+        error: err?.message || 'Image generation request failed',
+        code: 'upstream_error',
+      });
+    }
   });
 
   // Single-use activation code redemption

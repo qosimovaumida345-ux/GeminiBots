@@ -1,4 +1,4 @@
-export const APP_VERSION = '1.0.3';
+export const APP_VERSION = '1.0.4';
 
 export type ExecutionMode = 'plan_only' | 'execute';
 export type PermissionProfile = 'ask_every_time' | 'auto_approve' | 'full_access';
@@ -139,6 +139,9 @@ export type RunEventKind =
   | 'hallucination_check'
   | 'context_compacted'
   | 'vision_analyzing'
+  | 'image_generation_started'
+  | 'image_generation_completed'
+  | 'image_generation_failed'
   | 'step_completed'
   | 'external_edit'
   | 'run_telemetry'
@@ -214,6 +217,7 @@ export interface RunStartPayload {
   swarm_mode?: boolean;
   browser_mode?: boolean;
   computer_mode?: boolean;
+  image_mode?: boolean;
   council_mode?: boolean;
   nightshift_mode?: boolean;
   browser_profile_id?: string | null;
@@ -417,6 +421,7 @@ export interface CloudPlanTier {
   price_label: string;
   price_uzs: number;
   daily_token_limit: number;
+  daily_image_limit?: number;
   multiplier_label: string;
 }
 
@@ -433,6 +438,9 @@ export interface CloudAccountInfo {
   tokens_used_today: number;
   daily_token_limit: number | null;
   percent_used: number;
+  images_used_today?: number;
+  daily_image_limit?: number | null;
+  image_percent_used?: number;
   plan_expires_at?: string | null;
   cloud_url?: string | null;
   cloud_error?: string | null;
@@ -452,11 +460,50 @@ export interface CloudAdminCodeItem {
 
 const MODEL_DISPLAY_FALLBACKS: Record<string, string> = {
   'gemini-4-ultra': 'Gemini 4 Kripton (Leaked)',
+  'gemini-4-apex': 'Gemini 4 Apex',
+  'gemini-4-vision': 'Gemini 4 Vision',
   'gemini-4-carbon': 'Gemini 4 Carbon',
   'gemini-4-neon': 'Gemini 4 Neon',
   'gemini-4-argon': 'Gemini 4 Argon',
   'gemini-4-hydrogen': 'Gemini 4 Hydrogen',
 };
+
+export interface GeneratedImageItem {
+  id: string;
+  filename: string;
+  mime_type: string;
+  url: string;
+  local_path: string;
+  workspace_saved_path?: string | null;
+  prompt: string;
+  revised_prompt?: string | null;
+  model: string;
+  width?: number | null;
+  height?: number | null;
+  size_bytes: number;
+  created_at: string;
+}
+
+export interface ImageGenHealthInfo {
+  ok: boolean;
+  ready: boolean;
+  cloud_ready: boolean;
+  direct_configured: boolean;
+  default_model: string;
+  quota_note?: string;
+}
+
+export interface ActiveImageGenerationJob {
+  id: string;
+  prompt: string;
+  n: number;
+  model: string;
+  status: 'generating' | 'completed' | 'failed';
+  startedAtMs: number;
+  durationMs?: number;
+  images?: GeneratedImageItem[];
+  error?: string;
+}
 
 export function formatModelDisplayName(modelId: string, meta?: ModelMetadata | null): string {
   if (meta?.name) {
@@ -483,6 +530,7 @@ export interface ChatMessage {
   bot_name?: string | null;
   worker_reports?: WorkerReportItem[];
   citations?: SearchCitation[];
+  generated_images?: GeneratedImageItem[];
   model_id?: string | null;
   reasoning_effort?: ReasoningEffortLevel | string | null;
   adaptive_mode?: boolean;
@@ -2172,6 +2220,62 @@ export class RuntimeApiClient {
         workspace_root: workspaceRoot,
         ...(paths && paths.length > 0 ? { paths } : {}),
       }),
+    });
+  }
+
+  resolveImageUrl(urlPath: string): string {
+    const raw = (urlPath || '').trim();
+    if (!raw) return '';
+    if (
+      raw.startsWith('data:') ||
+      raw.startsWith('blob:') ||
+      raw.startsWith('http://') ||
+      raw.startsWith('https://')
+    ) {
+      return raw;
+    }
+    const cleanPath = raw.startsWith('/') ? raw : `/${raw}`;
+    const full = `${this.conn.baseUrl.replace(/\/+$/, '')}${cleanPath}`;
+    if (!this.conn.token) return full;
+    const sep = full.includes('?') ? '&' : '?';
+    return `${full}${sep}token=${encodeURIComponent(this.conn.token)}`;
+  }
+
+  async getImagesHealth(): Promise<ImageGenHealthInfo> {
+    return this.req('/api/images/health');
+  }
+
+  async generateImages(payload: {
+    prompt: string;
+    n?: number;
+    model?: string;
+    provider?: string;
+    save_to?: string;
+    workspace_root?: string | null;
+  }): Promise<{
+    ok: boolean;
+    id: string;
+    prompt: string;
+    model: string;
+    provider: string;
+    duration_ms: number;
+    images: GeneratedImageItem[];
+    quota?: any;
+  }> {
+    return this.req('/api/images/generate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async saveGeneratedImage(payload: {
+    filename: string;
+    workspace_root?: string | null;
+    relative_path?: string | null;
+  }): Promise<{ ok: boolean; filename: string; saved_path: string }> {
+    return this.req('/api/images/save', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     });
   }
 }

@@ -1,5 +1,5 @@
 import React, { useEffect } from 'react';
-import { ShieldAlert, Check, Globe, ShieldCheck, Ban, X } from 'lucide-react';
+import { ShieldAlert, Check, Globe, ShieldCheck, Ban, X, Image as ImageIcon } from 'lucide-react';
 import type { ApprovalDecisionScope, ApprovalRequestPayload } from '../lib/runtime';
 
 interface Props {
@@ -10,6 +10,8 @@ interface Props {
 export const ApprovalCard: React.FC<Props> = ({ approval, onDecide }) => {
   const isBrowserProfilePrompt =
     approval.approval_kind === 'browser_profile_access' || Boolean(approval.browser_profile);
+  const isImageGenPrompt =
+    approval.approval_kind === 'image_generation' || approval.tool_name === 'generate_image';
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
@@ -36,18 +38,48 @@ export const ApprovalCard: React.FC<Props> = ({ approval, onDecide }) => {
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
           {isBrowserProfilePrompt ? (
             <Globe size={18} color="var(--accent-blue)" style={{ flexShrink: 0 }} />
+          ) : isImageGenPrompt ? (
+            <ImageIcon size={18} color="var(--accent-blue)" style={{ flexShrink: 0 }} />
           ) : (
             <ShieldAlert size={18} color="var(--text)" style={{ flexShrink: 0 }} />
           )}
           <strong>
             {isBrowserProfilePrompt
               ? 'Browser Profile Permission Required'
-              : `Approval Required: ${approval.tool_name}`}
+              : isImageGenPrompt
+                ? 'Confirm Image Generation'
+                : `Approval Required: ${approval.tool_name}`}
           </strong>
           <span className="badge">{approval.bot_name}</span>
+          {isImageGenPrompt && <span className="badge blue">Nano Banana</span>}
         </div>
         {approval.stale && <span className="badge danger">Stale (File modified externally)</span>}
       </div>
+
+      {isImageGenPrompt && (
+        <div
+          data-testid="approval-image-gen-box"
+          style={{
+            padding: '10px 12px',
+            borderRadius: 10,
+            background: 'rgba(59, 130, 246, 0.08)',
+            border: '1px solid rgba(96, 165, 250, 0.3)',
+            marginBottom: 10,
+            fontSize: 12.5,
+            display: 'grid',
+            gap: 4,
+          }}
+        >
+          <div style={{ color: 'var(--text)', fontWeight: 500 }}>
+            Image generation request via <code>gemini-web-image</code>
+          </div>
+          {approval.external_target && (
+            <div style={{ color: 'var(--text-muted)' }}>
+              Target: <code>{approval.external_target}</code>
+            </div>
+          )}
+        </div>
+      )}
 
       {isBrowserProfilePrompt && prof && (
         <div

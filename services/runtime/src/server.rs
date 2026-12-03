@@ -234,19 +234,27 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/connectors/github/device/poll", post(api_github_device_poll))
         .route("/api/connectors/github/pat", post(api_github_connect_pat))
         .route("/api/connectors/github/repos", get(api_github_repos))
+        .route("/api/connectors/github/repos/create", post(api_github_create_repo))
+        .route("/api/connectors/github/init-push", post(api_github_init_push))
         .route("/api/connectors/github/status", get(api_github_status))
         .route("/api/connectors/github/commit", post(api_github_commit))
         .route("/api/connectors/github/push", post(api_github_push))
         .route("/api/connectors/github/pr", post(api_github_create_pr))
         .route("/api/connectors/render/connect", post(api_render_connect))
+        .route("/api/connectors/render/owners", get(api_render_owners))
         .route("/api/connectors/render/services", get(api_render_services))
+        .route("/api/connectors/render/services/create", post(api_render_create_service))
         .route("/api/connectors/render/deploys", get(api_render_deploys))
         .route("/api/connectors/render/logs", get(api_render_logs))
         .route("/api/connectors/render/env", get(api_render_env))
         .route("/api/connectors/render/deploy", post(api_render_deploy))
         .route("/api/connectors/render/env/sync", post(api_render_env_sync))
+        .route("/api/connectors/render/env/upsert", put(api_render_env_upsert))
+        .route("/api/connectors/render/postgres", get(api_render_postgres).post(api_render_create_postgres))
+        .route("/api/connectors/render/key-value", get(api_render_key_value).post(api_render_create_key_value))
         .route("/api/connectors/vercel/connect", post(api_vercel_connect))
         .route("/api/connectors/vercel/projects", get(api_vercel_projects))
+        .route("/api/connectors/vercel/projects/create", post(api_vercel_create_project))
         .route("/api/connectors/vercel/deployments", get(api_vercel_deployments))
         .route("/api/connectors/vercel/logs", get(api_vercel_logs))
         .route("/api/connectors/vercel/domains", get(api_vercel_domains))
@@ -256,6 +264,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/connectors/supabase/migrations", get(api_supabase_migrations))
         .route("/api/connectors/supabase/import-vault", post(api_supabase_import_vault))
         .route("/api/connectors/neon/projects", get(api_neon_projects))
+        .route("/api/connectors/neon/projects/create", post(api_neon_create_project))
         .route("/api/connectors/neon/branches", get(api_neon_branches).post(api_neon_create_branch))
         .route("/api/connectors/cloudflare/resources", get(api_cloudflare_resources))
         .route("/api/connectors/cloudflare/purge-cache", post(api_cloudflare_purge_cache))
@@ -277,6 +286,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/voice/models", get(api_voice_models))
         .route("/api/voice/tts", post(api_voice_tts))
         .route("/api/voice/transcribe", post(api_voice_transcribe))
+        .route("/api/images/health", get(api_images_health))
+        .route("/api/images/generate", post(api_generate_images))
+        .route("/api/images/save", post(api_save_generated_image))
+        .route("/api/images/:filename", get(api_serve_generated_image))
         .route("/api/computer/state", get(api_computer_state))
         .route("/api/computer/overlay-state", get(api_computer_overlay_state))
         .route("/api/computer/stream", get(api_computer_stream))
@@ -977,7 +990,7 @@ async fn delete_conversation(
 
 fn load_conversation_messages_vec(conn: &rusqlite::Connection, conv_id: &str) -> Result<Vec<Value>, rusqlite::Error> {
     let mut stmt = conn.prepare(
-        "SELECT id, role, content, reasoning_summary, attachments_json, usage_json, bot_id, bot_name, worker_reports_json, citations_json, created_at FROM messages WHERE conversation_id = ?1 ORDER BY created_at ASC, rowid ASC",
+        "SELECT id, role, content, reasoning_summary, attachments_json, usage_json, bot_id, bot_name, worker_reports_json, citations_json, generated_images_json, created_at FROM messages WHERE conversation_id = ?1 ORDER BY created_at ASC, rowid ASC",
     )?;
     let rows = stmt.query_map(params![conv_id], |r| {
         Ok(json!({
@@ -991,7 +1004,8 @@ fn load_conversation_messages_vec(conn: &rusqlite::Connection, conv_id: &str) ->
             "bot_name": r.get::<_, Option<String>>(7)?,
             "worker_reports": r.get::<_, Option<String>>(8)?.and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or(json!([])),
             "citations": r.get::<_, Option<String>>(9)?.and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or(json!([])),
-            "created_at": r.get::<_, String>(10)?,
+            "generated_images": r.get::<_, Option<String>>(10)?.and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or(json!([])),
+            "created_at": r.get::<_, String>(11)?,
         }))
     })?;
     Ok(rows.filter_map(|x| x.ok()).collect())
@@ -1210,6 +1224,8 @@ struct ApiStartRunBody {
     council_mode: bool,
     #[serde(default)]
     nightshift_mode: bool,
+    #[serde(default)]
+    image_mode: bool,
     #[serde(default)]
     browser_profile_id: Option<String>,
     #[serde(default)]
@@ -1558,6 +1574,7 @@ async fn start_run(
         computer_mode: body.computer_mode,
         council_mode: body.council_mode,
         nightshift_mode: body.nightshift_mode,
+        image_mode: body.image_mode,
         existing_user_msg_id: Some(user_msg_id.clone()),
         browser_profile_id: body.browser_profile_id,
         auto_verify: body.auto_verify,
@@ -3421,6 +3438,146 @@ async fn api_voice_transcribe(
     })))
 }
 
+#[derive(Deserialize)]
+struct GenerateImagesApiBody {
+    prompt: String,
+    #[serde(default = "default_img_n")]
+    n: u8,
+    model: Option<String>,
+    provider: Option<String>,
+    save_to: Option<String>,
+    workspace_root: Option<String>,
+}
+
+fn default_img_n() -> u8 {
+    1
+}
+
+#[derive(Deserialize)]
+struct SaveGeneratedImageBody {
+    filename: String,
+    workspace_root: Option<String>,
+    relative_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ImageServeQuery {
+    token: Option<String>,
+}
+
+fn check_auth_or_query_token(
+    state: &AppState,
+    headers: &HeaderMap,
+    query_token: Option<&str>,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    let Some(expected) = &state.auth_token else {
+        return Ok(());
+    };
+    let header_tok = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .unwrap_or("");
+    let qt = query_token.unwrap_or("").trim();
+    if header_tok == expected || (!qt.is_empty() && qt == expected) {
+        return Ok(());
+    }
+    Err((
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": "Unauthorized request (runtime token mismatch)" })),
+    ))
+}
+
+async fn api_images_health(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    Ok(Json(crate::image_gen::check_image_gen_health(&state.db)))
+}
+
+async fn api_generate_images(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<GenerateImagesApiBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let ws_root = body
+        .workspace_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let out = crate::image_gen::generate_images(
+        &state.db,
+        &state.runtime_dir,
+        crate::image_gen::ImageGenRequest {
+            prompt: body.prompt,
+            n: body.n,
+            model: body.model,
+            provider: body.provider,
+            save_to: body.save_to,
+            workspace_root: ws_root,
+        },
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(json!({
+        "ok": true,
+        "id": out.id,
+        "prompt": out.prompt,
+        "model": out.model,
+        "provider": out.provider,
+        "duration_ms": out.duration_ms,
+        "images": out.images,
+        "quota": out.quota,
+    })))
+}
+
+async fn api_save_generated_image(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<SaveGeneratedImageBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let ws_root = body
+        .workspace_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let saved_path = crate::image_gen::save_generated_image_to_target(
+        &state.runtime_dir,
+        &body.filename,
+        ws_root.as_deref(),
+        body.relative_path.as_deref(),
+    )
+    .map_err(err_resp)?;
+    Ok(Json(json!({
+        "ok": true,
+        "filename": body.filename,
+        "saved_path": saved_path,
+    })))
+}
+
+async fn api_serve_generated_image(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ImageServeQuery>,
+    AxPath(filename): AxPath<String>,
+) -> Result<Response, (StatusCode, Json<Value>)> {
+    check_auth_or_query_token(&state, &headers, query.token.as_deref())?;
+    let (bytes, mime) =
+        crate::image_gen::read_generated_image_file(&state.runtime_dir, &filename).map_err(err_resp)?;
+    let resp = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::CACHE_CONTROL, "private, max-age=86400")
+        .body(axum::body::Body::from(bytes))
+        .map_err(|e| err_resp(anyhow::anyhow!(e)))?;
+    Ok(resp)
+}
+
 async fn api_system_shutdown(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -4338,7 +4495,7 @@ async fn api_fork_conversation(
 
     let mut stmt = conn
         .prepare(
-            "SELECT role, content, reasoning_summary, attachments_json, usage_json, bot_id, bot_name, worker_reports_json, citations_json, created_at
+            "SELECT role, content, reasoning_summary, attachments_json, usage_json, bot_id, bot_name, worker_reports_json, citations_json, generated_images_json, created_at
              FROM messages
              WHERE conversation_id = ?1 AND (created_at < ?2 OR (created_at = ?2 AND rowid <= ?3))
              ORDER BY created_at ASC, rowid ASC",
@@ -4349,6 +4506,7 @@ async fn api_fork_conversation(
         String,
         Option<String>,
         String,
+        Option<String>,
         Option<String>,
         Option<String>,
         Option<String>,
@@ -4368,6 +4526,7 @@ async fn api_fork_conversation(
                 r.get(7)?,
                 r.get(8)?,
                 r.get(9)?,
+                r.get(10)?,
             ))
         })
         .map_err(|e| err_resp(e.into()))?
@@ -4376,11 +4535,11 @@ async fn api_fork_conversation(
     drop(stmt);
 
     let copied_messages = rows.len();
-    for (role, content, reasoning, att_json, usage_json, b_id, b_name, wr_json, cit_json, c_at) in rows {
+    for (role, content, reasoning, att_json, usage_json, b_id, b_name, wr_json, cit_json, gi_json, c_at) in rows {
         let new_msg_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
         conn.execute(
-            "INSERT INTO messages(id, conversation_id, role, content, reasoning_summary, attachments_json, usage_json, bot_id, bot_name, worker_reports_json, citations_json, created_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            "INSERT INTO messages(id, conversation_id, role, content, reasoning_summary, attachments_json, usage_json, bot_id, bot_name, worker_reports_json, citations_json, generated_images_json, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
             params![
                 new_msg_id,
                 fork_id,
@@ -4393,6 +4552,7 @@ async fn api_fork_conversation(
                 b_name,
                 wr_json,
                 cit_json,
+                gi_json,
                 c_at
             ],
         )
@@ -5336,6 +5496,7 @@ pub async fn run_due_schedules_once(state: &AppState) -> usize {
             computer_mode: false,
             council_mode: false,
             nightshift_mode: true,
+            image_mode: false,
             existing_user_msg_id: None,
             browser_profile_id: None,
             auto_verify: None,
@@ -6775,6 +6936,88 @@ async fn api_github_repos(
     Ok(Json(json!({ "repos": repos })))
 }
 
+#[derive(Deserialize)]
+struct GitHubCreateRepoBody {
+    name: String,
+    description: Option<String>,
+    #[serde(default = "default_true_flag")]
+    private: bool,
+    #[serde(default)]
+    auto_init: bool,
+    api_base: Option<String>,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct GitHubInitPushBody {
+    workspace_root: String,
+    repo_name: Option<String>,
+    description: Option<String>,
+    #[serde(default = "default_true_flag")]
+    private: bool,
+    branch: Option<String>,
+    commit_message: Option<String>,
+    remote_url: Option<String>,
+    #[serde(default)]
+    confirmed: bool,
+    api_base: Option<String>,
+}
+
+async fn api_github_create_repo(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<GitHubCreateRepoBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let res = crate::connectors::github_create_repo(
+        &state.db,
+        crate::connectors::GitHubCreateRepoSpec {
+            name: b.name,
+            description: b.description,
+            private: b.private,
+            auto_init: b.auto_init,
+        },
+        b.api_base.as_deref(),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "repository": res })))
+}
+
+async fn api_github_init_push(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<GitHubInitPushBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    if !b.confirmed {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "Direct git init & push requires explicit confirmed=true confirmation.",
+                "requires_confirmation": true,
+            })),
+        ));
+    }
+    let res = crate::connectors::github_init_and_push(
+        &state.db,
+        Path::new(&b.workspace_root),
+        b.repo_name.as_deref(),
+        b.description.as_deref(),
+        b.private,
+        b.branch.as_deref(),
+        b.commit_message.as_deref(),
+        b.remote_url.as_deref(),
+        b.api_base.as_deref(),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(res))
+}
+
 async fn api_github_status(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -6949,10 +7192,212 @@ async fn api_render_env_sync(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
     let pairs = resolve_env_sync_pairs(&state.db, &b.entries, &b.secret_keys, b.workspace_root.as_deref());
-    let res = crate::connectors::sync_render_env_vars(&state.db, &b.service_id, &pairs, b.api_base.as_deref())
+    let res = crate::connectors::sync_render_env_vars(
+        &state.db,
+        &b.service_id,
+        &pairs,
+        b.api_base.as_deref(),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(res))
+}
+
+#[derive(Deserialize)]
+struct RenderEnvVarInput {
+    key: String,
+    #[serde(default)]
+    value: String,
+}
+
+#[derive(Deserialize)]
+struct RenderCreateServiceBody {
+    service_type: Option<String>,
+    name: String,
+    owner_id: Option<String>,
+    repo: String,
+    branch: Option<String>,
+    root_dir: Option<String>,
+    runtime: Option<String>,
+    plan: Option<String>,
+    region: Option<String>,
+    build_command: Option<String>,
+    start_command: Option<String>,
+    publish_path: Option<String>,
+    health_check_path: Option<String>,
+    dockerfile_path: Option<String>,
+    docker_context: Option<String>,
+    schedule: Option<String>,
+    auto_deploy: Option<bool>,
+    #[serde(default)]
+    env_vars: Vec<RenderEnvVarInput>,
+    api_base: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RenderEnvUpsertBody {
+    service_id: String,
+    key: String,
+    value: String,
+    api_base: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RenderCreatePostgresBody {
+    name: String,
+    owner_id: Option<String>,
+    database_name: Option<String>,
+    database_user: Option<String>,
+    plan: Option<String>,
+    region: Option<String>,
+    version: Option<String>,
+    api_base: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RenderCreateKeyValueBody {
+    name: String,
+    owner_id: Option<String>,
+    plan: Option<String>,
+    region: Option<String>,
+    maxmemory_policy: Option<String>,
+    api_base: Option<String>,
+}
+
+async fn api_render_owners(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<GenericTestQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let owners = crate::connectors::render_list_owners(&state.db, q.api_base.as_deref())
         .await
         .map_err(err_resp)?;
+    Ok(Json(json!({ "owners": owners })))
+}
+
+async fn api_render_create_service(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<RenderCreateServiceBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let env_pairs = b
+        .env_vars
+        .into_iter()
+        .map(|e| (e.key, e.value))
+        .collect();
+    let res = crate::connectors::render_create_service(
+        &state.db,
+        crate::connectors::RenderCreateServiceSpec {
+            service_type: b.service_type,
+            name: b.name,
+            owner_id: b.owner_id,
+            repo: b.repo,
+            branch: b.branch,
+            root_dir: b.root_dir,
+            runtime: b.runtime,
+            plan: b.plan,
+            region: b.region,
+            build_command: b.build_command,
+            start_command: b.start_command,
+            publish_path: b.publish_path,
+            health_check_path: b.health_check_path,
+            dockerfile_path: b.dockerfile_path,
+            docker_context: b.docker_context,
+            schedule: b.schedule,
+            auto_deploy: b.auto_deploy,
+            env_vars: env_pairs,
+        },
+        b.api_base.as_deref(),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "service": res })))
+}
+
+async fn api_render_env_upsert(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<RenderEnvUpsertBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let res = crate::connectors::render_upsert_env_var(
+        &state.db,
+        &b.service_id,
+        &b.key,
+        &b.value,
+        b.api_base.as_deref(),
+    )
+    .await
+    .map_err(err_resp)?;
     Ok(Json(res))
+}
+
+async fn api_render_postgres(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<GenericTestQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let postgres = crate::connectors::render_list_postgres(&state.db, q.api_base.as_deref())
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "postgres": postgres })))
+}
+
+async fn api_render_create_postgres(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<RenderCreatePostgresBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let res = crate::connectors::render_create_postgres(
+        &state.db,
+        &b.name,
+        b.owner_id.as_deref(),
+        b.database_name.as_deref(),
+        b.database_user.as_deref(),
+        b.plan.as_deref(),
+        b.region.as_deref(),
+        b.version.as_deref(),
+        b.api_base.as_deref(),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "postgres": res })))
+}
+
+async fn api_render_key_value(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<GenericTestQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let key_value = crate::connectors::render_list_key_value(&state.db, q.api_base.as_deref())
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "key_value": key_value })))
+}
+
+async fn api_render_create_key_value(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<RenderCreateKeyValueBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let res = crate::connectors::render_create_key_value(
+        &state.db,
+        &b.name,
+        b.owner_id.as_deref(),
+        b.plan.as_deref(),
+        b.region.as_deref(),
+        b.maxmemory_policy.as_deref(),
+        b.api_base.as_deref(),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "key_value": res })))
 }
 
 async fn api_vercel_connect(
@@ -6987,6 +7432,40 @@ async fn api_vercel_projects(
     .await
     .map_err(err_resp)?;
     Ok(Json(json!({ "projects": projects })))
+}
+
+#[derive(Deserialize)]
+struct VercelCreateProjectBody {
+    name: String,
+    framework: Option<String>,
+    git_repo: Option<String>,
+    root_dir: Option<String>,
+    build_command: Option<String>,
+    output_dir: Option<String>,
+    team_id: Option<String>,
+    api_base: Option<String>,
+}
+
+async fn api_vercel_create_project(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<VercelCreateProjectBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let project = crate::connectors::vercel_create_project(
+        &state.db,
+        &b.name,
+        b.framework.as_deref(),
+        b.git_repo.as_deref(),
+        b.root_dir.as_deref(),
+        b.build_command.as_deref(),
+        b.output_dir.as_deref(),
+        b.team_id.as_deref(),
+        b.api_base.as_deref(),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "project": project })))
 }
 
 async fn api_vercel_deployments(
@@ -7143,6 +7622,32 @@ async fn api_neon_projects(
         .await
         .map_err(err_resp)?;
     Ok(Json(json!({ "projects": projects })))
+}
+
+#[derive(Deserialize)]
+struct NeonCreateProjectBody {
+    name: Option<String>,
+    region_id: Option<String>,
+    pg_version: Option<u64>,
+    api_base: Option<String>,
+}
+
+async fn api_neon_create_project(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<NeonCreateProjectBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let project = crate::connectors::neon_create_project(
+        &state.db,
+        b.name.as_deref(),
+        b.region_id.as_deref(),
+        b.pg_version,
+        b.api_base.as_deref(),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "project": project })))
 }
 
 async fn api_neon_branches(

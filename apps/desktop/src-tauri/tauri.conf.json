@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Gemini Bots",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "identifier": "uz.geminibots.studio",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -24,7 +24,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self' http://127.0.0.1:* http://localhost:* https://*.onrender.com; frame-src 'self' http://127.0.0.1:* http://localhost:*; connect-src 'self' http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:* https://*.onrender.com; img-src 'self' data: blob: http://127.0.0.1:* http://localhost:* https://*.googleusercontent.com https://*.ggpht.com; media-src 'self' data: blob: http://127.0.0.1:* http://localhost:*; style-src 'self' 'unsafe-inline'; script-src 'self'"
+      "csp": "default-src 'self' http://127.0.0.1:* http://localhost:* https://*.onrender.com; frame-src 'self' http://127.0.0.1:* http://localhost:*; connect-src 'self' http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:* https://*.onrender.com; img-src 'self' data: blob: http://127.0.0.1:* http://localhost:* https://*.googleusercontent.com https://*.ggpht.com https://*.onrender.com; media-src 'self' data: blob: http://127.0.0.1:* http://localhost:*; style-src 'self' 'unsafe-inline'; script-src 'self'"
     }
   },
   "bundle": {

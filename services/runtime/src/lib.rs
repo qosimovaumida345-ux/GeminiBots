@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 pub mod analytics;
 pub mod api_tester;
 pub mod approvals;
@@ -16,6 +18,7 @@ pub mod extensions;
 pub mod files_engine;
 pub mod free_apis;
 pub mod google_auth;
+pub mod image_gen;
 pub mod models;
 pub mod orchestrator;
 pub mod prompts;

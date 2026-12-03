@@ -41,6 +41,8 @@ export const GEMINI_4_MODEL_IDS = [
   'gemini-4-neon',
   'gemini-4-argon',
   'gemini-4-hydrogen',
+  'gemini-4-vision',
+  'gemini-4-apex',
 ] as const;
 
 export type QuotaPlanCode = 'basic' | 'pro' | 'max' | 'ultra';
@@ -51,6 +53,7 @@ export interface QuotaPlanSpec {
   priceLabel: string;
   priceUzs: number;
   dailyTokenLimit: number;
+  dailyImageLimit: number;
   multiplierLabel: string;
   allowedModels: string[];
 }
@@ -62,6 +65,7 @@ export const QUOTA_PLANS: Record<QuotaPlanCode, QuotaPlanSpec> = {
     priceLabel: 'Tekin',
     priceUzs: 0,
     dailyTokenLimit: 5_000_000,
+    dailyImageLimit: 3,
     multiplierLabel: '5M tokens/day',
     allowedModels: [...GEMINI_4_MODEL_IDS],
   },
@@ -71,6 +75,7 @@ export const QUOTA_PLANS: Record<QuotaPlanCode, QuotaPlanSpec> = {
     priceLabel: '20k UZS / mo',
     priceUzs: 20_000,
     dailyTokenLimit: 25_000_000,
+    dailyImageLimit: 20,
     multiplierLabel: '25M tokens/day (1x)',
     allowedModels: [...GEMINI_4_MODEL_IDS],
   },
@@ -80,6 +85,7 @@ export const QUOTA_PLANS: Record<QuotaPlanCode, QuotaPlanSpec> = {
     priceLabel: '100k UZS / mo',
     priceUzs: 100_000,
     dailyTokenLimit: 125_000_000,
+    dailyImageLimit: 60,
     multiplierLabel: '125M tokens/day (5x Pro)',
     allowedModels: [...GEMINI_4_MODEL_IDS],
   },
@@ -89,6 +95,7 @@ export const QUOTA_PLANS: Record<QuotaPlanCode, QuotaPlanSpec> = {
     priceLabel: '200k UZS / mo',
     priceUzs: 200_000,
     dailyTokenLimit: 500_000_000,
+    dailyImageLimit: 200,
     multiplierLabel: '500M tokens/day (20x Pro)',
     allowedModels: [...GEMINI_4_MODEL_IDS],
   },
@@ -110,6 +117,9 @@ export interface QuotaStatusPayload {
   daily_token_limit: number | null;
   tokens_used_today: number;
   tokens_remaining_today: number | null;
+  daily_image_limit: number | null;
+  images_used_today: number;
+  images_remaining_today: number | null;
   requests_today: number;
   percent_used: number;
   usage_date: string;
@@ -120,6 +130,7 @@ export interface QuotaStatusPayload {
     price_label: string;
     price_uzs: number;
     daily_token_limit: number;
+    daily_image_limit: number;
     multiplier_label: string;
   }>;
 }
@@ -187,9 +198,21 @@ export async function getAccountQuotaStatus(
   const tokensUsedToday = Math.max(0, Number(usageRes.rows[0]?.tokens_used ?? 0));
   const requestsToday = Math.max(0, Number(usageRes.rows[0]?.requests_count ?? 0));
 
+  const imgUsageRes = await db.query<{
+    images_used: string | number;
+  }>(
+    'SELECT images_used FROM daily_image_usage WHERE user_id = $1 AND usage_date = $2::date LIMIT 1',
+    [userId, usageDate],
+  );
+  const imagesUsedToday = Math.max(0, Number(imgUsageRes.rows[0]?.images_used ?? 0));
+
   const dailyTokenLimit = isUnlimited ? null : planSpec.dailyTokenLimit;
   const tokensRemainingToday =
     dailyTokenLimit === null ? null : Math.max(0, dailyTokenLimit - tokensUsedToday);
+
+  const dailyImageLimit = isUnlimited ? null : planSpec.dailyImageLimit;
+  const imagesRemainingToday =
+    dailyImageLimit === null ? null : Math.max(0, dailyImageLimit - imagesUsedToday);
 
   let percentUsed = 0;
   if (!isUnlimited && dailyTokenLimit !== null && dailyTokenLimit > 0) {
@@ -213,6 +236,9 @@ export async function getAccountQuotaStatus(
     daily_token_limit: dailyTokenLimit,
     tokens_used_today: tokensUsedToday,
     tokens_remaining_today: tokensRemainingToday,
+    daily_image_limit: dailyImageLimit,
+    images_used_today: imagesUsedToday,
+    images_remaining_today: imagesRemainingToday,
     requests_today: requestsToday,
     percent_used: percentUsed,
     usage_date: usageDate,
@@ -223,6 +249,7 @@ export async function getAccountQuotaStatus(
       price_label: p.priceLabel,
       price_uzs: p.priceUzs,
       daily_token_limit: p.dailyTokenLimit,
+      daily_image_limit: p.dailyImageLimit,
       multiplier_label: p.multiplierLabel,
     })),
   };
@@ -241,6 +268,25 @@ export async function recordDailyTokens(
      ON CONFLICT (user_id, usage_date) DO UPDATE SET
        tokens_used = daily_token_usage.tokens_used + EXCLUDED.tokens_used,
        requests_count = daily_token_usage.requests_count + 1,
+       updated_at = NOW()`,
+    [userId, usageDate, safeDelta],
+  );
+}
+
+export async function recordDailyImages(
+  db: DbAdapter,
+  userId: string,
+  deltaImages: number,
+): Promise<void> {
+  const safeDelta = Math.max(0, Math.trunc(Number.isFinite(deltaImages) ? deltaImages : 0));
+  if (safeDelta === 0) return;
+  const usageDate = new Date().toISOString().slice(0, 10);
+  await db.query(
+    `INSERT INTO daily_image_usage(user_id, usage_date, images_used, requests_count, updated_at)
+     VALUES ($1, $2::date, $3, 1, NOW())
+     ON CONFLICT (user_id, usage_date) DO UPDATE SET
+       images_used = daily_image_usage.images_used + EXCLUDED.images_used,
+       requests_count = daily_image_usage.requests_count + 1,
        updated_at = NOW()`,
     [userId, usageDate, safeDelta],
   );

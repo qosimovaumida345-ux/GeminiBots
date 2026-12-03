@@ -1,6 +1,12 @@
-import React, { useMemo, useState } from 'react';
-import { CheckCircle2, RefreshCw, Search, Sliders } from 'lucide-react';
-import { formatModelDisplayName, type ModelMetadata, type ProviderConfig, type RuntimeApiClient } from '../lib/runtime';
+import React, { useEffect, useMemo, useState } from 'react';
+import { CheckCircle2, Image as ImageIcon, RefreshCw, Search, Sliders } from 'lucide-react';
+import {
+  formatModelDisplayName,
+  type ImageGenHealthInfo,
+  type ModelMetadata,
+  type ProviderConfig,
+  type RuntimeApiClient,
+} from '../lib/runtime';
 import { StudioSelect } from './StudioSelect';
 
 export type ReasoningEffort = 'low' | 'medium' | 'high' | 'adaptive';
@@ -26,10 +32,23 @@ interface Props {
 
 const GEMINI_4_DESCRIPTIONS: Record<string, string> = {
   'gemini-4-ultra': 'Flagship 1M-context reasoning & software engineering engine (43–55 tok/s, adjustable reasoning).',
+  'gemini-4-apex': 'Frontier Kimi K3.1 Pro multi-step architecture, long-horizon coding & synthesis engine.',
+  'gemini-4-vision': 'High-accuracy multimodal vision & UI screenshot inspector (Nemotron 3.5 Super VL 120B).',
   'gemini-4-carbon': 'High-precision 550B systems & SWE-bench engine tuned for complex architectures (42–49 tok/s).',
   'gemini-4-neon': 'High-throughput 428B MoE agentic & DeepSWE engine (79–97 tok/s, adjustable reasoning).',
   'gemini-4-argon': 'Ultra-fast coding specialist for rapid diffs, repo edits, and tool harnesses (110–150 tok/s).',
-  'gemini-4-hydrogen': 'Fast 320B MoE coding & native Vision engine for screenshots and Vision Bridge (43–54 tok/s).',
+  'gemini-4-hydrogen': 'Fast 320B MoE coding & native Vision backup engine for screenshots and Vision Bridge (43–54 tok/s).',
+};
+
+const getModelCapabilityBadges = (m: ModelMetadata): string[] => {
+  const badges: string[] = [];
+  if (m.id === 'gemini-4-ultra' || m.id === 'gemini-4-apex') badges.push('Flagship');
+  if (m.input_modalities?.includes('image') || m.id === 'gemini-4-vision' || m.id === 'gemini-4-hydrogen') {
+    badges.push('Vision');
+  }
+  if (m.id === 'gemini-4-argon' || m.id === 'gemini-4-neon') badges.push('Fast');
+  if (m.is_coding_candidate) badges.push('Coding');
+  return badges;
 };
 
 export const ModelsStudioView: React.FC<Props> = ({
@@ -52,6 +71,20 @@ export const ModelsStudioView: React.FC<Props> = ({
   const [busy, setBusy] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [filterMode, setFilterMode] = useState<'all' | 'coding' | 'tools' | 'large'>('all');
+  const [imageHealth, setImageHealth] = useState<ImageGenHealthInfo | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    client
+      .getImagesHealth()
+      .then((h) => {
+        if (active) setImageHealth(h);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [client]);
 
   const [customizingModel, setCustomizingModel] = useState<ModelMetadata | null>(null);
   const [tempDraft, setTempDraft] = useState<number>(0.4);
@@ -294,6 +327,14 @@ export const ModelsStudioView: React.FC<Props> = ({
                         <strong>{displayName}</strong>
                         <span className="badge">Gemini 4</span>
                         <span className="badge ok">Installed · Ready</span>
+                        {getModelCapabilityBadges(m).map((cap) => (
+                          <span
+                            key={cap}
+                            className={`badge ${cap === 'Vision' || cap === 'Flagship' ? 'blue' : ''}`}
+                          >
+                            {cap}
+                          </span>
+                        ))}
                         {pref && (
                           <span className="badge">
                             T={pref.temperature.toFixed(1)} &middot; {pref.max_tokens} tok
@@ -336,11 +377,36 @@ export const ModelsStudioView: React.FC<Props> = ({
           <div>
             <strong>Gemini 4 Studio Plan</strong>
             <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>
-              Built-in Gemini 4 coding engine active. Zero API keys or external configuration required.
+              Built-in Gemini 4 coding engine active across 7 models with automatic NIM failover. Zero external keys required.
             </div>
           </div>
           <span className={`badge ${studioProvider?.has_key ? 'ok' : ''}`}>
             {studioProvider?.has_key ? 'Active' : 'Managed'}
+          </span>
+        </div>
+
+        <div
+          className="panel-card"
+          data-testid="models-image-engine-card"
+          style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}
+        >
+          <div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+              <ImageIcon size={15} color="#60a5fa" />
+              <strong>Nano Banana Image Engine</strong>
+              <span className="badge blue">gemini-web-image</span>
+            </div>
+            <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 3 }}>
+              {imageHealth?.quota_note ||
+                'Multi-account image generation pool · Basic: 3 images/day · Pro: 20/day · Max: 60/day · Ultra: 200/day · Admin: Unlimited'}
+            </div>
+          </div>
+          <span className={`badge ${imageHealth?.ready ? 'ok' : ''}`}>
+            {imageHealth?.direct_configured
+              ? 'Direct Key · Ready'
+              : imageHealth?.cloud_ready
+                ? 'Cloud Managed · Ready'
+                : 'Managed'}
           </span>
         </div>
       </div>

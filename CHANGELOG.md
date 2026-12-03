@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.4] - 2026-12-03
+### Nano Banana Image Generation, Gemini 4 Vision & Apex, Full DevOps Connectors & UI Polish
+- **Nano Banana Image Generation (`services/cloud/src/imageGen.ts`, `services/runtime/src/image_gen.rs`, `ImageGenerationCard.tsx`)**: Integrated `gemini-web-image` across Cloud Proxy (daily quota 3/20/60/200/Admin Unlimited), Runtime (`/image`, `generate_image` tool, SSE progress events, PNG/JPEG/WebP sniffing, DPAPI optional direct key), and Desktop (`ImageGenerationCard` with HiDPI obsidian cobalt dot-matrix wave animation, eased `%` pill, gallery Lightbox, Download, Copy, Save to Project/Downloads, and Regenerate).
+- **Upgraded Gemini 4 Fleet & Auto-Failover (`services/cloud/src/app.ts`, `services/runtime/src/providers.rs`)**: Added `gemini-4-vision` (`nvidia/nemotron-3.5-super-vl-120b-a12b`) and `gemini-4-apex` (`moonshotai/kimi-k3.1-pro`) with automatic NVIDIA NIM fallback routing and Vision Bridge primary selection.
+- **Full Connected Services APIs & Anti-`computer_use` Guard (`connectors.rs`, `engine.rs`, `server.rs`)**: Added `github_create_repo` and `github_init_and_push` (non-git initialization + safe `.gitignore` + git identity fallback + `GIT_ASKPASS`), Render `render_create_service` / `render_create_postgres` / `render_create_key_value` / `render_upsert_env_var` / `render_list_owners` / suspend & resume, `vercel_create_project`, `neon_create_project`, `linear_list_teams` / `linear_create_issue`, plus strict system prompt routing rules preventing `computer_use` browser fallback on GitHub/Render/DevOps tasks.
+- **UI & Release Polish (`App.tsx`, `ModelsStudioView.tsx`, `SettingsView.tsx`, `studio.css`, `tauri.conf.json`)**: Added composer `Image` pill, removed `.composer-textarea` corner resize grip, upgraded 2-line 7-model quick popover, added Daily Images quota bars, and updated CSP & updater alignment for `v1.0.4`.
+
 ## [1.0.3] - 2026-12-01
 ### Fast Computer Use, Clean Update Sidecar Shutdown, Chrome Profile Permissions & Service Connectors
 - **Faster Computer Use & 1.2x Smooth Cursor (`engine.rs`, `computer_use.rs`, `browser.rs`, `ComputerOverlay.tsx`, `server.rs`)**: Added `skip_screenshot` / `skip_vision` bypasses when UIA/DOM verifies results, 12s Vision timeouts, DPI/scrollbar viewport fixes, `/api/computer/overlay-state` + `/api/computer/stream`, and a 1.2x smooth Codex-style desktop cursor overlay.

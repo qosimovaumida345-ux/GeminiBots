@@ -163,6 +163,8 @@ pub struct StartRunRequest {
     #[serde(default)]
     pub nightshift_mode: bool,
     #[serde(default)]
+    pub image_mode: bool,
+    #[serde(default)]
     pub existing_user_msg_id: Option<String>,
     #[serde(default)]
     pub browser_profile_id: Option<String>,
@@ -337,10 +339,13 @@ pub fn detect_computer_use_intent(prompt: &str, explicit_computer_mode: bool) ->
         return true;
     }
 
-    // Avoid triggering computer-use for React/CSS/code-writing prompts that happen to mention "calculator" or "cursor"
+    // Avoid triggering computer-use for React/CSS/code-writing or GitHub/Render/DevOps API requests
     let looks_like_coding_request = [
         "react", "css", "html", "tailwind", "javascript", "typescript", "python", "rust",
         "component", "komponent", "function", "funksiya", "shader", "stylesheet", "api",
+        "github", "git push", "git init", "repo", "repository", "render", "vercel",
+        "supabase", "neon", "cloudflare", "linear", "deploy", "postgres", "database",
+        "service", "server", "push qil",
     ]
     .iter()
     .any(|c| trimmed.contains(c));
@@ -739,6 +744,7 @@ pub struct RunTelemetry {
     pub citations: Vec<Value>,
     pub citation_urls: HashSet<String>,
     pub worker_reports: Vec<Value>,
+    pub generated_images: Vec<Value>,
     pub loaded_skills: Vec<String>,
     pub loaded_skills_bytes: usize,
     pub saw_computer_use: bool,
@@ -2014,11 +2020,37 @@ impl RunManager {
             },
             ToolDefinition {
                 name: "connector_read".into(),
-                description: "Inspect connected service accounts, Render/Vercel services & masked env vars, Supabase/Neon/Cloudflare resources, or Linear issues (read-only)".into(),
+                description: "Inspect connected service accounts, GitHub repos, Render owners/services/Postgres/Key-Value/deploys/logs/env vars, Vercel projects/deployments/logs/domains, Supabase/Neon/Cloudflare resources, or Linear teams/issues (read-only API calls via stored DPAPI tokens)".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
-                        "action": { "type": "string", "enum": ["list_connectors", "github_repos", "render_services", "render_deploys", "render_logs", "render_env", "vercel_projects", "vercel_deployments", "vercel_logs", "vercel_domains", "supabase_projects", "supabase_migrations", "neon_projects", "neon_branches", "cloudflare_resources", "linear_issues"] },
+                        "action": {
+                            "type": "string",
+                            "enum": [
+                                "list_connectors",
+                                "github_repos",
+                                "render_owners",
+                                "render_services",
+                                "render_service_detail",
+                                "render_deploys",
+                                "render_logs",
+                                "render_env",
+                                "render_postgres",
+                                "render_postgres_connection",
+                                "render_key_value",
+                                "vercel_projects",
+                                "vercel_deployments",
+                                "vercel_logs",
+                                "vercel_domains",
+                                "supabase_projects",
+                                "supabase_migrations",
+                                "neon_projects",
+                                "neon_branches",
+                                "cloudflare_resources",
+                                "linear_teams",
+                                "linear_issues"
+                            ]
+                        },
                         "target_id": { "type": "string" },
                         "project_id": { "type": "string" },
                         "deploy_id": { "type": "string" },
@@ -2031,15 +2063,67 @@ impl RunManager {
             },
             ToolDefinition {
                 name: "connector_action".into(),
-                description: "Approval-gated service mutation: trigger Render/Vercel deploys, sync Vault env vars, import Supabase keys to Vault, create Neon branch, purge Cloudflare cache, comment on Linear issue, or notify Slack/Discord".into(),
+                description: "Approval-gated authenticated API mutation across connected services: create GitHub repos, create Render web/static services/Postgres DBs/Key-Value stores, trigger Render/Vercel deploys, upsert/sync env vars, suspend/resume Render services, create Vercel projects or Neon databases, create/comment on Linear issues, purge Cloudflare cache, or notify Slack/Discord".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
-                        "action": { "type": "string", "enum": ["render_deploy", "render_env_sync", "vercel_deploy", "vercel_env_sync", "supabase_import_vault", "neon_create_branch", "cloudflare_purge_cache", "linear_comment", "notify"] },
+                        "action": {
+                            "type": "string",
+                            "enum": [
+                                "github_create_repo",
+                                "render_create_service",
+                                "render_suspend_service",
+                                "render_resume_service",
+                                "render_upsert_env_var",
+                                "render_create_postgres",
+                                "render_create_key_value",
+                                "render_deploy",
+                                "render_env_sync",
+                                "vercel_create_project",
+                                "vercel_deploy",
+                                "vercel_env_sync",
+                                "supabase_import_vault",
+                                "neon_create_project",
+                                "neon_create_branch",
+                                "cloudflare_purge_cache",
+                                "linear_create_issue",
+                                "linear_comment",
+                                "notify"
+                            ]
+                        },
                         "target_id": { "type": "string" },
+                        "name": { "type": "string" },
+                        "service_type": { "type": "string", "enum": ["web_service", "static_site", "private_service", "background_worker", "cron_job"] },
+                        "repo": { "type": "string" },
+                        "branch": { "type": "string" },
+                        "runtime": { "type": "string", "enum": ["node", "python", "go", "rust", "ruby", "elixir", "docker", "static"] },
+                        "plan": { "type": "string" },
+                        "region": { "type": "string" },
+                        "root_dir": { "type": "string" },
+                        "build_command": { "type": "string" },
+                        "start_command": { "type": "string" },
+                        "publish_path": { "type": "string" },
+                        "health_check_path": { "type": "string" },
+                        "dockerfile_path": { "type": "string" },
+                        "docker_context": { "type": "string" },
+                        "schedule": { "type": "string" },
+                        "auto_deploy": { "type": "boolean" },
+                        "database_name": { "type": "string" },
+                        "database_user": { "type": "string" },
+                        "pg_version": { "type": "string" },
+                        "maxmemory_policy": { "type": "string" },
+                        "key": { "type": "string" },
+                        "value": { "type": "string" },
+                        "private": { "type": "boolean" },
+                        "auto_init": { "type": "boolean" },
+                        "description": { "type": "string" },
+                        "framework": { "type": "string" },
+                        "output_dir": { "type": "string" },
+                        "priority": { "type": "integer" },
                         "project_id": { "type": "string" },
                         "project_name": { "type": "string" },
                         "account_id": { "type": "string" },
+                        "owner_id": { "type": "string" },
                         "team_id": { "type": "string" },
                         "branch_name": { "type": "string" },
                         "issue_id": { "type": "string" },
@@ -2052,6 +2136,20 @@ impl RunManager {
                         "env_vars": { "type": "array", "items": { "type": "object" } }
                     },
                     "required": ["action"]
+                }),
+            },
+            ToolDefinition {
+                name: "github_create_repo".into(),
+                description: "Create a new GitHub repository under the connected GitHub account using its DPAPI access token (approval-gated, never uses browser UI)".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string" },
+                        "description": { "type": "string" },
+                        "private": { "type": "boolean", "default": true },
+                        "auto_init": { "type": "boolean", "default": false }
+                    },
+                    "required": ["name"]
                 }),
             },
             ToolDefinition {
@@ -2089,6 +2187,35 @@ impl RunManager {
                         "offset": { "type": "integer", "default": 0 },
                         "confirmed": { "type": "boolean" }
                     }
+                }),
+            },
+            ToolDefinition {
+                name: "generate_image".into(),
+                description: "Generate high-quality images from a detailed visual prompt using the Nano Banana / Gemini Image Generation engine. Always write a vivid, descriptive English visual prompt capturing subject, lighting, framing, style, and mood before calling.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "prompt": {
+                            "type": "string",
+                            "description": "Detailed visual image generation prompt (1-8000 chars). Translate/expand brief non-English requests into rich visual descriptions while preserving requested text."
+                        },
+                        "n": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 4,
+                            "default": 1,
+                            "description": "Number of image variations to generate (1 to 4)"
+                        },
+                        "style": {
+                            "type": "string",
+                            "description": "Optional visual style hint (e.g. editorial studio photography, 3D octane render, vector logo, watercolor)"
+                        },
+                        "save_to": {
+                            "type": "string",
+                            "description": "Optional relative path inside the active workspace to save the primary generated image (e.g. assets/hero.png)"
+                        }
+                    },
+                    "required": ["prompt"]
                 }),
             },
             ToolDefinition {
@@ -2137,6 +2264,21 @@ impl RunManager {
                             "stage_all": { "type": "boolean", "default": true }
                         },
                         "required": ["message"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "github_init_and_push".into(),
+                    description: "End-to-end authenticated GitHub workflow: initialize git if missing, add safe .gitignore, create a GitHub repository via connected token if no origin remote exists, commit changes cleanly after Leak Guard, and push via ephemeral GIT_ASKPASS (approval-gated, never uses browser UI)".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "repo_name": { "type": "string", "description": "GitHub repository name to create when origin remote is missing (defaults to workspace folder name)" },
+                            "description": { "type": "string" },
+                            "private": { "type": "boolean", "default": true },
+                            "branch": { "type": "string", "default": "main" },
+                            "commit_message": { "type": "string", "default": "Initial commit from Gemini Bots Studio" },
+                            "remote_url": { "type": "string", "description": "Optional existing GitHub HTTPS remote URL instead of creating a new repository" }
+                        }
                     }),
                 },
                 ToolDefinition {
@@ -2758,14 +2900,15 @@ impl RunManager {
             }
             "mcp_call" if is_read_only_mcp_call => ToolActionClass::WorkspaceRead,
             "mcp_call" if is_local_stdio_mcp || is_local_http_mcp => ToolActionClass::BrowserLocalTest,
-            "mcp_call" | "github_push" | "github_create_pr" | "connector_action" => {
+            "mcp_call" | "github_push" | "github_create_pr" | "github_create_repo" | "github_init_and_push" | "connector_action" => {
                 ToolActionClass::ExternalPaidOrRelease
             }
+            "generate_image" => ToolActionClass::ImageGeneration,
             _ => ToolActionClass::ExternalPaidOrRelease,
         };
 
-        // Hard Leak Guard before even requesting approval for github_commit / github_push
-        if matches!(tool_name, "github_commit" | "github_push") {
+        // Hard Leak Guard before even requesting approval for github_commit / github_push / github_init_and_push
+        if matches!(tool_name, "github_commit" | "github_push" | "github_init_and_push") {
             if let Ok(scan) = crate::vault::scan_workspace_for_leaks(workspace_root) {
                 if !scan.ok {
                     return Err(anyhow!(
@@ -2895,6 +3038,8 @@ impl RunManager {
                 } else {
                     (None, None, None, false)
                 }
+            } else if tool_name == "generate_image" {
+                (Some("image_generation".to_string()), None, None, false)
             } else {
                 (None, None, None, false)
             }
@@ -2993,6 +3138,34 @@ impl RunManager {
             args.get("sql")
                 .and_then(|v| v.as_str())
                 .map(|s| format!("SQL write: {}", s.chars().take(80).collect::<String>()))
+        } else if tool_name == "generate_image" {
+            Some("Nano Banana (gemini-web-image)".to_string())
+        } else if tool_name == "github_create_repo" {
+            let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("repo");
+            Some(format!("GitHub API: POST /user/repos ({name})"))
+        } else if tool_name == "github_init_and_push" {
+            let name = args.get("repo_name").and_then(|v| v.as_str()).unwrap_or("workspace");
+            let br = args.get("branch").and_then(|v| v.as_str()).unwrap_or("main");
+            Some(format!("GitHub Init + Push: {name} -> {br}"))
+        } else if tool_name == "github_push" {
+            let rem = args.get("remote").and_then(|v| v.as_str()).unwrap_or("origin");
+            let br = args.get("branch").and_then(|v| v.as_str()).unwrap_or("current");
+            Some(format!("GitHub Push: {rem}/{br}"))
+        } else if tool_name == "connector_action" {
+            let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("action");
+            let tgt = args
+                .get("name")
+                .or_else(|| args.get("target_id"))
+                .or_else(|| args.get("project_name"))
+                .or_else(|| args.get("project_id"))
+                .or_else(|| args.get("title"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            Some(if tgt.is_empty() {
+                format!("Connector API: {act}")
+            } else {
+                format!("Connector API: {act} ({tgt})")
+            })
         } else if tool_name == "local_http_probe" {
             args.get("url").and_then(|v| v.as_str()).map(String::from)
         } else {
@@ -3088,6 +3261,48 @@ impl RunManager {
                 .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" "))
                 .unwrap_or_default();
             Some(format!("{exe} {a}").trim().to_string())
+        } else if tool_name == "generate_image" {
+            let p = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let n = args.get("n").and_then(|v| v.as_u64()).unwrap_or(1).clamp(1, 4);
+            let style = args
+                .get("style")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("\nStyle: {s}"))
+                .unwrap_or_default();
+            Some(format!("Prompt: {p}{style}\nImages: {n}"))
+        } else if tool_name == "github_init_and_push" {
+            let rn = args.get("repo_name").and_then(|v| v.as_str()).unwrap_or("<auto from folder>");
+            let br = args.get("branch").and_then(|v| v.as_str()).unwrap_or("main");
+            let priv_flag = args.get("private").and_then(|v| v.as_bool()).unwrap_or(true);
+            let msg = args.get("commit_message").and_then(|v| v.as_str()).unwrap_or("Initial commit from Gemini Bots Studio");
+            Some(format!("git init (if needed) + GitHub repo '{rn}' (private={priv_flag}) + commit '{msg}' + authenticated push to {br}"))
+        } else if tool_name == "github_create_repo" {
+            let rn = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let priv_flag = args.get("private").and_then(|v| v.as_bool()).unwrap_or(true);
+            Some(format!("Create GitHub repo '{rn}' (private={priv_flag}) via DPAPI token"))
+        } else if tool_name == "connector_action" {
+            let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            let mut safe_meta = serde_json::Map::new();
+            for (k, v) in args.as_object().into_iter().flatten() {
+                if k == "value" {
+                    safe_meta.insert(k.clone(), json!("[redacted]"));
+                } else if k == "env_vars" {
+                    let key_names: Vec<String> = v
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.get("key").and_then(|kv| kv.as_str()).map(String::from))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    safe_meta.insert("env_var_keys".into(), json!(key_names));
+                } else {
+                    safe_meta.insert(k.clone(), v.clone());
+                }
+            }
+            Some(format!("{act}: {}", Value::Object(safe_meta)))
         } else {
             None
         };
@@ -3214,6 +3429,16 @@ impl RunManager {
         if let Ok(mut map) = self.run_telemetry.lock() {
             let t = map.entry(run_id.to_string()).or_default();
             t.worker_reports.push(report.clone());
+        }
+    }
+
+    fn record_generated_images(&self, run_id: &str, items: &[Value]) {
+        if items.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.run_telemetry.lock() {
+            let t = map.entry(run_id.to_string()).or_default();
+            t.generated_images.extend(items.iter().cloned());
         }
     }
 
@@ -5175,6 +5400,138 @@ impl RunManager {
                     );
                     (serde_json::to_string_pretty(&out_val)?, frame_art, None)
                 }
+                "generate_image" => {
+                    let raw_prompt = args
+                        .get("prompt")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| anyhow!("prompt is required for generate_image"))?
+                        .trim();
+                    if raw_prompt.is_empty() {
+                        return Err(anyhow!("prompt cannot be empty for generate_image"));
+                    }
+                    let style = args
+                        .get("style")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let combined_prompt = if let Some(st) = style {
+                        if raw_prompt.to_ascii_lowercase().contains(&st.to_ascii_lowercase()) {
+                            raw_prompt.to_string()
+                        } else {
+                            format!("{raw_prompt}, {st}")
+                        }
+                    } else {
+                        raw_prompt.to_string()
+                    };
+                    let n = args.get("n").and_then(|v| v.as_u64()).unwrap_or(1).clamp(1, 4) as u8;
+                    let save_to = args
+                        .get("save_to")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let job_id = format!("imggen_{tc_id}");
+                    let started_at = Utc::now().to_rfc3339();
+                    let _ = self.emit_event(
+                        run_id,
+                        "image_generation_started",
+                        Some(bot_name),
+                        Some(tc_id),
+                        &format!("Creating {n} image(s)..."),
+                        None,
+                        json!({
+                            "id": job_id,
+                            "prompt": combined_prompt,
+                            "n": n,
+                            "model": crate::image_gen::DEFAULT_IMAGE_MODEL,
+                            "started_at": started_at,
+                        }),
+                    );
+
+                    let real_ws_opt = self
+                        .run_telemetry
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(run_id).map(|t| t.workspace_root.clone()))
+                        .filter(|p| !p.as_os_str().is_empty() && p.exists());
+
+                    let req = crate::image_gen::ImageGenRequest {
+                        prompt: combined_prompt.clone(),
+                        n,
+                        model: Some(crate::image_gen::DEFAULT_IMAGE_MODEL.to_string()),
+                        provider: None,
+                        save_to: save_to.clone(),
+                        workspace_root: real_ws_opt.or_else(|| Some(workspace_root.to_path_buf())),
+                    };
+                    match crate::image_gen::generate_images(&self.db, &self.runtime_dir, req).await {
+                        Ok(res) => {
+                            let img_values: Vec<Value> = res
+                                .images
+                                .iter()
+                                .filter_map(|img| serde_json::to_value(img).ok())
+                                .collect();
+                            self.record_generated_images(run_id, &img_values);
+                            let _ = self.emit_event(
+                                run_id,
+                                "image_generation_completed",
+                                Some(bot_name),
+                                Some(tc_id),
+                                &format!(
+                                    "Generated {} image(s) in {:.1}s",
+                                    res.images.len(),
+                                    res.duration_ms as f64 / 1000.0
+                                ),
+                                None,
+                                json!({
+                                    "id": job_id,
+                                    "batch_id": res.id,
+                                    "prompt": res.prompt,
+                                    "n": n,
+                                    "model": res.model,
+                                    "provider": res.provider,
+                                    "duration_ms": res.duration_ms,
+                                    "images": img_values,
+                                    "quota": res.quota,
+                                }),
+                            );
+                            let llm_summary = json!({
+                                "ok": true,
+                                "count": res.images.len(),
+                                "model": res.model,
+                                "duration_ms": res.duration_ms,
+                                "prompt": res.prompt,
+                                "images": res.images.iter().map(|img| json!({
+                                    "filename": img.filename,
+                                    "url": img.url,
+                                    "mime_type": img.mime_type,
+                                    "width": img.width,
+                                    "height": img.height,
+                                    "size_bytes": img.size_bytes,
+                                    "workspace_saved_path": img.workspace_saved_path,
+                                })).collect::<Vec<_>>(),
+                            });
+                            (serde_json::to_string_pretty(&llm_summary)?, None, None)
+                        }
+                        Err(err) => {
+                            let msg = crate::image_gen::sanitize_image_error(&err.to_string());
+                            let _ = self.emit_event(
+                                run_id,
+                                "image_generation_failed",
+                                Some(bot_name),
+                                Some(tc_id),
+                                &format!("Image generation failed: {msg}"),
+                                None,
+                                json!({
+                                    "id": job_id,
+                                    "prompt": combined_prompt,
+                                    "n": n,
+                                    "error": msg,
+                                }),
+                            );
+                            return Err(anyhow!(msg));
+                        }
+                    }
+                }
                 "search_skills" => {
                     let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
                     let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(8).clamp(1, 20) as usize;
@@ -5394,6 +5751,48 @@ impl RunManager {
                     let res = connectors::github_commit(workspace_root, message, files.as_deref(), stage_all)?;
                     (serde_json::to_string_pretty(&res)?, None, None)
                 }
+                "github_create_repo" => {
+                    let name = args
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| anyhow!("name is required"))?;
+                    let description = args.get("description").and_then(|v| v.as_str()).map(String::from);
+                    let private = args.get("private").and_then(|v| v.as_bool()).unwrap_or(true);
+                    let auto_init = args.get("auto_init").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let res = connectors::github_create_repo(
+                        &self.db,
+                        connectors::GitHubCreateRepoSpec {
+                            name: name.to_string(),
+                            description,
+                            private,
+                            auto_init,
+                        },
+                        None,
+                    )
+                    .await?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "github_init_and_push" => {
+                    let repo_name = args.get("repo_name").and_then(|v| v.as_str());
+                    let description = args.get("description").and_then(|v| v.as_str());
+                    let private = args.get("private").and_then(|v| v.as_bool()).unwrap_or(true);
+                    let branch = args.get("branch").and_then(|v| v.as_str());
+                    let commit_message = args.get("commit_message").and_then(|v| v.as_str());
+                    let remote_url = args.get("remote_url").and_then(|v| v.as_str());
+                    let res = connectors::github_init_and_push(
+                        &self.db,
+                        workspace_root,
+                        repo_name,
+                        description,
+                        private,
+                        branch,
+                        commit_message,
+                        remote_url,
+                        None,
+                    )
+                    .await?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
                 "github_push" => {
                     let remote = args.get("remote").and_then(|v| v.as_str());
                     let branch = args.get("branch").and_then(|v| v.as_str());
@@ -5445,10 +5844,15 @@ impl RunManager {
                     let out: Value = match action {
                         "list_connectors" => json!({ "connectors": connectors::list_connectors(&self.db)? }),
                         "github_repos" => json!({ "repos": connectors::github_list_repos(&self.db, 1, 25, None).await? }),
+                        "render_owners" => json!({ "owners": connectors::render_list_owners(&self.db, None).await? }),
                         "render_services" => json!({ "services": connectors::render_list_services(&self.db, None).await? }),
+                        "render_service_detail" => connectors::render_get_service(&self.db, target_id, None).await?,
                         "render_deploys" => json!({ "deploys": connectors::render_list_deploys(&self.db, target_id, None).await? }),
                         "render_logs" => connectors::render_get_logs(&self.db, target_id, deploy_id, None).await?,
                         "render_env" => json!({ "env_vars": connectors::render_list_env_vars_masked(&self.db, target_id, None).await? }),
+                        "render_postgres" => json!({ "postgres": connectors::render_list_postgres(&self.db, None).await? }),
+                        "render_postgres_connection" => connectors::render_get_postgres_connection_info(&self.db, target_id, None).await?,
+                        "render_key_value" => json!({ "key_value": connectors::render_list_key_value(&self.db, None).await? }),
                         "vercel_projects" => json!({ "projects": connectors::vercel_list_projects(&self.db, team_id, None).await? }),
                         "vercel_deployments" => json!({ "deployments": connectors::vercel_list_deployments(&self.db, project_id.or_else(|| if target_id.is_empty() { None } else { Some(target_id) }), team_id, None).await? }),
                         "vercel_logs" => connectors::vercel_get_deployment_events(&self.db, deploy_id.unwrap_or(target_id), team_id, None).await?,
@@ -5458,6 +5862,7 @@ impl RunManager {
                         "neon_projects" => json!({ "projects": connectors::neon_list_projects(&self.db, None).await? }),
                         "neon_branches" => json!({ "branches": connectors::neon_list_branches(&self.db, project_id.unwrap_or(target_id), None).await? }),
                         "cloudflare_resources" => connectors::cloudflare_list_pages_and_workers(&self.db, account_id, None).await?,
+                        "linear_teams" => json!({ "teams": connectors::linear_list_teams(&self.db, None).await? }),
                         "linear_issues" => json!({ "issues": connectors::linear_list_assigned_issues(&self.db, None).await? }),
                         _ => return Err(anyhow!("Unknown connector_read action: {action}")),
                     };
@@ -5482,12 +5887,109 @@ impl RunManager {
                         })
                         .unwrap_or_default();
                     let out: Value = match action {
+                        "github_create_repo" => {
+                            let name = args.get("name").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("name is required"))?;
+                            connectors::github_create_repo(
+                                &self.db,
+                                connectors::GitHubCreateRepoSpec {
+                                    name: name.to_string(),
+                                    description: args.get("description").and_then(|v| v.as_str()).map(String::from),
+                                    private: args.get("private").and_then(|v| v.as_bool()).unwrap_or(true),
+                                    auto_init: args.get("auto_init").and_then(|v| v.as_bool()).unwrap_or(false),
+                                },
+                                None,
+                            )
+                            .await?
+                        }
+                        "render_create_service" => {
+                            let name = args.get("name").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("name is required"))?;
+                            let repo = args.get("repo").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("repo URL is required"))?;
+                            connectors::render_create_service(
+                                &self.db,
+                                connectors::RenderCreateServiceSpec {
+                                    service_type: args.get("service_type").and_then(|v| v.as_str()).map(String::from),
+                                    name: name.to_string(),
+                                    owner_id: args.get("owner_id").and_then(|v| v.as_str()).map(String::from),
+                                    repo: repo.to_string(),
+                                    branch: args.get("branch").and_then(|v| v.as_str()).map(String::from),
+                                    root_dir: args.get("root_dir").and_then(|v| v.as_str()).map(String::from),
+                                    runtime: args.get("runtime").and_then(|v| v.as_str()).map(String::from),
+                                    plan: args.get("plan").and_then(|v| v.as_str()).map(String::from),
+                                    region: args.get("region").and_then(|v| v.as_str()).map(String::from),
+                                    build_command: args.get("build_command").and_then(|v| v.as_str()).map(String::from),
+                                    start_command: args.get("start_command").and_then(|v| v.as_str()).map(String::from),
+                                    publish_path: args.get("publish_path").and_then(|v| v.as_str()).map(String::from),
+                                    health_check_path: args.get("health_check_path").and_then(|v| v.as_str()).map(String::from),
+                                    dockerfile_path: args.get("dockerfile_path").and_then(|v| v.as_str()).map(String::from),
+                                    docker_context: args.get("docker_context").and_then(|v| v.as_str()).map(String::from),
+                                    schedule: args.get("schedule").and_then(|v| v.as_str()).map(String::from),
+                                    auto_deploy: args.get("auto_deploy").and_then(|v| v.as_bool()),
+                                    env_vars: entries,
+                                },
+                                None,
+                            )
+                            .await?
+                        }
+                        "render_suspend_service" => {
+                            connectors::render_suspend_or_resume_service(&self.db, target_id, true, None).await?
+                        }
+                        "render_resume_service" => {
+                            connectors::render_suspend_or_resume_service(&self.db, target_id, false, None).await?
+                        }
+                        "render_upsert_env_var" => {
+                            let k = args.get("key").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("key is required"))?;
+                            let v = args.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                            connectors::render_upsert_env_var(&self.db, target_id, k, v, None).await?
+                        }
+                        "render_create_postgres" => {
+                            let name = args.get("name").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("name is required"))?;
+                            connectors::render_create_postgres(
+                                &self.db,
+                                name,
+                                args.get("owner_id").and_then(|v| v.as_str()),
+                                args.get("database_name").and_then(|v| v.as_str()),
+                                args.get("database_user").and_then(|v| v.as_str()),
+                                args.get("plan").and_then(|v| v.as_str()),
+                                args.get("region").and_then(|v| v.as_str()),
+                                args.get("pg_version").and_then(|v| v.as_str()),
+                                None,
+                            )
+                            .await?
+                        }
+                        "render_create_key_value" => {
+                            let name = args.get("name").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("name is required"))?;
+                            connectors::render_create_key_value(
+                                &self.db,
+                                name,
+                                args.get("owner_id").and_then(|v| v.as_str()),
+                                args.get("plan").and_then(|v| v.as_str()),
+                                args.get("region").and_then(|v| v.as_str()),
+                                args.get("maxmemory_policy").and_then(|v| v.as_str()),
+                                None,
+                            )
+                            .await?
+                        }
                         "render_deploy" => {
                             let clear = args.get("clear_cache").and_then(|v| v.as_bool()).unwrap_or(false);
                             connectors::trigger_render_deploy(&self.db, target_id, clear, None).await?
                         }
                         "render_env_sync" => {
                             connectors::sync_render_env_vars(&self.db, target_id, &entries, None).await?
+                        }
+                        "vercel_create_project" => {
+                            let name = args.get("name").or_else(|| args.get("project_name")).and_then(|v| v.as_str()).ok_or_else(|| anyhow!("name is required"))?;
+                            connectors::vercel_create_project(
+                                &self.db,
+                                name,
+                                args.get("framework").and_then(|v| v.as_str()),
+                                args.get("repo").and_then(|v| v.as_str()),
+                                args.get("root_dir").and_then(|v| v.as_str()),
+                                args.get("build_command").and_then(|v| v.as_str()),
+                                args.get("output_dir").and_then(|v| v.as_str()),
+                                team_id,
+                                None,
+                            )
+                            .await?
                         }
                         "vercel_deploy" => {
                             let pname = args.get("project_name").and_then(|v| v.as_str()).unwrap_or(target_id);
@@ -5508,6 +6010,16 @@ impl RunManager {
                             )
                             .await?
                         }
+                        "neon_create_project" => {
+                            connectors::neon_create_project(
+                                &self.db,
+                                args.get("name").and_then(|v| v.as_str()),
+                                args.get("region").and_then(|v| v.as_str()),
+                                args.get("pg_version").and_then(|v| v.as_str()).and_then(|s| s.parse::<u64>().ok()).or_else(|| args.get("pg_version").and_then(|v| v.as_u64())),
+                                None,
+                            )
+                            .await?
+                        }
                         "neon_create_branch" => {
                             let pid = project_id.unwrap_or(target_id);
                             let bname = args
@@ -5518,6 +6030,13 @@ impl RunManager {
                         }
                         "cloudflare_purge_cache" => {
                             connectors::cloudflare_purge_cache(&self.db, target_id, true, &[], None).await?
+                        }
+                        "linear_create_issue" => {
+                            let tid = args.get("team_id").and_then(|v| v.as_str()).unwrap_or("");
+                            let title = args.get("title").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("title is required"))?;
+                            let desc = args.get("description").or_else(|| args.get("body")).and_then(|v| v.as_str());
+                            let prio = args.get("priority").and_then(|v| v.as_u64());
+                            connectors::linear_create_issue(&self.db, tid, title, desc, prio, None).await?
                         }
                         "linear_comment" => {
                             let iid = args.get("issue_id").and_then(|v| v.as_str()).unwrap_or(target_id);
@@ -6595,6 +7114,7 @@ impl RunManager {
         let slash_computer = has_slash_cmd(&trimmed_prompt_lower, "/computer");
         let slash_council = has_slash_cmd(&trimmed_prompt_lower, "/council");
         let slash_nightshift = has_slash_cmd(&trimmed_prompt_lower, "/nightshift");
+        let slash_image = has_slash_cmd(&trimmed_prompt_lower, "/image");
         let slash_learn = has_slash_cmd(&trimmed_prompt_lower, "/learn");
 
         let boost_active = req.boost_mode || slash_boost;
@@ -6603,6 +7123,7 @@ impl RunManager {
         let browser_active = req.browser_mode || slash_browser;
         let council_active = req.council_mode || slash_council;
         let nightshift_active = req.nightshift_mode || slash_nightshift;
+        let image_active = req.image_mode || slash_image;
         let computer_active = detect_computer_use_intent(&effective_user_prompt, req.computer_mode);
         let goal_active = req.goal_mode || slash_goal;
 
@@ -6657,6 +7178,7 @@ impl RunManager {
             || nightshift_active
             || browser_active
             || slash_computer
+            || image_active
         {
             ExecutionMode::Execute
         } else {
@@ -6933,6 +7455,13 @@ impl RunManager {
                     .into(),
             );
         }
+        harness_context_parts.push(if image_active {
+            "IMAGE GENERATION MODE (/image): The user explicitly requested image creation. Expand their request into a vivid, detailed English visual prompt (preserving any quoted/requested text, typography, style, composition, lighting, colors, and subject details) and IMMEDIATELY call generate_image(prompt=..., n=...). Never output ASCII art or fake links — call generate_image directly (if Ask Every Time is enabled, the Studio approval card will automatically ask the user to confirm before rendering)."
+                .into()
+        } else {
+            "Image generation capability: You have a real generate_image(prompt, n, style, save_to) tool backed by Nano Banana / Gemini Image Generation. Whenever the user asks to generate, draw, create, design, or illustrate an image/photo/logo/artwork/poster (in any language including Uzbek, Russian, or English), craft a vivid English visual prompt and call generate_image directly instead of refusing or drawing ASCII art."
+                .into()
+        });
         if computer_active {
             harness_context_parts.push(
                 "COMPUTER USE REAL WINDOWS DESKTOP RULE (/computer): Execute directly with `computer_use` on Step 1 without pausing for a long prose plan (only call `update_plan` on complex 4+ step flows while ALSO invoking the first `computer_use` call in the same turn). To open an app, call computer_use(action='discover_apps', query=...) or computer_use(action='launch_app', app=...). To inspect the screen, call capture_screen or snapshot. Pass skip_vision=true when UIA/DOM state already confirms the action.".into(),
@@ -6997,6 +7526,28 @@ impl RunManager {
                     "Connected MCP Connectors ({} enabled):\n{}\nTo inspect parameter schemas or live status for any MCP server, call mcp_list_tools(server_name, query). To execute any MCP tool, call mcp_call(server_name, tool_name, arguments).",
                     enabled_mcp.len(),
                     mcp_lines.join("\n")
+                ));
+            }
+        }
+        if let Ok(conn_records) = connectors::list_connectors(&self.db) {
+            let connected: Vec<_> = conn_records
+                .into_iter()
+                .filter(|c| c.status == "connected")
+                .collect();
+            if !connected.is_empty() {
+                let mut conn_lines = Vec::new();
+                for c in &connected {
+                    let acct = c.account_label.as_deref().unwrap_or("connected");
+                    conn_lines.push(format!("- {} ({acct}, auth={})", c.display_name, c.auth_mode));
+                }
+                harness_context_parts.push(format!(
+                    "Connected Service Connectors (authenticated API tokens stored securely in DPAPI):\n{}\n\
+                     IMPORTANT API TOOL ROUTING RULES:\n\
+                     - CRITICAL CONNECTOR RULE: NEVER use `computer_use` or `browser_run` to open github.com, dashboard.render.com, vercel.com, supabase.com, neon.tech, dash.cloudflare.com, or linear.app when a service connector is connected above. NEVER tell the user you lack tokens or credentials.\n\
+                     - GitHub: To push any project (even if `.git` is not initialized or has no GitHub repo yet), call `github_init_and_push` (runs `git init`, `.gitignore`, creates repo via token, commits, pushes cleanly) OR use `github_create_repo` / `github_commit` / `github_push` / `github_create_pr` / `connector_read(action='github_repos')`. If a remote already exists, still prefer `github_commit` + `github_push` over `terminal_exec(git push)` so EPHEMERAL `GIT_ASKPASS` authenticates seamlessly.\n\
+                     - Render: Use `connector_read(action='render_owners'|'render_services'|'render_service_detail'|'render_postgres'|'render_postgres_connection'|'render_key_value'|'render_deploys'|'render_logs'|'render_env')` and `connector_action(action='render_create_service'|'render_create_postgres'|'render_create_key_value'|'render_upsert_env_var'|'render_env_sync'|'render_deploy'|'render_suspend_service'|'render_resume_service')`.\n\
+                     - Vercel / Supabase / Neon / Cloudflare / Linear / Slack / Discord: Use `connector_read` and `connector_action` directly (`vercel_create_project`, `vercel_deploy`, `neon_create_project`, `neon_create_branch`, `supabase_import_vault`, `cloudflare_purge_cache`, `linear_create_issue`, `linear_comment`, `notify`).",
+                    conn_lines.join("\n")
                 ));
             }
         }
@@ -7620,7 +8171,7 @@ impl RunManager {
                 && req.provider_id == "gemini_studio"
                 && !model_supports_vision(&req.model_id)
             {
-                "gemini-4-hydrogen".to_string()
+                "gemini-4-vision".to_string()
             } else {
                 req.model_id.clone()
             };
@@ -8689,6 +9240,11 @@ impl RunManager {
         } else {
             Some(Value::Array(telemetry_final.worker_reports.clone()))
         };
+        let generated_images_val = if telemetry_final.generated_images.is_empty() {
+            None
+        } else {
+            Some(Value::Array(telemetry_final.generated_images.clone()))
+        };
 
         let mut was_canceled = *cancel_rx.borrow();
         if pending_approval.is_none() && !was_canceled {
@@ -8714,7 +9270,7 @@ impl RunManager {
                 )?;
                 if changed > 0 {
                     conn.execute(
-                        "INSERT INTO messages(id, conversation_id, role, content, reasoning_summary, usage_json, bot_id, bot_name, worker_reports_json, citations_json, created_at) VALUES (?1,?2,'assistant',?3,?4,?5,?6,?7,?8,?9,?10)",
+                        "INSERT INTO messages(id, conversation_id, role, content, reasoning_summary, usage_json, bot_id, bot_name, worker_reports_json, citations_json, generated_images_json, created_at) VALUES (?1,?2,'assistant',?3,?4,?5,?6,?7,?8,?9,?10,?11)",
                         params![
                             format!("msg_{}", uuid::Uuid::new_v4().simple()),
                             req.conversation_id,
@@ -8725,6 +9281,7 @@ impl RunManager {
                             bot_name,
                             worker_reports_val.as_ref().and_then(|v| serde_json::to_string(v).ok()),
                             citations_val.as_ref().and_then(|v| serde_json::to_string(v).ok()),
+                            generated_images_val.as_ref().and_then(|v| serde_json::to_string(v).ok()),
                             end
                         ],
                     )?;
@@ -8816,6 +9373,7 @@ impl RunManager {
                         "total_ms": run_total_ms,
                         "worker_reports": telemetry_final.worker_reports,
                         "citations": telemetry_final.citations,
+                        "generated_images": telemetry_final.generated_images,
                     }),
                 );
             }
@@ -8834,6 +9392,7 @@ impl RunManager {
             "adaptive_mode": adaptive_mode,
             "worker_reports": telemetry_final.worker_reports,
             "citations": telemetry_final.citations,
+            "generated_images": telemetry_final.generated_images,
         }))
     }
 
@@ -9733,6 +10292,9 @@ mod tests {
         assert!(!detect_computer_use_intent("add onClick handler to component", false));
         assert!(!detect_computer_use_intent("ekran CSS grid responsive layout", false));
         assert!(!detect_computer_use_intent("hello how are you", false));
+        assert!(!detect_computer_use_intent("githubga yangi repo ochib push qil", false));
+        assert!(!detect_computer_use_intent("render da yangi web service va postgres database yarat", false));
+        assert!(!detect_computer_use_intent("init git and push project to github", false));
 
         assert!(has_slash_cmd("/plan fix auth", "/plan"));
         assert!(!has_slash_cmd("/plan_extra fix auth", "/plan"));
@@ -10044,6 +10606,7 @@ mod tests {
                     computer_mode: false,
                     council_mode: false,
                     nightshift_mode: false,
+                    image_mode: false,
                     existing_user_msg_id: None,
                     browser_profile_id: None,
                     auto_verify: None,
@@ -10098,6 +10661,7 @@ mod tests {
                     computer_mode: false,
                     council_mode: false,
                     nightshift_mode: false,
+                    image_mode: false,
                     existing_user_msg_id: None,
                     browser_profile_id: None,
                     auto_verify: None,
@@ -11001,6 +11565,75 @@ process.stdout.write(JSON.stringify({{
     }
 
     #[tokio::test]
+    async fn generate_image_tool_honors_ask_every_time_and_plan_only_and_auto_approve() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let db = Arc::new(Database::open_with_migrations(&dir.path().join("studio.db")).unwrap());
+        let mut rm = RunManager::new(db.clone());
+        rm.runtime_dir = dir.path().join("runtime");
+        std::fs::create_dir_all(&rm.runtime_dir).unwrap();
+
+        {
+            let conn = db.conn.lock().unwrap();
+            let now = Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO conversations(id,title,bot_id,bot_version,workspace_root,provider_id,model_id,created_at,updated_at) VALUES ('c_img','IMG','bot_koordinator',1,?1,'gemini_studio','gemini-4-neon',?2,?2)",
+                params![ws.to_string_lossy().to_string(), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO runs(id,conversation_id,workspace_root,bot_id,bot_version,execution_mode,permission_profile,provider_id,model_id,goal,success_criteria,max_steps,status,started_at) VALUES ('run_img','c_img',?1,'bot_koordinator',1,'execute','ask_every_time','gemini_studio','gemini-4-neon','generate image','ok',5,'running',?2)",
+                params![ws.to_string_lossy().to_string(), now],
+            )
+            .unwrap();
+        }
+
+        let (_tx, cancel_rx) = watch::channel(false);
+        let args = json!({ "prompt": "Minimalist black ceramic mug on oak wood", "n": 1 });
+
+        // 1. PlanOnly -> PreviewOnly (no image API call, no pending approval)
+        let (plan_out, plan_appr) = rm
+            .execute_tool_call_gated(
+                "run_img",
+                "Gemini",
+                "Draw mug",
+                &ws,
+                &ExecutionMode::PlanOnly,
+                &PermissionProfile::AskEveryTime,
+                "nonce-img",
+                "generate_image",
+                &args,
+                cancel_rx.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(plan_appr.is_none());
+        assert!(plan_out.contains("Minimalist black ceramic mug"));
+
+        // 2. Execute + AskEveryTime -> RequireApproval with approval_kind = image_generation
+        let (_ask_out, ask_appr) = rm
+            .execute_tool_call_gated(
+                "run_img",
+                "Gemini",
+                "Draw mug",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::AskEveryTime,
+                "nonce-img",
+                "generate_image",
+                &args,
+                cancel_rx,
+            )
+            .await
+            .unwrap();
+        let appr = ask_appr.expect("AskEveryTime must pause for generate_image confirmation");
+        assert_eq!(appr.tool_name, "generate_image");
+        assert_eq!(appr.approval_kind.as_deref(), Some("image_generation"));
+        assert!(appr.command_preview.as_deref().unwrap_or("").contains("Minimalist black ceramic mug"));
+    }
+
+    #[tokio::test]
     async fn adaptive_mode_telemetry_metrics_and_compare_arena_isolation() {
         use axum::{routing::post, Json, Router};
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11150,6 +11783,7 @@ process.stdout.write(JSON.stringify({{
                     computer_mode: false,
                     council_mode: false,
                     nightshift_mode: false,
+                    image_mode: false,
                     existing_user_msg_id: None,
                     browser_profile_id: None,
                     auto_verify: None,

@@ -65,6 +65,7 @@ import {
   RuntimeApiClient,
   setPetWindowVisible,
   type ActionFrameItem,
+  type ActiveImageGenerationJob,
   type ApprovalDecisionScope,
   type ApprovalRequestPayload,
   type BotComputerState,
@@ -78,6 +79,7 @@ import {
   type ExecutionMode,
   type ExternalEditItem,
   type FolderTreeNode,
+  type GeneratedImageItem,
   type ModelMetadata,
   type PermissionProfile,
   type ProviderConfig,
@@ -110,6 +112,7 @@ import { renderSafeMarkdown, splitContextAndBotMentions } from './lib/markdown';
 import { ApprovalCard } from './components/ApprovalCard';
 import { UserChoiceCard } from './components/UserChoiceCard';
 import { FolderTreeViewer } from './components/FolderTreeViewer';
+import { ImageGenerationCard } from './components/ImageGenerationCard';
 import { ActivityVisualizer } from './components/ActivityVisualizer';
 import { ThinkingDrawer, type ThinkingStepTelemetry } from './components/ThinkingDrawer';
 import { LivePlanAndSubagents, type PlanStepItem, type SubagentLaneItem } from './components/LivePlanAndSubagents';
@@ -178,8 +181,47 @@ const EMPTY_QUEUE: QueuedRunInfo[] = [];
 const EMPTY_FILMSTRIP: ActionFrameItem[] = [];
 const EMPTY_LOADED_SKILLS: { skills: string[]; bytes: number } = { skills: [], bytes: 0 };
 
+const QUICK_MODEL_META: Record<string, { badges: string[]; subtitle: string; context: string }> = {
+  'gemini-4-ultra': {
+    badges: ['Flagship'],
+    subtitle: '1M-context architecture & complex software engineering',
+    context: '1M',
+  },
+  'gemini-4-apex': {
+    badges: ['Flagship', 'Coding'],
+    subtitle: 'Kimi K3.1 Pro frontier multi-step coding & reasoning',
+    context: '256K',
+  },
+  'gemini-4-vision': {
+    badges: ['Vision'],
+    subtitle: 'Nemotron 3.5 Super VL 120B UI & image inspector',
+    context: '128K',
+  },
+  'gemini-4-carbon': {
+    badges: ['Coding'],
+    subtitle: 'High-precision 550B systems & SWE-bench engine',
+    context: '131K',
+  },
+  'gemini-4-neon': {
+    badges: ['Fast'],
+    subtitle: 'High-throughput 428B MoE agentic DeepSWE model',
+    context: '131K',
+  },
+  'gemini-4-argon': {
+    badges: ['Fast', 'Coding'],
+    subtitle: '110–150 tok/s rapid diff & tool harness specialist',
+    context: '131K',
+  },
+  'gemini-4-hydrogen': {
+    badges: ['Vision', 'Coding'],
+    subtitle: 'Fast 320B MoE coding & native Vision backup engine',
+    context: '131K',
+  },
+};
+
 const SLASH_COMMANDS = [
   { cmd: '/plan', title: 'Plan Mode', desc: 'Switch to Plan Only (no edits, structured step plan)' },
+  { cmd: '/image', title: 'Generate Image', desc: 'Generate image(s) with Nano Banana (gemini-web-image)' },
   { cmd: '/goal', title: 'Goal Mode', desc: 'Autonomous multi-step goal loop with live checklist & verification' },
   { cmd: '/boost', title: 'Boost Mode', desc: 'Extended deep reasoning, edge-case audit, and full verification' },
   { cmd: '/teamwork', title: 'Teamwork Mode', desc: 'Ping & assign specialized Studio bots and collect their reports' },
@@ -216,6 +258,7 @@ export function isOfficeOrArchiveFile(file: { name: string; type?: string }): bo
 
 const KNOWN_SLASH_SET = new Set([
   '/plan',
+  '/image',
   '/goal',
   '/browser',
   '/boost',
@@ -242,10 +285,12 @@ export interface SlashParseDefaults {
   nightshiftMode: boolean;
   browserMode: boolean;
   computerMode: boolean;
+  imageMode?: boolean;
   autoVerify: boolean;
 }
 
 export interface ParsedSlashModesResult extends SlashParseDefaults {
+  imageMode: boolean;
   matchedTokens: string[];
   cleanedPrompt: string;
 }
@@ -256,6 +301,7 @@ export function parseComposerSlashModes(
 ): ParsedSlashModesResult {
   const out: ParsedSlashModesResult = {
     ...defaults,
+    imageMode: Boolean(defaults.imageMode),
     matchedTokens: [],
     cleanedPrompt: rawText.trim(),
   };
@@ -277,6 +323,9 @@ export function parseComposerSlashModes(
         } else if (lower === '/execute') {
           sawExecuteFlag = true;
           out.executionMode = 'execute';
+        } else if (lower === '/image') {
+          sawExecuteFlag = true;
+          out.imageMode = true;
         } else if (lower === '/goal') {
           sawExecuteFlag = true;
           out.goalMode = true;
@@ -613,6 +662,10 @@ export function App() {
   const [nightshiftMode, setNightshiftMode] = useState(false);
   const [browserMode, setBrowserMode] = useState(false);
   const [computerMode, setComputerMode] = useState(false);
+  const [imageMode, setImageMode] = useState(false);
+  const [activeImageGenByConv, setActiveImageGenByConv] = useState<
+    Record<string, Record<string, ActiveImageGenerationJob>>
+  >({});
 
   // Wave 2: Browser Dock, Auto-Verify, Action Filmstrip, Resizable Split Workbench
   const [browserDockOpen, setBrowserDockOpen] = useState(false);
@@ -994,6 +1047,19 @@ export function App() {
   ) => {
     setFailedTermByConv((prev) => ({ ...prev, [convId]: val }));
   };
+  const setImageJobsForConv = (
+    convId: string,
+    updater:
+      | Record<string, ActiveImageGenerationJob>
+      | ((prev: Record<string, ActiveImageGenerationJob>) => Record<string, ActiveImageGenerationJob>),
+  ) => {
+    setActiveImageGenByConv((prev) => {
+      const cur = prev[convId] ?? {};
+      const next = typeof updater === 'function' ? updater(cur) : updater;
+      return { ...prev, [convId]: next };
+    });
+  };
+  const resolveRuntimeImageUrl = (u: string) => (client ? client.resolveImageUrl(u) : u);
   const closeStreamForConv = (convId: string) => {
     const fn = sseUnsubsByConvRef.current.get(convId);
     if (fn) {
@@ -2198,6 +2264,82 @@ export function App() {
             return { ...m, citations: merged };
           }),
         );
+      } else if (ev.kind === 'image_generation_started') {
+        const jobId = String(ev.payload?.id || ev.tool_call_id || `img_${ev.seq}`);
+        const prompt = String(ev.payload?.prompt || '');
+        const n = Math.max(1, Number(ev.payload?.n || 1));
+        const model = String(ev.payload?.model || 'gemini-web-image');
+        setImageJobsForConv(targetConvId, (prev) => ({
+          ...prev,
+          [jobId]: {
+            id: jobId,
+            prompt,
+            n,
+            model,
+            status: 'generating',
+            startedAtMs: Date.now(),
+          },
+        }));
+      } else if (ev.kind === 'image_generation_completed') {
+        const jobId = String(ev.payload?.id || ev.tool_call_id || `img_${ev.seq}`);
+        const imgs = Array.isArray(ev.payload?.images)
+          ? (ev.payload.images as GeneratedImageItem[])
+          : [];
+        const durationMs = Number(ev.payload?.duration_ms || 0) || undefined;
+        let attachedToMessage = false;
+        setMessagesForConv(targetConvId, (prev) =>
+          prev.map((m) => {
+            if (m.id !== streamMsgId) return m;
+            attachedToMessage = true;
+            const existing = m.generated_images || [];
+            const seen = new Set(existing.map((img) => img.id || img.url));
+            const merged = [...existing];
+            for (const img of imgs) {
+              const key = img.id || img.url;
+              if (!seen.has(key)) {
+                seen.add(key);
+                merged.push(img);
+              }
+            }
+            return { ...m, generated_images: merged, streaming: true };
+          }),
+        );
+        setImageJobsForConv(targetConvId, (prev) => {
+          const next = { ...prev };
+          if (attachedToMessage && imgs.length > 0) {
+            delete next[jobId];
+          } else {
+            next[jobId] = {
+              id: jobId,
+              prompt: String(ev.payload?.prompt || prev[jobId]?.prompt || ''),
+              n: imgs.length || prev[jobId]?.n || 1,
+              model: String(ev.payload?.model || prev[jobId]?.model || 'gemini-web-image'),
+              status: 'completed',
+              startedAtMs: prev[jobId]?.startedAtMs ?? Date.now(),
+              durationMs,
+              images: imgs,
+            };
+          }
+          return next;
+        });
+        if (isForeground) {
+          void refreshCloudAccount(apiClient);
+        }
+      } else if (ev.kind === 'image_generation_failed') {
+        const jobId = String(ev.payload?.id || ev.tool_call_id || `img_${ev.seq}`);
+        const errText = String(ev.payload?.error || ev.summary || 'Image generation failed');
+        setImageJobsForConv(targetConvId, (prev) => ({
+          ...prev,
+          [jobId]: {
+            id: jobId,
+            prompt: String(ev.payload?.prompt || prev[jobId]?.prompt || ''),
+            n: Number(ev.payload?.n || prev[jobId]?.n || 1),
+            model: String(ev.payload?.model || prev[jobId]?.model || 'gemini-web-image'),
+            status: 'failed',
+            startedAtMs: prev[jobId]?.startedAtMs ?? Date.now(),
+            error: errText,
+          },
+        }));
       } else if (ev.kind === 'file_opened' && ev.payload?.path) {
         if (isForeground) {
           const fp = String(ev.payload.path);
@@ -2766,8 +2908,18 @@ export function App() {
         const finalReports = Array.isArray(ev.payload?.worker_reports)
           ? (ev.payload.worker_reports as WorkerReportItem[])
           : undefined;
+        const finalImages = Array.isArray(ev.payload?.generated_images)
+          ? (ev.payload.generated_images as GeneratedImageItem[])
+          : undefined;
         const p = ev.payload || {};
         const finalMsgId = ev.payload?.message_id ? String(ev.payload.message_id) : streamMsgId;
+        setImageJobsForConv(targetConvId, (prev) => {
+          const next: Record<string, ActiveImageGenerationJob> = {};
+          for (const [k, v] of Object.entries(prev)) {
+            if (v.status === 'failed') next[k] = v;
+          }
+          return next;
+        });
         setRunTelemetryByMsgId((prev) => {
           const cur = prev[streamMsgId] || { steps: [] };
           const elapsedFallback =
@@ -2808,6 +2960,8 @@ export function App() {
                       : m.reasoning_summary || finalReason || null,
                   citations: finalCitations && finalCitations.length > 0 ? finalCitations : m.citations,
                   worker_reports: finalReports && finalReports.length > 0 ? finalReports : m.worker_reports,
+                  generated_images:
+                    finalImages && finalImages.length > 0 ? finalImages : m.generated_images,
                   model_id: (p.model_id || p.model || m.model_id || null) as string | null,
                   reasoning_effort: (p.reasoning_effort || m.reasoning_effort || null) as string | null,
                   adaptive_mode: p.adaptive_mode !== undefined ? Boolean(p.adaptive_mode) : m.adaptive_mode,
@@ -2867,6 +3021,10 @@ export function App() {
                           lastAsst.worker_reports && lastAsst.worker_reports.length > 0
                             ? lastAsst.worker_reports
                             : m.worker_reports,
+                        generated_images:
+                          lastAsst.generated_images && lastAsst.generated_images.length > 0
+                            ? lastAsst.generated_images
+                            : m.generated_images,
                       };
                     }
                     if (
@@ -2896,6 +3054,13 @@ export function App() {
         );
       } else if (ev.kind === 'run_failed' || ev.kind === 'run_canceled') {
         const errMsg = ev.summary || (ev.kind === 'run_failed' ? 'Task failed' : 'Task stopped');
+        setImageJobsForConv(targetConvId, (prev) => {
+          const next: Record<string, ActiveImageGenerationJob> = {};
+          for (const [k, v] of Object.entries(prev)) {
+            if (v.status === 'failed') next[k] = v;
+          }
+          return next;
+        });
         setMessagesForConv(targetConvId, (prev) =>
           prev
             .map((m) => (m.id === streamMsgId ? { ...m, streaming: false } : m))
@@ -2907,6 +3072,7 @@ export function App() {
                     m.reasoning_summary?.trim() ||
                     m.worker_reports?.length ||
                     m.citations?.length ||
+                    m.generated_images?.length ||
                     m.folder_tree,
                 ),
             ),
@@ -3017,6 +3183,14 @@ export function App() {
     }
 
     const lowerTrim = trimmedDraft.toLowerCase();
+    if (lowerTrim === '/image') {
+      setCurrentDraft('');
+      setImageMode(true);
+      setExecutionMode('execute');
+      setRunStatusText('Image Mode active — describe the image you want to create');
+      window.setTimeout(() => composerInputRef.current?.focus(), 20);
+      return;
+    }
     if (lowerTrim === '/computer') {
       setCurrentDraft('');
       setComputerMode(true);
@@ -3055,6 +3229,7 @@ export function App() {
       nightshiftMode,
       browserMode,
       computerMode,
+      imageMode,
       autoVerify,
     });
 
@@ -3074,6 +3249,7 @@ export function App() {
         setBrowserDockOpen(true);
       }
       setComputerMode(parsed.computerMode);
+      setImageMode(parsed.imageMode);
       setAutoVerify(parsed.autoVerify);
 
       if (!parsed.cleanedPrompt && convAttachments.length === 0) {
@@ -3126,6 +3302,7 @@ export function App() {
       bot_name: activeBotObj?.name || 'Gemini',
       worker_reports: [],
       citations: [],
+      generated_images: [],
     };
 
     const immediateTitle = promptText.replace(/\s+/g, ' ').trim().slice(0, 40) || 'New Chat';
@@ -3165,16 +3342,19 @@ export function App() {
       setSubagentsForConv(sendingConvId, []);
       setVerdictsForConv(sendingConvId, null);
       setFailedTermForConv(sendingConvId, null);
+      setImageJobsForConv(sendingConvId, {});
       setPendingApprovalForConv(sendingConvId, null);
       setPendingHandoverForConv(sendingConvId, null);
       setPendingChoiceForConv(sendingConvId, null);
       setRunStatusForConv(sendingConvId, {
         state: 'running',
-        text: parsed.councilMode
-          ? 'Council Debate started...'
-          : parsed.goalMode
-            ? 'Goal Mode started...'
-            : 'Sending request...',
+        text: parsed.imageMode
+          ? 'Generating image with Nano Banana...'
+          : parsed.councilMode
+            ? 'Council Debate started...'
+            : parsed.goalMode
+              ? 'Goal Mode started...'
+              : 'Sending request...',
       });
     } else {
       setRunStatusForConv(sendingConvId, (cur) => ({
@@ -3222,6 +3402,7 @@ export function App() {
             nightshift_mode: parsed.nightshiftMode,
             browser_mode: parsed.browserMode,
             computer_mode: parsed.computerMode,
+            image_mode: Boolean(parsed.imageMode),
             browser_profile_id: selectedBrowserProfileId || null,
             auto_verify: parsed.autoVerify,
             queue_if_busy: true,
@@ -3233,6 +3414,9 @@ export function App() {
 
         const resolvedConvId = res.conversation_id || sendingConvId;
         pendingSendConvIdsRef.current.delete(sendingConvId);
+        if (parsed.imageMode) {
+          setImageMode(false);
+        }
 
         if (res.conversation) {
           unpersistedConvsRef.current.set(resolvedConvId, res.conversation);
@@ -3387,6 +3571,13 @@ export function App() {
     const stoppingRunId = activeRunIdByConvRef.current[convId] || activeRunId;
     if (!client || !stoppingRunId) return;
     await client.req(`/api/runs/${stoppingRunId}/cancel`, { method: 'POST' }).catch(() => {});
+    setImageJobsForConv(convId, (prev) => {
+      const next: Record<string, ActiveImageGenerationJob> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (v.status === 'failed') next[k] = v;
+      }
+      return next;
+    });
     setMessagesForConv(convId, (prev) =>
       prev
         .map((m) => (m.streaming ? { ...m, streaming: false } : m))
@@ -3398,6 +3589,7 @@ export function App() {
                 m.reasoning_summary?.trim() ||
                 m.worker_reports?.length ||
                 m.citations?.length ||
+                m.generated_images?.length ||
                 m.folder_tree,
             ),
         ),
@@ -3476,6 +3668,7 @@ export function App() {
     setNightshiftMode(false);
     setBrowserMode(false);
     setComputerMode(false);
+    setImageMode(false);
     setAutoVerify(false);
   };
 
@@ -4715,6 +4908,11 @@ export function App() {
       } else if (item.label === '/ask') {
         handleChangePermissionProfile('ask_every_time');
         setCurrentDraft(cleaned);
+      } else if (item.label === '/image') {
+        setImageMode(true);
+        handleChangeExecutionMode('execute');
+        setCurrentDraft(cleaned);
+        setRunStatusText('Image Mode active — describe the image you want to create');
       } else if (item.label === '/computer') {
         setComputerMode(true);
         handleChangeExecutionMode('execute');
@@ -5779,6 +5977,25 @@ export function App() {
                                     }}
                                   />
                                 )}
+                                {m.generated_images && m.generated_images.length > 0 && (
+                                  <ImageGenerationCard
+                                    images={m.generated_images}
+                                    resolveUrl={resolveRuntimeImageUrl}
+                                    workspaceRoot={workspaceRoot}
+                                    onRegenerate={(prompt) => void handleSend(undefined, `/image ${prompt}`)}
+                                    onSaveToProject={async (img) => {
+                                      if (!client) return;
+                                      const res = await client.saveGeneratedImage({
+                                        filename: img.filename,
+                                        workspace_root: workspaceRoot,
+                                      });
+                                      if (workspaceRoot) {
+                                        void refreshWorkspaceTree(client, workspaceRoot);
+                                      }
+                                      return res.saved_path;
+                                    }}
+                                  />
+                                )}
                                 {!m.streaming && m.worker_reports && m.worker_reports.length > 0 && (
                                   <details className="worker-reports-panel" data-testid="worker-reports-panel" open>
                                     <summary className="panel-details-summary">
@@ -5936,6 +6153,27 @@ export function App() {
                             })(),
                           )}
 
+                          {Object.values(activeImageGenByConv[activeConvId] ?? {}).map((imgJob) => (
+                            <ImageGenerationCard
+                              key={imgJob.id}
+                              job={imgJob}
+                              resolveUrl={resolveRuntimeImageUrl}
+                              workspaceRoot={workspaceRoot}
+                              onRegenerate={(prompt) => void handleSend(undefined, `/image ${prompt}`)}
+                              onSaveToProject={async (img) => {
+                                if (!client) return;
+                                const res = await client.saveGeneratedImage({
+                                  filename: img.filename,
+                                  workspace_root: workspaceRoot,
+                                });
+                                if (workspaceRoot) {
+                                  void refreshWorkspaceTree(client, workspaceRoot);
+                                }
+                                return res.saved_path;
+                              }}
+                            />
+                          ))}
+
                           <LivePlanAndSubagents
                             planSteps={livePlanSteps}
                             subagents={liveSubagents}
@@ -6087,7 +6325,7 @@ export function App() {
                         </div>
                       )}
 
-                      {(goalMode || boostMode || teamworkMode || swarmMode || councilMode || nightshiftMode || browserMode || computerMode || autoVerify) && (
+                      {(goalMode || boostMode || teamworkMode || swarmMode || councilMode || nightshiftMode || browserMode || computerMode || imageMode || autoVerify) && (
                         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
                           {goalMode && (
                             <span className="composer-mode-chip" data-testid="goal-mode-active-chip">
@@ -6149,6 +6387,14 @@ export function App() {
                             <span className="composer-mode-chip" data-testid="computer-mode-active-chip">
                               Computer Use (Blue)
                               <button type="button" className="attachment-remove-btn" aria-label="Exit Computer Use" onClick={() => setComputerMode(false)}>
+                                <X size={11} />
+                              </button>
+                            </span>
+                          )}
+                          {imageMode && (
+                            <span className="composer-mode-chip" data-testid="image-mode-active-chip">
+                              <ImageIcon size={11} /> Image Mode
+                              <button type="button" className="attachment-remove-btn" aria-label="Exit Image Mode" onClick={() => setImageMode(false)}>
                                 <X size={11} />
                               </button>
                             </span>
@@ -6243,6 +6489,23 @@ export function App() {
                             <Paperclip size={13} /> Attach
                           </button>
 
+                          <button
+                            type="button"
+                            className={`pill-btn composer-image-btn ${imageMode ? 'active' : ''}`}
+                            style={{ minHeight: 29, fontSize: 12 }}
+                            aria-pressed={imageMode}
+                            aria-label="Toggle Image Generation Mode"
+                            data-testid="composer-image-btn"
+                            title="Generate images with Nano Banana (/image)"
+                            onClick={() => {
+                              setImageMode((v) => !v);
+                              setExecutionMode('execute');
+                              window.setTimeout(() => composerInputRef.current?.focus(), 20);
+                            }}
+                          >
+                            <ImageIcon size={13} /> Image
+                          </button>
+
                           <StudioSelect
                             compact
                             placement="up"
@@ -6294,27 +6557,51 @@ export function App() {
                                     (gm) =>
                                       gm.id === activeModelMeta.id &&
                                       gm.provider_id === activeModelMeta.provider_id,
-                                  ) && (
+                                  ) &&
+                                  !(activeModelMeta.id in QUICK_MODEL_META) && (
                                     <button
                                       type="button"
-                                      className="nav-btn active"
-                                      style={{ minHeight: 32, padding: '5px 8px', fontSize: 12.5 }}
+                                      className="model-popover-item active"
                                       onClick={() => setShowModelPopover(false)}
                                     >
-                                      <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                        {formatModelDisplayName(activeModelMeta.id, activeModelMeta)}
-                                      </span>
-                                      <span className="badge">Active</span>
+                                      <div className="model-popover-row-top">
+                                        <span className="model-popover-name">
+                                          {formatModelDisplayName(activeModelMeta.id, activeModelMeta)}
+                                        </span>
+                                        <span className="badge">Active</span>
+                                      </div>
+                                      <span className="model-popover-sub">{activeModelMeta.id}</span>
                                     </button>
                                   )}
-                                {gemini4Models.map((m) => {
+                                {(gemini4Models.length > 0
+                                  ? gemini4Models
+                                  : Object.keys(QUICK_MODEL_META).map((id) => ({
+                                      id,
+                                      provider_id: 'gemini_studio',
+                                      name: formatModelDisplayName(id),
+                                      input_modalities: [],
+                                      output_modalities: [],
+                                      context_length: null,
+                                      max_output_tokens: null,
+                                      supports_tools: true,
+                                      supports_streaming: true,
+                                      supports_structured_output: true,
+                                      prompt_price_per_m: null,
+                                      completion_price_per_m: null,
+                                      source_note: '',
+                                      last_checked_at: '',
+                                      is_coding_candidate: true,
+                                      historical_only: false,
+                                    }))
+                                ).map((m) => {
                                   const isSel = m.id === selectedModelId && m.provider_id === selectedProviderId;
+                                  const quick = QUICK_MODEL_META[m.id];
                                   return (
                                     <button
                                       key={`${m.provider_id}:${m.id}`}
                                       type="button"
-                                      className={`nav-btn ${isSel ? 'active' : ''}`}
-                                      style={{ minHeight: 32, padding: '5px 8px', fontSize: 12.5 }}
+                                      className={`model-popover-item ${isSel ? 'active' : ''}`}
+                                      data-testid={`model-option-${m.id}`}
                                       onClick={() => {
                                         setSelectedProviderId(m.provider_id);
                                         setSelectedModelId(m.id);
@@ -6331,10 +6618,30 @@ export function App() {
                                         }
                                       }}
                                     >
-                                      <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                        {formatModelDisplayName(m.id, m)}
-                                      </span>
-                                      <span className="badge">Gemini 4</span>
+                                      <div className="model-popover-row-top">
+                                        <span className="model-popover-name">
+                                          {formatModelDisplayName(m.id, m)}
+                                        </span>
+                                        <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+                                          {(quick?.badges || ['Gemini 4']).map((b) => (
+                                            <span
+                                              key={b}
+                                              className={`badge ${b === 'Vision' || b === 'Flagship' ? 'blue' : ''}`}
+                                              style={{ fontSize: 10 }}
+                                            >
+                                              {b}
+                                            </span>
+                                          ))}
+                                          {quick?.context && (
+                                            <span className="badge" style={{ fontSize: 10 }}>
+                                              {quick.context}
+                                            </span>
+                                          )}
+                                        </div>
+                                      </div>
+                                      {quick?.subtitle && (
+                                        <span className="model-popover-sub">{quick.subtitle}</span>
+                                      )}
                                     </button>
                                   );
                                 })}
@@ -6719,6 +7026,26 @@ export function App() {
           >
             <History size={14} />
             <span>Checkpoints</span>
+          </button>
+
+          <button
+            type="button"
+            className={`nav-btn ${imageMode ? 'active' : ''}`}
+            data-testid="right-tools-image-btn"
+            aria-pressed={imageMode}
+            title="Activate Image Generation mode (/image)"
+            onClick={() => {
+              setView('chat');
+              setImageMode(true);
+              setExecutionMode('execute');
+              setRightToolsOpen(false);
+              setRunStatusText('Image Mode active — describe the image you want to create');
+              window.setTimeout(() => composerInputRef.current?.focus(), 40);
+            }}
+          >
+            <ImageIcon size={14} />
+            <span style={{ flex: 1 }}>Generate Image</span>
+            <span className="badge blue">Nano</span>
           </button>
 
           <button
