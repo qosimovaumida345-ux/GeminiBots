@@ -1164,7 +1164,7 @@ async fn cloud_proxy_auth_retry_quota_voice_account_admin_and_zero_keys() {
     }
 
     async fn mock_cloud_models() -> Json<Value> {
-        Json(json!({ "plan": "pro", "models": [{ "id": "gemini-4-ultra" }] }))
+        Json(json!({ "plan": "pro", "models": [{ "id": "gemini-4-kripton" }] }))
     }
 
     async fn mock_cloud_ai_completions(
@@ -1369,7 +1369,7 @@ async fn cloud_proxy_auth_retry_quota_voice_account_admin_and_zero_keys() {
         "Startup must spawn non-blocking GET <cloud_base_url>/healthz warm-up ping"
     );
 
-    // 1. Verify Gemini 4 Kripton (Leaked) rename + zero built-in keys when signed out
+    // 1. Verify Gemini 4 Kripton canonical name + zero built-in keys when signed out
     let models_res: Value = client
         .get(format!("{base}/api/models?provider_id=gemini_studio"))
         .send()
@@ -1378,13 +1378,13 @@ async fn cloud_proxy_auth_retry_quota_voice_account_admin_and_zero_keys() {
         .json()
         .await
         .unwrap();
-    let ultra = models_res["models"]
+    let kripton = models_res["models"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|m| m["id"] == "gemini-4-ultra")
+        .find(|m| m["id"] == "gemini-4-kripton")
         .unwrap();
-    assert_eq!(ultra["name"], "Gemini 4 Kripton (Leaked)");
+    assert_eq!(kripton["name"], "Gemini 4 Kripton");
 
     let prov_out: Value = client
         .get(format!("{base}/api/providers"))
@@ -1605,7 +1605,7 @@ async fn cloud_proxy_auth_retry_quota_voice_account_admin_and_zero_keys() {
     assert_eq!(run_ok["content"], "Cloud response OK via Kripton.");
     assert_eq!(
         cloud_state.seen_ai_models.lock().unwrap().as_slice(),
-        &["gemini-4-ultra".to_string()]
+        &["gemini-4-kripton".to_string()]
     );
 
     // 6. Cloud 429 quota exceeded returns clean user-facing error without NIM branding

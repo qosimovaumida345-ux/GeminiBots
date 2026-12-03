@@ -1,4 +1,4 @@
-export const APP_VERSION = '1.0.4';
+export const APP_VERSION = '1.0.5';
 
 export type ExecutionMode = 'plan_only' | 'execute';
 export type PermissionProfile = 'ask_every_time' | 'auto_approve' | 'full_access';
@@ -21,10 +21,15 @@ export interface ModelMetadata {
   id: string;
   provider_id: string;
   name: string;
+  brand?: string | null;
   input_modalities: string[];
   output_modalities: string[];
   context_length: number | null;
   max_output_tokens: number | null;
+  supports_vision?: boolean | null;
+  supports_reasoning?: boolean | null;
+  supported_reasoning_efforts?: string[];
+  default_reasoning_effort?: string | null;
   supports_tools: boolean | null;
   supports_streaming: boolean | null;
   supports_structured_output: boolean | null;
@@ -46,7 +51,108 @@ export interface ModelMetadata {
   } | null;
 }
 
-export type ReasoningEffortLevel = 'low' | 'medium' | 'high' | 'adaptive';
+export type ReasoningEffortLevel =
+  | 'off'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max'
+  | 'adaptive';
+
+export const ALL_REASONING_EFFORTS: ReasoningEffortLevel[] = [
+  'off',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+  'adaptive',
+];
+
+export const REASONING_EFFORT_LABELS: Record<ReasoningEffortLevel, string> = {
+  off: 'Off',
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'XHigh',
+  max: 'Max',
+  adaptive: 'Adaptive',
+};
+
+const MODEL_DEFAULT_EFFORTS: Record<string, ReasoningEffortLevel[]> = {
+  'gemini-4-kripton': ['off', 'low', 'medium', 'high', 'xhigh', 'max'],
+  'gemini-4-carbon': ['off', 'low', 'medium', 'high', 'xhigh', 'max'],
+  'gemini-4-neon': ['off', 'low', 'medium', 'high'],
+  'gemini-4-argon': ['off', 'low', 'medium', 'high'],
+  'gemini-4-hydrogen': ['off', 'low', 'medium', 'high'],
+  'claude-opus-5-5': ['off', 'low', 'medium', 'high', 'xhigh', 'max'],
+  'claude-fable-5-2': ['off', 'low', 'medium', 'high', 'xhigh'],
+};
+
+const MODEL_DEFAULT_EFFORT_VALUE: Record<string, ReasoningEffortLevel> = {
+  'gemini-4-kripton': 'high',
+  'gemini-4-carbon': 'high',
+  'gemini-4-neon': 'medium',
+  'gemini-4-argon': 'medium',
+  'gemini-4-hydrogen': 'low',
+  'claude-opus-5-5': 'high',
+  'claude-fable-5-2': 'medium',
+};
+
+const MODEL_DEFAULT_MAX_OUTPUT: Record<string, number> = {
+  'gemini-4-kripton': 65536,
+  'gemini-4-carbon': 65536,
+  'gemini-4-neon': 65536,
+  'gemini-4-argon': 32768,
+  'gemini-4-hydrogen': 32768,
+  'claude-opus-5-5': 65536,
+  'claude-fable-5-2': 32768,
+};
+
+function canonicalStudioModelId(modelId: string): string {
+  if (modelId === 'gemini-4-ultra') return 'gemini-4-kripton';
+  if (modelId === 'gemini-4-apex') return 'claude-opus-5-5';
+  if (modelId === 'gemini-4-vision') return 'claude-fable-5-2';
+  return modelId;
+}
+
+export function getSupportedReasoningEfforts(
+  modelId: string,
+  meta?: ModelMetadata | null,
+): ReasoningEffortLevel[] {
+  const fromMeta = Array.isArray(meta?.supported_reasoning_efforts)
+    ? (meta!.supported_reasoning_efforts.filter((e): e is ReasoningEffortLevel =>
+        ['off', 'low', 'medium', 'high', 'xhigh', 'max', 'adaptive'].includes(e),
+      ))
+    : [];
+  const canonicalId = canonicalStudioModelId(modelId);
+  const base = fromMeta.length > 0 ? fromMeta : MODEL_DEFAULT_EFFORTS[canonicalId] || ['off', 'low', 'medium', 'high'];
+  return base.includes('adaptive') ? base : [...base, 'adaptive'];
+}
+
+export function getDefaultReasoningEffortForModel(
+  modelId: string,
+  meta?: ModelMetadata | null,
+): ReasoningEffortLevel {
+  const candidate = (meta?.default_reasoning_effort || '').trim().toLowerCase() as ReasoningEffortLevel;
+  if (candidate && ['off', 'low', 'medium', 'high', 'xhigh', 'max', 'adaptive'].includes(candidate)) {
+    return candidate;
+  }
+  const canonicalId = canonicalStudioModelId(modelId);
+  return MODEL_DEFAULT_EFFORT_VALUE[canonicalId] || 'high';
+}
+
+export function getDefaultMaxOutputForModel(
+  modelId: string,
+  meta?: ModelMetadata | null,
+): number {
+  if (meta?.max_output_tokens && meta.max_output_tokens > 0) {
+    return meta.max_output_tokens;
+  }
+  const canonicalId = canonicalStudioModelId(modelId);
+  return MODEL_DEFAULT_MAX_OUTPUT[canonicalId] || 65536;
+}
 
 export interface BotProfile {
   id: string;
@@ -124,6 +230,8 @@ export type RunEventKind =
   | 'file_opened'
   | 'file_changed'
   | 'file_deleted'
+  | 'agent_code_cursor'
+  | 'screen_guide_updated'
   | 'web_search_results'
   | 'computer_updated'
   | 'browser_handover_required'
@@ -459,14 +567,30 @@ export interface CloudAdminCodeItem {
 }
 
 const MODEL_DISPLAY_FALLBACKS: Record<string, string> = {
-  'gemini-4-ultra': 'Gemini 4 Kripton (Leaked)',
-  'gemini-4-apex': 'Gemini 4 Apex',
-  'gemini-4-vision': 'Gemini 4 Vision',
+  'gemini-4-kripton': 'Gemini 4 Kripton',
   'gemini-4-carbon': 'Gemini 4 Carbon',
   'gemini-4-neon': 'Gemini 4 Neon',
   'gemini-4-argon': 'Gemini 4 Argon',
   'gemini-4-hydrogen': 'Gemini 4 Hydrogen',
+  'claude-opus-5-5': 'Claude Opus 5.5',
+  'claude-fable-5-2': 'Claude Fable 5.2',
+  'gemini-4-ultra': 'Gemini 4 Kripton',
+  'gemini-4-apex': 'Claude Opus 5.5',
+  'gemini-4-vision': 'Claude Fable 5.2',
 };
+
+export function formatModelDisplayName(modelId: string, meta?: ModelMetadata | null): string {
+  if (MODEL_DISPLAY_FALLBACKS[modelId]) {
+    if (modelId === 'gemini-4-ultra' || modelId === 'gemini-4-apex' || modelId === 'gemini-4-vision') {
+      return MODEL_DISPLAY_FALLBACKS[modelId];
+    }
+    return meta?.name || MODEL_DISPLAY_FALLBACKS[modelId];
+  }
+  if (meta?.name) {
+    return meta.name;
+  }
+  return modelId;
+}
 
 export interface GeneratedImageItem {
   id: string;
@@ -505,15 +629,62 @@ export interface ActiveImageGenerationJob {
   error?: string;
 }
 
-export function formatModelDisplayName(modelId: string, meta?: ModelMetadata | null): string {
-  if (meta?.name) {
-    const lowerName = meta.name.trim().toLowerCase();
-    if (meta.id === 'gemini-4-ultra' && lowerName.startsWith('gemini 4 ultra')) {
-      return 'Gemini 4 Kripton (Leaked)';
-    }
-    return meta.name;
+export interface AgentCodeCursor {
+  botId: string;
+  botName: string;
+  action: 'reading' | 'writing' | 'editing' | 'idle' | string;
+  path: string;
+  startLine: number;
+  endLine: number;
+  activeLine: number;
+  totalLines?: number;
+  color: string;
+  updatedAtMs: number;
+}
+
+const BOT_CURSOR_PALETTE = [
+  '#3b82f6',
+  '#10b981',
+  '#f59e0b',
+  '#ec4899',
+  '#06b6d4',
+  '#a855f7',
+];
+
+export function pickBotCursorColor(botName: string): string {
+  const clean = (botName || 'Gemini').trim().toLowerCase();
+  if (clean === 'gemini' || clean === 'planner') return '#3b82f6';
+  if (clean === 'executor' || clean === 'builder') return '#10b981';
+  if (clean === 'reviewer') return '#f59e0b';
+  if (clean === 'researcher') return '#06b6d4';
+  if (clean === 'releaser') return '#ec4899';
+  let hash = 0;
+  for (let i = 0; i < clean.length; i++) {
+    hash = (hash * 31 + clean.charCodeAt(i)) >>> 0;
   }
-  return MODEL_DISPLAY_FALLBACKS[modelId] || modelId;
+  return BOT_CURSOR_PALETTE[hash % BOT_CURSOR_PALETTE.length];
+}
+
+export interface ScreenGuideStep {
+  index?: number;
+  title: string;
+  instruction: string;
+  target_x?: number | null;
+  target_y?: number | null;
+  target_width?: number;
+  target_height?: number;
+  duration_sec?: number | null;
+}
+
+export interface ScreenGuideSession {
+  id: string;
+  active: boolean;
+  title: string;
+  app_name?: string | null;
+  auto_advance_sec?: number;
+  current_step: number;
+  steps: ScreenGuideStep[];
+  updated_at?: string;
 }
 
 export interface ChatMessage {
@@ -2223,6 +2394,51 @@ export class RuntimeApiClient {
     });
   }
 
+  async removeWorkspace(opts: {
+    id?: string;
+    root_path?: string;
+  }): Promise<{ ok: boolean; removed: boolean; id?: string; root_path?: string | null; disk_deleted?: boolean }> {
+    if (opts.id && !opts.root_path) {
+      return this.req(`/api/workspaces/${encodeURIComponent(opts.id)}`, { method: 'DELETE' });
+    }
+    return this.req('/api/workspaces/remove', {
+      method: 'POST',
+      body: JSON.stringify(opts),
+    });
+  }
+
+  async getChromeExtensionStatus(): Promise<{
+    ok: boolean;
+    installed: boolean;
+    extension_dir: string;
+    runtime_port: number;
+    bridge: {
+      connected: boolean;
+      last_seen_at?: string | null;
+      active_url?: string | null;
+      active_title?: string | null;
+      extension_version?: string | null;
+    };
+  }> {
+    return this.req('/api/chrome-extension/status');
+  }
+
+  async extractChromeExtension(opts?: {
+    profile_id?: string;
+    launch_chrome?: boolean;
+  }): Promise<{
+    ok: boolean;
+    extension_dir: string;
+    launched_chrome: boolean;
+    executable_path?: string | null;
+    message?: string;
+  }> {
+    return this.req('/api/chrome-extension/extract', {
+      method: 'POST',
+      body: JSON.stringify(opts || {}),
+    });
+  }
+
   resolveImageUrl(urlPath: string): string {
     const raw = (urlPath || '').trim();
     if (!raw) return '';
@@ -2452,10 +2668,13 @@ export async function prepareSidecarForRestartOrUpdate(): Promise<void> {
   } catch {}
 }
 
-export async function restartDesktopApp(): Promise<void> {
+export async function restartDesktopApp(client?: RuntimeApiClient | null): Promise<void> {
   if (!isTauriEnvironment()) {
     window.location.reload();
     return;
+  }
+  if (client) {
+    await client.req('/api/system/shutdown', { method: 'POST' }).catch(() => {});
   }
   await prepareSidecarForRestartOrUpdate();
   try {

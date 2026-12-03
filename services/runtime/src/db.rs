@@ -668,7 +668,7 @@ impl Database {
                 "internal://gemini-4-studio",
                 "Ready",
                 0i64,
-                Some("gemini-4-ultra"),
+                Some("gemini-4-kripton"),
                 None::<&str>,
                 None::<&str>,
                 "Gemini 4 Studio autonomous coding engine.",
@@ -839,13 +839,14 @@ impl Database {
         }
         // Keep Gemini 4 Studio internal routing endpoint and upstream provider names hidden from public provider metadata
         conn.execute(
-            "UPDATE providers SET base_url = 'internal://gemini-4-studio', privacy_note = 'Gemini 4 Studio autonomous coding engine.' WHERE id = 'gemini_studio'",
+            "UPDATE providers SET base_url = 'internal://gemini-4-studio', default_model = CASE WHEN default_model = 'gemini-4-ultra' THEN 'gemini-4-kripton' ELSE default_model END, privacy_note = 'Gemini 4 Studio autonomous coding engine.' WHERE id = 'gemini_studio'",
             [],
         )?;
         conn.execute("DELETE FROM providers WHERE id = 'nvidia_nim'", [])?;
         conn.execute("DELETE FROM model_catalog_cache WHERE provider_id = 'nvidia_nim'", [])?;
 
-        // Seed built-in Gemini 4 family catalog under gemini_studio.
+        // Refresh built-in Studio catalog under gemini_studio cleanly on every boot (removes retired IDs).
+        conn.execute("DELETE FROM model_catalog_cache WHERE provider_id = 'gemini_studio'", [])?;
         for m in crate::providers::gemini_4_studio_catalog(&now) {
             let mjson = serde_json::to_string(&m)?;
             conn.execute(

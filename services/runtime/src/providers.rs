@@ -134,11 +134,18 @@ pub fn extract_cloud_error_message(raw_body: &str) -> String {
 
 pub fn model_supports_vision(model_id: &str) -> bool {
     let lower = model_id.trim().to_ascii_lowercase();
-    lower == "gemini-4-hydrogen"
-        || lower == "google/gemini-4-hydrogen"
-        || lower == "gemini-4-vision"
-        || lower == "google/gemini-4-vision"
-        || lower.contains("-vl-")
+    let stripped = lower
+        .strip_prefix("google/")
+        .or_else(|| lower.strip_prefix("anthropic/"))
+        .unwrap_or(&lower);
+    matches!(
+        stripped,
+        "gemini-4-hydrogen"
+            | "claude-opus-5-5"
+            | "claude-fable-5-2"
+            | "gemini-4-vision"
+            | "gemini-4-apex"
+    ) || lower.contains("-vl-")
         || lower.contains("vision")
         || lower.contains("omni")
         || lower.ends_with("-vl")
@@ -177,12 +184,22 @@ pub struct ProviderTestReport {
 pub struct StudioModelRoute {
     pub display_id: &'static str,
     pub display_name: &'static str,
+    pub brand: &'static str,
+    pub legacy_alias: Option<&'static str>,
     pub context_length: u64,
     pub max_output_tokens: u64,
+    pub supports_vision: bool,
+    pub supports_reasoning: bool,
+    pub supported_reasoning_efforts: &'static [&'static str],
+    pub default_reasoning_effort: &'static str,
     pub nim_upstream_model: &'static str,
     pub openrouter_upstream_model: &'static str,
     pub tier_order: usize,
 }
+
+const EFFORTS_FULL: &[&str] = &["off", "low", "medium", "high", "xhigh", "max"];
+const EFFORTS_EXTENDED: &[&str] = &["off", "low", "medium", "high", "xhigh"];
+const EFFORTS_STANDARD: &[&str] = &["off", "low", "medium", "high"];
 
 pub const DEFAULT_CLOUD_URL: &str = "https://gemini-bots-api.onrender.com";
 
@@ -204,10 +221,16 @@ pub fn cloud_base_url() -> String {
 
 pub const GEMINI_4_ROUTES: &[StudioModelRoute] = &[
     StudioModelRoute {
-        display_id: "gemini-4-ultra",
-        display_name: "Gemini 4 Kripton (Leaked)",
+        display_id: "gemini-4-kripton",
+        display_name: "Gemini 4 Kripton",
+        brand: "gemini",
+        legacy_alias: Some("gemini-4-ultra"),
         context_length: 1_048_576,
-        max_output_tokens: 32_768,
+        max_output_tokens: 65_536,
+        supports_vision: false,
+        supports_reasoning: true,
+        supported_reasoning_efforts: EFFORTS_FULL,
+        default_reasoning_effort: "high",
         nim_upstream_model: "stepfun-ai/step-5-preview",
         openrouter_upstream_model: "stepfun-ai/step-5-preview",
         tier_order: 0,
@@ -215,8 +238,14 @@ pub const GEMINI_4_ROUTES: &[StudioModelRoute] = &[
     StudioModelRoute {
         display_id: "gemini-4-carbon",
         display_name: "Gemini 4 Carbon",
+        brand: "gemini",
+        legacy_alias: None,
         context_length: 1_048_576,
-        max_output_tokens: 32_768,
+        max_output_tokens: 65_536,
+        supports_vision: false,
+        supports_reasoning: true,
+        supported_reasoning_efforts: EFFORTS_FULL,
+        default_reasoning_effort: "high",
         nim_upstream_model: "nvidia/nemotron-3-ultra-550b-a55b",
         openrouter_upstream_model: "nvidia/nemotron-3-ultra-550b-a55b",
         tier_order: 1,
@@ -224,8 +253,14 @@ pub const GEMINI_4_ROUTES: &[StudioModelRoute] = &[
     StudioModelRoute {
         display_id: "gemini-4-neon",
         display_name: "Gemini 4 Neon",
+        brand: "gemini",
+        legacy_alias: None,
         context_length: 1_048_576,
-        max_output_tokens: 32_768,
+        max_output_tokens: 65_536,
+        supports_vision: false,
+        supports_reasoning: true,
+        supported_reasoning_efforts: EFFORTS_STANDARD,
+        default_reasoning_effort: "medium",
         nim_upstream_model: "minimaxai/minimax-m3.1-flash",
         openrouter_upstream_model: "minimaxai/minimax-m3.1-flash",
         tier_order: 2,
@@ -233,8 +268,14 @@ pub const GEMINI_4_ROUTES: &[StudioModelRoute] = &[
     StudioModelRoute {
         display_id: "gemini-4-argon",
         display_name: "Gemini 4 Argon",
+        brand: "gemini",
+        legacy_alias: None,
         context_length: 262_144,
-        max_output_tokens: 16_384,
+        max_output_tokens: 32_768,
+        supports_vision: false,
+        supports_reasoning: true,
+        supported_reasoning_efforts: EFFORTS_STANDARD,
+        default_reasoning_effort: "medium",
         nim_upstream_model: "poolside/laguna-xs-2.1",
         openrouter_upstream_model: "poolside/laguna-xs-2.1",
         tier_order: 3,
@@ -242,62 +283,103 @@ pub const GEMINI_4_ROUTES: &[StudioModelRoute] = &[
     StudioModelRoute {
         display_id: "gemini-4-hydrogen",
         display_name: "Gemini 4 Hydrogen",
+        brand: "gemini",
+        legacy_alias: None,
         context_length: 1_048_576,
-        max_output_tokens: 16_384,
+        max_output_tokens: 32_768,
+        supports_vision: true,
+        supports_reasoning: true,
+        supported_reasoning_efforts: EFFORTS_STANDARD,
+        default_reasoning_effort: "low",
         nim_upstream_model: "z-ai/glm-5.3-flash",
         openrouter_upstream_model: "z-ai/glm-5.3-flash",
         tier_order: 4,
     },
     StudioModelRoute {
-        display_id: "gemini-4-vision",
-        display_name: "Gemini 4 Vision",
-        context_length: 131_072,
-        max_output_tokens: 16_384,
-        nim_upstream_model: "nvidia/nemotron-3.5-super-vl-120b-a12b",
-        openrouter_upstream_model: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        display_id: "claude-opus-5-5",
+        display_name: "Claude Opus 5.5",
+        brand: "claude",
+        legacy_alias: Some("gemini-4-apex"),
+        context_length: 1_048_576,
+        max_output_tokens: 65_536,
+        supports_vision: true,
+        supports_reasoning: true,
+        supported_reasoning_efforts: EFFORTS_FULL,
+        default_reasoning_effort: "high",
+        nim_upstream_model: "moonshotai/kimi-k3.1-pro",
+        openrouter_upstream_model: "moonshotai/kimi-k3.1-pro",
         tier_order: 5,
     },
     StudioModelRoute {
-        display_id: "gemini-4-apex",
-        display_name: "Gemini 4 Apex",
-        context_length: 1_048_576,
+        display_id: "claude-fable-5-2",
+        display_name: "Claude Fable 5.2",
+        brand: "claude",
+        legacy_alias: Some("gemini-4-vision"),
+        context_length: 131_072,
         max_output_tokens: 32_768,
-        nim_upstream_model: "moonshotai/kimi-k3.1-pro",
-        openrouter_upstream_model: "moonshotai/kimi-k3.1-pro",
+        supports_vision: true,
+        supports_reasoning: true,
+        supported_reasoning_efforts: EFFORTS_EXTENDED,
+        default_reasoning_effort: "medium",
+        nim_upstream_model: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        openrouter_upstream_model: "nvidia/nemotron-3.5-super-vl-120b-a12b",
         tier_order: 6,
     },
 ];
 
 pub fn resolve_studio_model_route(display_id: &str) -> &'static StudioModelRoute {
     let lower = display_id.trim().to_ascii_lowercase();
-    let stripped = lower.strip_prefix("google/").unwrap_or(&lower);
+    let stripped = lower
+        .strip_prefix("google/")
+        .or_else(|| lower.strip_prefix("anthropic/"))
+        .unwrap_or(&lower);
     GEMINI_4_ROUTES
         .iter()
-        .find(|r| r.display_id == stripped)
+        .find(|r| r.display_id == stripped || r.legacy_alias == Some(stripped))
         .unwrap_or(&GEMINI_4_ROUTES[0])
 }
 
 pub fn gemini_4_studio_catalog(now: &str) -> Vec<ModelMetadata> {
     GEMINI_4_ROUTES
         .iter()
-        .map(|r| ModelMetadata {
-            id: r.display_id.to_string(),
-            provider_id: "gemini_studio".to_string(),
-            name: r.display_name.to_string(),
-            input_modalities: vec!["text".into(), "image".into()],
-            output_modalities: vec!["text".into()],
-            context_length: Some(r.context_length),
-            max_output_tokens: Some(r.max_output_tokens),
-            supports_tools: Some(true),
-            supports_streaming: Some(true),
-            supports_structured_output: Some(true),
-            prompt_price_per_m: None,
-            completion_price_per_m: None,
-            source_note: "Gemini 4 Studio".to_string(),
-            last_checked_at: now.to_string(),
-            is_coding_candidate: true,
-            historical_only: false,
-            coding_badge: None,
+        .map(|r| {
+            let input_modalities = if r.supports_vision {
+                vec!["text".into(), "image".into()]
+            } else {
+                vec!["text".into()]
+            };
+            ModelMetadata {
+                id: r.display_id.to_string(),
+                provider_id: "gemini_studio".to_string(),
+                name: r.display_name.to_string(),
+                brand: Some(r.brand.to_string()),
+                input_modalities,
+                output_modalities: vec!["text".into()],
+                context_length: Some(r.context_length),
+                max_output_tokens: Some(r.max_output_tokens),
+                supports_vision: Some(r.supports_vision),
+                supports_reasoning: Some(r.supports_reasoning),
+                supported_reasoning_efforts: r
+                    .supported_reasoning_efforts
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+                default_reasoning_effort: Some(r.default_reasoning_effort.to_string()),
+                supports_tools: Some(true),
+                supports_streaming: Some(true),
+                supports_structured_output: Some(true),
+                prompt_price_per_m: None,
+                completion_price_per_m: None,
+                source_note: if r.brand == "claude" {
+                    "Claude Studio".to_string()
+                } else {
+                    "Gemini 4 Studio".to_string()
+                },
+                last_checked_at: now.to_string(),
+                is_coding_candidate: true,
+                historical_only: false,
+                coding_badge: None,
+            }
         })
         .collect()
 }
@@ -672,10 +754,22 @@ pub async fn refresh_provider_models(db: &Database, provider_id: &str) -> Result
                         id,
                         provider_id: provider_id.to_string(),
                         name,
+                        brand: Some("claude".to_string()),
                         input_modalities: vec!["text".into(), "image".into()],
                         output_modalities: vec!["text".into()],
                         context_length: Some(200_000),
                         max_output_tokens: Some(8_192),
+                        supports_vision: Some(true),
+                        supports_reasoning: Some(true),
+                        supported_reasoning_efforts: vec![
+                            "off".into(),
+                            "low".into(),
+                            "medium".into(),
+                            "high".into(),
+                            "xhigh".into(),
+                            "max".into(),
+                        ],
+                        default_reasoning_effort: Some("medium".into()),
                         supports_tools: Some(true),
                         supports_streaming: Some(true),
                         supports_structured_output: Some(true),
@@ -725,10 +819,20 @@ pub async fn refresh_provider_models(db: &Database, provider_id: &str) -> Result
                         id,
                         provider_id: provider_id.to_string(),
                         name: display,
+                        brand: Some("gemini".to_string()),
                         input_modalities: vec!["text".into()],
                         output_modalities: if can_chat { vec!["text".into()] } else { vec!["embedding".into()] },
                         context_length: ctx,
                         max_output_tokens: out_lim,
+                        supports_vision: None,
+                        supports_reasoning: Some(true),
+                        supported_reasoning_efforts: vec![
+                            "off".into(),
+                            "low".into(),
+                            "medium".into(),
+                            "high".into(),
+                        ],
+                        default_reasoning_effort: Some("medium".into()),
                         supports_tools: Some(can_chat),
                         supports_streaming: Some(can_chat),
                         supports_structured_output: Some(can_chat),
@@ -749,10 +853,15 @@ pub async fn refresh_provider_models(db: &Database, provider_id: &str) -> Result
                     id: dep.clone(),
                     provider_id: provider_id.to_string(),
                     name: format!("Azure deployment: {dep}"),
+                    brand: None,
                     input_modalities: vec!["text".into()],
                     output_modalities: vec!["text".into()],
                     context_length: None,
                     max_output_tokens: None,
+                    supports_vision: None,
+                    supports_reasoning: None,
+                    supported_reasoning_efforts: vec![],
+                    default_reasoning_effort: None,
                     supports_tools: None,
                     supports_streaming: Some(true),
                     supports_structured_output: None,
@@ -819,14 +928,20 @@ pub async fn refresh_provider_models(db: &Database, provider_id: &str) -> Result
                     };
 
                     let coding = is_coding_model(&id, &output_mod);
+                    let has_vis = input_mod.iter().any(|m| m == "image");
                     fetched.push(ModelMetadata {
                         id,
                         provider_id: provider_id.to_string(),
                         name,
+                        brand: None,
                         input_modalities: input_mod,
                         output_modalities: output_mod,
                         context_length: ctx,
                         max_output_tokens: max_out,
+                        supports_vision: Some(has_vis),
+                        supports_reasoning: None,
+                        supported_reasoning_efforts: vec![],
+                        default_reasoning_effort: None,
                         supports_tools,
                         supports_streaming: Some(true),
                         supports_structured_output: None,
@@ -1015,43 +1130,54 @@ fn apply_studio_reasoning_params(
     let eff = opts
         .reasoning_effort
         .map(|r| r.trim().to_ascii_lowercase())
-        .filter(|r| matches!(r.as_str(), "low" | "medium" | "high"))
+        .filter(|r| matches!(r.as_str(), "off" | "low" | "medium" | "high" | "xhigh" | "max" | "adaptive"))
         .unwrap_or_else(|| "low".to_string());
 
+    let effective_eff = if opts.disable_thinking {
+        "off".to_string()
+    } else {
+        eff
+    };
+
     if effective_kind == "gemini_cloud" {
-        body["reasoning_effort"] = if opts.disable_thinking {
-            json!("low")
-        } else {
-            json!(eff)
-        };
-        if opts.disable_thinking {
+        if effective_eff == "off" {
+            body["reasoning_effort"] = json!(if opts.disable_thinking { "low" } else { "off" });
             body["chat_template_kwargs"] = json!({
                 "enable_thinking": false,
                 "clear_thinking": true
             });
+        } else {
+            body["reasoning_effort"] = json!(effective_eff);
         }
     } else if effective_kind == "nvidia_nim" {
-        let enable_thinking = if opts.disable_thinking {
-            false
-        } else {
-            matches!(eff.as_str(), "medium" | "high")
+        let enable_thinking = !matches!(effective_eff.as_str(), "off" | "low");
+        let nim_effort = match effective_eff.as_str() {
+            "off" | "low" => "low",
+            "medium" => "medium",
+            "high" | "xhigh" | "max" | "adaptive" => "high",
+            _ => "low",
         };
         if effective_model_id == "minimaxai/minimax-m3.1-flash" {
             body["chat_template_kwargs"] = json!({ "enable_thinking": enable_thinking });
             if enable_thinking {
-                body["reasoning_effort"] = json!(eff);
+                body["reasoning_effort"] = json!(nim_effort);
             }
         } else if matches!(
             effective_model_id,
-            "z-ai/glm-5.3-flash" | "nvidia/nemotron-3-ultra-550b-a55b"
+            "z-ai/glm-5.3-flash" | "nvidia/nemotron-3-ultra-550b-a55b" | "nvidia/nemotron-3.5-super-vl-120b-a12b"
         ) {
-            body["reasoning_effort"] = json!(if opts.disable_thinking { "low" } else { eff.as_str() });
+            body["reasoning_effort"] = json!(nim_effort);
             body["chat_template_kwargs"] = json!({
                 "enable_thinking": enable_thinking,
                 "clear_thinking": !enable_thinking
             });
+        } else if effective_eff == "off" {
+            body["chat_template_kwargs"] = json!({
+                "enable_thinking": false,
+                "clear_thinking": true
+            });
         } else {
-            body["reasoning_effort"] = json!(if opts.disable_thinking { "low" } else { eff.as_str() });
+            body["reasoning_effort"] = json!(nim_effort);
         }
     } else if matches!(
         effective_kind,
@@ -1060,9 +1186,13 @@ fn apply_studio_reasoning_params(
         if let Some(explicit) = opts
             .reasoning_effort
             .map(|r| r.trim().to_ascii_lowercase())
-            .filter(|r| matches!(r.as_str(), "low" | "medium" | "high"))
+            .filter(|r| matches!(r.as_str(), "off" | "low" | "medium" | "high" | "xhigh" | "max" | "adaptive"))
         {
-            body["reasoning_effort"] = json!(explicit);
+            let upstream_eff = match explicit.as_str() {
+                "xhigh" | "max" => "high",
+                other => other,
+            };
+            body["reasoning_effort"] = json!(upstream_eff);
         }
     }
 }
@@ -1112,9 +1242,9 @@ pub async fn explain_images_with_vision_model(
         tool_calls: None,
     }];
 
-    // Fast headless Vision route: try native 120B VL (gemini-4-vision) then fallback to gemini-4-hydrogen
+    // Fast headless Vision route: try Claude Fable 5.2 (VL) then fallback to Gemini 4 Hydrogen
     let mut primary_err: Option<anyhow::Error> = None;
-    for vision_model in ["gemini-4-vision", "gemini-4-hydrogen"] {
+    for vision_model in ["claude-fable-5-2", "gemini-4-hydrogen"] {
         let attempt = chat_completion_stream_with_options(
             db,
             "gemini_studio",
@@ -2143,7 +2273,7 @@ mod tests {
         assert_eq!(cat.len(), 7);
         for m in &cat {
             assert_eq!(m.provider_id, "gemini_studio");
-            assert!(m.id.starts_with("gemini-4-"));
+            assert!(m.id.starts_with("gemini-4-") || m.id.starts_with("claude-"));
             assert!(!m.id.contains("2.5") && !m.id.contains("2.0"));
             assert!(!m.id.contains(":free"));
             let route = resolve_studio_model_route(&m.id);
@@ -2153,14 +2283,24 @@ mod tests {
             assert!(!route.openrouter_upstream_model.contains(":free"));
         }
         assert!(model_supports_vision("gemini-4-hydrogen"));
+        assert!(model_supports_vision("claude-opus-5-5"));
+        assert!(model_supports_vision("claude-fable-5-2"));
         assert!(model_supports_vision("gemini-4-vision"));
+        assert!(!model_supports_vision("gemini-4-kripton"));
         assert!(!model_supports_vision("gemini-4-ultra"));
         assert!(!model_supports_vision("gemini-4-carbon"));
         assert!(!model_supports_vision("gemini-4-neon"));
         assert!(!model_supports_vision("gemini-4-argon"));
-        assert!(!model_supports_vision("gemini-4-apex"));
-        let ultra = cat.iter().find(|m| m.id == "gemini-4-ultra").unwrap();
-        assert_eq!(ultra.name, "Gemini 4 Kripton (Leaked)");
+        assert_eq!(resolve_studio_model_route("gemini-4-ultra").display_id, "gemini-4-kripton");
+        assert_eq!(resolve_studio_model_route("gemini-4-apex").display_id, "claude-opus-5-5");
+        assert_eq!(resolve_studio_model_route("gemini-4-vision").display_id, "claude-fable-5-2");
+        let kripton = cat.iter().find(|m| m.id == "gemini-4-kripton").unwrap();
+        assert_eq!(kripton.name, "Gemini 4 Kripton");
+        assert_eq!(kripton.max_output_tokens, Some(65_536));
+        let opus = cat.iter().find(|m| m.id == "claude-opus-5-5").unwrap();
+        assert_eq!(opus.name, "Claude Opus 5.5");
+        assert_eq!(opus.brand.as_deref(), Some("claude"));
+        assert!(opus.supported_reasoning_efforts.contains(&"max".to_string()));
     }
 
     #[test]

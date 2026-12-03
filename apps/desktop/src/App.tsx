@@ -6,6 +6,7 @@ import {
   BarChart3,
   BookmarkPlus,
   Bot,
+  Brain,
   CalendarClock,
   ChevronDown,
   Code2,
@@ -34,6 +35,7 @@ import {
   PanelRightClose,
   PanelRightOpen,
   Paperclip,
+  PenTool,
   Plus,
   Puzzle,
   RotateCw,
@@ -43,7 +45,6 @@ import {
   Shield,
   ShieldOff,
   SlidersHorizontal,
-  Sparkles,
   Square,
   Trash2,
   Users,
@@ -54,18 +55,24 @@ import {
 } from 'lucide-react';
 import {
   APP_VERSION,
+  REASONING_EFFORT_LABELS,
   checkForUpdateUnified,
   detectRuntimeConnection,
   formatModelDisplayName,
+  getDefaultMaxOutputForModel,
+  getDefaultReasoningEffortForModel,
   getPetWindowVisible,
+  getSupportedReasoningEfforts,
   isTauriEnvironment,
   openExternalUrl,
+  pickBotCursorColor,
   prepareSidecarForRestartOrUpdate,
   relaunchAfterUpdate,
   RuntimeApiClient,
   setPetWindowVisible,
   type ActionFrameItem,
   type ActiveImageGenerationJob,
+  type AgentCodeCursor,
   type ApprovalDecisionScope,
   type ApprovalRequestPayload,
   type BotComputerState,
@@ -87,6 +94,7 @@ import {
   type RunEvent,
   type RunUsageMetrics,
   type SaveSkillPayload,
+  type ScreenGuideSession,
   type SearchCitation,
   type SubmitUserChoicePayload,
   type UndoRunResult,
@@ -120,6 +128,8 @@ import { AnalyticsView } from './components/AnalyticsView';
 import { CheckpointsDrawer } from './components/CheckpointsDrawer';
 import { CompareArenaView } from './components/CompareArenaView';
 import { RegionSnipOverlay } from './components/RegionSnipOverlay';
+import { ScreenAnnotateOverlay } from './components/ScreenAnnotateOverlay';
+import { ScreenGuideOverlay } from './components/ScreenGuideOverlay';
 import { SaveSkillModal } from './components/SaveSkillModal';
 import {
   GeminiBot3D,
@@ -130,7 +140,9 @@ import {
 } from './components/GeminiBot3D';
 import { BotStudioView } from './components/BotStudioView';
 import { GoogleAuthModal, type GoogleAuthStatus } from './components/GoogleAuthModal';
+import { ModelBrandLogo, inferModelBrand } from './components/ModelBrandLogo';
 import { ModelsStudioView, type ModelPreference, type ReasoningEffort } from './components/ModelsStudioView';
+import { LOCALE_STORAGE_KEY, normalizeLocale, useI18n } from './lib/i18n';
 import { WorkspaceCodePanel, type ChangedFileEntry } from './components/WorkspaceCodePanel';
 import type { WorkbenchTabId } from './components/WorkbenchToolsDrawer';
 import { ExtensionsView, SchedulesView } from './components/SecondaryViews';
@@ -177,45 +189,56 @@ const EMPTY_EVENTS: RunEvent[] = [];
 const EMPTY_PLANS: PlanStepItem[] = [];
 const EMPTY_SUBAGENTS: SubagentLaneItem[] = [];
 const EMPTY_CHANGED_FILES: Record<string, ChangedFileEntry> = {};
+const EMPTY_AGENT_CURSORS: Record<string, AgentCodeCursor> = {};
 const EMPTY_QUEUE: QueuedRunInfo[] = [];
 const EMPTY_FILMSTRIP: ActionFrameItem[] = [];
 const EMPTY_LOADED_SKILLS: { skills: string[]; bytes: number } = { skills: [], bytes: 0 };
 
-const QUICK_MODEL_META: Record<string, { badges: string[]; subtitle: string; context: string }> = {
-  'gemini-4-ultra': {
+const QUICK_MODEL_META: Record<
+  string,
+  { brand: 'gemini' | 'claude'; badges: string[]; subtitle: string; context: string }
+> = {
+  'gemini-4-kripton': {
+    brand: 'gemini',
     badges: ['Flagship'],
-    subtitle: '1M-context architecture & complex software engineering',
+    subtitle: 'Frontier architecture, deep reasoning & full-repo engineering',
     context: '1M',
   },
-  'gemini-4-apex': {
-    badges: ['Flagship', 'Coding'],
-    subtitle: 'Kimi K3.1 Pro frontier multi-step coding & reasoning',
-    context: '256K',
-  },
-  'gemini-4-vision': {
-    badges: ['Vision'],
-    subtitle: 'Nemotron 3.5 Super VL 120B UI & image inspector',
-    context: '128K',
-  },
   'gemini-4-carbon': {
+    brand: 'gemini',
     badges: ['Coding'],
-    subtitle: 'High-precision 550B systems & SWE-bench engine',
-    context: '131K',
+    subtitle: 'High-precision coding specialist for refactors & debugging',
+    context: '1M',
   },
   'gemini-4-neon': {
+    brand: 'gemini',
     badges: ['Fast'],
-    subtitle: 'High-throughput 428B MoE agentic DeepSWE model',
-    context: '131K',
+    subtitle: 'Fast balanced workhorse for rapid iteration & daily coding',
+    context: '1M',
   },
   'gemini-4-argon': {
+    brand: 'gemini',
     badges: ['Fast', 'Coding'],
-    subtitle: '110–150 tok/s rapid diff & tool harness specialist',
-    context: '131K',
+    subtitle: 'Compact coding specialist for targeted patches & test suites',
+    context: '256K',
   },
   'gemini-4-hydrogen': {
+    brand: 'gemini',
     badges: ['Vision', 'Coding'],
-    subtitle: 'Fast 320B MoE coding & native Vision backup engine',
-    context: '131K',
+    subtitle: 'Ultra-fast multimodal model with native Vision for quick tasks',
+    context: '1M',
+  },
+  'claude-opus-5-5': {
+    brand: 'claude',
+    badges: ['Flagship', 'Vision'],
+    subtitle: 'Deep-reasoning autonomous systems model for multi-agent engineering',
+    context: '1M',
+  },
+  'claude-fable-5-2': {
+    brand: 'claude',
+    badges: ['Vision'],
+    subtitle: 'Precision multimodal model for screenshots, UI audits & craft',
+    context: '128K',
   },
 };
 
@@ -559,6 +582,7 @@ export function resolveBackgroundRunStatus(opts: {
 }
 
 export function App() {
+  const { t, locale, setLocale } = useI18n();
   const [client, setClient] = useState<RuntimeApiClient | null>(null);
   const [view, setView] = useState<ActiveView>('chat');
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -595,14 +619,25 @@ export function App() {
   const [changedFilesByConv, setChangedFilesByConv] = useState<
     Record<string, Record<string, ChangedFileEntry>>
   >({});
+  const [agentCodeCursorsByConv, setAgentCodeCursorsByConv] = useState<
+    Record<string, Record<string, AgentCodeCursor>>
+  >({});
   const [aiHighlightRange, setAiHighlightRange] = useState<{ start: number; end: number } | null>(null);
 
   const [selectedBotId, setSelectedBotId] = useState<string>('bot_koordinator');
   const [selectedProviderId, setSelectedProviderId] = useState<string>('gemini_studio');
-  const [selectedModelId, setSelectedModelId] = useState<string>('gemini-4-ultra');
+  const [selectedModelId, setSelectedModelId] = useState<string>('gemini-4-kripton');
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>(() => {
     const saved = localStorage.getItem('gemini_bots_reasoning_effort');
-    return saved === 'medium' || saved === 'high' || saved === 'adaptive' ? saved : 'low';
+    return saved === 'off' ||
+      saved === 'low' ||
+      saved === 'medium' ||
+      saved === 'high' ||
+      saved === 'xhigh' ||
+      saved === 'max' ||
+      saved === 'adaptive'
+      ? saved
+      : 'high';
   });
   const [executionMode, setExecutionMode] = useState<ExecutionMode>('execute');
   const [permissionProfile, setPermissionProfile] = useState<PermissionProfile>('ask_every_time');
@@ -677,9 +712,9 @@ export function App() {
   const [codePanelWidth, setCodePanelWidth] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem('gemini_bots_code_panel_width') || 0);
-      return Number.isFinite(saved) && saved >= 320 ? saved : 500;
+      return Number.isFinite(saved) && saved >= 360 ? Math.min(saved, 640) : 520;
     } catch {
-      return 500;
+      return 520;
     }
   });
   const [codePanelHeight, setCodePanelHeight] = useState<number>(() => {
@@ -790,7 +825,7 @@ export function App() {
   const [compareAppliedNotice, setCompareAppliedNotice] = useState('');
   const [compareCandidateA, setCompareCandidateA] = useState<CompareCandidateSpec>({
     provider_id: 'gemini_studio',
-    model_id: 'gemini-4-ultra',
+    model_id: 'gemini-4-kripton',
     reasoning_effort: 'low',
   });
   const [compareCandidateB, setCompareCandidateB] = useState<CompareCandidateSpec>({
@@ -806,6 +841,8 @@ export function App() {
   const [worktreeNotice, setWorktreeNotice] = useState('');
 
   const [regionSnipOpen, setRegionSnipOpen] = useState(false);
+  const [screenAnnotateOpen, setScreenAnnotateOpen] = useState(false);
+  const [activeScreenGuide, setActiveScreenGuide] = useState<ScreenGuideSession | null>(null);
   const [checkpointsOpen, setCheckpointsOpen] = useState(false);
   const [externalEdits, setExternalEdits] = useState<ExternalEditItem[]>([]);
 
@@ -820,6 +857,9 @@ export function App() {
   const speakReqIdRef = useRef<number>(0);
   const conversationsRef = useRef<any[]>([]);
   const selectConversationRef = useRef<(conv: any) => Promise<void>>(async () => {});
+  const handleSendRef = useRef<
+    (_ev?: unknown, overridePrompt?: string, overrideAttachments?: any[]) => Promise<void>
+  >(async () => {});
   const unpersistedConvsRef = useRef<Map<string, any>>(new Map());
   const pendingSendConvIdsRef = useRef<Set<string>>(new Set());
   const inFlightCreateRunRef = useRef<Record<string, Promise<void>>>({});
@@ -854,6 +894,10 @@ export function App() {
   const changedFiles = useMemo(
     () => changedFilesByConv[activeConvId] ?? EMPTY_CHANGED_FILES,
     [changedFilesByConv, activeConvId],
+  );
+  const activeAgentCursors = useMemo(
+    () => Object.values(agentCodeCursorsByConv[activeConvId] ?? EMPTY_AGENT_CURSORS),
+    [agentCodeCursorsByConv, activeConvId],
   );
   const pendingApproval = pendingApprovalByConv[activeConvId] ?? null;
   const pendingHandover = pendingHandoverByConv[activeConvId] ?? null;
@@ -1309,6 +1353,12 @@ export function App() {
     const rm = setRes.settings?.reduced_motion?.value === 'true';
     const vm = setRes.settings?.voice_model?.value || 'heygen/heygen-voice-1-turbo';
     const vn = setRes.settings?.voice_name?.value || 'nadine';
+    const savedDbLocale = setRes.settings?.ui_locale?.value;
+    try {
+      if (!window.localStorage.getItem(LOCALE_STORAGE_KEY) && savedDbLocale) {
+        setLocale(normalizeLocale(savedDbLocale));
+      }
+    } catch {}
     setGlobalSystemPrompt(gSys);
     setFontMode(fm);
     setFontSize(fs);
@@ -1323,7 +1373,7 @@ export function App() {
     );
     if (!currentStillExists) {
       const studioDefault =
-        modRes.models.find((m) => m.provider_id === 'gemini_studio' && m.id === 'gemini-4-ultra') ||
+        modRes.models.find((m) => m.provider_id === 'gemini_studio' && m.id === 'gemini-4-kripton') ||
         modRes.models.find((m) => m.provider_id === 'gemini_studio') ||
         modRes.models[0];
       if (studioDefault) {
@@ -1452,6 +1502,17 @@ export function App() {
     return () => window.removeEventListener('mousedown', onDown);
   }, [windowSnapOpen]);
 
+  const triggerScreenAnnotate = async () => {
+    if (isTauriEnvironment()) {
+      try {
+        const { invoke } = await import('@tauri-apps/api/core');
+        await invoke('open_screen_annotate');
+        return;
+      } catch {}
+    }
+    setScreenAnnotateOpen(true);
+  };
+
   useEffect(() => {
     const onGlobalKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'p') {
@@ -1464,6 +1525,9 @@ export function App() {
           }
           return next;
         });
+      } else if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key.toLowerCase() === 'x') {
+        e.preventDefault();
+        void triggerScreenAnnotate();
       }
     };
     window.addEventListener('keydown', onGlobalKey);
@@ -1648,36 +1712,86 @@ export function App() {
     bootStudio().catch((e) => setRunStatusText(`Runtime connection error: ${e.message}`));
     getPetWindowVisible().then(setPetVisible).catch(() => {});
     let unlistenPet: (() => void) | null = null;
+    let unlistenAnnotate: (() => void) | null = null;
+    let unlistenGuideUpdate: (() => void) | null = null;
+    let unlistenGuideClosed: (() => void) | null = null;
+    let unmounted = false;
     if (isTauriEnvironment()) {
       import('@tauri-apps/api/event')
-        .then(({ listen }) =>
-          listen<string | { conversation_id?: string | null } | null>('pet-open-conversation', async (ev) => {
+        .then(async ({ listen }) => {
+          const uPet = await listen<string | { conversation_id?: string | null } | null>(
+            'pet-open-conversation',
+            async (ev) => {
+              setView('chat');
+              const raw = ev.payload;
+              const convId = typeof raw === 'string' ? raw : raw?.conversation_id ?? null;
+              if (!convId) return;
+              let targetConv = conversationsRef.current.find((c) => c.id === convId);
+              const api = clientRef.current;
+              if (!targetConv && api) {
+                try {
+                  const convRes = await api.listConversations();
+                  const list = Array.isArray(convRes.conversations) ? convRes.conversations : [];
+                  targetConv = list.find((c: any) => c.id === convId);
+                } catch {}
+              }
+              await selectConversationRef.current(targetConv || { id: convId });
+            },
+          );
+          const uAnnotate = await listen<{
+            imageDataUrl?: string;
+            question?: string;
+            activeWindow?: string;
+            width?: number;
+            height?: number;
+          }>('screen-annotate-submitted', (ev) => {
+            const p = ev.payload || {};
+            if (!p.imageDataUrl) return;
             setView('chat');
-            const raw = ev.payload;
-            const convId = typeof raw === 'string' ? raw : raw?.conversation_id ?? null;
-            if (!convId) return;
-            let targetConv = conversationsRef.current.find((c) => c.id === convId);
-            const api = clientRef.current;
-            if (!targetConv && api) {
-              try {
-                const convRes = await api.listConversations();
-                const list = Array.isArray(convRes.conversations) ? convRes.conversations : [];
-                targetConv = list.find((c: any) => c.id === convId);
-              } catch {}
-            }
-            await selectConversationRef.current(targetConv || { id: convId });
-          })
-        )
-        .then((fn) => {
-          unlistenPet = fn;
+            const winName = p.activeWindow || 'Desktop';
+            const dims = `${p.width || 1280}x${p.height || 720}`;
+            const userQuestion =
+              p.question?.trim() ||
+              'Explain step-by-step what to do on the annotated area using show_screen_guide.';
+            const att = {
+              name: `screen-annotate-${Date.now()}.png`,
+              size: Math.max(1024, Math.round(p.imageDataUrl.length * 0.75)),
+              kind: 'image' as const,
+              mime_type: 'image/png',
+              content: p.imageDataUrl,
+            };
+            const prompt = `[Screen Annotate — Window: ${winName} (${dims})]\n${userQuestion}`;
+            void handleSendRef.current(undefined, prompt, [att]);
+          });
+          const uGuideUp = await listen<ScreenGuideSession>('screen-guide-update', (ev) => {
+            if (ev.payload) setActiveScreenGuide(ev.payload);
+          });
+          const uGuideClosed = await listen('screen-guide-closed', () => {
+            setActiveScreenGuide(null);
+          });
+          if (unmounted) {
+            uPet();
+            uAnnotate();
+            uGuideUp();
+            uGuideClosed();
+          } else {
+            unlistenPet = uPet;
+            unlistenAnnotate = uAnnotate;
+            unlistenGuideUpdate = uGuideUp;
+            unlistenGuideClosed = uGuideClosed;
+          }
         })
         .catch(() => {});
     }
     return () => {
+      unmounted = true;
       sseUnsubsByConvRef.current.forEach((fn) => fn());
       sseUnsubsByConvRef.current.clear();
       sseRunIdByConvRef.current.clear();
       unlistenPet?.();
+      unlistenAnnotate?.();
+      unlistenGuideUpdate?.();
+      unlistenGuideClosed?.();
       stopActiveAudio();
       if (activeCaptureRef.current) {
         void activeCaptureRef.current.stop().catch(() => {});
@@ -1874,6 +1988,25 @@ export function App() {
     setWorkspaceSystemPrompt(wsSet.settings?.system_prompt?.value || '');
     setCodePanelOpen(true);
     setView('chat');
+  };
+
+  const handleDeleteWorkspace = async (workspace: { id?: string; name?: string; root_path: string }) => {
+    if (!client) return;
+    await client.removeWorkspace({
+      ...(workspace.id ? { id: workspace.id } : {}),
+      root_path: workspace.root_path,
+    });
+    setRecentWorkspaces((prev) =>
+      prev.filter((w) => w.root_path !== workspace.root_path && (!workspace.id || w.id !== workspace.id)),
+    );
+    if (workspaceRoot === workspace.root_path) {
+      setWorkspaceRoot(null);
+      setWorkspaceTree(null);
+      setActiveCodeFile(null);
+      setWorkspaceSystemPrompt('');
+      setCodePanelOpen(false);
+      await syncConvMeta(client, activeConvId, { workspace_root: '' }).catch(() => {});
+    }
   };
 
   const handlePickWorkspace = () => {
@@ -2340,6 +2473,47 @@ export function App() {
             error: errText,
           },
         }));
+      } else if (ev.kind === 'agent_code_cursor' && ev.payload) {
+        const botName = String(ev.payload.bot_name || ev.agent_id || 'Gemini');
+        const botId = String(ev.payload.bot_id || botName);
+        const action = String(ev.payload.action || 'editing');
+        const fp = String(ev.payload.path || '');
+        if (action === 'idle' || !fp) {
+          setAgentCodeCursorsByConv((prev) => {
+            const cur = prev[targetConvId];
+            if (!cur || !(botId in cur)) return prev;
+            const copy = { ...cur };
+            delete copy[botId];
+            return { ...prev, [targetConvId]: copy };
+          });
+        } else {
+          const sLine = Math.max(1, Number(ev.payload.start_line || 1));
+          const eLine = Math.max(sLine, Number(ev.payload.end_line || sLine));
+          const aLine = Math.max(sLine, Math.min(eLine, Number(ev.payload.active_line || sLine)));
+          setAgentCodeCursorsByConv((prev) => ({
+            ...prev,
+            [targetConvId]: {
+              ...(prev[targetConvId] || {}),
+              [botId]: {
+                botId,
+                botName,
+                action,
+                path: fp,
+                startLine: sLine,
+                endLine: eLine,
+                activeLine: aLine,
+                totalLines:
+                  typeof ev.payload.total_lines === 'number' ? ev.payload.total_lines : undefined,
+                color: pickBotCursorColor(botName),
+                updatedAtMs: Date.now(),
+              },
+            },
+          }));
+          if (isForeground && (!activeCodeFile || action === 'writing' || action === 'editing')) {
+            setActiveCodeFile(fp);
+            setAiHighlightRange({ start: sLine, end: eLine });
+          }
+        }
       } else if (ev.kind === 'file_opened' && ev.payload?.path) {
         if (isForeground) {
           const fp = String(ev.payload.path);
@@ -2827,6 +3001,23 @@ export function App() {
         }
       } else if (ev.kind === 'computer_updated') {
         void apiClient.getComputerState().then((r) => setBotComputerState(r.state)).catch(() => {});
+      } else if (ev.kind === 'screen_guide_updated') {
+        const nextGuide = (ev.payload?.guide || ev.payload) as ScreenGuideSession | undefined;
+        if (nextGuide && nextGuide.active !== false && Array.isArray(nextGuide.steps) && nextGuide.steps.length > 0) {
+          setActiveScreenGuide(nextGuide);
+          if (isTauriEnvironment()) {
+            import('@tauri-apps/api/core')
+              .then(({ invoke }) => invoke('open_screen_guide', { guide: nextGuide }))
+              .catch(() => {});
+          }
+        } else {
+          setActiveScreenGuide(null);
+          if (isTauriEnvironment()) {
+            import('@tauri-apps/api/core')
+              .then(({ invoke }) => invoke('close_screen_guide'))
+              .catch(() => {});
+          }
+        }
       } else if (ev.kind === 'policy_updated') {
         setRunStatusForConv(targetConvId, (cur) => ({ ...cur, text: ev.summary }));
         const nextPerm = String(ev.payload?.permission_profile || '');
@@ -2900,6 +3091,10 @@ export function App() {
           setConvBadgeMap((prev) => ({ ...prev, [targetConvId]: 'running' }));
         }
       } else if (ev.kind === 'run_completed') {
+        setAgentCodeCursorsByConv((prev) => {
+          if (!prev[targetConvId] || Object.keys(prev[targetConvId]).length === 0) return prev;
+          return { ...prev, [targetConvId]: {} };
+        });
         const finalContent = String(ev.payload?.content || '');
         const finalReason = ev.payload?.reasoning_summary ? String(ev.payload.reasoning_summary) : null;
         const finalCitations = Array.isArray(ev.payload?.citations)
@@ -3053,6 +3248,10 @@ export function App() {
           finalContent || 'Task completed',
         );
       } else if (ev.kind === 'run_failed' || ev.kind === 'run_canceled') {
+        setAgentCodeCursorsByConv((prev) => {
+          if (!prev[targetConvId] || Object.keys(prev[targetConvId]).length === 0) return prev;
+          return { ...prev, [targetConvId]: {} };
+        });
         const errMsg = ev.summary || (ev.kind === 'run_failed' ? 'Task failed' : 'Task stopped');
         setImageJobsForConv(targetConvId, (prev) => {
           const next: Record<string, ActiveImageGenerationJob> = {};
@@ -3108,9 +3307,22 @@ export function App() {
     }
   };
 
-  const handleSend = async (_ev?: unknown, overridePrompt?: string) => {
+  const handleSend = async (
+    _ev?: unknown,
+    overridePrompt?: string,
+    overrideAttachments?: {
+      name: string;
+      size: number;
+      kind: 'text' | 'image' | 'pdf' | 'binary';
+      mime_type: string;
+      content: string;
+    }[],
+  ) => {
     const sendingConvId = activeConvIdRef.current;
-    const convAttachments = attachmentsByConv[sendingConvId] ?? [];
+    const convAttachments =
+      overrideAttachments !== undefined
+        ? overrideAttachments
+        : (attachmentsByConv[sendingConvId] ?? []);
     const rawDraft = typeof overridePrompt === 'string' ? overridePrompt : currentDraft;
     if (
       !client ||
@@ -3276,7 +3488,9 @@ export function App() {
       mime_type: a.mime_type,
       content: a.content,
     }));
-    setCurrentAttachments([], sendingConvId);
+    if (overrideAttachments === undefined) {
+      setCurrentAttachments([], sendingConvId);
+    }
 
     const streamMsgId = `a_stream_${Date.now()}`;
     const userMsg: ChatMessage = {
@@ -3286,7 +3500,7 @@ export function App() {
       attachments: sentAtts.map((a) => ({
         name: a.name,
         size: a.size,
-        kind: a.kind,
+        kind: a.kind === 'image' ? 'image' : 'file',
         mime_type: a.mime_type,
         preview_url: a.kind === 'image' ? a.content : undefined,
       })),
@@ -3392,7 +3606,7 @@ export function App() {
             attachments: sentAtts,
             async_mode: true,
             temperature: pref?.temperature ?? null,
-            max_tokens: pref?.max_tokens ?? null,
+            max_tokens: pref?.max_tokens ?? getDefaultMaxOutputForModel(selectedModelId, activeModelMeta),
             reasoning_effort: reasoningEffort,
             goal_mode: parsed.goalMode,
             boost_mode: parsed.boostMode,
@@ -3565,6 +3779,7 @@ export function App() {
     inFlightCreateRunRef.current[sendingConvId] = createRunPromise;
     await createRunPromise;
   };
+  handleSendRef.current = handleSend;
 
   const handleStop = async () => {
     const convId = activeConvIdRef.current;
@@ -4232,16 +4447,16 @@ export function App() {
       if (!capture) return;
       const targetConvId = activeConvIdRef.current;
       setVoiceBusy(true);
-      setRunStatusText('Transcribing voice via OpenRouter...');
+      setRunStatusText('Transcribing voice...');
       try {
         const clip = await capture.stop();
         if (!client || !clip.wavBase64) {
-          throw new Error('No recorded audio available for OpenRouter transcription');
+          throw new Error('No recorded audio available for transcription');
         }
         const res = await client.transcribeVoice({
           audio_base64: clip.wavBase64,
           format: 'wav',
-          hint_lang: 'en',
+          hint_lang: '',
         });
         const transcript = (res.transcript?.text || '').trim();
         if (transcript) {
@@ -4266,7 +4481,7 @@ export function App() {
       const capture = await startVoiceCapture();
       activeCaptureRef.current = capture;
       setIsRecordingVoice(true);
-      setRunStatusText('Recording... Click Mic again to transcribe via OpenRouter');
+      setRunStatusText('Recording... Click Mic again to transcribe');
     } catch (err: any) {
       setRunStatusText(`Mic unavailable: ${err?.message || 'Permission denied'}`);
     }
@@ -4801,7 +5016,7 @@ export function App() {
         setCodePanelHeight(clampedH);
       } else {
         const rawW = rect.right - e.clientX;
-        const clampedW = clampSplitDimension(rawW, rect.width, 320, 340);
+        const clampedW = clampSplitDimension(rawW, rect.width, 360, 420);
         latestWidth = clampedW;
         setCodePanelWidth(clampedW);
       }
@@ -5213,12 +5428,12 @@ export function App() {
 
         <button type="button" className={`nav-btn ${view === 'chat' ? 'active' : ''}`} onClick={handleNewChat}>
           <MessageSquarePlus size={16} />
-          {sidebarOpen && <span>New Chat</span>}
+          {sidebarOpen && <span>{t('nav.newChat')}</span>}
         </button>
 
         {sidebarOpen && (
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingRight: 4 }}>
-            <div className="sidebar-section-label">My Bots</div>
+            <div className="sidebar-section-label">{t('nav.myBots')}</div>
             <button
               type="button"
               className="pill-btn"
@@ -5269,19 +5484,19 @@ export function App() {
 
         <button type="button" className={`nav-btn ${view === 'bots' ? 'active' : ''}`} onClick={() => setView('bots')}>
           <SlidersHorizontal size={16} />
-          {sidebarOpen && <span>Bot Studio</span>}
+          {sidebarOpen && <span>{t('nav.botStudio')}</span>}
         </button>
         <button type="button" className={`nav-btn ${view === 'models' ? 'active' : ''}`} onClick={() => setView('models')}>
           <Cpu size={16} />
-          {sidebarOpen && <span>Models</span>}
+          {sidebarOpen && <span>{t('nav.models')}</span>}
         </button>
         <button type="button" className={`nav-btn ${view === 'extensions' ? 'active' : ''}`} onClick={() => setView('extensions')}>
           <Puzzle size={16} />
-          {sidebarOpen && <span>Skills &amp; MCP</span>}
+          {sidebarOpen && <span>{t('nav.skillsMcp')}</span>}
         </button>
         <button type="button" className={`nav-btn ${view === 'schedules' ? 'active' : ''}`} onClick={() => setView('schedules')}>
           <CalendarClock size={16} />
-          {sidebarOpen && <span>Schedules</span>}
+          {sidebarOpen && <span>{t('nav.schedules')}</span>}
         </button>
         <button
           type="button"
@@ -5290,13 +5505,13 @@ export function App() {
           onClick={() => setView('analytics')}
         >
           <BarChart3 size={16} />
-          {sidebarOpen && <span>Analytics</span>}
+          {sidebarOpen && <span>{t('nav.analytics')}</span>}
         </button>
 
         {sidebarOpen && conversations.length > 0 && (
           <div style={{ flex: 1, minHeight: 60, overflowY: 'auto', marginTop: 4, borderTop: '1px solid var(--border)', paddingTop: 6 }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 8px 6px' }}>
-              <div style={{ fontSize: 11, color: 'var(--text-subtle)' }}>Chats</div>
+              <div style={{ fontSize: 11, color: 'var(--text-subtle)' }}>{t('nav.chats')}</div>
               <div className="chat-filter-pills">
                 <button
                   type="button"
@@ -5304,7 +5519,7 @@ export function App() {
                   data-testid="chats-filter-active"
                   onClick={() => setChatFilter('active')}
                 >
-                  Active
+                  {t('nav.active')}
                 </button>
                 <button
                   type="button"
@@ -5312,7 +5527,7 @@ export function App() {
                   data-testid="chats-filter-archived"
                   onClick={() => setChatFilter('archived')}
                 >
-                  Archived
+                  {t('nav.archived')}
                 </button>
               </div>
             </div>
@@ -5435,7 +5650,7 @@ export function App() {
             onClick={() => setView('settings')}
           >
             <Settings size={16} />
-            {sidebarOpen && <span>Settings</span>}
+            {sidebarOpen && <span>{t('nav.settings')}</span>}
           </button>
         </div>
       </aside>
@@ -5446,7 +5661,7 @@ export function App() {
             <button type="button" className="pill-btn" data-testid="pick-workspace-btn" onClick={handlePickWorkspace}>
               <FolderOpen size={14} />
               <span className={workspaceRoot ? 'privacy-sensitive' : ''}>
-                {workspaceRoot ? workspaceRoot.split(/[/\\]/).pop() : 'Select Project'}
+                {workspaceRoot ? workspaceRoot.split(/[/\\]/).pop() : t('topbar.selectProject')}
               </span>
             </button>
 
@@ -5464,7 +5679,7 @@ export function App() {
               }}
             >
               <Code2 size={14} />
-              <span>Code / Files</span>
+              <span>{t('topbar.codeFiles')}</span>
               {changedCount > 0 && (
                 <span className="badge ok" style={{ marginLeft: 2 }}>
                   {changedCount}
@@ -5484,7 +5699,7 @@ export function App() {
               }}
             >
               <Globe size={14} />
-              <span>Browser</span>
+              <span>{t('topbar.browser')}</span>
               {pendingHandover && <span className="bot-dot" />}
             </button>
           </div>
@@ -5499,7 +5714,7 @@ export function App() {
               title="Streamer Safe Screen Mode — blur emails, paths, quota numbers & secrets"
             >
               {privacyBlur ? <ShieldOff size={14} /> : <Shield size={14} />}
-              <span>{privacyBlur ? 'Privacy On' : 'Privacy'}</span>
+              <span>{privacyBlur ? t('topbar.privacyOn') : t('topbar.privacy')}</span>
             </button>
 
             <button
@@ -5510,7 +5725,18 @@ export function App() {
               title="Pop out / hide animated Desktop Pet"
             >
               <Bot size={14} />
-              <span>Pet</span>
+              <span>{t('topbar.pet')}</span>
+            </button>
+
+            <button
+              type="button"
+              className={`pill-btn ${screenAnnotateOpen || activeScreenGuide ? 'primary' : ''}`}
+              data-testid="topbar-screen-guide-btn"
+              onClick={() => void triggerScreenAnnotate()}
+              title="Annotate Screen & Start Interactive Step-by-Step Guide (Alt+X)"
+            >
+              <PenTool size={14} />
+              <span>{t('topbar.altX')}</span>
             </button>
 
             <button
@@ -5537,7 +5763,7 @@ export function App() {
               onClick={() => setRightToolsOpen((v) => !v)}
             >
               {rightToolsOpen ? <PanelRightClose size={14} /> : <PanelRightOpen size={14} />}
-              <span>Tools</span>
+              <span>{t('topbar.tools')}</span>
               {(filmstripOpen ||
                 checkpointsOpen ||
                 computerMode ||
@@ -5864,8 +6090,8 @@ export function App() {
                         <span className="badge" data-testid="hero-bot-name" style={{ marginTop: 6 }}>
                           {activeBot?.name || 'Gemini'}
                         </span>
-                        <h1>What are we building?</h1>
-                        <p>Ask anything or open a project folder to run an autonomous coding agent.</p>
+                        <h1>{t('chat.heroTitle')}</h1>
+                        <p>{t('chat.heroSubtitle')}</p>
                         {runStatusText && (
                           <div
                             className={`hero-status-pill ${runStatusState === 'error' ? 'error' : ''}`}
@@ -6337,7 +6563,7 @@ export function App() {
                           )}
                           {boostMode && (
                             <span className="composer-mode-chip" data-testid="boost-mode-active-chip">
-                              <Sparkles size={11} /> Boost Active
+                              <Brain size={11} /> Boost Active
                               <button type="button" className="attachment-remove-btn" aria-label="Exit Boost Mode" onClick={() => setBoostMode(false)}>
                                 <X size={11} />
                               </button>
@@ -6432,7 +6658,7 @@ export function App() {
                         ref={composerInputRef}
                         data-testid="composer-input"
                         className="composer-textarea"
-                        placeholder="Ask anything, type /plan /goal /boost /swarm /council /nightshift /learn /computer, @bot or @skill... (Enter to send)"
+                        placeholder={t('composer.placeholder')}
                         value={currentDraft}
                         onChange={(e) => setCurrentDraft(e.target.value)}
                         onPaste={handleComposerPaste}
@@ -6486,7 +6712,7 @@ export function App() {
                             data-testid="attach-file-btn"
                             onClick={() => fileInputRef.current?.click()}
                           >
-                            <Paperclip size={13} /> Attach
+                            <Paperclip size={13} /> {t('composer.attach')}
                           </button>
 
                           <button
@@ -6496,14 +6722,14 @@ export function App() {
                             aria-pressed={imageMode}
                             aria-label="Toggle Image Generation Mode"
                             data-testid="composer-image-btn"
-                            title="Generate images with Nano Banana (/image)"
+                            title="Generate images (/image)"
                             onClick={() => {
                               setImageMode((v) => !v);
                               setExecutionMode('execute');
                               window.setTimeout(() => composerInputRef.current?.focus(), 20);
                             }}
                           >
-                            <ImageIcon size={13} /> Image
+                            <ImageIcon size={13} /> {t('composer.image')}
                           </button>
 
                           <StudioSelect
@@ -6514,8 +6740,8 @@ export function App() {
                             value={executionMode}
                             onChange={(val) => handleChangeExecutionMode(val as ExecutionMode)}
                             options={[
-                              { value: 'execute', label: 'Execute' },
-                              { value: 'plan_only', label: 'Plan Only' },
+                              { value: 'execute', label: t('composer.execute') },
+                              { value: 'plan_only', label: t('composer.planOnly') },
                             ]}
                           />
 
@@ -6527,9 +6753,9 @@ export function App() {
                             value={permissionProfile}
                             onChange={(val) => handleChangePermissionProfile(val as PermissionProfile)}
                             options={[
-                              { value: 'ask_every_time', label: 'Ask Every Time' },
-                              { value: 'auto_approve', label: 'Auto Approve' },
-                              { value: 'full_access', label: 'Full Access' },
+                              { value: 'ask_every_time', label: t('composer.askEveryTime') },
+                              { value: 'auto_approve', label: t('composer.autoApprove') },
+                              { value: 'full_access', label: t('composer.fullAccess') },
                             ]}
                           />
 
@@ -6540,9 +6766,9 @@ export function App() {
                               style={{ minHeight: 29, fontSize: 12 }}
                               data-testid="composer-model-btn"
                               onClick={() => setShowModelPopover(!showModelPopover)}
-                              title="Switch Gemini 4 model"
+                              title="Switch Studio model"
                             >
-                              <Cpu size={13} />
+                              <ModelBrandLogo brand={activeModelMeta?.brand} modelId={selectedModelId} size={14} />
                               <span>{formatModelDisplayName(selectedModelId, activeModelMeta)}</span>
                               <ChevronDown size={11} />
                             </button>
@@ -6550,7 +6776,7 @@ export function App() {
                             {showModelPopover && (
                               <div className="model-popover model-popover-up" data-testid="model-quick-popover">
                                 <div style={{ fontSize: 11.5, color: 'var(--text-muted)', padding: '2px 6px' }}>
-                                  Gemini 4 Models
+                                  Gemini &amp; Claude Models
                                 </div>
                                 {activeModelMeta &&
                                   !gemini4Models.some(
@@ -6565,7 +6791,8 @@ export function App() {
                                       onClick={() => setShowModelPopover(false)}
                                     >
                                       <div className="model-popover-row-top">
-                                        <span className="model-popover-name">
+                                        <span className="model-popover-name" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                                          <ModelBrandLogo brand={activeModelMeta.brand} modelId={activeModelMeta.id} size={14} />
                                           {formatModelDisplayName(activeModelMeta.id, activeModelMeta)}
                                         </span>
                                         <span className="badge">Active</span>
@@ -6579,10 +6806,15 @@ export function App() {
                                       id,
                                       provider_id: 'gemini_studio',
                                       name: formatModelDisplayName(id),
-                                      input_modalities: [],
-                                      output_modalities: [],
+                                      brand: QUICK_MODEL_META[id]?.brand || inferModelBrand(id),
+                                      input_modalities: QUICK_MODEL_META[id]?.badges.includes('Vision') ? ['text', 'image'] : ['text'],
+                                      output_modalities: ['text'],
                                       context_length: null,
-                                      max_output_tokens: null,
+                                      max_output_tokens: getDefaultMaxOutputForModel(id),
+                                      supports_vision: QUICK_MODEL_META[id]?.badges.includes('Vision') ?? false,
+                                      supports_reasoning: true,
+                                      supported_reasoning_efforts: getSupportedReasoningEfforts(id),
+                                      default_reasoning_effort: getDefaultReasoningEffortForModel(id),
                                       supports_tools: true,
                                       supports_streaming: true,
                                       supports_structured_output: true,
@@ -6596,6 +6828,14 @@ export function App() {
                                 ).map((m) => {
                                   const isSel = m.id === selectedModelId && m.provider_id === selectedProviderId;
                                   const quick = QUICK_MODEL_META[m.id];
+                                  const brand = inferModelBrand(m.id, m.brand);
+                                  const badgeList = [...(quick?.badges || [])];
+                                  if (badgeList.length === 0) {
+                                    badgeList.push(brand === 'claude' ? 'Claude' : 'Gemini 4');
+                                    if (m.supports_vision || m.input_modalities?.includes('image')) {
+                                      badgeList.push('Vision');
+                                    }
+                                  }
                                   return (
                                     <button
                                       key={`${m.provider_id}:${m.id}`}
@@ -6606,8 +6846,11 @@ export function App() {
                                         setSelectedProviderId(m.provider_id);
                                         setSelectedModelId(m.id);
                                         const prefEffort = modelPrefs[m.id]?.reasoning_effort;
-                                        if (prefEffort) {
+                                        const supported = getSupportedReasoningEfforts(m.id, m);
+                                        if (prefEffort && supported.includes(prefEffort)) {
                                           handleChangeReasoningEffort(prefEffort);
+                                        } else if (!supported.includes(reasoningEffort)) {
+                                          handleChangeReasoningEffort(getDefaultReasoningEffortForModel(m.id, m));
                                         }
                                         setShowModelPopover(false);
                                         if (client) {
@@ -6619,11 +6862,12 @@ export function App() {
                                       }}
                                     >
                                       <div className="model-popover-row-top">
-                                        <span className="model-popover-name">
+                                        <span className="model-popover-name" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                                          <ModelBrandLogo brand={brand} modelId={m.id} size={14} />
                                           {formatModelDisplayName(m.id, m)}
                                         </span>
                                         <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
-                                          {(quick?.badges || ['Gemini 4']).map((b) => (
+                                          {badgeList.map((b) => (
                                             <span
                                               key={b}
                                               className={`badge ${b === 'Vision' || b === 'Flagship' ? 'blue' : ''}`}
@@ -6667,12 +6911,15 @@ export function App() {
                             testId="reasoning-effort-select"
                             value={reasoningEffort}
                             onChange={(val) => handleChangeReasoningEffort(val as ReasoningEffort)}
-                            options={[
-                              { value: 'low', label: 'Low (Fast)' },
-                              { value: 'medium', label: 'Medium' },
-                              { value: 'high', label: 'High' },
-                              { value: 'adaptive', label: 'Adaptive' },
-                            ]}
+                            options={getSupportedReasoningEfforts(selectedModelId, activeModelMeta).map((eff) => ({
+                              value: eff,
+                              label:
+                                eff === 'off'
+                                  ? 'Off (Instant)'
+                                  : eff === 'low'
+                                    ? 'Low (Fast)'
+                                    : REASONING_EFFORT_LABELS[eff],
+                            }))}
                           />
                         </div>
 
@@ -6702,7 +6949,7 @@ export function App() {
                                 Queue
                               </button>
                               <button type="button" className="pill-btn" data-testid="stop-run-btn" onClick={handleStop}>
-                                <Square size={12} /> Stop
+                                <Square size={12} /> {t('composer.stop')}
                               </button>
                             </>
                           ) : (
@@ -6710,8 +6957,8 @@ export function App() {
                               type="button"
                               className="send-circle-btn"
                               data-testid="send-prompt-btn"
-                              aria-label="Send"
-                              title="Send"
+                              aria-label={t('composer.send')}
+                              title={t('composer.send')}
                               disabled={(!currentDraft.trim() && attachments.length === 0) || sendingConvIdState === activeConvId}
                               onClick={handleSend}
                             >
@@ -6893,7 +7140,7 @@ export function App() {
                     e.preventDefault();
                     const delta = e.key === 'ArrowLeft' ? 24 : -24;
                     setCodePanelWidth((prev) => {
-                      const nextW = clampSplitDimension(prev + delta, rect.width, 320, 340);
+                      const nextW = clampSplitDimension(prev + delta, rect.width, 360, 420);
                       try {
                         localStorage.setItem('gemini_bots_code_panel_width', String(nextW));
                       } catch {}
@@ -6909,6 +7156,7 @@ export function App() {
                 activeFilePath={activeCodeFile}
                 changedFiles={changedFiles}
                 highlightRange={aiHighlightRange}
+                agentCursors={activeAgentCursors}
                 selectedModelId={selectedModelId}
                 selectedProviderId={selectedProviderId}
                 conversationId={activeConvId}
@@ -7190,6 +7438,7 @@ export function App() {
           currentRoot={workspaceRoot}
           recentWorkspaces={recentWorkspaces}
           onSelectPath={applyWorkspacePath}
+          onDeleteWorkspace={handleDeleteWorkspace}
           onClose={() => setShowProjectModal(false)}
         />
       )}
@@ -7257,6 +7506,38 @@ export function App() {
             setRunStatusText('Attached screen region snip');
             composerInputRef.current?.focus();
           }}
+        />
+      )}
+
+      {screenAnnotateOpen && (
+        <ScreenAnnotateOverlay
+          onCloseInApp={() => setScreenAnnotateOpen(false)}
+          onSubmitInApp={(p) => {
+            setScreenAnnotateOpen(false);
+            setView('chat');
+            const winName = p.activeWindow || 'Desktop';
+            const dims = `${p.width || 1280}x${p.height || 720}`;
+            const userQuestion =
+              p.question?.trim() ||
+              'Explain step-by-step what to do on the annotated area using show_screen_guide.';
+            const att = {
+              name: `screen-annotate-${Date.now()}.png`,
+              size: Math.max(1024, Math.round(p.imageDataUrl.length * 0.75)),
+              kind: 'image' as const,
+              mime_type: 'image/png',
+              content: p.imageDataUrl,
+            };
+            const prompt = `[Screen Annotate — Window: ${winName} (${dims})]\n${userQuestion}`;
+            void handleSendRef.current(undefined, prompt, [att]);
+          }}
+        />
+      )}
+
+      {!isTauriEnvironment() && activeScreenGuide && activeScreenGuide.active !== false && (
+        <ScreenGuideOverlay
+          mode="combined"
+          initialGuide={activeScreenGuide}
+          onCloseInApp={() => setActiveScreenGuide(null)}
         />
       )}
 

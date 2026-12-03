@@ -6,6 +6,7 @@ pub mod approvals;
 pub mod browser;
 pub mod browser_cdp;
 pub mod checkpoints;
+pub mod chrome_ext;
 pub mod ci_diagnostics;
 pub mod computer_use;
 pub mod connectors;

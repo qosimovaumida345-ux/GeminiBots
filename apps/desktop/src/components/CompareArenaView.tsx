@@ -8,7 +8,6 @@ import {
   Gauge,
   Loader2,
   Play,
-  Sparkles,
   Trophy,
 } from 'lucide-react';
 import {
@@ -39,9 +38,12 @@ export interface CompareArenaViewProps {
 }
 
 const EFFORT_OPTIONS: { value: ReasoningEffortLevel; label: string }[] = [
+  { value: 'off', label: 'Off' },
   { value: 'low', label: 'Low' },
   { value: 'medium', label: 'Medium' },
   { value: 'high', label: 'High' },
+  { value: 'xhigh', label: 'XHigh' },
+  { value: 'max', label: 'Max' },
   { value: 'adaptive', label: 'Adaptive' },
 ];
 
@@ -353,7 +355,7 @@ export const CompareArenaView: React.FC<CompareArenaViewProps> = ({
 
         {appliedNotice && (
           <div className="badge ok" data-testid="compare-applied-notice" style={{ padding: '8px 12px' }}>
-            <Sparkles size={13} /> {appliedNotice}
+            <CheckCircle2 size={13} /> {appliedNotice}
           </div>
         )}
 

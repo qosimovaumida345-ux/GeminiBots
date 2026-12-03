@@ -14,12 +14,13 @@ import {
   type ModelMetadata,
 } from '../src/lib/runtime';
 
-describe('Nano Banana Image Generation, Gemini 4 Vision/Apex & v1.0.4 UI', () => {
-  it('bumps APP_VERSION to 1.0.4 and resolves all 7 Gemini 4 display names', () => {
-    expect(APP_VERSION).toBe('1.0.4');
-    expect(formatModelDisplayName('gemini-4-ultra')).toBe('Gemini 4 Kripton (Leaked)');
-    expect(formatModelDisplayName('gemini-4-apex')).toBe('Gemini 4 Apex');
-    expect(formatModelDisplayName('gemini-4-vision')).toBe('Gemini 4 Vision');
+describe('Nano Banana Image Generation, Canonical Models & v1.0.5 UI', () => {
+  it('bumps APP_VERSION to 1.0.5 and resolves all 7 canonical display names without leaked/wrong model labels', () => {
+    expect(APP_VERSION).toBe('1.0.5');
+    expect(formatModelDisplayName('gemini-4-kripton')).toBe('Gemini 4 Kripton');
+    expect(formatModelDisplayName('gemini-4-ultra')).toBe('Gemini 4 Kripton');
+    expect(formatModelDisplayName('claude-opus-5-5')).toBe('Claude Opus 5.5');
+    expect(formatModelDisplayName('claude-fable-5-2')).toBe('Claude Fable 5.2');
     expect(formatModelDisplayName('gemini-4-carbon')).toBe('Gemini 4 Carbon');
     expect(formatModelDisplayName('gemini-4-neon')).toBe('Gemini 4 Neon');
     expect(formatModelDisplayName('gemini-4-argon')).toBe('Gemini 4 Argon');
@@ -76,7 +77,7 @@ describe('Nano Banana Image Generation, Gemini 4 Vision/Apex & v1.0.4 UI', () =>
         resolveUrl: (u) => client.resolveImageUrl(u),
       }),
     );
-    expect(generatingHtml).toContain('Creating image');
+    expect(generatingHtml).toContain('Generating image');
     expect(generatingHtml).toContain('data-testid="image-gen-canvas"');
     expect(generatingHtml).toContain('data-testid="image-gen-percent"');
     expect(generatingHtml).toContain('%');
@@ -149,9 +150,9 @@ describe('Nano Banana Image Generation, Gemini 4 Vision/Apex & v1.0.4 UI', () =>
 
     const client = new RuntimeApiClient({ baseUrl: 'http://127.0.0.1:43111', token: 'tok' });
     const models: ModelMetadata[] = [
-      'gemini-4-ultra',
-      'gemini-4-apex',
-      'gemini-4-vision',
+      'gemini-4-kripton',
+      'claude-opus-5-5',
+      'claude-fable-5-2',
       'gemini-4-carbon',
       'gemini-4-neon',
       'gemini-4-argon',
@@ -160,18 +161,19 @@ describe('Nano Banana Image Generation, Gemini 4 Vision/Apex & v1.0.4 UI', () =>
       id,
       provider_id: 'gemini_studio',
       name: formatModelDisplayName(id),
-      input_modalities: id === 'gemini-4-vision' || id === 'gemini-4-hydrogen' ? ['text', 'image'] : ['text'],
+      brand: id.startsWith('claude-') ? 'claude' : 'gemini',
+      input_modalities: id === 'claude-fable-5-2' || id === 'gemini-4-hydrogen' ? ['text', 'image'] : ['text'],
       output_modalities: ['text'],
-      context_length: id === 'gemini-4-ultra' ? 1_000_000 : 131_072,
-      max_output_tokens: 16384,
+      context_length: id === 'gemini-4-kripton' ? 1_000_000 : 131_072,
+      max_output_tokens: 65536,
       supports_tools: true,
       supports_streaming: true,
       supports_structured_output: true,
       prompt_price_per_m: null,
       completion_price_per_m: null,
-      source_note: 'Built-in Gemini 4',
+      source_note: 'Built-in Studio Model',
       last_checked_at: '',
-      is_coding_candidate: id !== 'gemini-4-vision',
+      is_coding_candidate: id !== 'claude-fable-5-2',
       historical_only: false,
     }));
 
@@ -181,15 +183,15 @@ describe('Nano Banana Image Generation, Gemini 4 Vision/Apex & v1.0.4 UI', () =>
         providers: [],
         models,
         selectedProviderId: 'gemini_studio',
-        selectedModelId: 'gemini-4-ultra',
+        selectedModelId: 'gemini-4-kripton',
         modelPrefs: {},
         onSaveModelPref: async () => {},
         onSelectModel: () => {},
         onReload: async () => {},
       }),
     );
-    expect(modelsHtml).toContain('Gemini 4 Vision');
-    expect(modelsHtml).toContain('Gemini 4 Apex');
+    expect(modelsHtml).toContain('Claude Fable 5.2');
+    expect(modelsHtml).toContain('Claude Opus 5.5');
     expect(modelsHtml).toContain('Nano Banana Image Engine');
   });
 });

@@ -1,15 +1,22 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { CheckCircle2, Image as ImageIcon, RefreshCw, Search, Sliders } from 'lucide-react';
 import {
+  REASONING_EFFORT_LABELS,
   formatModelDisplayName,
+  getDefaultMaxOutputForModel,
+  getDefaultReasoningEffortForModel,
+  getSupportedReasoningEfforts,
   type ImageGenHealthInfo,
   type ModelMetadata,
   type ProviderConfig,
+  type ReasoningEffortLevel,
   type RuntimeApiClient,
 } from '../lib/runtime';
+import { ModelBrandLogo, inferModelBrand } from './ModelBrandLogo';
 import { StudioSelect } from './StudioSelect';
+import { useI18n } from '../lib/i18n';
 
-export type ReasoningEffort = 'low' | 'medium' | 'high' | 'adaptive';
+export type ReasoningEffort = ReasoningEffortLevel;
 
 export interface ModelPreference {
   temperature: number;
@@ -30,20 +37,28 @@ interface Props {
   onReload: () => Promise<void>;
 }
 
-const GEMINI_4_DESCRIPTIONS: Record<string, string> = {
-  'gemini-4-ultra': 'Flagship 1M-context reasoning & software engineering engine (43–55 tok/s, adjustable reasoning).',
-  'gemini-4-apex': 'Frontier Kimi K3.1 Pro multi-step architecture, long-horizon coding & synthesis engine.',
-  'gemini-4-vision': 'High-accuracy multimodal vision & UI screenshot inspector (Nemotron 3.5 Super VL 120B).',
-  'gemini-4-carbon': 'High-precision 550B systems & SWE-bench engine tuned for complex architectures (42–49 tok/s).',
-  'gemini-4-neon': 'High-throughput 428B MoE agentic & DeepSWE engine (79–97 tok/s, adjustable reasoning).',
-  'gemini-4-argon': 'Ultra-fast coding specialist for rapid diffs, repo edits, and tool harnesses (110–150 tok/s).',
-  'gemini-4-hydrogen': 'Fast 320B MoE coding & native Vision backup engine for screenshots and Vision Bridge (43–54 tok/s).',
+const STUDIO_MODEL_DESCRIPTIONS: Record<string, string> = {
+  'gemini-4-kripton': 'Flagship frontier model for complex architecture, deep reasoning, and full-repo engineering.',
+  'gemini-4-carbon': 'High-precision coding specialist built for multi-file refactors and hard debugging.',
+  'gemini-4-neon': 'Fast, balanced workhorse for rapid iteration, UI builds, and daily coding.',
+  'gemini-4-argon': 'Compact software-engineering specialist tuned for targeted patches and test suites.',
+  'gemini-4-hydrogen': 'Ultra-fast multimodal model with native vision for quick visual tasks and instant edits.',
+  'claude-opus-5-5': 'Flagship deep-reasoning and autonomous systems model for multi-agent engineering.',
+  'claude-fable-5-2': 'Precision multimodal model for screenshot analysis, UI verification, and creative craft.',
 };
 
 const getModelCapabilityBadges = (m: ModelMetadata): string[] => {
   const badges: string[] = [];
-  if (m.id === 'gemini-4-ultra' || m.id === 'gemini-4-apex') badges.push('Flagship');
-  if (m.input_modalities?.includes('image') || m.id === 'gemini-4-vision' || m.id === 'gemini-4-hydrogen') {
+  if (m.id === 'gemini-4-kripton' || m.id === 'gemini-4-ultra' || m.id === 'claude-opus-5-5' || m.id === 'gemini-4-apex') {
+    badges.push('Flagship');
+  }
+  if (
+    m.supports_vision === true ||
+    m.input_modalities?.includes('image') ||
+    m.id === 'claude-fable-5-2' ||
+    m.id === 'gemini-4-vision' ||
+    m.id === 'gemini-4-hydrogen'
+  ) {
     badges.push('Vision');
   }
   if (m.id === 'gemini-4-argon' || m.id === 'gemini-4-neon') badges.push('Fast');
@@ -62,6 +77,7 @@ export const ModelsStudioView: React.FC<Props> = ({
   onSelectModel,
   onReload,
 }) => {
+  const { t } = useI18n();
   const studioProvider = useMemo(
     () => providers.find((p) => p.id === 'gemini_studio') || null,
     [providers],
@@ -88,8 +104,8 @@ export const ModelsStudioView: React.FC<Props> = ({
 
   const [customizingModel, setCustomizingModel] = useState<ModelMetadata | null>(null);
   const [tempDraft, setTempDraft] = useState<number>(0.4);
-  const [maxTokDraft, setMaxTokDraft] = useState<number>(8192);
-  const [reasoningDraft, setReasoningDraft] = useState<ReasoningEffort>('low');
+  const [maxTokDraft, setMaxTokDraft] = useState<number>(65536);
+  const [reasoningDraft, setReasoningDraft] = useState<ReasoningEffort>('high');
   const [noteDraft, setNoteDraft] = useState<string>('');
 
   const verifyConnection = async () => {
@@ -102,7 +118,7 @@ export const ModelsStudioView: React.FC<Props> = ({
       );
       if (res.report.ok) {
         setStatusMsg(
-          `Connected: ${res.report.discovered_models} Gemini 4 models ready (${res.report.latency_ms}ms).`,
+          `Connected: ${res.report.discovered_models} Studio models ready (${res.report.latency_ms}ms).`,
         );
       } else {
         setStatusMsg('Connection check returned an error.');
@@ -117,10 +133,12 @@ export const ModelsStudioView: React.FC<Props> = ({
 
   const openCustomize = (m: ModelMetadata) => {
     const existing = modelPrefs[m.id];
+    const maxOut = getDefaultMaxOutputForModel(m.id, m);
+    const defaultEff = getDefaultReasoningEffortForModel(m.id, m);
     setCustomizingModel(m);
     setTempDraft(existing?.temperature ?? 0.4);
-    setMaxTokDraft(existing?.max_tokens ?? Math.min(16384, m.max_output_tokens || 8192));
-    setReasoningDraft(existing?.reasoning_effort ?? 'low');
+    setMaxTokDraft(existing?.max_tokens ?? maxOut);
+    setReasoningDraft(existing?.reasoning_effort ?? defaultEff);
     setNoteDraft(existing?.note || '');
   };
 
@@ -167,9 +185,9 @@ export const ModelsStudioView: React.FC<Props> = ({
           }}
         >
           <div>
-            <h2 style={{ margin: 0 }}>Gemini 4 Models</h2>
+            <h2 style={{ margin: 0 }}>{t('models.title')}</h2>
             <p style={{ margin: '4px 0 0', color: 'var(--text-muted)' }}>
-              Choose your Gemini 4 coding model and tune generation parameters.
+              {t('models.subtitle')}
             </p>
           </div>
           <button
@@ -191,7 +209,10 @@ export const ModelsStudioView: React.FC<Props> = ({
         {customizingModel && (
           <form className="model-customize-card" onSubmit={saveCustomModelPref}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <strong>Tune Model: {formatModelDisplayName(customizingModel.id, customizingModel)}</strong>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <ModelBrandLogo brand={customizingModel.brand} modelId={customizingModel.id} size={17} />
+                <strong>Tune Model: {formatModelDisplayName(customizingModel.id, customizingModel)}</strong>
+              </div>
               <span className="badge">{customizingModel.id}</span>
             </div>
             <div className="grid-2">
@@ -211,16 +232,23 @@ export const ModelsStudioView: React.FC<Props> = ({
 
               <label style={{ display: 'grid', gap: 4 }}>
                 <span className="num-tabular" style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                  Max Output Tokens
+                  Max Output Tokens (Default Max: {getDefaultMaxOutputForModel(customizingModel.id, customizingModel).toLocaleString()})
                 </span>
                 <input
                   type="number"
                   min={512}
-                  max={32768}
-                  step={256}
+                  max={getDefaultMaxOutputForModel(customizingModel.id, customizingModel)}
+                  step={512}
                   className="studio-input"
                   value={maxTokDraft}
-                  onChange={(e) => setMaxTokDraft(parseInt(e.target.value || '8192', 10))}
+                  onChange={(e) =>
+                    setMaxTokDraft(
+                      parseInt(
+                        e.target.value || String(getDefaultMaxOutputForModel(customizingModel.id, customizingModel)),
+                        10,
+                      ),
+                    )
+                  }
                 />
               </label>
             </div>
@@ -233,12 +261,15 @@ export const ModelsStudioView: React.FC<Props> = ({
                   testId="model-tune-reasoning-select"
                   value={reasoningDraft}
                   onChange={(val) => setReasoningDraft(val as ReasoningEffort)}
-                  options={[
-                    { value: 'low', label: 'Low (Fast, >40 tok/s)' },
-                    { value: 'medium', label: 'Medium (Balanced)' },
-                    { value: 'high', label: 'High (Deep Thinking)' },
-                    { value: 'adaptive', label: 'Adaptive (Auto-Scale Effort)' },
-                  ]}
+                  options={getSupportedReasoningEfforts(customizingModel.id, customizingModel).map((eff) => ({
+                    value: eff,
+                    label:
+                      eff === 'off'
+                        ? 'Off (Instant)'
+                        : eff === 'adaptive'
+                          ? 'Adaptive (Auto-Scale)'
+                          : REASONING_EFFORT_LABELS[eff],
+                  }))}
                 />
               </label>
 
@@ -266,7 +297,7 @@ export const ModelsStudioView: React.FC<Props> = ({
 
         <div className="panel-card" style={{ display: 'grid', gap: 12 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-            <h3 style={{ margin: 0 }}>Gemini 4 Catalog ({filteredModels.length})</h3>
+            <h3 style={{ margin: 0 }}>Models Catalog ({filteredModels.length})</h3>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <div style={{ position: 'relative' }}>
                 <Search
@@ -277,8 +308,8 @@ export const ModelsStudioView: React.FC<Props> = ({
                 <input
                   data-testid="model-search-input"
                   className="studio-input"
-                  style={{ paddingLeft: 30, width: 210 }}
-                  placeholder="Search Gemini 4 models..."
+                  style={{ paddingLeft: 30, width: 260 }}
+                  placeholder="Search Gemini & Claude models..."
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                 />
@@ -313,6 +344,13 @@ export const ModelsStudioView: React.FC<Props> = ({
               {filteredModels.map((m) => {
                 const isSel = m.id === selectedModelId && m.provider_id === selectedProviderId;
                 const pref = modelPrefs[m.id];
+                const brand = inferModelBrand(m.id, m.brand);
+                const maxOutTok = getDefaultMaxOutputForModel(m.id, m);
+                const maxOutLabel = maxOutTok >= 1024 ? `${Math.round(maxOutTok / 1024)}K Out` : `${maxOutTok} Out`;
+                const effRange = getSupportedReasoningEfforts(m.id, m)
+                  .filter((e) => e !== 'adaptive')
+                  .map((e) => REASONING_EFFORT_LABELS[e])
+                  .join(' / ');
                 const ctxLabel =
                   m.context_length && m.context_length >= 1_000_000
                     ? '1M Context'
@@ -323,10 +361,11 @@ export const ModelsStudioView: React.FC<Props> = ({
                 return (
                   <div key={`${m.provider_id}:${m.id}`} className={`model-row ${isSel ? 'active' : ''}`}>
                     <div style={{ minWidth: 0, flex: 1 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+                        <ModelBrandLogo brand={brand} modelId={m.id} size={16} />
                         <strong>{displayName}</strong>
-                        <span className="badge">Gemini 4</span>
-                        <span className="badge ok">Installed · Ready</span>
+                        <span className="badge">{brand === 'claude' ? 'Claude' : 'Gemini 4'}</span>
+                        <span className="badge ok">Ready</span>
                         {getModelCapabilityBadges(m).map((cap) => (
                           <span
                             key={cap}
@@ -335,6 +374,7 @@ export const ModelsStudioView: React.FC<Props> = ({
                             {cap}
                           </span>
                         ))}
+                        <span className="badge num-tabular">{maxOutLabel}</span>
                         {pref && (
                           <span className="badge">
                             T={pref.temperature.toFixed(1)} &middot; {pref.max_tokens} tok
@@ -342,9 +382,9 @@ export const ModelsStudioView: React.FC<Props> = ({
                           </span>
                         )}
                       </div>
-                      <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 3 }}>
-                        {GEMINI_4_DESCRIPTIONS[m.id] || displayName} &middot; {ctxLabel} &middot; Tools:{' '}
-                        {m.supports_tools ? 'Supported' : 'Standard'}
+                      <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 4 }}>
+                        {STUDIO_MODEL_DESCRIPTIONS[m.id] || displayName} &middot; {ctxLabel} &middot; Reasoning:{' '}
+                        {effRange}
                       </div>
                     </div>
 
@@ -375,9 +415,9 @@ export const ModelsStudioView: React.FC<Props> = ({
 
         <div className="panel-card" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
           <div>
-            <strong>Gemini 4 Studio Plan</strong>
+            <strong>Studio Models Plan</strong>
             <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>
-              Built-in Gemini 4 coding engine active across 7 models with automatic NIM failover. Zero external keys required.
+              Built-in Gemini 4 and Claude coding engine active across 7 models with automatic cloud failover. Zero external keys required.
             </div>
           </div>
           <span className={`badge ${studioProvider?.has_key ? 'ok' : ''}`}>
@@ -392,9 +432,9 @@ export const ModelsStudioView: React.FC<Props> = ({
         >
           <div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
-              <ImageIcon size={15} color="#60a5fa" />
+              <ImageIcon size={15} color="var(--text-muted)" />
               <strong>Nano Banana Image Engine</strong>
-              <span className="badge blue">gemini-web-image</span>
+              <span className="badge">gemini-web-image</span>
             </div>
             <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 3 }}>
               {imageHealth?.quota_note ||

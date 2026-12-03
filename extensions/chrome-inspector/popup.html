@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Gemini Bots Inspector</title>
+    <style>
+      body {
+        width: 310px;
+        margin: 0;
+        padding: 14px;
+        background: #0b0d12;
+        color: #f4f4f5;
+        font-family: Inter, system-ui, -apple-system, sans-serif;
+        font-size: 12.5px;
+      }
+      .hdr {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 10px;
+      }
+      .title {
+        font-weight: 600;
+        font-size: 13.5px;
+      }
+      .pill {
+        font-size: 11px;
+        padding: 2px 8px;
+        border-radius: 999px;
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        background: rgba(255, 255, 255, 0.06);
+      }
+      .box {
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        border-radius: 10px;
+        padding: 10px;
+        background: #12151e;
+        margin-bottom: 10px;
+        line-height: 1.45;
+      }
+      button {
+        width: 100%;
+        padding: 8px 12px;
+        border-radius: 9px;
+        border: 1px solid rgba(255, 255, 255, 0.2);
+        background: #ffffff;
+        color: #090a0f;
+        font-weight: 600;
+        font-size: 12px;
+        cursor: pointer;
+      }
+      button:disabled {
+        opacity: 0.5;
+        cursor: wait;
+      }
+      pre {
+        margin: 8px 0 0;
+        max-height: 140px;
+        overflow: auto;
+        font-size: 10.5px;
+        color: #a1a1aa;
+        white-space: pre-wrap;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="hdr">
+      <span class="title">Gemini Bots Inspector</span>
+      <span class="pill" id="statusPill">Checking...</span>
+    </div>
+    <div class="box" id="infoBox">
+      Connecting to Gemini Bots Desktop runtime...
+    </div>
+    <button id="inspectBtn">Inspect Active Tab</button>
+    <pre id="outPre"></pre>
+    <script src="popup.js"></script>
+  </body>
+</html>

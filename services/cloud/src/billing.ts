@@ -36,13 +36,13 @@ export const PLAN_CATALOG: Record<string, PlanSpec> = {
 };
 
 export const GEMINI_4_MODEL_IDS = [
-  'gemini-4-ultra',
+  'gemini-4-kripton',
   'gemini-4-carbon',
   'gemini-4-neon',
   'gemini-4-argon',
   'gemini-4-hydrogen',
-  'gemini-4-vision',
-  'gemini-4-apex',
+  'claude-opus-5-5',
+  'claude-fable-5-2',
 ] as const;
 
 export type QuotaPlanCode = 'basic' | 'pro' | 'max' | 'ultra';

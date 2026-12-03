@@ -8,7 +8,6 @@ import {
   ExternalLink,
   GripHorizontal,
   Mic,
-  Sparkles,
   X,
 } from 'lucide-react';
 import {
@@ -1022,7 +1021,7 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
               className="pet-bubble-title"
               title={showWorking ? `${pet?.bot_name || 'Gemini'} is working` : `${pet?.bot_name || 'Gemini'} replied`}
             >
-              {showWorking ? <Sparkles size={11} /> : <CheckCircle2 size={11} />}
+              {showWorking ? <Mic size={11} /> : <CheckCircle2 size={11} />}
               <span className="pet-bubble-title-text">
                 <span className="pet-bubble-title-name">{pet?.bot_name || 'Gemini'}</span>
                 <span className="pet-bubble-title-verb">{showWorking ? ' is working' : ' replied'}</span>

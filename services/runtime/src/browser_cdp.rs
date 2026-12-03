@@ -445,7 +445,7 @@ fn infer_browser_family_from_path(path: &Path) -> String {
     }
 }
 
-fn find_executable_for_family(family: &str) -> Option<String> {
+pub fn find_executable_for_family(family: &str) -> Option<String> {
     let local = std::env::var("LOCALAPPDATA").ok().map(PathBuf::from);
     let mut candidates: Vec<PathBuf> = Vec::new();
     match family {

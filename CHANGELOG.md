@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.0.5] - 2026-12-04
+### Studio v1.0.5 — Canonical Gemini & Claude Fleet, Live Bot Code Cursors, Voice Fix, Alt+X Screen Guide, Chrome Extension & Multi-Language Boot
+- **Canonical Gemini 4 & Claude Model Catalog (`services/cloud`, `services/runtime`, `ModelsStudioView.tsx`, `ModelBrandLogo.tsx`)**: Renamed fleet to **Gemini 4 Kripton**, **Claude Opus 5.5**, **Claude Fable 5.2**, **Gemini 4 Carbon**, **Gemini 4 Neon**, **Gemini 4 Argon**, and **Gemini 4 Hydrogen** with inline Gemini & Claude brand SVG logos, full per-model reasoning efforts (`off`, `low`, `medium`, `high`, `xhigh`, `max`, `adaptive`), default max output limits (`65,536` / `32,768`), and zero raw upstream provider leaks.
+- **Redesigned `Code / Files` Workbench & Always-On Live Bot Cursors (`WorkspaceCodePanel.tsx`, `engine.rs`, `studio.css`)**: Single-row header, collapsible `Explorer`, file bar with active bot badges, and real-time animated multi-bot SVG mouse cursors following reads and line-by-line patches.
+- **Monochrome Image Generation & AppData Scratch Storage (`ImageGenerationCard.tsx`, `image_gen.rs`, `server.rs`)**: Replaced blue accents with monochrome black/white dot-matrix animations, removed redundant sparkle icons, and stored generated images cleanly in local AppData scratch (`scratch/images`) instead of polluting project folders.
+- **Chat Send Rainbow Border (`studio.css`)**: Added a dedicated animated rainbow border ring strictly on the primary circular `.send-circle-btn`.
+- **Voice STT Reliability Fix (`voiceRecorder.ts`, `voice.rs`, `cloud/src/app.ts`)**: Resumed suspended `AudioContext`, prevented feedback/AEC ducking via zero-gain sink, added `MediaRecorder` + `decodeAudioData` fallback and gain normalization, and removed hardcoded English hints.
+- **Global `Alt+X` Screen Annotate & Step-by-Step Guide HUD (`src-tauri/src/lib.rs`, `ScreenAnnotateOverlay.tsx`, `ScreenGuideOverlay.tsx`, `show_screen_guide`)**: Global hotkey captures screen, supports freehand drawing/shapes, and launches transparent spotlight + draggable Next/Prev HUD guides over external desktop apps.
+- **Zero-Flash Multi-Language i18n (`i18n.tsx`, `main.tsx`, `SettingsView.tsx`)**: Added English (default), Uzbek, and Russian with synchronous pre-render locale boot (`localStorage`) and restart confirmation dialog.
+- **Built-In Chrome Inspector Extension (`extensions/chrome-inspector/*`, `chrome_ext.rs`, `SettingsView.tsx`)**: Added Manifest V3 DOM/HTML/CSS inspection bridge (`chrome_extension_inspect` tool + one-click profile installer card).
+- **Project List Deletion (`ProjectFolderModal.tsx`, `server.rs`)**: Added safe non-destructive project removal from the recent projects list (`DELETE /api/workspaces/:id`).
+
 ## [1.0.4] - 2026-12-03
 ### Nano Banana Image Generation, Gemini 4 Vision & Apex, Full DevOps Connectors & UI Polish
 - **Nano Banana Image Generation (`services/cloud/src/imageGen.ts`, `services/runtime/src/image_gen.rs`, `ImageGenerationCard.tsx`)**: Integrated `gemini-web-image` across Cloud Proxy (daily quota 3/20/60/200/Admin Unlimited), Runtime (`/image`, `generate_image` tool, SSE progress events, PNG/JPEG/WebP sniffing, DPAPI optional direct key), and Desktop (`ImageGenerationCard` with HiDPI obsidian cobalt dot-matrix wave animation, eased `%` pill, gallery Lightbox, Download, Copy, Save to Project/Downloads, and Regenerate).

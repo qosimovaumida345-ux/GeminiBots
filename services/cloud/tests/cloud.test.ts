@@ -517,10 +517,57 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       });
       expect(hydroHighResp.statusCode).toBe(200);
       expect(upstreamCalls[3].body.reasoning_effort).toBe('high');
+      expect(upstreamCalls[3].body.max_tokens).toBe(32_768);
       expect(upstreamCalls[3].body.chat_template_kwargs).toEqual({
         enable_thinking: true,
         clear_thinking: false,
       });
+
+      const claudeMaxResp = await app.inject({
+        method: 'POST',
+        url: '/v1/ai/chat/completions',
+        headers: { authorization: `Bearer ${adminJson.access_token}` },
+        payload: {
+          model: 'claude-opus-5-5',
+          reasoning_effort: 'max',
+          messages: [{ role: 'user', content: 'Architect solution' }],
+          stream: false,
+        },
+      });
+      expect(claudeMaxResp.statusCode).toBe(200);
+      expect(upstreamCalls[4].body.model).toBe('moonshotai/kimi-k3.1-pro');
+      expect(upstreamCalls[4].body.reasoning_effort).toBe('high');
+      expect(upstreamCalls[4].body.max_tokens).toBe(65_536);
+
+      const claudeOffResp = await app.inject({
+        method: 'POST',
+        url: '/v1/ai/chat/completions',
+        headers: { authorization: `Bearer ${adminJson.access_token}` },
+        payload: {
+          model: 'claude-fable-5-2',
+          reasoning_effort: 'off',
+          messages: [{ role: 'user', content: 'Instant reply' }],
+          stream: false,
+        },
+      });
+      expect(claudeOffResp.statusCode).toBe(200);
+      expect(upstreamCalls[5].body.model).toBe('nvidia/nemotron-3.5-super-vl-120b-a12b');
+      expect(upstreamCalls[5].body.reasoning_effort).toBeUndefined();
+      expect(upstreamCalls[5].body.max_tokens).toBe(32_768);
+      expect(upstreamCalls[5].body.chat_template_kwargs).toEqual({
+        enable_thinking: false,
+        clear_thinking: true,
+      });
+
+      const modelsCatalogResp = await app.inject({
+        method: 'GET',
+        url: '/v1/ai/models',
+      });
+      expect(modelsCatalogResp.statusCode).toBe(200);
+      const catalogData = modelsCatalogResp.json().data;
+      expect(catalogData.some((m: any) => m.id === 'gemini-4-kripton' && m.name === 'Gemini 4 Kripton' && m.brand === 'gemini' && m.max_output_tokens === 65536)).toBe(true);
+      expect(catalogData.some((m: any) => m.id === 'claude-opus-5-5' && m.brand === 'claude' && m.supported_reasoning_efforts.includes('max'))).toBe(true);
+      expect(catalogData.some((m: any) => m.id === 'claude-fable-5-2' && m.brand === 'claude' && m.supports_vision === true)).toBe(true);
 
       // Exhaust Basic 5M/day cap -> 429 quota_exceeded across chat, TTS, and STT
       await recordDailyTokens(db, userJson.user.id, 5_000_000);
@@ -666,13 +713,17 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
     let openrouterSttFailOnce = true;
 
     // Verify 1:1 parity with services/runtime/src/providers.rs GEMINI_4_ROUTES
+    expect(resolveNimUpstreamModel('gemini-4-kripton')).toBe('stepfun-ai/step-5-preview');
     expect(resolveNimUpstreamModel('gemini-4-ultra')).toBe('stepfun-ai/step-5-preview');
     expect(resolveNimUpstreamModel('gemini-4-carbon')).toBe('nvidia/nemotron-3-ultra-550b-a55b');
     expect(resolveNimUpstreamModel('gemini-4-neon')).toBe('minimaxai/minimax-m3.1-flash');
     expect(resolveNimUpstreamModel('gemini-4-argon')).toBe('poolside/laguna-xs-2.1');
     expect(resolveNimUpstreamModel('gemini-4-hydrogen')).toBe('z-ai/glm-5.3-flash');
+    expect(resolveNimUpstreamModel('claude-opus-5-5')).toBe('moonshotai/kimi-k3.1-pro');
+    expect(resolveNimUpstreamModel('claude-fable-5-2')).toBe('nvidia/nemotron-3.5-super-vl-120b-a12b');
     expect(resolveNimUpstreamModel('gemini-4-vision')).toBe('nvidia/nemotron-3.5-super-vl-120b-a12b');
     expect(resolveNimUpstreamModel('gemini-4-apex')).toBe('moonshotai/kimi-k3.1-pro');
+    expect(resolveNimUpstreamModel('anthropic/claude-opus-5-5')).toBe('moonshotai/kimi-k3.1-pro');
     expect(resolveNimUpstreamModel('google/gemini-4-hydrogen')).toBe('z-ai/glm-5.3-flash');
     expect(resolveNimUpstreamModel('google/gemini-4-vision')).toBe('nvidia/nemotron-3.5-super-vl-120b-a12b');
     expect(resolveNimUpstreamModel('custom/model-id')).toBe('custom/model-id');

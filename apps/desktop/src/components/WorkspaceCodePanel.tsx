@@ -8,6 +8,7 @@ import {
   ChevronDown,
   ChevronRight,
   Code2,
+  Copy,
   Crosshair,
   Edit3,
   FileCode2,
@@ -16,16 +17,18 @@ import {
   FolderOpen,
   GitCompareArrows,
   Globe,
+  PanelLeft,
   Play,
   RefreshCw,
   Save,
-  Sparkles,
   Square,
   Terminal,
+  WrapText,
   Wrench,
   X,
 } from 'lucide-react';
 import type {
+  AgentCodeCursor,
   FolderTreeNode,
   InlineAiPatchResult,
   PreviewStatus,
@@ -41,6 +44,7 @@ import {
 } from '../lib/safetyGuard';
 import { VisualDiffPanel } from './VisualDiffPanel';
 import { WorkbenchToolsDrawer, type WorkbenchTabId } from './WorkbenchToolsDrawer';
+import { useI18n } from '../lib/i18n';
 
 export interface ChangedFileEntry {
   unifiedDiff?: string;
@@ -56,6 +60,7 @@ interface Props {
   activeFilePath: string | null;
   changedFiles: Record<string, ChangedFileEntry>;
   highlightRange: { start: number; end: number } | null;
+  agentCursors?: AgentCodeCursor[];
   selectedModelId?: string;
   selectedProviderId?: string;
   conversationId?: string | null;
@@ -195,6 +200,7 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
   activeFilePath,
   changedFiles,
   highlightRange,
+  agentCursors = [],
   selectedModelId,
   selectedProviderId,
   conversationId = null,
@@ -216,6 +222,7 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
   onPreviewUrlChange,
   onConflictsResolved,
 }) => {
+  const { t } = useI18n();
   const [viewMode, setViewMode] = useState<'code' | 'diff' | 'preview' | 'tools'>(
     requestedTab || 'code',
   );
@@ -235,6 +242,9 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
   const [selEnd, setSelEnd] = useState<number | null>(null);
   const [showNewFile, setShowNewFile] = useState(false);
   const [newFilePath, setNewFilePath] = useState('');
+  const [treeOpen, setTreeOpen] = useState(true);
+  const [wordWrap, setWordWrap] = useState(false);
+  const [copiedFile, setCopiedFile] = useState(false);
 
   // Ctrl+K Inline AI Diff & F11 Floating Diff Bar state
   const [inlineBarOpen, setInlineBarOpen] = useState(false);
@@ -784,6 +794,116 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
     }
   };
 
+  const handleCopyFile = async () => {
+    const textToCopy = editing ? draft : content;
+    if (!textToCopy) return;
+    try {
+      await navigator.clipboard?.writeText(textToCopy);
+      setCopiedFile(true);
+      window.setTimeout(() => setCopiedFile(false), 1600);
+    } catch {}
+  };
+
+  const activeBotCursors = useMemo(
+    () =>
+      (agentCursors || []).filter(
+        (c) => c && c.action !== 'idle' && Boolean(c.path),
+      ),
+    [agentCursors],
+  );
+
+  const cursorsOnActiveFile = useMemo(() => {
+    if (!activeFilePath) return [];
+    const normActive = activeFilePath.replace(/\\/g, '/').toLowerCase();
+    return activeBotCursors.filter(
+      (c) => c.path.replace(/\\/g, '/').toLowerCase() === normActive,
+    );
+  }, [activeBotCursors, activeFilePath]);
+
+  const [cursorAnimLineByBot, setCursorAnimLineByBot] = useState<Record<string, number>>({});
+  const [cursorCoordsByBot, setCursorCoordsByBot] = useState<
+    Record<string, { top: number; left: number; line: number }>
+  >({});
+
+  useEffect(() => {
+    if (cursorsOnActiveFile.length === 0) {
+      setCursorAnimLineByBot({});
+      setCursorCoordsByBot({});
+      return;
+    }
+    setCursorAnimLineByBot((prev) => {
+      const next: Record<string, number> = {};
+      for (const cur of cursorsOnActiveFile) {
+        const s = Math.max(1, cur.startLine || 1);
+        const e = Math.max(s, cur.endLine || s);
+        const existing = prev[cur.botId];
+        if (existing !== undefined && existing >= s && existing <= e) {
+          next[cur.botId] = existing;
+        } else {
+          next[cur.botId] = s;
+        }
+      }
+      return next;
+    });
+
+    const timer = window.setInterval(() => {
+      setCursorAnimLineByBot((prev) => {
+        const next = { ...prev };
+        let changed = false;
+        for (const cur of cursorsOnActiveFile) {
+          const s = Math.max(1, cur.startLine || 1);
+          const e = Math.max(s, cur.endLine || s);
+          const target = cur.activeLine && cur.activeLine >= s && cur.activeLine <= e ? cur.activeLine : e;
+          const current = prev[cur.botId] ?? s;
+          if (current < target) {
+            next[cur.botId] = Math.min(target, current + Math.max(1, Math.ceil((target - s) / 14)));
+            changed = true;
+          } else if (current > target) {
+            next[cur.botId] = Math.max(target, current - 1);
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }, 115);
+
+    return () => window.clearInterval(timer);
+  }, [cursorsOnActiveFile]);
+
+  useEffect(() => {
+    const container = codeViewerRef.current;
+    if (!container || cursorsOnActiveFile.length === 0) {
+      setCursorCoordsByBot({});
+      return;
+    }
+    const nextCoords: Record<string, { top: number; left: number; line: number }> = {};
+    for (const cur of cursorsOnActiveFile) {
+      const targetLine = Math.max(
+        1,
+        cursorAnimLineByBot[cur.botId] ?? cur.activeLine ?? cur.startLine ?? 1,
+      );
+      const rowEl = container.querySelector(
+        `[data-line-number="${targetLine}"]`,
+      ) as HTMLElement | null;
+      if (rowEl) {
+        const textEl = rowEl.querySelector('.code-line-text') as HTMLElement | null;
+        const rowTop = rowEl.offsetTop;
+        const rowHeight = rowEl.offsetHeight || 19;
+        const maxLeft = Math.max(68, (container.clientWidth || 320) - 140);
+        const textRight = textEl
+          ? textEl.offsetLeft + Math.min(textEl.offsetWidth, 260)
+          : 92;
+        const left = Math.min(maxLeft, Math.max(58, textRight + 8));
+        nextCoords[cur.botId] = {
+          top: rowTop + Math.max(2, rowHeight * 0.25),
+          left,
+          line: targetLine,
+        };
+      }
+    }
+    setCursorCoordsByBot(nextCoords);
+  }, [cursorsOnActiveFile, cursorAnimLineByBot, content, activeFilePath, wordWrap]);
+
   const sendRangeToAi = () => {
     if (!activeFilePath) return;
     const s = selStart ?? 1;
@@ -853,22 +973,20 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
       }}
     >
       <div className="code-panel-header">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-          <FileCode2 size={15} color="var(--accent-blue)" />
-          <strong style={{ fontSize: 13, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-            {viewMode === 'preview'
-              ? 'Live App Preview'
-              : viewMode === 'tools'
-                ? 'Workbench Tools'
-                : viewMode === 'diff'
-                  ? 'Visual Diffs & Undo'
-                  : activeFilePath || 'Code / Files'}
-          </strong>
-          {viewMode === 'code' && lang && <span className="badge">{lang}</span>}
-        </div>
-
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-          <div className="tab-bar" role="tablist" aria-label="Workspace panel tabs">
+        <div className="code-panel-header-left">
+          {workspaceRoot && (viewMode === 'code' || viewMode === 'diff') && (
+            <button
+              type="button"
+              className={`icon-btn code-explorer-toggle-btn ${treeOpen ? 'active' : ''}`}
+              data-testid="code-explorer-toggle-btn"
+              title={treeOpen ? 'Hide file explorer' : 'Show file explorer'}
+              aria-label={treeOpen ? 'Hide file explorer' : 'Show file explorer'}
+              onClick={() => setTreeOpen((prev) => !prev)}
+            >
+              <PanelLeft size={14} />
+            </button>
+          )}
+          <div className="tab-bar code-panel-tabs" role="tablist" aria-label="Workspace panel tabs">
             {workspaceRoot && (
               <button
                 type="button"
@@ -878,7 +996,7 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
                 data-testid="code-tab-code"
                 onClick={() => setViewMode('code')}
               >
-                Code
+                {t('code.tabCode')}
               </button>
             )}
             <button
@@ -890,7 +1008,7 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
               onClick={() => setViewMode('diff')}
             >
               <GitCompareArrows size={11} style={{ verticalAlign: 'middle', marginRight: 3 }} />
-              Diff
+              {t('code.tabDiff')}
               {changedPaths.length > 0 && (
                 <span className="badge ok num-tabular" style={{ marginLeft: 4, padding: '0 5px', fontSize: 10 }}>
                   {changedPaths.length}
@@ -907,7 +1025,7 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
                 onClick={() => setViewMode('preview')}
               >
                 <Globe size={11} style={{ verticalAlign: 'middle', marginRight: 3 }} />
-                Preview
+                {t('code.tabPreview')}
               </button>
             )}
             <button
@@ -919,16 +1037,18 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
               onClick={() => setViewMode('tools')}
             >
               <Wrench size={11} style={{ verticalAlign: 'middle', marginRight: 3 }} />
-              Tools
+              {t('code.tabTools')}
             </button>
           </div>
+        </div>
 
+        <div className="code-panel-header-actions">
           {workspaceRoot && (
             <button
               type="button"
               data-testid="code-rules-shortcut-btn"
               className={`pill-btn ${viewMode === 'tools' && toolsTab === 'rules_docs' ? 'primary' : ''}`}
-              style={{ minHeight: 26, padding: '0 9px', fontSize: 11.5 }}
+              style={{ minHeight: 26, padding: '0 8px', fontSize: 11.5 }}
               title={
                 rulesInfo?.exists
                   ? `Active workspace rules: ${rulesInfo.path} (${rulesInfo.bytes} bytes)`
@@ -942,93 +1062,36 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
               <BookOpen size={12} />
               <span>rules.md</span>
               {rulesInfo?.exists && (
-                <span className="badge ok num-tabular" style={{ padding: '0 5px', fontSize: 10 }}>
+                <span className="badge ok num-tabular" style={{ padding: '0 4px', fontSize: 10 }}>
                   {rulesInfo.bytes}B
                 </span>
               )}
             </button>
           )}
 
-          {workspaceRoot && (viewMode === 'code' || viewMode === 'diff') && (
-            <>
-              {activeFilePath && viewMode === 'code' && (
-                <button
-                  type="button"
-                  data-testid="inline-edit-ctrlk-btn"
-                  className={`pill-btn ${inlineBarOpen ? 'primary' : ''}`}
-                  style={{ minHeight: 26, padding: '0 9px', fontSize: 11.5 }}
-                  onClick={openInlineEditBar}
-                  title="Inline AI Edit (Ctrl+K)"
-                >
-                  <Sparkles size={12} /> Inline Edit (Ctrl+K)
-                </button>
-              )}
-
-              {activeFilePath && !editing && viewMode === 'code' && (
-                <button
-                  type="button"
-                  data-testid="code-edit-toggle-btn"
-                  className="pill-btn"
-                  style={{ minHeight: 26, padding: '0 9px', fontSize: 11.5 }}
-                  onClick={() => {
-                    setViewMode('code');
-                    setEditing(true);
-                  }}
-                >
-                  <Edit3 size={12} /> Edit
-                </button>
-              )}
-
-              {editing && viewMode === 'code' && (
-                <button
-                  type="button"
-                  data-testid="code-save-btn"
-                  className="pill-btn primary"
-                  style={{ minHeight: 26, padding: '0 9px', fontSize: 11.5 }}
-                  disabled={saving}
-                  onClick={() => void handleSave()}
-                >
-                  <Save size={12} /> Save
-                </button>
-              )}
-
-              <button
-                type="button"
-                className="pill-btn"
-                style={{ minHeight: 26, padding: '0 8px', fontSize: 11.5 }}
-                title="Create new file"
-                onClick={() => setShowNewFile(!showNewFile)}
-              >
-                <FilePlus2 size={12} />
-              </button>
-
-              <button
-                type="button"
-                className="pill-btn"
-                style={{ minHeight: 26, padding: '0 8px', fontSize: 11.5 }}
-                title="Refresh file tree"
-                onClick={() => void onRefreshTree()}
-              >
-                <RefreshCw size={12} />
-              </button>
-            </>
-          )}
-
           {workspaceRoot && (
             <button
               type="button"
-              className={`pill-btn ${terminalOpen ? 'primary' : ''}`}
-              style={{ minHeight: 26, padding: '0 8px', fontSize: 11.5 }}
+              className={`icon-btn ${terminalOpen ? 'active' : ''}`}
+              style={{ width: 26, height: 26 }}
               data-testid="code-terminal-toggle-btn"
               title="Toggle Quick Terminal / Tests"
+              aria-label="Toggle Quick Terminal"
               onClick={() => setTerminalOpen(!terminalOpen)}
             >
-              <Terminal size={12} />
+              <Terminal size={13} />
             </button>
           )}
 
-          <button type="button" className="pill-btn" style={{ minHeight: 26, padding: '0 8px' }} aria-label="Close code panel" onClick={onClose}>
-            <X size={13} />
+          <button
+            type="button"
+            className="icon-btn"
+            style={{ width: 26, height: 26 }}
+            aria-label="Close code panel"
+            title="Close Code Panel"
+            onClick={onClose}
+          >
+            <X size={14} />
           </button>
         </div>
       </div>
@@ -1228,7 +1291,7 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
                 data-testid="preview-feedback-submit"
                 disabled={!previewFeedbackText.trim()}
               >
-                <Sparkles size={12} /> Ask Bot
+                <Code2 size={12} /> Ask Bot
               </button>
             </form>
           )}
@@ -1279,15 +1342,140 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
         </div>
       ) : (
         <div className="code-panel-body">
-          <div className="code-mini-tree">
-            {tree ? (
-              <MiniTreeNode node={tree} depth={0} activePath={activeFilePath} onSelect={onSelectFile} />
-            ) : (
-              <div style={{ padding: 10, fontSize: 12, color: 'var(--text-muted)' }}>Loading files...</div>
-            )}
-          </div>
+          {treeOpen && (
+            <div className="code-mini-tree">
+              <div className="code-tree-header">
+                <span>{t('code.explorer')}</span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    style={{ width: 22, height: 22 }}
+                    title={t('code.newFile')}
+                    aria-label={t('code.newFile')}
+                    onClick={() => setShowNewFile((prev) => !prev)}
+                  >
+                    <FilePlus2 size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    style={{ width: 22, height: 22 }}
+                    title={t('code.refresh')}
+                    aria-label={t('code.refresh')}
+                    onClick={() => void onRefreshTree()}
+                  >
+                    <RefreshCw size={12} />
+                  </button>
+                </div>
+              </div>
+              {tree ? (
+                <MiniTreeNode
+                  node={tree}
+                  depth={0}
+                  activePath={activeFilePath}
+                  agentCursors={activeBotCursors}
+                  onSelect={onSelectFile}
+                />
+              ) : (
+                <div style={{ padding: 10, fontSize: 12, color: 'var(--text-muted)' }}>Loading files...</div>
+              )}
+            </div>
+          )}
 
           <div className="code-viewport">
+            <div className="code-file-bar" data-testid="code-file-bar">
+              <div className="code-file-bar-meta">
+                <FileCode2 size={13} color="var(--text-muted)" style={{ flexShrink: 0 }} />
+                <span className="code-file-breadcrumb" title={activeFilePath || t('code.selectFile')}>
+                  {activeFilePath || t('code.selectFile')}
+                </span>
+                {lang && <span className="badge">{lang}</span>}
+                {activeFilePath && (
+                  <span className="badge num-tabular">{effectiveLineCount}L</span>
+                )}
+                {activeBotCursors.map((cur) => (
+                  <button
+                    key={cur.botId}
+                    type="button"
+                    className="code-bot-presence-chip"
+                    data-testid={`code-bot-presence-${cur.botId}`}
+                    style={{ borderColor: `${cur.color}66`, color: cur.color }}
+                    title={`${cur.botName} ${cur.action} ${cur.path} (L${cur.activeLine})`}
+                    onClick={() => {
+                      onSelectFile(cur.path);
+                      setViewMode('code');
+                    }}
+                  >
+                    <span className="code-bot-presence-dot" style={{ background: cur.color }} />
+                    <span>{cur.botName}</span>
+                    <span className="num-tabular" style={{ opacity: 0.8 }}>
+                      L{cursorAnimLineByBot[cur.botId] ?? cur.activeLine}
+                    </span>
+                  </button>
+                ))}
+              </div>
+
+              {activeFilePath && (
+                <div className="code-file-bar-actions">
+                  <button
+                    type="button"
+                    data-testid="inline-edit-ctrlk-btn"
+                    className={`pill-btn ${inlineBarOpen ? 'primary' : ''}`}
+                    style={{ minHeight: 24, padding: '0 8px', fontSize: 11 }}
+                    onClick={openInlineEditBar}
+                    title="Inline AI Edit (Ctrl+K)"
+                  >
+                    <Edit3 size={11} /> Ctrl+K
+                  </button>
+                  {!editing ? (
+                    <button
+                      type="button"
+                      data-testid="code-edit-toggle-btn"
+                      className="pill-btn"
+                      style={{ minHeight: 24, padding: '0 8px', fontSize: 11 }}
+                      onClick={() => {
+                        setViewMode('code');
+                        setEditing(true);
+                      }}
+                    >
+                      <Edit3 size={11} /> Edit
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      data-testid="code-save-btn"
+                      className="pill-btn primary"
+                      style={{ minHeight: 24, padding: '0 8px', fontSize: 11 }}
+                      disabled={saving}
+                      onClick={() => void handleSave()}
+                    >
+                      <Save size={11} /> Save
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    style={{ width: 24, height: 24 }}
+                    title={copiedFile ? 'Copied' : 'Copy file contents'}
+                    aria-label="Copy file contents"
+                    onClick={() => void handleCopyFile()}
+                  >
+                    {copiedFile ? <Check size={12} color="var(--ok)" /> : <Copy size={12} />}
+                  </button>
+                  <button
+                    type="button"
+                    className={`icon-btn ${wordWrap ? 'active' : ''}`}
+                    style={{ width: 24, height: 24 }}
+                    title={wordWrap ? 'Disable word wrap' : 'Enable word wrap'}
+                    aria-label="Toggle word wrap"
+                    onClick={() => setWordWrap((prev) => !prev)}
+                  >
+                    <WrapText size={12} />
+                  </button>
+                </div>
+              )}
+            </div>
             {errMsg && <div style={{ padding: '8px 12px', color: 'var(--danger)', fontSize: 12 }}>{errMsg}</div>}
             {statusMsg && <div style={{ padding: '6px 12px', color: 'var(--ok)', fontSize: 12 }}>{statusMsg}</div>}
 
@@ -1367,7 +1555,7 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
                         data-testid="inline-ai-submit-btn"
                         disabled={inlineBusy || !inlineInstruction.trim()}
                       >
-                        <Sparkles size={12} /> {inlineBusy ? 'Generating...' : 'Generate'}
+                        <Edit3 size={12} /> {inlineBusy ? 'Generating...' : 'Generate'}
                       </button>
                       <button
                         type="button"
@@ -1505,7 +1693,7 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
                           style={{ minHeight: 26, fontSize: 11.5 }}
                           onClick={openInlineEditBar}
                         >
-                          <Sparkles size={12} /> Ctrl+K
+                          <Edit3 size={12} /> Ctrl+K
                         </button>
                         <button
                           type="button"
@@ -1591,7 +1779,7 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
                         style={{ minHeight: 24, padding: '0 9px', fontSize: 11.5 }}
                         onClick={openInlineEditBar}
                       >
-                        <Sparkles size={12} /> Inline Edit (Ctrl+K)
+                        <Edit3 size={12} /> Inline Edit (Ctrl+K)
                       </button>
                       <button
                         type="button"
@@ -1599,19 +1787,24 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
                         style={{ minHeight: 24, padding: '0 10px', fontSize: 11.5 }}
                         onClick={sendRangeToAi}
                       >
-                        <Sparkles size={12} /> Send to AI
+                        <Code2 size={12} /> Send to AI
                       </button>
                     </div>
                   </div>
                 )}
                 <div
                   ref={codeViewerRef}
-                  className={`code-viewer-lines ${isSensitiveFile ? 'privacy-sensitive' : ''}`}
+                  className={`code-viewer-lines ${wordWrap ? 'wrap-lines' : ''} ${isSensitiveFile ? 'privacy-sensitive' : ''}`}
                   data-testid="code-viewer-lines"
+                  style={{ position: 'relative' }}
                 >
                   {lines.map((lnText, idx) => {
                     const lineNo = idx + 1;
                     const isSel = selStart !== null && selEnd !== null && lineNo >= selStart && lineNo <= selEnd;
+                    const activeBotOnLine = cursorsOnActiveFile.find((cur) => {
+                      const animLn = cursorAnimLineByBot[cur.botId] ?? cur.activeLine;
+                      return animLn === lineNo;
+                    });
                     const isAi =
                       (highlightRange !== null &&
                         lineNo >= highlightRange.start &&
@@ -1619,12 +1812,21 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
                       (autoRunDiffVisible &&
                         activeFloatingHunk !== null &&
                         lineNo >= activeFloatingHunk.startLine &&
-                        lineNo <= activeFloatingHunk.endLine);
+                        lineNo <= activeFloatingHunk.endLine) ||
+                      Boolean(activeBotOnLine);
                     return (
                       <div
                         key={lineNo}
                         data-line-number={lineNo}
-                        className={`code-line-row ${isSel ? 'selected' : ''} ${isAi ? 'ai-highlight' : ''}`}
+                        className={`code-line-row ${isSel ? 'selected' : ''} ${isAi ? 'ai-highlight' : ''} ${activeBotOnLine ? 'agent-cursor-line' : ''}`}
+                        style={
+                          activeBotOnLine
+                            ? {
+                                boxShadow: `inset 3px 0 0 ${activeBotOnLine.color}`,
+                                background: `${activeBotOnLine.color}1a`,
+                              }
+                            : undefined
+                        }
                         onClick={(ev) => handleLineClick(lineNo, ev.shiftKey)}
                       >
                         <span className="code-line-num">{lineNo}</span>
@@ -1635,6 +1837,60 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
                       </div>
                     );
                   })}
+
+                  {cursorsOnActiveFile.length > 0 && (
+                    <div className="code-agent-cursor-layer" data-testid="code-agent-cursor-layer" aria-hidden="true">
+                      {cursorsOnActiveFile.map((cur) => {
+                        const animLine = cursorAnimLineByBot[cur.botId] ?? cur.activeLine ?? cur.startLine ?? 1;
+                        const coords = cursorCoordsByBot[cur.botId] || {
+                          top: Math.max(8, (animLine - 1) * 19 + 4),
+                          left: 112,
+                          line: animLine,
+                        };
+                        const actionWord =
+                          cur.action === 'reading'
+                            ? 'Reading'
+                            : cur.action === 'writing'
+                              ? 'Writing'
+                              : 'Editing';
+                        return (
+                          <div
+                            key={cur.botId}
+                            className="code-agent-cursor-pointer"
+                            data-testid={`code-agent-cursor-${cur.botId}`}
+                            style={{
+                              transform: `translate3d(${coords.left}px, ${coords.top}px, 0)`,
+                            }}
+                          >
+                            <svg
+                              width="18"
+                              height="18"
+                              viewBox="0 0 24 24"
+                              fill="none"
+                              style={{ filter: 'drop-shadow(0 2px 5px rgba(0,0,0,0.65))' }}
+                            >
+                              <path
+                                d="M4 2.5L20 11.2L12.6 13.6L9.4 20.8L4 2.5Z"
+                                fill={cur.color}
+                                stroke="#0b0c10"
+                                strokeWidth="1.6"
+                                strokeLinejoin="round"
+                              />
+                            </svg>
+                            <span
+                              className="code-agent-cursor-tag"
+                              style={{
+                                background: cur.color,
+                                color: '#090a0f',
+                              }}
+                            >
+                              {cur.botName} &middot; {actionWord} L{coords.line}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               </>
             )}
@@ -1718,11 +1974,18 @@ const MiniTreeNode: React.FC<{
   node: FolderTreeNode;
   depth: number;
   activePath: string | null;
+  agentCursors: AgentCodeCursor[];
   onSelect: (rel: string) => void;
-}> = ({ node, depth, activePath, onSelect }) => {
+}> = ({ node, depth, activePath, agentCursors, onSelect }) => {
   const [open, setOpen] = useState(depth < 2);
   const isDir = node.kind === 'dir';
-  const active = !isDir && activePath === node.relative_path;
+  const relPath = node.relative_path ?? (node as any).path ?? '';
+  const active = !isDir && Boolean(relPath) && activePath === relPath;
+  const nodeNorm = relPath.replace(/\\/g, '/').toLowerCase();
+  const activeCursor =
+    !isDir && nodeNorm
+      ? agentCursors.find((c) => (c.path || '').replace(/\\/g, '/').toLowerCase() === nodeNorm)
+      : undefined;
 
   return (
     <div>
@@ -1730,7 +1993,7 @@ const MiniTreeNode: React.FC<{
         type="button"
         className={`mini-tree-item ${active ? 'active' : ''}`}
         style={{ paddingLeft: depth * 10 + 8 }}
-        onClick={() => (isDir ? setOpen(!open) : onSelect(node.relative_path))}
+        onClick={() => (isDir ? setOpen(!open) : onSelect(relPath))}
       >
         {isDir ? (
           open ? <ChevronDown size={12} /> : <ChevronRight size={12} />
@@ -1742,12 +2005,28 @@ const MiniTreeNode: React.FC<{
         ) : (
           <FileCode2 size={13} color={active ? 'var(--accent-blue)' : 'var(--text-muted)'} />
         )}
-        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{node.name}</span>
+        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }}>
+          {node.name}
+        </span>
+        {activeCursor && (
+          <span
+            className="code-tree-bot-dot"
+            style={{ background: activeCursor.color }}
+            title={`${activeCursor.botName} ${activeCursor.action} L${activeCursor.activeLine}`}
+          />
+        )}
       </button>
       {isDir &&
         open &&
-        node.children.map((c) => (
-          <MiniTreeNode key={c.relative_path} node={c} depth={depth + 1} activePath={activePath} onSelect={onSelect} />
+        (node.children || []).map((c) => (
+          <MiniTreeNode
+            key={c.relative_path || (c as any).path || c.name}
+            node={c}
+            depth={depth + 1}
+            activePath={activePath}
+            agentCursors={agentCursors}
+            onSelect={onSelect}
+          />
         ))}
     </div>
   );

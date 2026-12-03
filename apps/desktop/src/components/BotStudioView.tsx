@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Plus, Save, Sparkles, RotateCcw, MessageSquare, Users, Globe, Search } from 'lucide-react';
+import { Plus, Save, RotateCcw, MessageSquare, Users, Globe, Search } from 'lucide-react';
 import type {
   BotBrowserPermissionRecord,
   BotBrowserPermissionValue,
@@ -501,9 +501,12 @@ export const BotStudioView: React.FC<Props> = ({
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }} role="group" aria-label="Thinking Mode">
                 {(
                   [
+                    { value: 'off', label: 'Off' },
                     { value: 'low', label: 'Low' },
                     { value: 'medium', label: 'Medium' },
                     { value: 'high', label: 'High' },
+                    { value: 'xhigh', label: 'XHigh' },
+                    { value: 'max', label: 'Max' },
                     { value: 'adaptive', label: 'Adaptive' },
                   ] as const
                 ).map((opt) => (
@@ -629,7 +632,6 @@ export const BotStudioView: React.FC<Props> = ({
 
             {notice && (
               <div style={{ fontSize: 12.5, color: 'var(--ok)' }}>
-                <Sparkles size={13} style={{ verticalAlign: 'middle', marginRight: 6 }} />
                 {notice}
               </div>
             )}

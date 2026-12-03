@@ -338,7 +338,7 @@ pub fn update_bot_profile_with_reasoning(
     let normalized_effort = match reasoning_effort {
         Some(raw) => Some(
             crate::models::normalize_reasoning_effort(raw)
-                .ok_or_else(|| anyhow!("Invalid reasoning_effort '{}': expected low|medium|high|adaptive", raw))?,
+                .ok_or_else(|| anyhow!("Invalid reasoning_effort '{}': expected off|low|medium|high|xhigh|max|adaptive", raw))?,
         ),
         None => None,
     };
@@ -414,7 +414,7 @@ pub fn create_bot_profile_with_reasoning(
     }
     let effort = match reasoning_effort {
         Some(raw) => crate::models::normalize_reasoning_effort(raw)
-            .ok_or_else(|| anyhow!("Invalid reasoning_effort '{}': expected low|medium|high|adaptive", raw))?,
+            .ok_or_else(|| anyhow!("Invalid reasoning_effort '{}': expected off|low|medium|high|xhigh|max|adaptive", raw))?,
         None => "adaptive".to_string(),
     };
     let slug_base: String = trimmed

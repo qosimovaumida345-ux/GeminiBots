@@ -11,12 +11,57 @@ use tauri_plugin_shell::process::CommandChild;
 use tauri_plugin_shell::ShellExt;
 
 pub const HANDS_FREE_HOTKEY_LABEL: &str = "Ctrl+Shift+Space";
+pub const SCREEN_GUIDE_HOTKEY_LABEL: &str = "Alt+X";
 
 pub fn build_handsfree_hotkey_payload() -> serde_json::Value {
     serde_json::json!({
         "hotkey": HANDS_FREE_HOTKEY_LABEL,
         "source": "global_hotkey",
     })
+}
+
+fn open_screen_annotate_window(app: &tauri::AppHandle) -> Result<(), String> {
+    if let Some(existing) = app.get_webview_window("screen-annotate") {
+        exclude_window_from_capture(&existing);
+        if let Ok(Some(mon)) = app.primary_monitor() {
+            let sz = mon.size();
+            let pos = mon.position();
+            let _ = existing.set_position(PhysicalPosition::new(pos.x, pos.y));
+            let _ = existing.set_size(PhysicalSize::new(sz.width, sz.height));
+        }
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        let _ = existing.emit("screen-annotate-open", serde_json::json!({ "hotkey": SCREEN_GUIDE_HOTKEY_LABEL }));
+        return Ok(());
+    }
+
+    let win = WebviewWindowBuilder::new(
+        app,
+        "screen-annotate",
+        WebviewUrl::App("index.html?window=screen-annotate".into()),
+    )
+    .title("Gemini Screen Annotate")
+    .decorations(false)
+    .transparent(true)
+    .shadow(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .visible(false)
+    .build()
+    .map_err(|e| format!("Failed to open screen-annotate overlay: {e}"))?;
+
+    exclude_window_from_capture(&win);
+    if let Ok(Some(mon)) = app.primary_monitor() {
+        let sz = mon.size();
+        let pos = mon.position();
+        let _ = win.set_position(PhysicalPosition::new(pos.x, pos.y));
+        let _ = win.set_size(PhysicalSize::new(sz.width, sz.height));
+    }
+    let _ = win.show();
+    let _ = win.set_focus();
+    let _ = win.emit("screen-annotate-open", serde_json::json!({ "hotkey": SCREEN_GUIDE_HOTKEY_LABEL }));
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -29,31 +74,68 @@ fn spawn_global_pet_hotkey_listener(app_handle: tauri::AppHandle) {
             };
             use windows_sys::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY};
 
-            const HOTKEY_ID: i32 = 1;
-            let modifiers = MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT;
-            let registered =
-                unsafe { RegisterHotKey(std::ptr::null_mut(), HOTKEY_ID, modifiers, VK_SPACE as u32) };
-            if registered == 0 {
+            const HOTKEY_ID_PET: i32 = 1;
+            const HOTKEY_ID_SCREEN_GUIDE: i32 = 2;
+            const MOD_ALT_FLAG: u32 = 0x0001;
+            const VK_X_CODE: u32 = 0x58;
+
+            let pet_ok = unsafe {
+                RegisterHotKey(
+                    std::ptr::null_mut(),
+                    HOTKEY_ID_PET,
+                    MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
+                    VK_SPACE as u32,
+                )
+            } != 0;
+            if !pet_ok {
                 eprintln!(
-                    "[tauri] RegisterHotKey(Ctrl+Shift+Space) failed ({}); continuing without global hotkey",
+                    "[tauri] RegisterHotKey(Ctrl+Shift+Space) failed ({})",
                     std::io::Error::last_os_error()
                 );
+            }
+
+            let guide_ok = unsafe {
+                RegisterHotKey(
+                    std::ptr::null_mut(),
+                    HOTKEY_ID_SCREEN_GUIDE,
+                    MOD_ALT_FLAG | MOD_NOREPEAT,
+                    VK_X_CODE,
+                )
+            } != 0;
+            if !guide_ok {
+                eprintln!(
+                    "[tauri] RegisterHotKey(Alt+X) failed ({})",
+                    std::io::Error::last_os_error()
+                );
+            }
+
+            if !pet_ok && !guide_ok {
                 return;
             }
 
             let mut msg: MSG = unsafe { std::mem::zeroed() };
             while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
-                if msg.message == WM_HOTKEY && msg.wParam as i32 == HOTKEY_ID {
-                    if let Some(pet) = app_handle.get_webview_window("pet") {
-                        let _ = pet.show();
-                        let _ = pet.set_focus();
+                if msg.message == WM_HOTKEY {
+                    let id = msg.wParam as i32;
+                    if id == HOTKEY_ID_PET {
+                        if let Some(pet) = app_handle.get_webview_window("pet") {
+                            let _ = pet.show();
+                            let _ = pet.set_focus();
+                        }
+                        let _ = app_handle.emit("pet-handsfree-trigger", build_handsfree_hotkey_payload());
+                    } else if id == HOTKEY_ID_SCREEN_GUIDE {
+                        let _ = open_screen_annotate_window(&app_handle);
                     }
-                    let _ = app_handle.emit("pet-handsfree-trigger", build_handsfree_hotkey_payload());
                 }
             }
 
             unsafe {
-                UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID);
+                if pet_ok {
+                    UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID_PET);
+                }
+                if guide_ok {
+                    UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID_SCREEN_GUIDE);
+                }
             }
         });
 }
@@ -223,6 +305,7 @@ pub struct RuntimeConnection {
     quitting: AtomicBool,
     shutdown_http_sent: AtomicBool,
     shutdown_lock: tokio::sync::Mutex<()>,
+    active_guide: Mutex<Option<serde_json::Value>>,
 }
 
 impl RuntimeConnection {
@@ -237,6 +320,7 @@ impl RuntimeConnection {
             quitting: AtomicBool::new(false),
             shutdown_http_sent: AtomicBool::new(false),
             shutdown_lock: tokio::sync::Mutex::new(()),
+            active_guide: Mutex::new(None),
         }
     }
 }
@@ -254,7 +338,13 @@ async fn shutdown_connection_and_wait_opts(
     // 1) Mark quitting and hide/close companion windows safely (before waiting on lock so UI hides immediately).
     state.quitting.store(true, Ordering::SeqCst);
     if let Some(app_h) = app {
-        for label in ["pet", "computer-overlay"] {
+        for label in [
+            "pet",
+            "computer-overlay",
+            "screen-annotate",
+            "screen-guide-highlight",
+            "screen-guide-hud",
+        ] {
             if let Some(win) = app_h.get_webview_window(label) {
                 let _ = win.hide();
                 if close_companion_windows {
@@ -656,6 +746,150 @@ fn set_computer_overlay_visible(app: tauri::AppHandle, visible: bool) -> Result<
 }
 
 #[tauri::command]
+fn open_screen_annotate(app: tauri::AppHandle) -> Result<(), String> {
+    open_screen_annotate_window(&app)
+}
+
+#[tauri::command]
+fn close_screen_annotate(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("screen-annotate") {
+        let _ = win.hide();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn submit_screen_annotate(app: tauri::AppHandle, payload: serde_json::Value) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("screen-annotate") {
+        let _ = win.hide();
+    }
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.emit("screen-annotate-submitted", payload);
+    } else {
+        let _ = app.emit("screen-annotate-submitted", payload);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn get_active_screen_guide(
+    state: tauri::State<'_, Arc<RuntimeConnection>>,
+) -> Option<serde_json::Value> {
+    state.active_guide.lock().ok().and_then(|g| g.clone())
+}
+
+#[tauri::command]
+fn open_screen_guide(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<RuntimeConnection>>,
+    guide: serde_json::Value,
+) -> Result<(), String> {
+    if let Ok(mut g) = state.active_guide.lock() {
+        *g = Some(guide.clone());
+    }
+
+    let hl = if let Some(existing) = app.get_webview_window("screen-guide-highlight") {
+        existing
+    } else {
+        WebviewWindowBuilder::new(
+            &app,
+            "screen-guide-highlight",
+            WebviewUrl::App("index.html?window=screen-guide-highlight".into()),
+        )
+        .title("Gemini Screen Highlight")
+        .decorations(false)
+        .transparent(true)
+        .shadow(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .focused(false)
+        .visible(false)
+        .build()
+        .map_err(|e| format!("Failed to create guide highlight window: {e}"))?
+    };
+
+    exclude_window_from_capture(&hl);
+    if let Ok(Some(mon)) = app.primary_monitor() {
+        let sz = mon.size();
+        let pos = mon.position();
+        let _ = hl.set_position(PhysicalPosition::new(pos.x, pos.y));
+        let _ = hl.set_size(PhysicalSize::new(sz.width, sz.height));
+    }
+    let _ = hl.show();
+    let _ = hl.set_ignore_cursor_events(true);
+
+    let hud_w = 432.0f64;
+    let hud_h = 204.0f64;
+    let hud = if let Some(existing) = app.get_webview_window("screen-guide-hud") {
+        existing
+    } else {
+        WebviewWindowBuilder::new(
+            &app,
+            "screen-guide-hud",
+            WebviewUrl::App("index.html?window=screen-guide-hud".into()),
+        )
+        .title("Gemini Step Guide")
+        .inner_size(hud_w, hud_h)
+        .decorations(false)
+        .transparent(true)
+        .shadow(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .visible(false)
+        .build()
+        .map_err(|e| format!("Failed to create guide HUD window: {e}"))?
+    };
+
+    exclude_window_from_capture(&hud);
+    if let Ok(Some(mon)) = app.primary_monitor() {
+        let sf = mon.scale_factor();
+        let sz = mon.size();
+        let pos = mon.position();
+        let px = pos.x + ((sz.width as f64 - hud_w * sf) / 2.0).max(16.0) as i32;
+        let py = pos.y + (sz.height as f64 - (hud_h + 74.0) * sf).max(32.0) as i32;
+        let _ = hud.set_position(PhysicalPosition::new(px, py));
+    }
+    let _ = hud.show();
+
+    let _ = hl.emit("screen-guide-update", guide.clone());
+    let _ = hud.emit("screen-guide-update", guide.clone());
+    let _ = app.emit("screen-guide-update", guide);
+    Ok(())
+}
+
+#[tauri::command]
+fn update_screen_guide(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<RuntimeConnection>>,
+    guide: serde_json::Value,
+) -> Result<(), String> {
+    if let Ok(mut g) = state.active_guide.lock() {
+        *g = Some(guide.clone());
+    }
+    let _ = app.emit("screen-guide-update", guide);
+    Ok(())
+}
+
+#[tauri::command]
+fn close_screen_guide(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<RuntimeConnection>>,
+) -> Result<(), String> {
+    if let Ok(mut g) = state.active_guide.lock() {
+        *g = None;
+    }
+    for label in ["screen-guide-highlight", "screen-guide-hud"] {
+        if let Some(win) = app.get_webview_window(label) {
+            let _ = win.hide();
+        }
+    }
+    let _ = app.emit("screen-guide-closed", serde_json::json!({ "active": false }));
+    Ok(())
+}
+
+#[tauri::command]
 async fn prepare_for_update(
     state: tauri::State<'_, Arc<RuntimeConnection>>,
     app: tauri::AppHandle,
@@ -712,6 +946,13 @@ pub fn run() {
             set_pet_visible,
             is_pet_visible,
             set_computer_overlay_visible,
+            open_screen_annotate,
+            close_screen_annotate,
+            submit_screen_annotate,
+            get_active_screen_guide,
+            open_screen_guide,
+            update_screen_guide,
+            close_screen_guide,
             prepare_for_update,
             quit_app,
             restart_app,

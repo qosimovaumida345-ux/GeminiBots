@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "Gemini Bots Inspector",
+  "version": "1.0.5",
+  "description": "Lets Gemini Bots inspect live page HTML, DOM structure, and computed CSS styles directly without Vision overhead.",
+  "permissions": ["activeTab", "scripting", "tabs", "alarms"],
+  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Gemini Bots Inspector",
+    "default_popup": "popup.html"
+  }
+}

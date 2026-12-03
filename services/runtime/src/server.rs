@@ -153,6 +153,8 @@ pub fn build_router(state: AppState) -> Router {
             get(api_cloud_admin_list_codes).post(api_cloud_admin_create_code),
         )
         .route("/api/workspaces", get(list_workspaces).post(select_workspace))
+        .route("/api/workspaces/remove", post(remove_workspace))
+        .route("/api/workspaces/:id", delete(delete_workspace))
         .route("/api/workspaces/tree", post(workspace_tree))
         .route("/api/workspaces/tasks", post(workspace_tasks))
         .route("/api/workspaces/rules", get(api_get_workspace_rules).put(api_put_workspace_rules))
@@ -299,6 +301,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/computer/windows", get(api_computer_windows))
         .route("/api/computer/apps", get(api_computer_apps))
         .route("/api/computer/capture", post(api_computer_capture))
+        .route("/api/screen/capture", post(api_computer_capture))
+        .route(
+            "/api/screen/guide",
+            get(api_get_screen_guide)
+                .post(api_set_screen_guide)
+                .delete(api_clear_screen_guide),
+        )
         .route("/api/clipboard/read", post(api_clipboard_read))
         .route("/api/pet/status", get(api_pet_status))
         .route("/api/search", post(api_web_search))
@@ -327,6 +336,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/browser/picker/result", get(api_browser_picker_result))
         .route("/api/browser/picker/stop", post(api_browser_picker_stop))
         .route("/api/browser/verify", post(api_browser_verify))
+        .route("/api/chrome-extension/status", get(api_chrome_ext_status))
+        .route("/api/chrome-extension/extract", post(api_chrome_ext_extract))
+        .route("/api/chrome-extension/inspect", post(api_chrome_ext_inspect))
+        .route("/api/chrome-extension/poll", post(api_chrome_ext_poll))
+        .route("/api/chrome-extension/result", post(api_chrome_ext_result))
         .route("/api/ports", get(api_list_ports))
         .route("/api/ports/kill", post(api_kill_port))
         .route("/api/ports/probe", post(api_probe_port))
@@ -423,7 +437,8 @@ async fn get_settings(
 
 #[derive(Deserialize)]
 struct PutSettingBody {
-    scope: String,
+    #[serde(default)]
+    scope: Option<String>,
     key: String,
     value: String,
 }
@@ -440,12 +455,18 @@ async fn put_setting(
             Json(json!({ "error": "Database is in read-only recovery mode; writes are disabled" })),
         ));
     }
+    let scope_val = body
+        .scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("global");
     let now = Utc::now().to_rfc3339();
     let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
     conn.execute(
         "INSERT INTO settings(scope, key, value, updated_at) VALUES (?1,?2,?3,?4)
          ON CONFLICT(scope, key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
-        params![body.scope, body.key, body.value, now],
+        params![scope_val, body.key, body.value, now],
     )
     .map_err(|e| err_resp(e.into()))?;
     Ok(Json(json!({ "ok": true, "updated_at": now })))
@@ -573,6 +594,112 @@ async fn select_workspace(
         "root_path": norm_path,
         "has_git": has_git,
         "scope_nonce": new_nonce
+    })))
+}
+
+#[derive(Deserialize, Default)]
+struct RemoveWorkspaceBody {
+    id: Option<String>,
+    root_path: Option<String>,
+}
+
+fn normalize_workspace_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    crate::security::dunce_canonicalize(Path::new(trimmed))
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| trimmed.to_string())
+}
+
+fn remove_workspace_record(
+    state: &AppState,
+    id: Option<&str>,
+    root_path: Option<&str>,
+) -> Result<(usize, Option<String>), (StatusCode, Json<Value>)> {
+    let id_clean = id.map(str::trim).filter(|s| !s.is_empty());
+    let path_clean = root_path.map(str::trim).filter(|s| !s.is_empty());
+    if id_clean.is_none() && path_clean.is_none() {
+        return Err(err_resp(anyhow::anyhow!(
+            "Workspace id or root_path is required"
+        )));
+    }
+    let conn = state
+        .db
+        .conn
+        .lock()
+        .map_err(|_| err_resp(anyhow::anyhow!("DB lock failed")))?;
+
+    let matched_path: Option<String> = if let Some(wid) = id_clean {
+        conn.query_row(
+            "SELECT root_path FROM workspaces WHERE id = ?1",
+            rusqlite::params![wid],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+    } else {
+        path_clean.map(|p| normalize_workspace_path(p))
+    };
+
+    let deleted_rows = if let Some(wid) = id_clean {
+        conn.execute("DELETE FROM workspaces WHERE id = ?1", rusqlite::params![wid])
+            .map_err(|e| err_resp(e.into()))?
+    } else {
+        let p = path_clean.unwrap_or_default();
+        let norm = normalize_workspace_path(p);
+        conn.execute(
+            "DELETE FROM workspaces WHERE root_path = ?1 OR root_path = ?2",
+            rusqlite::params![p, norm],
+        )
+        .map_err(|e| err_resp(e.into()))?
+    };
+
+    if let Some(ref mp) = matched_path {
+        let norm_mp = normalize_workspace_path(mp);
+        let _ = conn.execute(
+            "DELETE FROM settings WHERE key = 'last_workspace' AND (value = ?1 OR value = ?2)",
+            rusqlite::params![mp, norm_mp],
+        );
+        let _ = conn.execute(
+            "UPDATE conversations SET workspace_root = NULL WHERE workspace_root = ?1 OR workspace_root = ?2",
+            rusqlite::params![mp, norm_mp],
+        );
+    }
+
+    Ok((deleted_rows, matched_path))
+}
+
+async fn delete_workspace(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let (removed_count, removed_path) = remove_workspace_record(&state, Some(&id), None)?;
+    Ok(Json(json!({
+        "ok": true,
+        "removed": removed_count > 0,
+        "id": id,
+        "root_path": removed_path,
+        "disk_deleted": false
+    })))
+}
+
+async fn remove_workspace(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<RemoveWorkspaceBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let (removed_count, removed_path) =
+        remove_workspace_record(&state, body.id.as_deref(), body.root_path.as_deref())?;
+    Ok(Json(json!({
+        "ok": true,
+        "removed": removed_count > 0,
+        "id": body.id,
+        "root_path": removed_path,
+        "disk_deleted": false
     })))
 }
 
@@ -928,9 +1055,10 @@ async fn update_conversation_meta(
     )
     .map_err(|e| err_resp(e.into()))?;
     if let Some(ws) = body.workspace_root {
+        let ws_param = ws.as_deref().map(str::trim).filter(|s| !s.is_empty());
         conn.execute(
             "UPDATE conversations SET workspace_root = ?2, updated_at = ?3 WHERE id = ?1",
-            params![id, ws, now],
+            params![id, ws_param, now],
         )
         .map_err(|e| err_resp(e.into()))?;
         state.runs.rotate_conv_scope_nonce(&id);
@@ -1485,7 +1613,7 @@ async fn start_run(
     if let Some(ref eff) = body.reasoning_effort {
         if !eff.trim().is_empty() && !crate::models::is_valid_reasoning_effort(eff) {
             return Err(err_resp(anyhow::anyhow!(
-                "Invalid reasoning_effort '{}': expected low|medium|high|adaptive",
+                "Invalid reasoning_effort '{}': expected off|low|medium|high|xhigh|max|adaptive",
                 eff
             )));
         }
@@ -3502,22 +3630,18 @@ async fn api_generate_images(
     Json(body): Json<GenerateImagesApiBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
-    let ws_root = body
-        .workspace_root
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+    let _ = (&body.workspace_root, &body.save_to);
+    let data_dir = app_data_dir(&state);
     let out = crate::image_gen::generate_images(
         &state.db,
-        &state.runtime_dir,
+        &data_dir,
         crate::image_gen::ImageGenRequest {
             prompt: body.prompt,
             n: body.n,
             model: body.model,
             provider: body.provider,
-            save_to: body.save_to,
-            workspace_root: ws_root,
+            save_to: None,
+            workspace_root: None,
         },
     )
     .await
@@ -3546,8 +3670,9 @@ async fn api_save_generated_image(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
+    let data_dir = app_data_dir(&state);
     let saved_path = crate::image_gen::save_generated_image_to_target(
-        &state.runtime_dir,
+        &data_dir,
         &body.filename,
         ws_root.as_deref(),
         body.relative_path.as_deref(),
@@ -3567,8 +3692,9 @@ async fn api_serve_generated_image(
     AxPath(filename): AxPath<String>,
 ) -> Result<Response, (StatusCode, Json<Value>)> {
     check_auth_or_query_token(&state, &headers, query.token.as_deref())?;
+    let data_dir = app_data_dir(&state);
     let (bytes, mime) =
-        crate::image_gen::read_generated_image_file(&state.runtime_dir, &filename).map_err(err_resp)?;
+        crate::image_gen::read_generated_image_file(&data_dir, &filename).map_err(err_resp)?;
     let resp = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime)
@@ -5399,6 +5525,43 @@ async fn api_computer_capture(
         "capture": capture,
         "analysis": analysis,
     })))
+}
+
+async fn api_get_screen_guide(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let guide = state
+        .runs
+        .screen_guide
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    Ok(Json(json!({ "ok": true, "guide": guide })))
+}
+
+async fn api_set_screen_guide(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    if let Ok(mut g) = state.runs.screen_guide.lock() {
+        *g = Some(body.clone());
+    }
+    Ok(Json(json!({ "ok": true, "guide": body })))
+}
+
+async fn api_clear_screen_guide(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    if let Ok(mut g) = state.runs.screen_guide.lock() {
+        *g = None;
+    }
+    Ok(Json(json!({ "ok": true })))
 }
 
 #[derive(Deserialize, Default)]
@@ -9343,6 +9506,210 @@ async fn api_ack_external_edits(
     Ok(Json(json!({ "ok": true, "acknowledged": acked })))
 }
 
+fn resolve_runtime_port_from_headers(headers: &HeaderMap) -> u16 {
+    if let Some(port) = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|h| h.rsplit(':').next())
+        .and_then(|p| p.parse::<u16>().ok())
+    {
+        return port;
+    }
+    std::env::var("GEMINI_BOTS_RUNTIME_PORT")
+        .ok()
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(43111)
+}
+
+fn check_chrome_extension_auth(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    let ext_tok = headers
+        .get("x-extension-token")
+        .and_then(|v| v.to_str().ok());
+    if state.runs.chrome_bridge.verify_token(ext_tok) {
+        return Ok(());
+    }
+    check_auth(state, headers)
+}
+
+async fn api_chrome_ext_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let port = resolve_runtime_port_from_headers(&headers);
+    let data_dir = app_data_dir(&state);
+    let dir = crate::chrome_ext::extract_extension_to_dir(
+        &data_dir,
+        port,
+        &state.runs.chrome_bridge.extension_token,
+    )
+    .map_err(err_resp)?;
+    let installed = dir.join("manifest.json").exists();
+    Ok(Json(json!({
+        "ok": true,
+        "installed": installed,
+        "extension_dir": dir.to_string_lossy().to_string(),
+        "runtime_port": port,
+        "bridge": state.runs.chrome_bridge.status(),
+    })))
+}
+
+#[derive(Deserialize, Default)]
+struct ExtractChromeExtBody {
+    profile_id: Option<String>,
+    launch_chrome: Option<bool>,
+}
+
+async fn api_chrome_ext_extract(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<ExtractChromeExtBody>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let b = body.map(|Json(v)| v).unwrap_or_default();
+    let port = resolve_runtime_port_from_headers(&headers);
+    let data_dir = app_data_dir(&state);
+    let dir = crate::chrome_ext::extract_extension_to_dir(
+        &data_dir,
+        port,
+        &state.runs.chrome_bridge.extension_token,
+    )
+    .map_err(err_resp)?;
+
+    let mut launched_chrome = false;
+    let mut executable_used: Option<String> = None;
+    let mut launch_note = String::new();
+
+    if b.launch_chrome.unwrap_or(false) {
+        let profiles = crate::browser_cdp::list_browser_profiles(&state.db).unwrap_or_default();
+        let chosen = b
+            .profile_id
+            .as_deref()
+            .and_then(|pid| profiles.iter().find(|p| p.id == pid));
+
+        let exe_path = chosen
+            .and_then(|p| p.executable_path.clone())
+            .or_else(|| {
+                chosen
+                    .and_then(|p| p.browser_family.as_deref())
+                    .and_then(crate::browser_cdp::find_executable_for_family)
+            })
+            .or_else(|| crate::browser_cdp::find_executable_for_family("chrome"))
+            .or_else(|| crate::browser_cdp::find_executable_for_family("edge"))
+            .or_else(|| crate::browser_cdp::find_executable_for_family("brave"));
+
+        if let Some(exe) = exe_path {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.arg(format!("--load-extension={}", dir.to_string_lossy()));
+            if let Some(prof) = chosen {
+                if let Some(ref pdir) = prof.profile_directory {
+                    if !pdir.trim().is_empty() {
+                        cmd.arg(format!("--profile-directory={}", pdir.trim()));
+                    }
+                }
+            }
+            cmd.arg("chrome://extensions");
+            match cmd.spawn() {
+                Ok(_) => {
+                    launched_chrome = true;
+                    executable_used = Some(exe);
+                    launch_note = "Opened Chrome with extension path prepared. If Developer Mode is off on chrome://extensions, enable Developer Mode and click Load unpacked on this folder.".to_string();
+                }
+                Err(e) => {
+                    launch_note = format!("Extension folder extracted, but launching browser failed: {e}");
+                }
+            }
+        } else {
+            launch_note = "Extension folder extracted. Open chrome://extensions, enable Developer Mode, and click Load unpacked.".to_string();
+        }
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "extension_dir": dir.to_string_lossy().to_string(),
+        "launched_chrome": launched_chrome,
+        "executable_path": executable_used,
+        "message": launch_note,
+        "bridge": state.runs.chrome_bridge.status(),
+    })))
+}
+
+#[derive(Deserialize, Default)]
+struct InspectChromeExtBody {
+    selector: Option<String>,
+    include_html: Option<bool>,
+    include_styles: Option<bool>,
+    timeout_ms: Option<u64>,
+}
+
+async fn api_chrome_ext_inspect(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<InspectChromeExtBody>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let b = body.map(|Json(v)| v).unwrap_or_default();
+    let data = state
+        .runs
+        .chrome_bridge
+        .request_inspection(
+            b.selector,
+            b.include_html.unwrap_or(true),
+            b.include_styles.unwrap_or(true),
+            b.timeout_ms.unwrap_or(6000),
+        )
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "inspection": data })))
+}
+
+#[derive(Deserialize, Default)]
+struct PollChromeExtBody {
+    active_url: Option<String>,
+    active_title: Option<String>,
+    extension_version: Option<String>,
+}
+
+async fn api_chrome_ext_poll(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<PollChromeExtBody>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_chrome_extension_auth(&state, &headers)?;
+    let b = body.map(|Json(v)| v).unwrap_or_default();
+    let command = state.runs.chrome_bridge.record_poll(
+        b.active_url,
+        b.active_title,
+        b.extension_version,
+    );
+    Ok(Json(json!({ "ok": true, "command": command })))
+}
+
+#[derive(Deserialize)]
+struct ResultChromeExtBody {
+    request_id: String,
+    ok: bool,
+    #[serde(default)]
+    data: Value,
+    error: Option<String>,
+}
+
+async fn api_chrome_ext_result(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<ResultChromeExtBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_chrome_extension_auth(&state, &headers)?;
+    let accepted = state
+        .runs
+        .chrome_bridge
+        .submit_result(&b.request_id, b.ok, b.data, b.error);
+    Ok(Json(json!({ "ok": true, "accepted": accepted })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -11345,5 +11712,104 @@ rl.on('line', (line) => {
         .await;
         assert!(combined_out.contains("TERMINAL_WS_OK"), "got output: {combined_out}");
         assert!(!combined_out.contains("test_m2_m4_secret_token"), "child shell leaked runtime token!");
+    }
+
+    #[tokio::test]
+    async fn v105_workspace_removal_chrome_ext_and_screen_guide_roundtrip() {
+        let dir = tempdir().unwrap();
+        let mut st = test_app_state(dir.path());
+        st.auth_token = Some("tok_v105".into());
+        let app = build_router(st);
+
+        let authed = |method: &str, uri: &str, body: Option<Value>| {
+            let app = app.clone();
+            let method = method.to_string();
+            let uri = uri.to_string();
+            async move {
+                let builder = Request::builder()
+                    .method(method.as_str())
+                    .uri(&uri)
+                    .header("authorization", "Bearer tok_v105")
+                    .header("content-type", "application/json");
+                let req = if let Some(b) = body {
+                    builder.body(Body::from(b.to_string())).unwrap()
+                } else {
+                    builder.body(Body::empty()).unwrap()
+                };
+                let resp = app.oneshot(req).await.unwrap();
+                let status = resp.status();
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                let parsed: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                (status, parsed)
+            }
+        };
+
+        // 1. Workspace selection + delete removes ONLY SQLite record, never touching disk folder
+        let ws_folder = dir.path().join("sample_project");
+        std::fs::create_dir_all(&ws_folder).unwrap();
+        std::fs::write(ws_folder.join("README.md"), "# keep me safe").unwrap();
+        let (st_add, _) = authed(
+            "POST",
+            "/api/workspaces",
+            Some(json!({ "root_path": ws_folder.to_string_lossy().to_string() })),
+        )
+        .await;
+        assert_eq!(st_add, StatusCode::OK);
+        let (st_list, list_res) = authed("GET", "/api/workspaces", None).await;
+        assert_eq!(st_list, StatusCode::OK);
+        let ws_id = list_res["workspaces"][0]["id"].as_str().unwrap().to_string();
+
+        let (st_del, del_res) =
+            authed("DELETE", &format!("/api/workspaces/{ws_id}"), None).await;
+        assert_eq!(st_del, StatusCode::OK);
+        assert_eq!(del_res["removed"], true);
+        assert_eq!(del_res["disk_deleted"], false);
+        assert!(ws_folder.join("README.md").exists());
+
+        let (_, after_list) = authed("GET", "/api/workspaces", None).await;
+        assert_eq!(after_list["workspaces"].as_array().unwrap().len(), 0);
+
+        // 2. Chrome Inspector Extension status, extraction & unauthenticated poll rejection
+        let (st_ext, ext_res) = authed("GET", "/api/chrome-extension/status", None).await;
+        assert_eq!(st_ext, StatusCode::OK);
+        assert_eq!(ext_res["installed"], true);
+        let ext_dir = PathBuf::from(ext_res["extension_dir"].as_str().unwrap());
+        assert!(ext_dir.join("manifest.json").exists());
+        assert!(ext_dir.join("background.js").exists());
+        assert!(ext_dir.join("bridge_config.json").exists());
+
+        let unauth_poll = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/chrome-extension/poll")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_poll.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. Screen Guide POST / GET / DELETE roundtrip
+        let (st_gset, _) = authed(
+            "POST",
+            "/api/screen/guide",
+            Some(json!({
+                "id": "g_test",
+                "active": true,
+                "title": "Test Guide",
+                "current_step": 0,
+                "steps": [{ "title": "Click A", "instruction": "Click the A button" }]
+            })),
+        )
+        .await;
+        assert_eq!(st_gset, StatusCode::OK);
+        let (st_gget, gget_res) = authed("GET", "/api/screen/guide", None).await;
+        assert_eq!(st_gget, StatusCode::OK);
+        assert_eq!(gget_res["guide"]["title"], "Test Guide");
+        let (st_gdel, _) = authed("DELETE", "/api/screen/guide", None).await;
+        assert_eq!(st_gdel, StatusCode::OK);
     }
 }

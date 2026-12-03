@@ -68,8 +68,8 @@ pub struct ImageGenOutput {
     pub quota: Option<Value>,
 }
 
-pub fn generated_images_dir(runtime_dir: &Path) -> PathBuf {
-    runtime_dir.join("generated-images")
+pub fn generated_images_dir(app_data_dir: &Path) -> PathBuf {
+    app_data_dir.join("scratch").join("images")
 }
 
 pub fn sanitize_image_error(raw: &str) -> String {
@@ -271,7 +271,7 @@ pub fn check_image_gen_health(db: &Database) -> Value {
 
 pub async fn generate_images(
     db: &Database,
-    runtime_dir: &Path,
+    app_data_dir: &Path,
     req: ImageGenRequest,
 ) -> Result<ImageGenOutput> {
     let prompt = req.prompt.trim().to_string();
@@ -381,7 +381,7 @@ pub async fn generate_images(
         return Err(anyhow!("Image generation returned zero images"));
     }
 
-    let out_dir = generated_images_dir(runtime_dir);
+    let out_dir = generated_images_dir(app_data_dir);
     std::fs::create_dir_all(&out_dir)?;
 
     let batch_id = format!("img_{}", uuid::Uuid::new_v4().simple());
@@ -453,20 +453,9 @@ pub async fn generate_images(
         let disk_path = out_dir.join(&filename);
         std::fs::write(&disk_path, &bytes)?;
 
-        let mut workspace_saved_path = None;
-        if idx == 0 {
-            if let (Some(ws), Some(save_rel)) = (
-                req.workspace_root.as_deref(),
-                req.save_to.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-            ) {
-                let target_path = resolve_within_workspace(ws, save_rel)?;
-                if let Some(parent) = target_path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(&target_path, &bytes)?;
-                workspace_saved_path = Some(target_path.to_string_lossy().to_string());
-            }
-        }
+        // Always store generated images strictly inside local AppData scratch; copy to workspace only via explicit user action/command.
+        let workspace_saved_path: Option<String> = None;
+        let _ = (&req.workspace_root, &req.save_to);
 
         records.push(GeneratedImageRecord {
             id: item_id,
@@ -610,6 +599,7 @@ mod tests {
         assert!(!scrubbed.contains("img-gen-api-5r9w.onrender.com"));
         assert!(!scrubbed.contains("gk_ZNgtY"));
 
+        assert!(generated_images_dir(&runtime_dir).ends_with(Path::new("scratch").join("images")));
         assert!(read_generated_image_file(&runtime_dir, "../etc/passwd").is_err());
         assert!(read_generated_image_file(&runtime_dir, "missing.png").is_err());
         let _ = (db, ws_dir);

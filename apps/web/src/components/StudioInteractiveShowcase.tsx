@@ -194,7 +194,7 @@ const INITIAL_PARALLEL_LANES: ParallelChatLane[] = [
   {
     id: 'chat-auth',
     title: 'Auth Proxy & DPAPI Vault',
-    model: 'Gemini 4 Kripton (Leaked)',
+    model: 'Gemini 4 Kripton',
     status: 'Streaming Step 3/4',
     contextTag: '@file @git',
     queue: ['Run Pre-Push Leak Guard check', 'Update .geminibots/rules.md checklist'],
@@ -748,7 +748,7 @@ export const StudioInteractiveShowcase: React.FC<StudioInteractiveShowcaseProps>
                   <div className="sim-msg-meta">
                     <strong>Architect</strong>
                     <span className="ping-mention">@Gemini</span>
-                    <span className="msg-chip">Gemini 4 Kripton (Leaked)</span>
+                    <span className="msg-chip">Claude Opus 5.5</span>
                   </div>
                   <p>
                     Recommend pre-reserving estimated token budget in PostgreSQL before opening the

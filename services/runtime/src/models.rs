@@ -90,10 +90,20 @@ pub struct ModelMetadata {
     pub id: String,
     pub provider_id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brand: Option<String>,
     pub input_modalities: Vec<String>,
     pub output_modalities: Vec<String>,
     pub context_length: Option<u64>,
     pub max_output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_vision: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_reasoning: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_reasoning_efforts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_reasoning_effort: Option<String>,
     pub supports_tools: Option<bool>,
     pub supports_streaming: Option<bool>,
     pub supports_structured_output: Option<bool>,
@@ -129,13 +139,16 @@ pub fn default_reasoning_effort() -> String {
 pub fn is_valid_reasoning_effort(value: &str) -> bool {
     matches!(
         value.trim().to_ascii_lowercase().as_str(),
-        "low" | "medium" | "high" | "adaptive"
+        "off" | "low" | "medium" | "high" | "xhigh" | "max" | "adaptive"
     )
 }
 
 pub fn normalize_reasoning_effort(value: &str) -> Option<String> {
     let norm = value.trim().to_ascii_lowercase();
-    if matches!(norm.as_str(), "low" | "medium" | "high" | "adaptive") {
+    if matches!(
+        norm.as_str(),
+        "off" | "low" | "medium" | "high" | "xhigh" | "max" | "adaptive"
+    ) {
         Some(norm)
     } else {
         None

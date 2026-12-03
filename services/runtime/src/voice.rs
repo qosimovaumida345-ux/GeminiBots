@@ -595,12 +595,12 @@ pub async fn transcribe_audio(
                 );
             }
             Err(e) => {
-                last_err = format!("OpenRouter STT network error: {e}");
+                last_err = format!("Voice STT network error: {}", crate::providers::sanitize_studio_error(&e.to_string()));
             }
         }
     }
 
-    Err(anyhow!("Speech transcription unavailable: {last_err}"))
+    Err(anyhow!("Speech transcription unavailable: {}", crate::providers::sanitize_studio_error(&last_err)))
 }
 
 fn extract_cloud_transcript_text(v: &Value) -> Option<String> {

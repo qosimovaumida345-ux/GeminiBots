@@ -39,7 +39,7 @@ export const ApprovalCard: React.FC<Props> = ({ approval, onDecide }) => {
           {isBrowserProfilePrompt ? (
             <Globe size={18} color="var(--accent-blue)" style={{ flexShrink: 0 }} />
           ) : isImageGenPrompt ? (
-            <ImageIcon size={18} color="var(--accent-blue)" style={{ flexShrink: 0 }} />
+            <ImageIcon size={18} color="#f4f4f5" style={{ flexShrink: 0 }} />
           ) : (
             <ShieldAlert size={18} color="var(--text)" style={{ flexShrink: 0 }} />
           )}
@@ -51,7 +51,7 @@ export const ApprovalCard: React.FC<Props> = ({ approval, onDecide }) => {
                 : `Approval Required: ${approval.tool_name}`}
           </strong>
           <span className="badge">{approval.bot_name}</span>
-          {isImageGenPrompt && <span className="badge blue">Nano Banana</span>}
+          {isImageGenPrompt && <span className="badge">Nano Banana</span>}
         </div>
         {approval.stale && <span className="badge danger">Stale (File modified externally)</span>}
       </div>
@@ -62,8 +62,8 @@ export const ApprovalCard: React.FC<Props> = ({ approval, onDecide }) => {
           style={{
             padding: '10px 12px',
             borderRadius: 10,
-            background: 'rgba(59, 130, 246, 0.08)',
-            border: '1px solid rgba(96, 165, 250, 0.3)',
+            background: 'rgba(255, 255, 255, 0.04)',
+            border: '1px solid rgba(255, 255, 255, 0.16)',
             marginBottom: 10,
             fontSize: 12.5,
             display: 'grid',

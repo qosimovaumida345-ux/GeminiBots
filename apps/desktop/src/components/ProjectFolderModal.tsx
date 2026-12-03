@@ -1,10 +1,12 @@
 import React, { useState } from 'react';
-import { Folder, FolderOpen, X } from 'lucide-react';
+import { Folder, FolderOpen, Trash2, X } from 'lucide-react';
+import { useI18n } from '../lib/i18n';
 
 interface Props {
   currentRoot: string | null;
   recentWorkspaces: { id?: string; name?: string; root_path: string }[];
   onSelectPath: (path: string) => Promise<void>;
+  onDeleteWorkspace?: (workspace: { id?: string; name?: string; root_path: string }) => Promise<void> | void;
   onClose: () => void;
 }
 
@@ -12,8 +14,10 @@ export const ProjectFolderModal: React.FC<Props> = ({
   currentRoot,
   recentWorkspaces,
   onSelectPath,
+  onDeleteWorkspace,
   onClose,
 }) => {
+  const { t } = useI18n();
   const [pathInput, setPathInput] = useState(currentRoot || '');
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
@@ -94,7 +98,7 @@ export const ProjectFolderModal: React.FC<Props> = ({
               autoFocus
             />
             <button type="button" className="pill-btn" onClick={handleNativeBrowse} disabled={busy}>
-              <FolderOpen size={14} /> Browse...
+              <FolderOpen size={14} /> {t('project.browse')}
             </button>
           </div>
 
@@ -115,7 +119,7 @@ export const ProjectFolderModal: React.FC<Props> = ({
 
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
             <button type="button" className="pill-btn" onClick={onClose} disabled={busy}>
-              Cancel
+              {t('project.cancel')}
             </button>
             <button
               type="submit"
@@ -123,7 +127,7 @@ export const ProjectFolderModal: React.FC<Props> = ({
               data-testid="confirm-project-folder-btn"
               disabled={busy || !pathInput.trim()}
             >
-              {busy ? 'Opening...' : 'Open Folder'}
+              {busy ? 'Opening...' : t('project.open')}
             </button>
           </div>
         </form>
@@ -131,25 +135,56 @@ export const ProjectFolderModal: React.FC<Props> = ({
         {recentWorkspaces.length > 0 && (
           <div style={{ display: 'grid', gap: 6, borderTop: '1px solid var(--border)', paddingTop: 12 }}>
             <div style={{ fontSize: 11.5, color: 'var(--text-subtle)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-              Recent Projects
+              {t('project.recent')}
             </div>
             <div style={{ display: 'grid', gap: 4, maxHeight: 160, overflowY: 'auto' }}>
-              {recentWorkspaces.slice(0, 6).map((w) => (
-                <button
-                  key={w.root_path}
-                  type="button"
-                  className={`nav-btn ${w.root_path === currentRoot ? 'active' : ''}`}
-                  style={{ justifyContent: 'space-between' }}
-                  disabled={busy}
-                  onClick={() => submitPath(w.root_path)}
+              {recentWorkspaces.slice(0, 8).map((w, idx) => (
+                <div
+                  key={w.id || w.root_path}
+                  className="project-recent-row"
+                  data-testid={`project-recent-row-${idx}`}
+                  style={{ display: 'flex', alignItems: 'center', gap: 4 }}
                 >
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-                    <Folder size={14} style={{ flexShrink: 0, color: 'var(--text-muted)' }} />
-                    <span className="privacy-sensitive" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      {w.root_path}
+                  <button
+                    type="button"
+                    className={`nav-btn ${w.root_path === currentRoot ? 'active' : ''}`}
+                    style={{ flex: 1, minWidth: 0, justifyContent: 'space-between' }}
+                    disabled={busy}
+                    onClick={() => submitPath(w.root_path)}
+                  >
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                      <Folder size={14} style={{ flexShrink: 0, color: 'var(--text-muted)' }} />
+                      <span className="privacy-sensitive" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {w.root_path}
+                      </span>
                     </span>
-                  </span>
-                </button>
+                  </button>
+                  {onDeleteWorkspace && (
+                    <button
+                      type="button"
+                      className="icon-btn project-delete-btn"
+                      style={{ width: 28, height: 28, flexShrink: 0 }}
+                      data-testid={`delete-project-btn-${idx}`}
+                      title={t('project.remove')}
+                      aria-label={`${t('project.remove')}: ${w.name || w.root_path}`}
+                      disabled={busy}
+                      onClick={async (e) => {
+                        e.stopPropagation();
+                        setBusy(true);
+                        setErrorMsg('');
+                        try {
+                          await onDeleteWorkspace(w);
+                        } catch (err: any) {
+                          setErrorMsg(err?.message || 'Failed to remove project from list');
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  )}
+                </div>
               ))}
             </div>
           </div>

@@ -30,13 +30,13 @@ describe('Gemini Bots Web Catalog & SSR Render', () => {
     );
 
     expect(GEMINI_MODELS.map((m) => m.id)).toEqual([
-      'gemini-4-ultra',
-      'gemini-4-apex',
-      'gemini-4-vision',
+      'gemini-4-kripton',
       'gemini-4-carbon',
       'gemini-4-neon',
       'gemini-4-argon',
       'gemini-4-hydrogen',
+      'claude-opus-5-5',
+      'claude-fable-5-2',
     ]);
 
     expect(CLOUD_TIERS.map((t) => t.code)).toEqual(['basic', 'pro', 'max', 'ultra']);

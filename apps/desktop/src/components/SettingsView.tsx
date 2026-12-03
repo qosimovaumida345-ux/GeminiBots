@@ -11,12 +11,12 @@ import {
   KeyRound,
   Moon,
   Plus,
+  Puzzle,
   RefreshCw,
   RotateCw,
   Save,
   Search,
   ShieldCheck,
-  Sparkles,
   Trash2,
   UserCheck,
   Volume2,
@@ -39,6 +39,7 @@ import {
 import { scanContentForRisks, type SafetyRiskItem } from '../lib/safetyGuard';
 import type { GoogleAuthStatus } from './GoogleAuthModal';
 import { StudioSelect } from './StudioSelect';
+import { SUPPORTED_LOCALES, useI18n, type StudioLocale } from '../lib/i18n';
 
 const FALLBACK_PLANS: CloudPlanTier[] = [
   {
@@ -161,6 +162,9 @@ export const SettingsView: React.FC<Props> = ({
   onSavePrompt,
   onChangeAppearance,
 }) => {
+  const { locale, setLocale, t } = useI18n();
+  const [restartPromptLocale, setRestartPromptLocale] = useState<StudioLocale | null>(null);
+  const [restartingApp, setRestartingApp] = useState(false);
   const [scopeTab, setScopeTab] = useState<'global' | 'workspace'>('global');
   const [globalText, setGlobalText] = useState(globalSystemPrompt);
   const [wsText, setWsText] = useState(workspaceSystemPrompt);
@@ -206,6 +210,30 @@ export const SettingsView: React.FC<Props> = ({
   const [chromePermBusy, setChromePermBusy] = useState(false);
   const [chromePermNotice, setChromePermNotice] = useState('');
 
+  // Chrome Inspector Extension state
+  const [chromeExtStatus, setChromeExtStatus] = useState<{
+    installed: boolean;
+    extension_dir: string;
+    runtime_port: number;
+    bridge: {
+      connected: boolean;
+      last_seen_at?: string | null;
+      active_url?: string | null;
+      active_title?: string | null;
+    };
+  } | null>(null);
+  const [chromeExtProfileId, setChromeExtProfileId] = useState<string>('');
+  const [chromeExtBusy, setChromeExtBusy] = useState(false);
+  const [chromeExtNotice, setChromeExtNotice] = useState('');
+  const [chromeExtCopied, setChromeExtCopied] = useState(false);
+
+  const loadChromeExtStatus = async () => {
+    try {
+      const res = await client.getChromeExtensionStatus();
+      setChromeExtStatus(res);
+    } catch {}
+  };
+
   const loadMemories = async () => {
     try {
       const res = await client.listMemories(workspaceRoot);
@@ -233,6 +261,7 @@ export const SettingsView: React.FC<Props> = ({
       .catch(() => {});
     void loadMemories();
     void loadChromePermissions();
+    void loadChromeExtStatus();
   }, [client, workspaceRoot]);
 
   useEffect(() => {
@@ -620,7 +649,7 @@ export const SettingsView: React.FC<Props> = ({
         <div className="panel-card" data-testid="settings-upgrade-plans-card" style={{ display: 'grid', gap: 14 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <Sparkles size={16} color="var(--accent-blue)" />
+              <Crown size={16} color="var(--accent-blue)" />
               <strong>Upgrade Plan (UZS Tiers)</strong>
             </div>
             <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
@@ -1172,6 +1201,129 @@ export const SettingsView: React.FC<Props> = ({
           </div>
         </div>
 
+        <div className="panel-card" data-testid="settings-chrome-extension-card" style={{ display: 'grid', gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <Puzzle size={16} color="var(--text-muted)" />
+              <strong>{t('settings.chromeExtTitle')}</strong>
+              <span
+                className={`badge ${chromeExtStatus?.bridge?.connected ? 'ok' : ''}`}
+                data-testid="chrome-ext-connection-badge"
+              >
+                {chromeExtStatus?.bridge?.connected
+                  ? t('settings.chromeExtConnected')
+                  : t('settings.chromeExtWaiting')}
+              </span>
+            </div>
+            <button
+              type="button"
+              className="pill-btn"
+              style={{ minHeight: 28, fontSize: 12 }}
+              onClick={() => void loadChromeExtStatus()}
+            >
+              <RefreshCw size={12} /> Refresh
+            </button>
+          </div>
+          <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
+            {t('settings.chromeExtDesc')}
+          </div>
+
+          {chromeExtStatus?.bridge?.connected && chromeExtStatus.bridge.active_title && (
+            <div style={{ fontSize: 12, color: 'var(--ok)', background: 'var(--chrome)', padding: '6px 10px', borderRadius: 8, border: '1px solid var(--border)' }}>
+              Active tab: <strong>{chromeExtStatus.bridge.active_title}</strong> ({chromeExtStatus.bridge.active_url || ''})
+            </div>
+          )}
+
+          {chromeExtStatus?.extension_dir && (
+            <div
+              className="privacy-sensitive"
+              style={{
+                fontSize: 11.5,
+                fontFamily: 'var(--font-mono)',
+                padding: '6px 10px',
+                borderRadius: 8,
+                background: 'var(--chrome)',
+                border: '1px solid var(--border)',
+                color: 'var(--text-muted)',
+                wordBreak: 'break-all',
+              }}
+              data-testid="chrome-ext-dir-path"
+            >
+              {chromeExtStatus.extension_dir}
+            </div>
+          )}
+
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+            {browserProfiles.length > 0 && (
+              <StudioSelect
+                compact
+                ariaLabel="Target Chrome Profile"
+                value={chromeExtProfileId || browserProfiles[0]?.id || ''}
+                onChange={(val) => setChromeExtProfileId(val)}
+                options={browserProfiles.map((p) => ({
+                  value: p.id,
+                  label: `${p.name}${p.profile_directory ? ` (${p.profile_directory})` : ''}`,
+                }))}
+              />
+            )}
+            <button
+              type="button"
+              className="pill-btn primary"
+              data-testid="chrome-ext-install-launch-btn"
+              disabled={chromeExtBusy}
+              onClick={async () => {
+                setChromeExtBusy(true);
+                setChromeExtNotice('');
+                try {
+                  const res = await client.extractChromeExtension({
+                    profile_id: chromeExtProfileId || browserProfiles[0]?.id || undefined,
+                    launch_chrome: true,
+                  });
+                  await loadChromeExtStatus();
+                  setChromeExtNotice(
+                    res.message || `Extension prepared at ${res.extension_dir}`,
+                  );
+                } catch (err: any) {
+                  setChromeExtNotice(`Error: ${err?.message || 'Extension launch failed'}`);
+                } finally {
+                  setChromeExtBusy(false);
+                }
+              }}
+            >
+              <Globe size={13} /> {t('settings.chromeExtInstall')}
+            </button>
+            <button
+              type="button"
+              className="pill-btn"
+              data-testid="chrome-ext-copy-path-btn"
+              onClick={async () => {
+                let targetPath = chromeExtStatus?.extension_dir || '';
+                if (!targetPath) {
+                  try {
+                    const res = await client.extractChromeExtension({ launch_chrome: false });
+                    targetPath = res.extension_dir;
+                    await loadChromeExtStatus();
+                  } catch {}
+                }
+                if (targetPath && navigator.clipboard) {
+                  await navigator.clipboard.writeText(targetPath).catch(() => {});
+                  setChromeExtCopied(true);
+                  window.setTimeout(() => setChromeExtCopied(false), 1800);
+                }
+              }}
+            >
+              {chromeExtCopied ? <Check size={13} /> : <Copy size={13} />}{' '}
+              {chromeExtCopied ? 'Copied Path' : t('settings.chromeExtCopyPath')}
+            </button>
+          </div>
+
+          {chromeExtNotice && (
+            <div style={{ fontSize: 12, color: chromeExtNotice.startsWith('Error') ? 'var(--danger)' : 'var(--text-muted)', lineHeight: 1.45 }}>
+              {chromeExtNotice}
+            </div>
+          )}
+        </div>
+
         <div className="panel-card" data-testid="settings-updates-card" style={{ display: 'grid', gap: 10 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -1276,6 +1428,47 @@ export const SettingsView: React.FC<Props> = ({
           </div>
         </div>
 
+        <div className="panel-card" data-testid="settings-language-card" style={{ display: 'grid', gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <Globe size={16} color="var(--text-muted)" />
+              <strong>{t('settings.languageTitle')}</strong>
+            </div>
+            <span className="badge ok">
+              {SUPPORTED_LOCALES.find((l) => l.id === locale)?.nativeLabel || 'English'}
+            </span>
+          </div>
+          <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
+            {t('settings.languageDesc')}
+          </div>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            {SUPPORTED_LOCALES.map((loc) => (
+              <button
+                key={loc.id}
+                type="button"
+                className={`pill-btn ${locale === loc.id ? 'primary' : ''}`}
+                data-testid={`settings-lang-${loc.id}`}
+                onClick={() => {
+                  const changed = loc.id !== locale;
+                  setLocale(loc.id);
+                  void client
+                    .req('/api/settings', {
+                      method: 'PUT',
+                      body: JSON.stringify({ scope: 'global', key: 'ui_locale', value: loc.id }),
+                    })
+                    .catch(() => {});
+                  if (changed) {
+                    setRestartPromptLocale(loc.id);
+                  }
+                }}
+              >
+                <span style={{ fontWeight: 600 }}>{loc.flagCode}</span>
+                <span>{loc.nativeLabel}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+
         <div className="panel-card" style={{ display: 'grid', gap: 10 }}>
           <strong>Appearance &amp; Typography</strong>
           <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'center' }}>
@@ -1347,12 +1540,12 @@ export const SettingsView: React.FC<Props> = ({
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <Volume2 size={16} color="var(--text-muted)" />
-              <strong>Voice Mode (OpenRouter Speech &amp; STT)</strong>
+              <strong>Voice Mode (Speech &amp; STT)</strong>
             </div>
-            <span className="badge ok">OpenRouter Voice</span>
+            <span className="badge ok">Studio Voice</span>
           </div>
           <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
-            Speak with Push-to-Talk microphone and click Listen on any assistant message to synthesize natural speech via OpenRouter.
+            Speak with Push-to-Talk microphone and click Listen on any assistant message to synthesize natural speech.
           </div>
 
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10 }}>
@@ -1426,13 +1619,64 @@ export const SettingsView: React.FC<Props> = ({
               type="button"
               className="pill-btn"
               data-testid="settings-restart-app-btn"
-              onClick={() => void restartDesktopApp()}
+              onClick={() => void restartDesktopApp(client)}
             >
               <RotateCw size={14} /> Restart App
             </button>
           </div>
         </div>
       </div>
+
+      {restartPromptLocale && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t('settings.languageSavedRestartTitle')}
+          data-testid="language-restart-modal"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setRestartPromptLocale(null);
+          }}
+        >
+          <div className="modal-dialog" style={{ maxWidth: 440, display: 'grid', gap: 12 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <RotateCw size={16} color="var(--accent-blue)" />
+              <strong style={{ fontSize: 15 }}>{t('settings.languageSavedRestartTitle')}</strong>
+            </div>
+            <div style={{ fontSize: 13, lineHeight: 1.5, color: 'var(--text-muted)' }}>
+              {t('settings.languageSavedRestartBody')}
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
+              <button
+                type="button"
+                className="pill-btn"
+                data-testid="language-restart-later-btn"
+                disabled={restartingApp}
+                onClick={() => setRestartPromptLocale(null)}
+              >
+                {t('settings.restartLater')}
+              </button>
+              <button
+                type="button"
+                className="pill-btn primary"
+                data-testid="language-restart-now-btn"
+                disabled={restartingApp}
+                onClick={async () => {
+                  setRestartingApp(true);
+                  try {
+                    await restartDesktopApp(client);
+                  } finally {
+                    setRestartingApp(false);
+                    setRestartPromptLocale(null);
+                  }
+                }}
+              >
+                <RotateCw size={13} className={restartingApp ? 'studio-spin' : ''} /> {t('settings.restartNow')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

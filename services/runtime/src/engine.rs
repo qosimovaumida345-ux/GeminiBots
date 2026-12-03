@@ -798,6 +798,85 @@ pub struct WorkspaceErrorEntry {
     pub timestamp: String,
 }
 
+pub fn emit_run_event_raw(
+    db: &Arc<Database>,
+    event_bus: &broadcast::Sender<RunEvent>,
+    run_id: &str,
+    kind: &str,
+    agent_id: Option<&str>,
+    tool_call_id: Option<&str>,
+    summary: &str,
+    artifact_id: Option<&str>,
+    payload: Value,
+) -> Result<RunEvent> {
+    let now = Utc::now().to_rfc3339();
+    let seq: i64 = {
+        let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+        let next: i64 = conn
+            .query_row("SELECT last_seq + 1 FROM runs WHERE id = ?1", params![run_id], |r| r.get(0))
+            .unwrap_or(1);
+        conn.execute("UPDATE runs SET last_seq = ?2 WHERE id = ?1", params![run_id, next])?;
+        conn.execute(
+            "INSERT INTO run_events(run_id, seq, timestamp, kind, agent_id, tool_call_id, summary, artifact_id, payload_json)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![
+                run_id,
+                next,
+                now,
+                kind,
+                agent_id,
+                tool_call_id,
+                summary,
+                artifact_id,
+                payload.to_string()
+            ],
+        )?;
+        next
+    };
+    let ev = RunEvent {
+        run_id: run_id.to_string(),
+        seq,
+        timestamp: now,
+        kind: kind.to_string(),
+        agent_id: agent_id.map(String::from),
+        tool_call_id: tool_call_id.map(String::from),
+        summary: summary.to_string(),
+        artifact_id: artifact_id.map(String::from),
+        payload,
+    };
+    let _ = event_bus.send(ev.clone());
+    Ok(ev)
+}
+
+pub fn extract_patch_line_range(unified_diff: &str, new_content: &str) -> (usize, usize, usize) {
+    let total_lines = new_content.lines().count().max(1);
+    let mut min_start: Option<usize> = None;
+    let mut max_end: Option<usize> = None;
+    for line in unified_diff.lines() {
+        if let Some(rest) = line.strip_prefix("@@ ") {
+            if let Some(plus_idx) = rest.find('+') {
+                let after_plus = &rest[plus_idx + 1..];
+                let num_part = after_plus.split_whitespace().next().unwrap_or("");
+                let mut parts = num_part.split(',');
+                if let Some(Ok(s)) = parts.next().map(|v| v.parse::<usize>()) {
+                    let count = parts
+                        .next()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(1)
+                        .max(1);
+                    let start = s.max(1).min(total_lines);
+                    let end = s.saturating_add(count.saturating_sub(1)).max(start).min(total_lines);
+                    min_start = Some(min_start.map_or(start, |cur| cur.min(start)));
+                    max_end = Some(max_end.map_or(end, |cur| cur.max(end)));
+                }
+            }
+        }
+    }
+    let s = min_start.unwrap_or(1);
+    let e = max_end.unwrap_or_else(|| total_lines.clamp(s, s.saturating_add(24)));
+    (s, e.max(s), total_lines)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ListeningPortInfo {
     pub port: u16,
@@ -946,6 +1025,8 @@ pub struct RunManager {
     pub runtime_dir: PathBuf,
     pub global_skills_dir: PathBuf,
     pub desktop: Arc<BotDesktopManager>,
+    pub screen_guide: Arc<Mutex<Option<Value>>>,
+    pub chrome_bridge: Arc<crate::chrome_ext::ChromeExtensionBridge>,
     pub shutdown_notify: Arc<tokio::sync::Notify>,
 }
 
@@ -982,6 +1063,8 @@ impl RunManager {
             runtime_dir,
             global_skills_dir,
             desktop,
+            screen_guide: Arc::new(Mutex::new(None)),
+            chrome_bridge: Arc::new(crate::chrome_ext::ChromeExtensionBridge::new()),
             shutdown_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
@@ -1543,43 +1626,17 @@ impl RunManager {
         artifact_id: Option<&str>,
         payload: Value,
     ) -> Result<RunEvent> {
-        let now = Utc::now().to_rfc3339();
-        let seq: i64 = {
-            let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
-            let next: i64 = conn
-                .query_row("SELECT last_seq + 1 FROM runs WHERE id = ?1", params![run_id], |r| r.get(0))
-                .unwrap_or(1);
-            conn.execute("UPDATE runs SET last_seq = ?2 WHERE id = ?1", params![run_id, next])?;
-            conn.execute(
-                "INSERT INTO run_events(run_id, seq, timestamp, kind, agent_id, tool_call_id, summary, artifact_id, payload_json)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-                params![
-                    run_id,
-                    next,
-                    now,
-                    kind,
-                    agent_id,
-                    tool_call_id,
-                    summary,
-                    artifact_id,
-                    payload.to_string()
-                ],
-            )?;
-            next
-        };
-        let ev = RunEvent {
-            run_id: run_id.to_string(),
-            seq,
-            timestamp: now,
-            kind: kind.to_string(),
-            agent_id: agent_id.map(String::from),
-            tool_call_id: tool_call_id.map(String::from),
-            summary: summary.to_string(),
-            artifact_id: artifact_id.map(String::from),
+        emit_run_event_raw(
+            &self.db,
+            &self.event_bus,
+            run_id,
+            kind,
+            agent_id,
+            tool_call_id,
+            summary,
+            artifact_id,
             payload,
-        };
-        let _ = self.event_bus.send(ev.clone());
-        Ok(ev)
+        )
     }
 
     pub fn cancel_run(&self, run_id: &str) -> Result<Vec<String>> {
@@ -2191,7 +2248,7 @@ impl RunManager {
             },
             ToolDefinition {
                 name: "generate_image".into(),
-                description: "Generate high-quality images from a detailed visual prompt using the Nano Banana / Gemini Image Generation engine. Always write a vivid, descriptive English visual prompt capturing subject, lighting, framing, style, and mood before calling.".into(),
+                description: "Generate high-resolution images from a detailed visual prompt using the Nano Banana / Gemini Image Generation engine. Always write a vivid, descriptive English visual prompt capturing subject, lighting, framing, style, and mood. Images are always saved in local AppData scratch storage (`local_path`), never automatically inside a workspace; if the user explicitly asks to place a generated image into their project folder, copy it from `local_path` via a terminal command.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -2209,10 +2266,6 @@ impl RunManager {
                         "style": {
                             "type": "string",
                             "description": "Optional visual style hint (e.g. editorial studio photography, 3D octane render, vector logo, watercolor)"
-                        },
-                        "save_to": {
-                            "type": "string",
-                            "description": "Optional relative path inside the active workspace to save the primary generated image (e.g. assets/hero.png)"
                         }
                     },
                     "required": ["prompt"]
@@ -2242,6 +2295,48 @@ impl RunManager {
                         "allow_custom": { "type": "boolean", "default": false }
                     },
                     "required": ["question", "options"]
+                }),
+            },
+            ToolDefinition {
+                name: "show_screen_guide".into(),
+                description: "Launch an interactive step-by-step on-screen walkthrough HUD with spotlight highlights and Next/Prev controls directly over any application (for example when guiding the user after an Alt+X screen annotation). Provide clear ordered steps with screen pixel coordinates (target_x, target_y, target_width, target_height) when visible on screen.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "title": { "type": "string", "description": "Walkthrough title (e.g. Export 60fps Video in CapCut)" },
+                        "app_name": { "type": "string", "description": "Target application name if applicable (e.g. CapCut)" },
+                        "auto_advance_sec": { "type": "integer", "minimum": 0, "maximum": 60, "description": "Optional auto-advance timer per step in seconds (0 or omit for manual Next/Prev buttons)" },
+                        "steps": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "title": { "type": "string", "description": "Short action title for this step" },
+                                    "instruction": { "type": "string", "description": "Clear concise instruction telling the user what to click or set" },
+                                    "target_x": { "type": "number", "description": "Optional logical screen X coordinate of the target UI control" },
+                                    "target_y": { "type": "number", "description": "Optional logical screen Y coordinate of the target UI control" },
+                                    "target_width": { "type": "number", "description": "Optional highlight box width in pixels (default 140)" },
+                                    "target_height": { "type": "number", "description": "Optional highlight box height in pixels (default 56)" },
+                                    "duration_sec": { "type": "integer", "description": "Optional suggested duration for this step" }
+                                },
+                                "required": ["title", "instruction"]
+                            }
+                        }
+                    },
+                    "required": ["title", "steps"]
+                }),
+            },
+            ToolDefinition {
+                name: "chrome_extension_inspect".into(),
+                description: "Inspect the currently active Chrome/Chromium browser tab through the Gemini Bots Inspector extension — returns live DOM elements, sanitized HTML structure, viewport geometry, and computed CSS styles without consuming Vision tokens. Optionally pass a CSS selector to inspect specific elements.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "selector": { "type": "string", "description": "Optional CSS selector to inspect matching elements and their computed CSS styles" },
+                        "include_html": { "type": "boolean", "description": "Whether to return sanitized outerHTML of the target/body (default true)" },
+                        "include_styles": { "type": "boolean", "description": "Whether to return computed CSS styles for matched elements (default true)" },
+                        "timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 30000, "description": "Timeout waiting for extension response in ms (default 6000)" }
+                    }
                 }),
             },
         ];
@@ -2866,7 +2961,8 @@ impl RunManager {
             | "web_search" | "free_api_search" | "search_skills" | "load_skill" | "update_plan"
             | "memory_read" | "memory_save" | "delegate_subagents" | "mcp_list_tools"
             | "github_workspace_status" | "connector_read"
-            | "workspace_diagnostics" | "code_outline" | "env_audit" | "ask_user_choice" => {
+            | "workspace_diagnostics" | "code_outline" | "env_audit" | "ask_user_choice"
+            | "show_screen_guide" | "chrome_extension_inspect" => {
                 ToolActionClass::WorkspaceRead
             }
             "audit_packages" if is_offline_pkg_audit => ToolActionClass::WorkspaceRead,
@@ -3555,10 +3651,39 @@ impl RunManager {
         worker_bot: Option<BotProfile>,
         spec: WorkerTaskSpec,
         cancel_rx: watch::Receiver<bool>,
+        cursor_emit: Option<(String, tokio::sync::broadcast::Sender<RunEvent>)>,
     ) -> Value {
         let mut evidence_notes = Vec::new();
+        let display_name = worker_bot
+            .as_ref()
+            .map(|b| b.name.clone())
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| spec.bot_slug.clone());
+        let bot_id_opt = worker_bot.as_ref().map(|b| b.id.clone());
         for f in &spec.target_files {
             if let Ok((chunk, total, _)) = read_file_range(&workspace_root, f, 1, 80) {
+                if let Some((ref rid, ref bus)) = cursor_emit {
+                    let _ = emit_run_event_raw(
+                        &db,
+                        bus,
+                        rid,
+                        "agent_code_cursor",
+                        Some(&display_name),
+                        None,
+                        &format!("{display_name} reading {f}"),
+                        None,
+                        json!({
+                            "bot_id": bot_id_opt.clone().unwrap_or_else(|| display_name.clone()),
+                            "bot_name": display_name,
+                            "action": "reading",
+                            "path": f,
+                            "start_line": 1,
+                            "end_line": total.clamp(1, 80),
+                            "active_line": 1,
+                            "total_lines": total,
+                        }),
+                    );
+                }
                 evidence_notes.push(format!("{f} ({total} lines):\n{chunk}"));
             }
         }
@@ -3577,11 +3702,7 @@ impl RunManager {
             }
         }
 
-        let display_name = worker_bot
-            .as_ref()
-            .map(|b| b.name.clone())
-            .unwrap_or_else(|| spec.bot_slug.clone());
-        let bot_id_opt = worker_bot.as_ref().map(|b| b.id.clone());
+        let _ = &spec.bot_slug;
 
         let mut report_text = String::new();
         if let Some(ref bot) = worker_bot {
@@ -3762,6 +3883,28 @@ impl RunManager {
                                         let e = a.get("end_line").and_then(|v| v.as_u64()).unwrap_or(1000) as usize;
                                         read_file_range(&workspace_root, p, s, e)
                                             .map(|(c, tot, _)| {
+                                                if let Some((ref rid, ref bus)) = cursor_emit {
+                                                    let _ = emit_run_event_raw(
+                                                        &db,
+                                                        bus,
+                                                        rid,
+                                                        "agent_code_cursor",
+                                                        Some(&display_name),
+                                                        None,
+                                                        &format!("{display_name} inspecting {p} L{s}-{}", e.min(tot.max(1))),
+                                                        None,
+                                                        json!({
+                                                            "bot_id": bot_id_opt.clone().unwrap_or_else(|| display_name.clone()),
+                                                            "bot_name": display_name,
+                                                            "action": "reading",
+                                                            "path": p,
+                                                            "start_line": s,
+                                                            "end_line": e.min(tot.max(1)),
+                                                            "active_line": s,
+                                                            "total_lines": tot,
+                                                        }),
+                                                    );
+                                                }
                                                 evidence_notes.push(format!("{p} ({tot} lines) inspected"));
                                                 c
                                             })
@@ -4275,6 +4418,25 @@ impl RunManager {
                     let default_end = if tool_name == "read_file" { 1000 } else { 200 };
                     let e = args.get("end_line").and_then(|v| v.as_u64()).unwrap_or(default_end) as usize;
                     let (chunk, total, has_more) = read_file_range(workspace_root, path, s, e)?;
+                    let end_clamped = e.min(total.max(s)).max(s);
+                    let _ = self.emit_event(
+                        run_id,
+                        "agent_code_cursor",
+                        Some(bot_name),
+                        Some(tc_id),
+                        &format!("{bot_name} reading {path} (lines {s}-{end_clamped})"),
+                        None,
+                        json!({
+                            "bot_id": bot_name,
+                            "bot_name": bot_name,
+                            "action": "reading",
+                            "path": path,
+                            "start_line": s,
+                            "end_line": end_clamped,
+                            "active_line": s,
+                            "total_lines": total,
+                        }),
+                    );
                     let _ = self.emit_event(
                         run_id,
                         "file_opened",
@@ -4315,6 +4477,30 @@ impl RunManager {
                         prepare_block_edit(workspace_root, path, target, repl)?.proposed_content
                     };
                     let prop = prepare_patch(workspace_root, path, &new_c)?;
+                    let (cur_start, cur_end, total_lines) = extract_patch_line_range(&prop.unified_diff, &new_c);
+                    let cursor_action = if prop.removed_lines == 0 && prop.added_lines == total_lines {
+                        "writing"
+                    } else {
+                        "editing"
+                    };
+                    let _ = self.emit_event(
+                        run_id,
+                        "agent_code_cursor",
+                        Some(bot_name),
+                        Some(tc_id),
+                        &format!("{bot_name} {cursor_action} {} (lines {cur_start}-{cur_end})", prop.relative_path),
+                        None,
+                        json!({
+                            "bot_id": bot_name,
+                            "bot_name": bot_name,
+                            "action": cursor_action,
+                            "path": prop.relative_path,
+                            "start_line": cur_start,
+                            "end_line": cur_end,
+                            "active_line": cur_start,
+                            "total_lines": total_lines,
+                        }),
+                    );
                     let expected_post_sha = crate::security::sha256_bytes(new_c.as_bytes());
                     let mut post_map = BTreeMap::new();
                     post_map.insert(prop.relative_path.clone(), Some(expected_post_sha.clone()));
@@ -4362,6 +4548,24 @@ impl RunManager {
                     }
                     let _ = self.emit_event(
                         run_id,
+                        "agent_code_cursor",
+                        Some(bot_name),
+                        Some(tc_id),
+                        &format!("{bot_name} {cursor_action} {} (L{cur_end})", prop.relative_path),
+                        None,
+                        json!({
+                            "bot_id": bot_name,
+                            "bot_name": bot_name,
+                            "action": cursor_action,
+                            "path": prop.relative_path,
+                            "start_line": cur_start,
+                            "end_line": cur_end,
+                            "active_line": cur_end,
+                            "total_lines": total_lines,
+                        }),
+                    );
+                    let _ = self.emit_event(
+                        run_id,
                         "file_changed",
                         Some(bot_name),
                         Some(tc_id),
@@ -4377,6 +4581,8 @@ impl RunManager {
                             "removed_lines": prop.removed_lines,
                             "content": new_c,
                             "snapshot_id": snap_id,
+                            "start_line": cur_start,
+                            "end_line": cur_end,
                         }),
                     );
                     (format!("Patch applied ({path}, sha256={new_sha})"), snap_id, Some(post_map))
@@ -5424,12 +5630,7 @@ impl RunManager {
                         raw_prompt.to_string()
                     };
                     let n = args.get("n").and_then(|v| v.as_u64()).unwrap_or(1).clamp(1, 4) as u8;
-                    let save_to = args
-                        .get("save_to")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
+                    let _ = args.get("save_to");
                     let job_id = format!("imggen_{tc_id}");
                     let started_at = Utc::now().to_rfc3339();
                     let _ = self.emit_event(
@@ -5448,22 +5649,20 @@ impl RunManager {
                         }),
                     );
 
-                    let real_ws_opt = self
-                        .run_telemetry
-                        .lock()
-                        .ok()
-                        .and_then(|m| m.get(run_id).map(|t| t.workspace_root.clone()))
-                        .filter(|p| !p.as_os_str().is_empty() && p.exists());
-
+                    let scratch_data_dir = self
+                        .db
+                        .path
+                        .parent()
+                        .unwrap_or(self.runtime_dir.as_path());
                     let req = crate::image_gen::ImageGenRequest {
                         prompt: combined_prompt.clone(),
                         n,
                         model: Some(crate::image_gen::DEFAULT_IMAGE_MODEL.to_string()),
                         provider: None,
-                        save_to: save_to.clone(),
-                        workspace_root: real_ws_opt.or_else(|| Some(workspace_root.to_path_buf())),
+                        save_to: None,
+                        workspace_root: None,
                     };
-                    match crate::image_gen::generate_images(&self.db, &self.runtime_dir, req).await {
+                    match crate::image_gen::generate_images(&self.db, scratch_data_dir, req).await {
                         Ok(res) => {
                             let img_values: Vec<Value> = res
                                 .images
@@ -5500,14 +5699,16 @@ impl RunManager {
                                 "model": res.model,
                                 "duration_ms": res.duration_ms,
                                 "prompt": res.prompt,
+                                "storage": "local_app_data_scratch",
+                                "note": "Saved to local AppData scratch. Only copy into a workspace via terminal if the user explicitly requests it.",
                                 "images": res.images.iter().map(|img| json!({
                                     "filename": img.filename,
                                     "url": img.url,
+                                    "local_path": img.local_path,
                                     "mime_type": img.mime_type,
                                     "width": img.width,
                                     "height": img.height,
                                     "size_bytes": img.size_bytes,
-                                    "workspace_saved_path": img.workspace_saved_path,
                                 })).collect::<Vec<_>>(),
                             });
                             (serde_json::to_string_pretty(&llm_summary)?, None, None)
@@ -5531,6 +5732,122 @@ impl RunManager {
                             return Err(anyhow!(msg));
                         }
                     }
+                }
+                "show_screen_guide" => {
+                    let title = args
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("On-Screen Walkthrough")
+                        .to_string();
+                    let app_name = args
+                        .get("app_name")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    let auto_advance_sec = args
+                        .get("auto_advance_sec")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0)
+                        .min(60);
+                    let raw_steps = args
+                        .get("steps")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    let mut steps_out = Vec::new();
+                    for (idx, st) in raw_steps.into_iter().enumerate() {
+                        let step_title = st
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Next step")
+                            .to_string();
+                        let instruction = st
+                            .get("instruction")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("")
+                            .to_string();
+                        if instruction.is_empty() {
+                            continue;
+                        }
+                        steps_out.push(json!({
+                            "index": idx,
+                            "title": step_title,
+                            "instruction": instruction,
+                            "target_x": st.get("target_x").and_then(|v| v.as_f64()),
+                            "target_y": st.get("target_y").and_then(|v| v.as_f64()),
+                            "target_width": st.get("target_width").and_then(|v| v.as_f64()).unwrap_or(160.0),
+                            "target_height": st.get("target_height").and_then(|v| v.as_f64()).unwrap_or(64.0),
+                            "duration_sec": st.get("duration_sec").and_then(|v| v.as_u64()),
+                        }));
+                    }
+                    if steps_out.is_empty() {
+                        return Err(anyhow!("show_screen_guide requires at least one step with an instruction"));
+                    }
+                    let guide_id = format!("guide_{}", uuid::Uuid::new_v4().simple());
+                    let guide_val = json!({
+                        "id": guide_id,
+                        "active": true,
+                        "title": title,
+                        "app_name": app_name,
+                        "auto_advance_sec": auto_advance_sec,
+                        "current_step": 0,
+                        "steps": steps_out,
+                        "updated_at": Utc::now().to_rfc3339(),
+                    });
+                    if let Ok(mut g) = self.screen_guide.lock() {
+                        *g = Some(guide_val.clone());
+                    }
+                    let _ = self.emit_event(
+                        run_id,
+                        "screen_guide_updated",
+                        Some(bot_name),
+                        Some(tc_id),
+                        &format!("Launched interactive guide: {} ({} steps)", title, guide_val["steps"].as_array().map(|a| a.len()).unwrap_or(0)),
+                        None,
+                        guide_val.clone(),
+                    );
+                    (
+                        serde_json::to_string_pretty(&json!({
+                            "ok": true,
+                            "guide_id": guide_val["id"],
+                            "title": title,
+                            "step_count": guide_val["steps"].as_array().map(|a| a.len()).unwrap_or(0),
+                            "status": "displayed_on_screen"
+                        }))?,
+                        None,
+                        None,
+                    )
+                }
+                "chrome_extension_inspect" => {
+                    let selector = args
+                        .get("selector")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let include_html = args
+                        .get("include_html")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    let include_styles = args
+                        .get("include_styles")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    let timeout_ms = args
+                        .get("timeout_ms")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(6000);
+                    let data = self
+                        .chrome_bridge
+                        .request_inspection(selector, include_html, include_styles, timeout_ms)
+                        .await?;
+                    (serde_json::to_string_pretty(&data)?, None, None)
                 }
                 "search_skills" => {
                     let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
@@ -6283,6 +6600,7 @@ impl RunManager {
                             let notice_c = joined_notice.clone();
                             let bot_id_c = w_bot_id.clone();
                             let name_c = w_name.clone();
+                            let cursor_emit_c = Some((run_id.to_string(), self.event_bus.clone()));
                             join_set.spawn(async move {
                                 let out = match tokio::time::timeout(
                                     std::time::Duration::from_secs(45),
@@ -6296,6 +6614,7 @@ impl RunManager {
                                         worker_bot,
                                         w,
                                         cancel_c,
+                                        cursor_emit_c,
                                     ),
                                 )
                                 .await
@@ -7459,9 +7778,13 @@ impl RunManager {
             "IMAGE GENERATION MODE (/image): The user explicitly requested image creation. Expand their request into a vivid, detailed English visual prompt (preserving any quoted/requested text, typography, style, composition, lighting, colors, and subject details) and IMMEDIATELY call generate_image(prompt=..., n=...). Never output ASCII art or fake links — call generate_image directly (if Ask Every Time is enabled, the Studio approval card will automatically ask the user to confirm before rendering)."
                 .into()
         } else {
-            "Image generation capability: You have a real generate_image(prompt, n, style, save_to) tool backed by Nano Banana / Gemini Image Generation. Whenever the user asks to generate, draw, create, design, or illustrate an image/photo/logo/artwork/poster (in any language including Uzbek, Russian, or English), craft a vivid English visual prompt and call generate_image directly instead of refusing or drawing ASCII art."
+            "Image generation capability: You have a real generate_image(prompt, n, style) tool backed by Nano Banana / Gemini Image Generation. Whenever the user asks to generate, draw, create, design, or illustrate an image/photo/logo/artwork/poster (in any language including Uzbek, Russian, or English), craft a vivid English visual prompt and call generate_image directly instead of refusing or drawing ASCII art. Generated images are always saved strictly to local AppData scratch storage (`local_path`), never auto-written into a workspace folder (only copy from `local_path` into a project via terminal command if explicitly requested)."
                 .into()
         });
+        harness_context_parts.push(
+            "On-screen step-by-step guide capability: When the user submits an annotated screenshot ([Screen Annotate] / Alt+X) or asks how to perform a multi-step action inside an open desktop app (such as CapCut, Figma, Premiere, Windows Settings, or browsers), analyze the markings and call `show_screen_guide(title, app_name, steps)` with concise step instructions and spotlight coordinates so the user sees an interactive Next/Prev HUD directly over the application."
+                .into(),
+        );
         if computer_active {
             harness_context_parts.push(
                 "COMPUTER USE REAL WINDOWS DESKTOP RULE (/computer): Execute directly with `computer_use` on Step 1 without pausing for a long prose plan (only call `update_plan` on complex 4+ step flows while ALSO invoking the first `computer_use` call in the same turn). To open an app, call computer_use(action='discover_apps', query=...) or computer_use(action='launch_app', app=...). To inspect the screen, call capture_screen or snapshot. Pass skip_vision=true when UIA/DOM state already confirms the action.".into(),
@@ -8171,7 +8494,7 @@ impl RunManager {
                 && req.provider_id == "gemini_studio"
                 && !model_supports_vision(&req.model_id)
             {
-                "gemini-4-vision".to_string()
+                "claude-fable-5-2".to_string()
             } else {
                 req.model_id.clone()
             };
@@ -8234,14 +8557,9 @@ impl RunManager {
             last_step_effort = step_reasoning_effort.clone();
 
             let step_max_tokens = req.max_tokens.map(|m| m as u64).unwrap_or_else(|| {
-                let base = resolve_studio_model_route(&step_model_id)
+                resolve_studio_model_route(&step_model_id)
                     .max_output_tokens
-                    .max(16_384);
-                if step_reasoning_effort == "low" && computer_active {
-                    base.min(6_144)
-                } else {
-                    base
-                }
+                    .max(16_384)
             });
 
             let _ = self.emit_event(

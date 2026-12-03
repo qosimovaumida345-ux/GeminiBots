@@ -9,7 +9,6 @@ import {
   RefreshCw,
   RotateCcw,
   Rows2,
-  Sparkles,
   X,
 } from 'lucide-react';
 import type {
@@ -698,7 +697,7 @@ export const VisualDiffPanel: React.FC<VisualDiffPanelProps> = ({
                         disabled={isAnyBusy}
                         onClick={() => void handleResolveGitConflict(conflictFile.path, 'ai')}
                       >
-                        <Sparkles size={11} /> AI Resolve
+                        <GitMerge size={11} /> AI Resolve
                       </button>
                     </div>
                   )}
@@ -779,7 +778,7 @@ export const VisualDiffPanel: React.FC<VisualDiffPanelProps> = ({
                                 disabled={isAnyBusy}
                                 onClick={() => void handleResolveGitConflict(conflictFile.path, 'ai', hunkNum)}
                               >
-                                <Sparkles size={11} /> AI Resolve
+                                <GitMerge size={11} /> AI Resolve
                               </button>
                             </div>
                           </div>

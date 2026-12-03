@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { CalendarClock, Loader2, Sparkles, X } from 'lucide-react';
+import { CalendarClock, Loader2, Save, X } from 'lucide-react';
 import type { SaveSkillPayload } from '../lib/runtime';
 
 export interface SaveSkillModalProps {
@@ -97,7 +97,7 @@ export const SaveSkillModal: React.FC<SaveSkillModalProps> = ({
       >
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <Sparkles size={16} color="var(--accent-blue)" />
+            <Save size={16} color="var(--accent-blue)" />
             <h3 style={{ margin: 0, fontSize: 16 }}>Save Workflow as Skill</h3>
           </div>
           <button
@@ -247,7 +247,7 @@ export const SaveSkillModal: React.FC<SaveSkillModalProps> = ({
               data-testid="save-skill-submit-btn"
               disabled={saving || !name.trim()}
             >
-              {saving ? <Loader2 size={14} className="studio-spin" /> : <Sparkles size={14} />}
+              {saving ? <Loader2 size={14} className="studio-spin" /> : <Save size={14} />}
               {saving ? 'Saving...' : 'Save Skill'}
             </button>
           </div>

@@ -7,10 +7,10 @@ import {
   Image as ImageIcon,
   Maximize2,
   RotateCw,
-  Sparkles,
   X,
 } from 'lucide-react';
 import type { ActiveImageGenerationJob, GeneratedImageItem } from '../lib/runtime';
+import { useI18n } from '../lib/i18n';
 
 interface Props {
   job?: ActiveImageGenerationJob | null;
@@ -35,7 +35,7 @@ const drawDotMatrixFrame = (
 ) => {
   ctx.clearRect(0, 0, width, height);
 
-  // Subtle deep obsidian background gradient + center ambient bloom
+  // Matte obsidian monochrome background + soft pure white ambient bloom
   const bg = ctx.createRadialGradient(
     width * 0.5,
     height * 0.5,
@@ -44,13 +44,13 @@ const drawDotMatrixFrame = (
     height * 0.5,
     Math.max(width, height) * 0.68,
   );
-  bg.addColorStop(0, '#0C1428');
-  bg.addColorStop(0.55, '#070A12');
-  bg.addColorStop(1, '#04060B');
+  bg.addColorStop(0, '#141416');
+  bg.addColorStop(0.55, '#09090B');
+  bg.addColorStop(1, '#030304');
   ctx.fillStyle = bg;
   ctx.fillRect(0, 0, width, height);
 
-  // Soft center ambient cobalt glow
+  // Soft center ambient silver-white glow (strictly black & white)
   const glow = ctx.createRadialGradient(
     width * 0.5,
     height * 0.5,
@@ -59,9 +59,9 @@ const drawDotMatrixFrame = (
     height * 0.5,
     Math.min(width, height) * (0.34 + 0.08 * Math.sin(timeSec * 1.4)),
   );
-  glow.addColorStop(0, 'rgba(59, 130, 246, 0.22)');
-  glow.addColorStop(0.5, 'rgba(37, 99, 235, 0.08)');
-  glow.addColorStop(1, 'rgba(7, 10, 18, 0)');
+  glow.addColorStop(0, 'rgba(255, 255, 255, 0.14)');
+  glow.addColorStop(0.5, 'rgba(220, 220, 224, 0.05)');
+  glow.addColorStop(1, 'rgba(5, 5, 7, 0)');
   ctx.fillStyle = glow;
   ctx.fillRect(0, 0, width, height);
 
@@ -94,16 +94,14 @@ const drawDotMatrixFrame = (
       const revealBoost = progressRatio > 0 ? 0.12 + 0.18 * Math.min(1, progressRatio) : 0.12;
       const intensity = Math.max(0.08, Math.min(1, pulse * edgeMask + revealBoost * edgeMask));
 
-      const radius = 1.25 + intensity * 2.25;
+      const radius = 1.2 + intensity * 2.1;
 
-      // Cobalt (#1D4ED8) -> Electric Blue (#3B82F6) -> Luminous Cyan-Blue (#60A5FA)
-      const rr = Math.round(29 + intensity * 67);
-      const gg = Math.round(78 + intensity * 87);
-      const bb = Math.round(216 + intensity * 34);
-      const alpha = (0.22 + intensity * 0.72).toFixed(3);
+      // Pure Monochrome Zinc -> Silver -> Crisp White
+      const shade = Math.round(145 + intensity * 110);
+      const alpha = (0.18 + intensity * 0.76).toFixed(3);
 
       ctx.beginPath();
-      ctx.fillStyle = `rgba(${rr}, ${gg}, ${bb}, ${alpha})`;
+      ctx.fillStyle = `rgba(${shade}, ${shade}, ${shade}, ${alpha})`;
       ctx.arc(x, y, radius, 0, Math.PI * 2);
       ctx.fill();
     }
@@ -118,6 +116,7 @@ export const ImageGenerationCard: React.FC<Props> = ({
   onSaveToProject,
   workspaceRoot,
 }) => {
+  const { t } = useI18n();
   const effectiveImages = images && images.length > 0 ? images : job?.images || [];
   const isGenerating = job?.status === 'generating' && effectiveImages.length === 0;
   const isFailed = job?.status === 'failed' && effectiveImages.length === 0;
@@ -268,14 +267,14 @@ export const ImageGenerationCard: React.FC<Props> = ({
   };
 
   if (isGenerating && job) {
-    const labelCount = job.n > 1 ? `Creating ${job.n} images` : 'Creating image';
+    const labelCount = job.n > 1 ? `Creating ${job.n} images` : t('image.generating');
     return (
       <div className="image-gen-card" data-testid="image-gen-card" role="status" aria-live="polite">
         <div className="image-gen-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
-            <Sparkles size={14} color="#60a5fa" style={{ flexShrink: 0 }} />
+            <span className="image-gen-mono-dot" aria-hidden="true" />
             <span className="image-gen-title">{labelCount}</span>
-            <span className="badge blue" style={{ fontSize: 10.5 }}>
+            <span className="badge" style={{ fontSize: 10.5 }}>
               {job.model || 'gemini-web-image'}
             </span>
           </div>
@@ -345,11 +344,11 @@ export const ImageGenerationCard: React.FC<Props> = ({
     <div className="image-gen-card image-gen-reveal" data-testid="image-gen-card">
       <div className="image-gen-header">
         <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0, flexWrap: 'wrap' }}>
-          <ImageIcon size={14} color="#60a5fa" style={{ flexShrink: 0 }} />
+          <ImageIcon size={14} color="#f4f4f5" style={{ flexShrink: 0 }} />
           <span className="image-gen-title">
-            {effectiveImages.length === 1 ? 'Generated image' : `Generated ${effectiveImages.length} images`}
+            {effectiveImages.length === 1 ? t('image.generated') : `Generated ${effectiveImages.length} images`}
           </span>
-          <span className="badge blue" style={{ fontSize: 10.5 }}>
+          <span className="badge" style={{ fontSize: 10.5 }}>
             {modelLabel}
           </span>
           {durationLabel && <span className="badge num-tabular">{durationLabel}</span>}
