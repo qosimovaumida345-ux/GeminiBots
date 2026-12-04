@@ -2541,6 +2541,7 @@ export function App() {
             content: ev.payload.content !== undefined ? String(ev.payload.content) : undefined,
             beforeContent:
               typeof ev.payload.before_content === 'string' ? ev.payload.before_content : undefined,
+            changedAtMs: Date.now(),
           },
         }));
         if (isForeground) {

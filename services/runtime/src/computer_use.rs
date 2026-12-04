@@ -912,7 +912,7 @@ impl BotDesktopManager {
         #[cfg(windows)]
         if matches!(
             action.as_str(),
-            "click" | "double_click" | "right_click" | "type_text" | "set_text" | "move_cursor"
+            "click" | "double_click" | "right_click" | "type_text" | "set_text" | "move_cursor" | "press_key" | "scroll"
         ) {
             let sel_opt = args
                 .get("selector")
@@ -920,14 +920,26 @@ impl BotDesktopManager {
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             if let Some(sel) = sel_opt {
-                let mut has_cdp = self.cdp_session.lock().await.is_some();
-                if !has_cdp {
-                    has_cdp = self.ensure_native_chrome_devtools_attached().await;
-                }
-                if has_cdp {
-                    if let Ok(Some(st)) = self.try_cdp_selector_action(&action, sel, args).await {
-                        return Ok(st);
+                if matches!(
+                    action.as_str(),
+                    "click" | "double_click" | "right_click" | "type_text" | "set_text" | "move_cursor"
+                ) {
+                    let mut has_cdp = self.cdp_session.lock().await.is_some();
+                    if !has_cdp {
+                        has_cdp = self.ensure_native_chrome_devtools_attached().await;
                     }
+                    if has_cdp {
+                        if let Ok(Some(st)) = self.try_cdp_selector_action(&action, sel, args).await {
+                            return Ok(st);
+                        }
+                    }
+                }
+            } else if matches!(
+                action.as_str(),
+                "click" | "double_click" | "right_click" | "type_text" | "set_text" | "press_key" | "scroll"
+            ) {
+                if let Ok(Some(st)) = self.try_cdp_window_action(&action, args).await {
+                    return Ok(st);
                 }
             }
         }
@@ -1306,13 +1318,31 @@ impl BotDesktopManager {
                             .map(|l| PathBuf::from(l).join("GeminiBots").join("browser-profiles"))
                             .unwrap_or_else(|_| std::env::temp_dir().join("geminibots-browser-profiles"))
                     });
-                let pid_name = args
+                let explicit_pid = args
                     .get("profile_id")
                     .and_then(|v| v.as_str())
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("prof_work");
-                (base.join(pid_name), false)
+                    .filter(|s| !s.is_empty());
+                if let Some(pid_name) = explicit_pid {
+                    (base.join(pid_name), false)
+                } else {
+                    let prof_work_dir = base.join("prof_work");
+                    let work_has_prefs = prof_work_dir.join("Default").join("Preferences").is_file()
+                        || prof_work_dir.join("Preferences").is_file();
+                    let real_chrome_ud = std::env::var("LOCALAPPDATA")
+                        .ok()
+                        .map(|l| PathBuf::from(l).join("Google").join("Chrome").join("User Data"))
+                        .filter(|p| p.join("Default").join("Preferences").is_file());
+                    if !work_has_prefs {
+                        if let Some(ud) = real_chrome_ud {
+                            (ud, false)
+                        } else {
+                            (prof_work_dir, false)
+                        }
+                    } else {
+                        (prof_work_dir, false)
+                    }
+                }
             };
 
             let mut existing = self.cdp_session.lock().await;
@@ -1773,6 +1803,255 @@ impl BotDesktopManager {
             st.accessibility_summary = outcome.windows_summary;
             st.verified_text = outcome.verified_text;
             st.verification_ok = outcome.verification_ok;
+        });
+        Ok(Some(next_st))
+    }
+
+    #[cfg(windows)]
+    async fn try_cdp_window_action(
+        &self,
+        action: &str,
+        args: &Value,
+    ) -> Result<Option<BotComputerState>> {
+        let req_app = args
+            .get("app")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !req_app.is_empty()
+            && !matches!(
+                req_app.as_str(),
+                "chrome" | "google chrome" | "chrome.exe" | "edge" | "msedge" | "msedge.exe" | "brave" | "browser"
+            )
+        {
+            return Ok(None);
+        }
+
+        let target_is_browser = {
+            let mode_is_browser = self
+                .state
+                .lock()
+                .ok()
+                .is_some_and(|st| st.mode == "browser");
+            let meta_is_browser = self.target_meta.lock().ok().and_then(|g| g.clone()).is_some_and(
+                |(_pid, proc_name)| {
+                    let low = proc_name.to_ascii_lowercase();
+                    low.contains("chrome") || low.contains("msedge") || low.contains("brave")
+                },
+            );
+            let explicit_browser_mode =
+                args.get("mode").and_then(|v| v.as_str()) == Some("browser") || !req_app.is_empty();
+            mode_is_browser || meta_is_browser || explicit_browser_mode
+        };
+        if !target_is_browser {
+            return Ok(None);
+        }
+
+        if self.cdp_session.lock().await.is_none() {
+            if !self.ensure_native_chrome_devtools_attached().await {
+                return Ok(None);
+            }
+        }
+        let Some(sess) = self.cdp_session.lock().await.clone() else {
+            return Ok(None);
+        };
+        let real_mouse = args.get("real_mouse").and_then(|v| v.as_bool()).unwrap_or(false);
+        if real_mouse {
+            return Ok(None);
+        }
+
+        let skip_screenshot = args
+            .get("skip_screenshot")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        match action {
+            "click" | "double_click" | "right_click" => {
+                let raw_x = args.get("x").and_then(|v| v.as_i64()).map(|n| n as i32);
+                let raw_y = args.get("y").and_then(|v| v.as_i64()).map(|n| n as i32);
+                let (Some(x_raw), Some(y_raw)) = (raw_x, raw_y) else {
+                    return Ok(None);
+                };
+                let cap_scale = self
+                    .state
+                    .lock()
+                    .ok()
+                    .map(|s| s.capture_scale)
+                    .unwrap_or(1.0);
+                let win_x = upscale_image_coord(x_raw, cap_scale) as f64;
+                let win_y = upscale_image_coord(y_raw, cap_scale) as f64;
+                let Ok(geom) = sess
+                    .ws_pool
+                    .send_command(
+                        "Runtime.evaluate",
+                        json!({
+                            "expression": "(() => ({ oh: window.outerHeight, ih: window.innerHeight, ow: window.outerWidth, iw: window.innerWidth }))()",
+                            "returnByValue": true
+                        }),
+                    )
+                    .await
+                else {
+                    return Ok(None);
+                };
+                let val = geom.pointer("/result/value").cloned().unwrap_or(json!({}));
+                let oh = val.get("oh").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let ih = val.get("ih").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let ow = val.get("ow").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let iw = val.get("iw").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                if iw <= 10.0 || ih <= 10.0 {
+                    return Ok(None);
+                }
+                let border_x = ((ow - iw) / 2.0).max(0.0);
+                let top_chrome = (oh - ih - 8.0).max(52.0);
+                let vx = win_x - border_x;
+                let vy = win_y - top_chrome;
+                if vy < 0.0 || vy > ih || vx < 0.0 || vx > iw {
+                    // Toolbar / tab bar / address bar click — let UIA / Win32 handle it
+                    return Ok(None);
+                }
+                let button = if action == "right_click" { "right" } else { "left" };
+                let clicks = if action == "double_click" { 2 } else { 1 };
+                cdp_dispatch_mouse_click(&sess.ws_pool, vx, vy, button, clicks).await?;
+                let _ = cdp_wait_animation_frame(&sess.ws_pool).await;
+            }
+            "type_text" | "set_text" => {
+                let txt = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                if txt.is_empty() {
+                    return Ok(None);
+                }
+                let Ok(focused) = sess
+                    .ws_pool
+                    .send_command(
+                        "Runtime.evaluate",
+                        json!({
+                            "expression": "(() => { const a = document.activeElement; return Boolean(document.hasFocus() && a && (a.isContentEditable || ['INPUT','TEXTAREA','SELECT'].includes(a.tagName))); })()",
+                            "returnByValue": true
+                        }),
+                    )
+                    .await
+                else {
+                    return Ok(None);
+                };
+                let dom_input_focused = focused
+                    .pointer("/result/value")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if !dom_input_focused {
+                    return Ok(None);
+                }
+                if action == "set_text" || args.get("replace").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    let _ = sess
+                        .ws_pool
+                        .send_command(
+                            "Runtime.evaluate",
+                            json!({
+                                "expression": "(() => { const a = document.activeElement; if (a && 'value' in a) { a.value = ''; a.dispatchEvent(new Event('input', { bubbles: true })); } else if (a && a.isContentEditable) { a.textContent = ''; } })()",
+                                "returnByValue": true
+                            }),
+                        )
+                        .await;
+                }
+                cdp_dispatch_key_text(&sess.ws_pool, txt).await?;
+                let _ = cdp_wait_animation_frame(&sess.ws_pool).await;
+            }
+            "press_key" => {
+                let raw_key = args
+                    .get("key")
+                    .or_else(|| args.get("keys"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let vk = match raw_key.to_ascii_lowercase().as_str() {
+                    "enter" | "return" => Some(13),
+                    "tab" => Some(9),
+                    "escape" | "esc" => Some(27),
+                    "backspace" => Some(8),
+                    "space" => Some(32),
+                    _ => None,
+                };
+                let Some(vk_code) = vk else {
+                    return Ok(None);
+                };
+                let Ok(focused) = sess
+                    .ws_pool
+                    .send_command(
+                        "Runtime.evaluate",
+                        json!({ "expression": "document.hasFocus()", "returnByValue": true }),
+                    )
+                    .await
+                else {
+                    return Ok(None);
+                };
+                if !focused.pointer("/result/value").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    return Ok(None);
+                }
+                for typ in ["rawKeyDown", "keyUp"] {
+                    let _ = sess
+                        .ws_pool
+                        .send_command(
+                            "Input.dispatchKeyEvent",
+                            json!({
+                                "type": typ,
+                                "windowsVirtualKeyCode": vk_code,
+                                "nativeVirtualKeyCode": vk_code
+                            }),
+                        )
+                        .await;
+                }
+                let _ = cdp_wait_animation_frame(&sess.ws_pool).await;
+            }
+            "scroll" => {
+                let dx = args.get("delta_x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let dy = args.get("delta_y").and_then(|v| v.as_f64()).unwrap_or(320.0);
+                let x = args.get("x").and_then(|v| v.as_f64()).unwrap_or(400.0);
+                let y = args.get("y").and_then(|v| v.as_f64()).unwrap_or(320.0);
+                sess.ws_pool
+                    .send_command(
+                        "Input.dispatchMouseEvent",
+                        json!({
+                            "type": "mouseWheel",
+                            "x": x,
+                            "y": y,
+                            "deltaX": dx,
+                            "deltaY": dy
+                        }),
+                    )
+                    .await?;
+                let _ = cdp_wait_animation_frame(&sess.ws_pool).await;
+            }
+            _ => return Ok(None),
+        }
+
+        let cdp_shot = if skip_screenshot {
+            None
+        } else {
+            cdp_capture_screenshot(&sess.ws_pool).await.ok()
+        };
+        let meta = cdp_inspect_page(&sess.ws_pool).await.ok();
+        let log_msg = format!("CDP {action} on active Chrome/Chromium tab without focus steal");
+        self.push_action_log(log_msg.clone());
+        let next_st = self.update_state(|st| {
+            st.mode = "browser".into();
+            apply_phase_and_glow_override(st, args, true);
+            if let Some((t, u, dom)) = meta {
+                if !t.is_empty() {
+                    st.active_window_title = t;
+                }
+                if !u.is_empty() {
+                    st.active_url = u;
+                }
+                if !dom.is_empty() {
+                    st.accessibility_summary = dom;
+                }
+            }
+            st.action_badge = log_msg;
+            if skip_screenshot {
+                st.screenshot_data_url = None;
+            } else if cdp_shot.is_some() {
+                st.screenshot_data_url = cdp_shot;
+            }
+            st.verification_ok = Some(true);
         });
         Ok(Some(next_st))
     }
@@ -3577,6 +3856,7 @@ mod win32_desktop {
         }
     }
 
+    #[allow(dead_code)]
     pub fn resolve_allowed_app_command(app_name: &str, url_or_arg: Option<&str>) -> Result<(String, bool)> {
         resolve_allowed_app_command_with_profile(app_name, url_or_arg, None, None, None)
     }

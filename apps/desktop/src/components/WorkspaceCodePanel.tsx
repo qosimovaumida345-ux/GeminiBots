@@ -52,6 +52,7 @@ export interface ChangedFileEntry {
   removedLines?: number;
   content?: string;
   beforeContent?: string;
+  changedAtMs?: number;
 }
 
 interface Props {
@@ -898,8 +899,12 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
       prevDiskContentByPathRef.current[normPath] = targetText;
       return;
     }
+    const isRecentChange =
+      typeof activeChanged.changedAtMs === 'number' &&
+      Date.now() - activeChanged.changedAtMs <= 18_000;
     const hasRecentCursorOrRun =
       Boolean(activeRunId) ||
+      isRecentChange ||
       cursorsOnActiveFile.some((c) => c.action === 'writing' || c.action === 'editing');
     if (!hasRecentCursorOrRun && prevDiskContentByPathRef.current[normPath] === undefined) {
       // Historical changed file opened much later when no run/cursor is active

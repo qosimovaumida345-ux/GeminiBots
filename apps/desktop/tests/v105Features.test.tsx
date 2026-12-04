@@ -8,6 +8,7 @@ import { ModelsStudioView } from '../src/components/ModelsStudioView';
 import { ProjectFolderModal } from '../src/components/ProjectFolderModal';
 import { ScreenAnnotateOverlay } from '../src/components/ScreenAnnotateOverlay';
 import { ScreenGuideOverlay } from '../src/components/ScreenGuideOverlay';
+import { SettingsView } from '../src/components/SettingsView';
 import { WorkspaceCodePanel } from '../src/components/WorkspaceCodePanel';
 import {
   BOOT_LOCALE,
@@ -326,5 +327,33 @@ describe('v1.0.5+ Studio Polish, Models, i18n, Live Cursors, Chrome Extension & 
     expect(liveHtml).toContain('Writing L');
     expect(liveHtml).toContain('code-live-typing-caret');
     expect(liveHtml).toContain('Executor');
+
+    const settingsHtml = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        null,
+        React.createElement(SettingsView, {
+          client: new RuntimeApiClient({ baseUrl: 'http://127.0.0.1:43111', token: 'tok' }),
+          workspaceRoot: null,
+          theme: 'dark',
+          onThemeChange: () => {},
+          globalSystemPrompt: '',
+          workspaceSystemPrompt: '',
+          workspacePromptExists: false,
+          onSavePrompt: async () => {},
+          cloudAccount: null,
+          cloudPlans: [],
+          googleAuth: { signed_in: false },
+          onOpenGoogleAuth: () => {},
+          onRefreshCloudAccount: async () => {},
+          onSignOutGoogle: async () => {},
+          onRedeemActivationCode: async () => ({ message: 'ok' }),
+        }),
+      ),
+    );
+    expect(settingsHtml).toContain('data-testid="chrome-ext-install-launch-btn"');
+    expect(settingsHtml).toContain('data-testid="chrome-remote-debug-btn"');
+    expect(settingsHtml).not.toContain('cf-image-account-input');
+    expect(settingsHtml).not.toContain('cf-image-token-input');
   });
 });
