@@ -20,7 +20,64 @@ pub fn build_handsfree_hotkey_payload() -> serde_json::Value {
     })
 }
 
-fn open_screen_annotate_window(app: &tauri::AppHandle) -> Result<(), String> {
+async fn capture_screen_before_annotate_overlay(
+    app: &tauri::AppHandle,
+    state: &RuntimeConnection,
+) -> Option<serde_json::Value> {
+    if let Some(existing) = app.get_webview_window("screen-annotate") {
+        if existing.is_visible().unwrap_or(false) {
+            let _ = existing.hide();
+            tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+        }
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(4))
+        .build()
+        .ok()?;
+    let url = format!("{}/api/screen/capture", state.base_url.trim_end_matches('/'));
+    let resp = client
+        .post(&url)
+        .header("Authorization", format!("Bearer {}", state.token))
+        .header("Content-Type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body_text = resp.text().await.ok()?;
+    let json = serde_json::from_str::<serde_json::Value>(&body_text).ok()?;
+    let data_url = json.get("data_url").and_then(|v| v.as_str()).unwrap_or("");
+    if data_url.is_empty() {
+        return None;
+    }
+    let payload = serde_json::json!({
+        "data_url": data_url,
+        "width": json.get("width").cloned().unwrap_or(serde_json::Value::Null),
+        "height": json.get("height").cloned().unwrap_or(serde_json::Value::Null),
+        "title": json.get("title").cloned().unwrap_or(serde_json::Value::Null),
+        "capture": json.get("capture").cloned().unwrap_or(serde_json::Value::Null),
+    });
+    if let Ok(mut pending) = state.pending_annotate_capture.lock() {
+        *pending = Some(payload.clone());
+    }
+    Some(payload)
+}
+
+async fn open_screen_annotate_window_async(app: tauri::AppHandle) -> Result<(), String> {
+    let conn = app.state::<Arc<RuntimeConnection>>().inner().clone();
+    let captured = capture_screen_before_annotate_overlay(&app, &conn).await;
+    let open_payload = match captured {
+        Some(mut cap) => {
+            if let Some(obj) = cap.as_object_mut() {
+                obj.insert("hotkey".to_string(), serde_json::json!(SCREEN_GUIDE_HOTKEY_LABEL));
+            }
+            cap
+        }
+        None => serde_json::json!({ "hotkey": SCREEN_GUIDE_HOTKEY_LABEL }),
+    };
+
     if let Some(existing) = app.get_webview_window("screen-annotate") {
         exclude_window_from_capture(&existing);
         if let Ok(Some(mon)) = app.primary_monitor() {
@@ -31,12 +88,12 @@ fn open_screen_annotate_window(app: &tauri::AppHandle) -> Result<(), String> {
         }
         let _ = existing.show();
         let _ = existing.set_focus();
-        let _ = existing.emit("screen-annotate-open", serde_json::json!({ "hotkey": SCREEN_GUIDE_HOTKEY_LABEL }));
+        let _ = existing.emit("screen-annotate-open", open_payload);
         return Ok(());
     }
 
     let win = WebviewWindowBuilder::new(
-        app,
+        &app,
         "screen-annotate",
         WebviewUrl::App("index.html?window=screen-annotate".into()),
     )
@@ -60,7 +117,7 @@ fn open_screen_annotate_window(app: &tauri::AppHandle) -> Result<(), String> {
     }
     let _ = win.show();
     let _ = win.set_focus();
-    let _ = win.emit("screen-annotate-open", serde_json::json!({ "hotkey": SCREEN_GUIDE_HOTKEY_LABEL }));
+    let _ = win.emit("screen-annotate-open", open_payload);
     Ok(())
 }
 
@@ -124,7 +181,10 @@ fn spawn_global_pet_hotkey_listener(app_handle: tauri::AppHandle) {
                         }
                         let _ = app_handle.emit("pet-handsfree-trigger", build_handsfree_hotkey_payload());
                     } else if id == HOTKEY_ID_SCREEN_GUIDE {
-                        let _ = open_screen_annotate_window(&app_handle);
+                        let app_clone = app_handle.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = open_screen_annotate_window_async(app_clone).await;
+                        });
                     }
                 }
             }
@@ -306,6 +366,7 @@ pub struct RuntimeConnection {
     shutdown_http_sent: AtomicBool,
     shutdown_lock: tokio::sync::Mutex<()>,
     active_guide: Mutex<Option<serde_json::Value>>,
+    pending_annotate_capture: Mutex<Option<serde_json::Value>>,
 }
 
 impl RuntimeConnection {
@@ -321,6 +382,7 @@ impl RuntimeConnection {
             shutdown_http_sent: AtomicBool::new(false),
             shutdown_lock: tokio::sync::Mutex::new(()),
             active_guide: Mutex::new(None),
+            pending_annotate_capture: Mutex::new(None),
         }
     }
 }
@@ -746,8 +808,19 @@ fn set_computer_overlay_visible(app: tauri::AppHandle, visible: bool) -> Result<
 }
 
 #[tauri::command]
-fn open_screen_annotate(app: tauri::AppHandle) -> Result<(), String> {
-    open_screen_annotate_window(&app)
+async fn open_screen_annotate(app: tauri::AppHandle) -> Result<(), String> {
+    open_screen_annotate_window_async(app).await
+}
+
+#[tauri::command]
+fn get_screen_annotate_capture(
+    state: tauri::State<'_, Arc<RuntimeConnection>>,
+) -> Option<serde_json::Value> {
+    state
+        .pending_annotate_capture
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
 }
 
 #[tauri::command]
@@ -947,6 +1020,7 @@ pub fn run() {
             is_pet_visible,
             set_computer_overlay_visible,
             open_screen_annotate,
+            get_screen_annotate_capture,
             close_screen_annotate,
             submit_screen_annotate,
             get_active_screen_guide,

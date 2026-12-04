@@ -1685,6 +1685,12 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
     let stepCall = 0;
     const mockFetch: typeof fetch = async (input) => {
       const url = String(input);
+      if (url.includes('api.cloudflare.com') && url.includes('whisper')) {
+        return new Response(
+          JSON.stringify({ success: true, result: { text: 'Salom Kai, Cloudflare Whisper tayyor!' } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
       if (url.includes('api.cloudflare.com')) {
         return new Response(JSON.stringify({ success: true, result: { image: tinyPngB64 } }), {
           status: 200,
@@ -1916,6 +1922,20 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       expect(replaySse.statusCode).toBe(200);
       expect(replaySse.body).not.toContain('"seq":1,"kind":"run_started"');
       expect(replaySse.body).toContain('"kind":"run_completed"');
+
+      // Voice STT prefers Cloudflare Whisper Large v3 Turbo cleanly when configured
+      const sttRes = await app.inject({
+        method: 'POST',
+        url: '/v1/voice/transcribe',
+        headers: { authorization: `Bearer ${tokenA}` },
+        payload: {
+          audio_base64: Buffer.from('RIFF....WAVEfmt ').toString('base64'),
+          format: 'wav',
+        },
+      });
+      expect(sttRes.statusCode).toBe(200);
+      expect(sttRes.json().text).toBe('Salom Kai, Cloudflare Whisper tayyor!');
+      expect(sttRes.json().provider).toBe('cloudflare-whisper');
     } finally {
       await app.close();
       await db.close();

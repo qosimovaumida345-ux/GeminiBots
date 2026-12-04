@@ -3021,7 +3021,7 @@ mod win32_desktop {
         BitBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, ClientToScreen, CreateCompatibleBitmap,
         CreateCompatibleDC, DeleteDC, DeleteObject, DIB_RGB_COLORS, GetDC, GetDIBits,
         GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, ReleaseDC, ScreenToClient,
-        SelectObject, MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
+        SelectObject, CAPTUREBLT, MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
     };
     use windows_sys::Win32::Storage::Xps::PrintWindow;
     use windows_sys::Win32::System::DataExchange::{
@@ -4214,7 +4214,7 @@ mod win32_desktop {
                 hdc_screen,
                 region.x,
                 region.y,
-                SRCCOPY,
+                SRCCOPY | CAPTUREBLT,
             );
 
             let mut bmi: BITMAPINFO = std::mem::zeroed();
@@ -7322,7 +7322,7 @@ mod win32_desktop {
             hdc_screen,
             mon_x,
             mon_y,
-            SRCCOPY,
+            SRCCOPY | CAPTUREBLT,
         );
 
         let mut bmi: BITMAPINFO = std::mem::zeroed();
@@ -7347,6 +7347,47 @@ mod win32_desktop {
         for px in rgba.chunks_exact_mut(4) {
             px.swap(0, 2);
             px[3] = 255;
+        }
+
+        if is_frame_all_black_grid(&rgba, src_w, src_h) {
+            let fg = GetForegroundWindow();
+            if !fg.is_null() {
+                let mut fg_rect: RECT = std::mem::zeroed();
+                if GetWindowRect(fg, &mut fg_rect) != 0 {
+                    let fg_dc = CreateCompatibleDC(hdc_screen);
+                    let fg_bmp = CreateCompatibleBitmap(hdc_screen, src_w as i32, src_h as i32);
+                    let fg_old = SelectObject(fg_dc, fg_bmp);
+                    if PrintWindow(fg, fg_dc, PW_RENDERFULLCONTENT) != 0 {
+                        let _ = BitBlt(
+                            mem_dc,
+                            (fg_rect.left - mon_x).max(0),
+                            (fg_rect.top - mon_y).max(0),
+                            (fg_rect.right - fg_rect.left).min(src_w as i32),
+                            (fg_rect.bottom - fg_rect.top).min(src_h as i32),
+                            fg_dc,
+                            0,
+                            0,
+                            SRCCOPY,
+                        );
+                        GetDIBits(
+                            mem_dc,
+                            bmp,
+                            0,
+                            src_h,
+                            rgba.as_mut_ptr() as *mut _,
+                            &mut bmi,
+                            DIB_RGB_COLORS,
+                        );
+                        for px in rgba.chunks_exact_mut(4) {
+                            px.swap(0, 2);
+                            px[3] = 255;
+                        }
+                    }
+                    SelectObject(fg_dc, fg_old);
+                    DeleteObject(fg_bmp);
+                    DeleteDC(fg_dc);
+                }
+            }
         }
 
         SelectObject(mem_dc, old);

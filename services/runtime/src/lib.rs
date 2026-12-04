@@ -20,6 +20,7 @@ pub mod extensions;
 pub mod files_engine;
 pub mod free_apis;
 pub mod google_auth;
+pub mod harness;
 pub mod image_gen;
 pub mod models;
 pub mod orchestrator;

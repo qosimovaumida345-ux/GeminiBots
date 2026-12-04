@@ -479,18 +479,34 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
     try {
       const client = await ensurePetClient();
       const capture = await startVoiceCapture();
-      await new Promise((r) => window.setTimeout(r, 450));
+      const startedMs = Date.now();
+      let heardSpeech = false;
+      let lastSpeechMs = startedMs;
+      while (true) {
+        await new Promise((r) => window.setTimeout(r, 140));
+        const elapsed = Date.now() - startedMs;
+        const lvl = capture.getLevel ? capture.getLevel() : 0;
+        if (lvl > 0.008) {
+          heardSpeech = true;
+          lastSpeechMs = Date.now();
+          setHandsfreeText('Hearing you...');
+        }
+        if (elapsed >= 9000) break;
+        if (heardSpeech && elapsed >= 1500 && Date.now() - lastSpeechMs >= 1350) break;
+        if (!heardSpeech && elapsed >= 5500) break;
+      }
       const clip = await capture.stop();
-      if (!clip.wavBase64) {
+      const audioB64 = clip.audioBase64 || clip.wavBase64;
+      if (!audioB64) {
         setHandsfreeStage('error');
         setHandsfreeText('No audio captured from microphone.');
         return;
       }
 
       const sttRes = await client.transcribeVoice({
-        audio_base64: clip.wavBase64,
-        format: 'wav',
-        hint_lang: 'en',
+        audio_base64: audioB64,
+        format: clip.format || 'wav',
+        hint_lang: '',
       });
       const transcript = String(sttRes?.transcript?.text || '').trim();
       if (!transcript) {

@@ -39,6 +39,7 @@ import {
   resolveCloudflareImageConfig,
   resolveImageApiConfig,
 } from './imageGen.js';
+import { transcribeAudioViaCloudflare } from './voiceStt.js';
 import {
   STUDIO_MODEL_SPECS,
   GEMINI_4_NIM_MODEL_MAP,
@@ -724,11 +725,34 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
 
     const openrouterKey = process.env.OPENROUTER_API_KEY?.trim();
     const nimKey = process.env.NVIDIA_NIM_API_KEY?.trim();
-    if (!openrouterKey && !nimKey) {
+    const cfConfigured = isCloudflareImageConfigured();
+    if (!cfConfigured && !openrouterKey && !nimKey) {
       return reply.code(503).send({ error: 'Speech transcription API keys are not configured' });
     }
 
     let lastErr = '';
+
+    if (cfConfigured) {
+      const cfOut = await transcribeAudioViaCloudflare({
+        audioBase64: cleanedB64,
+        format: fmt,
+        hintLang: body.hint_lang,
+        fetchFn: fetchImpl,
+      });
+      if (cfOut.result) {
+        const usedTokens = Math.max(80, Math.ceil(cleanedB64.length / 120 + cfOut.result.text.length / 4));
+        await recordDailyTokens(db, userId, usedTokens);
+        return reply.send({
+          text: cfOut.result.text,
+          model: 'gemini-4-voice-stt',
+          model_used: cfOut.result.model,
+          provider: cfOut.result.provider,
+        });
+      }
+      if (cfOut.error) {
+        lastErr = cfOut.error;
+      }
+    }
 
     const tryOpenRouterStt = async (modelId: string) => {
       if (!openrouterKey) return null;

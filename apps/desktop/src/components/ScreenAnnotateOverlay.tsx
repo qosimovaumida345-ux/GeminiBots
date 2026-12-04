@@ -23,6 +23,14 @@ interface StrokeShape {
   points: { x: number; y: number }[];
 }
 
+interface CapturePayload {
+  data_url?: string;
+  width?: number;
+  height?: number;
+  title?: string;
+  capture?: { window_title?: string; width?: number; height?: number };
+}
+
 interface Props {
   onCloseInApp?: () => void;
   onSubmitInApp?: (payload: {
@@ -35,6 +43,15 @@ interface Props {
 }
 
 const COLORS = ['#ef4444', '#ffffff', '#3b82f6', '#f59e0b'];
+
+async function decodeImageUrl(url: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('Failed to decode screenshot image'));
+    img.src = url;
+  });
+}
 
 export const ScreenAnnotateOverlay: React.FC<Props> = ({ onCloseInApp, onSubmitInApp }) => {
   const { t } = useI18n();
@@ -56,41 +73,58 @@ export const ScreenAnnotateOverlay: React.FC<Props> = ({ onCloseInApp, onSubmitI
   const bgImgRef = useRef<HTMLImageElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
-  const captureScreen = useCallback(async () => {
+  const applyCapturedPayload = useCallback((res: CapturePayload | null | undefined) => {
+    if (!res?.data_url) return false;
+    setScreenshotUrl(res.data_url);
+    setScreenDims({
+      w: Number(res.width || res.capture?.width || window.innerWidth || 1280),
+      h: Number(res.height || res.capture?.height || window.innerHeight || 720),
+    });
+    setActiveWindowTitle(res.title || res.capture?.window_title || '');
     setCaptureError('');
+    return true;
+  }, []);
+
+  const captureScreen = useCallback(async (preCaptured?: CapturePayload | null) => {
+    setCaptureError('');
+    setShapes([]);
+    setActiveShape(null);
+    window.setTimeout(() => inputRef.current?.focus(), 60);
+
+    if (applyCapturedPayload(preCaptured)) {
+      return;
+    }
+
+    if (isTauriEnvironment()) {
+      try {
+        const cached = await invoke<CapturePayload | null>('get_screen_annotate_capture');
+        if (applyCapturedPayload(cached)) {
+          return;
+        }
+      } catch {}
+    }
+
     try {
       const conn = await detectRuntimeConnection();
       const api = new RuntimeApiClient(conn);
-      const res = await api.req<{
-        data_url?: string;
-        width?: number;
-        height?: number;
-        title?: string;
-        capture?: { window_title?: string; width?: number; height?: number };
-      }>('/api/screen/capture', { method: 'POST', body: JSON.stringify({}) });
-
-      if (res?.data_url) {
-        setScreenshotUrl(res.data_url);
-        setScreenDims({
-          w: Number(res.width || res.capture?.width || window.innerWidth || 1280),
-          h: Number(res.height || res.capture?.height || window.innerHeight || 720),
-        });
-        setActiveWindowTitle(res.title || res.capture?.window_title || '');
+      const res = await api.req<CapturePayload>('/api/screen/capture', {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      if (!applyCapturedPayload(res)) {
+        setCaptureError('Screen capture returned empty image. Retry Alt+X.');
       }
     } catch (err: any) {
       setCaptureError(err?.message || 'Screen capture unavailable');
     }
-    setShapes([]);
-    setActiveShape(null);
-    window.setTimeout(() => inputRef.current?.focus(), 60);
-  }, []);
+  }, [applyCapturedPayload]);
 
   useEffect(() => {
     void captureScreen();
     if (!isTauriEnvironment()) return;
     let unsub: (() => void) | null = null;
-    listen('screen-annotate-open', () => {
-      void captureScreen();
+    listen<CapturePayload>('screen-annotate-open', (ev) => {
+      void captureScreen(ev.payload);
     })
       .then((u) => {
         unsub = u;
@@ -235,22 +269,30 @@ export const ScreenAnnotateOverlay: React.FC<Props> = ({ onCloseInApp, onSubmitI
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitting) return;
+    if (!screenshotUrl) {
+      setCaptureError('No screen capture available — press Alt+X again or check runtime connection.');
+      return;
+    }
     setSubmitting(true);
     try {
-      const outW = Math.min(1920, screenDims.w || 1280);
-      const outH = Math.round((outW / Math.max(1, screenDims.w || 1280)) * (screenDims.h || 720));
+      let bgImg: HTMLImageElement | null = null;
+      if (bgImgRef.current && bgImgRef.current.complete && bgImgRef.current.naturalWidth > 0) {
+        bgImg = bgImgRef.current;
+      } else {
+        bgImg = await decodeImageUrl(screenshotUrl).catch(() => null);
+      }
+
+      const natW = bgImg?.naturalWidth || screenDims.w || 1280;
+      const natH = bgImg?.naturalHeight || screenDims.h || 720;
+      const outW = Math.min(1920, natW);
+      const outH = Math.round((outW / Math.max(1, natW)) * natH);
       const outCanvas = document.createElement('canvas');
       outCanvas.width = outW;
       outCanvas.height = outH;
       const outCtx = outCanvas.getContext('2d');
       let imageDataUrl = screenshotUrl;
-      if (outCtx) {
-        if (bgImgRef.current && bgImgRef.current.complete && bgImgRef.current.naturalWidth > 0) {
-          outCtx.drawImage(bgImgRef.current, 0, 0, outW, outH);
-        } else {
-          outCtx.fillStyle = '#09090b';
-          outCtx.fillRect(0, 0, outW, outH);
-        }
+      if (outCtx && bgImg) {
+        outCtx.drawImage(bgImg, 0, 0, outW, outH);
         drawAllShapes(outCtx, outW, outH, shapes, null);
         imageDataUrl = outCanvas.toDataURL('image/png');
       }
@@ -261,8 +303,8 @@ export const ScreenAnnotateOverlay: React.FC<Props> = ({ onCloseInApp, onSubmitI
           question.trim() ||
           'Explain step-by-step what to do on the highlighted part of this screen using show_screen_guide.',
         activeWindow: activeWindowTitle || 'Desktop',
-        width: screenDims.w,
-        height: screenDims.h,
+        width: outW,
+        height: outH,
       };
 
       if (onSubmitInApp) {
@@ -276,7 +318,11 @@ export const ScreenAnnotateOverlay: React.FC<Props> = ({ onCloseInApp, onSubmitI
   };
 
   return (
-    <div className="screen-annotate-root" data-testid="screen-annotate-overlay">
+    <div
+      className="screen-annotate-root"
+      style={{ background: screenshotUrl ? 'transparent' : undefined }}
+      data-testid="screen-annotate-overlay"
+    >
       {screenshotUrl && (
         <img
           ref={bgImgRef}

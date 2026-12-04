@@ -446,7 +446,8 @@ pub async fn transcribe_audio(
 
     let cloud_signed_in = has_cloud_or_google_auth(db);
     let custom_or_key = resolve_custom_openrouter_key(db);
-    if !cloud_signed_in && custom_or_key.is_none() {
+    let cf_stt_cfg = crate::image_gen::resolve_cloudflare_image_config(db);
+    if !cloud_signed_in && custom_or_key.is_none() && cf_stt_cfg.is_none() {
         let transcript = build_offline_stt_transcript(&decoded_bytes, fmt, hint_lang);
         return Ok(SttTranscriptionResult {
             text: transcript,
@@ -539,6 +540,55 @@ pub async fn transcribe_audio(
             }
             Err(err) => {
                 last_err = err.to_string();
+            }
+        }
+    }
+
+    if let Some(cf) = cf_stt_cfg {
+        let mime = match fmt.to_ascii_lowercase().as_str() {
+            "webm" => "audio/webm",
+            "ogg" => "audio/ogg",
+            "mp3" | "mpeg" => "audio/mpeg",
+            _ => "audio/wav",
+        };
+        for stt_model in ["@cf/openai/whisper-large-v3-turbo", "@cf/openai/whisper"] {
+            let endpoint = format!(
+                "https://api.cloudflare.com/client/v4/accounts/{}/ai/run/{}",
+                cf.account_id, stt_model
+            );
+            match client
+                .post(&endpoint)
+                .header(AUTHORIZATION, format!("Bearer {}", cf.api_token))
+                .header(CONTENT_TYPE, mime)
+                .body(decoded_bytes.clone())
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => {
+                    if let Ok(v) = r.json::<Value>().await {
+                        let txt_opt = v["result"]["text"]
+                            .as_str()
+                            .or_else(|| v["text"].as_str())
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        if let Some(t) = txt_opt {
+                            return Ok(SttTranscriptionResult {
+                                text: t,
+                                model_used: stt_model.to_string(),
+                                upstream: "cloudflare_whisper".into(),
+                            });
+                        }
+                    }
+                    last_err = format!("Cloudflare Whisper ({stt_model}) returned empty text");
+                }
+                Ok(r) => {
+                    let st = r.status();
+                    let err_txt = r.text().await.unwrap_or_default();
+                    last_err = format!("Cloudflare Whisper HTTP {st}: {err_txt}");
+                }
+                Err(e) => {
+                    last_err = format!("Cloudflare Whisper network error: {e}");
+                }
             }
         }
     }

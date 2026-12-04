@@ -1,5 +1,7 @@
 export interface RecordedVoiceClip {
   wavBase64: string;
+  audioBase64?: string;
+  format?: 'wav' | 'webm' | string;
   durationMs: number;
   peakLevel?: number;
 }
@@ -20,10 +22,10 @@ export function computePeakAmplitude(samples: Float32Array): number {
 
 export function normalizeSoftVoiceSamples(samples: Float32Array): Float32Array {
   const peak = computePeakAmplitude(samples);
-  if (peak < 0.00025 || peak >= 0.32) {
+  if (peak < 0.00003 || peak >= 0.35) {
     return samples;
   }
-  const gain = Math.min(6, 0.55 / peak);
+  const gain = Math.min(24, 0.65 / peak);
   const out = new Float32Array(samples.length);
   for (let i = 0; i < samples.length; i++) {
     out[i] = Math.max(-1, Math.min(1, samples[i] * gain));
@@ -60,6 +62,15 @@ function downsampleTo16kPcm16(samples: Float32Array, sourceRate: number): Int16A
   return out;
 }
 
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
 function encodeWavBase64(pcm16: Int16Array, sampleRate = 16000): string {
   const dataBytes = pcm16.length * 2;
   const buffer = new ArrayBuffer(44 + dataBytes);
@@ -83,32 +94,43 @@ function encodeWavBase64(pcm16: Int16Array, sampleRate = 16000): string {
   for (let i = 0; i < pcm16.length; i++) {
     view.setInt16(44 + i * 2, pcm16[i], true);
   }
-  const bytes = new Uint8Array(buffer);
-  let binary = '';
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  return bytesToBase64(new Uint8Array(buffer));
+}
+
+async function openMicStreamWithFallback(): Promise<MediaStream> {
+  // Software echoCancellation/noiseSuppression on Windows drivers/headsets frequently gates out voice.
+  const presets: MediaStreamConstraints[] = [
+    {
+      audio: {
+        channelCount: 1,
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: true,
+      },
+    },
+    { audio: true },
+  ];
+  let lastErr: any = null;
+  for (const constraints of presets) {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      const track = stream.getAudioTracks()[0];
+      if (track && track.readyState !== 'ended') {
+        return stream;
+      }
+      stream.getTracks().forEach((t) => t.stop());
+    } catch (err: any) {
+      lastErr = err;
+    }
   }
-  return btoa(binary);
+  throw lastErr || new Error('No active microphone input track detected.');
 }
 
 export async function startVoiceCapture(): Promise<ActiveVoiceCapture> {
   if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
     throw new Error('Microphone capture is unavailable in this environment');
   }
-  const stream = await navigator.mediaDevices.getUserMedia({
-    audio: {
-      channelCount: 1,
-      echoCancellation: true,
-      noiseSuppression: true,
-      autoGainControl: true,
-    },
-  });
-  const liveTrack = stream.getAudioTracks()[0];
-  if (!liveTrack || liveTrack.readyState === 'ended') {
-    stream.getTracks().forEach((t) => t.stop());
-    throw new Error('No active microphone input track detected.');
-  }
+  const stream = await openMicStreamWithFallback();
 
   const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
   const ctx = new AudioCtx();
@@ -117,28 +139,35 @@ export async function startVoiceCapture(): Promise<ActiveVoiceCapture> {
   }
 
   const source = ctx.createMediaStreamSource(stream);
-  const processor = ctx.createScriptProcessor(4096, 1, 1);
+  const analyser = ctx.createAnalyser();
+  analyser.fftSize = 1024;
+  const analyserBuf = new Float32Array(analyser.fftSize);
+  const processor = ctx.createScriptProcessor(2048, 1, 1);
   // Zero-gain sink keeps WebAudio processing graph active without feeding mic back to speakers
   const silentSink = ctx.createGain();
   silentSink.gain.value = 0;
 
   const chunks: Float32Array[] = [];
   let latestLevel = 0;
+  let observedPeak = 0;
   const startedAt = Date.now();
 
   processor.onaudioprocess = (e) => {
     const channel = e.inputBuffer.getChannelData(0);
     const copy = new Float32Array(channel);
     chunks.push(copy);
-    latestLevel = computePeakAmplitude(copy);
+    const pk = computePeakAmplitude(copy);
+    latestLevel = pk;
+    if (pk > observedPeak) observedPeak = pk;
   };
 
+  source.connect(analyser);
   source.connect(processor);
   processor.connect(silentSink);
   silentSink.connect(ctx.destination);
 
-  // Parallel MediaRecorder fallback if WebAudio ScriptProcessor yields 0 frames in strict webviews
   let mediaRecorder: MediaRecorder | null = null;
+  let recorderMime = 'audio/webm';
   const recordedBlobs: Blob[] = [];
   if (typeof MediaRecorder !== 'undefined') {
     try {
@@ -147,20 +176,29 @@ export async function startVoiceCapture(): Promise<ActiveVoiceCapture> {
         : MediaRecorder.isTypeSupported('audio/webm')
           ? 'audio/webm'
           : '';
+      if (mimeType) recorderMime = mimeType;
       mediaRecorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
       mediaRecorder.ondataavailable = (ev) => {
         if (ev.data && ev.data.size > 0) {
           recordedBlobs.push(ev.data);
         }
       };
-      mediaRecorder.start(250);
+      mediaRecorder.start(200);
     } catch {
       mediaRecorder = null;
     }
   }
 
   return {
-    getLevel: () => latestLevel,
+    getLevel: () => {
+      try {
+        analyser.getFloatTimeDomainData(analyserBuf);
+        const live = computePeakAmplitude(analyserBuf);
+        return Math.max(latestLevel, live);
+      } catch {
+        return latestLevel;
+      }
+    },
     stop: async () => {
       if (mediaRecorder && mediaRecorder.state !== 'inactive') {
         await new Promise<void>((resolve) => {
@@ -171,11 +209,12 @@ export async function startVoiceCapture(): Promise<ActiveVoiceCapture> {
           } catch {
             resolve();
           }
-          window.setTimeout(done, 450);
+          window.setTimeout(done, 500);
         });
       }
       try {
         processor.disconnect();
+        analyser.disconnect();
         source.disconnect();
         silentSink.disconnect();
       } catch {}
@@ -190,20 +229,39 @@ export async function startVoiceCapture(): Promise<ActiveVoiceCapture> {
         offset += c.length;
       }
 
-      let peak = computePeakAmplitude(merged);
+      let peak = Math.max(observedPeak, computePeakAmplitude(merged));
 
-      if ((merged.length === 0 || peak < 0.00025) && recordedBlobs.length > 0) {
+      if ((merged.length === 0 || peak < 0.00003) && recordedBlobs.length > 0) {
         try {
-          const blob = new Blob(recordedBlobs, { type: recordedBlobs[0]?.type || 'audio/webm' });
+          const blob = new Blob(recordedBlobs, { type: recordedBlobs[0]?.type || recorderMime });
           const arrBuf = await blob.arrayBuffer();
-          const decoded = await ctx.decodeAudioData(arrBuf);
+          const decoded = await ctx.decodeAudioData(arrBuf.slice(0));
           const ch0 = decoded.getChannelData(0);
           if (ch0 && ch0.length > 0) {
             merged = new Float32Array(ch0);
             sampleRate = decoded.sampleRate || sampleRate;
             peak = computePeakAmplitude(merged);
           }
-        } catch {}
+        } catch {
+          // If WebView2 cannot decode webm locally, send compressed webm directly to Whisper
+          if (recordedBlobs.length > 0) {
+            const blob = new Blob(recordedBlobs, { type: recordedBlobs[0]?.type || recorderMime });
+            const rawBytes = new Uint8Array(await blob.arrayBuffer());
+            if (rawBytes.byteLength > 256) {
+              try {
+                await ctx.close();
+              } catch {}
+              const webmB64 = bytesToBase64(rawBytes);
+              return {
+                wavBase64: webmB64,
+                audioBase64: webmB64,
+                format: 'webm',
+                durationMs: Math.max(0, Date.now() - startedAt),
+                peakLevel: Math.max(0.01, peak),
+              };
+            }
+          }
+        }
       }
 
       try {
@@ -211,9 +269,9 @@ export async function startVoiceCapture(): Promise<ActiveVoiceCapture> {
       } catch {}
 
       const durationMs = Math.max(0, Date.now() - startedAt);
-      if (merged.length === 0 || peak < 0.00025) {
+      if (merged.length === 0 || peak < 0.00003) {
         throw new Error(
-          'No microphone sound detected. Check Windows input device level and mic permissions.',
+          'No microphone sound detected (flat 0 signal). Check Windows Settings -> Sound -> Input device volume/mute.',
         );
       }
 
@@ -222,6 +280,8 @@ export async function startVoiceCapture(): Promise<ActiveVoiceCapture> {
       const wavBase64 = encodeWavBase64(pcm16, 16000);
       return {
         wavBase64,
+        audioBase64: wavBase64,
+        format: 'wav',
         durationMs,
         peakLevel: peak,
       };

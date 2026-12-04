@@ -474,6 +474,67 @@ CREATE TABLE IF NOT EXISTS cloud_run_links (
 );
 CREATE INDEX IF NOT EXISTS idx_cloud_run_links_conv ON cloud_run_links(conversation_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_cloud_run_links_status ON cloud_run_links(status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS harness_instincts (
+    id TEXT PRIMARY KEY,
+    workspace_scope TEXT NOT NULL DEFAULT 'global',
+    bot_id TEXT,
+    trigger_pattern TEXT NOT NULL,
+    lesson TEXT NOT NULL,
+    source_kind TEXT NOT NULL DEFAULT 'auto_reflection',
+    confidence REAL NOT NULL DEFAULT 0.55,
+    evidence_count INTEGER NOT NULL DEFAULT 1,
+    positive_count INTEGER NOT NULL DEFAULT 0,
+    negative_count INTEGER NOT NULL DEFAULT 0,
+    last_run_id TEXT,
+    promoted_skill_path TEXT,
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_harness_instincts_scope ON harness_instincts(workspace_scope, active, confidence DESC);
+
+CREATE TABLE IF NOT EXISTS run_ledgers (
+    run_id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    workspace_root TEXT,
+    goal TEXT NOT NULL DEFAULT '',
+    completed_json TEXT NOT NULL DEFAULT '[]',
+    in_progress_json TEXT NOT NULL DEFAULT '[]',
+    blocked_json TEXT NOT NULL DEFAULT '[]',
+    failed_approaches_json TEXT NOT NULL DEFAULT '[]',
+    decisions_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_run_ledgers_conv ON run_ledgers(conversation_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS harness_hooks (
+    id TEXT PRIMARY KEY,
+    workspace_scope TEXT NOT NULL DEFAULT 'global',
+    stage TEXT NOT NULL,
+    name TEXT NOT NULL,
+    tool_pattern TEXT NOT NULL DEFAULT '*',
+    command TEXT,
+    action TEXT NOT NULL DEFAULT 'warn',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    config_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_harness_hooks_scope ON harness_hooks(workspace_scope, stage, enabled);
+
+CREATE TABLE IF NOT EXISTS message_feedback (
+    id TEXT PRIMARY KEY,
+    message_id TEXT NOT NULL UNIQUE,
+    conversation_id TEXT NOT NULL,
+    run_id TEXT,
+    bot_id TEXT,
+    vote TEXT NOT NULL,
+    note TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_message_feedback_conv ON message_feedback(conversation_id, updated_at DESC);
 "#;
 
 impl Database {

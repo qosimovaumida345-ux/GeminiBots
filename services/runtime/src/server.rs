@@ -222,6 +222,18 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/cloud-runs", get(api_list_cloud_runs))
         .route("/api/cloud-runs/sync", post(api_sync_cloud_runs))
         .route("/api/cloud-runs/:id/apply-patches", post(api_apply_cloud_run_patches))
+        .route("/api/harness/summary", get(api_harness_summary))
+        .route("/api/harness/instincts", get(api_list_instincts).post(api_upsert_instinct))
+        .route("/api/harness/instincts/:id", delete(api_delete_instinct))
+        .route("/api/harness/instincts/:id/promote", post(api_promote_instinct))
+        .route("/api/harness/self-audit", post(api_run_self_audit))
+        .route("/api/harness/hooks", post(api_upsert_harness_hook))
+        .route("/api/harness/hooks/:id", delete(api_delete_harness_hook))
+        .route("/api/harness/bg-shells/:id/stop", post(api_stop_bg_shell))
+        .route("/api/harness/feedback", get(api_list_message_feedback))
+        .route("/api/messages/:id/feedback", post(api_record_message_feedback))
+        .route("/api/bots/:id/evolution-proposal", get(api_get_bot_evolution_proposal))
+        .route("/api/bots/:id/evolution-apply", post(api_apply_bot_evolution_proposal))
         .route("/api/approvals/:id", post(decide_approval))
         .route("/api/tools/patch/prepare", post(api_prepare_patch))
         .route("/api/tools/patch/apply", post(api_apply_patch))
@@ -3758,6 +3770,327 @@ async fn api_sync_cloud_runs(
 }
 
 #[derive(Deserialize)]
+struct HarnessWsQuery {
+    workspace_root: Option<String>,
+}
+
+async fn api_harness_summary(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HarnessWsQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let ws_opt = q
+        .workspace_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let ws_path = ws_opt.map(Path::new).filter(|p| p.is_dir());
+    let hooks = crate::harness::list_hooks_for_workspace(&state.db, ws_path);
+    let instincts = crate::harness::list_instincts(&state.db, ws_opt);
+    let bg_shells = state.runs.harness.bg_shells.list();
+    let self_audit = crate::harness::run_self_audit(&state.db, ws_opt).map_err(err_resp)?;
+    let repo_map = if let Some(p) = ws_path {
+        crate::harness::build_repo_map(p, None, 20).ok()
+    } else {
+        None
+    };
+    Ok(Json(json!({
+        "ok": true,
+        "hooks": hooks,
+        "instincts": instincts,
+        "bg_shells": bg_shells,
+        "self_audit": self_audit,
+        "repo_map": repo_map,
+    })))
+}
+
+async fn api_list_instincts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HarnessWsQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let ws_opt = q
+        .workspace_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let instincts = crate::harness::list_instincts(&state.db, ws_opt);
+    Ok(Json(json!({ "ok": true, "instincts": instincts })))
+}
+
+#[derive(Deserialize)]
+struct UpsertInstinctBody {
+    workspace_root: Option<String>,
+    bot_id: Option<String>,
+    trigger_pattern: String,
+    lesson: String,
+    confidence: Option<f64>,
+}
+
+async fn api_upsert_instinct(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<UpsertInstinctBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let inst = crate::harness::upsert_instinct(
+        &state.db,
+        body.workspace_root.as_deref(),
+        body.bot_id.as_deref(),
+        &body.trigger_pattern,
+        &body.lesson,
+        "manual",
+        body.confidence.unwrap_or(0.75),
+        None,
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))))?;
+    Ok(Json(json!({ "ok": true, "instinct": inst })))
+}
+
+async fn api_delete_instinct(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+    let deleted = conn
+        .execute("DELETE FROM harness_instincts WHERE id = ?1", params![id])
+        .map_err(|e| err_resp(e.into()))?;
+    Ok(Json(json!({ "ok": true, "deleted": deleted > 0 })))
+}
+
+#[derive(Deserialize, Default)]
+struct PromoteInstinctBody {
+    workspace_root: Option<String>,
+}
+
+async fn api_promote_instinct(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+    body: Option<Json<PromoteInstinctBody>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let ws = body
+        .and_then(|Json(b)| b.workspace_root)
+        .filter(|s| !s.trim().is_empty());
+    let ws_path = ws.as_deref().map(Path::new).filter(|p| p.is_dir());
+    let res = crate::harness::promote_instinct_to_skill(
+        &state.db,
+        &id,
+        &state.global_skills_dir,
+        ws_path,
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))))?;
+    Ok(Json(res))
+}
+
+#[derive(Deserialize, Default)]
+struct SelfAuditBody {
+    workspace_root: Option<String>,
+}
+
+async fn api_run_self_audit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<SelfAuditBody>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let ws = body.and_then(|Json(b)| b.workspace_root);
+    let report = crate::harness::run_self_audit(&state.db, ws.as_deref()).map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "audit": report })))
+}
+
+#[derive(Deserialize)]
+struct UpsertHarnessHookBody {
+    id: Option<String>,
+    workspace_root: Option<String>,
+    stage: String,
+    name: String,
+    tool_pattern: Option<String>,
+    command: Option<String>,
+    action: Option<String>,
+    enabled: Option<bool>,
+}
+
+async fn api_upsert_harness_hook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<UpsertHarnessHookBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let stage = body.stage.trim().to_ascii_lowercase();
+    if !matches!(stage.as_str(), "pre_tool" | "post_edit" | "pre_done" | "config") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "stage must be one of pre_tool, post_edit, pre_done, config" })),
+        ));
+    }
+    let scope = if body.workspace_root.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        crate::harness::normalize_workspace_scope(body.workspace_root.as_deref())
+    } else {
+        "global".to_string()
+    };
+    let id = body
+        .id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("hook_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]));
+    let tool_pattern = body.tool_pattern.unwrap_or_else(|| "*".to_string());
+    let action = body.action.unwrap_or_else(|| "warn".to_string());
+    let enabled = body.enabled.unwrap_or(true);
+    let cmd = body.command.filter(|s| !s.trim().is_empty());
+    let now = Utc::now().to_rfc3339();
+    {
+        let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+        conn.execute(
+            "INSERT INTO harness_hooks(id, workspace_scope, stage, name, tool_pattern, command, action, enabled, config_json, created_at, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'{}',?9,?9)
+             ON CONFLICT(id) DO UPDATE SET
+               stage=excluded.stage,
+               name=excluded.name,
+               tool_pattern=excluded.tool_pattern,
+               command=excluded.command,
+               action=excluded.action,
+               enabled=excluded.enabled,
+               updated_at=excluded.updated_at",
+            params![id, scope, stage, body.name.trim(), tool_pattern, cmd, action, if enabled { 1 } else { 0 }, now],
+        )
+        .map_err(|e| err_resp(e.into()))?;
+    }
+    let ws_path = body
+        .workspace_root
+        .as_deref()
+        .map(Path::new)
+        .filter(|p| p.is_dir());
+    let hooks = crate::harness::list_hooks_for_workspace(&state.db, ws_path);
+    Ok(Json(json!({ "ok": true, "id": id, "hooks": hooks })))
+}
+
+async fn api_delete_harness_hook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+    let deleted = conn
+        .execute("DELETE FROM harness_hooks WHERE id = ?1", params![id])
+        .map_err(|e| err_resp(e.into()))?;
+    Ok(Json(json!({ "ok": true, "deleted": deleted > 0 })))
+}
+
+async fn api_stop_bg_shell(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    state
+        .runs
+        .harness
+        .bg_shells
+        .stop_shell(&id)
+        .map_err(|e| (StatusCode::NOT_FOUND, Json(json!({ "error": e.to_string() }))))?;
+    Ok(Json(json!({ "ok": true, "shell_id": id, "status": "stopped" })))
+}
+
+#[derive(Deserialize)]
+struct FeedbackConvQuery {
+    conversation_id: String,
+}
+
+async fn api_list_message_feedback(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<FeedbackConvQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+    let mut stmt = conn
+        .prepare("SELECT message_id, vote, note, updated_at FROM message_feedback WHERE conversation_id = ?1")
+        .map_err(|e| err_resp(e.into()))?;
+    let mut map = serde_json::Map::new();
+    let rows = stmt
+        .query_map(params![q.conversation_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(|e| err_resp(e.into()))?;
+    for row in rows.flatten() {
+        map.insert(
+            row.0,
+            json!({ "vote": row.1, "note": row.2, "updated_at": row.3 }),
+        );
+    }
+    Ok(Json(json!({ "ok": true, "feedback": Value::Object(map) })))
+}
+
+#[derive(Deserialize)]
+struct RecordFeedbackBody {
+    vote: String,
+    note: Option<String>,
+    workspace_root: Option<String>,
+}
+
+async fn api_record_message_feedback(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+    Json(body): Json<RecordFeedbackBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let out = crate::harness::record_message_feedback(
+        &state.db,
+        &id,
+        &body.vote,
+        body.note.as_deref(),
+        body.workspace_root.as_deref(),
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))))?;
+    Ok(Json(out))
+}
+
+async fn api_get_bot_evolution_proposal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+    Query(q): Query<HarnessWsQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let prop = crate::harness::build_bot_evolution_proposal(
+        &state.db,
+        &id,
+        q.workspace_root.as_deref(),
+    )
+    .map_err(|e| (StatusCode::NOT_FOUND, Json(json!({ "error": e.to_string() }))))?;
+    Ok(Json(prop))
+}
+
+#[derive(Deserialize)]
+struct ApplyEvolutionBody {
+    proposed_prompt: String,
+}
+
+async fn api_apply_bot_evolution_proposal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+    Json(body): Json<ApplyEvolutionBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let out = crate::harness::apply_bot_evolution_proposal(&state.db, &id, &body.proposed_prompt)
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))))?;
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
 struct ApplyCloudPatchesBody {
     #[serde(default)]
     patch_ids: Option<Vec<String>>,
@@ -6506,6 +6839,7 @@ async fn api_undo_run_changes(
     }
 
     if !reverted_files.is_empty() {
+        crate::harness::on_run_undone(&state.db, &run_id);
         let _ = state.runs.emit_event(
             &run_id,
             "run_undone",
@@ -11752,6 +12086,82 @@ rl.on('line', (line) => {
         let (st_an, an) = authed("GET", "/api/analytics?days=7", None).await;
         assert_eq!(st_an, StatusCode::OK);
         assert!(an["summary"].is_object());
+
+        // Harness 2.0 & Self-Improvement endpoints
+        let (st_hsum, hsum) = authed("GET", "/api/harness/summary", None).await;
+        assert_eq!(st_hsum, StatusCode::OK);
+        assert!(hsum["hooks"].as_array().is_some_and(|a| a.len() >= 3));
+        assert!(hsum["self_audit"].is_object());
+
+        let (st_inst, inst_res) = authed(
+            "POST",
+            "/api/harness/instincts",
+            Some(json!({
+                "trigger_pattern": "cargo_check_rule",
+                "lesson": "Run cargo check after modifying Rust structs",
+                "confidence": 0.85
+            })),
+        )
+        .await;
+        assert_eq!(st_inst, StatusCode::OK);
+        let inst_id = inst_res["instinct"]["id"].as_str().unwrap().to_string();
+
+        let (st_prom, prom_res) = authed(
+            "POST",
+            &format!("/api/harness/instincts/{inst_id}/promote"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st_prom, StatusCode::OK);
+        assert!(std::path::Path::new(prom_res["skill_path"].as_str().unwrap()).is_file());
+
+        let (st_aud, aud_res) = authed("POST", "/api/harness/self-audit", Some(json!({}))).await;
+        assert_eq!(st_aud, StatusCode::OK);
+        assert!(aud_res["audit"]["instinct_count"].as_u64().unwrap_or(0) >= 1);
+
+        let (st_hook, hook_res) = authed(
+            "POST",
+            "/api/harness/hooks",
+            Some(json!({
+                "id": "hook_tool_search_deferred",
+                "stage": "config",
+                "name": "Deferred Tool Loading (Token Saver)",
+                "tool_pattern": "tool_search",
+                "action": "auto_check",
+                "enabled": false
+            })),
+        )
+        .await;
+        assert_eq!(st_hook, StatusCode::OK);
+        assert!(hook_res["hooks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["id"] == "hook_tool_search_deferred" && h["enabled"] == false));
+
+        // Bot evolution proposal + apply
+        let (st_bots, bots_res) = authed("GET", "/api/bots", None).await;
+        assert_eq!(st_bots, StatusCode::OK);
+        if let Some(first_bot_id) = bots_res["bots"][0]["id"].as_str() {
+            let (st_ev, ev_res) = authed(
+                "GET",
+                &format!("/api/bots/{first_bot_id}/evolution-proposal"),
+                None,
+            )
+            .await;
+            assert_eq!(st_ev, StatusCode::OK);
+            assert_eq!(ev_res["has_changes"], true);
+            let (st_ev_app, _) = authed(
+                "POST",
+                &format!("/api/bots/{first_bot_id}/evolution-apply"),
+                Some(json!({ "proposed_prompt": ev_res["proposed_prompt"] })),
+            )
+            .await;
+            assert_eq!(st_ev_app, StatusCode::OK);
+        }
+
+        let (st_del_i, _) = authed("DELETE", &format!("/api/harness/instincts/{inst_id}"), None).await;
+        assert_eq!(st_del_i, StatusCode::OK);
 
         // F18: Mock GitHub connector -> auto-linked MCP server forwarding Bearer auth
         let mock_app = Router::new()

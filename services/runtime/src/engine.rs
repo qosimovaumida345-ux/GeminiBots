@@ -1101,6 +1101,7 @@ pub struct RunManager {
     pub desktop: Arc<BotDesktopManager>,
     pub screen_guide: Arc<Mutex<Option<Value>>>,
     pub chrome_bridge: Arc<crate::chrome_ext::ChromeExtensionBridge>,
+    pub harness: Arc<crate::harness::HarnessManager>,
     pub shutdown_notify: Arc<tokio::sync::Notify>,
 }
 
@@ -1139,6 +1140,7 @@ impl RunManager {
             desktop,
             screen_guide: Arc::new(Mutex::new(None)),
             chrome_bridge: Arc::new(crate::chrome_ext::ChromeExtensionBridge::new()),
+            harness: Arc::new(crate::harness::HarnessManager::default()),
             shutdown_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
@@ -2680,6 +2682,7 @@ impl RunManager {
             ]);
         }
 
+        tools.extend(crate::harness::harness_tool_definitions(has_workspace));
         tools
     }
 
@@ -2698,6 +2701,13 @@ impl RunManager {
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<(String, Option<ApprovalRequestPayload>)> {
         check_pre_tool_hooks_in_workspace(tool_name, args, Some(workspace_root))?;
+        let _pre_hook_warn = crate::harness::evaluate_pre_tool_custom_hooks(
+            &self.db,
+            workspace_root,
+            tool_name,
+            args,
+        )
+        .await?;
 
         let args_str = args.to_string();
         if is_action_denied(&self.db, run_id, tool_name, &args_str) {
@@ -3033,15 +3043,39 @@ impl RunManager {
         let is_offline_pkg_audit = tool_name == "audit_packages"
             && !args.get("run_online_audit").and_then(|v| v.as_bool()).unwrap_or(false);
 
+        let is_readonly_lsp = tool_name == "lsp_query"
+            && args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .is_none_or(|a| !a.trim().eq_ignore_ascii_case("rename") || args.get("dry_run").and_then(|d| d.as_bool()).unwrap_or(true));
+        let is_readonly_bg_shell = tool_name == "bg_shell"
+            && matches!(
+                args.get("action").and_then(|v| v.as_str()).unwrap_or("list"),
+                "list" | "output" | "read_output" | "status"
+            );
+        let is_readonly_reg_guard = tool_name == "regression_guard"
+            && args.get("action").and_then(|v| v.as_str()).unwrap_or("checkpoint") == "checkpoint";
+        let is_race_readonly = tool_name == "worktree_race"
+            && !args.get("apply_winner").and_then(|v| v.as_bool()).unwrap_or(true);
+
         let class = match tool_name {
             "folder_tree" | "glob_files" | "grep_text" | "read_file_range" | "read_file" | "git_inspect"
             | "web_search" | "free_api_search" | "search_skills" | "load_skill" | "update_plan"
             | "memory_read" | "memory_save" | "delegate_subagents" | "mcp_list_tools"
             | "github_workspace_status" | "connector_read"
             | "workspace_diagnostics" | "code_outline" | "env_audit" | "ask_user_choice"
-            | "show_screen_guide" | "chrome_extension_inspect" => {
+            | "show_screen_guide" | "chrome_extension_inspect"
+            | "tool_search" | "progress_ledger" | "self_reflect" | "repo_map" | "symbol_search" => {
                 ToolActionClass::WorkspaceRead
             }
+            "lsp_query" if is_readonly_lsp => ToolActionClass::WorkspaceRead,
+            "lsp_query" => ToolActionClass::WorkspacePatch,
+            "bg_shell" if is_readonly_bg_shell => ToolActionClass::WorkspaceRead,
+            "bg_shell" | "batch_script" => ToolActionClass::TerminalTestOrBuild,
+            "regression_guard" if is_readonly_reg_guard => ToolActionClass::WorkspaceRead,
+            "regression_guard" => ToolActionClass::TerminalTestOrBuild,
+            "worktree_race" if is_race_readonly => ToolActionClass::TerminalTestOrBuild,
+            "worktree_race" => ToolActionClass::WorkspacePatch,
             "audit_packages" if is_offline_pkg_audit => ToolActionClass::WorkspaceRead,
             "audit_packages" => ToolActionClass::TerminalTestOrBuild,
             "dev_server_manage" if is_readonly_dev_server => ToolActionClass::WorkspaceRead,
@@ -4457,7 +4491,7 @@ impl RunManager {
             )?;
         }
 
-        let (summary_text, artifact_id, post_hashes): (String, Option<String>, Option<BTreeMap<String, Option<String>>>) =
+        let (mut summary_text, mut artifact_id, post_hashes): (String, Option<String>, Option<BTreeMap<String, Option<String>>>) =
             match tool_name {
                 "folder_tree" => {
                     let depth = args.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(4) as usize;
@@ -6883,8 +6917,166 @@ impl RunManager {
                     }
                     (serde_json::to_string_pretty(&results)?, None, None)
                 }
+                "tool_search" => {
+                    let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(8) as usize;
+                    let has_ws = workspace_root.is_dir() && !workspace_root.to_string_lossy().contains("geminibots-scratch");
+                    let all_defs = Self::coding_tool_definitions_full(has_ws);
+                    let matches = self.harness.search_and_unlock_tools(run_id, &all_defs, query, limit);
+                    let schemas: Vec<Value> = matches
+                        .iter()
+                        .filter_map(|m| {
+                            all_defs.iter().find(|d| d.name == m.name).map(|d| {
+                                json!({
+                                    "name": d.name,
+                                    "description": d.description,
+                                    "parameters": d.parameters,
+                                })
+                            })
+                        })
+                        .collect();
+                    let _ = self.emit_event(
+                        run_id,
+                        "tool_search_unlocked",
+                        Some(bot_name),
+                        Some(tc_id),
+                        &format!("Unlocked {} tool(s) for '{query}'", matches.len()),
+                        None,
+                        json!({ "query": query, "tools": matches.iter().map(|m| &m.name).collect::<Vec<_>>() }),
+                    );
+                    (serde_json::to_string_pretty(&json!({ "matched": matches, "schemas": schemas }))?, None, None)
+                }
+                "progress_ledger" => {
+                    let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("update");
+                    let meta: Option<(String, Option<String>, String)> = {
+                        let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+                        conn.query_row(
+                            "SELECT conversation_id, workspace_root, goal FROM runs WHERE id = ?1 LIMIT 1",
+                            params![run_id],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .ok()
+                    };
+                    let (conv_id, ws_str, goal_str) = meta.unwrap_or_else(|| (String::new(), None, String::new()));
+                    let out = if action == "read" {
+                        serde_json::to_value(crate::harness::get_run_ledger(&self.db, run_id)?)?
+                    } else {
+                        serde_json::to_value(crate::harness::update_run_ledger_from_tool(
+                            &self.db,
+                            run_id,
+                            &conv_id,
+                            ws_str.as_deref(),
+                            &goal_str,
+                            args,
+                        )?)?
+                    };
+                    (serde_json::to_string_pretty(&out)?, None, None)
+                }
+                "self_reflect" => {
+                    let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("record");
+                    let ws_opt = if workspace_root.exists() && !workspace_root.to_string_lossy().contains("geminibots-scratch") {
+                        Some(workspace_root.to_string_lossy().to_string())
+                    } else {
+                        None
+                    };
+                    let out = if action == "list" {
+                        json!({ "instincts": crate::harness::list_instincts(&self.db, ws_opt.as_deref()) })
+                    } else {
+                        let trig = args.get("trigger_pattern").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("trigger_pattern is required"))?;
+                        let les = args.get("lesson").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("lesson is required"))?;
+                        let conf = args.get("confidence").and_then(|v| v.as_f64()).unwrap_or(0.65);
+                        let inst = crate::harness::upsert_instinct(&self.db, ws_opt.as_deref(), None, trig, les, "auto_reflection", conf, Some(run_id))?;
+                        let _ = self.emit_event(
+                            run_id,
+                            "instinct_recorded",
+                            Some(bot_name),
+                            Some(tc_id),
+                            &format!("Learned instinct: {trig}"),
+                            None,
+                            json!({ "instinct": inst }),
+                        );
+                        serde_json::to_value(&inst)?
+                    };
+                    (serde_json::to_string_pretty(&out)?, None, None)
+                }
+                "repo_map" => {
+                    let q = args.get("query").and_then(|v| v.as_str());
+                    let max_files = args.get("max_files").and_then(|v| v.as_u64()).unwrap_or(35) as usize;
+                    let res = crate::harness::build_repo_map(workspace_root, q, max_files)?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "symbol_search" => {
+                    let q = args.get("query").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("query is required"))?;
+                    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(30) as usize;
+                    let hits = crate::harness::search_symbols_in_workspace(workspace_root, q, limit)?;
+                    (serde_json::to_string_pretty(&json!({ "symbols": hits }))?, None, None)
+                }
+                "lsp_query" => {
+                    let res = crate::harness::run_lsp_query(workspace_root, args, cancel_rx).await?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "bg_shell" => {
+                    let res = self.harness.bg_shells.handle_tool(workspace_root, args).await?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "batch_script" => {
+                    let res = crate::harness::run_batch_script(workspace_root, args).await?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "regression_guard" => {
+                    let res = crate::harness::run_regression_guard(workspace_root, args).await?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "worktree_race" => {
+                    let res = crate::harness::run_worktree_hypothesis_race(workspace_root, args).await?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
                 other => return Err(anyhow!("Closed tool registry: unknown tool '{other}'")),
             };
+
+        if matches!(
+            tool_name,
+            "write_file" | "edit_file_block" | "edit_file_lines" | "apply_patch"
+        ) {
+            let mut edited_paths: Vec<String> = post_hashes
+                .as_ref()
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default();
+            if edited_paths.is_empty() {
+                if let Some(p) = args.get("path").or_else(|| args.get("file_path")).and_then(|v| v.as_str()) {
+                    edited_paths.push(p.to_string());
+                }
+            }
+            if let Some(post_note) =
+                crate::harness::run_post_edit_hooks(&self.db, workspace_root, tool_name, &edited_paths).await
+            {
+                let _ = self.emit_event(
+                    run_id,
+                    "harness_post_edit",
+                    Some(bot_name),
+                    Some(tc_id),
+                    "PostEdit check output",
+                    None,
+                    json!({ "tool": tool_name, "note": post_note }),
+                );
+                summary_text.push_str("\n\n");
+                summary_text.push_str(&post_note);
+            }
+        }
+
+        let dual = crate::harness::format_dual_form_tool_output(
+            &self.db,
+            run_id,
+            tc_id,
+            tool_name,
+            &summary_text,
+        );
+        if dual.truncated {
+            summary_text = dual.prompt_text;
+            if artifact_id.is_none() {
+                artifact_id = dual.artifact_id;
+            }
+        }
 
         let done_at = Utc::now().to_rfc3339();
         {
@@ -7959,6 +8151,15 @@ impl RunManager {
         for mem_section in load_memory_brain_sections(&self.db, req.workspace_root.as_deref()) {
             harness_context_parts.push(mem_section);
         }
+        let (instincts_block, applied_instinct_ids) = crate::harness::select_relevant_instincts_prompt(
+            &self.db,
+            req.workspace_root.as_deref(),
+            &req.user_prompt,
+            5,
+        );
+        if !instincts_block.is_empty() {
+            harness_context_parts.push(instincts_block);
+        }
         if let Ok(enabled_mcp) = load_mcp_records(&self.db, true) {
             if !enabled_mcp.is_empty() {
                 let mut mcp_lines = Vec::new();
@@ -8218,6 +8419,7 @@ impl RunManager {
             };
 
             let end = Utc::now().to_rfc3339();
+            self.harness.clear_run_tool_registry(&run_id);
             self.run_telemetry.lock().unwrap().remove(&run_id);
             self.live_policies.lock().unwrap().remove(&run_id);
             self.cancel_flags.lock().unwrap().remove(&run_id);
@@ -8469,6 +8671,24 @@ impl RunManager {
         } else {
             Self::coding_tool_definitions_full(req.workspace_root.is_some())
         };
+        let defer_tools_enabled = !tools.is_empty()
+            && crate::harness::is_deferred_tool_search_enabled(
+                &self.db,
+                req.workspace_root.as_deref().map(Path::new),
+            );
+        if !tools.is_empty() {
+            self.harness
+                .init_run_tool_registry(&run_id, &req.user_prompt, &tools);
+            let deferred_idx =
+                self.harness
+                    .deferred_index_for_run(&run_id, &tools, defer_tools_enabled);
+            if !deferred_idx.is_empty() {
+                if let Some(sys_msg) = msgs.first_mut() {
+                    sys_msg.content.push_str("\n\n");
+                    sys_msg.content.push_str(&deferred_idx);
+                }
+            }
+        }
         let tools_schema_json = serde_json::to_string(&tools).unwrap_or_default();
 
         let mut final_text = String::new();
@@ -8476,7 +8696,10 @@ impl RunManager {
         let mut final_reasoning: Option<String> = None;
         let mut final_usage = None;
         let mut pending_approval: Option<ApprovalRequestPayload> = None;
-        let mut seen_calls: HashMap<String, usize> = HashMap::new();
+        let mut loop_detector = crate::harness::LoopDetector::default();
+        let mut failed_tool_names: Vec<String> = Vec::new();
+        let mut recovered_tool_names: Vec<String> = Vec::new();
+        let mut pre_done_gate_nudges: usize = 0;
         let mut executed_tool_count: usize = 0;
         let mut empty_recovery_count: usize = 0;
         let mut called_update_plan = false;
@@ -8561,6 +8784,7 @@ impl RunManager {
                 if computer_active {
                     let _ = self.desktop.set_phase("idle", "none", "Canceled", Some(&bot_name));
                 }
+                self.harness.clear_run_tool_registry(&run_id);
                 self.run_telemetry.lock().unwrap().remove(&run_id);
                 return Ok(json!({ "run_id": run_id, "status": RunStatus::Canceled.as_str() }));
             }
@@ -8633,6 +8857,15 @@ impl RunManager {
                         );
                         let cp_json = serde_json::to_string(&cp.checkpoint).unwrap_or_default();
                         msgs = rebuild_compacted_messages(&msgs, &cp_json);
+                        let ledger_blk = crate::harness::render_ledger_context_block(&self.db, &run_id);
+                        if !ledger_blk.is_empty() {
+                            if let Some(sys_msg) = msgs.first_mut() {
+                                if !sys_msg.content.contains("<long_horizon_progress_ledger>") {
+                                    sys_msg.content.push_str("\n\n");
+                                    sys_msg.content.push_str(&ledger_blk);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -8741,12 +8974,15 @@ impl RunManager {
             let reasoning_c1 = Arc::clone(&step_reasoning_seen_cell);
             let mut last_tool_cursor_emit = std::time::Instant::now() - std::time::Duration::from_secs(1);
             let mut last_tool_cursor_lines = 0usize;
+            let step_tools = self
+                .harness
+                .active_tools_for_run(&run_id, &tools, defer_tools_enabled);
             let stream_fut = chat_completion_stream_with_reasoning(
                 &self.db,
                 &req.provider_id,
                 &step_model_id,
                 &msgs,
-                &tools,
+                &step_tools,
                 step_max_tokens,
                 req.temperature,
                 Some(step_reasoning_effort.as_str()),
@@ -8871,6 +9107,7 @@ impl RunManager {
                     if computer_active {
                         let _ = self.desktop.set_phase("idle", "none", "Canceled", Some(&bot_name));
                     }
+                    self.harness.clear_run_tool_registry(&run_id);
                     self.run_telemetry.lock().unwrap().remove(&run_id);
                     let _ = crate::analytics::record_run_metric(
                         &self.db,
@@ -8944,6 +9181,7 @@ impl RunManager {
                 Ok(r) => r,
                 Err(e) => {
                     let err_str = e.to_string();
+                    self.harness.clear_run_tool_registry(&run_id);
                     let telemetry_err = self.run_telemetry.lock().unwrap().remove(&run_id);
                     self.live_policies.lock().unwrap().remove(&run_id);
                     self.cancel_flags.lock().unwrap().remove(&run_id);
@@ -9254,6 +9492,45 @@ impl RunManager {
                     });
                     continue;
                 }
+                if edited_any_file && !matches!(step_live_mode, ExecutionMode::PlanOnly) {
+                    if let Some((is_blocking, gate_msg)) = crate::harness::run_pre_done_stop_gate(
+                        &self.db,
+                        &run_id,
+                        req.workspace_root.as_deref().map(Path::new),
+                    )
+                    .await
+                    {
+                        let _ = self.emit_event(
+                            &run_id,
+                            "harness_stop_gate",
+                            Some(&bot_name),
+                            None,
+                            &gate_msg,
+                            None,
+                            json!({ "blocking": is_blocking, "message": gate_msg }),
+                        );
+                        if is_blocking && pre_done_gate_nudges == 0 && step + 1 < max_steps {
+                            pre_done_gate_nudges += 1;
+                            msgs.push(ChatMessagePayload {
+                                role: "assistant".into(),
+                                content: res.content.clone(),
+                                reasoning_content: res.reasoning_summary.clone(),
+                                content_parts: None,
+                                tool_call_id: None,
+                                tool_calls: None,
+                            });
+                            msgs.push(ChatMessagePayload {
+                                role: "user".into(),
+                                content: format!("PRE-DONE STOP GATE FAILED:\n{gate_msg}\nFix the failing check or restore missing test assertions before finishing."),
+                                reasoning_content: None,
+                                content_parts: None,
+                                tool_call_id: None,
+                                tool_calls: None,
+                            });
+                            continue;
+                        }
+                    }
+                }
                 let _ = self.emit_event(
                     &run_id,
                     "step_completed",
@@ -9348,20 +9625,7 @@ impl RunManager {
                 if tc.name == "computer_use" {
                     computer_plan_transitioned = true;
                 }
-                let sig = format!("{}:{}", tc.name, tc.arguments_json);
-                let count = seen_calls.entry(sig).or_insert(0);
-                *count += 1;
-                if *count >= 3 {
-                    msgs.push(ChatMessagePayload {
-                        role: "tool".into(),
-                        content: "Circuit breaker: identical tool call repeated 3 times, choose a different action.".into(),
-                        reasoning_content: None,
-                        content_parts: None,
-                        tool_call_id: Some(tc.id),
-                        tool_calls: None,
-                    });
-                    continue;
-                }
+                self.harness.unlock_tool_for_run(&run_id, &tc.name);
 
                 let _ = self.emit_event(
                     &run_id,
@@ -9491,6 +9755,10 @@ impl RunManager {
                         }
                     }
                     Ok((out, None)) => {
+                        if !failed_tool_names.is_empty() && !recovered_tool_names.contains(&tc.name) {
+                            recovered_tool_names.push(tc.name.clone());
+                        }
+                        let loop_hit = loop_detector.record_call(&tc.name, &args_val, None);
                         msgs.push(ChatMessagePayload {
                             role: "tool".into(),
                             content: out,
@@ -9499,16 +9767,59 @@ impl RunManager {
                             tool_call_id: Some(tc.id),
                             tool_calls: None,
                         });
+                        if let Some(intervention) = loop_hit {
+                            let _ = self.emit_event(
+                                &run_id,
+                                "loop_breaker_triggered",
+                                Some(&bot_name),
+                                None,
+                                &intervention.message,
+                                None,
+                                json!({ "kind": intervention.kind, "count": intervention.count, "tool": tc.name }),
+                            );
+                            msgs.push(ChatMessagePayload {
+                                role: "user".into(),
+                                content: intervention.message,
+                                reasoning_content: None,
+                                content_parts: None,
+                                tool_call_id: None,
+                                tool_calls: None,
+                            });
+                        }
                     }
                     Err(err) => {
+                        let err_str = err.to_string();
+                        if !failed_tool_names.contains(&tc.name) {
+                            failed_tool_names.push(tc.name.clone());
+                        }
+                        let loop_hit = loop_detector.record_call(&tc.name, &args_val, Some(&err_str));
                         msgs.push(ChatMessagePayload {
                             role: "tool".into(),
-                            content: format!("Error: {err}"),
+                            content: format!("Error: {err_str}"),
                             reasoning_content: None,
                             content_parts: None,
                             tool_call_id: Some(tc.id),
                             tool_calls: None,
                         });
+                        if let Some(intervention) = loop_hit {
+                            let _ = self.emit_event(
+                                &run_id,
+                                "loop_breaker_triggered",
+                                Some(&bot_name),
+                                None,
+                                &intervention.message,
+                                None,
+                                json!({ "kind": intervention.kind, "count": intervention.count, "tool": tc.name }),
+                            );
+                            msgs.push(ChatMessagePayload {
+                                role: "user".into(),
+                                content: intervention.message,
+                                reasoning_content: None,
+                                content_parts: None,
+                                tool_call_id: None,
+                                tool_calls: None,
+                            });
+                        }
                     }
                 }
             }
@@ -9729,7 +10040,21 @@ impl RunManager {
             }
         }
 
+        self.harness.clear_run_tool_registry(&run_id);
         let telemetry_final = self.run_telemetry.lock().unwrap().remove(&run_id).unwrap_or_default();
+        if pending_approval.is_none() && !*cancel_rx.borrow() {
+            crate::harness::reflect_on_completed_run(
+                &self.db,
+                &run_id,
+                Some(&resolved_bot_id),
+                req.workspace_root.as_deref(),
+                &applied_instinct_ids,
+                true,
+                !telemetry_final.changed_files.is_empty(),
+                &failed_tool_names,
+                &recovered_tool_names,
+            );
+        }
         if computer_active || telemetry_final.saw_computer_use {
             let st_idle = self.desktop.set_phase("idle", "none", "Idle", Some(&bot_name));
             let _ = self.emit_event(

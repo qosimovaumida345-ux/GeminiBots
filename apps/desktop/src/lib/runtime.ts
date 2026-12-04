@@ -2547,6 +2547,120 @@ export class RuntimeApiClient {
       }),
     });
   }
+
+  async getHarnessSummary(workspaceRoot?: string | null): Promise<HarnessSummaryResponse> {
+    const qs =
+      workspaceRoot && workspaceRoot.trim()
+        ? `?workspace_root=${encodeURIComponent(workspaceRoot)}`
+        : '';
+    return this.req(`/api/harness/summary${qs}`);
+  }
+
+  async addHarnessInstinct(payload: {
+    workspace_root?: string | null;
+    bot_id?: string | null;
+    trigger_pattern: string;
+    lesson: string;
+    confidence?: number;
+  }): Promise<{ ok: boolean; instinct: HarnessInstinct }> {
+    return this.req('/api/harness/instincts', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async deleteHarnessInstinct(id: string): Promise<{ ok: boolean; deleted: boolean }> {
+    return this.req(`/api/harness/instincts/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async promoteInstinctToSkill(
+    id: string,
+    workspaceRoot?: string | null,
+  ): Promise<{ ok: boolean; instinct_id: string; skill_name: string; skill_path: string }> {
+    return this.req(`/api/harness/instincts/${encodeURIComponent(id)}/promote`, {
+      method: 'POST',
+      body: JSON.stringify({ workspace_root: workspaceRoot || undefined }),
+    });
+  }
+
+  async runHarnessSelfAudit(
+    workspaceRoot?: string | null,
+  ): Promise<{ ok: boolean; audit: HarnessAuditReport }> {
+    return this.req('/api/harness/self-audit', {
+      method: 'POST',
+      body: JSON.stringify({ workspace_root: workspaceRoot || undefined }),
+    });
+  }
+
+  async upsertHarnessHook(payload: {
+    id?: string;
+    workspace_root?: string | null;
+    stage: 'pre_tool' | 'post_edit' | 'pre_done' | 'config';
+    name: string;
+    tool_pattern?: string;
+    command?: string | null;
+    action?: string;
+    enabled?: boolean;
+  }): Promise<{ ok: boolean; id: string; hooks: HarnessHookRule[] }> {
+    return this.req('/api/harness/hooks', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async deleteHarnessHook(id: string): Promise<{ ok: boolean; deleted: boolean }> {
+    return this.req(`/api/harness/hooks/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async stopBackgroundShell(shellId: string): Promise<{ ok: boolean; shell_id: string; status: string }> {
+    return this.req(`/api/harness/bg-shells/${encodeURIComponent(shellId)}/stop`, {
+      method: 'POST',
+      body: '{}',
+    });
+  }
+
+  async listConversationFeedback(
+    conversationId: string,
+  ): Promise<{ ok: boolean; feedback: Record<string, MessageFeedbackRecord> }> {
+    return this.req(
+      `/api/harness/feedback?conversation_id=${encodeURIComponent(conversationId)}`,
+    );
+  }
+
+  async recordMessageFeedback(
+    messageId: string,
+    payload: { vote: 'up' | 'down'; note?: string; workspace_root?: string | null },
+  ): Promise<{ ok: boolean; message_id: string; vote: 'up' | 'down'; instinct?: HarnessInstinct | null }> {
+    return this.req(`/api/messages/${encodeURIComponent(messageId)}/feedback`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async getBotEvolutionProposal(
+    botId: string,
+    workspaceRoot?: string | null,
+  ): Promise<BotEvolutionProposal> {
+    const qs =
+      workspaceRoot && workspaceRoot.trim()
+        ? `?workspace_root=${encodeURIComponent(workspaceRoot)}`
+        : '';
+    return this.req(`/api/bots/${encodeURIComponent(botId)}/evolution-proposal${qs}`);
+  }
+
+  async applyBotEvolutionProposal(
+    botId: string,
+    proposedPrompt: string,
+  ): Promise<{ ok: boolean; bot_id: string; prompt_chars: number }> {
+    return this.req(`/api/bots/${encodeURIComponent(botId)}/evolution-apply`, {
+      method: 'POST',
+      body: JSON.stringify({ proposed_prompt: proposedPrompt }),
+    });
+  }
 }
 
 export interface SkillInstallPayload {
@@ -3646,4 +3760,90 @@ export interface CloudSyncReport {
   synced_events: number;
   completed_runs: string[];
   offline_errors: string[];
+}
+
+export interface HarnessHookRule {
+  id: string;
+  workspace_scope: string;
+  stage: 'pre_tool' | 'post_edit' | 'pre_done' | 'config' | string;
+  name: string;
+  tool_pattern: string;
+  command?: string | null;
+  action: 'warn' | 'block' | 'auto_check' | string;
+  enabled: boolean;
+  source: string;
+}
+
+export interface HarnessInstinct {
+  id: string;
+  workspace_scope: string;
+  bot_id?: string | null;
+  trigger_pattern: string;
+  lesson: string;
+  source_kind: string;
+  confidence: number;
+  evidence_count: number;
+  positive_count: number;
+  negative_count: number;
+  last_run_id?: string | null;
+  promoted_skill_path?: string | null;
+  active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BackgroundShellSummary {
+  id: string;
+  workspace_root: string;
+  command: string;
+  pid?: number | null;
+  status: string;
+  exit_code?: number | null;
+  buffered_lines: number;
+  started_at: string;
+}
+
+export interface HarnessAuditReport {
+  audited_at: string;
+  runs: {
+    total: number;
+    completed: number;
+    failed: number;
+    success_rate_pct: number;
+  };
+  feedback: { up: number; down: number };
+  top_failing_tools: Array<{ tool: string; failures: number }>;
+  instinct_count: number;
+  promotion_candidates: Array<{ id: string; trigger: string; confidence: number }>;
+  low_confidence_count: number;
+}
+
+export interface HarnessSummaryResponse {
+  ok: boolean;
+  hooks: HarnessHookRule[];
+  instincts: HarnessInstinct[];
+  bg_shells: BackgroundShellSummary[];
+  self_audit: HarnessAuditReport;
+  repo_map?: {
+    scanned_source_files: number;
+    mapped_files: number;
+    repo_map_text: string;
+  } | null;
+}
+
+export interface BotEvolutionProposal {
+  bot_id: string;
+  bot_name: string;
+  has_changes: boolean;
+  current_prompt: string;
+  proposed_prompt: string;
+  added_rules: string[];
+  instinct_ids: string[];
+  rationale: string;
+}
+
+export interface MessageFeedbackRecord {
+  vote: 'up' | 'down';
+  note?: string | null;
+  updated_at: string;
 }

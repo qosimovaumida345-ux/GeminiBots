@@ -48,6 +48,8 @@ import {
   ShieldOff,
   SlidersHorizontal,
   Square,
+  ThumbsDown,
+  ThumbsUp,
   Trash2,
   Users,
   Volume2,
@@ -813,6 +815,9 @@ export function App() {
   const [voiceBusy, setVoiceBusy] = useState(false);
   const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
   const [speakingError, setSpeakingError] = useState<{ msgId: string; error: string } | null>(null);
+  const [messageFeedback, setMessageFeedback] = useState<Record<string, { vote: 'up' | 'down'; note?: string | null }>>({});
+  const [feedbackNoteMsgId, setFeedbackNoteMsgId] = useState<string | null>(null);
+  const [feedbackNoteDraft, setFeedbackNoteDraft] = useState('');
 
   // M2-M4 Feature States (Telemetry, Compare Arena, Save Skill, Worktrees, Region Snip, Checkpoints, External Edits)
   const [runTelemetryByMsgId, setRunTelemetryByMsgId] = useState<
@@ -4227,6 +4232,11 @@ export function App() {
     setView('chat');
     resetRunModeToggles();
     setSpeakingError(null);
+    setFeedbackNoteMsgId(null);
+    setFeedbackNoteDraft('');
+    client?.listConversationFeedback(c.id).then((res) => {
+      if (res?.feedback) setMessageFeedback(res.feedback);
+    }).catch(() => {});
     const nextWs = c.workspace_root || workspaceRoot || null;
     setWorkspaceRoot(nextWs);
     setActiveCodeFile(null);
@@ -4632,6 +4642,45 @@ export function App() {
     }
   };
 
+  const handleVoteMessageFeedback = async (msgId: string, vote: 'up' | 'down') => {
+    if (!client) return;
+    setMessageFeedback((prev) => ({ ...prev, [msgId]: { ...prev[msgId], vote } }));
+    if (vote === 'down') {
+      setFeedbackNoteMsgId(msgId);
+      setFeedbackNoteDraft('');
+    } else if (feedbackNoteMsgId === msgId) {
+      setFeedbackNoteMsgId(null);
+    }
+    try {
+      await client.recordMessageFeedback(msgId, {
+        vote,
+        workspace_root: workspaceRoot,
+      });
+    } catch {
+      // Non-blocking
+    }
+  };
+
+  const handleSubmitFeedbackNote = async (msgId: string) => {
+    if (!client) return;
+    const note = feedbackNoteDraft.trim();
+    setFeedbackNoteMsgId(null);
+    if (!note) return;
+    setMessageFeedback((prev) => ({
+      ...prev,
+      [msgId]: { vote: prev[msgId]?.vote || 'down', note },
+    }));
+    try {
+      await client.recordMessageFeedback(msgId, {
+        vote: messageFeedback[msgId]?.vote || 'down',
+        note,
+        workspace_root: workspaceRoot,
+      });
+    } catch {
+      // Non-blocking
+    }
+  };
+
   const handleToggleRecordingVoice = async () => {
     if (isRecordingVoice) {
       setIsRecordingVoice(false);
@@ -4643,14 +4692,21 @@ export function App() {
       setRunStatusText('Transcribing voice...');
       try {
         const clip = await capture.stop();
-        if (!client || !clip.wavBase64) {
+        const audioPayload = clip.audioBase64 || clip.wavBase64;
+        if (!client || !audioPayload) {
           throw new Error('No recorded audio available for transcription');
         }
         const res = await client.transcribeVoice({
-          audio_base64: clip.wavBase64,
-          format: 'wav',
+          audio_base64: audioPayload,
+          format: clip.format || 'wav',
           hint_lang: '',
         });
+        const upstream = String((res.transcript as any)?.upstream || '');
+        if (upstream === 'offline_local') {
+          setRunStatusState('error');
+          setRunStatusText('Voice needs Google sign-in (for Cloudflare Whisper) or an API key in Settings.');
+          return;
+        }
         const transcript = (res.transcript?.text || '').trim();
         if (transcript) {
           setDraftByConv((prev) => ({
@@ -4674,8 +4730,19 @@ export function App() {
       const capture = await startVoiceCapture();
       activeCaptureRef.current = capture;
       setIsRecordingVoice(true);
-      setRunStatusText('Recording... Click Mic again to transcribe');
+      setRunStatusText('Listening... Speak now (click Mic again when done)');
+      const meterTimer = window.setInterval(() => {
+        if (activeCaptureRef.current !== capture) {
+          window.clearInterval(meterTimer);
+          return;
+        }
+        const lvl = capture.getLevel ? capture.getLevel() : 0;
+        if (lvl > 0.004) {
+          setRunStatusText('Listening — hearing voice ✓ (click Mic to transcribe)');
+        }
+      }, 220);
     } catch (err: any) {
+      setRunStatusState('error');
       setRunStatusText(`Mic unavailable: ${err?.message || 'Permission denied'}`);
     }
   };
@@ -6542,6 +6609,24 @@ export function App() {
                                     )}
                                     <button
                                       type="button"
+                                      className={`msg-speak-btn ${messageFeedback[m.id]?.vote === 'up' ? 'speaking' : ''}`}
+                                      data-testid={`feedback-up-${m.id}`}
+                                      title="Helpful response (reinforces learned instincts)"
+                                      onClick={() => void handleVoteMessageFeedback(m.id, 'up')}
+                                    >
+                                      <ThumbsUp size={12} />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className={`msg-speak-btn ${messageFeedback[m.id]?.vote === 'down' ? 'speaking' : ''}`}
+                                      data-testid={`feedback-down-${m.id}`}
+                                      title="Needs improvement (creates learned lesson)"
+                                      onClick={() => void handleVoteMessageFeedback(m.id, 'down')}
+                                    >
+                                      <ThumbsDown size={12} />
+                                    </button>
+                                    <button
+                                      type="button"
                                       className="msg-speak-btn"
                                       data-testid={`export-html-msg-${m.id}`}
                                       onClick={() => void handleExportMessageHtml(m)}
@@ -6567,6 +6652,33 @@ export function App() {
                                     </button>
                                   </div>
                                 )}
+                                  {feedbackNoteMsgId === m.id && (
+                                    <div className="feedback-note-bar" data-testid={`feedback-note-bar-${m.id}`}>
+                                      <input
+                                        type="text"
+                                        className="studio-input compact"
+                                        style={{ flex: 1 }}
+                                        placeholder="Optional: what should the agent learn for next time?"
+                                        value={feedbackNoteDraft}
+                                        onChange={(e) => setFeedbackNoteDraft(e.target.value)}
+                                        onKeyDown={(e) => {
+                                          if (e.key === 'Enter') {
+                                            e.preventDefault();
+                                            void handleSubmitFeedbackNote(m.id);
+                                          } else if (e.key === 'Escape') {
+                                            setFeedbackNoteMsgId(null);
+                                          }
+                                        }}
+                                      />
+                                      <button
+                                        type="button"
+                                        className="pill-btn primary"
+                                        onClick={() => void handleSubmitFeedbackNote(m.id)}
+                                      >
+                                        Save Lesson
+                                      </button>
+                                    </div>
+                                  )}
                               </div>
                               );
                             })(),
@@ -7305,7 +7417,15 @@ export function App() {
         )}
 
         {view === 'analytics' && client && (
-          <AnalyticsView client={client} workspaceRoot={workspaceRoot} />
+          <AnalyticsView
+            client={client}
+            workspaceRoot={workspaceRoot}
+            bots={bots}
+            activeBotId={activeBot?.id ?? null}
+            onBotUpdated={() => {
+              void loadInitialData(client, true);
+            }}
+          />
         )}
 
         {view === 'compare' && client && (
