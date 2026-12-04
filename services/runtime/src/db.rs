@@ -456,6 +456,24 @@ CREATE TABLE IF NOT EXISTS arena_sessions (
     applied_at TEXT,
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS cloud_run_links (
+    local_run_id TEXT PRIMARY KEY,
+    cloud_run_id TEXT NOT NULL UNIQUE,
+    conversation_id TEXT NOT NULL,
+    cloud_conversation_id TEXT,
+    workspace_root TEXT,
+    bot_id TEXT,
+    bot_name TEXT,
+    last_synced_seq INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'running',
+    pending_patches_json TEXT NOT NULL DEFAULT '[]',
+    error_message TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cloud_run_links_conv ON cloud_run_links(conversation_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_cloud_run_links_status ON cloud_run_links(status, updated_at DESC);
 "#;
 
 impl Database {

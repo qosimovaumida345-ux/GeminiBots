@@ -76,6 +76,7 @@ async fn main() -> anyhow::Result<()> {
     spawn_parent_pid_watchdog(shutdown_notify.clone());
 
     spawn_background_scheduler(state.clone());
+    gemini_bots_runtime::cloud_sync::spawn_cloud_sync_loop(db.clone(), runs.clone());
     let app = build_router(state.clone());
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     tracing::info!("Gemini Bots Runtime listening on http://{addr}");

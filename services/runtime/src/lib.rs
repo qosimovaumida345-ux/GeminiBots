@@ -8,6 +8,7 @@ pub mod browser_cdp;
 pub mod checkpoints;
 pub mod chrome_ext;
 pub mod ci_diagnostics;
+pub mod cloud_sync;
 pub mod computer_use;
 pub mod connectors;
 pub mod context;

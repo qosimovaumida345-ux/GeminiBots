@@ -1,0 +1,368 @@
+export type StudioReasoningEffort =
+  | 'off'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max'
+  | 'adaptive';
+
+export interface StudioModelSpec {
+  id: string;
+  name: string;
+  brand: 'gemini' | 'claude';
+  context_length: number;
+  max_output_tokens: number;
+  supports_vision: boolean;
+  supports_reasoning: boolean;
+  supported_reasoning_efforts: StudioReasoningEffort[];
+  default_reasoning_effort: StudioReasoningEffort;
+  description: string;
+}
+
+export const STUDIO_MODEL_SPECS: StudioModelSpec[] = [
+  {
+    id: 'gemini-4-kripton',
+    name: 'Gemini 4 Kripton',
+    brand: 'gemini',
+    context_length: 1_048_576,
+    max_output_tokens: 65_536,
+    supports_vision: false,
+    supports_reasoning: true,
+    supported_reasoning_efforts: ['off', 'low', 'medium', 'high', 'xhigh', 'max'],
+    default_reasoning_effort: 'high',
+    description: 'Flagship frontier model for complex architecture, deep reasoning, and full-repo engineering.',
+  },
+  {
+    id: 'gemini-4-carbon',
+    name: 'Gemini 4 Carbon',
+    brand: 'gemini',
+    context_length: 1_048_576,
+    max_output_tokens: 65_536,
+    supports_vision: false,
+    supports_reasoning: true,
+    supported_reasoning_efforts: ['off', 'low', 'medium', 'high', 'xhigh', 'max'],
+    default_reasoning_effort: 'high',
+    description: 'High-precision coding specialist built for multi-file refactors and hard debugging.',
+  },
+  {
+    id: 'gemini-4-neon',
+    name: 'Gemini 4 Neon',
+    brand: 'gemini',
+    context_length: 1_048_576,
+    max_output_tokens: 65_536,
+    supports_vision: false,
+    supports_reasoning: true,
+    supported_reasoning_efforts: ['off', 'low', 'medium', 'high'],
+    default_reasoning_effort: 'medium',
+    description: 'Fast, balanced workhorse for rapid iteration, UI builds, and daily coding.',
+  },
+  {
+    id: 'gemini-4-argon',
+    name: 'Gemini 4 Argon',
+    brand: 'gemini',
+    context_length: 262_144,
+    max_output_tokens: 32_768,
+    supports_vision: false,
+    supports_reasoning: true,
+    supported_reasoning_efforts: ['off', 'low', 'medium', 'high'],
+    default_reasoning_effort: 'medium',
+    description: 'Compact software-engineering specialist tuned for targeted patches and test suites.',
+  },
+  {
+    id: 'gemini-4-hydrogen',
+    name: 'Gemini 4 Hydrogen',
+    brand: 'gemini',
+    context_length: 1_048_576,
+    max_output_tokens: 32_768,
+    supports_vision: true,
+    supports_reasoning: true,
+    supported_reasoning_efforts: ['off', 'low', 'medium', 'high'],
+    default_reasoning_effort: 'low',
+    description: 'Ultra-fast multimodal model with native vision for quick visual tasks and instant edits.',
+  },
+  {
+    id: 'claude-opus-5-5',
+    name: 'Claude Opus 5.5',
+    brand: 'claude',
+    context_length: 1_048_576,
+    max_output_tokens: 65_536,
+    supports_vision: true,
+    supports_reasoning: true,
+    supported_reasoning_efforts: ['off', 'low', 'medium', 'high', 'xhigh', 'max'],
+    default_reasoning_effort: 'high',
+    description: 'Flagship deep-reasoning and autonomous systems model for multi-agent engineering.',
+  },
+  {
+    id: 'claude-fable-5-2',
+    name: 'Claude Fable 5.2',
+    brand: 'claude',
+    context_length: 131_072,
+    max_output_tokens: 32_768,
+    supports_vision: true,
+    supports_reasoning: true,
+    supported_reasoning_efforts: ['off', 'low', 'medium', 'high', 'xhigh'],
+    default_reasoning_effort: 'medium',
+    description: 'Precision multimodal model for screenshot analysis, UI verification, and creative craft.',
+  },
+];
+
+export const GEMINI_4_NIM_MODEL_MAP: Record<string, string> = {
+  'gemini-4-kripton': 'stepfun-ai/step-5-preview',
+  'gemini-4-carbon': 'nvidia/nemotron-3-ultra-550b-a55b',
+  'gemini-4-neon': 'minimaxai/minimax-m3.1-flash',
+  'gemini-4-argon': 'poolside/laguna-xs-2.1',
+  'gemini-4-hydrogen': 'z-ai/glm-5.3-flash',
+  'claude-opus-5-5': 'moonshotai/kimi-k3.1-pro',
+  'claude-fable-5-2': 'nvidia/nemotron-3.5-super-vl-120b-a12b',
+  // Legacy aliases retained for backward compatibility with older desktop clients
+  'gemini-4-ultra': 'stepfun-ai/step-5-preview',
+  'gemini-4-apex': 'moonshotai/kimi-k3.1-pro',
+  'gemini-4-vision': 'nvidia/nemotron-3.5-super-vl-120b-a12b',
+};
+
+export const MODEL_MAX_OUTPUT_BY_DISPLAY_ID: Record<string, number> = {
+  'gemini-4-kripton': 65_536,
+  'gemini-4-carbon': 65_536,
+  'gemini-4-neon': 65_536,
+  'gemini-4-argon': 32_768,
+  'gemini-4-hydrogen': 32_768,
+  'claude-opus-5-5': 65_536,
+  'claude-fable-5-2': 32_768,
+  'gemini-4-ultra': 65_536,
+  'gemini-4-apex': 65_536,
+  'gemini-4-vision': 32_768,
+};
+
+export const LOW_LATENCY_REASONING_MODELS = new Set([
+  'stepfun-ai/step-5-preview',
+  'nvidia/nemotron-3-ultra-550b-a55b',
+  'poolside/laguna-xs-2.1',
+  'z-ai/glm-5.3-flash',
+  'nvidia/nemotron-3.5-super-vl-120b-a12b',
+  'moonshotai/kimi-k3.1-pro',
+]);
+
+export const MINIMAX_THINKING_TEMPLATE_MODELS = new Set([
+  'minimaxai/minimax-m3.1-flash',
+]);
+
+export const GLM_OR_NEMOTRON_TEMPLATE_MODELS = new Set([
+  'z-ai/glm-5.3-flash',
+  'nvidia/nemotron-3-ultra-550b-a55b',
+  'nvidia/nemotron-3.5-super-vl-120b-a12b',
+]);
+
+export const NIM_FAILOVER_CHAIN = [
+  'minimaxai/minimax-m3.1-flash',
+  'stepfun-ai/step-5-preview',
+  'nvidia/nemotron-3-ultra-550b-a55b',
+  'z-ai/glm-5.3-flash',
+  'poolside/laguna-xs-2.1',
+];
+
+export const NIM_VISION_FALLBACK_MODEL = 'nvidia/nemotron-3.5-super-vl-120b-a12b';
+
+export function resolveNimUpstreamModel(requestedModel: string): string {
+  const trimmed = requestedModel.trim();
+  const lower = trimmed.toLowerCase();
+  const stripped = lower.startsWith('google/')
+    ? lower.slice('google/'.length)
+    : lower.startsWith('anthropic/')
+      ? lower.slice('anthropic/'.length)
+      : lower;
+  return GEMINI_4_NIM_MODEL_MAP[stripped] ?? trimmed;
+}
+
+export function resolveModelDefaultMaxOutput(requestedModel: string): number {
+  const lower = requestedModel.trim().toLowerCase();
+  const stripped = lower.startsWith('google/')
+    ? lower.slice('google/'.length)
+    : lower.startsWith('anthropic/')
+      ? lower.slice('anthropic/'.length)
+      : lower;
+  return MODEL_MAX_OUTPUT_BY_DISPLAY_ID[stripped] ?? 32_768;
+}
+
+export function normalizeCloudReasoningEffort(raw?: unknown): StudioReasoningEffort {
+  const val = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (
+    val === 'off' ||
+    val === 'low' ||
+    val === 'medium' ||
+    val === 'high' ||
+    val === 'xhigh' ||
+    val === 'max' ||
+    val === 'adaptive'
+  ) {
+    return val;
+  }
+  return 'low';
+}
+
+export function hasImageUrlParts(messages: unknown[]): boolean {
+  for (const msg of messages) {
+    if (!msg || typeof msg !== 'object') continue;
+    const content = (msg as Record<string, unknown>).content;
+    if (!Array.isArray(content)) continue;
+    for (const part of content) {
+      if (part && typeof part === 'object' && (part as Record<string, unknown>).type === 'image_url') {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function resolveNimFallbackModels(primaryModel: string, hasImages: boolean): string[] {
+  const candidates: string[] = [primaryModel];
+  if (hasImages && primaryModel !== NIM_VISION_FALLBACK_MODEL) {
+    candidates.push(NIM_VISION_FALLBACK_MODEL);
+  }
+  for (const fallback of NIM_FAILOVER_CHAIN) {
+    if (!candidates.includes(fallback)) {
+      candidates.push(fallback);
+    }
+  }
+  return candidates.slice(0, 3);
+}
+
+export function buildNimUpstreamPayload(
+  body: Record<string, unknown>,
+  upstreamModel: string,
+  effectiveEffort: StudioReasoningEffort,
+): Record<string, unknown> {
+  const upstreamPayload: Record<string, unknown> = {
+    ...body,
+    model: upstreamModel,
+  };
+  if (upstreamPayload.max_tokens === undefined || upstreamPayload.max_tokens === null) {
+    upstreamPayload.max_tokens = resolveModelDefaultMaxOutput(String(body.model || ''));
+  }
+  const upstreamNimEffort: 'low' | 'medium' | 'high' =
+    effectiveEffort === 'off'
+      ? 'low'
+      : effectiveEffort === 'xhigh' || effectiveEffort === 'max' || effectiveEffort === 'adaptive'
+        ? 'high'
+        : effectiveEffort;
+  const enableThinking = effectiveEffort !== 'off' && effectiveEffort !== 'low';
+
+  if (LOW_LATENCY_REASONING_MODELS.has(upstreamModel)) {
+    upstreamPayload.reasoning_effort = upstreamNimEffort;
+  } else {
+    delete upstreamPayload.reasoning_effort;
+  }
+  if (body.chat_template_kwargs === undefined) {
+    if (MINIMAX_THINKING_TEMPLATE_MODELS.has(upstreamModel)) {
+      upstreamPayload.chat_template_kwargs = { enable_thinking: enableThinking };
+    } else if (GLM_OR_NEMOTRON_TEMPLATE_MODELS.has(upstreamModel)) {
+      upstreamPayload.chat_template_kwargs = {
+        enable_thinking: enableThinking,
+        clear_thinking: !enableThinking,
+      };
+    } else if (effectiveEffort === 'off') {
+      upstreamPayload.chat_template_kwargs = {
+        enable_thinking: false,
+        clear_thinking: true,
+      };
+    } else {
+      delete upstreamPayload.chat_template_kwargs;
+    }
+  }
+  if (body.stream === true) {
+    upstreamPayload.stream_options = {
+      ...((body.stream_options as Record<string, unknown>) || {}),
+      include_usage: true,
+    };
+  } else {
+    delete upstreamPayload.stream_options;
+    if (body.stream === null) {
+      delete upstreamPayload.stream;
+    }
+  }
+  return upstreamPayload;
+}
+
+export function measureInputChars(messages: unknown[]): number {
+  let total = 0;
+  for (const msg of messages) {
+    if (!msg || typeof msg !== 'object') continue;
+    const content = (msg as Record<string, unknown>).content;
+    if (typeof content === 'string') {
+      total += content.length;
+    } else if (Array.isArray(content)) {
+      for (const part of content) {
+        if (part && typeof part === 'object') {
+          const text = (part as Record<string, unknown>).text;
+          if (typeof text === 'string') {
+            total += text.length;
+          } else if ((part as Record<string, unknown>).type === 'image_url') {
+            total += 1024;
+          }
+        }
+      }
+    }
+  }
+  return total;
+}
+
+export async function callNimWithFallback(params: {
+  fetchFn: typeof fetch;
+  nimKey: string;
+  body: Record<string, unknown>;
+  signal?: AbortSignal;
+}): Promise<{ upstreamResp: Response | null; lastNetworkErr: any }> {
+  const requestedModel = String(params.body.model || 'gemini-4-neon');
+  const primaryModel = resolveNimUpstreamModel(requestedModel);
+  const messages = Array.isArray(params.body.messages) ? params.body.messages : [];
+  const hasImages = hasImageUrlParts(messages);
+  const effectiveEffort = normalizeCloudReasoningEffort(params.body.reasoning_effort);
+  const candidateModels = resolveNimFallbackModels(primaryModel, hasImages);
+
+  let upstreamResp: Response | null = null;
+  let lastNetworkErr: any = null;
+  let lastFailedErrResp: Response | null = null;
+
+  for (let idx = 0; idx < candidateModels.length; idx++) {
+    const candidateModel = candidateModels[idx];
+    const hasMoreCandidates = idx + 1 < candidateModels.length;
+    const upstreamPayload = buildNimUpstreamPayload(params.body, candidateModel, effectiveEffort);
+    try {
+      const resp = await params.fetchFn('https://integrate.api.nvidia.com/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${params.nimKey}`,
+        },
+        body: JSON.stringify(upstreamPayload),
+        signal: params.signal,
+      });
+      if (resp.ok) {
+        upstreamResp = resp;
+        break;
+      }
+      const retryableStatus =
+        resp.status === 429 ||
+        resp.status >= 500 ||
+        (hasImages && candidateModel !== NIM_VISION_FALLBACK_MODEL && (resp.status === 400 || resp.status === 422));
+      if (retryableStatus && hasMoreCandidates && !params.signal?.aborted) {
+        void resp.body?.cancel().catch(() => {});
+        lastFailedErrResp = resp;
+        continue;
+      }
+      upstreamResp = resp;
+      break;
+    } catch (err: any) {
+      lastNetworkErr = err;
+      if (params.signal?.aborted || !hasMoreCandidates) {
+        break;
+      }
+    }
+  }
+
+  if (!upstreamResp && lastFailedErrResp) {
+    upstreamResp = lastFailedErrResp;
+  }
+
+  return { upstreamResp, lastNetworkErr };
+}

@@ -1,0 +1,89 @@
+import { describe, expect, it, vi } from 'vitest';
+import { parseComposerSlashModes } from '../src/App';
+import { translate } from '../src/lib/i18n';
+import { APP_VERSION, RuntimeApiClient } from '../src/lib/runtime';
+
+describe('v1.0.7 Durable Cloud Runs & Offline Reconnect Auto-Sync', () => {
+  it('bumps APP_VERSION to 1.0.7 and provides Cloud i18n labels in EN/UZ/RU', () => {
+    expect(APP_VERSION).toBe('1.0.7');
+    expect(translate('en', 'composer.cloud')).toBe('Cloud');
+    expect(translate('uz', 'composer.cloud')).toBe('Bulut');
+    expect(translate('ru', 'composer.cloud')).toBe('Облако');
+  });
+
+  it('parses /cloud slash command while preserving default false for existing callers', () => {
+    const withCloud = parseComposerSlashModes('/cloud Finish authentication API offline', {
+      executionMode: 'plan_only',
+      permissionProfile: 'ask_every_time',
+      goalMode: false,
+      boostMode: false,
+      teamworkMode: false,
+      swarmMode: false,
+      councilMode: false,
+      nightshiftMode: false,
+      browserMode: false,
+      computerMode: false,
+      autoVerify: false,
+    });
+    expect(withCloud.cloudMode).toBe(true);
+    expect(withCloud.executionMode).toBe('execute');
+    expect(withCloud.cleanedPrompt).toBe('Finish authentication API offline');
+
+    const withoutCloud = parseComposerSlashModes('Normal local task', {
+      executionMode: 'execute',
+      permissionProfile: 'auto_approve',
+      goalMode: false,
+      boostMode: false,
+      teamworkMode: false,
+      swarmMode: false,
+      councilMode: false,
+      nightshiftMode: false,
+      browserMode: false,
+      computerMode: false,
+      autoVerify: false,
+    });
+    expect(withoutCloud.cloudMode).toBe(false);
+  });
+
+  it('routes cloud-run list, reconnect sync, and patch apply calls through RuntimeApiClient', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/cloud-runs/sync')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            report: { synced_runs: 1, synced_events: 4, completed_runs: ['run_1'], offline_errors: [] },
+            cloud_runs: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/cloud-runs/crun_1/apply-patches')) {
+        const body = JSON.parse(String(init?.body || '{}'));
+        expect(body.patch_ids).toEqual(['p_1']);
+        return new Response(
+          JSON.stringify({ ok: true, cloud_run_id: 'crun_1', applied_paths: ['src/a.ts'], pending_patches: [] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, cloud_runs: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = fetchMock as any;
+    try {
+      const client = new RuntimeApiClient({ baseUrl: 'http://127.0.0.1:43111', token: 'tok_test' });
+      const listed = await client.listCloudRuns('conv_1');
+      expect(listed.ok).toBe(true);
+      const synced = await client.syncCloudRuns();
+      expect(synced.report.synced_events).toBe(4);
+      const applied = await client.applyCloudPatches('crun_1', { patchIds: ['p_1'] });
+      expect(applied.applied_paths).toEqual(['src/a.ts']);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+});

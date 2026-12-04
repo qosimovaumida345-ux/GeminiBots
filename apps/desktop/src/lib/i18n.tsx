@@ -89,6 +89,8 @@ const EN_STRINGS = {
   'composer.placeholder': 'Ask anything, type /plan /goal /boost /swarm /council /nightshift /learn',
   'composer.attach': 'Attach',
   'composer.image': 'Image',
+  'composer.cloud': 'Cloud',
+  'composer.cloudSync': 'Sync Cloud',
   'composer.execute': 'Execute',
   'composer.planOnly': 'Plan Only',
   'composer.askEveryTime': 'Ask Every Time',
@@ -195,6 +197,8 @@ const UZ_STRINGS: Record<TranslationKey, string> = {
   'composer.placeholder': 'Xohlagan narsani yozing: /plan /goal /boost /swarm /council /nightshift /learn',
   'composer.attach': 'Biriktirish',
   'composer.image': 'Rasm',
+  'composer.cloud': 'Bulut',
+  'composer.cloudSync': 'Bulutni sinxronlash',
   'composer.execute': 'Bajarish',
   'composer.planOnly': 'Faqat Reja',
   'composer.askEveryTime': 'Har Safar Sorash',
@@ -299,6 +303,8 @@ const RU_STRINGS: Record<TranslationKey, string> = {
   'composer.placeholder': 'Напишите задачу или /plan /goal /boost /swarm /council /nightshift /learn',
   'composer.attach': 'Файл',
   'composer.image': 'Изображение',
+  'composer.cloud': 'Облако',
+  'composer.cloudSync': 'Синхронизация',
   'composer.execute': 'Выполнение',
   'composer.planOnly': 'Только план',
   'composer.askEveryTime': 'Спрашивать всегда',
@@ -422,6 +428,10 @@ export const I18nProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>;
 };
+
+export function translate(locale: StudioLocale, key: TranslationKey, fallback?: string): string {
+  return DICTIONARIES[locale]?.[key] || EN_STRINGS[key] || fallback || key;
+}
 
 export function useI18n(): I18nContextValue {
   return useContext(I18nContext);

@@ -718,7 +718,7 @@ dependencies = [
 
 [[package]]
 name = "gemini-bots-runtime"
-version = "1.0.6"
+version = "1.0.7"
 dependencies = [
  "anyhow",
  "async-stream",

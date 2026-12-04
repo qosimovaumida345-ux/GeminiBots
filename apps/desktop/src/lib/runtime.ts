@@ -1,4 +1,4 @@
-export const APP_VERSION = '1.0.6';
+export const APP_VERSION = '1.0.7';
 
 export type ExecutionMode = 'plan_only' | 'execute';
 export type PermissionProfile = 'ask_every_time' | 'auto_approve' | 'full_access';
@@ -2516,6 +2516,37 @@ export class RuntimeApiClient {
       body: JSON.stringify(payload),
     });
   }
+
+  async listCloudRuns(convId?: string | null): Promise<{ ok: boolean; cloud_runs: CloudRunLink[] }> {
+    const qs = convId ? `?conversation_id=${encodeURIComponent(convId)}` : '';
+    return this.req(`/api/cloud-runs${qs}`);
+  }
+
+  async syncCloudRuns(): Promise<{
+    ok: boolean;
+    report: CloudSyncReport;
+    cloud_runs: CloudRunLink[];
+  }> {
+    return this.req('/api/cloud-runs/sync', { method: 'POST', body: '{}' });
+  }
+
+  async applyCloudPatches(
+    runId: string,
+    opts?: { patchIds?: string[]; reject?: boolean },
+  ): Promise<{
+    ok: boolean;
+    cloud_run_id: string;
+    applied_paths: string[];
+    pending_patches: CloudPendingPatch[];
+  }> {
+    return this.req(`/api/cloud-runs/${encodeURIComponent(runId)}/apply-patches`, {
+      method: 'POST',
+      body: JSON.stringify({
+        patch_ids: opts?.patchIds,
+        reject: Boolean(opts?.reject),
+      }),
+    });
+  }
 }
 
 export interface SkillInstallPayload {
@@ -3581,4 +3612,38 @@ export interface CaptureRegionRect {
   y: number;
   width: number;
   height: number;
+}
+
+export interface CloudPendingPatch {
+  id: string;
+  path: string;
+  action: 'upsert' | 'delete' | string;
+  content?: string;
+  unified_diff: string;
+  summary: string;
+  status: 'pending' | 'applied' | 'rejected' | string;
+  created_at: string;
+}
+
+export interface CloudRunLink {
+  local_run_id: string;
+  cloud_run_id: string;
+  conversation_id: string;
+  cloud_conversation_id?: string | null;
+  workspace_root?: string | null;
+  bot_id?: string | null;
+  bot_name?: string | null;
+  last_synced_seq: number;
+  status: 'running' | 'reconnecting' | 'completed' | 'failed' | 'canceled' | string;
+  pending_patches: CloudPendingPatch[];
+  error_message?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CloudSyncReport {
+  synced_runs: number;
+  synced_events: number;
+  completed_runs: string[];
+  offline_errors: string[];
 }

@@ -176,6 +176,8 @@ pub struct StartRunRequest {
     pub isolate_worktree: bool,
     #[serde(default)]
     pub worktree_path: Option<String>,
+    #[serde(default)]
+    pub cloud_mode: bool,
 }
 
 fn has_word_token(haystack: &str, token: &str) -> bool {
@@ -1776,7 +1778,10 @@ impl RunManager {
         let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
         let now = Utc::now().to_rfc3339();
         conn.execute(
-            "UPDATE runs SET status = 'interrupted', ended_at = COALESCE(ended_at, ?1) WHERE status IN ('running', 'queued', 'waiting_handover', 'waiting_choice', 'retrying')",
+            "UPDATE runs
+             SET status = 'interrupted', ended_at = COALESCE(ended_at, ?1)
+             WHERE status IN ('running', 'queued', 'waiting_handover', 'waiting_choice', 'retrying')
+               AND id NOT IN (SELECT local_run_id FROM cloud_run_links WHERE status IN ('running', 'reconnecting'))",
             params![now],
         )?;
 
@@ -11144,6 +11149,7 @@ mod tests {
                     queue_if_busy: None,
                     isolate_worktree: false,
                     worktree_path: None,
+                    cloud_mode: false,
                 },
             )
             .await
@@ -11199,6 +11205,7 @@ mod tests {
                     queue_if_busy: None,
                     isolate_worktree: false,
                     worktree_path: None,
+                    cloud_mode: false,
                 },
             )
             .await
@@ -12321,6 +12328,7 @@ process.stdout.write(JSON.stringify({{
                     queue_if_busy: None,
                     isolate_worktree: false,
                     worktree_path: None,
+                    cloud_mode: false,
                 },
             )
             .await

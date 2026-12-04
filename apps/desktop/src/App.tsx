@@ -9,6 +9,7 @@ import {
   Brain,
   CalendarClock,
   ChevronDown,
+  Cloud,
   Code2,
   Cpu,
   Crop,
@@ -38,6 +39,7 @@ import {
   PenTool,
   Plus,
   Puzzle,
+  RefreshCw,
   RotateCw,
   Scale,
   Search,
@@ -79,6 +81,7 @@ import {
   type BotProfile,
   type ChatMessage,
   type CloudAccountInfo,
+  type CloudRunLink,
   type CompareCandidateSpec,
   type CompareRunsResponse,
   type ContextBreakdown,
@@ -244,6 +247,7 @@ const QUICK_MODEL_META: Record<
 
 const SLASH_COMMANDS = [
   { cmd: '/plan', title: 'Plan Mode', desc: 'Switch to Plan Only (no edits, structured step plan)' },
+  { cmd: '/cloud', title: 'Cloud Mode', desc: 'Run persistently in Cloud & auto-sync missed results on reconnect' },
   { cmd: '/image', title: 'Generate Image', desc: 'Generate image(s) with Nano Banana (gemini-web-image)' },
   { cmd: '/goal', title: 'Goal Mode', desc: 'Autonomous multi-step goal loop with live checklist & verification' },
   { cmd: '/boost', title: 'Boost Mode', desc: 'Extended deep reasoning, edge-case audit, and full verification' },
@@ -281,6 +285,7 @@ export function isOfficeOrArchiveFile(file: { name: string; type?: string }): bo
 
 const KNOWN_SLASH_SET = new Set([
   '/plan',
+  '/cloud',
   '/image',
   '/goal',
   '/browser',
@@ -309,11 +314,13 @@ export interface SlashParseDefaults {
   browserMode: boolean;
   computerMode: boolean;
   imageMode?: boolean;
+  cloudMode?: boolean;
   autoVerify: boolean;
 }
 
 export interface ParsedSlashModesResult extends SlashParseDefaults {
   imageMode: boolean;
+  cloudMode: boolean;
   matchedTokens: string[];
   cleanedPrompt: string;
 }
@@ -325,6 +332,7 @@ export function parseComposerSlashModes(
   const out: ParsedSlashModesResult = {
     ...defaults,
     imageMode: Boolean(defaults.imageMode),
+    cloudMode: Boolean(defaults.cloudMode),
     matchedTokens: [],
     cleanedPrompt: rawText.trim(),
   };
@@ -346,6 +354,9 @@ export function parseComposerSlashModes(
         } else if (lower === '/execute') {
           sawExecuteFlag = true;
           out.executionMode = 'execute';
+        } else if (lower === '/cloud') {
+          sawExecuteFlag = true;
+          out.cloudMode = true;
         } else if (lower === '/image') {
           sawExecuteFlag = true;
           out.imageMode = true;
@@ -698,6 +709,13 @@ export function App() {
   const [browserMode, setBrowserMode] = useState(false);
   const [computerMode, setComputerMode] = useState(false);
   const [imageMode, setImageMode] = useState(false);
+  const [cloudMode, setCloudMode] = useState(false);
+  const [cloudRunsList, setCloudRunsList] = useState<CloudRunLink[]>([]);
+  const [cloudSyncing, setCloudSyncing] = useState(false);
+  const [cloudSyncNotice, setCloudSyncNotice] = useState<string | null>(null);
+  const [browserOffline, setBrowserOffline] = useState<boolean>(
+    () => typeof navigator !== 'undefined' && navigator.onLine === false,
+  );
   const [activeImageGenByConv, setActiveImageGenByConv] = useState<
     Record<string, Record<string, ActiveImageGenerationJob>>
   >({});
@@ -1430,7 +1448,124 @@ export function App() {
     if (!isGoogleSignedIn && !localStorage.getItem('gemini_bots_onboarding_dismissed')) {
       setShowOnboarding(true);
     }
+    void triggerCloudSync(api, true);
   };
+
+  const refreshCloudRuns = async (api: RuntimeApiClient) => {
+    try {
+      const res = await api.listCloudRuns();
+      if (Array.isArray(res?.cloud_runs)) {
+        setCloudRunsList(res.cloud_runs);
+      }
+    } catch {
+      // Ignore offline/mock failures
+    }
+  };
+
+  const triggerCloudSync = async (api: RuntimeApiClient, silentIfEmpty = true) => {
+    setCloudSyncing(true);
+    try {
+      const res = await api.syncCloudRuns();
+      if (Array.isArray(res?.cloud_runs)) {
+        setCloudRunsList(res.cloud_runs);
+      }
+      const eventsSynced = Number(res?.report?.synced_events ?? 0);
+      const completedCount = Array.isArray(res?.report?.completed_runs)
+        ? res.report.completed_runs.length
+        : 0;
+      if (eventsSynced > 0 || completedCount > 0) {
+        const cid = activeConvIdRef.current;
+        if (cid) {
+          const msgRes = await api
+            .req<{ messages: ChatMessage[] }>(`/api/conversations/${cid}/messages`)
+            .catch(() => null);
+          if (msgRes?.messages && activeConvIdRef.current === cid) {
+            setMessagesForConv(cid, msgRes.messages);
+          }
+        }
+        void refreshConversations(api);
+        if (workspaceRootRef.current) {
+          void refreshWorkspaceTree(api, workspaceRootRef.current);
+        }
+        setCloudSyncNotice(
+          `Synced ${eventsSynced || completedCount} missed update(s) from Cloud`,
+        );
+        window.setTimeout(() => {
+          setCloudSyncNotice((cur) =>
+            cur && cur.startsWith('Synced ') ? null : cur,
+          );
+        }, 6500);
+      } else if (!silentIfEmpty) {
+        setCloudSyncNotice('Cloud workspace is up to date');
+        window.setTimeout(() => {
+          setCloudSyncNotice((cur) =>
+            cur === 'Cloud workspace is up to date' ? null : cur,
+          );
+        }, 3500);
+      }
+    } catch {
+      // Offline sync failures remain recoverable on next online tick
+    } finally {
+      setCloudSyncing(false);
+    }
+  };
+
+  const handleApplyCloudPatches = async (cloudRunId: string, reject = false) => {
+    if (!client) return;
+    setCloudSyncing(true);
+    try {
+      const res = await client.applyCloudPatches(cloudRunId, { reject });
+      await refreshCloudRuns(client);
+      if (!reject && Array.isArray(res?.applied_paths) && res.applied_paths.length > 0) {
+        if (workspaceRootRef.current) {
+          void refreshWorkspaceTree(client, workspaceRootRef.current);
+        }
+        setActiveCodeFile(res.applied_paths[0]);
+        setCodePanelOpen(true);
+        setCodeRefreshNonce((n) => n + 1);
+        setCloudSyncNotice(`Applied ${res.applied_paths.length} Cloud edit(s)`);
+        window.setTimeout(() => {
+          setCloudSyncNotice((cur) =>
+            cur && cur.startsWith('Applied ') ? null : cur,
+          );
+        }, 5000);
+      }
+    } catch (err: any) {
+      setCloudSyncNotice(`Cloud patch error: ${err?.message || 'Failed'}`);
+    } finally {
+      setCloudSyncing(false);
+    }
+  };
+
+  useEffect(() => {
+    const onOffline = () => setBrowserOffline(true);
+    const onOnline = () => {
+      setBrowserOffline(false);
+      if (clientRef.current) {
+        void triggerCloudSync(clientRef.current, false);
+      }
+    };
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('online', onOnline);
+    return () => {
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('online', onOnline);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!client) return;
+    const hasPendingCloud = cloudRunsList.some(
+      (r) => r.status === 'running' || r.status === 'reconnecting',
+    );
+    if (!hasPendingCloud) return;
+    const timer = window.setInterval(() => {
+      if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+        void triggerCloudSync(client, true);
+      }
+    }, 9000);
+    return () => window.clearInterval(timer);
+  }, [client, cloudRunsList]);
 
   useEffect(() => {
     setSidebarAvatarFailed(false);
@@ -2277,6 +2412,7 @@ export function App() {
     void apiClient.getComputerState().then((r) => setBotComputerState(r.state)).catch(() => {});
     void refreshConversations(apiClient);
     void refreshCloudAccount(apiClient);
+    void refreshCloudRuns(apiClient);
     if (wsRootSnapshot) {
       void refreshWorktrees(apiClient, wsRootSnapshot);
       void refreshExternalEdits(apiClient, wsRootSnapshot);
@@ -2529,6 +2665,22 @@ export function App() {
             end: Number(ev.payload.end_line || 1),
           });
         }
+      } else if (ev.kind === 'cloud_run_linked') {
+        setRunStatusForConv(targetConvId, (cur) => ({
+          ...cur,
+          state: 'running',
+          text: String(ev.summary || 'Running persistently in Cloud — safe to disconnect'),
+        }));
+        void refreshCloudRuns(apiClient);
+      } else if (ev.kind === 'cloud_reconnecting') {
+        setRunStatusForConv(targetConvId, (cur) => ({
+          ...cur,
+          state: 'running',
+          text: String(ev.summary || 'Offline — task continues in Cloud & auto-syncs on reconnect'),
+        }));
+        void refreshCloudRuns(apiClient);
+      } else if (ev.kind === 'file_patch') {
+        void refreshCloudRuns(apiClient);
       } else if (ev.kind === 'file_changed' && ev.payload?.path) {
         const fp = String(ev.payload.path);
         setLastEditRunIdForConv(targetConvId, runId);
@@ -3404,6 +3556,18 @@ export function App() {
     }
 
     const lowerTrim = trimmedDraft.toLowerCase();
+    if (lowerTrim === '/cloud') {
+      setCurrentDraft('');
+      setCloudMode((v) => !v);
+      setExecutionMode('execute');
+      setRunStatusText(
+        !cloudMode
+          ? 'Cloud Mode active — task continues on Cloud even if offline'
+          : 'Cloud Mode turned off — running locally',
+      );
+      window.setTimeout(() => composerInputRef.current?.focus(), 20);
+      return;
+    }
     if (lowerTrim === '/image') {
       setCurrentDraft('');
       setImageMode(true);
@@ -3451,9 +3615,11 @@ export function App() {
       browserMode,
       computerMode,
       imageMode,
+      cloudMode,
       autoVerify,
     });
 
+    const stickyCloudMode = cloudMode;
     if (parsed.matchedTokens.length > 0) {
       setExecutionMode(parsed.executionMode);
       if (parsed.permissionProfile !== permissionProfile) {
@@ -3471,6 +3637,7 @@ export function App() {
       }
       setComputerMode(parsed.computerMode);
       setImageMode(parsed.imageMode);
+      setCloudMode(parsed.cloudMode);
       setAutoVerify(parsed.autoVerify);
 
       if (!parsed.cleanedPrompt && convAttachments.length === 0) {
@@ -3481,6 +3648,13 @@ export function App() {
         }));
         return;
       }
+    }
+
+    if (parsed.cloudMode && !googleAuthStatus?.signed_in) {
+      setRunStatusState('error');
+      setRunStatusText('Sign in with Google before running durable Cloud jobs.');
+      setShowGoogleAuthModal(true);
+      return;
     }
 
     const promptText =
@@ -3571,13 +3745,15 @@ export function App() {
       setPendingChoiceForConv(sendingConvId, null);
       setRunStatusForConv(sendingConvId, {
         state: 'running',
-        text: parsed.imageMode
-          ? 'Generating image with Nano Banana...'
-          : parsed.councilMode
-            ? 'Council Debate started...'
-            : parsed.goalMode
-              ? 'Goal Mode started...'
-              : 'Sending request...',
+        text: parsed.cloudMode
+          ? 'Starting persistent Cloud run...'
+          : parsed.imageMode
+            ? 'Generating image with Nano Banana...'
+            : parsed.councilMode
+              ? 'Council Debate started...'
+              : parsed.goalMode
+                ? 'Goal Mode started...'
+                : 'Sending request...',
       });
     } else {
       setRunStatusForConv(sendingConvId, (cur) => ({
@@ -3626,6 +3802,7 @@ export function App() {
             browser_mode: parsed.browserMode,
             computer_mode: parsed.computerMode,
             image_mode: Boolean(parsed.imageMode),
+            cloud_mode: Boolean(parsed.cloudMode),
             browser_profile_id: selectedBrowserProfileId || null,
             auto_verify: parsed.autoVerify,
             queue_if_busy: true,
@@ -3639,6 +3816,12 @@ export function App() {
         pendingSendConvIdsRef.current.delete(sendingConvId);
         if (parsed.imageMode) {
           setImageMode(false);
+        }
+        if (parsed.cloudMode && !stickyCloudMode) {
+          setCloudMode(false);
+        }
+        if (parsed.cloudMode) {
+          void refreshCloudRuns(client);
         }
 
         if (res.conversation) {
@@ -3893,6 +4076,7 @@ export function App() {
     setBrowserMode(false);
     setComputerMode(false);
     setImageMode(false);
+    setCloudMode(false);
     setAutoVerify(false);
   };
 
@@ -6518,6 +6702,86 @@ export function App() {
                         </div>
                       )}
 
+                      {(() => {
+                        const convCloudRuns = cloudRunsList.filter(
+                          (r) => !activeConvId || r.conversation_id === activeConvId,
+                        );
+                        const reconnectingRun = convCloudRuns.find((r) => r.status === 'reconnecting');
+                        const runningCloudRun = convCloudRuns.find((r) => r.status === 'running');
+                        const patchRun = convCloudRuns.find((r) =>
+                          r.pending_patches.some((p) => p.status === 'pending'),
+                        );
+                        const pendingPatchCount = patchRun
+                          ? patchRun.pending_patches.filter((p) => p.status === 'pending').length
+                          : 0;
+                        const shouldShow = Boolean(
+                          browserOffline ||
+                            reconnectingRun ||
+                            runningCloudRun ||
+                            pendingPatchCount > 0 ||
+                            cloudSyncNotice,
+                        );
+                        if (!shouldShow) return null;
+                        const bannerText = cloudSyncNotice
+                          ? cloudSyncNotice
+                          : pendingPatchCount > 0 && patchRun
+                            ? `${pendingPatchCount} Cloud code edit(s) synced and ready to apply`
+                            : browserOffline || reconnectingRun
+                              ? 'Offline — Cloud task continues on server and auto-syncs on reconnect'
+                              : 'Running persistently in Cloud — safe to disconnect';
+                        return (
+                          <div
+                            className={`cloud-sync-banner ${browserOffline || reconnectingRun ? 'offline' : ''}`}
+                            data-testid="cloud-sync-banner"
+                          >
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+                              <Cloud size={14} style={{ flexShrink: 0 }} />
+                              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                {bannerText}
+                              </span>
+                            </span>
+                            <div className="cloud-sync-banner-actions">
+                              {client && (
+                                <button
+                                  type="button"
+                                  className="pill-btn"
+                                  style={{ minHeight: 24, fontSize: 11.5, padding: '0 8px' }}
+                                  data-testid="cloud-sync-now-btn"
+                                  disabled={cloudSyncing}
+                                  onClick={() => void triggerCloudSync(client, false)}
+                                >
+                                  <RefreshCw size={12} /> {t('composer.cloudSync')}
+                                </button>
+                              )}
+                              {patchRun && pendingPatchCount > 0 && (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="pill-btn primary"
+                                    style={{ minHeight: 24, fontSize: 11.5, padding: '0 9px' }}
+                                    data-testid="cloud-apply-patches-btn"
+                                    disabled={cloudSyncing}
+                                    onClick={() => void handleApplyCloudPatches(patchRun.cloud_run_id, false)}
+                                  >
+                                    Apply ({pendingPatchCount})
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="pill-btn"
+                                    style={{ minHeight: 24, fontSize: 11.5, padding: '0 8px' }}
+                                    data-testid="cloud-reject-patches-btn"
+                                    disabled={cloudSyncing}
+                                    onClick={() => void handleApplyCloudPatches(patchRun.cloud_run_id, true)}
+                                  >
+                                    Dismiss
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })()}
+
                       {!isSignedIn && selectedProviderId === 'gemini_studio' && (
                         <div className="auth-gate-bar" data-testid="auth-required-banner">
                           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
@@ -6739,6 +7003,23 @@ export function App() {
                             }}
                           >
                             <ImageIcon size={13} /> {t('composer.image')}
+                          </button>
+
+                          <button
+                            type="button"
+                            className={`pill-btn composer-cloud-btn ${cloudMode ? 'active' : ''}`}
+                            style={{ minHeight: 29, fontSize: 12 }}
+                            aria-pressed={cloudMode}
+                            aria-label="Toggle Durable Cloud Mode"
+                            data-testid="composer-cloud-btn"
+                            title="Run persistently on Cloud & auto-sync on reconnect (/cloud)"
+                            onClick={() => {
+                              setCloudMode((v) => !v);
+                              setExecutionMode('execute');
+                              window.setTimeout(() => composerInputRef.current?.focus(), 20);
+                            }}
+                          >
+                            <Cloud size={13} /> {t('composer.cloud')}
                           </button>
 
                           <StudioSelect

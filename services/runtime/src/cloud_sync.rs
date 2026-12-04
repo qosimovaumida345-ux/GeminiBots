@@ -1,0 +1,1538 @@
+use anyhow::{anyhow, Context, Result};
+use base64::Engine as _;
+use chrono::Utc;
+use futures::StreamExt;
+use regex::Regex;
+use reqwest::header::AUTHORIZATION;
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
+use walkdir::WalkDir;
+
+use crate::db::Database;
+use crate::engine::RunManager;
+use crate::google_auth::{ensure_cloud_access_token, force_refresh_cloud_access_token};
+use crate::image_gen::{generated_images_dir, sniff_image_format_and_dims};
+use crate::providers::cloud_base_url;
+
+static ACTIVE_SSE_BRIDGES: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+static SECRET_REDACT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(nvapi-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{16,}|gh[ps]_[A-Za-z0-9]{16,}|Bearer\s+[A-Za-z0-9._-]{16,})\b")
+        .expect("valid secret regex")
+});
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudPendingPatch {
+    pub id: String,
+    pub path: String,
+    #[serde(default = "default_upsert")]
+    pub action: String,
+    pub content: Option<String>,
+    #[serde(default)]
+    pub unified_diff: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default = "default_pending")]
+    pub status: String,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+fn default_upsert() -> String {
+    "upsert".to_string()
+}
+
+fn default_pending() -> String {
+    "pending".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudRunLinkRecord {
+    pub local_run_id: String,
+    pub cloud_run_id: String,
+    pub conversation_id: String,
+    pub cloud_conversation_id: Option<String>,
+    pub workspace_root: Option<String>,
+    pub bot_id: Option<String>,
+    pub bot_name: Option<String>,
+    pub last_synced_seq: i64,
+    pub status: String,
+    pub pending_patches: Vec<CloudPendingPatch>,
+    pub error_message: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudSyncReport {
+    pub synced_runs: usize,
+    pub synced_events: usize,
+    pub completed_runs: Vec<String>,
+    pub offline_errors: Vec<String>,
+}
+
+fn build_cloud_http_client(timeout_secs: u64) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .build()
+        .map_err(|e| anyhow!("HTTP client init failed: {e}"))
+}
+
+fn is_skipped_dir_or_secret_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        ".git"
+            | "node_modules"
+            | "target"
+            | "dist"
+            | "build"
+            | ".next"
+            | ".nuxt"
+            | ".venv"
+            | "venv"
+            | "__pycache__"
+            | ".turbo"
+    ) || lower.starts_with(".env")
+        || lower.ends_with(".pem")
+        || lower.ends_with(".key")
+        || lower.ends_with(".p12")
+        || lower.ends_with(".pfx")
+        || lower.contains("id_rsa")
+        || lower.contains("id_ed25519")
+}
+
+fn scrub_secrets(raw: &str) -> String {
+    SECRET_REDACT_RE.replace_all(raw, "[REDACTED]").to_string()
+}
+
+pub fn collect_workspace_context(workspace_root: Option<&str>, user_prompt: &str) -> Option<Value> {
+    let root_str = workspace_root?.trim();
+    if root_str.is_empty() {
+        return None;
+    }
+    let root = Path::new(root_str);
+    if !root.is_dir() {
+        return None;
+    }
+    let ws_name = root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("workspace")
+        .to_string();
+
+    let mut tree_lines: Vec<String> = Vec::new();
+    let mut candidate_files: Vec<(String, PathBuf)> = Vec::new();
+    let lower_prompt = user_prompt.to_ascii_lowercase();
+
+    for entry in WalkDir::new(root)
+        .max_depth(4)
+        .into_iter()
+        .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            let name = e.file_name().to_string_lossy();
+            !is_skipped_dir_or_secret_file(&name)
+        })
+        .flatten()
+    {
+        if entry.depth() == 0 {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(root) else {
+            continue;
+        };
+        let rel_posix = rel.to_string_lossy().replace('\\', "/");
+        if rel_posix.is_empty() {
+            continue;
+        }
+        if tree_lines.len() < 100 {
+            tree_lines.push(rel_posix.clone());
+        }
+        if entry.file_type().is_file() {
+            let file_name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let priority = matches!(
+                file_name.as_str(),
+                "package.json" | "cargo.toml" | "tsconfig.json" | "readme.md" | "pyproject.toml"
+            ) || lower_prompt.contains(&rel_posix.to_ascii_lowercase())
+                || (!file_name.is_empty() && lower_prompt.contains(&file_name));
+            if priority {
+                candidate_files.push((rel_posix, entry.path().to_path_buf()));
+            }
+        }
+    }
+
+    let mut attached_files: Vec<Value> = Vec::new();
+    for (rel, path) in candidate_files.into_iter().take(6) {
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if meta.len() > 48 * 1024 {
+            continue;
+        }
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            let trimmed: String = scrub_secrets(&raw).chars().take(8000).collect();
+            attached_files.push(json!({
+                "path": rel,
+                "content": trimmed,
+            }));
+        }
+    }
+
+    Some(json!({
+        "workspace_name": ws_name,
+        "tree_lines": tree_lines,
+        "files": attached_files,
+    }))
+}
+
+pub fn materialize_cloud_images(app_data_dir: &Path, raw_images: &[Value]) -> Vec<Value> {
+    let dir = generated_images_dir(app_data_dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let mut out = Vec::with_capacity(raw_images.len());
+
+    for (idx, item) in raw_images.iter().enumerate() {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let id = obj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("cimg_{}", uuid::Uuid::new_v4().simple()));
+        let prompt = obj
+            .get("prompt")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let model = obj
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("gemini-web-image")
+            .to_string();
+
+        if let Some(existing_url) = obj.get("url").and_then(|v| v.as_str()) {
+            if existing_url.starts_with("/api/images/files/") {
+                out.push(item.clone());
+                continue;
+            }
+        }
+
+        if let Some(b64_raw) = obj.get("b64_json").and_then(|v| v.as_str()) {
+            let clean_b64 = b64_raw
+                .split_once("base64,")
+                .map(|(_, rest)| rest)
+                .unwrap_or(b64_raw)
+                .trim();
+            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(clean_b64) {
+                if !bytes.is_empty() {
+                    let (ext, mime, width, height) = sniff_image_format_and_dims(&bytes);
+                    let safe_id: String = id
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                        .collect();
+                    let filename = format!("{safe_id}_{}.{}", idx + 1, ext);
+                    let dest = dir.join(&filename);
+                    if std::fs::write(&dest, &bytes).is_ok() {
+                        out.push(json!({
+                            "id": id,
+                            "filename": filename,
+                            "url": format!("/api/images/files/{filename}"),
+                            "local_path": dest.to_string_lossy().to_string(),
+                            "mime_type": mime,
+                            "width": width,
+                            "height": height,
+                            "size_bytes": bytes.len(),
+                            "prompt": prompt,
+                            "model": model,
+                        }));
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(item.clone());
+    }
+
+    out
+}
+
+pub fn load_cloud_run_links(db: &Database, conversation_id: Option<&str>) -> Result<Vec<CloudRunLinkRecord>> {
+    let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+    let mut sql = "SELECT local_run_id, cloud_run_id, conversation_id, cloud_conversation_id, workspace_root, bot_id, bot_name, last_synced_seq, status, pending_patches_json, error_message, created_at, updated_at FROM cloud_run_links".to_string();
+    if conversation_id.is_some() {
+        sql.push_str(" WHERE conversation_id = ?1");
+    }
+    sql.push_str(" ORDER BY created_at DESC LIMIT 50");
+
+    let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<CloudRunLinkRecord> {
+        let patches_raw: String = r.get(9)?;
+        let pending_patches: Vec<CloudPendingPatch> =
+            serde_json::from_str(&patches_raw).unwrap_or_default();
+        Ok(CloudRunLinkRecord {
+            local_run_id: r.get(0)?,
+            cloud_run_id: r.get(1)?,
+            conversation_id: r.get(2)?,
+            cloud_conversation_id: r.get(3)?,
+            workspace_root: r.get(4)?,
+            bot_id: r.get(5)?,
+            bot_name: r.get(6)?,
+            last_synced_seq: r.get(7)?,
+            status: r.get(8)?,
+            pending_patches,
+            error_message: r.get(10)?,
+            created_at: r.get(11)?,
+            updated_at: r.get(12)?,
+        })
+    };
+
+    let mut stmt = conn.prepare(&sql)?;
+    let collected: Vec<CloudRunLinkRecord> = if let Some(cid) = conversation_id {
+        stmt.query_map(params![cid], map_row)?
+            .filter_map(|x| x.ok())
+            .collect()
+    } else {
+        stmt.query_map([], map_row)?
+            .filter_map(|x| x.ok())
+            .collect()
+    };
+    Ok(collected)
+}
+
+pub fn load_pending_sync_links(db: &Database) -> Result<Vec<CloudRunLinkRecord>> {
+    let all = load_cloud_run_links(db, None)?;
+    Ok(all
+        .into_iter()
+        .filter(|l| matches!(l.status.as_str(), "running" | "reconnecting"))
+        .collect())
+}
+
+pub fn sanitize_workspace_rel_path(workspace_root: &Path, raw_rel: &str) -> Result<PathBuf> {
+    let normalized = raw_rel.trim().replace('\\', "/");
+    if normalized.is_empty() || normalized.contains('\0') {
+        return Err(anyhow!("Empty or invalid relative path"));
+    }
+    let rel_path = Path::new(&normalized);
+    if rel_path.is_absolute() {
+        return Err(anyhow!("Absolute paths are not permitted"));
+    }
+    let mut clean_rel = PathBuf::new();
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(p) => clean_rel.push(p),
+            Component::CurDir => {}
+            _ => return Err(anyhow!("Path traversal segment is not permitted")),
+        }
+    }
+    if clean_rel.as_os_str().is_empty() {
+        return Err(anyhow!("Empty relative path"));
+    }
+    let ws_canon = std::fs::canonicalize(workspace_root)
+        .with_context(|| format!("Invalid workspace_root {}", workspace_root.display()))?;
+    let target = ws_canon.join(&clean_rel);
+    if let Ok(canon_target) = std::fs::canonicalize(&target) {
+        if !canon_target.starts_with(&ws_canon) {
+            return Err(anyhow!("Resolved path escapes workspace root"));
+        }
+    } else if let Some(parent) = target.parent() {
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            if !canon_parent.starts_with(&ws_canon) {
+                return Err(anyhow!("Parent path escapes workspace root"));
+            }
+        }
+    }
+    Ok(target)
+}
+
+pub fn start_cloud_run_from_local(
+    db: Arc<Database>,
+    runs: Arc<RunManager>,
+    args: StartCloudRunArgs,
+) -> tokio::task::JoinHandle<()> {
+    let cloud_base = cloud_base_url();
+    tokio::spawn(async move {
+        let local_run_id = args.local_run_id.clone();
+        let conv_id = args.conversation_id.clone();
+        let bot_name = args.bot_name.clone();
+
+        let token = match ensure_cloud_access_token(&db).await {
+            Ok(t) => t,
+            Err(err) => {
+                let msg = format!("Cloud sign-in required for Cloud Mode: {err}");
+                mark_local_run_failed(&db, &runs, &local_run_id, &bot_name, &msg);
+                return;
+            }
+        };
+
+        let history: Vec<Value> = {
+            let conn = match db.conn.lock() {
+                Ok(c) => c,
+                Err(_) => {
+                    mark_local_run_failed(&db, &runs, &local_run_id, &bot_name, "Database lock failed");
+                    return;
+                }
+            };
+            let mut list = Vec::new();
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT role, content FROM messages WHERE conversation_id = ?1 ORDER BY created_at DESC LIMIT 12",
+            ) {
+                if let Ok(rows) = stmt.query_map(params![conv_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                }) {
+                    let mut collected: Vec<(String, String)> = rows.filter_map(|x| x.ok()).collect();
+                    collected.reverse();
+                    for (role, content) in collected {
+                        if matches!(role.as_str(), "user" | "assistant") {
+                            list.push(json!({ "role": role, "content": content }));
+                        }
+                    }
+                }
+            }
+            list
+        };
+
+        let workspace_context = collect_workspace_context(args.workspace_root.as_deref(), &args.user_prompt);
+        let payload = json!({
+            "idempotency_key": format!("idem_{}", local_run_id),
+            "title": args.user_prompt.chars().take(60).collect::<String>(),
+            "model_id": args.model_id,
+            "bot_id": args.bot_id,
+            "execution_mode": args.execution_mode,
+            "reasoning_effort": args.reasoning_effort.unwrap_or_else(|| "medium".to_string()),
+            "user_prompt": args.user_prompt,
+            "image_mode": args.image_mode,
+            "history": history,
+            "workspace_context": workspace_context,
+        });
+
+        let client = match build_cloud_http_client(45) {
+            Ok(c) => c,
+            Err(e) => {
+                mark_local_run_failed(&db, &runs, &local_run_id, &bot_name, &e.to_string());
+                return;
+            }
+        };
+
+        let start_url = format!("{}/v1/ai/runs", cloud_base.trim_end_matches('/'));
+        let mut active_token = token;
+        let mut resp_opt = None;
+        for attempt in 0..2 {
+            let res = client
+                .post(&start_url)
+                .header(AUTHORIZATION, format!("Bearer {active_token}"))
+                .json(&payload)
+                .send()
+                .await;
+            match res {
+                Ok(resp) if resp.status().as_u16() == 401 && attempt == 0 => {
+                    if let Ok(refreshed) = force_refresh_cloud_access_token(&db).await {
+                        active_token = refreshed;
+                        continue;
+                    }
+                    resp_opt = Some(Ok(resp));
+                    break;
+                }
+                other => {
+                    resp_opt = Some(other);
+                    break;
+                }
+            }
+        }
+
+        let resp = match resp_opt {
+            Some(Ok(r)) => r,
+            Some(Err(err)) => {
+                let msg = format!("Could not reach Gemini Bots Cloud ({start_url}): {err}");
+                mark_local_run_failed(&db, &runs, &local_run_id, &bot_name, &msg);
+                return;
+            }
+            None => {
+                mark_local_run_failed(&db, &runs, &local_run_id, &bot_name, "Cloud run start failed");
+                return;
+            }
+        };
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_txt = resp.text().await.unwrap_or_default();
+            let msg = format!("Cloud run error ({status}): {err_txt}");
+            mark_local_run_failed(&db, &runs, &local_run_id, &bot_name, &msg);
+            return;
+        }
+
+        let start_json: Value = match resp.json().await {
+            Ok(v) => v,
+            Err(err) => {
+                mark_local_run_failed(&db, &runs, &local_run_id, &bot_name, &format!("Invalid Cloud response: {err}"));
+                return;
+            }
+        };
+
+        let cloud_run_id = start_json
+            .get("run_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if cloud_run_id.is_empty() {
+            mark_local_run_failed(&db, &runs, &local_run_id, &bot_name, "Cloud response missing run_id");
+            return;
+        }
+        let cloud_conv_id = start_json
+            .get("conversation_id")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+
+        let now = Utc::now().to_rfc3339();
+        if let Ok(conn) = db.conn.lock() {
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO cloud_run_links(
+                    local_run_id, cloud_run_id, conversation_id, cloud_conversation_id,
+                    workspace_root, bot_id, bot_name, last_synced_seq, status,
+                    pending_patches_json, created_at, updated_at
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,0,'running','[]',?8,?8)",
+                params![
+                    local_run_id,
+                    cloud_run_id,
+                    conv_id,
+                    cloud_conv_id,
+                    args.workspace_root,
+                    args.bot_id,
+                    bot_name,
+                    now
+                ],
+            );
+        }
+
+        let _ = runs.emit_event(
+            &local_run_id,
+            "cloud_run_linked",
+            Some(&bot_name),
+            None,
+            &format!("Running persistently in Cloud ({cloud_run_id})"),
+            None,
+            json!({
+                "cloud_run_id": cloud_run_id,
+                "cloud_conversation_id": cloud_conv_id,
+                "cloud_mode": true,
+            }),
+        );
+
+        let _ = bridge_cloud_sse_until_disconnect(
+            &db,
+            &runs,
+            &cloud_base,
+            &active_token,
+            &local_run_id,
+            &cloud_run_id,
+            &conv_id,
+            args.bot_id.as_deref(),
+            &bot_name,
+            0,
+        )
+        .await;
+    })
+}
+
+pub struct StartCloudRunArgs {
+    pub local_run_id: String,
+    pub conversation_id: String,
+    pub workspace_root: Option<String>,
+    pub bot_id: Option<String>,
+    pub bot_name: String,
+    pub execution_mode: String,
+    pub model_id: String,
+    pub reasoning_effort: Option<String>,
+    pub user_prompt: String,
+    pub image_mode: bool,
+}
+
+fn mark_local_run_failed(
+    db: &Database,
+    runs: &RunManager,
+    local_run_id: &str,
+    bot_name: &str,
+    message: &str,
+) {
+    let now = Utc::now().to_rfc3339();
+    if let Ok(conn) = db.conn.lock() {
+        let _ = conn.execute(
+            "UPDATE runs SET status = 'failed', error_message = ?2, ended_at = ?3 WHERE id = ?1",
+            params![local_run_id, message, now],
+        );
+    }
+    let _ = runs.emit_event(
+        local_run_id,
+        "run_failed",
+        Some(bot_name),
+        None,
+        message,
+        None,
+        json!({ "error": message, "cloud_run": true }),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn bridge_cloud_sse_until_disconnect(
+    db: &Database,
+    runs: &RunManager,
+    cloud_base: &str,
+    token: &str,
+    local_run_id: &str,
+    cloud_run_id: &str,
+    conv_id: &str,
+    bot_id: Option<&str>,
+    bot_name: &str,
+    after_seq: i64,
+) -> Result<bool> {
+    {
+        let mut active = ACTIVE_SSE_BRIDGES.lock().unwrap();
+        if !active.insert(cloud_run_id.to_string()) {
+            return Ok(false);
+        }
+    }
+    struct Guard(String);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Ok(mut active) = ACTIVE_SSE_BRIDGES.lock() {
+                active.remove(&self.0);
+            }
+        }
+    }
+    let _guard = Guard(cloud_run_id.to_string());
+
+    let client = build_cloud_http_client(300)?;
+    let sse_url = format!(
+        "{}/v1/ai/runs/{}/events?after_seq={}",
+        cloud_base.trim_end_matches('/'),
+        url::form_urlencoded::byte_serialize(cloud_run_id.as_bytes()).collect::<String>(),
+        after_seq
+    );
+
+    let resp = match client
+        .get(&sse_url)
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            mark_link_reconnecting(db, runs, local_run_id, cloud_run_id, bot_name, &format!("Cloud SSE status {}", r.status()));
+            return Ok(false);
+        }
+        Err(err) => {
+            mark_link_reconnecting(db, runs, local_run_id, cloud_run_id, bot_name, &format!("Offline ({err})"));
+            return Ok(false);
+        }
+    };
+
+    let mut byte_stream = resp.bytes_stream();
+    let mut line_buf = String::new();
+    let mut high_seq = after_seq;
+    let mut saw_terminal = false;
+
+    while let Some(chunk_res) = byte_stream.next().await {
+        match chunk_res {
+            Ok(bytes) => {
+                line_buf.push_str(&String::from_utf8_lossy(&bytes));
+                while let Some(nl_pos) = line_buf.find('\n') {
+                    let line = line_buf[..nl_pos].to_string();
+                    line_buf = line_buf[nl_pos + 1..].to_string();
+                    if let Some(ev) = parse_cloud_sse_data_line(&line) {
+                        let seq = ev.get("seq").and_then(|v| v.as_i64()).unwrap_or(0);
+                        if seq > high_seq {
+                            let is_term = process_cloud_event(
+                                db,
+                                Some(runs),
+                                local_run_id,
+                                cloud_run_id,
+                                conv_id,
+                                bot_id,
+                                bot_name,
+                                &ev,
+                            )?;
+                            high_seq = seq;
+                            if is_term {
+                                saw_terminal = true;
+                            }
+                        }
+                    }
+                }
+                if saw_terminal {
+                    break;
+                }
+            }
+            Err(err) => {
+                mark_link_reconnecting(db, runs, local_run_id, cloud_run_id, bot_name, &format!("Stream interrupted ({err})"));
+                return Ok(false);
+            }
+        }
+    }
+
+    if !saw_terminal {
+        mark_link_reconnecting(
+            db,
+            runs,
+            local_run_id,
+            cloud_run_id,
+            bot_name,
+            "Connection dropped — task continues in Cloud and will auto-sync on reconnect",
+        );
+    }
+
+    Ok(saw_terminal)
+}
+
+fn mark_link_reconnecting(
+    db: &Database,
+    runs: &RunManager,
+    local_run_id: &str,
+    cloud_run_id: &str,
+    bot_name: &str,
+    reason: &str,
+) {
+    let now = Utc::now().to_rfc3339();
+    if let Ok(conn) = db.conn.lock() {
+        let _ = conn.execute(
+            "UPDATE cloud_run_links SET status = 'reconnecting', error_message = ?2, updated_at = ?3
+             WHERE cloud_run_id = ?1 AND status NOT IN ('completed','failed','canceled')",
+            params![cloud_run_id, reason, now],
+        );
+    }
+    let _ = runs.emit_event(
+        local_run_id,
+        "cloud_reconnecting",
+        Some(bot_name),
+        None,
+        reason,
+        None,
+        json!({ "cloud_run_id": cloud_run_id, "reason": reason }),
+    );
+}
+
+fn parse_cloud_sse_data_line(raw: &str) -> Option<Value> {
+    let trimmed = raw.trim();
+    let data = trimmed.strip_prefix("data:")?.trim();
+    if data.is_empty() || data == "[DONE]" {
+        return None;
+    }
+    serde_json::from_str::<Value>(data).ok()
+}
+
+pub fn process_cloud_event(
+    db: &Database,
+    runs_opt: Option<&RunManager>,
+    local_run_id: &str,
+    cloud_run_id: &str,
+    conv_id: &str,
+    bot_id: Option<&str>,
+    bot_name: &str,
+    ev: &Value,
+) -> Result<bool> {
+    let seq = ev.get("seq").and_then(|v| v.as_i64()).unwrap_or(0);
+    let kind = ev.get("kind").and_then(|v| v.as_str()).unwrap_or("info");
+    let summary = ev.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+    let payload_raw = ev
+        .get("payload")
+        .or_else(|| ev.get("payload_json"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    let app_data_dir = db
+        .path
+        .parent()
+        .unwrap_or_else(|| Path::new("."));
+
+    let mut payload = payload_raw.clone();
+    let mut is_terminal = false;
+    let now = Utc::now().to_rfc3339();
+
+    match kind {
+        "image_generation_completed" => {
+            if let Some(arr) = payload.get("images").and_then(|v| v.as_array()) {
+                let materialized = materialize_cloud_images(app_data_dir, arr);
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("images".to_string(), Value::Array(materialized));
+                }
+            }
+        }
+        "file_patch" => {
+            if let Some(patch_val) = payload.get("patch").cloned() {
+                if let Ok(patch) = serde_json::from_value::<CloudPendingPatch>(patch_val) {
+                    let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+                    let cur_json: String = conn
+                        .query_row(
+                            "SELECT pending_patches_json FROM cloud_run_links WHERE cloud_run_id = ?1",
+                            params![cloud_run_id],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or_else(|_| "[]".to_string());
+                    let mut patches: Vec<CloudPendingPatch> =
+                        serde_json::from_str(&cur_json).unwrap_or_default();
+                    if !patches.iter().any(|p| p.id == patch.id) {
+                        patches.push(patch);
+                        let _ = conn.execute(
+                            "UPDATE cloud_run_links SET pending_patches_json = ?2, updated_at = ?3 WHERE cloud_run_id = ?1",
+                            params![cloud_run_id, serde_json::to_string(&patches)?, now],
+                        );
+                    }
+                }
+            }
+        }
+        "token_delta" => {
+            if let Some(delta) = payload.get("delta").and_then(|v| v.as_str()) {
+                if !delta.is_empty() {
+                    if let Ok(conn) = db.conn.lock() {
+                        let _ = conn.execute(
+                            "UPDATE runs SET partial_response = partial_response || ?2 WHERE id = ?1",
+                            params![local_run_id, delta],
+                        );
+                    }
+                }
+            }
+        }
+        "run_completed" => {
+            is_terminal = true;
+            if let Some(arr) = payload.get("generated_images").and_then(|v| v.as_array()) {
+                let materialized = materialize_cloud_images(app_data_dir, arr);
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("generated_images".to_string(), Value::Array(materialized));
+                }
+            }
+            let content = payload
+                .get("content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let reason = payload
+                .get("reasoning_summary")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let citations_json = payload
+                .get("citations")
+                .and_then(|v| serde_json::to_string(v).ok());
+            let images_json = payload
+                .get("generated_images")
+                .and_then(|v| serde_json::to_string(v).ok());
+            let usage_json = payload
+                .get("usage")
+                .and_then(|v| serde_json::to_string(v).ok());
+
+            let msg_id = format!("cloud_msg_{}", cloud_run_id);
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("message_id".to_string(), json!(msg_id));
+            }
+
+            {
+                let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+                conn.execute(
+                    "UPDATE runs SET status = 'completed', partial_response = ?2, ended_at = ?3 WHERE id = ?1",
+                    params![local_run_id, content, now],
+                )?;
+                conn.execute(
+                    "INSERT OR IGNORE INTO messages(
+                        id, conversation_id, role, content, reasoning_summary, usage_json,
+                        bot_id, bot_name, citations_json, generated_images_json, created_at
+                     ) VALUES (?1,?2,'assistant',?3,?4,?5,?6,?7,?8,?9,?10)",
+                    params![
+                        msg_id,
+                        conv_id,
+                        content,
+                        reason,
+                        usage_json,
+                        bot_id,
+                        bot_name,
+                        citations_json,
+                        images_json,
+                        now
+                    ],
+                )?;
+                if let Some(patches_arr) = payload.get("pending_patches") {
+                    if let Ok(patches) = serde_json::from_value::<Vec<CloudPendingPatch>>(patches_arr.clone()) {
+                        let cur_raw: String = conn
+                            .query_row(
+                                "SELECT pending_patches_json FROM cloud_run_links WHERE cloud_run_id = ?1",
+                                params![cloud_run_id],
+                                |r| r.get(0),
+                            )
+                            .unwrap_or_else(|_| "[]".to_string());
+                        let mut existing: Vec<CloudPendingPatch> =
+                            serde_json::from_str(&cur_raw).unwrap_or_default();
+                        for p in patches {
+                            if !existing.iter().any(|e| e.id == p.id) {
+                                existing.push(p);
+                            }
+                        }
+                        let _ = conn.execute(
+                            "UPDATE cloud_run_links SET status = 'completed', pending_patches_json = ?2, updated_at = ?3 WHERE cloud_run_id = ?1",
+                            params![cloud_run_id, serde_json::to_string(&existing)?, now],
+                        );
+                    }
+                } else {
+                    conn.execute(
+                        "UPDATE cloud_run_links SET status = 'completed', updated_at = ?2 WHERE cloud_run_id = ?1",
+                        params![cloud_run_id, now],
+                    )?;
+                }
+                let _ = conn.execute(
+                    "UPDATE conversations SET updated_at = ?2 WHERE id = ?1",
+                    params![conv_id, now],
+                );
+            }
+        }
+        "run_failed" | "run_canceled" => {
+            is_terminal = true;
+            let status_str = if kind == "run_canceled" { "canceled" } else { "failed" };
+            let err_str = payload
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or(summary);
+            let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+            conn.execute(
+                "UPDATE runs SET status = ?2, error_message = ?3, ended_at = ?4 WHERE id = ?1",
+                params![local_run_id, status_str, err_str, now],
+            )?;
+            conn.execute(
+                "UPDATE cloud_run_links SET status = ?2, error_message = ?3, updated_at = ?4 WHERE cloud_run_id = ?1",
+                params![cloud_run_id, status_str, err_str, now],
+            )?;
+        }
+        _ => {}
+    }
+
+    if seq > 0 {
+        let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+        conn.execute(
+            "UPDATE cloud_run_links SET last_synced_seq = MAX(last_synced_seq, ?2), updated_at = ?3 WHERE cloud_run_id = ?1",
+            params![cloud_run_id, seq, now],
+        )?;
+    }
+
+    if let Some(runs) = runs_opt {
+        let _ = runs.emit_event(
+            local_run_id,
+            kind,
+            Some(bot_name),
+            None,
+            summary,
+            None,
+            payload,
+        );
+    } else {
+        let _ = emit_cloud_event_direct_db(db, local_run_id, kind, bot_name, summary, payload);
+    }
+
+    Ok(is_terminal)
+}
+
+fn emit_cloud_event_direct_db(
+    db: &Database,
+    local_run_id: &str,
+    kind: &str,
+    bot_name: &str,
+    summary: &str,
+    payload: Value,
+) -> Result<()> {
+    let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+    let next_seq: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM run_events WHERE run_id = ?1",
+            params![local_run_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(1);
+    let now = Utc::now().to_rfc3339();
+    conn.execute(
+        "INSERT OR IGNORE INTO run_events(run_id, seq, timestamp, kind, agent_id, tool_call_id, summary, artifact_id, payload_json)
+         VALUES (?1,?2,?3,?4,?5,NULL,?6,NULL,?7)",
+        params![
+            local_run_id,
+            next_seq,
+            now,
+            kind,
+            bot_name,
+            summary,
+            serde_json::to_string(&payload)?
+        ],
+    )?;
+    conn.execute(
+        "UPDATE runs SET last_seq = MAX(last_seq, ?2) WHERE id = ?1",
+        params![local_run_id, next_seq],
+    )?;
+    Ok(())
+}
+
+pub async fn sync_pending_cloud_runs_with_base(
+    db: &Arc<Database>,
+    runs_opt: Option<&Arc<RunManager>>,
+    cloud_base: &str,
+    explicit_token: Option<&str>,
+) -> Result<CloudSyncReport> {
+    let pending = load_pending_sync_links(db)?;
+    if pending.is_empty() {
+        return Ok(CloudSyncReport {
+            synced_runs: 0,
+            synced_events: 0,
+            completed_runs: Vec::new(),
+            offline_errors: Vec::new(),
+        });
+    }
+
+    let token = match explicit_token {
+        Some(t) => t.to_string(),
+        None => match ensure_cloud_access_token(db).await {
+            Ok(t) => t,
+            Err(e) => {
+                return Ok(CloudSyncReport {
+                    synced_runs: 0,
+                    synced_events: 0,
+                    completed_runs: Vec::new(),
+                    offline_errors: vec![format!("Not signed in for Cloud sync: {e}")],
+                });
+            }
+        },
+    };
+
+    let client = build_cloud_http_client(20)?;
+    let mut report = CloudSyncReport {
+        synced_runs: 0,
+        synced_events: 0,
+        completed_runs: Vec::new(),
+        offline_errors: Vec::new(),
+    };
+
+    for link in pending {
+        {
+            let active = ACTIVE_SSE_BRIDGES.lock().unwrap();
+            if active.contains(&link.cloud_run_id) {
+                continue;
+            }
+        }
+
+        let sync_url = format!(
+            "{}/v1/ai/runs/sync?run_id={}&after_seq={}",
+            cloud_base.trim_end_matches('/'),
+            url::form_urlencoded::byte_serialize(link.cloud_run_id.as_bytes()).collect::<String>(),
+            link.last_synced_seq
+        );
+
+        let mut active_token = token.clone();
+        let resp_res = {
+            let first = client
+                .get(&sync_url)
+                .header(AUTHORIZATION, format!("Bearer {active_token}"))
+                .send()
+                .await;
+            match first {
+                Ok(r) if r.status().as_u16() == 401 && explicit_token.is_none() => {
+                    if let Ok(refreshed) = force_refresh_cloud_access_token(db).await {
+                        active_token = refreshed;
+                        client
+                            .get(&sync_url)
+                            .header(AUTHORIZATION, format!("Bearer {active_token}"))
+                            .send()
+                            .await
+                    } else {
+                        Ok(r)
+                    }
+                }
+                other => other,
+            }
+        };
+
+        let resp = match resp_res {
+            Ok(r) => r,
+            Err(err) => {
+                report.offline_errors.push(format!("{}: {err}", link.cloud_run_id));
+                continue;
+            }
+        };
+
+        if !resp.status().is_success() {
+            report
+                .offline_errors
+                .push(format!("{}: HTTP {}", link.cloud_run_id, resp.status()));
+            continue;
+        }
+
+        let body: Value = match resp.json().await {
+            Ok(v) => v,
+            Err(err) => {
+                report.offline_errors.push(format!("{}: {err}", link.cloud_run_id));
+                continue;
+            }
+        };
+
+        if body.get("found").and_then(|v| v.as_bool()) == Some(false) {
+            let now = Utc::now().to_rfc3339();
+            if let Ok(conn) = db.conn.lock() {
+                let _ = conn.execute(
+                    "UPDATE cloud_run_links SET status = 'failed', error_message = 'Cloud run not found on server', updated_at = ?2 WHERE cloud_run_id = ?1",
+                    params![link.cloud_run_id, now],
+                );
+            }
+            continue;
+        }
+
+        let bot_name = link.bot_name.as_deref().unwrap_or("Gemini");
+        let events = body
+            .get("events")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        report.synced_runs += 1;
+        let mut saw_term = false;
+        let mut high_seq = link.last_synced_seq;
+
+        for ev in &events {
+            let seq = ev.get("seq").and_then(|v| v.as_i64()).unwrap_or(0);
+            if seq <= high_seq {
+                continue;
+            }
+            let is_term = process_cloud_event(
+                db,
+                runs_opt.map(|r| r.as_ref()),
+                &link.local_run_id,
+                &link.cloud_run_id,
+                &link.conversation_id,
+                link.bot_id.as_deref(),
+                bot_name,
+                ev,
+            )?;
+            report.synced_events += 1;
+            high_seq = seq;
+            if is_term {
+                saw_term = true;
+                report.completed_runs.push(link.local_run_id.clone());
+            }
+        }
+
+        if let Some(run_obj) = body.get("run") {
+            let remote_status = run_obj
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !saw_term && remote_status == "completed" {
+                let synth = json!({
+                    "seq": high_seq + 1,
+                    "kind": "run_completed",
+                    "summary": "Synced completed Cloud run",
+                    "payload": {
+                        "content": run_obj.get("final_text").and_then(|v| v.as_str()).unwrap_or(""),
+                        "reasoning_summary": run_obj.get("reasoning_summary"),
+                        "citations": run_obj.get("citations").cloned().unwrap_or_else(|| json!([])),
+                        "generated_images": run_obj.get("generated_images").cloned().unwrap_or_else(|| json!([])),
+                        "pending_patches": run_obj.get("pending_patches").cloned().unwrap_or_else(|| json!([])),
+                        "cloud_run": true,
+                    }
+                });
+                let _ = process_cloud_event(
+                    db,
+                    runs_opt.map(|r| r.as_ref()),
+                    &link.local_run_id,
+                    &link.cloud_run_id,
+                    &link.conversation_id,
+                    link.bot_id.as_deref(),
+                    bot_name,
+                    &synth,
+                );
+                report.completed_runs.push(link.local_run_id.clone());
+            } else if !saw_term && (remote_status == "failed" || remote_status == "canceled") {
+                let kind = if remote_status == "canceled" { "run_canceled" } else { "run_failed" };
+                let err_msg = run_obj
+                    .get("error_message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Cloud run ended");
+                let synth = json!({
+                    "seq": high_seq + 1,
+                    "kind": kind,
+                    "summary": err_msg,
+                    "payload": { "error": err_msg, "cloud_run": true }
+                });
+                let _ = process_cloud_event(
+                    db,
+                    runs_opt.map(|r| r.as_ref()),
+                    &link.local_run_id,
+                    &link.cloud_run_id,
+                    &link.conversation_id,
+                    link.bot_id.as_deref(),
+                    bot_name,
+                    &synth,
+                );
+            } else if !saw_term && remote_status == "running" {
+                if let Some(runs_arc) = runs_opt {
+                    let db_bg = db.clone();
+                    let runs_bg = runs_arc.clone();
+                    let base_bg = cloud_base.to_string();
+                    let tok_bg = active_token.clone();
+                    let l_id = link.local_run_id.clone();
+                    let c_id = link.cloud_run_id.clone();
+                    let conv_bg = link.conversation_id.clone();
+                    let bid_bg = link.bot_id.clone();
+                    let bname_bg = bot_name.to_string();
+                    tokio::spawn(async move {
+                        let _ = bridge_cloud_sse_until_disconnect(
+                            &db_bg,
+                            &runs_bg,
+                            &base_bg,
+                            &tok_bg,
+                            &l_id,
+                            &c_id,
+                            &conv_bg,
+                            bid_bg.as_deref(),
+                            &bname_bg,
+                            high_seq,
+                        )
+                        .await;
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+pub fn spawn_cloud_sync_loop(db: Arc<Database>, runs: Arc<RunManager>) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            let shutdown = runs.shutdown_notify.clone();
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(8));
+            loop {
+                tokio::select! {
+                    _ = shutdown.notified() => break,
+                    _ = interval.tick() => {
+                        let base = cloud_base_url();
+                        let _ = sync_pending_cloud_runs_with_base(&db, Some(&runs), &base, None).await;
+                    }
+                }
+            }
+        });
+    }
+}
+
+pub async fn cancel_cloud_run_best_effort(db: &Database, local_run_id: &str) {
+    let cloud_id: Option<String> = {
+        let Ok(conn) = db.conn.lock() else {
+            return;
+        };
+        conn.query_row(
+            "SELECT cloud_run_id FROM cloud_run_links WHERE local_run_id = ?1 LIMIT 1",
+            params![local_run_id],
+            |r| r.get(0),
+        )
+        .ok()
+    };
+    let Some(cloud_run_id) = cloud_id else {
+        return;
+    };
+    let Ok(token) = ensure_cloud_access_token(db).await else {
+        return;
+    };
+    let Ok(client) = build_cloud_http_client(10) else {
+        return;
+    };
+    let url = format!(
+        "{}/v1/ai/runs/{}/cancel",
+        cloud_base_url().trim_end_matches('/'),
+        cloud_run_id
+    );
+    let _ = client
+        .post(&url)
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await;
+    if let Ok(conn) = db.conn.lock() {
+        let now = Utc::now().to_rfc3339();
+        let _ = conn.execute(
+            "UPDATE cloud_run_links SET status = 'canceled', updated_at = ?2 WHERE cloud_run_id = ?1",
+            params![cloud_run_id, now],
+        );
+    }
+}
+
+pub async fn apply_cloud_patches(
+    db: &Database,
+    runs_opt: Option<&RunManager>,
+    cloud_run_id_or_local: &str,
+    patch_ids: Option<Vec<String>>,
+    reject: bool,
+) -> Result<Value> {
+    let link = load_cloud_run_links(db, None)?
+        .into_iter()
+        .find(|l| l.cloud_run_id == cloud_run_id_or_local || l.local_run_id == cloud_run_id_or_local)
+        .ok_or_else(|| anyhow!("Cloud run link not found"))?;
+
+    let ws_root_str = link
+        .workspace_root
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| anyhow!("No workspace_root associated with this cloud run"))?;
+    let ws_root = Path::new(ws_root_str);
+    if !reject && !ws_root.is_dir() {
+        return Err(anyhow!("Workspace directory does not exist: {ws_root_str}"));
+    }
+
+    let mut applied_paths = Vec::new();
+    let mut acked_ids = Vec::new();
+    let next_status = if reject { "rejected" } else { "applied" };
+
+    let mut updated_patches = link.pending_patches.clone();
+    for patch in &mut updated_patches {
+        if patch.status != "pending" {
+            continue;
+        }
+        if let Some(ref filter) = patch_ids {
+            if !filter.is_empty() && !filter.contains(&patch.id) {
+                continue;
+            }
+        }
+        if !reject {
+            let dest = sanitize_workspace_rel_path(ws_root, &patch.path)?;
+            if patch.action == "delete" {
+                if dest.exists() {
+                    std::fs::remove_file(&dest)?;
+                }
+            } else {
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let content = patch.content.as_deref().unwrap_or("");
+                std::fs::write(&dest, content)?;
+            }
+            applied_paths.push(patch.path.clone());
+            if let Some(runs) = runs_opt {
+                let _ = runs.emit_event(
+                    &link.local_run_id,
+                    "file_changed",
+                    Some(link.bot_name.as_deref().unwrap_or("Gemini")),
+                    None,
+                    &format!("Applied Cloud patch: {}", patch.path),
+                    None,
+                    json!({ "path": patch.path, "cloud_patch_id": patch.id }),
+                );
+            }
+        }
+        patch.status = next_status.to_string();
+        acked_ids.push(patch.id.clone());
+    }
+
+    let now = Utc::now().to_rfc3339();
+    {
+        let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+        conn.execute(
+            "UPDATE cloud_run_links SET pending_patches_json = ?2, updated_at = ?3 WHERE cloud_run_id = ?1",
+            params![link.cloud_run_id, serde_json::to_string(&updated_patches)?, now],
+        )?;
+    }
+
+    if let Ok(token) = ensure_cloud_access_token(db).await {
+        if let Ok(client) = build_cloud_http_client(8) {
+            let base = cloud_base_url();
+            for pid in &acked_ids {
+                let url = format!(
+                    "{}/v1/ai/runs/{}/patches/{}/ack",
+                    base.trim_end_matches('/'),
+                    link.cloud_run_id,
+                    pid
+                );
+                let _ = client
+                    .post(&url)
+                    .header(AUTHORIZATION, format!("Bearer {token}"))
+                    .json(&json!({ "status": next_status }))
+                    .send()
+                    .await;
+            }
+        }
+    }
+
+    Ok(json!({
+        "ok": true,
+        "cloud_run_id": link.cloud_run_id,
+        "applied_paths": applied_paths,
+        "pending_patches": updated_patches,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        extract::Query,
+        routing::{get, post},
+        Json, Router,
+    };
+    use std::collections::HashMap;
+    use tempfile::tempdir;
+
+    #[test]
+    fn sanitize_workspace_rel_path_rejects_traversal_and_absolute() {
+        let dir = tempdir().unwrap();
+        assert!(sanitize_workspace_rel_path(dir.path(), "../secret.txt").is_err());
+        assert!(sanitize_workspace_rel_path(dir.path(), "/etc/passwd").is_err());
+        let ok = sanitize_workspace_rel_path(dir.path(), "src/./app.ts").unwrap();
+        assert!(ok.ends_with(Path::new("src").join("app.ts")));
+    }
+
+    #[tokio::test]
+    async fn offline_reconnect_sync_backfills_missed_messages_images_and_applies_patches() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open_with_migrations(&dir.path().join("studio.db")).unwrap());
+        let ws_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+
+        let tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2Z0AAAAASUVORK5CYII=";
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT OR IGNORE INTO bots(id, slug, name, role, system_prompt, model_policy, preferred_model_id, created_at, updated_at) VALUES ('bot_cloud_test','cloud-test-bot','Gemini','Coder','','{}','gemini-4-neon',?1,?1)",
+                params![now],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO conversations(id, title, bot_id, workspace_root, created_at, updated_at) VALUES ('conv_1','Cloud Chat','bot_cloud_test',?2,?1,?1)",
+                params![now, ws_dir.to_string_lossy().to_string()],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO runs(id, conversation_id, workspace_root, bot_id, bot_version, execution_mode, permission_profile, provider_id, model_id, goal, success_criteria, max_steps, status, started_at)
+                 VALUES ('run_local_1','conv_1',?2,'bot_cloud_test',1,'execute','auto_approve','gemini_studio','gemini-4-neon','Build cloud test','Done',24,'running',?1)",
+                params![now, ws_dir.to_string_lossy().to_string()],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO cloud_run_links(local_run_id, cloud_run_id, conversation_id, workspace_root, bot_id, bot_name, last_synced_seq, status, created_at, updated_at)
+                 VALUES ('run_local_1','crun_mock_99','conv_1',?2,'bot_cloud_test','Gemini',1,'reconnecting',?1,?1)",
+                params![now, ws_dir.to_string_lossy().to_string()],
+            ).unwrap();
+        }
+
+        let app = Router::new()
+            .route(
+                "/v1/ai/runs/sync",
+                get(move |Query(q): Query<HashMap<String, String>>| async move {
+                    let after_seq: i64 = q.get("after_seq").and_then(|s| s.parse().ok()).unwrap_or(0);
+                    let mut events = vec![
+                        json!({
+                            "run_id": "crun_mock_99",
+                            "seq": 2,
+                            "kind": "file_patch",
+                            "summary": "Proposed hello.txt",
+                            "payload": {
+                                "patch": {
+                                    "id": "patch_1",
+                                    "path": "src/hello.txt",
+                                    "action": "upsert",
+                                    "content": "hello cloud v1.0.7\n",
+                                    "unified_diff": "+hello cloud v1.0.7",
+                                    "summary": "Add hello.txt",
+                                    "status": "pending",
+                                    "created_at": "2026-12-04T12:00:00Z"
+                                }
+                            }
+                        }),
+                        json!({
+                            "run_id": "crun_mock_99",
+                            "seq": 3,
+                            "kind": "image_generation_completed",
+                            "summary": "Generated image",
+                            "payload": {
+                                "id": "img_cloud_1",
+                                "prompt": "Cloud icon",
+                                "model": "@cf/black-forest-labs/flux-1-schnell",
+                                "images": [{
+                                    "id": "img_cloud_1_1",
+                                    "prompt": "Cloud icon",
+                                    "model": "@cf/black-forest-labs/flux-1-schnell",
+                                    "b64_json": tiny_png_b64
+                                }]
+                            }
+                        }),
+                        json!({
+                            "run_id": "crun_mock_99",
+                            "seq": 4,
+                            "kind": "run_completed",
+                            "summary": "Done offline",
+                            "payload": {
+                                "content": "Finished offline in Cloud Mode!",
+                                "reasoning_summary": "Thought through it cleanly.",
+                                "generated_images": [{
+                                    "id": "img_cloud_1_1",
+                                    "prompt": "Cloud icon",
+                                    "model": "@cf/black-forest-labs/flux-1-schnell",
+                                    "b64_json": tiny_png_b64
+                                }],
+                                "pending_patches": [{
+                                    "id": "patch_1",
+                                    "path": "src/hello.txt",
+                                    "action": "upsert",
+                                    "content": "hello cloud v1.0.7\n",
+                                    "unified_diff": "+hello cloud v1.0.7",
+                                    "summary": "Add hello.txt",
+                                    "status": "pending",
+                                    "created_at": "2026-12-04T12:00:00Z"
+                                }]
+                            }
+                        }),
+                    ];
+                    events.retain(|e| e.get("seq").and_then(|v| v.as_i64()).unwrap_or(0) > after_seq);
+                    Json(json!({
+                        "ok": true,
+                        "found": true,
+                        "run": { "id": "crun_mock_99", "status": "completed" },
+                        "events": events
+                    }))
+                }),
+            )
+            .route(
+                "/v1/ai/runs/crun_mock_99/patches/patch_1/ack",
+                post(|| async { Json(json!({ "ok": true })) }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base = format!("http://{addr}");
+
+        let report = sync_pending_cloud_runs_with_base(&db, None, &base, Some("test-jwt"))
+            .await
+            .unwrap();
+        assert_eq!(report.synced_runs, 1);
+        assert_eq!(report.synced_events, 3);
+        assert_eq!(report.completed_runs, vec!["run_local_1".to_string()]);
+
+        // Verify local SQLite received the assistant message + local materialized image
+        let (msg_content, imgs_json): (String, String) = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT content, generated_images_json FROM messages WHERE id = 'cloud_msg_crun_mock_99'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(msg_content, "Finished offline in Cloud Mode!");
+        assert!(imgs_json.contains("/api/images/files/"));
+
+        // Verify local scratch PNG exists on disk
+        let scratch_dir = generated_images_dir(dir.path());
+        let png_count = std::fs::read_dir(&scratch_dir).unwrap().count();
+        assert!(png_count >= 1);
+
+        // Apply queued patch safely to local workspace
+        let apply_res = apply_cloud_patches(&db, None, "crun_mock_99", None, false)
+            .await
+            .unwrap();
+        assert_eq!(apply_res["applied_paths"], json!(["src/hello.txt"]));
+        let written = std::fs::read_to_string(ws_dir.join("src/hello.txt")).unwrap();
+        assert_eq!(written, "hello cloud v1.0.7\n");
+    }
+}

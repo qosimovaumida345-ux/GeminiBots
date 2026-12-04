@@ -219,6 +219,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/runs/:id/diffs", get(api_get_run_diffs))
         .route("/api/runs/:id/undo", post(api_undo_run_changes))
         .route("/api/runs/:id/filmstrip", get(api_get_run_filmstrip))
+        .route("/api/cloud-runs", get(api_list_cloud_runs))
+        .route("/api/cloud-runs/sync", post(api_sync_cloud_runs))
+        .route("/api/cloud-runs/:id/apply-patches", post(api_apply_cloud_run_patches))
         .route("/api/approvals/:id", post(decide_approval))
         .route("/api/tools/patch/prepare", post(api_prepare_patch))
         .route("/api/tools/patch/apply", post(api_apply_patch))
@@ -1364,6 +1367,8 @@ struct ApiStartRunBody {
     isolate_worktree: bool,
     #[serde(default)]
     worktree_path: Option<String>,
+    #[serde(default)]
+    cloud_mode: bool,
 }
 
 fn query_conversation_summary(conn: &rusqlite::Connection, conv_id: &str) -> anyhow::Result<Value> {
@@ -1672,7 +1677,8 @@ async fn start_run(
     } else {
         24
     };
-    let is_async = body.async_mode.unwrap_or(false);
+    let cloud_mode = body.cloud_mode;
+    let is_async = body.async_mode.unwrap_or(false) || cloud_mode;
     let run_id = format!("run_{}", uuid::Uuid::new_v4().simple());
     let user_msg_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
     let att_meta = build_attachments_meta(&body.attachments);
@@ -1709,12 +1715,17 @@ async fn start_run(
         queue_if_busy: body.queue_if_busy,
         isolate_worktree: body.isolate_worktree,
         worktree_path: effective_worktree_path,
+        cloud_mode,
     };
 
     let queue_if_busy = req.queue_if_busy.unwrap_or(true);
-    let (queue_pos_opt, owns_conv_slot) = state
-        .runs
-        .try_claim_or_enqueue_with_policy(&req.conversation_id, &run_id, req.clone(), queue_if_busy);
+    let (queue_pos_opt, owns_conv_slot) = if cloud_mode {
+        (None, false)
+    } else {
+        state
+            .runs
+            .try_claim_or_enqueue_with_policy(&req.conversation_id, &run_id, req.clone(), queue_if_busy)
+    };
     let mut claim_guard = if queue_pos_opt.is_none() && owns_conv_slot {
         Some(ActiveConvGuard::new(
             state.runs.clone(),
@@ -1861,6 +1872,51 @@ async fn start_run(
             "status": "queued",
             "queued": true,
             "queue_position": pos,
+            "conversation_id": conv_id,
+            "conversation": conv_summary,
+            "user_message": user_msg_json,
+            "worktree": created_worktree,
+        })));
+    }
+
+    if cloud_mode {
+        let conv_id = req.conversation_id.clone();
+        let (resolved_bot_id, resolved_bot_name) = {
+            let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+            let pair: (String, String) = conn
+                .query_row(
+                    "SELECT id, name FROM bots WHERE id = ?1 OR slug = ?1 OR LOWER(name) = LOWER(?1) LIMIT 1",
+                    params![req.bot_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap_or_else(|_| (req.bot_id.clone(), "Gemini".to_string()));
+            pair
+        };
+        let exec_mode_str = serde_json::to_string(&req.execution_mode)
+            .unwrap_or_else(|_| "\"execute\"".to_string())
+            .trim_matches('"')
+            .to_string();
+        let _ = crate::cloud_sync::start_cloud_run_from_local(
+            state.db.clone(),
+            state.runs.clone(),
+            crate::cloud_sync::StartCloudRunArgs {
+                local_run_id: run_id.clone(),
+                conversation_id: conv_id.clone(),
+                workspace_root: req.workspace_root.clone(),
+                bot_id: Some(resolved_bot_id),
+                bot_name: resolved_bot_name,
+                execution_mode: exec_mode_str,
+                model_id: req.model_id.clone(),
+                reasoning_effort: req.reasoning_effort.clone(),
+                user_prompt: req.user_prompt.clone(),
+                image_mode: req.image_mode,
+            },
+        );
+        return Ok(Json(json!({
+            "run_id": run_id,
+            "status": "running",
+            "cloud_mode": true,
+            "queued": false,
             "conversation_id": conv_id,
             "conversation": conv_summary,
             "user_message": user_msg_json,
@@ -2151,6 +2207,11 @@ async fn cancel_run(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
     let canceled = state.runs.cancel_run(&run_id).map_err(err_resp)?;
+    let db_cancel = state.db.clone();
+    let rid_cancel = run_id.clone();
+    tokio::spawn(async move {
+        crate::cloud_sync::cancel_cloud_run_best_effort(&db_cancel, &rid_cancel).await;
+    });
     Ok(Json(json!({ "ok": true, "canceled_run_ids": canceled })))
 }
 
@@ -3656,6 +3717,71 @@ async fn api_generate_images(
         "images": out.images,
         "quota": out.quota,
     })))
+}
+
+#[derive(Deserialize)]
+struct CloudRunsQuery {
+    conversation_id: Option<String>,
+}
+
+async fn api_list_cloud_runs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<CloudRunsQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let runs = crate::cloud_sync::load_cloud_run_links(&state.db, q.conversation_id.as_deref())
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "cloud_runs": runs })))
+}
+
+async fn api_sync_cloud_runs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let base = crate::providers::cloud_base_url();
+    let report = crate::cloud_sync::sync_pending_cloud_runs_with_base(
+        &state.db,
+        Some(&state.runs),
+        &base,
+        None,
+    )
+    .await
+    .map_err(err_resp)?;
+    let runs = crate::cloud_sync::load_cloud_run_links(&state.db, None).map_err(err_resp)?;
+    Ok(Json(json!({
+        "ok": true,
+        "report": report,
+        "cloud_runs": runs,
+    })))
+}
+
+#[derive(Deserialize)]
+struct ApplyCloudPatchesBody {
+    #[serde(default)]
+    patch_ids: Option<Vec<String>>,
+    #[serde(default)]
+    reject: bool,
+}
+
+async fn api_apply_cloud_run_patches(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+    Json(body): Json<ApplyCloudPatchesBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let out = crate::cloud_sync::apply_cloud_patches(
+        &state.db,
+        Some(&state.runs),
+        &id,
+        body.patch_ids,
+        body.reject,
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(out))
 }
 
 async fn api_save_generated_image(
@@ -5666,6 +5792,7 @@ pub async fn run_due_schedules_once(state: &AppState) -> usize {
             queue_if_busy: None,
             isolate_worktree: false,
             worktree_path: None,
+            cloud_mode: false,
         };
         match state.runs.run_prompt(req).await {
             Ok(val) => {

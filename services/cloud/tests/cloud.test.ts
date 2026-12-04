@@ -3,6 +3,7 @@ import { describe, expect, it, beforeAll, afterAll, beforeEach, afterEach } from
 import Stripe from 'stripe';
 import { createDatabase, shouldUsePostgresSsl, type DbAdapter } from '../src/db.js';
 import { buildCloudApp, hasImageUrlParts, resolveNimFallbackModels, resolveNimUpstreamModel } from '../src/app.js';
+import { assertSafePublicUrl, sanitizeCloudRelativePath } from '../src/cloudRuns.js';
 import {
   ImageGenApiError,
   generateImagesViaApi,
@@ -1668,6 +1669,256 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       else process.env.NVIDIA_NIM_API_KEY = prevNimKey;
       if (prevAdmin === undefined) delete process.env.ADMIN_EMAILS;
       else process.env.ADMIN_EMAILS = prevAdmin;
+    }
+  });
+
+  it('keeps Cloud Runs executing after client SSE disconnect, supports tool patches & images, and replays missed events on reconnect', async () => {
+    const db = await createDatabase();
+    process.env.JWT_SECRET = 'test-cloud-runs-jwt-secret-123';
+    process.env.NVIDIA_NIM_API_KEY = 'nvapi-cloud-runs-test-key';
+    process.env.CLOUDFLARE_ACCOUNT_ID = 'cf_acc_test_1234567890abcdef123456';
+    process.env.CLOUDFLARE_API_TOKEN = 'cf_tok_test_secret';
+
+    const tinyPngB64 =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2Z0AAAAASUVORK5CYII=';
+
+    let stepCall = 0;
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.includes('api.cloudflare.com')) {
+        return new Response(JSON.stringify({ success: true, result: { image: tinyPngB64 } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('integrate.api.nvidia.com')) {
+        stepCall += 1;
+        if (stepCall === 1) {
+          // Slow streamed tool-call turn so SSE client disconnects mid-flight!
+          const encoder = new TextEncoder();
+          const stream = new ReadableStream({
+            async start(controller) {
+              controller.enqueue(
+                encoder.encode(
+                  `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: 'Planning cloud edit carefully...' } }] })}\n\n`,
+                ),
+              );
+              await new Promise((r) => setTimeout(r, 140));
+              controller.enqueue(
+                encoder.encode(
+                  `data: ${JSON.stringify({
+                    choices: [
+                      {
+                        delta: {
+                          tool_calls: [
+                            {
+                              index: 0,
+                              id: 'tc_patch_1',
+                              function: {
+                                name: 'propose_file_patch',
+                                arguments: JSON.stringify({
+                                  path: 'src/hello.ts',
+                                  action: 'upsert',
+                                  content: 'export const greeting = "Hello from Cloud v1.0.7";\n',
+                                  summary: 'Create hello.ts in cloud run',
+                                }),
+                              },
+                            },
+                            {
+                              index: 1,
+                              id: 'tc_img_1',
+                              function: {
+                                name: 'generate_image',
+                                arguments: JSON.stringify({
+                                  prompt: 'Minimalist glowing blue cloud icon',
+                                  n: 1,
+                                }),
+                              },
+                            },
+                          ],
+                        },
+                      },
+                    ],
+                  })}\n\n`,
+                ),
+              );
+              controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+              controller.close();
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' },
+          });
+        }
+
+        // Second step produces final answer after tool execution while client is still offline
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: 'Cloud task finished cleanly while you were offline! Created src/hello.ts and rendered icon.',
+                },
+              },
+            ],
+            usage: { total_tokens: 420 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      throw new Error(`Unexpected fetch URL in cloud run test: ${url}`);
+    };
+
+    // Seed a stale 'running' crash row BEFORE booting app to verify boot recovery
+    await db.query(`INSERT INTO users(id, email, display_name) VALUES ('usr_a', 'usera@gmail.com', 'User A')`);
+    await db.query(`INSERT INTO users(id, email, display_name) VALUES ('usr_b', 'userb@gmail.com', 'User B')`);
+    await db.query(
+      `INSERT INTO runs(id, user_id, idempotency_key, model_id, status, last_seq) VALUES ('crun_stale_1', 'usr_a', 'idem_stale_1', 'gemini-4-neon', 'running', 1)`,
+    );
+
+    const app = await buildCloudApp(db, { fetchFn: mockFetch });
+    const baseUrl = await app.listen({ port: 0, host: '127.0.0.1' });
+
+    try {
+      // Stale run should have been reconciled cleanly on boot
+      const staleRow = await db.query<any>(`SELECT status, ended_at FROM runs WHERE id = 'crun_stale_1'`);
+      expect(staleRow.rows[0].status).toBe('failed');
+      expect(staleRow.rows[0].ended_at).toBeTruthy();
+
+      const tokenA = signAccessToken('usr_a', 'usera@gmail.com');
+      const tokenB = signAccessToken('usr_b', 'userb@gmail.com');
+
+      // Security SSRF + Path checks
+      await expect(assertSafePublicUrl('http://127.0.0.1:43111/secret', true)).rejects.toThrow();
+      await expect(assertSafePublicUrl('http://169.254.169.254/latest/meta-data', true)).rejects.toThrow();
+      await expect(assertSafePublicUrl('http://[::1]:8080/', true)).rejects.toThrow();
+      expect(sanitizeCloudRelativePath('../../etc/passwd')).toBeNull();
+      expect(sanitizeCloudRelativePath('src/./ok.ts')).toBe('src/ok.ts');
+
+      // Start durable cloud run
+      const startRes = await app.inject({
+        method: 'POST',
+        url: '/v1/ai/runs',
+        headers: { authorization: `Bearer ${tokenA}` },
+        payload: {
+          idempotency_key: 'idem_durable_1',
+          model_id: 'gemini-4-neon',
+          reasoning_effort: 'high',
+          user_prompt: 'Create src/hello.ts and an icon',
+          workspace_context: { workspace_name: 'demo-repo', tree_lines: ['package.json'] },
+        },
+      });
+      expect(startRes.statusCode).toBe(201);
+      const started = startRes.json();
+      expect(started.idempotent_replay).toBe(false);
+      const runId = started.run_id as string;
+
+      // Idempotency replay returns same run_id without launching duplicate work
+      const replayStart = await app.inject({
+        method: 'POST',
+        url: '/v1/ai/runs',
+        headers: { authorization: `Bearer ${tokenA}` },
+        payload: {
+          idempotency_key: 'idem_durable_1',
+          model_id: 'gemini-4-neon',
+          user_prompt: 'Create src/hello.ts and an icon',
+        },
+      });
+      expect(replayStart.statusCode).toBe(200);
+      expect(replayStart.json().idempotent_replay).toBe(true);
+      expect(replayStart.json().run_id).toBe(runId);
+
+      // Connect real SSE listener, read initial events, then abort connection mid-flight (simulate internet drop)
+      const sseAbort = new AbortController();
+      const sseResp = await fetch(`${baseUrl}/v1/ai/runs/${runId}/events?after_seq=0`, {
+        headers: { authorization: `Bearer ${tokenA}` },
+        signal: sseAbort.signal,
+      });
+      expect(sseResp.status).toBe(200);
+      const sseReader = sseResp.body!.getReader();
+      const decoder = new TextDecoder();
+      let initialChunk = '';
+      while (!initialChunk.includes('"run_started"')) {
+        const { done, value } = await sseReader.read();
+        if (done) break;
+        initialChunk += decoder.decode(value, { stream: true });
+      }
+      expect(initialChunk).toContain('"seq":1');
+      // Drop connection abruptly!
+      sseAbort.abort();
+      await sseReader.cancel().catch(() => {});
+
+      // Wait for detached Cloud background execution to finish completely in Postgres
+      let completedRun: any = null;
+      for (let i = 0; i < 40; i++) {
+        const detail = await app.inject({
+          method: 'GET',
+          url: `/v1/ai/runs/${runId}`,
+          headers: { authorization: `Bearer ${tokenA}` },
+        });
+        if (detail.json().run?.status === 'completed') {
+          completedRun = detail.json().run;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      expect(completedRun).not.toBeNull();
+      expect(completedRun.status).toBe('completed');
+      expect(completedRun.final_text).toContain('Cloud task finished cleanly');
+      expect(completedRun.pending_patches).toHaveLength(1);
+      expect(completedRun.pending_patches[0].path).toBe('src/hello.ts');
+      expect(completedRun.pending_patches[0].status).toBe('pending');
+      expect(completedRun.generated_images).toHaveLength(1);
+
+      // Tenant isolation check (User B gets 404)
+      const tenantBlocked = await app.inject({
+        method: 'GET',
+        url: `/v1/ai/runs/${runId}`,
+        headers: { authorization: `Bearer ${tokenB}` },
+      });
+      expect(tenantBlocked.statusCode).toBe(404);
+
+      // Reconnect catch-up after offline gap (after_seq=1) replays ALL missed events without duplicating seq=1!
+      const syncRes = await app.inject({
+        method: 'GET',
+        url: `/v1/ai/runs/sync?run_id=${encodeURIComponent(runId)}&after_seq=1`,
+        headers: { authorization: `Bearer ${tokenA}` },
+      });
+      expect(syncRes.statusCode).toBe(200);
+      const syncJson = syncRes.json();
+      expect(syncJson.run.status).toBe('completed');
+      const seqs = syncJson.events.map((e: any) => e.seq);
+      expect(seqs[0]).toBe(2);
+      const kinds = syncJson.events.map((e: any) => e.kind);
+      expect(kinds).toContain('file_patch');
+      expect(kinds).toContain('image_generation_completed');
+      expect(kinds).toContain('run_completed');
+      expect(syncJson.messages.some((m: any) => m.role === 'assistant' && m.content.includes('Cloud task finished'))).toBe(true);
+
+      // Acknowledge patch applied locally
+      const patchId = completedRun.pending_patches[0].id;
+      const ackRes = await app.inject({
+        method: 'POST',
+        url: `/v1/ai/runs/${runId}/patches/${patchId}/ack`,
+        headers: { authorization: `Bearer ${tokenA}` },
+        payload: { status: 'applied' },
+      });
+      expect(ackRes.statusCode).toBe(200);
+      expect(ackRes.json().pending_patches[0].status).toBe('applied');
+
+      // Replay SSE endpoint starting after_seq=1 returns all missed events and closes on terminal event
+      const replaySse = await app.inject({
+        method: 'GET',
+        url: `/v1/ai/runs/${runId}/events?after_seq=1`,
+        headers: { authorization: `Bearer ${tokenA}` },
+      });
+      expect(replaySse.statusCode).toBe(200);
+      expect(replaySse.body).not.toContain('"seq":1,"kind":"run_started"');
+      expect(replaySse.body).toContain('"kind":"run_completed"');
+    } finally {
+      await app.close();
+      await db.close();
     }
   });
 });

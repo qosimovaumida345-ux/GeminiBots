@@ -30,7 +30,7 @@ import {
 
 describe('v1.0.5+ Studio Polish, Models, i18n, Live Cursors, Chrome Extension & Screen Guide', () => {
   it('enforces canonical Gemini & Claude names, zero leak strings, max output defaults, and full reasoning efforts', () => {
-    expect(APP_VERSION).toBe('1.0.6');
+    expect(APP_VERSION).toBe('1.0.7');
     expect(formatModelDisplayName('gemini-4-kripton')).toBe('Gemini 4 Kripton');
     expect(formatModelDisplayName('gemini-4-ultra')).toBe('Gemini 4 Kripton');
     expect(formatModelDisplayName('gemini-4-apex')).toBe('Claude Opus 5.5');

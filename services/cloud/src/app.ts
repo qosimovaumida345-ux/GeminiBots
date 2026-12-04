@@ -39,295 +39,39 @@ import {
   resolveCloudflareImageConfig,
   resolveImageApiConfig,
 } from './imageGen.js';
+import {
+  STUDIO_MODEL_SPECS,
+  GEMINI_4_NIM_MODEL_MAP,
+  NIM_VISION_FALLBACK_MODEL,
+  type StudioReasoningEffort,
+  type StudioModelSpec,
+  resolveNimUpstreamModel,
+  resolveModelDefaultMaxOutput,
+  normalizeCloudReasoningEffort,
+  hasImageUrlParts,
+  resolveNimFallbackModels,
+  buildNimUpstreamPayload,
+  measureInputChars,
+  callNimWithFallback,
+} from './nim.js';
+import { CloudRunManager } from './cloudRuns.js';
+
+export {
+  STUDIO_MODEL_SPECS,
+  GEMINI_4_NIM_MODEL_MAP,
+  resolveNimUpstreamModel,
+  resolveModelDefaultMaxOutput,
+  normalizeCloudReasoningEffort,
+  hasImageUrlParts,
+  resolveNimFallbackModels,
+  buildNimUpstreamPayload,
+  type StudioReasoningEffort,
+  type StudioModelSpec,
+};
 
 export interface CloudAppDeps {
   verifyGoogleToken?: (input: GoogleTokenInput) => Promise<VerifiedGoogleIdentity>;
   fetchFn?: typeof fetch;
-}
-
-export type StudioReasoningEffort =
-  | 'off'
-  | 'low'
-  | 'medium'
-  | 'high'
-  | 'xhigh'
-  | 'max'
-  | 'adaptive';
-
-export interface StudioModelSpec {
-  id: string;
-  name: string;
-  brand: 'gemini' | 'claude';
-  context_length: number;
-  max_output_tokens: number;
-  supports_vision: boolean;
-  supports_reasoning: boolean;
-  supported_reasoning_efforts: StudioReasoningEffort[];
-  default_reasoning_effort: StudioReasoningEffort;
-  description: string;
-}
-
-export const STUDIO_MODEL_SPECS: StudioModelSpec[] = [
-  {
-    id: 'gemini-4-kripton',
-    name: 'Gemini 4 Kripton',
-    brand: 'gemini',
-    context_length: 1_048_576,
-    max_output_tokens: 65_536,
-    supports_vision: false,
-    supports_reasoning: true,
-    supported_reasoning_efforts: ['off', 'low', 'medium', 'high', 'xhigh', 'max'],
-    default_reasoning_effort: 'high',
-    description: 'Flagship frontier model for complex architecture, deep reasoning, and full-repo engineering.',
-  },
-  {
-    id: 'gemini-4-carbon',
-    name: 'Gemini 4 Carbon',
-    brand: 'gemini',
-    context_length: 1_048_576,
-    max_output_tokens: 65_536,
-    supports_vision: false,
-    supports_reasoning: true,
-    supported_reasoning_efforts: ['off', 'low', 'medium', 'high', 'xhigh', 'max'],
-    default_reasoning_effort: 'high',
-    description: 'High-precision coding specialist built for multi-file refactors and hard debugging.',
-  },
-  {
-    id: 'gemini-4-neon',
-    name: 'Gemini 4 Neon',
-    brand: 'gemini',
-    context_length: 1_048_576,
-    max_output_tokens: 65_536,
-    supports_vision: false,
-    supports_reasoning: true,
-    supported_reasoning_efforts: ['off', 'low', 'medium', 'high'],
-    default_reasoning_effort: 'medium',
-    description: 'Fast, balanced workhorse for rapid iteration, UI builds, and daily coding.',
-  },
-  {
-    id: 'gemini-4-argon',
-    name: 'Gemini 4 Argon',
-    brand: 'gemini',
-    context_length: 262_144,
-    max_output_tokens: 32_768,
-    supports_vision: false,
-    supports_reasoning: true,
-    supported_reasoning_efforts: ['off', 'low', 'medium', 'high'],
-    default_reasoning_effort: 'medium',
-    description: 'Compact software-engineering specialist tuned for targeted patches and test suites.',
-  },
-  {
-    id: 'gemini-4-hydrogen',
-    name: 'Gemini 4 Hydrogen',
-    brand: 'gemini',
-    context_length: 1_048_576,
-    max_output_tokens: 32_768,
-    supports_vision: true,
-    supports_reasoning: true,
-    supported_reasoning_efforts: ['off', 'low', 'medium', 'high'],
-    default_reasoning_effort: 'low',
-    description: 'Ultra-fast multimodal model with native vision for quick visual tasks and instant edits.',
-  },
-  {
-    id: 'claude-opus-5-5',
-    name: 'Claude Opus 5.5',
-    brand: 'claude',
-    context_length: 1_048_576,
-    max_output_tokens: 65_536,
-    supports_vision: true,
-    supports_reasoning: true,
-    supported_reasoning_efforts: ['off', 'low', 'medium', 'high', 'xhigh', 'max'],
-    default_reasoning_effort: 'high',
-    description: 'Flagship deep-reasoning and autonomous systems model for multi-agent engineering.',
-  },
-  {
-    id: 'claude-fable-5-2',
-    name: 'Claude Fable 5.2',
-    brand: 'claude',
-    context_length: 131_072,
-    max_output_tokens: 32_768,
-    supports_vision: true,
-    supports_reasoning: true,
-    supported_reasoning_efforts: ['off', 'low', 'medium', 'high', 'xhigh'],
-    default_reasoning_effort: 'medium',
-    description: 'Precision multimodal model for screenshot analysis, UI verification, and creative craft.',
-  },
-];
-
-export const GEMINI_4_NIM_MODEL_MAP: Record<string, string> = {
-  'gemini-4-kripton': 'stepfun-ai/step-5-preview',
-  'gemini-4-carbon': 'nvidia/nemotron-3-ultra-550b-a55b',
-  'gemini-4-neon': 'minimaxai/minimax-m3.1-flash',
-  'gemini-4-argon': 'poolside/laguna-xs-2.1',
-  'gemini-4-hydrogen': 'z-ai/glm-5.3-flash',
-  'claude-opus-5-5': 'moonshotai/kimi-k3.1-pro',
-  'claude-fable-5-2': 'nvidia/nemotron-3.5-super-vl-120b-a12b',
-  // Legacy aliases retained for backward compatibility with older desktop clients
-  'gemini-4-ultra': 'stepfun-ai/step-5-preview',
-  'gemini-4-apex': 'moonshotai/kimi-k3.1-pro',
-  'gemini-4-vision': 'nvidia/nemotron-3.5-super-vl-120b-a12b',
-};
-
-const MODEL_MAX_OUTPUT_BY_DISPLAY_ID: Record<string, number> = {
-  'gemini-4-kripton': 65_536,
-  'gemini-4-carbon': 65_536,
-  'gemini-4-neon': 65_536,
-  'gemini-4-argon': 32_768,
-  'gemini-4-hydrogen': 32_768,
-  'claude-opus-5-5': 65_536,
-  'claude-fable-5-2': 32_768,
-  'gemini-4-ultra': 65_536,
-  'gemini-4-apex': 65_536,
-  'gemini-4-vision': 32_768,
-};
-
-const LOW_LATENCY_REASONING_MODELS = new Set([
-  'stepfun-ai/step-5-preview',
-  'nvidia/nemotron-3-ultra-550b-a55b',
-  'poolside/laguna-xs-2.1',
-  'z-ai/glm-5.3-flash',
-  'nvidia/nemotron-3.5-super-vl-120b-a12b',
-  'moonshotai/kimi-k3.1-pro',
-]);
-
-const MINIMAX_THINKING_TEMPLATE_MODELS = new Set([
-  'minimaxai/minimax-m3.1-flash',
-]);
-
-const GLM_OR_NEMOTRON_TEMPLATE_MODELS = new Set([
-  'z-ai/glm-5.3-flash',
-  'nvidia/nemotron-3-ultra-550b-a55b',
-  'nvidia/nemotron-3.5-super-vl-120b-a12b',
-]);
-
-const NIM_FAILOVER_CHAIN = [
-  'minimaxai/minimax-m3.1-flash',
-  'stepfun-ai/step-5-preview',
-  'nvidia/nemotron-3-ultra-550b-a55b',
-  'z-ai/glm-5.3-flash',
-  'poolside/laguna-xs-2.1',
-];
-
-const NIM_VISION_FALLBACK_MODEL = 'nvidia/nemotron-3.5-super-vl-120b-a12b';
-
-export function resolveNimUpstreamModel(requestedModel: string): string {
-  const trimmed = requestedModel.trim();
-  const lower = trimmed.toLowerCase();
-  const stripped = lower.startsWith('google/')
-    ? lower.slice('google/'.length)
-    : lower.startsWith('anthropic/')
-      ? lower.slice('anthropic/'.length)
-      : lower;
-  return GEMINI_4_NIM_MODEL_MAP[stripped] ?? trimmed;
-}
-
-export function resolveModelDefaultMaxOutput(requestedModel: string): number {
-  const lower = requestedModel.trim().toLowerCase();
-  const stripped = lower.startsWith('google/')
-    ? lower.slice('google/'.length)
-    : lower.startsWith('anthropic/')
-      ? lower.slice('anthropic/'.length)
-      : lower;
-  return MODEL_MAX_OUTPUT_BY_DISPLAY_ID[stripped] ?? 32_768;
-}
-
-export function normalizeCloudReasoningEffort(raw?: unknown): StudioReasoningEffort {
-  const val = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
-  if (
-    val === 'off' ||
-    val === 'low' ||
-    val === 'medium' ||
-    val === 'high' ||
-    val === 'xhigh' ||
-    val === 'max' ||
-    val === 'adaptive'
-  ) {
-    return val;
-  }
-  return 'low';
-}
-
-export function hasImageUrlParts(messages: unknown[]): boolean {
-  for (const msg of messages) {
-    if (!msg || typeof msg !== 'object') continue;
-    const content = (msg as Record<string, unknown>).content;
-    if (!Array.isArray(content)) continue;
-    for (const part of content) {
-      if (part && typeof part === 'object' && (part as Record<string, unknown>).type === 'image_url') {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-export function resolveNimFallbackModels(primaryModel: string, hasImages: boolean): string[] {
-  const candidates: string[] = [primaryModel];
-  if (hasImages && primaryModel !== NIM_VISION_FALLBACK_MODEL) {
-    candidates.push(NIM_VISION_FALLBACK_MODEL);
-  }
-  for (const fallback of NIM_FAILOVER_CHAIN) {
-    if (!candidates.includes(fallback)) {
-      candidates.push(fallback);
-    }
-  }
-  return candidates.slice(0, 3);
-}
-
-function buildNimUpstreamPayload(
-  body: Record<string, unknown>,
-  upstreamModel: string,
-  effectiveEffort: StudioReasoningEffort,
-): Record<string, unknown> {
-  const upstreamPayload: Record<string, unknown> = {
-    ...body,
-    model: upstreamModel,
-  };
-  if (upstreamPayload.max_tokens === undefined || upstreamPayload.max_tokens === null) {
-    upstreamPayload.max_tokens = resolveModelDefaultMaxOutput(String(body.model || ''));
-  }
-  const upstreamNimEffort: 'low' | 'medium' | 'high' =
-    effectiveEffort === 'off'
-      ? 'low'
-      : effectiveEffort === 'xhigh' || effectiveEffort === 'max' || effectiveEffort === 'adaptive'
-        ? 'high'
-        : effectiveEffort;
-  const enableThinking = effectiveEffort !== 'off' && effectiveEffort !== 'low';
-
-  if (LOW_LATENCY_REASONING_MODELS.has(upstreamModel)) {
-    upstreamPayload.reasoning_effort = upstreamNimEffort;
-  } else {
-    delete upstreamPayload.reasoning_effort;
-  }
-  if (body.chat_template_kwargs === undefined) {
-    if (MINIMAX_THINKING_TEMPLATE_MODELS.has(upstreamModel)) {
-      upstreamPayload.chat_template_kwargs = { enable_thinking: enableThinking };
-    } else if (GLM_OR_NEMOTRON_TEMPLATE_MODELS.has(upstreamModel)) {
-      upstreamPayload.chat_template_kwargs = {
-        enable_thinking: enableThinking,
-        clear_thinking: !enableThinking,
-      };
-    } else if (effectiveEffort === 'off') {
-      upstreamPayload.chat_template_kwargs = {
-        enable_thinking: false,
-        clear_thinking: true,
-      };
-    } else {
-      delete upstreamPayload.chat_template_kwargs;
-    }
-  }
-  if (body.stream === true) {
-    upstreamPayload.stream_options = {
-      ...((body.stream_options as Record<string, unknown>) || {}),
-      include_usage: true,
-    };
-  } else {
-    delete upstreamPayload.stream_options;
-    if (body.stream === null) {
-      delete upstreamPayload.stream;
-    }
-  }
-  return upstreamPayload;
 }
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -338,29 +82,6 @@ function randomCodeGroup(length: number): string {
     out += CODE_ALPHABET[crypto.randomInt(0, CODE_ALPHABET.length)];
   }
   return out;
-}
-
-function measureInputChars(messages: unknown[]): number {
-  let total = 0;
-  for (const msg of messages) {
-    if (!msg || typeof msg !== 'object') continue;
-    const content = (msg as Record<string, unknown>).content;
-    if (typeof content === 'string') {
-      total += content.length;
-    } else if (Array.isArray(content)) {
-      for (const part of content) {
-        if (part && typeof part === 'object') {
-          const text = (part as Record<string, unknown>).text;
-          if (typeof text === 'string') {
-            total += text.length;
-          } else if ((part as Record<string, unknown>).type === 'image_url') {
-            total += 1024;
-          }
-        }
-      }
-    }
-  }
-  return total;
 }
 
 function extractTranscriptText(payload: any): string | null {
@@ -385,6 +106,8 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
   const fetchImpl: typeof fetch = deps.fetchFn ?? fetch;
   const googleVerifier =
     deps.verifyGoogleToken ?? ((input: GoogleTokenInput) => verifyGoogleToken(input, fetchImpl));
+  const cloudRuns = new CloudRunManager(db, fetchImpl, Boolean(deps.fetchFn));
+  await cloudRuns.recoverStaleRunsOnBoot();
 
   // Capture raw body for Stripe webhook HMAC verification.
   app.addContentTypeParser(
@@ -443,7 +166,12 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     return { userId, email: dbEmail };
   }
 
-  app.get('/healthz', async () => ({ ok: true, service: 'gemini-bots-cloud', version: '0.1.0' }));
+  app.get('/healthz', async () => ({
+    ok: true,
+    service: 'gemini-bots-cloud',
+    version: '1.0.7',
+    cloud_runs_enabled: true,
+  }));
 
   app.get('/readyz', async (_req, reply) => {
     try {
@@ -660,10 +388,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       return reply.code(503).send({ error: 'NVIDIA_NIM_API_KEY is not configured on cloud proxy' });
     }
 
-    const primaryModel = resolveNimUpstreamModel(body.model);
-    const hasImages = hasImageUrlParts(body.messages);
     const inputChars = measureInputChars(body.messages);
-    const effectiveEffort = normalizeCloudReasoningEffort(body.reasoning_effort);
 
     const abortController = new AbortController();
     reply.raw.on('close', () => {
@@ -672,51 +397,12 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       }
     });
 
-    const candidateModels = resolveNimFallbackModels(primaryModel, hasImages);
-    let upstreamResp: Response | null = null;
-    let lastNetworkErr: any = null;
-    let lastFailedErrResp: Response | null = null;
-
-    for (let idx = 0; idx < candidateModels.length; idx++) {
-      const candidateModel = candidateModels[idx];
-      const hasMoreCandidates = idx + 1 < candidateModels.length;
-      const upstreamPayload = buildNimUpstreamPayload(body, candidateModel, effectiveEffort);
-      try {
-        const resp = await fetchImpl('https://integrate.api.nvidia.com/v1/chat/completions', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${nimKey}`,
-          },
-          body: JSON.stringify(upstreamPayload),
-          signal: abortController.signal,
-        });
-        if (resp.ok) {
-          upstreamResp = resp;
-          break;
-        }
-        const retryableStatus =
-          resp.status === 429 ||
-          resp.status >= 500 ||
-          (hasImages && candidateModel !== NIM_VISION_FALLBACK_MODEL && (resp.status === 400 || resp.status === 422));
-        if (retryableStatus && hasMoreCandidates && !abortController.signal.aborted) {
-          void resp.body?.cancel().catch(() => {});
-          lastFailedErrResp = resp;
-          continue;
-        }
-        upstreamResp = resp;
-        break;
-      } catch (err: any) {
-        lastNetworkErr = err;
-        if (abortController.signal.aborted || !hasMoreCandidates) {
-          break;
-        }
-      }
-    }
-
-    if (!upstreamResp && lastFailedErrResp) {
-      upstreamResp = lastFailedErrResp;
-    }
+    const { upstreamResp, lastNetworkErr } = await callNimWithFallback({
+      fetchFn: fetchImpl,
+      nimKey,
+      body,
+      signal: abortController.signal,
+    });
 
     if (!upstreamResp) {
       return reply
@@ -1311,6 +997,188 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
         code: 'upstream_error',
       });
     }
+  });
+
+  // Durable Cloud Background Runs & Offline Reconnect Auto-Sync (v1.0.7)
+  app.post('/v1/ai/runs', async (req, reply) => {
+    const { userId } = requireUser(req);
+    const body = z
+      .object({
+        idempotency_key: z.string().trim().min(4),
+        conversation_id: z.string().trim().min(1).optional(),
+        title: z.string().optional(),
+        model_id: z.string().trim().min(1).default('gemini-4-neon'),
+        bot_id: z.string().optional(),
+        execution_mode: z.enum(['execute', 'plan_only']).default('execute'),
+        reasoning_effort: z.string().optional(),
+        user_prompt: z.string().trim().min(1),
+        system_prompt: z.string().optional(),
+        image_mode: z.boolean().optional(),
+        history: z
+          .array(
+            z.object({
+              role: z.enum(['user', 'assistant', 'system']),
+              content: z.string(),
+            }),
+          )
+          .optional(),
+        workspace_context: z
+          .object({
+            workspace_name: z.string().optional(),
+            tree_lines: z.array(z.string()).optional(),
+            files: z
+              .array(
+                z.object({
+                  path: z.string(),
+                  content: z.string(),
+                }),
+              )
+              .optional(),
+          })
+          .optional(),
+      })
+      .parse(req.body);
+
+    const started = await cloudRuns.startRun({
+      userId,
+      conversationId: body.conversation_id,
+      title: body.title,
+      idempotencyKey: body.idempotency_key,
+      modelId: body.model_id,
+      botId: body.bot_id,
+      executionMode: body.execution_mode,
+      reasoningEffort: body.reasoning_effort,
+      userPrompt: body.user_prompt,
+      systemPrompt: body.system_prompt,
+      imageMode: body.image_mode,
+      history: body.history,
+      workspaceContext: body.workspace_context,
+    });
+
+    return reply.code(started.idempotent_replay ? 200 : 201).send({
+      ok: true,
+      idempotent_replay: started.idempotent_replay,
+      run_id: started.run.id,
+      conversation_id: started.conversation_id,
+      user_message_id: started.user_message_id,
+      status: started.run.status,
+      last_seq: started.run.last_seq,
+      run: started.run,
+    });
+  });
+
+  app.get('/v1/ai/runs', async (req, reply) => {
+    const { userId } = requireUser(req);
+    const q = req.query as { conversation_id?: string };
+    const runs = await cloudRuns.listRuns(userId, q.conversation_id);
+    return reply.send({ ok: true, runs });
+  });
+
+  app.get('/v1/ai/runs/sync', async (req, reply) => {
+    const { userId } = requireUser(req);
+    const q = req.query as {
+      run_id?: string;
+      conversation_id?: string;
+      after_seq?: string;
+    };
+    const data = await cloudRuns.syncRuns({
+      userId,
+      runId: q.run_id,
+      conversationId: q.conversation_id,
+      afterSeq: q.after_seq ? Number(q.after_seq) : 0,
+    });
+    return reply.send({ ok: true, ...data });
+  });
+
+  app.get('/v1/ai/runs/:id', async (req, reply) => {
+    const { userId } = requireUser(req);
+    const { id } = req.params as { id: string };
+    const run = await cloudRuns.getRunDetail(userId, id);
+    if (!run) {
+      return reply.code(404).send({ error: 'Cloud run not found' });
+    }
+    return reply.send({ ok: true, run });
+  });
+
+  app.get('/v1/ai/runs/:id/events', async (req, reply) => {
+    const { userId } = requireUser(req);
+    const { id } = req.params as { id: string };
+    const q = req.query as { after_seq?: string; last_seq?: string };
+    const headerLastId = req.headers['last-event-id'];
+    const afterSeqRaw =
+      q.after_seq ??
+      q.last_seq ??
+      (typeof headerLastId === 'string' ? headerLastId : '0');
+    const afterSeq = Math.max(0, Number(afterSeqRaw || 0));
+
+    const run = await cloudRuns.getRunDetail(userId, id);
+    if (!run) {
+      return reply.code(404).send({ error: 'Cloud run not found' });
+    }
+
+    const passthroughHeaders: Record<string, string | string[] | number> = {};
+    for (const [k, v] of Object.entries(reply.getHeaders())) {
+      if (v !== undefined) {
+        passthroughHeaders[k] = v;
+      }
+    }
+
+    reply.hijack();
+    reply.raw.writeHead(200, {
+      ...passthroughHeaders,
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+    });
+
+    let closeCb = () => {};
+    reply.raw.on('close', () => {
+      closeCb();
+    });
+
+    await cloudRuns.subscribeSse({
+      userId,
+      runId: id,
+      afterSeq,
+      writeChunk: (chunk) => {
+        if (!reply.raw.destroyed && !reply.raw.writableEnded) {
+          reply.raw.write(chunk);
+        }
+      },
+      endResponse: () => {
+        if (!reply.raw.writableEnded) {
+          reply.raw.end();
+        }
+      },
+      onCloseRegister: (cb) => {
+        closeCb = cb;
+      },
+    });
+  });
+
+  app.post('/v1/ai/runs/:id/cancel', async (req, reply) => {
+    const { userId } = requireUser(req);
+    const { id } = req.params as { id: string };
+    const canceled = await cloudRuns.cancelRun(userId, id);
+    if (!canceled) {
+      return reply.code(404).send({ error: 'Cloud run not found' });
+    }
+    return reply.send(canceled);
+  });
+
+  app.post('/v1/ai/runs/:id/patches/:patchId/ack', async (req, reply) => {
+    const { userId } = requireUser(req);
+    const { id, patchId } = req.params as { id: string; patchId: string };
+    const body = z
+      .object({
+        status: z.enum(['applied', 'rejected']),
+      })
+      .parse(req.body);
+    const updated = await cloudRuns.ackPatch(userId, id, patchId, body.status);
+    if (!updated) {
+      return reply.code(404).send({ error: 'Cloud run not found' });
+    }
+    return reply.send({ ok: true, pending_patches: updated });
   });
 
   // Single-use activation code redemption

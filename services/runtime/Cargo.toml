@@ -1,6 +1,6 @@
 [package]
 name = "gemini-bots-runtime"
-version = "1.0.6"
+version = "1.0.7"
 edition = "2021"
 description = "Gemini Bots local agent runtime sidecar for Windows"
 
