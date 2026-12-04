@@ -1014,6 +1014,12 @@ pub async fn test_provider_connection(db: &Database, provider_id: &str) -> Resul
 pub enum StreamDelta {
     Content(String),
     Reasoning(String),
+    ToolCallProgress {
+        index: usize,
+        id: String,
+        name: String,
+        arguments_so_far: String,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1172,6 +1178,7 @@ fn apply_studio_reasoning_params(
                 "clear_thinking": !enable_thinking
             });
         } else if effective_eff == "off" {
+            body["reasoning_effort"] = json!("low");
             body["chat_template_kwargs"] = json!({
                 "enable_thinking": false,
                 "clear_thinking": true
@@ -1647,6 +1654,12 @@ where
                                             Some("input_json_delta") => {
                                                 if let Some(pj) = d.get("partial_json").and_then(|x| x.as_str()) {
                                                     active_tool_args.push_str(pj);
+                                                    on_delta(StreamDelta::ToolCallProgress {
+                                                        index: 0,
+                                                        id: active_tool_id.clone().unwrap_or_default(),
+                                                        name: active_tool_name.clone().unwrap_or_default(),
+                                                        arguments_so_far: active_tool_args.clone(),
+                                                    });
                                                 }
                                             }
                                             _ => {}
@@ -2201,6 +2214,14 @@ where
                                         }
                                         if let Some(a) = f.get("arguments").and_then(|x| x.as_str()) {
                                             entry.2.push_str(a);
+                                            if !a.is_empty() && !entry.1.is_empty() {
+                                                on_delta(StreamDelta::ToolCallProgress {
+                                                    index: idx,
+                                                    id: entry.0.clone(),
+                                                    name: entry.1.clone(),
+                                                    arguments_so_far: entry.2.clone(),
+                                                });
+                                            }
                                         }
                                     }
                                 }

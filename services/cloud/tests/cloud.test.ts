@@ -552,7 +552,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       });
       expect(claudeOffResp.statusCode).toBe(200);
       expect(upstreamCalls[5].body.model).toBe('nvidia/nemotron-3.5-super-vl-120b-a12b');
-      expect(upstreamCalls[5].body.reasoning_effort).toBeUndefined();
+      expect(upstreamCalls[5].body.reasoning_effort).toBe('low');
       expect(upstreamCalls[5].body.max_tokens).toBe(32_768);
       expect(upstreamCalls[5].body.chat_template_kwargs).toEqual({
         enable_thinking: false,
@@ -1592,6 +1592,71 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       expect(chatRes.statusCode).toBe(200);
       expect(chatRes.json().choices[0].message.content).toBe('Failover succeeded!');
       expect(seenChatModels).toEqual(['stepfun-ai/step-5-preview', 'minimaxai/minimax-m3.1-flash']);
+
+      // Cloudflare Workers AI free FLUX.1 Schnell (JSON result.image + binary response + fallback)
+      const cfCalls: Array<{ url: string; body: any }> = [];
+      let cfMode: 'json' | 'binary' | 'fail' = 'json';
+      const cfEnv = {
+        CLOUDFLARE_ACCOUNT_ID: 'acc_cf_test_1234567890abcdef123456',
+        CLOUDFLARE_API_TOKEN: 'cf_tok_test_secret',
+        IMAGE_API_KEY: 'gk_fallback_tok',
+        IMAGE_API_BASE_URL: 'https://img-mock.local',
+      };
+      const cfFetch = (async (url: string, init?: any) => {
+        const parsedBody = init?.body ? JSON.parse(String(init.body)) : {};
+        cfCalls.push({ url: String(url), body: parsedBody });
+        if (String(url).includes('api.cloudflare.com')) {
+          if (cfMode === 'fail') {
+            return new Response(
+              JSON.stringify({ success: false, errors: [{ message: 'CF temporary busy' }] }),
+              { status: 503, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          if (cfMode === 'binary') {
+            return new Response(Buffer.from(tinyPngB64, 'base64'), {
+              status: 200,
+              headers: { 'Content-Type': 'image/png' },
+            });
+          }
+          return new Response(
+            JSON.stringify({ success: true, result: { image: tinyPngB64 } }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            created: 1,
+            model: 'gemini-web-image',
+            provider: 'gemini-web',
+            data: [{ url: null, b64_json: tinyPngB64, revised_prompt: null }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as typeof fetch;
+
+      const cfJsonRes = await generateImagesViaApi(
+        { prompt: 'Mountain cabin at dusk', n: 1 },
+        { fetchFn: cfFetch, env: cfEnv },
+      );
+      expect(cfJsonRes.provider).toBe('cloudflare-flux');
+      expect(cfJsonRes.model).toBe('@cf/black-forest-labs/flux-1-schnell');
+      expect(cfJsonRes.data[0].b64_json).toBe(tinyPngB64);
+      expect(cfCalls[0].body.steps).toBe(6);
+
+      cfMode = 'binary';
+      const cfBinRes = await generateImagesViaApi(
+        { prompt: 'Snowy pine forest', n: 1, provider: 'cloudflare' },
+        { fetchFn: cfFetch, env: cfEnv },
+      );
+      expect(cfBinRes.provider).toBe('cloudflare-flux');
+      expect(cfBinRes.data[0].b64_json).toBe(tinyPngB64);
+
+      cfMode = 'fail';
+      const cfFallbackRes = await generateImagesViaApi(
+        { prompt: 'Ceramic mug fallback test', n: 1 },
+        { fetchFn: cfFetch, env: cfEnv },
+      );
+      expect(cfFallbackRes.provider).toBe('gemini-web');
     } finally {
       await app.close();
       await db.close();

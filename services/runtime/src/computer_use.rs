@@ -417,6 +417,7 @@ type CdpWsStream = tokio_tungstenite::WebSocketStream<
 struct PooledCdpWs {
     ws: CdpWsStream,
     next_id: u64,
+    session_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -446,24 +447,67 @@ impl CdpWsHandle {
 
         for attempt in 0..2 {
             if guard.is_none() {
-                let (ws, _) = tokio::time::timeout(
+                let (base_ws, target_id_opt) = crate::browser_cdp::split_cdp_ws_target(&self.ws_url);
+                let (mut ws, _) = tokio::time::timeout(
                     std::time::Duration::from_secs(4),
-                    connect_async(&self.ws_url),
+                    connect_async(base_ws),
                 )
                 .await
                 .map_err(|_| anyhow!("CDP WebSocket connect timeout"))??;
-                *guard = Some(PooledCdpWs { ws, next_id: 1 });
+
+                let mut resolved_sid: Option<String> = None;
+                if let Some(tid) = target_id_opt {
+                    let attach_cmd = json!({
+                        "id": 9000,
+                        "method": "Target.attachToTarget",
+                        "params": { "targetId": tid, "flatten": true }
+                    });
+                    ws.send(Message::Text(attach_cmd.to_string())).await?;
+                    let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+                    while tokio::time::Instant::now() < dl {
+                        match tokio::time::timeout(std::time::Duration::from_secs(3), ws.next()).await {
+                            Ok(Some(Ok(Message::Text(txt)))) => {
+                                if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                                    if v.get("id").and_then(|x| x.as_u64()) == Some(9000) {
+                                        if let Some(err) = v.get("error") {
+                                            return Err(anyhow!("CDP Target.attachToTarget error: {err}"));
+                                        }
+                                        resolved_sid = v
+                                            .pointer("/result/sessionId")
+                                            .and_then(|s| s.as_str())
+                                            .map(String::from);
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok(Some(Ok(Message::Close(_)))) | Ok(None) => break,
+                            Ok(Some(Err(e))) => return Err(anyhow!("CDP attach socket error: {e}")),
+                            _ => {}
+                        }
+                    }
+                    if resolved_sid.is_none() {
+                        return Err(anyhow!("CDP Target.attachToTarget did not return sessionId"));
+                    }
+                }
+                *guard = Some(PooledCdpWs {
+                    ws,
+                    next_id: 1,
+                    session_id: resolved_sid,
+                });
             }
 
             let pooled = guard.as_mut().unwrap();
             let id = pooled.next_id;
             pooled.next_id = pooled.next_id.wrapping_add(1).max(1);
 
-            let cmd = json!({
+            let mut cmd = json!({
                 "id": id,
                 "method": method,
                 "params": params
             });
+            if let Some(ref sid) = pooled.session_id {
+                cmd["sessionId"] = json!(sid);
+            }
             if let Err(e) = pooled.ws.send(Message::Text(cmd.to_string())).await {
                 *guard = None;
                 last_err = Some(anyhow!("CDP send error: {e}"));
@@ -624,6 +668,46 @@ impl BotDesktopManager {
             .lock()
             .map(|c| c.stats())
             .unwrap_or_default()
+    }
+
+    pub async fn active_cdp_ws_url(&self) -> Option<String> {
+        self.cdp_session.lock().await.as_ref().map(|s| s.ws_url.clone())
+    }
+
+    pub async fn ensure_native_chrome_devtools_attached(&self) -> bool {
+        if let Some(sess) = self.cdp_session.lock().await.clone() {
+            if fetch_cdp_page_ws(sess.port).await.is_ok() {
+                return true;
+            }
+            if let Some((dt_port, ws_path)) = crate::browser_cdp::read_devtools_active_port(&sess.profile_dir) {
+                if crate::browser_cdp::probe_cdp_endpoint(dt_port, Some(&ws_path)).await {
+                    return true;
+                }
+            }
+        }
+        if let Some((fam, ud, port, ws_path)) =
+            crate::browser_cdp::discover_active_native_devtools().await
+        {
+            if let Ok((ws_url, _, _)) =
+                crate::browser_cdp::fetch_cdp_target_ws_with_fallback(port, Some(&ws_path)).await
+            {
+                let exe = crate::browser_cdp::find_executable_for_family(&fam)
+                    .unwrap_or_default();
+                let mut existing = self.cdp_session.lock().await;
+                *existing = Some(CdpSessionState {
+                    port,
+                    pid: 0,
+                    ws_url: ws_url.clone(),
+                    ws_pool: CdpWsHandle::new(ws_url),
+                    browser_exe: exe,
+                    profile_dir: ud,
+                    is_ephemeral: false,
+                    window_hwnd: None,
+                });
+                return true;
+            }
+        }
+        false
     }
 
     pub fn clear_uia_cache(&self) {
@@ -824,18 +908,22 @@ impl BotDesktopManager {
             return self.execute_native_visible_browser(&action, args).await;
         }
 
-        // If user passes CSS selector while attached to our CDP browser window, resolve coordinates via CDP!
+        // If user passes CSS selector (or active window is Chrome with native Remote Debugging / CDP), resolve via CDP first!
         #[cfg(windows)]
         if matches!(
             action.as_str(),
-            "click" | "double_click" | "right_click" | "type_text" | "move_cursor"
+            "click" | "double_click" | "right_click" | "type_text" | "set_text" | "move_cursor"
         ) {
-            if let Some(sel) = args
+            let sel_opt = args
                 .get("selector")
                 .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty())
-            {
-                let has_cdp = self.cdp_session.lock().await.is_some();
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(sel) = sel_opt {
+                let mut has_cdp = self.cdp_session.lock().await.is_some();
+                if !has_cdp {
+                    has_cdp = self.ensure_native_chrome_devtools_attached().await;
+                }
                 if has_cdp {
                     if let Ok(Some(st)) = self.try_cdp_selector_action(&action, sel, args).await {
                         return Ok(st);
@@ -1231,7 +1319,14 @@ impl BotDesktopManager {
             let mut active_sess: Option<CdpSessionState> = None;
 
             if let Some(sess) = existing.as_ref() {
-                if let Ok(ws_url) = fetch_cdp_page_ws(sess.port).await {
+                let reuse_ws_path = crate::browser_cdp::read_devtools_active_port(&sess.profile_dir)
+                    .map(|(_, p)| p);
+                if let Ok((ws_url, _, _)) = crate::browser_cdp::fetch_cdp_target_ws_with_fallback(
+                    sess.port,
+                    reuse_ws_path.as_deref(),
+                )
+                .await
+                {
                     let replaced_ws = ws_url != sess.ws_url;
                     let pool = if replaced_ws {
                         sess.ws_pool.close().await;
@@ -1248,10 +1343,15 @@ impl BotDesktopManager {
                 }
             }
 
-            // Safely reuse existing DevToolsActivePort when persistent profile already owns a running browser
+            // Safely reuse existing DevToolsActivePort (including Chrome 144+ chrome://inspect/#remote-debugging)
             if active_sess.is_none() && !is_ephemeral {
-                if let Some((dt_port, _)) = crate::browser_cdp::read_devtools_active_port(&profile_dir) {
-                    if let Ok(ws_url) = fetch_cdp_page_ws(dt_port).await {
+                if let Some((dt_port, ws_path)) =
+                    crate::browser_cdp::read_devtools_active_port(&profile_dir)
+                {
+                    if let Ok((ws_url, _, _)) =
+                        crate::browser_cdp::fetch_cdp_target_ws_with_fallback(dt_port, Some(&ws_path))
+                            .await
+                    {
                         let pool = CdpWsHandle::new(ws_url.clone());
                         if cdp_navigate_url(&pool, &target_url).await.is_ok() {
                             active_sess = Some(CdpSessionState {
@@ -1264,6 +1364,34 @@ impl BotDesktopManager {
                                 is_ephemeral: false,
                                 window_hwnd: None,
                             });
+                        }
+                    }
+                } else if args.get("profile_id").is_none() && args.get("profile_dir").is_none() {
+                    if let Some((fam, nat_ud, dt_port, ws_path)) =
+                        crate::browser_cdp::discover_active_native_devtools().await
+                    {
+                        if let Ok((ws_url, _, _)) =
+                            crate::browser_cdp::fetch_cdp_target_ws_with_fallback(
+                                dt_port,
+                                Some(&ws_path),
+                            )
+                            .await
+                        {
+                            let pool = CdpWsHandle::new(ws_url.clone());
+                            if cdp_navigate_url(&pool, &target_url).await.is_ok() {
+                                let nat_exe = crate::browser_cdp::find_executable_for_family(&fam)
+                                    .unwrap_or_else(|| browser_exe.to_string_lossy().to_string());
+                                active_sess = Some(CdpSessionState {
+                                    port: dt_port,
+                                    pid: 0,
+                                    ws_url,
+                                    ws_pool: pool,
+                                    browser_exe: nat_exe,
+                                    profile_dir: nat_ud,
+                                    is_ephemeral: false,
+                                    window_hwnd: None,
+                                });
+                            }
                         }
                     }
                 }
@@ -1298,8 +1426,15 @@ impl BotDesktopManager {
                         found_ws = Some((cdp_port, ws));
                         break;
                     }
-                    if let Some((dt_port, _)) = crate::browser_cdp::read_devtools_active_port(&profile_dir) {
-                        if let Ok(ws) = fetch_cdp_page_ws(dt_port).await {
+                    if let Some((dt_port, ws_path)) =
+                        crate::browser_cdp::read_devtools_active_port(&profile_dir)
+                    {
+                        if let Ok((ws, _, _)) = crate::browser_cdp::fetch_cdp_target_ws_with_fallback(
+                            dt_port,
+                            Some(&ws_path),
+                        )
+                        .await
+                        {
                             found_ws = Some((dt_port, ws));
                             break;
                         }
@@ -1504,8 +1639,24 @@ impl BotDesktopManager {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            if action == "type_text" && !text_owned.is_empty() {
-                cdp_dispatch_key_text(&sess.ws_pool, &text_owned).await?;
+            let replace_mode = action == "set_text"
+                || args.get("replace").and_then(|v| v.as_bool()).unwrap_or(false);
+            if matches!(action, "type_text" | "set_text") {
+                if replace_mode {
+                    let sel_esc = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".into());
+                    let _ = sess.ws_pool.send_command(
+                        "Runtime.evaluate",
+                        json!({
+                            "expression": format!(
+                                "(() => {{ const el = document.querySelector({sel_esc}); if (el && 'value' in el) {{ el.focus(); el.value = ''; el.dispatchEvent(new Event('input', {{ bubbles: true }})); }} else if (el && el.isContentEditable) {{ el.focus(); el.textContent = ''; }} }})()"
+                            ),
+                            "returnByValue": true
+                        }),
+                    ).await;
+                }
+                if !text_owned.is_empty() {
+                    cdp_dispatch_key_text(&sess.ws_pool, &text_owned).await?;
+                }
             }
             if action != "move_cursor" {
                 let _ = cdp_wait_animation_frame(&sess.ws_pool).await;
@@ -3427,6 +3578,16 @@ mod win32_desktop {
     }
 
     pub fn resolve_allowed_app_command(app_name: &str, url_or_arg: Option<&str>) -> Result<(String, bool)> {
+        resolve_allowed_app_command_with_profile(app_name, url_or_arg, None, None, None)
+    }
+
+    pub fn resolve_allowed_app_command_with_profile(
+        app_name: &str,
+        url_or_arg: Option<&str>,
+        profile_dir: Option<&str>,
+        profile_directory: Option<&str>,
+        executable_path: Option<&str>,
+    ) -> Result<(String, bool)> {
         let lower = app_name.trim().to_ascii_lowercase();
         let arg_clean = url_or_arg.unwrap_or("").trim();
         if app_name.contains('&') || app_name.contains('|') || app_name.contains(';') {
@@ -3452,12 +3613,75 @@ mod win32_desktop {
                 };
                 return Ok((cmd, false));
             }
-            "edge" | "msedge" | "chrome" | "browser" => {
-                let exe = find_installed_browser_path()
-                    .map(|p| p.to_string_lossy().to_string())
+            "edge" | "msedge" | "msedge.exe" | "chrome" | "google chrome" | "chrome.exe" | "brave" | "browser" => {
+                let family = if lower.contains("edge") {
+                    "edge"
+                } else if lower.contains("brave") {
+                    "brave"
+                } else {
+                    "chrome"
+                };
+                let exe = executable_path
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && Path::new(s).exists())
+                    .map(str::to_string)
+                    .or_else(|| crate::browser_cdp::find_executable_for_family(family))
+                    .or_else(|| {
+                        find_installed_browser_path().map(|p| p.to_string_lossy().to_string())
+                    })
                     .unwrap_or_else(|| r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe".to_string());
-                let target = if arg_clean.starts_with("http") { arg_clean } else { "about:blank" };
-                return Ok((format!("\"{exe}\" --new-window --no-first-run \"{target}\""), false));
+
+                let mut extra_flags = String::new();
+                // Only pass --user-data-dir for isolated Studio clones/custom dirs, NEVER for default User Data
+                // (so branded Chrome uses the signed-in user session rather than a blank "no profile" popup).
+                if let Some(pd) = profile_dir.map(str::trim).filter(|s| !s.is_empty()) {
+                    if !crate::browser_cdp::is_default_chromium_user_data_dir(Path::new(pd)) {
+                        extra_flags.push_str(&format!(" --user-data-dir=\"{}\"", pd.replace('"', "")));
+                    }
+                }
+                let eff_prof_dir = profile_directory
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        if family == "chrome" {
+                            std::env::var("LOCALAPPDATA").ok().and_then(|l| {
+                                let def_prefs = PathBuf::from(l)
+                                    .join("Google")
+                                    .join("Chrome")
+                                    .join("User Data")
+                                    .join("Default")
+                                    .join("Preferences");
+                                if def_prefs.is_file() {
+                                    Some("Default".to_string())
+                                } else {
+                                    None
+                                }
+                            })
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(pd_name) = eff_prof_dir {
+                    extra_flags.push_str(&format!(" --profile-directory=\"{}\"", pd_name.replace('"', "")));
+                }
+
+                let target_flag = if arg_clean.is_empty() {
+                    String::new()
+                } else if arg_clean.starts_with("http://")
+                    || arg_clean.starts_with("https://")
+                    || arg_clean.starts_with("chrome://")
+                    || arg_clean.starts_with("edge://")
+                    || arg_clean == "about:blank"
+                {
+                    format!(" \"{}\"", arg_clean.replace('"', ""))
+                } else {
+                    String::new()
+                };
+                return Ok((
+                    format!("\"{exe}\" --new-window --no-first-run{extra_flags}{target_flag}"),
+                    false,
+                ));
             }
             _ => {}
         }
@@ -5613,13 +5837,22 @@ mod win32_desktop {
             }
             let app = args.get("app").and_then(|v| v.as_str()).unwrap_or("notepad");
             let arg = args.get("arg").and_then(|v| v.as_str());
+            let prof_dir_arg = args.get("profile_dir").and_then(|v| v.as_str());
+            let prof_subdir_arg = args.get("profile_directory").and_then(|v| v.as_str());
+            let prof_exe_arg = args.get("executable_path").and_then(|v| v.as_str());
             let before_wins = collect_visible_windows(isolated_hdesk);
             let before_hwnds: std::collections::HashSet<isize> =
                 before_wins.iter().map(|w| w.hwnd as isize).collect();
             let before_pids: std::collections::HashSet<u32> =
                 before_wins.iter().map(|w| w.pid).collect();
 
-            let (resolved_target, use_shell_exec) = resolve_allowed_app_command(app, arg)?;
+            let (resolved_target, use_shell_exec) = resolve_allowed_app_command_with_profile(
+                app,
+                arg,
+                prof_dir_arg,
+                prof_subdir_arg,
+                prof_exe_arg,
+            )?;
             let mut spawned_pid = 0u32;
 
             if use_shell_exec && !isolated {
@@ -7724,5 +7957,41 @@ mod tests {
             let ihdr_h = u32::from_be_bytes([png_bytes[20], png_bytes[21], png_bytes[22], png_bytes[23]]);
             assert_eq!((ihdr_w, ihdr_h), (120, 80));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_chrome_launch_preserves_profile_and_avoids_no_profile_trap() {
+        let (default_cmd, is_shell) = win32_desktop::resolve_allowed_app_command_with_profile(
+            "chrome",
+            Some("https://example.com"),
+            Some(r"C:\Users\demo\AppData\Local\Google\Chrome\User Data"),
+            Some("Profile 1"),
+            None,
+        )
+        .unwrap();
+        assert!(!is_shell);
+        assert!(default_cmd.contains("--profile-directory=\"Profile 1\""));
+        assert!(!default_cmd.contains("--user-data-dir="));
+        assert!(default_cmd.contains("\"https://example.com\""));
+
+        let (studio_copy_cmd, _) = win32_desktop::resolve_allowed_app_command_with_profile(
+            "chrome",
+            Some("https://example.com"),
+            Some(r"C:\Users\demo\AppData\Local\GeminiBots\browser-profiles\prof_clone_1"),
+            Some("Default"),
+            None,
+        )
+        .unwrap();
+        assert!(studio_copy_cmd.contains("--user-data-dir="));
+        assert!(studio_copy_cmd.contains("--profile-directory=\"Default\""));
+
+        let (plain_chrome_cmd, _) = win32_desktop::resolve_allowed_app_command(
+            "chrome",
+            Some("https://example.com"),
+        )
+        .unwrap();
+        assert!(!plain_chrome_cmd.contains("--user-data-dir="));
+        assert!(plain_chrome_cmd.contains("\"https://example.com\""));
     }
 }

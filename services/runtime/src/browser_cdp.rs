@@ -663,8 +663,8 @@ pub fn format_chrome_136_cdp_refusal_message(profile_name: &str) -> String {
 }
 
 async fn classify_lock_status_async(user_data_dir: &Path) -> String {
-    if let Some((port, _)) = read_devtools_active_port(user_data_dir) {
-        if check_cdp_port_alive(port).await {
+    if let Some((port, ws_path)) = read_devtools_active_port(user_data_dir) {
+        if probe_cdp_endpoint(port, Some(&ws_path)).await {
             return "cdp_attachable".into();
         }
     }
@@ -673,6 +673,87 @@ async fn classify_lock_status_async(user_data_dir: &Path) -> String {
     } else {
         "available".into()
     }
+}
+
+pub async fn discover_active_native_devtools() -> Option<(String, PathBuf, u16, String)> {
+    for root in default_discovery_roots() {
+        if !root.user_data_dir.is_dir() {
+            continue;
+        }
+        if let Some((port, ws_path)) = read_devtools_active_port(&root.user_data_dir) {
+            if probe_cdp_endpoint(port, Some(&ws_path)).await {
+                return Some((root.family, root.user_data_dir, port, ws_path));
+            }
+        }
+    }
+    None
+}
+
+fn has_initialized_profile_prefs(p: &BrowserProfileRecord) -> bool {
+    let base = Path::new(&p.user_data_dir);
+    if !base.is_dir() {
+        return false;
+    }
+    if let Some(ref sub) = p.profile_directory {
+        if base.join(sub).join("Preferences").is_file() {
+            return true;
+        }
+    }
+    base.join("Default").join("Preferences").is_file() || base.join("Preferences").is_file()
+}
+
+pub fn resolve_preferred_default_profile(db: &Database) -> Option<BrowserProfileRecord> {
+    let profiles = list_browser_profiles(db).unwrap_or_default();
+    if profiles.is_empty() {
+        return None;
+    }
+    // 1. Live DevToolsActivePort (Chrome 144 native Remote Debugging or running CDP browser)
+    if let Some(live) = profiles.iter().find(|p| {
+        p.is_detected && read_devtools_active_port(Path::new(&p.user_data_dir)).is_some()
+    }) {
+        return Some(live.clone());
+    }
+    if let Some(live) = profiles
+        .iter()
+        .find(|p| read_devtools_active_port(Path::new(&p.user_data_dir)).is_some())
+    {
+        return Some(live.clone());
+    }
+    // 2. Cloned Studio copies or user custom profiles
+    if let Some(custom_clone) = profiles
+        .iter()
+        .find(|p| !p.is_detected && p.id != "prof_work" && p.id != "prof_personal")
+    {
+        return Some(custom_clone.clone());
+    }
+    // 3. Initialized Studio prof_work / prof_personal if it already contains cookies/Preferences
+    if let Some(inited_work) = profiles
+        .iter()
+        .find(|p| (p.id == "prof_work" || p.id == "prof_personal") && has_initialized_profile_prefs(p))
+    {
+        return Some(inited_work.clone());
+    }
+    // 4. Detected real Chrome/Edge profile (prefer Default Chrome profile with Preferences)
+    if let Some(det_chrome_def) = profiles.iter().find(|p| {
+        p.is_detected
+            && p.browser_family.as_deref() == Some("chrome")
+            && p.profile_directory.as_deref() == Some("Default")
+            && has_initialized_profile_prefs(p)
+    }) {
+        return Some(det_chrome_def.clone());
+    }
+    if let Some(det_any) = profiles
+        .iter()
+        .find(|p| p.is_detected && has_initialized_profile_prefs(p))
+    {
+        return Some(det_any.clone());
+    }
+    // 5. Fallback to prof_work
+    profiles
+        .iter()
+        .find(|p| p.id == "prof_work")
+        .or_else(|| profiles.first())
+        .cloned()
 }
 
 pub async fn discover_local_browser_profiles(db: &Database) -> Result<Vec<BrowserProfileRecord>> {
@@ -1414,6 +1495,66 @@ pub async fn check_cdp_port_alive(port: u16) -> bool {
     false
 }
 
+pub async fn probe_cdp_endpoint(port: u16, ws_path: Option<&str>) -> bool {
+    if check_cdp_port_alive(port).await {
+        return true;
+    }
+    let raw_path = ws_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/devtools/browser");
+    let clean_path = if raw_path.starts_with('/') {
+        raw_path.to_string()
+    } else {
+        format!("/{raw_path}")
+    };
+    let ws_url = format!("ws://127.0.0.1:{port}{clean_path}");
+    let Ok(Ok((mut ws, _))) = tokio::time::timeout(
+        std::time::Duration::from_millis(900),
+        connect_async(&ws_url),
+    )
+    .await
+    else {
+        return false;
+    };
+    let ping_cmd = json!({
+        "id": 1,
+        "method": "Browser.getVersion",
+        "params": {}
+    });
+    if ws.send(Message::Text(ping_cmd.to_string())).await.is_err() {
+        let _ = ws.close(None).await;
+        return false;
+    }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(900);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(std::time::Duration::from_millis(650), ws.next()).await {
+            Ok(Some(Ok(Message::Text(txt)))) => {
+                if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                    if v.get("id").and_then(|x| x.as_u64()) == Some(1) {
+                        let _ = ws.close(None).await;
+                        return v.get("result").is_some();
+                    }
+                }
+            }
+            Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => break,
+            _ => {}
+        }
+    }
+    let _ = ws.close(None).await;
+    false
+}
+
+pub fn split_cdp_ws_target(ws_url: &str) -> (&str, Option<&str>) {
+    if let Some((base, tid)) = ws_url.split_once("#cdp_target=") {
+        let trimmed = tid.trim();
+        if !trimmed.is_empty() {
+            return (base, Some(trimmed));
+        }
+    }
+    (ws_url, None)
+}
+
 #[cfg(windows)]
 fn is_pid_alive_win(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
@@ -1502,7 +1643,8 @@ pub async fn resolve_browser_run_profile_target(
             .find(|p| paths_match(Path::new(&p.user_data_dir), dir_p))
             .cloned()
     } else {
-        profiles.iter().find(|p| p.id == "prof_work").cloned()
+        resolve_preferred_default_profile(db)
+            .or_else(|| profiles.iter().find(|p| p.id == "prof_work").cloned())
     };
 
     let target_pid = matched_profile
@@ -1541,8 +1683,8 @@ pub async fn resolve_browser_run_profile_target(
                     strategy: "cdp_attach".into(),
                 };
             }
-            if let Some((dt_port, _)) = read_devtools_active_port(&sess.profile_dir) {
-                if check_cdp_port_alive(dt_port).await {
+            if let Some((dt_port, ws_path)) = read_devtools_active_port(&sess.profile_dir) {
+                if probe_cdp_endpoint(dt_port, Some(&ws_path)).await {
                     return BrowserRunProfileResolution {
                         profile_id: target_pid,
                         profile_dir: None,
@@ -1570,8 +1712,8 @@ pub async fn resolve_browser_run_profile_target(
 
     if let Some(ref td) = target_dir {
         let td_path = Path::new(td);
-        if let Some((dt_port, _)) = read_devtools_active_port(td_path) {
-            if check_cdp_port_alive(dt_port).await {
+        if let Some((dt_port, ws_path)) = read_devtools_active_port(td_path) {
+            if probe_cdp_endpoint(dt_port, Some(&ws_path)).await {
                 return BrowserRunProfileResolution {
                     profile_id: target_pid,
                     profile_dir: None,
@@ -1607,6 +1749,118 @@ pub async fn resolve_browser_run_profile_target(
     }
 }
 
+pub async fn fetch_cdp_target_ws_with_fallback(
+    port: u16,
+    browser_ws_path: Option<&str>,
+) -> Result<(String, String, String)> {
+    if let Ok(http_ok) = fetch_cdp_page_ws(port).await {
+        return Ok(http_ok);
+    }
+    let raw_path = browser_ws_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/devtools/browser");
+    let clean_path = if raw_path.starts_with('/') {
+        raw_path.to_string()
+    } else {
+        format!("/{raw_path}")
+    };
+    let browser_ws = format!("ws://127.0.0.1:{port}{clean_path}");
+    let (mut ws, _) = tokio::time::timeout(
+        std::time::Duration::from_millis(1800),
+        connect_async(&browser_ws),
+    )
+    .await
+    .map_err(|_| anyhow!("CDP browser WebSocket connect timeout"))??;
+
+    ws.send(Message::Text(
+        json!({ "id": 1, "method": "Target.getTargets", "params": {} }).to_string(),
+    ))
+    .await?;
+
+    let mut target_infos: Vec<Value> = Vec::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1800);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(std::time::Duration::from_millis(900), ws.next()).await {
+            Ok(Some(Ok(Message::Text(txt)))) => {
+                if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                    if v.get("id").and_then(|x| x.as_u64()) == Some(1) {
+                        if let Some(arr) = v.pointer("/result/targetInfos").and_then(|x| x.as_array()) {
+                            target_infos = arr.clone();
+                        }
+                        break;
+                    }
+                }
+            }
+            Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => break,
+            _ => {}
+        }
+    }
+
+    let picked = target_infos
+        .iter()
+        .find(|t| {
+            t.get("type").and_then(|v| v.as_str()) == Some("page")
+                && t.get("url")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|u| u.starts_with("http://") || u.starts_with("https://"))
+        })
+        .or_else(|| {
+            target_infos.iter().find(|t| {
+                t.get("type").and_then(|v| v.as_str()) == Some("page")
+                    && !t
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .starts_with("devtools://")
+            })
+        })
+        .or_else(|| {
+            target_infos
+                .iter()
+                .find(|t| t.get("type").and_then(|v| v.as_str()) == Some("page"))
+        });
+
+    if let Some(item) = picked {
+        if let Some(tid) = item.get("targetId").and_then(|v| v.as_str()) {
+            let url = item.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let _ = ws.close(None).await;
+            return Ok((format!("{browser_ws}#cdp_target={tid}"), url, title));
+        }
+    }
+
+    ws.send(Message::Text(
+        json!({ "id": 2, "method": "Target.createTarget", "params": { "url": "about:blank" } })
+            .to_string(),
+    ))
+    .await?;
+    let create_deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1800);
+    while tokio::time::Instant::now() < create_deadline {
+        match tokio::time::timeout(std::time::Duration::from_millis(900), ws.next()).await {
+            Ok(Some(Ok(Message::Text(txt)))) => {
+                if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                    if v.get("id").and_then(|x| x.as_u64()) == Some(2) {
+                        if let Some(tid) = v.pointer("/result/targetId").and_then(|x| x.as_str()) {
+                            let _ = ws.close(None).await;
+                            return Ok((
+                                format!("{browser_ws}#cdp_target={tid}"),
+                                "about:blank".to_string(),
+                                String::new(),
+                            ));
+                        }
+                        break;
+                    }
+                }
+            }
+            Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => break,
+            _ => {}
+        }
+    }
+    let _ = ws.close(None).await;
+    Err(anyhow!("No CDP page target available on port {port}"))
+}
+
 async fn fetch_cdp_page_ws(port: u16) -> Result<(String, String, String)> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_millis(900))
@@ -1629,18 +1883,59 @@ async fn fetch_cdp_page_ws(port: u16) -> Result<(String, String, String)> {
 }
 
 pub async fn cdp_call(ws_url: &str, method: &str, params: Value) -> Result<Value> {
+    let (base_ws, target_id_opt) = split_cdp_ws_target(ws_url);
     let (mut ws, _) = tokio::time::timeout(
         std::time::Duration::from_secs(4),
-        connect_async(ws_url),
+        connect_async(base_ws),
     )
     .await
     .map_err(|_| anyhow!("CDP WebSocket connect timeout"))??;
 
-    let cmd = json!({
+    let session_id: Option<String> = if let Some(tid) = target_id_opt {
+        let attach_cmd = json!({
+            "id": 1000,
+            "method": "Target.attachToTarget",
+            "params": { "targetId": tid, "flatten": true }
+        });
+        ws.send(Message::Text(attach_cmd.to_string())).await?;
+        let mut resolved_sid: Option<String> = None;
+        let attach_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+        while tokio::time::Instant::now() < attach_deadline {
+            match tokio::time::timeout(std::time::Duration::from_secs(3), ws.next()).await {
+                Ok(Some(Ok(Message::Text(txt)))) => {
+                    if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                        if v.get("id").and_then(|x| x.as_u64()) == Some(1000) {
+                            if let Some(err) = v.get("error") {
+                                let _ = ws.close(None).await;
+                                return Err(anyhow!("CDP attach error: {err}"));
+                            }
+                            resolved_sid = v
+                                .pointer("/result/sessionId")
+                                .and_then(|s| s.as_str())
+                                .map(String::from);
+                            break;
+                        }
+                    }
+                }
+                Ok(Some(Ok(Message::Close(_)))) | Ok(None) => break,
+                Ok(Some(Err(e))) => return Err(anyhow!("CDP socket error: {e}")),
+                _ => {}
+            }
+        }
+        let sid = resolved_sid.ok_or_else(|| anyhow!("CDP Target.attachToTarget did not return sessionId"))?;
+        Some(sid)
+    } else {
+        None
+    };
+
+    let mut cmd = json!({
         "id": 1,
         "method": method,
         "params": params
     });
+    if let Some(ref sid) = session_id {
+        cmd["sessionId"] = json!(sid);
+    }
     ws.send(Message::Text(cmd.to_string())).await?;
 
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
@@ -1665,6 +1960,130 @@ pub async fn cdp_call(ws_url: &str, method: &str, params: Value) -> Result<Value
     }
     let _ = ws.close(None).await;
     Err(anyhow!("Timed out waiting for CDP response ({method})"))
+}
+
+pub async fn inspect_dom_via_cdp(
+    ws_url: &str,
+    selector: Option<&str>,
+    include_html: bool,
+    include_styles: bool,
+) -> Result<Value> {
+    let sel_json = serde_json::to_string(&selector.unwrap_or("")).unwrap_or_else(|_| "\"\"".into());
+    let expr = format!(
+        r#"(() => {{
+  const selector = {sel_json};
+  const includeHtml = {include_html};
+  const includeStyles = {include_styles};
+  const styleKeys = ['display','position','width','height','margin','padding','color','backgroundColor','fontSize','fontWeight','fontFamily','borderRadius','gap'];
+  const pickStyles = (el) => {{
+    if (!includeStyles) return undefined;
+    const cs = getComputedStyle(el);
+    const out = {{}};
+    for (const k of styleKeys) {{ out[k] = cs[k]; }}
+    return out;
+  }};
+  const rootEls = selector ? Array.from(document.querySelectorAll(selector)).slice(0, 12) : [];
+  const defaultEls = selector ? rootEls : Array.from(document.querySelectorAll('a,button,input,textarea,select,[role=button],h1,h2,h3')).slice(0, 40);
+  const elements = defaultEls.map((el, i) => {{
+    const r = el.getBoundingClientRect();
+    return {{
+      index: i,
+      tag: el.tagName.toLowerCase(),
+      id: el.id || undefined,
+      className: typeof el.className === 'string' && el.className ? el.className : undefined,
+      text: (el.innerText || el.textContent || el.value || '').trim().slice(0, 140) || undefined,
+      rect: {{ x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) }},
+      styles: selector ? pickStyles(el) : undefined
+    }};
+  }});
+  let html = undefined;
+  if (includeHtml) {{
+    const targetNode = rootEls[0] || document.body || document.documentElement;
+    if (targetNode) {{
+      html = String(targetNode.outerHTML || '').slice(0, 24000);
+    }}
+  }}
+  return {{
+    source: 'chrome_remote_debugging',
+    url: location.href,
+    title: document.title,
+    viewport: {{
+      width: window.innerWidth,
+      height: window.innerHeight,
+      scrollX: Math.round(window.scrollX),
+      scrollY: Math.round(window.scrollY)
+    }},
+    html,
+    elements
+  }};
+}})()"#
+    );
+    let res = cdp_call(
+        ws_url,
+        "Runtime.evaluate",
+        json!({ "expression": expr, "returnByValue": true }),
+    )
+    .await?;
+    res.pointer("/result/value")
+        .cloned()
+        .ok_or_else(|| anyhow!("Chrome Remote Debugging Runtime.evaluate returned empty inspection"))
+}
+
+pub async fn get_native_devtools_status() -> Value {
+    if let Some((family, _ud, port, ws_path)) = discover_active_native_devtools().await {
+        let mut active_url: Option<String> = None;
+        let mut active_title: Option<String> = None;
+        if let Ok((_, u, t)) = fetch_cdp_target_ws_with_fallback(port, Some(&ws_path)).await {
+            if !u.is_empty() {
+                active_url = Some(u);
+            }
+            if !t.is_empty() {
+                active_title = Some(t);
+            }
+        }
+        return json!({
+            "connected": true,
+            "browser_family": family,
+            "port": port,
+            "ws_path": ws_path,
+            "active_url": active_url,
+            "active_title": active_title,
+        });
+    }
+    json!({
+        "connected": false,
+        "browser_family": null,
+        "port": null,
+        "active_url": null,
+        "active_title": null,
+    })
+}
+
+pub async fn inspect_active_browser_via_cdp(
+    mgr: &BrowserCdpManager,
+    desktop_ws_opt: Option<&str>,
+    selector: Option<&str>,
+    include_html: bool,
+    include_styles: bool,
+) -> Result<Value> {
+    if let Some(sess) = mgr.session.lock().await.clone() {
+        if let Ok(v) = inspect_dom_via_cdp(&sess.ws_url, selector, include_html, include_styles).await {
+            return Ok(v);
+        }
+    }
+    if let Some(dws) = desktop_ws_opt {
+        if let Ok(v) = inspect_dom_via_cdp(dws, selector, include_html, include_styles).await {
+            return Ok(v);
+        }
+    }
+    if let Some((_fam, _ud, port, ws_path)) = discover_active_native_devtools().await {
+        if let Ok((ws_url, _, _)) = fetch_cdp_target_ws_with_fallback(port, Some(&ws_path)).await {
+            return inspect_dom_via_cdp(&ws_url, selector, include_html, include_styles).await;
+        }
+    }
+    Err(anyhow!(
+        "No connected Chrome extension OR active Chrome Remote Debugging session found. Either load the unpacked extension in chrome://extensions OR enable Remote Debugging at chrome://inspect/#remote-debugging."
+    ))
 }
 
 pub async fn cdp_dispatch_mouse_click(
@@ -2013,23 +2432,58 @@ fn spawn_cdp_event_listener(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut ready_opt = ready_tx;
-        let Ok((mut ws, _)) = connect_async(&ws_url).await else {
+        let (base_ws_owned, tid_owned) = {
+            let (b, t) = split_cdp_ws_target(&ws_url);
+            (b.to_string(), t.map(String::from))
+        };
+        let Ok((mut ws, _)) = connect_async(&base_ws_owned).await else {
             if let Some(tx) = ready_opt.take() {
                 let _ = tx.send(());
             }
             return;
         };
+        let mut session_id: Option<String> = None;
+        if let Some(tid) = tid_owned {
+            let _ = ws
+                .send(Message::Text(
+                    json!({
+                        "id": 1000,
+                        "method": "Target.attachToTarget",
+                        "params": { "targetId": tid, "flatten": true }
+                    })
+                    .to_string(),
+                ))
+                .await;
+            let dl = tokio::time::Instant::now() + std::time::Duration::from_millis(1200);
+            while tokio::time::Instant::now() < dl {
+                if let Ok(Some(Ok(Message::Text(txt)))) =
+                    tokio::time::timeout(std::time::Duration::from_millis(800), ws.next()).await
+                {
+                    if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                        if v.get("id").and_then(|x| x.as_u64()) == Some(1000) {
+                            session_id = v
+                                .pointer("/result/sessionId")
+                                .and_then(|s| s.as_str())
+                                .map(String::from);
+                            break;
+                        }
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
         for (id, method) in [
             (101, "Runtime.enable"),
             (102, "Network.enable"),
             (103, "Log.enable"),
             (104, "Page.enable"),
         ] {
-            let _ = ws
-                .send(Message::Text(
-                    json!({ "id": id, "method": method, "params": {} }).to_string(),
-                ))
-                .await;
+            let mut cmd = json!({ "id": id, "method": method, "params": {} });
+            if let Some(ref sid) = session_id {
+                cmd["sessionId"] = json!(sid);
+            }
+            let _ = ws.send(Message::Text(cmd.to_string())).await;
         }
         let mut acked_domains = 0u8;
         let mut req_meta: std::collections::HashMap<String, (String, String)> =
@@ -2084,9 +2538,16 @@ pub async fn open_browser_session(
     side_by_side: bool,
     confirmed: bool,
 ) -> Result<Value> {
-    let pid_key = profile_id
+    let explicit_pid = profile_id
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty());
+    let preferred_pid = if explicit_pid.is_none() {
+        resolve_preferred_default_profile(db).map(|p| p.id)
+    } else {
+        None
+    };
+    let pid_key = explicit_pid
+        .or(preferred_pid.as_deref())
         .unwrap_or("prof_work");
 
     let target_url = if let Some(u) = url.map(str::trim).filter(|s| !s.is_empty()) {
@@ -2127,7 +2588,10 @@ pub async fn open_browser_session(
 
     let mut active_sess = mgr.session.lock().await.clone();
     if let Some(ref mut sess) = active_sess {
-        if let Ok((ws_url, _cur_u, _cur_t)) = fetch_cdp_page_ws(sess.port).await {
+        let reuse_ws_path = read_devtools_active_port(&sess.profile_dir).map(|(_, p)| p);
+        if let Ok((ws_url, _cur_u, _cur_t)) =
+            fetch_cdp_target_ws_with_fallback(sess.port, reuse_ws_path.as_deref()).await
+        {
             attach_listener_and_wait(mgr, &ws_url).await;
             if target_url != "about:blank" {
                 let _ = cdp_call(&ws_url, "Page.navigate", json!({ "url": target_url })).await;
@@ -2141,8 +2605,8 @@ pub async fn open_browser_session(
 
     if active_sess.is_none() {
         // Check if browser is already running with this persistent profile via DevToolsActivePort
-        if let Some((existing_port, _)) = read_devtools_active_port(&profile_dir) {
-            if let Ok((ws_url, cur_u, cur_t)) = fetch_cdp_page_ws(existing_port).await {
+        if let Some((existing_port, ws_path)) = read_devtools_active_port(&profile_dir) {
+            if let Ok((ws_url, cur_u, cur_t)) = fetch_cdp_target_ws_with_fallback(existing_port, Some(&ws_path)).await {
                 attach_listener_and_wait(mgr, &ws_url).await;
                 if target_url != "about:blank" {
                     let _ = cdp_call(&ws_url, "Page.navigate", json!({ "url": target_url })).await;
@@ -2209,8 +2673,8 @@ pub async fn open_browser_session(
                     found = Some((cdp_port, info));
                     break;
                 }
-                if let Some((dt_port, _)) = read_devtools_active_port(&profile_dir) {
-                    if let Ok(info) = fetch_cdp_page_ws(dt_port).await {
+                if let Some((dt_port, ws_path)) = read_devtools_active_port(&profile_dir) {
+                    if let Ok(info) = fetch_cdp_target_ws_with_fallback(dt_port, Some(&ws_path)).await {
                         found = Some((dt_port, info));
                         break;
                     }
@@ -2262,7 +2726,8 @@ pub async fn open_browser_session(
     }
 
     let mut sess = active_sess.unwrap();
-    if let Ok((_, cur_u, cur_t)) = fetch_cdp_page_ws(sess.port).await {
+    let active_ws_path = read_devtools_active_port(&sess.profile_dir).map(|(_, p)| p);
+    if let Ok((_, cur_u, cur_t)) = fetch_cdp_target_ws_with_fallback(sess.port, active_ws_path.as_deref()).await {
         if !cur_u.is_empty() && cur_u != "about:blank" {
             sess.current_url = cur_u;
         }
@@ -3186,5 +3651,97 @@ mod tests {
         let cleared = mgr.inspect_snapshot().await;
         assert_eq!(cleared["console_errors"].as_array().unwrap().len(), 0);
         assert_eq!(cleared["network_failures"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn chrome_144_websocket_only_devtools_and_preferred_default_profile() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempdir().unwrap();
+        let db = Database::open_with_migrations(&dir.path().join("studio.db")).unwrap();
+
+        // Preferred default profile prefers cloned Studio copy over empty prof_work
+        let cloned_dir = dir.path().join("cloned_copy");
+        std::fs::create_dir_all(cloned_dir.join("Default")).unwrap();
+        std::fs::write(cloned_dir.join("Default").join("Preferences"), "{}").unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            let now = Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO browser_profiles(id, name, kind, user_data_dir, browser_family, profile_directory, is_detected, created_at, updated_at)
+                 VALUES ('prof_clone_1', 'Work (Studio Copy)', 'custom', ?1, 'chrome', 'Default', 0, ?2, ?2)",
+                params![cloned_dir.to_string_lossy().to_string(), now],
+            )
+            .unwrap();
+        }
+        let pref = resolve_preferred_default_profile(&db).unwrap();
+        assert_eq!(pref.id, "prof_clone_1");
+
+        // Mock Chrome 144 WebSocket-only DevToolsActivePort endpoint (HTTP 404 on /json/*, valid WS on /devtools/browser/abc)
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { break; };
+                tokio::spawn(async move {
+                    let mut peek_buf = [0u8; 512];
+                    let n = stream.peek(&mut peek_buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&peek_buf[..n]);
+                    if !head.to_ascii_lowercase().contains("upgrade: websocket") {
+                        let mut dummy = [0u8; 512];
+                        let _ = stream.read(&mut dummy).await;
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else { return; };
+                    while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                        let Ok(req) = serde_json::from_str::<Value>(&txt) else { continue; };
+                        let id = req["id"].as_u64().unwrap_or(1);
+                        let method = req["method"].as_str().unwrap_or("");
+                        let result = match method {
+                            "Browser.getVersion" => json!({ "product": "Chrome/144.0" }),
+                            "Target.getTargets" => json!({
+                                "targetInfos": [{
+                                    "targetId": "page_1",
+                                    "type": "page",
+                                    "title": "Example Live",
+                                    "url": "https://example.com/"
+                                }]
+                            }),
+                            "Target.attachToTarget" => json!({ "sessionId": "sid_99" }),
+                            "Runtime.evaluate" => json!({
+                                "result": {
+                                    "value": {
+                                        "source": "chrome_remote_debugging",
+                                        "url": "https://example.com/",
+                                        "title": "Example Live",
+                                        "elements": []
+                                    }
+                                }
+                            }),
+                            _ => json!({}),
+                        };
+                        let _ = ws
+                            .send(Message::Text(json!({ "id": id, "result": result }).to_string()))
+                            .await;
+                    }
+                });
+            }
+        });
+
+        assert!(probe_cdp_endpoint(port, Some("/devtools/browser/abc")).await);
+        let (ws_url, cur_u, cur_t) =
+            fetch_cdp_target_ws_with_fallback(port, Some("/devtools/browser/abc"))
+                .await
+                .unwrap();
+        assert_eq!(ws_url, format!("ws://127.0.0.1:{port}/devtools/browser/abc#cdp_target=page_1"));
+        assert_eq!(cur_u, "https://example.com/");
+        assert_eq!(cur_t, "Example Live");
+
+        let dom = inspect_dom_via_cdp(&ws_url, None, false, false).await.unwrap();
+        assert_eq!(dom["source"], "chrome_remote_debugging");
+        assert_eq!(dom["title"], "Example Live");
     }
 }

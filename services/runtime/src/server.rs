@@ -9548,12 +9548,20 @@ async fn api_chrome_ext_status(
     )
     .map_err(err_resp)?;
     let installed = dir.join("manifest.json").exists();
+    let bridge = state.runs.chrome_bridge.status();
+    let remote_debugging = crate::browser_cdp::get_native_devtools_status().await;
+    let rd_connected = remote_debugging
+        .get("connected")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     Ok(Json(json!({
         "ok": true,
         "installed": installed,
+        "effective_connected": bridge.connected || rd_connected,
         "extension_dir": dir.to_string_lossy().to_string(),
         "runtime_port": port,
-        "bridge": state.runs.chrome_bridge.status(),
+        "bridge": bridge,
+        "remote_debugging": remote_debugging,
     })))
 }
 
@@ -9561,6 +9569,7 @@ async fn api_chrome_ext_status(
 struct ExtractChromeExtBody {
     profile_id: Option<String>,
     launch_chrome: Option<bool>,
+    mode: Option<String>,
 }
 
 async fn api_chrome_ext_extract(
@@ -9578,22 +9587,29 @@ async fn api_chrome_ext_extract(
         &state.runs.chrome_bridge.extension_token,
     )
     .map_err(err_resp)?;
+    let dir_str = dir.to_string_lossy().to_string();
+    let _ = crate::computer_use::write_windows_clipboard_text(&dir_str);
 
     let mut launched_chrome = false;
     let mut executable_used: Option<String> = None;
     let mut launch_note = String::new();
+    let launch_mode = b.mode.as_deref().map(str::trim).unwrap_or("extension");
 
     if b.launch_chrome.unwrap_or(false) {
         let profiles = crate::browser_cdp::list_browser_profiles(&state.db).unwrap_or_default();
         let chosen = b
             .profile_id
             .as_deref()
-            .and_then(|pid| profiles.iter().find(|p| p.id == pid));
+            .and_then(|pid| profiles.iter().find(|p| p.id == pid))
+            .cloned()
+            .or_else(|| crate::browser_cdp::resolve_preferred_default_profile(&state.db));
 
         let exe_path = chosen
+            .as_ref()
             .and_then(|p| p.executable_path.clone())
             .or_else(|| {
                 chosen
+                    .as_ref()
                     .and_then(|p| p.browser_family.as_deref())
                     .and_then(crate::browser_cdp::find_executable_for_family)
             })
@@ -9603,37 +9619,78 @@ async fn api_chrome_ext_extract(
 
         if let Some(exe) = exe_path {
             let mut cmd = std::process::Command::new(&exe);
-            cmd.arg(format!("--load-extension={}", dir.to_string_lossy()));
-            if let Some(prof) = chosen {
-                if let Some(ref pdir) = prof.profile_directory {
-                    if !pdir.trim().is_empty() {
-                        cmd.arg(format!("--profile-directory={}", pdir.trim()));
+            let is_edge_or_brave = {
+                let low = exe.to_ascii_lowercase();
+                low.contains("msedge") || low.contains("brave")
+            };
+            if launch_mode == "remote_debugging" {
+                if let Some(ref prof) = chosen {
+                    if let Some(ref pdir) = prof.profile_directory {
+                        if !pdir.trim().is_empty() {
+                            cmd.arg(format!("--profile-directory={}", pdir.trim()));
+                        }
+                    }
+                }
+                cmd.arg("chrome://inspect/#remote-debugging");
+                match cmd.spawn() {
+                    Ok(_) => {
+                        launched_chrome = true;
+                        executable_used = Some(exe);
+                        launch_note = "Opened Chrome at chrome://inspect/#remote-debugging. Enable Remote Debugging (Allow remote debugging), then bots connect directly to your signed-in Chrome without needing an extension.".to_string();
+                    }
+                    Err(e) => {
+                        launch_note = format!("Failed to open Chrome Remote Debugging page: {e}");
+                    }
+                }
+            } else {
+                // Modern Chrome 137+ and already-running Chrome ignore --load-extension silently,
+                // so open the selected Chrome profile on chrome://extensions, copy the unpacked path,
+                // and open Explorer on the extension folder ready for one-paste Load unpacked.
+                if is_edge_or_brave {
+                    cmd.arg(format!("--load-extension={dir_str}"));
+                }
+                if let Some(ref prof) = chosen {
+                    if !crate::browser_cdp::is_default_chromium_user_data_dir(Path::new(&prof.user_data_dir)) {
+                        cmd.arg(format!("--user-data-dir={}", prof.user_data_dir));
+                    }
+                    if let Some(ref pdir) = prof.profile_directory {
+                        if !pdir.trim().is_empty() {
+                            cmd.arg(format!("--profile-directory={}", pdir.trim()));
+                        }
+                    }
+                }
+                cmd.arg("chrome://extensions");
+                let chrome_res = cmd.spawn();
+                #[cfg(windows)]
+                {
+                    let _ = std::process::Command::new("explorer.exe")
+                        .arg(&dir_str)
+                        .spawn();
+                }
+                match chrome_res {
+                    Ok(_) => {
+                        launched_chrome = true;
+                        executable_used = Some(exe);
+                        launch_note = "Extension path copied to clipboard & folder opened. On chrome://extensions turn on Developer mode -> Load unpacked -> Ctrl+V (or click Chrome Remote Debugging for zero-extension inspection).".to_string();
+                    }
+                    Err(e) => {
+                        launch_note = format!("Extension extracted & copied to clipboard, but browser launch failed: {e}");
                     }
                 }
             }
-            cmd.arg("chrome://extensions");
-            match cmd.spawn() {
-                Ok(_) => {
-                    launched_chrome = true;
-                    executable_used = Some(exe);
-                    launch_note = "Opened Chrome with extension path prepared. If Developer Mode is off on chrome://extensions, enable Developer Mode and click Load unpacked on this folder.".to_string();
-                }
-                Err(e) => {
-                    launch_note = format!("Extension folder extracted, but launching browser failed: {e}");
-                }
-            }
         } else {
-            launch_note = "Extension folder extracted. Open chrome://extensions, enable Developer Mode, and click Load unpacked.".to_string();
+            launch_note = "Extension folder extracted & copied to clipboard. Open chrome://extensions -> Developer mode -> Load unpacked.".to_string();
         }
     }
 
     Ok(Json(json!({
         "ok": true,
-        "extension_dir": dir.to_string_lossy().to_string(),
+        "extension_dir": dir_str,
         "launched_chrome": launched_chrome,
         "executable_path": executable_used,
         "message": launch_note,
         "bridge": state.runs.chrome_bridge.status(),
+        "remote_debugging": crate::browser_cdp::get_native_devtools_status().await,
     })))
 }
 
@@ -9652,17 +9709,47 @@ async fn api_chrome_ext_inspect(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
     let b = body.map(|Json(v)| v).unwrap_or_default();
-    let data = state
-        .runs
-        .chrome_bridge
-        .request_inspection(
-            b.selector,
-            b.include_html.unwrap_or(true),
-            b.include_styles.unwrap_or(true),
-            b.timeout_ms.unwrap_or(6000),
+    let include_html = b.include_html.unwrap_or(true);
+    let include_styles = b.include_styles.unwrap_or(true);
+    let bridge_status = state.runs.chrome_bridge.status();
+    let data = if bridge_status.connected {
+        match state
+            .runs
+            .chrome_bridge
+            .request_inspection(
+                b.selector.clone(),
+                include_html,
+                include_styles,
+                b.timeout_ms.unwrap_or(6000),
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(_) => {
+                let dws = state.runs.desktop.active_cdp_ws_url().await;
+                crate::browser_cdp::inspect_active_browser_via_cdp(
+                    &state.runs.browser_cdp,
+                    dws.as_deref(),
+                    b.selector.as_deref(),
+                    include_html,
+                    include_styles,
+                )
+                .await
+                .map_err(err_resp)?
+            }
+        }
+    } else {
+        let dws = state.runs.desktop.active_cdp_ws_url().await;
+        crate::browser_cdp::inspect_active_browser_via_cdp(
+            &state.runs.browser_cdp,
+            dws.as_deref(),
+            b.selector.as_deref(),
+            include_html,
+            include_styles,
         )
         .await
-        .map_err(err_resp)?;
+        .map_err(err_resp)?
+    };
     Ok(Json(json!({ "ok": true, "inspection": data })))
 }
 

@@ -848,6 +848,78 @@ pub fn emit_run_event_raw(
     Ok(ev)
 }
 
+pub fn extract_partial_json_string_field(raw: &str, keys: &[&str]) -> Option<String> {
+    let bytes = raw.as_bytes();
+    for key in keys {
+        let needle = format!("\"{key}\"");
+        let Some(pos) = raw.find(&needle) else {
+            continue;
+        };
+        let mut i = pos + needle.len();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b':' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'"' {
+            continue;
+        }
+        i += 1;
+        let mut out = String::new();
+        let rest = &raw[i..];
+        let mut chars = rest.char_indices();
+        while let Some((_off, ch)) = chars.next() {
+            match ch {
+                '"' => return Some(out),
+                '\\' => {
+                    let Some((_, esc)) = chars.next() else {
+                        break;
+                    };
+                    match esc {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        '/' => out.push('/'),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        'b' => out.push('\u{0008}'),
+                        'f' => out.push('\u{000C}'),
+                        'u' => {
+                            let mut hex = String::with_capacity(4);
+                            let mut ok = true;
+                            for _ in 0..4 {
+                                if let Some((_, h)) = chars.next() {
+                                    hex.push(h);
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if !ok {
+                                break;
+                            }
+                            if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                                if let Some(u) = char::from_u32(code) {
+                                    out.push(u);
+                                }
+                            }
+                        }
+                        other => out.push(other),
+                    }
+                }
+                c => out.push(c),
+            }
+        }
+        return Some(out);
+    }
+    None
+}
+
 pub fn extract_patch_line_range(unified_diff: &str, new_content: &str) -> (usize, usize, usize) {
     let total_lines = new_content.lines().count().max(1);
     let mut min_start: Option<usize> = None;
@@ -4520,6 +4592,10 @@ impl RunManager {
                         let p = resolve_within_workspace(workspace_root, path)?;
                         sha256_file(&p)?
                     };
+                    let before_content_for_anim: String = resolve_within_workspace(workspace_root, path)
+                        .ok()
+                        .and_then(|p| std::fs::metadata(&p).ok().filter(|m| m.len() <= 65_536).and_then(|_| std::fs::read_to_string(&p).ok()))
+                        .unwrap_or_default();
                     let snap_id = record_pre_edit_snapshot(
                         &self.db,
                         Some(run_id),
@@ -4546,6 +4622,11 @@ impl RunManager {
                         t.saw_post_edit_verify = false;
                         t.saw_verify_ui_after_edit = false;
                     }
+                    let end_col = new_c
+                        .lines()
+                        .nth(cur_end.saturating_sub(1))
+                        .map(|l| l.chars().count())
+                        .unwrap_or(0);
                     let _ = self.emit_event(
                         run_id,
                         "agent_code_cursor",
@@ -4561,6 +4642,7 @@ impl RunManager {
                             "start_line": cur_start,
                             "end_line": cur_end,
                             "active_line": cur_end,
+                            "active_col": end_col,
                             "total_lines": total_lines,
                         }),
                     );
@@ -4580,6 +4662,7 @@ impl RunManager {
                             "added_lines": prop.added_lines,
                             "removed_lines": prop.removed_lines,
                             "content": new_c,
+                            "before_content": if before_content_for_anim.len() <= 65_536 { Some(before_content_for_anim) } else { None },
                             "snapshot_id": snap_id,
                             "start_line": cur_start,
                             "end_line": cur_end,
@@ -4941,7 +5024,11 @@ impl RunManager {
                             .and_then(|v| v.as_str())
                             .is_some_and(|s| !s.trim().is_empty());
                         if !cu_isolated && !cu_has_pid && !cu_has_dir {
-                            if let Some(ref pid) = run_profile_id {
+                            let effective_pid = run_profile_id.clone().or_else(|| {
+                                browser_cdp::resolve_preferred_default_profile(&self.db)
+                                    .map(|p| p.id)
+                            });
+                            if let Some(ref pid) = effective_pid {
                                 if let Some(obj) = cu_args.as_object_mut() {
                                     obj.insert("profile_id".into(), json!(pid));
                                     if let Ok(profiles) = browser_cdp::list_browser_profiles(&self.db) {
@@ -4950,6 +5037,12 @@ impl RunManager {
                                             .find(|p| p.id == *pid || p.name.eq_ignore_ascii_case(pid))
                                         {
                                             obj.insert("profile_dir".into(), json!(prof.user_data_dir));
+                                            if let Some(ref psubdir) = prof.profile_directory {
+                                                obj.insert("profile_directory".into(), json!(psubdir));
+                                            }
+                                            if let Some(ref pexe) = prof.executable_path {
+                                                obj.insert("executable_path".into(), json!(pexe));
+                                            }
                                         }
                                     }
                                 }
@@ -5241,7 +5334,11 @@ impl RunManager {
                             .and_then(|v| v.as_str())
                             .is_some_and(|s| !s.trim().is_empty());
                         if !cu_isolated && !cu_has_pid && !cu_has_dir {
-                            if let Some(ref pid) = run_profile_id {
+                            let effective_pid = run_profile_id.clone().or_else(|| {
+                                browser_cdp::resolve_preferred_default_profile(&self.db)
+                                    .map(|p| p.id)
+                            });
+                            if let Some(ref pid) = effective_pid {
                                 if let Some(obj) = cu_args.as_object_mut() {
                                     obj.insert("profile_id".into(), json!(pid));
                                     if let Ok(profiles) = browser_cdp::list_browser_profiles(&self.db) {
@@ -5250,6 +5347,12 @@ impl RunManager {
                                             .find(|p| p.id == *pid || p.name.eq_ignore_ascii_case(pid))
                                         {
                                             obj.insert("profile_dir".into(), json!(prof.user_data_dir));
+                                            if let Some(ref psubdir) = prof.profile_directory {
+                                                obj.insert("profile_directory".into(), json!(psubdir));
+                                            }
+                                            if let Some(ref pexe) = prof.executable_path {
+                                                obj.insert("executable_path".into(), json!(pexe));
+                                            }
                                         }
                                     }
                                 }
@@ -5843,10 +5946,42 @@ impl RunManager {
                         .get("timeout_ms")
                         .and_then(|v| v.as_u64())
                         .unwrap_or(6000);
-                    let data = self
-                        .chrome_bridge
-                        .request_inspection(selector, include_html, include_styles, timeout_ms)
-                        .await?;
+                    let bridge_status = self.chrome_bridge.status();
+                    let data = if bridge_status.connected {
+                        match self
+                            .chrome_bridge
+                            .request_inspection(
+                                selector.clone(),
+                                include_html,
+                                include_styles,
+                                timeout_ms,
+                            )
+                            .await
+                        {
+                            Ok(v) => v,
+                            Err(_) => {
+                                let dws = self.desktop.active_cdp_ws_url().await;
+                                crate::browser_cdp::inspect_active_browser_via_cdp(
+                                    &self.browser_cdp,
+                                    dws.as_deref(),
+                                    selector.as_deref(),
+                                    include_html,
+                                    include_styles,
+                                )
+                                .await?
+                            }
+                        }
+                    } else {
+                        let dws = self.desktop.active_cdp_ws_url().await;
+                        crate::browser_cdp::inspect_active_browser_via_cdp(
+                            &self.browser_cdp,
+                            dws.as_deref(),
+                            selector.as_deref(),
+                            include_html,
+                            include_styles,
+                        )
+                        .await?
+                    };
                     (serde_json::to_string_pretty(&data)?, None, None)
                 }
                 "search_skills" => {
@@ -7543,7 +7678,10 @@ impl RunManager {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(String::from);
+            .map(String::from)
+            .or_else(|| {
+                browser_cdp::resolve_preferred_default_profile(&self.db).map(|p| p.id)
+            });
         let auto_verify_active = req.auto_verify == Some(true);
 
         {
@@ -7778,7 +7916,7 @@ impl RunManager {
             "IMAGE GENERATION MODE (/image): The user explicitly requested image creation. Expand their request into a vivid, detailed English visual prompt (preserving any quoted/requested text, typography, style, composition, lighting, colors, and subject details) and IMMEDIATELY call generate_image(prompt=..., n=...). Never output ASCII art or fake links — call generate_image directly (if Ask Every Time is enabled, the Studio approval card will automatically ask the user to confirm before rendering)."
                 .into()
         } else {
-            "Image generation capability: You have a real generate_image(prompt, n, style) tool backed by Nano Banana / Gemini Image Generation. Whenever the user asks to generate, draw, create, design, or illustrate an image/photo/logo/artwork/poster (in any language including Uzbek, Russian, or English), craft a vivid English visual prompt and call generate_image directly instead of refusing or drawing ASCII art. Generated images are always saved strictly to local AppData scratch storage (`local_path`), never auto-written into a workspace folder (only copy from `local_path` into a project via terminal command if explicitly requested)."
+            "Image generation capability: You have a real generate_image(prompt, n, style) tool powered by Cloudflare Workers AI (FLUX.1 Schnell) and Nano Banana / Gemini Image Generation. Whenever the user asks to generate, draw, create, design, or illustrate an image/photo/logo/artwork/poster (in any language including Uzbek, Russian, or English), craft a vivid English visual prompt and call generate_image directly instead of refusing or drawing ASCII art. Generated images are always saved strictly to local AppData scratch storage (`local_path`), never auto-written into a workspace folder (only copy from `local_path` into a project via terminal command if explicitly requested)."
                 .into()
         });
         harness_context_parts.push(
@@ -7787,14 +7925,21 @@ impl RunManager {
         );
         if computer_active {
             harness_context_parts.push(
-                "COMPUTER USE REAL WINDOWS DESKTOP RULE (/computer): Execute directly with `computer_use` on Step 1 without pausing for a long prose plan (only call `update_plan` on complex 4+ step flows while ALSO invoking the first `computer_use` call in the same turn). To open an app, call computer_use(action='discover_apps', query=...) or computer_use(action='launch_app', app=...). To inspect the screen, call capture_screen or snapshot. Pass skip_vision=true when UIA/DOM state already confirms the action.".into(),
+                "COMPUTER USE REAL WINDOWS DESKTOP RULE (/computer): Execute directly with `computer_use` on Step 1 without pausing for a long prose plan (only call `update_plan` on complex 4+ step flows while ALSO invoking the first `computer_use` call in the same turn). To open an app, call computer_use(action='discover_apps', query=...) or computer_use(action='launch_app', app=...). To interact with web elements inside Chrome/Edge, prefer passing a CSS `selector` (which uses CDP DOM without stealing focus) rather than fragile pixel coordinates. To inspect the screen, call capture_screen or snapshot. Pass skip_vision=true when UIA/DOM state already confirms the action.".into(),
             );
         }
-        if effective_reasoning_effort == "low" {
+        if ws_path_opt.is_some() {
             harness_context_parts.push(
-                "LOW REASONING MODE (FAST): Keep reasoning concise (at most 1-2 brief sentences per step) and invoke tools or deliver the final verified reply immediately without multi-paragraph deliberation.".into(),
+                "WORKSPACE-FIRST CODING RULE: NEVER draft, rehearse, or write complete source files or multi-line code implementations inside your thinking/reasoning trace. Keep reasoning at the design level only (target file path, types/interfaces, edge cases, verification step), then immediately write/edit the actual files directly in the workspace via `write_file`, `apply_patch`, `edit_file_block`, or `edit_file_lines`.".into(),
             );
         }
+        let effort_guidance = match effective_reasoning_effort.as_str() {
+            "off" => "INSTANT MODE (REASONING OFF): Answer directly or invoke the needed tool immediately with near-zero internal deliberation (at most 1-2 short verification checks if modifying files or running destructive commands; zero self-talk on greetings or straightforward queries).",
+            "low" => "LOW REASONING MODE (FAST): Keep internal reasoning compact (2-4 crisp sentences focused strictly on invariants and next action), avoid circular repetition, and act immediately.",
+            "medium" => "MEDIUM REASONING MODE (BALANCED): Analyze the requirements, interfaces, and key edge cases concisely (tight bullet points only — no paraphrasing the prompt or rehashing settled syntax), then execute directly via tools.",
+            _ => "DEEP REASONING MODE: Think rigorously about architecture, failure modes, edge cases, and test verification using tight, non-repetitive engineering bullets. Do NOT spin in loops, do NOT over-elaborate obvious lines, and do NOT write code blocks inside thinking — conclude each reasoning pass promptly and act.",
+        };
+        harness_context_parts.push(effort_guidance.into());
         if auto_verify_active && !matches!(init_live_mode, ExecutionMode::PlanOnly) {
             harness_context_parts.push(
                 "AUTO-VERIFY ACTIVE: After completing file edits in the workspace, you MUST run a post-edit verification check before concluding — run tests/typecheck/build via terminal_exec, and if UI or browser preview changes were made, call verify_ui to inspect Desktop & Mobile layout, console errors, and network failures."
@@ -8589,6 +8734,8 @@ impl RunManager {
             let ttft_c1 = Arc::clone(&step_ttft_cell);
             let content_c1 = Arc::clone(&step_content_start_cell);
             let reasoning_c1 = Arc::clone(&step_reasoning_seen_cell);
+            let mut last_tool_cursor_emit = std::time::Instant::now() - std::time::Duration::from_secs(1);
+            let mut last_tool_cursor_lines = 0usize;
             let stream_fut = chat_completion_stream_with_reasoning(
                 &self.db,
                 &req.provider_id,
@@ -8641,6 +8788,69 @@ impl RunManager {
                                 None,
                                 json!({ "delta": out_tok }),
                             );
+                        }
+                        StreamDelta::ToolCallProgress { name, arguments_so_far, .. } => {
+                            if matches!(
+                                name.as_str(),
+                                "write_file" | "apply_patch" | "edit_file_block" | "edit_file_lines"
+                            ) {
+                                if let Some(raw_path) =
+                                    extract_partial_json_string_field(&arguments_so_far, &["path", "file_path"])
+                                {
+                                    let norm_path = raw_path
+                                        .trim()
+                                        .replace('\\', "/")
+                                        .trim_start_matches("./")
+                                        .to_string();
+                                    if !norm_path.is_empty() {
+                                        let partial_code = extract_partial_json_string_field(
+                                            &arguments_so_far,
+                                            &["content", "new_content", "replacement", "new_block", "replace"],
+                                        )
+                                        .unwrap_or_default();
+                                        let line_count = partial_code.split('\n').count().max(1);
+                                        let active_col = partial_code
+                                            .rsplit('\n')
+                                            .next()
+                                            .map(|l| l.chars().count())
+                                            .unwrap_or(0);
+                                        let elapsed_cursor = last_tool_cursor_emit.elapsed().as_millis();
+                                        if elapsed_cursor >= 55 || line_count != last_tool_cursor_lines {
+                                            last_tool_cursor_emit = std::time::Instant::now();
+                                            last_tool_cursor_lines = line_count;
+                                            let is_full_write = matches!(name.as_str(), "write_file" | "apply_patch");
+                                            let preview_opt = if is_full_write && partial_code.len() <= 48_000 {
+                                                Some(partial_code)
+                                            } else {
+                                                None
+                                            };
+                                            let _ = self.emit_event(
+                                                &run_id_ref,
+                                                "agent_code_cursor",
+                                                Some(&bot_ref),
+                                                None,
+                                                &format!(
+                                                    "{bot_ref} {} {norm_path} (L{line_count})",
+                                                    if is_full_write { "writing" } else { "editing" }
+                                                ),
+                                                None,
+                                                json!({
+                                                    "bot_id": bot_ref,
+                                                    "bot_name": bot_ref,
+                                                    "action": if is_full_write { "writing" } else { "editing" },
+                                                    "path": norm_path,
+                                                    "start_line": 1,
+                                                    "end_line": line_count,
+                                                    "active_line": line_count,
+                                                    "active_col": active_col,
+                                                    "total_lines": line_count,
+                                                    "live_content": preview_opt,
+                                                }),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 },
@@ -8715,6 +8925,7 @@ impl RunManager {
                                     StreamDelta::Reasoning(rtok) => {
                                         let _ = self.emit_event(&run_id_ref2, "reasoning_delta", Some(&bot_ref2), None, "Reasoning stream", None, json!({ "delta": rtok }));
                                     }
+                                    StreamDelta::ToolCallProgress { .. } => {}
                                 },
                             )
                             .await;
@@ -9372,6 +9583,7 @@ impl RunManager {
                         };
                         let _ = self.emit_event(&run_id_syn, "reasoning_delta", Some(&bot_syn), None, "Reasoning stream", None, json!({ "delta": out_tok }));
                     }
+                    StreamDelta::ToolCallProgress { .. } => {}
                 },
             )
             .await
@@ -10366,6 +10578,7 @@ async fn run_compare_candidate_isolated(
                             *rg = true;
                         }
                     }
+                    StreamDelta::ToolCallProgress { .. } => {}
                 }
             },
         )
@@ -12168,6 +12381,25 @@ process.stdout.write(JSON.stringify({{
 
         let analytics = crate::analytics::query_analytics(&db, 7, Some(&ws_str)).unwrap();
         assert!(analytics.summary.total_runs >= 3);
+    }
+
+    #[test]
+    fn extract_partial_json_string_field_parses_live_streaming_code() {
+        let partial = "{\"path\": \"src/hello.ts\", \"content\": \"line 1\\nconst msg = \\\"hi\\\"";
+        assert_eq!(
+            extract_partial_json_string_field(partial, &["path", "file_path"]).as_deref(),
+            Some("src/hello.ts")
+        );
+        assert_eq!(
+            extract_partial_json_string_field(partial, &["content", "new_content"]).as_deref(),
+            Some("line 1\nconst msg = \"hi\"")
+        );
+        // Incomplete escape at chunk boundary is safely skipped without panicking
+        let incomplete_esc = "{\"path\":\"a.ts\",\"content\":\"abc\\";
+        assert_eq!(
+            extract_partial_json_string_field(incomplete_esc, &["content"]).as_deref(),
+            Some("abc")
+        );
     }
 }
 

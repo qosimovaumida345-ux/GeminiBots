@@ -27,9 +27,9 @@ import {
   type ModelMetadata,
 } from '../src/lib/runtime';
 
-describe('v1.0.5 Studio Polish, Models, i18n, Live Cursors, Chrome Extension & Screen Guide', () => {
+describe('v1.0.5+ Studio Polish, Models, i18n, Live Cursors, Chrome Extension & Screen Guide', () => {
   it('enforces canonical Gemini & Claude names, zero leak strings, max output defaults, and full reasoning efforts', () => {
-    expect(APP_VERSION).toBe('1.0.5');
+    expect(APP_VERSION).toBe('1.0.6');
     expect(formatModelDisplayName('gemini-4-kripton')).toBe('Gemini 4 Kripton');
     expect(formatModelDisplayName('gemini-4-ultra')).toBe('Gemini 4 Kripton');
     expect(formatModelDisplayName('gemini-4-apex')).toBe('Claude Opus 5.5');
@@ -287,5 +287,44 @@ describe('v1.0.5 Studio Polish, Models, i18n, Live Cursors, Chrome Extension & S
     expect(guideHtml).toContain('data-testid="screen-guide-next-btn"');
     expect(guideHtml).toContain('CapCut');
     expect(guideHtml).toContain('Click Export');
+
+    const liveWriteCursor: AgentCodeCursor = {
+      botId: 'Executor',
+      botName: 'Executor',
+      action: 'writing',
+      path: 'src/live.ts',
+      startLine: 1,
+      endLine: 3,
+      activeLine: 3,
+      activeCol: 19,
+      totalLines: 3,
+      liveContent: 'const x = 1;\nconst y = 2;\nexport default x + y;',
+      color: '#3b82f6',
+      updatedAtMs: Date.now(),
+    };
+    const liveHtml = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        null,
+        React.createElement(WorkspaceCodePanel, {
+          client: new RuntimeApiClient({ baseUrl: 'http://127.0.0.1:43111', token: 'tok' }),
+          workspaceRoot: 'C:/tmp/ws',
+          tree: null,
+          activeFilePath: 'src/live.ts',
+          changedFiles: {},
+          highlightRange: null,
+          agentCursors: [liveWriteCursor],
+          onSelectFile: () => {},
+          onRefreshTree: async () => {},
+          onSendSnippetToChat: () => {},
+          onPickWorkspace: () => {},
+          onClose: () => {},
+        }),
+      ),
+    );
+    expect(liveHtml).toContain('data-testid="code-agent-cursor-layer"');
+    expect(liveHtml).toContain('Writing L');
+    expect(liveHtml).toContain('code-live-typing-caret');
+    expect(liveHtml).toContain('Executor');
   });
 });

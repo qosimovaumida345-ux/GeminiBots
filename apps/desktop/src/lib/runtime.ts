@@ -1,4 +1,4 @@
-export const APP_VERSION = '1.0.5';
+export const APP_VERSION = '1.0.6';
 
 export type ExecutionMode = 'plan_only' | 'execute';
 export type PermissionProfile = 'ask_every_time' | 'auto_approve' | 'full_access';
@@ -613,6 +613,10 @@ export interface ImageGenHealthInfo {
   ready: boolean;
   cloud_ready: boolean;
   direct_configured: boolean;
+  cloudflare_configured?: boolean;
+  cloudflare_source?: string | null;
+  cloudflare_account_hint?: string | null;
+  cloudflare_model?: string;
   default_model: string;
   quota_note?: string;
 }
@@ -637,7 +641,9 @@ export interface AgentCodeCursor {
   startLine: number;
   endLine: number;
   activeLine: number;
+  activeCol?: number;
   totalLines?: number;
+  liveContent?: string;
   color: string;
   updatedAtMs: number;
 }
@@ -2410,6 +2416,7 @@ export class RuntimeApiClient {
   async getChromeExtensionStatus(): Promise<{
     ok: boolean;
     installed: boolean;
+    effective_connected?: boolean;
     extension_dir: string;
     runtime_port: number;
     bridge: {
@@ -2419,6 +2426,13 @@ export class RuntimeApiClient {
       active_title?: string | null;
       extension_version?: string | null;
     };
+    remote_debugging?: {
+      connected: boolean;
+      browser_family?: string | null;
+      port?: number | null;
+      active_url?: string | null;
+      active_title?: string | null;
+    };
   }> {
     return this.req('/api/chrome-extension/status');
   }
@@ -2426,12 +2440,20 @@ export class RuntimeApiClient {
   async extractChromeExtension(opts?: {
     profile_id?: string;
     launch_chrome?: boolean;
+    mode?: 'extension' | 'remote_debugging';
   }): Promise<{
     ok: boolean;
     extension_dir: string;
     launched_chrome: boolean;
     executable_path?: string | null;
     message?: string;
+    remote_debugging?: {
+      connected: boolean;
+      browser_family?: string | null;
+      port?: number | null;
+      active_url?: string | null;
+      active_title?: string | null;
+    };
   }> {
     return this.req('/api/chrome-extension/extract', {
       method: 'POST',

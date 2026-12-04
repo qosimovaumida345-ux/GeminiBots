@@ -2490,6 +2490,10 @@ export function App() {
           const sLine = Math.max(1, Number(ev.payload.start_line || 1));
           const eLine = Math.max(sLine, Number(ev.payload.end_line || sLine));
           const aLine = Math.max(sLine, Math.min(eLine, Number(ev.payload.active_line || sLine)));
+          const liveContentVal =
+            typeof ev.payload.live_content === 'string' ? ev.payload.live_content : undefined;
+          const activeColVal =
+            typeof ev.payload.active_col === 'number' ? ev.payload.active_col : undefined;
           setAgentCodeCursorsByConv((prev) => ({
             ...prev,
             [targetConvId]: {
@@ -2502,8 +2506,10 @@ export function App() {
                 startLine: sLine,
                 endLine: eLine,
                 activeLine: aLine,
+                activeCol: activeColVal,
                 totalLines:
                   typeof ev.payload.total_lines === 'number' ? ev.payload.total_lines : undefined,
+                liveContent: liveContentVal,
                 color: pickBotCursorColor(botName),
                 updatedAtMs: Date.now(),
               },
@@ -2533,6 +2539,8 @@ export function App() {
             addedLines: Number(ev.payload.added_lines ?? 0),
             removedLines: Number(ev.payload.removed_lines ?? 0),
             content: ev.payload.content !== undefined ? String(ev.payload.content) : undefined,
+            beforeContent:
+              typeof ev.payload.before_content === 'string' ? ev.payload.before_content : undefined,
           },
         }));
         if (isForeground) {

@@ -210,14 +210,22 @@ export const SettingsView: React.FC<Props> = ({
   const [chromePermBusy, setChromePermBusy] = useState(false);
   const [chromePermNotice, setChromePermNotice] = useState('');
 
-  // Chrome Inspector Extension state
+  // Chrome Inspector Extension + Remote Debugging state
   const [chromeExtStatus, setChromeExtStatus] = useState<{
     installed: boolean;
+    effective_connected?: boolean;
     extension_dir: string;
     runtime_port: number;
     bridge: {
       connected: boolean;
       last_seen_at?: string | null;
+      active_url?: string | null;
+      active_title?: string | null;
+    };
+    remote_debugging?: {
+      connected: boolean;
+      browser_family?: string | null;
+      port?: number | null;
       active_url?: string | null;
       active_title?: string | null;
     };
@@ -1207,12 +1215,18 @@ export const SettingsView: React.FC<Props> = ({
               <Puzzle size={16} color="var(--text-muted)" />
               <strong>{t('settings.chromeExtTitle')}</strong>
               <span
-                className={`badge ${chromeExtStatus?.bridge?.connected ? 'ok' : ''}`}
+                className={`badge ${
+                  chromeExtStatus?.effective_connected || chromeExtStatus?.bridge?.connected
+                    ? 'ok'
+                    : ''
+                }`}
                 data-testid="chrome-ext-connection-badge"
               >
                 {chromeExtStatus?.bridge?.connected
                   ? t('settings.chromeExtConnected')
-                  : t('settings.chromeExtWaiting')}
+                  : chromeExtStatus?.remote_debugging?.connected
+                    ? `Remote Debugging Active (:${chromeExtStatus.remote_debugging.port ?? ''})`
+                    : t('settings.chromeExtWaiting')}
               </span>
             </div>
             <button
@@ -1228,11 +1242,15 @@ export const SettingsView: React.FC<Props> = ({
             {t('settings.chromeExtDesc')}
           </div>
 
-          {chromeExtStatus?.bridge?.connected && chromeExtStatus.bridge.active_title && (
+          {(chromeExtStatus?.bridge?.connected && chromeExtStatus.bridge.active_title) ? (
             <div style={{ fontSize: 12, color: 'var(--ok)', background: 'var(--chrome)', padding: '6px 10px', borderRadius: 8, border: '1px solid var(--border)' }}>
-              Active tab: <strong>{chromeExtStatus.bridge.active_title}</strong> ({chromeExtStatus.bridge.active_url || ''})
+              Active tab (Extension): <strong>{chromeExtStatus.bridge.active_title}</strong> ({chromeExtStatus.bridge.active_url || ''})
             </div>
-          )}
+          ) : chromeExtStatus?.remote_debugging?.connected ? (
+            <div style={{ fontSize: 12, color: 'var(--ok)', background: 'var(--chrome)', padding: '6px 10px', borderRadius: 8, border: '1px solid var(--border)' }}>
+              Active tab (Chrome Remote Debugging): <strong>{chromeExtStatus.remote_debugging.active_title || 'Connected'}</strong> ({chromeExtStatus.remote_debugging.active_url || `port ${chromeExtStatus.remote_debugging.port}`})
+            </div>
+          ) : null}
 
           {chromeExtStatus?.extension_dir && (
             <div
@@ -1278,7 +1296,11 @@ export const SettingsView: React.FC<Props> = ({
                   const res = await client.extractChromeExtension({
                     profile_id: chromeExtProfileId || browserProfiles[0]?.id || undefined,
                     launch_chrome: true,
+                    mode: 'extension',
                   });
+                  if (res.extension_dir && navigator.clipboard) {
+                    await navigator.clipboard.writeText(res.extension_dir).catch(() => {});
+                  }
                   await loadChromeExtStatus();
                   setChromeExtNotice(
                     res.message || `Extension prepared at ${res.extension_dir}`,
@@ -1291,6 +1313,33 @@ export const SettingsView: React.FC<Props> = ({
               }}
             >
               <Globe size={13} /> {t('settings.chromeExtInstall')}
+            </button>
+            <button
+              type="button"
+              className="pill-btn"
+              data-testid="chrome-remote-debug-btn"
+              disabled={chromeExtBusy}
+              onClick={async () => {
+                setChromeExtBusy(true);
+                setChromeExtNotice('');
+                try {
+                  const res = await client.extractChromeExtension({
+                    profile_id: chromeExtProfileId || browserProfiles[0]?.id || undefined,
+                    launch_chrome: true,
+                    mode: 'remote_debugging',
+                  });
+                  await loadChromeExtStatus();
+                  setChromeExtNotice(
+                    res.message || 'Opened chrome://inspect/#remote-debugging in your selected Chrome profile.',
+                  );
+                } catch (err: any) {
+                  setChromeExtNotice(`Error: ${err?.message || 'Failed to open Chrome Remote Debugging'}`);
+                } finally {
+                  setChromeExtBusy(false);
+                }
+              }}
+            >
+              <Globe size={13} /> Chrome Remote Debugging
             </button>
             <button
               type="button"

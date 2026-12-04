@@ -14,9 +14,9 @@ import {
   type ModelMetadata,
 } from '../src/lib/runtime';
 
-describe('Nano Banana Image Generation, Canonical Models & v1.0.5 UI', () => {
-  it('bumps APP_VERSION to 1.0.5 and resolves all 7 canonical display names without leaked/wrong model labels', () => {
-    expect(APP_VERSION).toBe('1.0.5');
+describe('Nano Banana Image Generation, Canonical Models & v1.0.6 UI', () => {
+  it('bumps APP_VERSION to 1.0.6 and resolves all 7 canonical display names without leaked/wrong model labels', () => {
+    expect(APP_VERSION).toBe('1.0.6');
     expect(formatModelDisplayName('gemini-4-kripton')).toBe('Gemini 4 Kripton');
     expect(formatModelDisplayName('gemini-4-ultra')).toBe('Gemini 4 Kripton');
     expect(formatModelDisplayName('claude-opus-5-5')).toBe('Claude Opus 5.5');

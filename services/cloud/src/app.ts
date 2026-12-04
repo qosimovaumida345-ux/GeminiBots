@@ -30,10 +30,13 @@ import {
 } from './billing.js';
 import {
   DEFAULT_IMAGE_MODEL,
+  DEFAULT_CLOUDFLARE_IMAGE_MODEL,
   ImageGenApiError,
   fetchImageApiHealth,
   fetchImageApiModels,
   generateImagesViaApi,
+  isCloudflareImageConfigured,
+  resolveCloudflareImageConfig,
   resolveImageApiConfig,
 } from './imageGen.js';
 
@@ -292,11 +295,7 @@ function buildNimUpstreamPayload(
   const enableThinking = effectiveEffort !== 'off' && effectiveEffort !== 'low';
 
   if (LOW_LATENCY_REASONING_MODELS.has(upstreamModel)) {
-    if (effectiveEffort === 'off') {
-      delete upstreamPayload.reasoning_effort;
-    } else {
-      upstreamPayload.reasoning_effort = upstreamNimEffort;
-    }
+    upstreamPayload.reasoning_effort = upstreamNimEffort;
   } else {
     delete upstreamPayload.reasoning_effort;
   }
@@ -1135,26 +1134,53 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     return reply.code(502).send({ error: `Speech transcription unavailable: ${lastErr}` });
   });
 
-  // Cloud Image Generation Proxy (OpenAI-compatible Nano Banana / Gemini Image API)
+  // Cloud Image Generation Proxy (Cloudflare Workers AI FLUX.1 Schnell primary + Gemini Image API fallback)
   app.get('/v1/ai/images/health', async (req, reply) => {
     const cfg = resolveImageApiConfig();
+    const cfCfg = resolveCloudflareImageConfig();
+    const cfConfigured = isCloudflareImageConfigured();
+    const activeDefaultModel = cfConfigured ? cfCfg.model : DEFAULT_IMAGE_MODEL;
     const probe = String((req.query as any)?.probe || '') === '1';
     if (!probe) {
       return reply.send({
         ok: true,
-        configured: Boolean(cfg.apiKey),
-        model: DEFAULT_IMAGE_MODEL,
+        configured: Boolean(cfg.apiKey) || cfConfigured,
+        cloudflare_configured: cfConfigured,
+        gemini_configured: Boolean(cfg.apiKey),
+        model: activeDefaultModel,
+      });
+    }
+    if (cfConfigured && !cfg.apiKey) {
+      return reply.send({
+        ok: true,
+        configured: true,
+        cloudflare_configured: true,
+        gemini_configured: false,
+        model: cfCfg.model,
+        upstream: { provider: 'cloudflare-flux', model: cfCfg.model, status: 'configured' },
       });
     }
     try {
       const upstream = await fetchImageApiHealth({ fetchFn: fetchImpl });
       return reply.send({
         ok: true,
-        configured: Boolean(cfg.apiKey),
-        model: DEFAULT_IMAGE_MODEL,
+        configured: Boolean(cfg.apiKey) || cfConfigured,
+        cloudflare_configured: cfConfigured,
+        gemini_configured: Boolean(cfg.apiKey),
+        model: activeDefaultModel,
         upstream,
       });
     } catch (err: any) {
+      if (cfConfigured) {
+        return reply.send({
+          ok: true,
+          configured: true,
+          cloudflare_configured: true,
+          gemini_configured: Boolean(cfg.apiKey),
+          model: cfCfg.model,
+          warning: err?.message || 'Gemini fallback health check failed',
+        });
+      }
       return reply.code(502).send({
         ok: false,
         configured: Boolean(cfg.apiKey),
@@ -1167,25 +1193,47 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
   app.get('/v1/ai/images/models', async (req, reply) => {
     requireUser(req);
     const cfg = resolveImageApiConfig();
+    const cfCfg = resolveCloudflareImageConfig();
+    const cfConfigured = isCloudflareImageConfigured();
+    const baseModels: Array<{ id: string; object?: string; provider?: string }> = [];
+    if (cfConfigured) {
+      baseModels.push({
+        id: cfCfg.model || DEFAULT_CLOUDFLARE_IMAGE_MODEL,
+        object: 'model',
+        provider: 'cloudflare-flux',
+      });
+    }
     if (!cfg.apiKey) {
+      if (baseModels.length === 0) {
+        baseModels.push({ id: DEFAULT_IMAGE_MODEL, object: 'model' });
+      }
       return reply.send({
         object: 'list',
-        configured: false,
-        data: [{ id: DEFAULT_IMAGE_MODEL, object: 'model' }],
+        configured: cfConfigured,
+        data: baseModels,
       });
     }
     try {
       const models = await fetchImageApiModels({ fetchFn: fetchImpl });
+      const combined = [...baseModels];
+      for (const m of models.length > 0 ? models : [{ id: DEFAULT_IMAGE_MODEL, object: 'model' }]) {
+        if (!combined.some((x) => x.id === m.id)) {
+          combined.push(m);
+        }
+      }
       return reply.send({
         object: 'list',
         configured: true,
-        data: models.length > 0 ? models : [{ id: DEFAULT_IMAGE_MODEL, object: 'model' }],
+        data: combined,
       });
     } catch {
+      if (baseModels.length === 0) {
+        baseModels.push({ id: DEFAULT_IMAGE_MODEL, object: 'model' });
+      }
       return reply.send({
         object: 'list',
         configured: true,
-        data: [{ id: DEFAULT_IMAGE_MODEL, object: 'model' }],
+        data: baseModels,
       });
     }
   });
@@ -1198,13 +1246,18 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
         n: z.number().int().min(1).max(4).optional().default(1),
         model: z.string().trim().min(1).max(120).optional(),
         response_format: z.enum(['b64_json', 'url']).optional().default('b64_json'),
-        provider: z.enum(['web', 'mock']).optional(),
+        provider: z.enum(['cloudflare', 'web', 'mock']).optional(),
       })
       .parse(req.body ?? {});
 
     const account = await getAccountQuotaStatus(db, userId);
     const allowMock = account.is_admin || process.env.NODE_ENV !== 'production';
-    const effectiveProvider = body.provider === 'mock' && allowMock ? 'mock' : undefined;
+    const effectiveProvider =
+      body.provider === 'mock'
+        ? allowMock
+          ? 'mock'
+          : undefined
+        : body.provider;
 
     if (
       effectiveProvider !== 'mock' &&

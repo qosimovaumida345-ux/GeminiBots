@@ -51,6 +51,7 @@ export interface ChangedFileEntry {
   addedLines?: number;
   removedLines?: number;
   content?: string;
+  beforeContent?: string;
 }
 
 interface Props {
@@ -480,7 +481,12 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
       })
       .catch((e: any) => {
         if (cancelled) return;
-        setErrMsg(e.message);
+        const msg = String(e?.message || '');
+        if (/not found|does not exist|ENOENT/i.test(msg)) {
+          setErrMsg('');
+        } else {
+          setErrMsg(msg);
+        }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -825,15 +831,254 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
     Record<string, { top: number; left: number; line: number }>
   >({});
 
+  // Real-time line-by-line & character-by-character typewriter state (for both live LLM tool streaming and fast commits)
+  const [streamRevealLen, setStreamRevealLen] = useState<number>(0);
+  const [writeReveal, setWriteReveal] = useState<{
+    path: string;
+    targetLines: string[];
+    baseLines: string[];
+    firstDiffLine: number;
+    lastDiffLine: number;
+    revealLine: number;
+    revealCol: number;
+    botId: string;
+    botName: string;
+    color: string;
+  } | null>(null);
+  const animatedKeysRef = useRef<Set<string>>(new Set());
+  const prevDiskContentByPathRef = useRef<Record<string, string>>({});
+  const lastLiveStreamedRef = useRef<{ path: string; text: string } | null>(null);
+
+  const liveStreamCursor = useMemo(
+    () =>
+      cursorsOnActiveFile.find(
+        (c) => (c.action === 'writing' || c.action === 'editing') && typeof c.liveContent === 'string',
+      ) || null,
+    [cursorsOnActiveFile],
+  );
+
+  // Smooth progressive character advancement while LLM streams write_file / apply_patch
   useEffect(() => {
-    if (cursorsOnActiveFile.length === 0) {
+    if (!liveStreamCursor || typeof liveStreamCursor.liveContent !== 'string') {
+      setStreamRevealLen(0);
+      return;
+    }
+    const normP = liveStreamCursor.path.replace(/\\/g, '/').toLowerCase();
+    const targetText = liveStreamCursor.liveContent;
+    lastLiveStreamedRef.current = { path: normP, text: targetText };
+
+    const timer = window.setInterval(() => {
+      setStreamRevealLen((prev) => {
+        if (prev >= targetText.length) return prev;
+        const gap = targetText.length - prev;
+        const step = Math.max(3, Math.ceil(gap / 6));
+        return Math.min(targetText.length, prev + step);
+      });
+    }, 18);
+    return () => window.clearInterval(timer);
+  }, [liveStreamCursor?.path, liveStreamCursor?.liveContent]);
+
+  // Progressive line-by-line reveal when a file commit updates activeChanged.content during/right after a run
+  useEffect(() => {
+    if (editing || !activeFilePath) {
+      setWriteReveal(null);
+      return;
+    }
+    if (liveStreamCursor) {
+      // Streaming preview is already animating line-by-line live
+      return;
+    }
+    const targetText = activeChanged?.content ?? '';
+    if (!targetText || activeChanged?.content === undefined || targetText.length > 60_000) {
+      return;
+    }
+    const normPath = activeFilePath.replace(/\\/g, '/').toLowerCase();
+    const animKey = `${normPath}::${targetText.length}::${targetText.slice(0, 80)}::${targetText.slice(-80)}`;
+    if (animatedKeysRef.current.has(animKey)) {
+      prevDiskContentByPathRef.current[normPath] = targetText;
+      return;
+    }
+    const hasRecentCursorOrRun =
+      Boolean(activeRunId) ||
+      cursorsOnActiveFile.some((c) => c.action === 'writing' || c.action === 'editing');
+    if (!hasRecentCursorOrRun && prevDiskContentByPathRef.current[normPath] === undefined) {
+      // Historical changed file opened much later when no run/cursor is active
+      animatedKeysRef.current.add(animKey);
+      prevDiskContentByPathRef.current[normPath] = targetText;
+      return;
+    }
+
+    const streamedBefore =
+      lastLiveStreamedRef.current?.path === normPath ? lastLiveStreamedRef.current.text : '';
+    const beforeRaw =
+      streamedBefore && targetText.startsWith(streamedBefore.slice(0, Math.min(64, streamedBefore.length)))
+        ? streamedBefore
+        : activeChanged.beforeContent ?? prevDiskContentByPathRef.current[normPath] ?? '';
+
+    animatedKeysRef.current.add(animKey);
+    prevDiskContentByPathRef.current[normPath] = targetText;
+    if (streamedBefore.length > 0 && streamedBefore.length >= targetText.length * 0.85) {
+      return;
+    }
+
+    const baseLines = beforeRaw ? beforeRaw.split(/\r?\n/) : [];
+    const targetLines = targetText.split(/\r?\n/);
+    let firstDiff = 1;
+    const minLen = Math.min(baseLines.length, targetLines.length);
+    while (firstDiff <= minLen && baseLines[firstDiff - 1] === targetLines[firstDiff - 1]) {
+      firstDiff += 1;
+    }
+    if (firstDiff > targetLines.length) {
+      return;
+    }
+    let lastDiff = targetLines.length;
+    if (baseLines.length > 0 && targetLines.length >= baseLines.length) {
+      let bEnd = baseLines.length - 1;
+      let tEnd = targetLines.length - 1;
+      while (bEnd >= firstDiff - 1 && tEnd >= firstDiff - 1 && baseLines[bEnd] === targetLines[tEnd]) {
+        bEnd -= 1;
+        tEnd -= 1;
+      }
+      lastDiff = Math.max(firstDiff, tEnd + 1);
+    }
+
+    const ownerCursor = cursorsOnActiveFile[0] || activeBotCursors[0];
+    setWriteReveal({
+      path: normPath,
+      targetLines,
+      baseLines,
+      firstDiffLine: firstDiff,
+      lastDiffLine: lastDiff,
+      revealLine: firstDiff,
+      revealCol: 0,
+      botId: ownerCursor?.botId || 'agent',
+      botName: ownerCursor?.botName || 'Bot',
+      color: ownerCursor?.color || '#3b82f6',
+    });
+  }, [
+    activeFilePath,
+    activeChanged?.content,
+    activeChanged?.beforeContent,
+    activeRunId,
+    cursorsOnActiveFile,
+    activeBotCursors,
+    editing,
+    liveStreamCursor,
+  ]);
+
+  useEffect(() => {
+    if (!writeReveal) return;
+    let totalChangedChars = 0;
+    for (let ln = writeReveal.firstDiffLine; ln <= writeReveal.lastDiffLine; ln++) {
+      totalChangedChars += (writeReveal.targetLines[ln - 1] || '').length + 1;
+    }
+    const charsPerTick = Math.max(3, Math.ceil(totalChangedChars / 75));
+    const timer = window.setInterval(() => {
+      setWriteReveal((prev) => {
+        if (!prev) return null;
+        let ln = prev.revealLine;
+        let col = prev.revealCol + charsPerTick;
+        while (ln <= prev.lastDiffLine) {
+          const lineLen = (prev.targetLines[ln - 1] || '').length;
+          if (col <= lineLen) {
+            return { ...prev, revealLine: ln, revealCol: col };
+          }
+          col -= lineLen + 1;
+          ln += 1;
+        }
+        return null;
+      });
+    }, 20);
+    return () => window.clearInterval(timer);
+  }, [writeReveal !== null, writeReveal?.path, writeReveal?.firstDiffLine, writeReveal?.lastDiffLine]);
+
+  const activeWriteOverlay = useMemo(() => {
+    if (editing || !activeFilePath) return null;
+    const normActive = activeFilePath.replace(/\\/g, '/').toLowerCase();
+    if (liveStreamCursor && typeof liveStreamCursor.liveContent === 'string') {
+      const sliced = liveStreamCursor.liveContent.slice(
+        0,
+        Math.max(1, Math.min(liveStreamCursor.liveContent.length, streamRevealLen || liveStreamCursor.liveContent.length)),
+      );
+      const streamLines = sliced.split(/\r?\n/);
+      const activeLn = Math.max(1, streamLines.length);
+      return {
+        lines: streamLines,
+        activeLine: activeLn,
+        totalLines: Math.max(activeLn, liveStreamCursor.totalLines || activeLn),
+        botId: liveStreamCursor.botId,
+        botName: liveStreamCursor.botName,
+        color: liveStreamCursor.color,
+        action: liveStreamCursor.action,
+        isStreaming: true,
+      };
+    }
+    if (writeReveal && writeReveal.path === normActive) {
+      const idx = Math.max(0, writeReveal.revealLine - 1);
+      const head = writeReveal.targetLines.slice(0, idx);
+      const typingLine = (writeReveal.targetLines[idx] || '').slice(0, writeReveal.revealCol);
+      const isAppendingOrNew = writeReveal.lastDiffLine >= writeReveal.targetLines.length;
+      const tail = isAppendingOrNew ? [] : writeReveal.targetLines.slice(writeReveal.lastDiffLine);
+      const combined = [...head, typingLine, ...tail];
+      return {
+        lines: combined,
+        activeLine: writeReveal.revealLine,
+        totalLines: writeReveal.targetLines.length,
+        botId: writeReveal.botId,
+        botName: writeReveal.botName,
+        color: writeReveal.color,
+        action: writeReveal.baseLines.length === 0 ? 'writing' : 'editing',
+        isStreaming: true,
+      };
+    }
+    return null;
+  }, [editing, activeFilePath, liveStreamCursor, streamRevealLen, writeReveal]);
+
+  const effectiveDisplayCursors = useMemo(() => {
+    if (cursorsOnActiveFile.length > 0) {
+      return cursorsOnActiveFile.map((cur) =>
+        activeWriteOverlay && cur.botId === activeWriteOverlay.botId
+          ? {
+              ...cur,
+              action: activeWriteOverlay.action,
+              activeLine: activeWriteOverlay.activeLine,
+              totalLines: activeWriteOverlay.totalLines,
+            }
+          : cur,
+      );
+    }
+    if (activeWriteOverlay && activeFilePath) {
+      return [
+        {
+          botId: activeWriteOverlay.botId,
+          botName: activeWriteOverlay.botName,
+          action: activeWriteOverlay.action,
+          path: activeFilePath,
+          startLine: 1,
+          endLine: activeWriteOverlay.totalLines,
+          activeLine: activeWriteOverlay.activeLine,
+          totalLines: activeWriteOverlay.totalLines,
+          color: activeWriteOverlay.color,
+          updatedAtMs: Date.now(),
+        },
+      ];
+    }
+    return [];
+  }, [cursorsOnActiveFile, activeWriteOverlay, activeFilePath]);
+
+  useEffect(() => {
+    if (effectiveDisplayCursors.length === 0) {
       setCursorAnimLineByBot({});
       setCursorCoordsByBot({});
       return;
     }
+    if (activeWriteOverlay) {
+      setCursorAnimLineByBot({ [activeWriteOverlay.botId]: activeWriteOverlay.activeLine });
+      return;
+    }
     setCursorAnimLineByBot((prev) => {
       const next: Record<string, number> = {};
-      for (const cur of cursorsOnActiveFile) {
+      for (const cur of effectiveDisplayCursors) {
         const s = Math.max(1, cur.startLine || 1);
         const e = Math.max(s, cur.endLine || s);
         const existing = prev[cur.botId];
@@ -850,7 +1095,7 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
       setCursorAnimLineByBot((prev) => {
         const next = { ...prev };
         let changed = false;
-        for (const cur of cursorsOnActiveFile) {
+        for (const cur of effectiveDisplayCursors) {
           const s = Math.max(1, cur.startLine || 1);
           const e = Math.max(s, cur.endLine || s);
           const target = cur.activeLine && cur.activeLine >= s && cur.activeLine <= e ? cur.activeLine : e;
@@ -865,22 +1110,22 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
         }
         return changed ? next : prev;
       });
-    }, 115);
+    }, 95);
 
     return () => window.clearInterval(timer);
-  }, [cursorsOnActiveFile]);
+  }, [effectiveDisplayCursors, activeWriteOverlay]);
 
   useEffect(() => {
     const container = codeViewerRef.current;
-    if (!container || cursorsOnActiveFile.length === 0) {
+    if (!container || effectiveDisplayCursors.length === 0) {
       setCursorCoordsByBot({});
       return;
     }
     const nextCoords: Record<string, { top: number; left: number; line: number }> = {};
-    for (const cur of cursorsOnActiveFile) {
+    for (const cur of effectiveDisplayCursors) {
       const targetLine = Math.max(
         1,
-        cursorAnimLineByBot[cur.botId] ?? cur.activeLine ?? cur.startLine ?? 1,
+        activeWriteOverlay?.activeLine ?? cursorAnimLineByBot[cur.botId] ?? cur.activeLine ?? cur.startLine ?? 1,
       );
       const rowEl = container.querySelector(
         `[data-line-number="${targetLine}"]`,
@@ -889,20 +1134,27 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
         const textEl = rowEl.querySelector('.code-line-text') as HTMLElement | null;
         const rowTop = rowEl.offsetTop;
         const rowHeight = rowEl.offsetHeight || 19;
-        const maxLeft = Math.max(68, (container.clientWidth || 320) - 140);
+        const maxLeft = Math.max(72, (container.clientWidth || 360) - 90);
         const textRight = textEl
-          ? textEl.offsetLeft + Math.min(textEl.offsetWidth, 260)
+          ? textEl.offsetLeft + textEl.offsetWidth
           : 92;
-        const left = Math.min(maxLeft, Math.max(58, textRight + 8));
+        const left = Math.min(maxLeft, Math.max(58, textRight + 6));
         nextCoords[cur.botId] = {
           top: rowTop + Math.max(2, rowHeight * 0.25),
           left,
           line: targetLine,
         };
+        if (activeWriteOverlay) {
+          const viewBottom = container.scrollTop + container.clientHeight - 48;
+          const viewTop = container.scrollTop + 24;
+          if (rowTop > viewBottom || rowTop < viewTop) {
+            container.scrollTop = Math.max(0, rowTop - container.clientHeight * 0.6);
+          }
+        }
       }
     }
     setCursorCoordsByBot(nextCoords);
-  }, [cursorsOnActiveFile, cursorAnimLineByBot, content, activeFilePath, wordWrap]);
+  }, [effectiveDisplayCursors, cursorAnimLineByBot, activeWriteOverlay, content, activeFilePath, wordWrap]);
 
   const sendRangeToAi = () => {
     if (!activeFilePath) return;
@@ -1476,7 +1728,7 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
                 </div>
               )}
             </div>
-            {errMsg && <div style={{ padding: '8px 12px', color: 'var(--danger)', fontSize: 12 }}>{errMsg}</div>}
+            {errMsg && !activeWriteOverlay && <div style={{ padding: '8px 12px', color: 'var(--danger)', fontSize: 12 }}>{errMsg}</div>}
             {statusMsg && <div style={{ padding: '6px 12px', color: 'var(--ok)', fontSize: 12 }}>{statusMsg}</div>}
 
             {pendingRiskConfirm && (
@@ -1798,13 +2050,17 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
                   data-testid="code-viewer-lines"
                   style={{ position: 'relative' }}
                 >
-                  {lines.map((lnText, idx) => {
+                  {(activeWriteOverlay ? activeWriteOverlay.lines : lines).map((lnText, idx) => {
                     const lineNo = idx + 1;
                     const isSel = selStart !== null && selEnd !== null && lineNo >= selStart && lineNo <= selEnd;
-                    const activeBotOnLine = cursorsOnActiveFile.find((cur) => {
-                      const animLn = cursorAnimLineByBot[cur.botId] ?? cur.activeLine;
+                    const activeBotOnLine = effectiveDisplayCursors.find((cur) => {
+                      const animLn =
+                        activeWriteOverlay?.activeLine ?? cursorAnimLineByBot[cur.botId] ?? cur.activeLine;
                       return animLn === lineNo;
                     });
+                    const isLiveCaretLine = Boolean(
+                      activeWriteOverlay && activeWriteOverlay.activeLine === lineNo,
+                    );
                     const isAi =
                       (highlightRange !== null &&
                         lineNo >= highlightRange.start &&
@@ -1830,18 +2086,29 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
                         onClick={(ev) => handleLineClick(lineNo, ev.shiftKey)}
                       >
                         <span className="code-line-num">{lineNo}</span>
-                        <span
-                          className="code-line-text hljs"
-                          dangerouslySetInnerHTML={{ __html: renderHighlightedLine(lnText, lang) }}
-                        />
+                        <span className="code-line-text hljs">
+                          <span dangerouslySetInnerHTML={{ __html: renderHighlightedLine(lnText, lang) }} />
+                          {isLiveCaretLine && (
+                            <span
+                              className="code-live-typing-caret"
+                              style={{ backgroundColor: activeWriteOverlay?.color || '#3b82f6' }}
+                              aria-hidden="true"
+                            />
+                          )}
+                        </span>
                       </div>
                     );
                   })}
 
-                  {cursorsOnActiveFile.length > 0 && (
+                  {effectiveDisplayCursors.length > 0 && (
                     <div className="code-agent-cursor-layer" data-testid="code-agent-cursor-layer" aria-hidden="true">
-                      {cursorsOnActiveFile.map((cur) => {
-                        const animLine = cursorAnimLineByBot[cur.botId] ?? cur.activeLine ?? cur.startLine ?? 1;
+                      {effectiveDisplayCursors.map((cur) => {
+                        const animLine =
+                          activeWriteOverlay?.activeLine ??
+                          cursorAnimLineByBot[cur.botId] ??
+                          cur.activeLine ??
+                          cur.startLine ??
+                          1;
                         const coords = cursorCoordsByBot[cur.botId] || {
                           top: Math.max(8, (animLine - 1) * 19 + 4),
                           left: 112,

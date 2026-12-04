@@ -1789,8 +1789,23 @@ select {
   display: inline-flex;
   align-items: flex-start;
   gap: 4px;
-  transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: transform 65ms linear;
   will-change: transform;
+}
+
+.code-live-typing-caret {
+  display: inline-block;
+  width: 2px;
+  height: 14px;
+  margin-left: 1px;
+  vertical-align: text-bottom;
+  border-radius: 1px;
+  animation: code-caret-blink 0.85s steps(2, start) infinite;
+}
+
+@keyframes code-caret-blink {
+  0%, 45% { opacity: 1; }
+  50%, 100% { opacity: 0.18; }
 }
 
 .code-agent-cursor-tag {

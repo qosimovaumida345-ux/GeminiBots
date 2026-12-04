@@ -1,5 +1,6 @@
 export const DEFAULT_IMAGE_API_BASE_URL = 'https://img-gen-api-5r9w.onrender.com';
 export const DEFAULT_IMAGE_MODEL = 'gemini-web-image';
+export const DEFAULT_CLOUDFLARE_IMAGE_MODEL = '@cf/black-forest-labs/flux-1-schnell';
 export const DEFAULT_IMAGE_TIMEOUT_MS = 150_000;
 
 export interface ImageGenApiConfig {
@@ -7,12 +8,19 @@ export interface ImageGenApiConfig {
   apiKey: string;
 }
 
+export interface CloudflareImageApiConfig {
+  accountId: string;
+  apiToken: string;
+  model: string;
+  workerUrl: string;
+}
+
 export interface ImageGenerationRequest {
   prompt: string;
   n?: number;
   model?: string;
   response_format?: 'b64_json' | 'url';
-  provider?: 'web' | 'mock';
+  provider?: 'cloudflare' | 'web' | 'mock';
 }
 
 export interface ImageGenerationDataItem {
@@ -48,6 +56,23 @@ export function resolveImageApiConfig(env: NodeJS.ProcessEnv = process.env): Ima
   return { baseUrl, apiKey };
 }
 
+export function resolveCloudflareImageConfig(
+  env: NodeJS.ProcessEnv = process.env,
+): CloudflareImageApiConfig {
+  const accountId = (env.CLOUDFLARE_ACCOUNT_ID || '').trim();
+  const apiToken = (env.CLOUDFLARE_API_TOKEN || '').trim();
+  const model =
+    (env.CLOUDFLARE_IMAGE_MODEL || DEFAULT_CLOUDFLARE_IMAGE_MODEL).trim() ||
+    DEFAULT_CLOUDFLARE_IMAGE_MODEL;
+  const workerUrl = (env.CLOUDFLARE_IMAGE_WORKER_URL || '').trim().replace(/\/+$/, '');
+  return { accountId, apiToken, model, workerUrl };
+}
+
+export function isCloudflareImageConfigured(env: NodeJS.ProcessEnv = process.env): boolean {
+  const cfg = resolveCloudflareImageConfig(env);
+  return Boolean(cfg.workerUrl || (cfg.accountId && cfg.apiToken));
+}
+
 function sanitizeImageErrorMessage(raw: string, baseUrl: string): string {
   let out = raw.trim();
   if (baseUrl) {
@@ -55,6 +80,7 @@ function sanitizeImageErrorMessage(raw: string, baseUrl: string): string {
   }
   out = out.replace(/https?:\/\/img-gen-api[^\s"']*/gi, 'image-service');
   out = out.replace(/\bgk_[A-Za-z0-9_-]{8,}\b/g, '[redacted-key]');
+  out = out.replace(/\b[0-9a-f]{32}\b/gi, '[redacted-account]');
   return out;
 }
 
@@ -118,6 +144,162 @@ function createCombinedTimeoutSignal(timeoutMs: number, externalSignal?: AbortSi
   };
 }
 
+function cleanBase64Payload(raw: string): string {
+  const trimmed = raw.trim();
+  const idx = trimmed.indexOf(';base64,');
+  if (idx !== -1) {
+    return trimmed.slice(idx + ';base64,'.length).trim();
+  }
+  return trimmed;
+}
+
+export async function generateImagesViaCloudflare(
+  req: { prompt: string; n: number; model?: string },
+  opts: {
+    fetchFn?: typeof fetch;
+    env?: NodeJS.ProcessEnv;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  } = {},
+): Promise<ImageGenerationResponse> {
+  const cfg = resolveCloudflareImageConfig(opts.env);
+  if (!cfg.workerUrl && (!cfg.accountId || !cfg.apiToken)) {
+    throw new ImageGenApiError(
+      503,
+      'image_api_unconfigured',
+      'Cloudflare Workers AI image credentials (CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_API_TOKEN) are not configured.',
+    );
+  }
+
+  const fetchImpl = opts.fetchFn ?? fetch;
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_IMAGE_TIMEOUT_MS;
+  const requestedModel = (req.model || '').trim();
+  const effectiveModel = requestedModel.startsWith('@cf/') ? requestedModel : cfg.model;
+  const endpointUrl =
+    cfg.workerUrl ||
+    `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(cfg.accountId)}/ai/run/${effectiveModel}`;
+  const isFluxSchnell = effectiveModel.includes('flux-1-schnell');
+
+  const { signal, cleanup, wasTimedOut } = createCombinedTimeoutSignal(timeoutMs, opts.signal);
+  try {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (cfg.apiToken) {
+      headers.Authorization = `Bearer ${cfg.apiToken}`;
+    }
+
+    const requestBody = isFluxSchnell
+      ? { prompt: req.prompt, steps: 6 }
+      : { prompt: req.prompt, width: 1024, height: 1024 };
+
+    const tasks = Array.from({ length: req.n }, async () => {
+      const resp = await fetchImpl(endpointUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(requestBody),
+        signal,
+      });
+
+      const ct = (resp.headers.get('content-type') || '').toLowerCase();
+      if (!resp.ok) {
+        const errText = await resp.text().catch(() => '');
+        const parsed = parseUpstreamErrorPayload(errText);
+        let cfMsg = parsed.message;
+        try {
+          const cfJson = JSON.parse(errText) as any;
+          const firstErr = Array.isArray(cfJson?.errors) ? cfJson.errors[0] : null;
+          if (firstErr?.message) {
+            cfMsg = String(firstErr.message);
+          }
+        } catch {
+          // Non-JSON Cloudflare error body
+        }
+        const cleaned = sanitizeImageErrorMessage(
+          cfMsg || `Cloudflare Workers AI returned HTTP ${resp.status}`,
+          endpointUrl,
+        );
+        if (resp.status === 401 || resp.status === 403) {
+          throw new ImageGenApiError(
+            502,
+            'upstream_auth_error',
+            'Cloudflare Workers AI rejected credentials. Check CLOUDFLARE_API_TOKEN permissions (Workers AI: Read/Edit).',
+          );
+        }
+        if (resp.status === 400 || resp.status === 422) {
+          throw new ImageGenApiError(422, 'invalid_request', cleaned);
+        }
+        throw new ImageGenApiError(502, 'upstream_error', cleaned);
+      }
+
+      if (ct.startsWith('image/') || ct === 'application/octet-stream') {
+        const bytes = Buffer.from(await resp.arrayBuffer());
+        if (bytes.length === 0) {
+          throw new ImageGenApiError(502, 'upstream_error', 'Cloudflare Workers AI returned empty image bytes.');
+        }
+        return {
+          url: null,
+          b64_json: bytes.toString('base64'),
+          revised_prompt: null,
+        } satisfies ImageGenerationDataItem;
+      }
+
+      const jsonBody = (await resp.json()) as any;
+      if (jsonBody?.success === false) {
+        const firstErr = Array.isArray(jsonBody?.errors) ? jsonBody.errors[0] : null;
+        const msg = sanitizeImageErrorMessage(
+          String(firstErr?.message || jsonBody?.error || 'Cloudflare Workers AI generation failed'),
+          endpointUrl,
+        );
+        throw new ImageGenApiError(502, 'upstream_error', msg);
+      }
+      const rawB64 =
+        (typeof jsonBody?.result?.image === 'string' && jsonBody.result.image) ||
+        (typeof jsonBody?.image === 'string' && jsonBody.image) ||
+        (typeof jsonBody?.data?.[0]?.b64_json === 'string' && jsonBody.data[0].b64_json) ||
+        '';
+      const cleanedB64 = cleanBase64Payload(rawB64);
+      if (!cleanedB64) {
+        throw new ImageGenApiError(502, 'upstream_error', 'Cloudflare Workers AI returned empty image payload.');
+      }
+      return {
+        url: null,
+        b64_json: cleanedB64,
+        revised_prompt: null,
+      } satisfies ImageGenerationDataItem;
+    });
+
+    const data = await Promise.all(tasks);
+    return {
+      created: Math.floor(Date.now() / 1000),
+      model: effectiveModel,
+      provider: 'cloudflare-flux',
+      data,
+    };
+  } catch (err: any) {
+    if (err instanceof ImageGenApiError) {
+      throw err;
+    }
+    if (wasTimedOut()) {
+      throw new ImageGenApiError(
+        504,
+        'upstream_timeout',
+        'Cloudflare Workers AI image generation timed out. Please try again.',
+      );
+    }
+    if (opts.signal?.aborted) {
+      throw new ImageGenApiError(499, 'request_aborted', 'Image generation request was canceled.');
+    }
+    throw new ImageGenApiError(
+      502,
+      'upstream_error',
+      sanitizeImageErrorMessage(`Cloudflare Workers AI unreachable: ${err?.message || err}`, endpointUrl),
+    );
+  } finally {
+    cleanup();
+  }
+}
+
 export async function generateImagesViaApi(
   req: ImageGenerationRequest,
   opts: {
@@ -137,15 +319,50 @@ export async function generateImagesViaApi(
     throw new ImageGenApiError(422, 'invalid_request', 'Image count n must be an integer between 1 and 4.');
   }
 
+  const requestedModel = (req.model || '').trim();
+  const cfConfigured = isCloudflareImageConfigured(opts.env);
   const { baseUrl, apiKey } = resolveImageApiConfig(opts.env);
+  const preferCloudflare =
+    req.provider === 'cloudflare' ||
+    (req.provider !== 'mock' &&
+      req.provider !== 'web' &&
+      cfConfigured &&
+      (!requestedModel ||
+        requestedModel.startsWith('@cf/') ||
+        requestedModel === 'cloudflare-flux-1-schnell' ||
+        requestedModel === DEFAULT_IMAGE_MODEL));
+
+  if (req.provider === 'cloudflare' || preferCloudflare) {
+    try {
+      return await generateImagesViaCloudflare(
+        { prompt, n: rawN, model: requestedModel },
+        opts,
+      );
+    } catch (cfErr: any) {
+      if (
+        req.provider === 'cloudflare' ||
+        cfErr?.statusCode === 499 ||
+        cfErr?.statusCode === 422 ||
+        !apiKey
+      ) {
+        throw cfErr;
+      }
+      // Fall through cleanly to gemini-web-image if configured and Cloudflare failed transiently
+    }
+  }
+
   if (!apiKey) {
-    throw new ImageGenApiError(503, 'image_api_unconfigured', 'IMAGE_API_KEY is not configured on cloud proxy.');
+    throw new ImageGenApiError(
+      503,
+      'image_api_unconfigured',
+      'Neither CLOUDFLARE_API_TOKEN nor IMAGE_API_KEY is configured on cloud proxy.',
+    );
   }
 
   const fetchImpl = opts.fetchFn ?? fetch;
   const timeoutMs = opts.timeoutMs ?? DEFAULT_IMAGE_TIMEOUT_MS;
   const responseFormat = req.response_format ?? 'b64_json';
-  const model = (req.model || DEFAULT_IMAGE_MODEL).trim() || DEFAULT_IMAGE_MODEL;
+  const model = requestedModel && !requestedModel.startsWith('@cf/') ? requestedModel : DEFAULT_IMAGE_MODEL;
 
   const payload: Record<string, unknown> = {
     prompt,
