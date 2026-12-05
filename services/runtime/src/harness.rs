@@ -2229,7 +2229,7 @@ pub async fn run_worktree_hypothesis_race(
 
     // Check git repository
     let (rev_code, top_out, _, _) =
-        run_scoped_command(workspace_root, "git rev-parse --show-toplevel", 5_000, None).await?;
+        run_scoped_command(workspace_root, "git rev-parse --show-toplevel", 20_000, None).await?;
     if rev_code != 0 || top_out.trim().is_empty() {
         return Err(anyhow!(
             "worktree_race requires a git repository with at least one commit"
@@ -2327,7 +2327,7 @@ pub async fn run_worktree_hypothesis_race(
             let _ = std::fs::remove_dir_all(wt_dir);
         }
     }
-    let _ = run_scoped_command(workspace_root, "git worktree prune", 5_000, None).await;
+    let _ = run_scoped_command(workspace_root, "git worktree prune", 20_000, None).await;
     let _ = std::fs::remove_dir_all(&race_base);
 
     // Pick fastest passing winner
@@ -3606,7 +3606,7 @@ fn handles_valid_input() {
             .unwrap();
         let sid = started.get("shell_id").and_then(|v| v.as_str()).unwrap().to_string();
         let mut out = serde_json::json!({});
-        for _ in 0..80 {
+        for _ in 0..300 {
             out = mgr
                 .handle_tool(dir.path(), &json!({ "action": "output", "shell_id": sid }))
                 .await
@@ -3616,7 +3616,10 @@ fn handles_valid_input() {
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        assert!(out["output"].as_str().unwrap_or("").contains("harness_bg_ok"));
+        assert!(
+            out["output"].as_str().unwrap_or("").contains("harness_bg_ok"),
+            "Expected bg_shell output to contain harness_bg_ok, got: {out}"
+        );
         let stopped = mgr
             .handle_tool(dir.path(), &json!({ "action": "stop", "shell_id": sid }))
             .await
@@ -3683,12 +3686,12 @@ fn handles_valid_input() {
         let dir = tempdir().unwrap();
         let ws = dir.path();
         std::fs::write(ws.join("calc.js"), "console.log(1);\n").unwrap();
-        // Init minimal git repo with initial commit
-        assert_eq!(run_scoped_command(ws, "git init", 5_000, None).await.unwrap().0, 0);
-        assert_eq!(run_scoped_command(ws, "git config user.name \"Test\"", 5_000, None).await.unwrap().0, 0);
-        assert_eq!(run_scoped_command(ws, "git config user.email \"t@example.com\"", 5_000, None).await.unwrap().0, 0);
-        assert_eq!(run_scoped_command(ws, "git add calc.js", 5_000, None).await.unwrap().0, 0);
-        assert_eq!(run_scoped_command(ws, "git commit -m \"init\"", 5_000, None).await.unwrap().0, 0);
+        // Init minimal git repo with initial commit (generous timeout for loaded CI Windows runners)
+        assert_eq!(run_scoped_command(ws, "git init", 25_000, None).await.unwrap().0, 0);
+        assert_eq!(run_scoped_command(ws, "git config user.name \"Test\"", 25_000, None).await.unwrap().0, 0);
+        assert_eq!(run_scoped_command(ws, "git config user.email \"t@example.com\"", 25_000, None).await.unwrap().0, 0);
+        assert_eq!(run_scoped_command(ws, "git add calc.js", 25_000, None).await.unwrap().0, 0);
+        assert_eq!(run_scoped_command(ws, "git commit -m \"init\"", 25_000, None).await.unwrap().0, 0);
 
         let res = run_worktree_hypothesis_race(
             ws,
