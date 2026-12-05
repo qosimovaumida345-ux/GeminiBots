@@ -72,5 +72,12 @@ describe('Gemini Bots Web Catalog & SSR Render', () => {
 
     expect(videoStat.isFile()).toBe(true);
     expect(videoStat.size).toBeGreaterThan(5_000_000);
+
+    // Ensure inline showcase video classes actually exist in web.css and fit cleanly at 100% 16:9
+    const css = fs.readFileSync(path.resolve(process.cwd(), 'src/styles/web.css'), 'utf8');
+    expect(css).toContain('.video-viewport');
+    expect(css).toContain('.showcase-video-el');
+    expect(css).toMatch(/\.showcase-video-el[\s\S]*width:\s*100%/);
+    expect(css).toMatch(/\.showcase-video-el[\s\S]*object-fit:\s*contain/);
   });
 });
