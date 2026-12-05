@@ -1038,6 +1038,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
         user_prompt: z.string().trim().min(1),
         system_prompt: z.string().optional(),
         image_mode: z.boolean().optional(),
+        goal_mode: z.boolean().optional(),
         history: z
           .array(
             z.object({
@@ -1075,6 +1076,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       userPrompt: body.user_prompt,
       systemPrompt: body.system_prompt,
       imageMode: body.image_mode,
+      goalMode: body.goal_mode,
       history: body.history,
       workspaceContext: body.workspace_context,
     });

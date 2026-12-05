@@ -241,7 +241,11 @@ export type RunEventKind =
   | 'skills_loaded'
   | 'memory_saved'
   | 'subagent_started'
+  | 'subagent_reopened'
   | 'subagent_completed'
+  | 'team_mailbox_message'
+  | 'goal_continuation_enforced'
+  | 'run_retrying'
   | 'council_round'
   | 'council_verdict'
   | 'hallucination_check'
@@ -414,6 +418,11 @@ export interface WorkerReportItem {
   joined_notice?: string | null;
   status?: string;
   phase?: string;
+  role?: string;
+  mode?: string;
+  changed_files?: string[];
+  review_status?: string;
+  rounds?: number;
   report?: string;
   summary?: string;
   evidence_count?: number;

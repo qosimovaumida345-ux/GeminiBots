@@ -1677,14 +1677,11 @@ async fn start_run(
     let nonce = state
         .runs
         .scope_nonce_for_conv(&body.conversation_id, &fallback_nonce);
-    let default_steps = if body.boost_mode
-        || body.goal_mode
-        || body.swarm_mode
-        || body.teamwork_mode
-        || body.computer_mode
-        || body.council_mode
-        || body.nightshift_mode
-    {
+    let default_steps = if body.goal_mode {
+        96
+    } else if body.swarm_mode || body.teamwork_mode || body.nightshift_mode {
+        48
+    } else if body.boost_mode || body.computer_mode || body.council_mode {
         28
     } else {
         24
@@ -1922,6 +1919,7 @@ async fn start_run(
                 reasoning_effort: req.reasoning_effort.clone(),
                 user_prompt: req.user_prompt.clone(),
                 image_mode: req.image_mode,
+                goal_mode: req.goal_mode,
             },
         );
         return Ok(Json(json!({

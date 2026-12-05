@@ -128,7 +128,7 @@ import { FolderTreeViewer } from './components/FolderTreeViewer';
 import { ImageGenerationCard } from './components/ImageGenerationCard';
 import { ActivityVisualizer } from './components/ActivityVisualizer';
 import { ThinkingDrawer, type ThinkingStepTelemetry } from './components/ThinkingDrawer';
-import { LivePlanAndSubagents, type PlanStepItem, type SubagentLaneItem } from './components/LivePlanAndSubagents';
+import { LivePlanAndSubagents, type PlanStepItem, type SubagentLaneItem, type TeamMailboxFeedItem } from './components/LivePlanAndSubagents';
 import { AnalyticsView } from './components/AnalyticsView';
 import { CheckpointsDrawer } from './components/CheckpointsDrawer';
 import { CompareArenaView } from './components/CompareArenaView';
@@ -193,6 +193,7 @@ const EMPTY_MESSAGES: ChatMessage[] = [];
 const EMPTY_EVENTS: RunEvent[] = [];
 const EMPTY_PLANS: PlanStepItem[] = [];
 const EMPTY_SUBAGENTS: SubagentLaneItem[] = [];
+const EMPTY_TEAM_MAILBOX: TeamMailboxFeedItem[] = [];
 const EMPTY_CHANGED_FILES: Record<string, ChangedFileEntry> = {};
 const EMPTY_AGENT_CURSORS: Record<string, AgentCodeCursor> = {};
 const EMPTY_QUEUE: QueuedRunInfo[] = [];
@@ -669,6 +670,7 @@ export function App() {
   const [eventsByConv, setEventsByConv] = useState<Record<string, RunEvent[]>>({});
   const [plansByConv, setPlansByConv] = useState<Record<string, PlanStepItem[]>>({});
   const [subagentsByConv, setSubagentsByConv] = useState<Record<string, SubagentLaneItem[]>>({});
+  const [teamMailboxByConv, setTeamMailboxByConv] = useState<Record<string, TeamMailboxFeedItem[]>>({});
   const [pendingApprovalByConv, setPendingApprovalByConv] = useState<
     Record<string, ApprovalRequestPayload | null>
   >({});
@@ -914,6 +916,10 @@ export function App() {
     () => subagentsByConv[activeConvId] ?? EMPTY_SUBAGENTS,
     [subagentsByConv, activeConvId],
   );
+  const liveTeamMailbox = useMemo(
+    () => teamMailboxByConv[activeConvId] ?? EMPTY_TEAM_MAILBOX,
+    [teamMailboxByConv, activeConvId],
+  );
   const changedFiles = useMemo(
     () => changedFilesByConv[activeConvId] ?? EMPTY_CHANGED_FILES,
     [changedFilesByConv, activeConvId],
@@ -1027,6 +1033,16 @@ export function App() {
     updater: SubagentLaneItem[] | ((prev: SubagentLaneItem[]) => SubagentLaneItem[]),
   ) => {
     setSubagentsByConv((prev) => {
+      const cur = prev[convId] ?? [];
+      const next = typeof updater === 'function' ? updater(cur) : updater;
+      return { ...prev, [convId]: next };
+    });
+  };
+  const setTeamMailboxForConv = (
+    convId: string,
+    updater: TeamMailboxFeedItem[] | ((prev: TeamMailboxFeedItem[]) => TeamMailboxFeedItem[]),
+  ) => {
+    setTeamMailboxByConv((prev) => {
       const cur = prev[convId] ?? [];
       const next = typeof updater === 'function' ? updater(cur) : updater;
       return { ...prev, [convId]: next };
@@ -2771,6 +2787,14 @@ export function App() {
         if (verdictText) setVerdictsForConv(targetConvId, verdictText);
       } else if (ev.kind === 'subagent_started') {
         const roundVal = typeof ev.payload?.round === 'number' ? ev.payload.round : undefined;
+        const roleVal = ev.payload?.role ? String(ev.payload.role) : undefined;
+        const modeVal = ev.payload?.mode ? String(ev.payload.mode) : undefined;
+        const filesVal = Array.isArray(ev.payload?.files)
+          ? (ev.payload.files as unknown[]).map((f) => String(f))
+          : Array.isArray(ev.payload?.changed_files)
+            ? (ev.payload.changed_files as unknown[]).map((f) => String(f))
+            : undefined;
+        const reviewStatusVal = ev.payload?.review_status ? String(ev.payload.review_status) : undefined;
         const rawName =
           ev.payload?.bot_name || ev.payload?.member
             ? String(ev.payload?.bot_name || ev.payload?.member)
@@ -2819,10 +2843,83 @@ export function App() {
             status: 'running',
             round: roundVal,
             stance: ev.payload?.stance ? String(ev.payload.stance) : undefined,
+            role: roleVal,
+            mode: modeVal,
+            changed_files: filesVal,
+            review_status: reviewStatusVal,
           },
         ]);
+      } else if (ev.kind === 'subagent_reopened') {
+        const tid = String(ev.payload?.task_id || '');
+        const memberName = String(ev.payload?.bot_name || ev.payload?.member || 'Teammate');
+        const verdict = ev.payload?.review_verdict ? String(ev.payload.review_verdict) : 'changes_requested';
+        setSubagentsForConv(targetConvId, (prev) =>
+          prev.map((s) =>
+            (tid && s.task_id === tid) || s.bot_name?.toLowerCase() === memberName.toLowerCase()
+              ? { ...s, status: 'needs_revision', review_status: verdict }
+              : s,
+          ),
+        );
+        setRunStatusForConv(targetConvId, (cur) => ({
+          ...cur,
+          text: `Reopened @${memberName} for revision...`,
+        }));
+      } else if (ev.kind === 'team_mailbox_message') {
+        const fromName = String(ev.payload?.from || 'coordinator');
+        const toName = String(ev.payload?.to || 'teammate');
+        const body = String(ev.payload?.body || ev.summary || '');
+        const verdict = ev.payload?.review_verdict ? String(ev.payload.review_verdict) : null;
+        const msgId = `mb_${ev.seq}_${toName}`;
+        setTeamMailboxForConv(targetConvId, (prev) => [
+          ...prev.filter((m) => m.id !== msgId),
+          {
+            id: msgId,
+            from: fromName,
+            to: toName,
+            body,
+            review_verdict: verdict,
+            resumed: Boolean(ev.payload?.resumed),
+          },
+        ]);
+        if (verdict) {
+          setSubagentsForConv(targetConvId, (prev) =>
+            prev.map((s) =>
+              s.bot_name?.toLowerCase() === toName.toLowerCase() || s.bot_name?.toLowerCase() === fromName.toLowerCase()
+                ? { ...s, review_status: verdict }
+                : s,
+            ),
+          );
+        }
+      } else if (ev.kind === 'goal_continuation_enforced') {
+        const n = Number(ev.payload?.nudge_count ?? 1);
+        setRunStatusForConv(targetConvId, (cur) => ({
+          ...cur,
+          state: 'running',
+          text: `Goal Mode: enforcing completion continuation (#${n})...`,
+        }));
+      } else if (ev.kind === 'run_retrying') {
+        const waitSecs = Number(ev.payload?.wait_secs ?? 2);
+        const attempt = Number(ev.payload?.attempt ?? 1);
+        setRunStatusForConv(targetConvId, (cur) => ({
+          ...cur,
+          state: 'running',
+          text: `Transient network/stream issue — retrying in ${waitSecs}s (attempt ${attempt})...`,
+        }));
       } else if (ev.kind === 'subagent_completed') {
         const roundVal = typeof ev.payload?.round === 'number' ? ev.payload.round : undefined;
+        const roleVal = ev.payload?.role ? String(ev.payload.role) : undefined;
+        const modeVal = ev.payload?.mode ? String(ev.payload.mode) : undefined;
+        const changedFilesVal = Array.isArray(ev.payload?.changed_files)
+          ? (ev.payload.changed_files as unknown[]).map((f) => String(f))
+          : undefined;
+        const reviewStatusVal = ev.payload?.review_status ? String(ev.payload.review_status) : undefined;
+        const roundsVal = typeof ev.payload?.rounds === 'number' ? ev.payload.rounds : undefined;
+        const laneStatus: SubagentLaneItem['status'] =
+          ev.payload?.status === 'failed'
+            ? 'failed'
+            : ev.payload?.status === 'canceled'
+              ? 'canceled'
+              : 'completed';
         const rawName =
           ev.payload?.bot_name || ev.payload?.member
             ? String(ev.payload?.bot_name || ev.payload?.member)
@@ -2872,7 +2969,7 @@ export function App() {
               idx === fallbackIdx
                 ? {
                     ...s,
-                    status: 'completed',
+                    status: laneStatus,
                     bot_name: bName || s.bot_name,
                     caller_bot_id: callerId ?? s.caller_bot_id,
                     caller_bot_name: callerName ?? s.caller_bot_name,
@@ -2883,6 +2980,11 @@ export function App() {
                     report: repText ?? s.report,
                     round: roundVal ?? s.round,
                     stance: stanceVal ?? s.stance,
+                    role: roleVal ?? s.role,
+                    mode: modeVal ?? s.mode,
+                    changed_files: changedFilesVal ?? s.changed_files,
+                    review_status: reviewStatusVal ?? s.review_status,
+                    rounds: roundsVal ?? s.rounds,
                   }
                 : s,
             );
@@ -2899,11 +3001,16 @@ export function App() {
               delegated_goal: goalStr,
               goal: goalStr,
               joined_notice: joinedNotice,
-              status: 'completed',
+              status: laneStatus,
               evidence_count: Number(ev.payload?.evidence_count ?? 0),
               report: repText,
               round: roundVal,
               stance: stanceVal,
+              role: roleVal,
+              mode: modeVal,
+              changed_files: changedFilesVal,
+              review_status: reviewStatusVal,
+              rounds: roundsVal,
             },
           ];
         });
@@ -2917,12 +3024,17 @@ export function App() {
           delegated_goal: goalStr,
           goal: goalStr,
           joined_notice: joinedNotice,
-          status: 'completed',
+          status: laneStatus,
           report: repText,
           summary: repText,
           evidence_count: Number(ev.payload?.evidence_count ?? 0),
           round: roundVal,
           stance: stanceVal,
+          role: roleVal,
+          mode: modeVal,
+          changed_files: changedFilesVal,
+          review_status: reviewStatusVal,
+          rounds: roundsVal,
         };
         setMessagesForConv(targetConvId, (prev) =>
           prev.map((m) =>
@@ -3742,6 +3854,7 @@ export function App() {
       setEventsForConv(sendingConvId, []);
       setPlansForConv(sendingConvId, []);
       setSubagentsForConv(sendingConvId, []);
+      setTeamMailboxForConv(sendingConvId, []);
       setVerdictsForConv(sendingConvId, null);
       setFailedTermForConv(sendingConvId, null);
       setImageJobsForConv(sendingConvId, {});
@@ -6530,9 +6643,29 @@ export function App() {
                                                   size={26}
                                                 />
                                                 <span className="badge">{targetName}</span>
+                                                {rep.role && <span className="team-pill-badge">{rep.role}</span>}
+                                                {rep.mode && (
+                                                  <span className={`team-pill-badge ${rep.mode === 'implement' ? 'mode-implement' : rep.mode === 'review' ? 'mode-review' : ''}`}>
+                                                    {rep.mode}
+                                                  </span>
+                                                )}
+                                                {rep.review_status && rep.review_status !== 'pending' && (
+                                                  <span className={`team-pill-badge ${rep.review_status === 'approved' ? 'verdict-approved' : 'verdict-changes'}`}>
+                                                    {rep.review_status === 'approved' ? 'Approved' : 'Revision requested'}
+                                                  </span>
+                                                )}
                                               </div>
-                                              <span className="badge ok" style={{ flexShrink: 0 }}>Reported</span>
+                                              <span className="badge ok" style={{ flexShrink: 0 }}>
+                                                {rep.rounds && rep.rounds > 1 ? `Reported (Rev #${rep.rounds})` : 'Reported'}
+                                              </span>
                                             </div>
+                                            {Array.isArray(rep.changed_files) && rep.changed_files.length > 0 && (
+                                              <div className="team-pill-row">
+                                                {rep.changed_files.slice(0, 6).map((cf) => (
+                                                  <span key={cf} className="team-pill-badge">{cf}</span>
+                                                ))}
+                                              </div>
+                                            )}
                                             {reportBody && (
                                               <div
                                                 className="reading-prose worker-report-markdown"
@@ -6708,6 +6841,7 @@ export function App() {
                           <LivePlanAndSubagents
                             planSteps={livePlanSteps}
                             subagents={liveSubagents}
+                            mailboxMessages={liveTeamMailbox}
                             bots={bots}
                             avatarMap={avatarMap}
                             defaultCallerName={activeBot?.name || 'Gemini'}

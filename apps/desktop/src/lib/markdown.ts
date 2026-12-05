@@ -306,12 +306,54 @@ md.renderer.rules.link_open = (tokens: any, idx: any, options: any, env: any, se
 };
 
 /**
+ * Strips raw textual tool-call markup or special model delimiters (<tool_call>,
+ * <minimax:tool_call>, <function_calls>, <invoke>, [TOOL_CALL], DeepSeek delimiters,
+ * or raw tool-call JSON payloads) so internal model calls never leak into chat UI.
+ */
+export function stripLeakedToolMarkup(raw: string, isStreaming = false): string {
+  if (!raw) return '';
+  let out = raw;
+  // Remove complete tagged tool-call blocks
+  out = out.replace(
+    /<(?:tool_call|minimax:tool_call|function_calls|function_call|tool_calls)\b[^>]*>[\s\S]*?<\/(?:tool_call|minimax:tool_call|function_calls|function_call|tool_calls)>/gi,
+    '',
+  );
+  out = out.replace(/<function=[^>]+>[\s\S]*?<\/function>/gi, '');
+  out = out.replace(/<invoke\b[^>]*>[\s\S]*?<\/invoke>/gi, '');
+  out = out.replace(/\[TOOL_CALLS?\][\s\S]*?\[\/TOOL_CALLS?\]/gi, '');
+  out = out.replace(/<｜tool▁calls▁begin｜>[\s\S]*?<｜tool▁calls▁end｜>/g, '');
+  out = out.replace(/<｜tool▁call▁begin｜>[\s\S]*?<｜tool▁call▁end｜>/g, '');
+  out = out.replace(/<\|tool_calls_begin\|>[\s\S]*?<\|tool_calls_end\|>/g, '');
+  out = out.replace(/<\|tool_call_begin\|>[\s\S]*?<\|tool_call_end\|>/g, '');
+  out = out.replace(/<!--\s*GOAL_(?:COMPLETE|CANCELLED)\s*-->/g, '');
+  out = out.replace(/(?:^|\n)\s*call:(?:default_api:)?[a-zA-Z_][a-zA-Z0-9_]*\s*\{[\s\S]*?\}\s*(?=\n|$)/g, '\n');
+
+  // Remove unclosed trailing tool-call tags (critical while streaming OR truncated output)
+  const unclosedIdx = out.search(
+    /<(?:tool_call|minimax:tool_call|function_calls|function_call|tool_calls)\b|<function=|<invoke\b|\[TOOL_CALLS?\]|<｜tool▁calls?▁begin｜>|<\|tool_calls?_begin\|>/i,
+  );
+  if (unclosedIdx >= 0) {
+    out = out.slice(0, unclosedIdx);
+  }
+  if (isStreaming) {
+    // Also hide partial opening tag suffix right at the stream edge (e.g. "<tool_ca")
+    out = out.replace(/<(?:tool_c|minimax:|function_|invoke|｜tool|!–)/i, '');
+  }
+
+  // Strip standalone fenced or bare JSON tool call objects containing both "name" and "arguments"/"parameters"
+  out = out.replace(/```(?:json|tool_call)?\s*\r?\n\s*\{[\s\S]*?"(?:name|function)"\s*:[\s\S]*?"(?:arguments|parameters|params)"\s*:[\s\S]*?\}\s*\r?\n```/gi, '');
+  out = out.replace(/(?:^|\n)\s*\{\s*"(?:name|function)"\s*:\s*"[a-zA-Z0-9_.:-]+"[\s\S]*?"(?:arguments|parameters|params)"\s*:[\s\S]*?\}\s*(?=\n|$)/g, '\n');
+  return out.replace(/\n{3,}/g, '\n\n').trimEnd();
+}
+
+/**
  * Balances unclosed fenced code blocks or dangling bold markers during token streaming
  * so streaming renders smoothly and matches the final single-pass render without visual jumps.
  */
 export function stabilizeStreamingMarkdown(raw: string, isStreaming: boolean): string {
-  if (!isStreaming) return raw;
-  let out = raw;
+  const cleaned = stripLeakedToolMarkup(raw, isStreaming);
+  if (!isStreaming) return cleaned;
+  let out = cleaned;
   const fenceMatches = out.match(/```/g);
   if (fenceMatches && fenceMatches.length % 2 === 1) {
     out += '\n```';

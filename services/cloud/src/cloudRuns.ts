@@ -75,6 +75,7 @@ export interface StartCloudRunInput {
   userPrompt: string;
   systemPrompt?: string;
   imageMode?: boolean;
+  goalMode?: boolean;
   history?: Array<{ role: 'user' | 'assistant' | 'system'; content: string }>;
   workspaceContext?: WorkspaceContextInput;
 }
@@ -589,7 +590,11 @@ export class CloudRunManager {
         }
 
         const messages = this.buildCloudConversationMessages(input, executionMode);
-        const maxSteps = executionMode === 'plan_only' ? 1 : 4;
+        const goalActive = Boolean(input.goalMode) || /(?:^|\s)\/goal(?:\s|$)/i.test(input.userPrompt);
+        const maxSteps = executionMode === 'plan_only' ? 1 : goalActive ? 14 : 8;
+        let goalNudges = 0;
+        let lengthContinues = 0;
+        let transientRetries = 0;
 
         for (let step = 0; step < maxSteps; step++) {
           if (ctrl.abortController.signal.aborted) {
@@ -614,22 +619,41 @@ export class CloudRunManager {
             bodyPayload.tool_choice = 'auto';
           }
 
-          const { upstreamResp, lastNetworkErr } = await callNimWithFallback({
-            fetchFn: this.fetchFn,
-            nimKey,
-            body: bodyPayload,
-            signal: ctrl.abortController.signal,
-          });
+          let turnResult: {
+            content: string;
+            reasoning: string;
+            toolCalls: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }>;
+            usage: Record<string, any> | null;
+            finishReason: string;
+          };
+          try {
+            const { upstreamResp, lastNetworkErr } = await callNimWithFallback({
+              fetchFn: this.fetchFn,
+              nimKey,
+              body: bodyPayload,
+              signal: ctrl.abortController.signal,
+            });
 
-          if (!upstreamResp) {
-            throw new Error(`Cloud upstream AI failed: ${lastNetworkErr?.message || lastNetworkErr || 'network error'}`);
-          }
-          if (!upstreamResp.ok) {
-            const errTxt = await upstreamResp.text().catch(() => '');
-            throw new Error(`Cloud AI error (${upstreamResp.status}): ${errTxt.slice(0, 400)}`);
-          }
+            if (!upstreamResp) {
+              throw new Error(`Cloud upstream AI failed: ${lastNetworkErr?.message || lastNetworkErr || 'network error'}`);
+            }
+            if (!upstreamResp.ok) {
+              const errTxt = await upstreamResp.text().catch(() => '');
+              throw new Error(`Cloud AI error (${upstreamResp.status}): ${errTxt.slice(0, 400)}`);
+            }
 
-          const turnResult = await this.consumeModelTurn(runId, upstreamResp, ctrl);
+            turnResult = await this.consumeModelTurn(runId, upstreamResp, ctrl);
+          } catch (stepErr: any) {
+            const msg = String(stepErr?.message || stepErr || '');
+            const isTransient = /(?:429|502|503|504|timeout|timed out|network|econnreset|socket|terminated)/i.test(msg);
+            if (isTransient && transientRetries < 2 && step + 1 < maxSteps && !ctrl.abortController.signal.aborted) {
+              transientRetries += 1;
+              await this.appendEvent(runId, 'step_started', `Transient Cloud error, retrying (${transientRetries}/2)...`, { step: step + 1 });
+              await new Promise((r) => setTimeout(r, transientRetries * 1500));
+              continue;
+            }
+            throw stepErr;
+          }
           if (turnResult.reasoning) {
             reasoningText = reasoningText ? `${reasoningText}\n${turnResult.reasoning}` : turnResult.reasoning;
           }
@@ -658,6 +682,37 @@ export class CloudRunManager {
 
           if (turnResult.toolCalls.length === 0 || executionMode === 'plan_only') {
             fullText += turnResult.content;
+            if (
+              executionMode !== 'plan_only' &&
+              turnResult.finishReason === 'length' &&
+              lengthContinues < 2 &&
+              step + 1 < maxSteps
+            ) {
+              lengthContinues += 1;
+              messages.push({ role: 'assistant', content: turnResult.content || '' });
+              messages.push({
+                role: 'user',
+                content: 'Your output reached max tokens (`length`). Continue cleanly from the exact point you stopped.',
+              });
+              continue;
+            }
+            if (
+              goalActive &&
+              executionMode !== 'plan_only' &&
+              goalNudges < 3 &&
+              step + 1 < maxSteps &&
+              !turnResult.content.includes('<!-- GOAL_COMPLETE -->') &&
+              !turnResult.content.includes('<!-- GOAL_CANCELLED -->')
+            ) {
+              goalNudges += 1;
+              await this.appendEvent(runId, 'goal_continuation_enforced', 'Goal Mode: continuing unfinished work on Cloud...', { step: step + 1, nudge: goalNudges });
+              messages.push({ role: 'assistant', content: turnResult.content || '' });
+              messages.push({
+                role: 'user',
+                content: 'GOAL MODE CONTINUATION: Do NOT stop halfway. Finish all remaining steps, verify everything, and end your final complete summary with <!-- GOAL_COMPLETE -->.',
+              });
+              continue;
+            }
             break;
           }
 
@@ -692,6 +747,7 @@ export class CloudRunManager {
       if (ctrl.abortController.signal.aborted) {
         throw Object.assign(new Error('Cloud run canceled by operator'), { isCanceled: true });
       }
+      fullText = fullText.replace(/<!--\s*GOAL_COMPLETE\s*-->/g, '').trim();
 
       const assistantMsgId = `cmsg_${crypto.randomUUID()}`;
       const finalPayload = {
@@ -882,6 +938,11 @@ export class CloudRunManager {
         'If workspace edits are requested, call propose_file_patch with clean complete file contents and relative paths so the desktop client can review/apply them on reconnect.',
       );
     }
+    if (Boolean(input.goalMode) || /(?:^|\s)\/goal(?:\s|$)/i.test(input.userPrompt)) {
+      systemParts.push(
+        'Goal Mode (/goal) is ACTIVE: complete EVERY requirement end-to-end before stopping, never stop after partial progress, and end your final verified response with <!-- GOAL_COMPLETE -->.',
+      );
+    }
 
     if (input.workspaceContext) {
       const ctxLines: string[] = [];
@@ -928,11 +989,14 @@ export class CloudRunManager {
     reasoning: string;
     toolCalls: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }>;
     usage: Record<string, any> | null;
+    finishReason: string;
   }> {
     const contentType = (upstreamResp.headers.get('content-type') || '').toLowerCase();
     if (!upstreamResp.body || contentType.includes('application/json')) {
       const json = (await upstreamResp.json().catch(() => ({}))) as any;
-      const msg = json?.choices?.[0]?.message || {};
+      const choice0 = json?.choices?.[0] || {};
+      const msg = choice0.message || {};
+      const finishReason = typeof choice0.finish_reason === 'string' ? choice0.finish_reason : 'stop';
       const content = typeof msg.content === 'string' ? msg.content : '';
       const reasoning =
         typeof msg.reasoning_content === 'string'
@@ -959,7 +1023,7 @@ export class CloudRunManager {
             },
           }))
         : [];
-      return { content, reasoning, toolCalls, usage: json?.usage || null };
+      return { content, reasoning, toolCalls, usage: json?.usage || null, finishReason };
     }
 
     const reader = upstreamResp.body.getReader();
@@ -970,20 +1034,48 @@ export class CloudRunManager {
     let contentPending = '';
     let reasonPending = '';
     let usage: Record<string, any> | null = null;
+    let finishReason = 'stop';
     const toolMap = new Map<number, { id: string; name: string; args: string }>();
 
-    const flushBuffers = async (force: boolean) => {
-      if (reasonPending && (force || reasonPending.length >= 64)) {
-        const chunk = reasonPending;
-        reasonPending = '';
-        await this.appendEvent(runId, 'reasoning_delta', 'Reasoning', { delta: chunk });
-      }
-      if (contentPending && (force || contentPending.length >= 48)) {
-        const chunk = contentPending;
-        contentPending = '';
-        await this.appendEvent(runId, 'token_delta', 'Response', { delta: chunk });
-      }
-    };
+      const flushBuffers = async (force: boolean) => {
+        if (reasonPending && (force || reasonPending.length >= 64)) {
+          const chunk = reasonPending;
+          reasonPending = '';
+          await this.appendEvent(runId, 'reasoning_delta', 'Reasoning', { delta: chunk });
+        }
+        if (contentPending && (force || contentPending.length >= 48)) {
+          let chunk = contentPending;
+          if (!force) {
+            // Avoid flushing incomplete opening tool or sentinel tag across chunk boundaries
+            const partialIdx = Math.max(
+              chunk.lastIndexOf('<tool_call'),
+              chunk.lastIndexOf('<minimax:tool_call'),
+              chunk.lastIndexOf('<invoke'),
+              chunk.lastIndexOf('<function'),
+              chunk.lastIndexOf('[TOOL_CALL'),
+              chunk.lastIndexOf('<!--'),
+            );
+            if (partialIdx > 0) {
+              contentPending = chunk.slice(partialIdx);
+              chunk = chunk.slice(0, partialIdx);
+            } else {
+              contentPending = '';
+            }
+          } else {
+            contentPending = '';
+          }
+          const sanitizedDelta = chunk
+            .replace(/<(?:tool_call|minimax:tool_call|function_calls|function_call|tool_calls)\b[^>]*>[\s\S]*?<\/(?:tool_call|minimax:tool_call|function_calls|function_call|tool_calls)>/gi, '')
+            .replace(/<invoke\b[^>]*>[\s\S]*?<\/invoke>/gi, '')
+            .replace(/<function=[^>]+>[\s\S]*?<\/function>/gi, '')
+            .replace(/\[TOOL_CALLS?\][\s\S]*?\[\/TOOL_CALLS?\]/gi, '')
+            .replace(/<｜tool▁calls?▁begin｜>[\s\S]*?<｜tool▁calls?▁end｜>/g, '')
+            .replace(/<!--\s*GOAL_(?:COMPLETE|CANCELLED)\s*-->/g, '');
+          if (sanitizedDelta) {
+            await this.appendEvent(runId, 'token_delta', 'Response', { delta: sanitizedDelta });
+          }
+        }
+      };
 
     const handleLine = async (raw: string) => {
       const trimmed = raw.trim();
@@ -998,6 +1090,10 @@ export class CloudRunManager {
       }
       if (parsed?.usage) {
         usage = parsed.usage;
+      }
+      const fr = parsed?.choices?.[0]?.finish_reason;
+      if (typeof fr === 'string' && fr.length > 0) {
+        finishReason = fr;
       }
       const delta = parsed?.choices?.[0]?.delta;
       if (!delta || typeof delta !== 'object') return;
@@ -1059,7 +1155,7 @@ export class CloudRunManager {
         function: { name: entry.name, arguments: entry.args || '{}' },
       }));
 
-    return { content: contentAll, reasoning: reasonAll, toolCalls, usage };
+    return { content: contentAll, reasoning: reasonAll, toolCalls, usage, finishReason };
   }
 
   private async executeCloudToolCall(params: {

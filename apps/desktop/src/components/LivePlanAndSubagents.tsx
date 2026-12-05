@@ -24,7 +24,7 @@ export interface SubagentLaneItem {
   delegated_goal?: string;
   goal?: string;
   joined_notice?: string | null;
-  status: 'running' | 'completed';
+  status: 'running' | 'completed' | 'needs_revision' | 'failed' | 'canceled';
   evidence_count?: number;
   report?: string;
   summary?: string;
@@ -32,11 +32,26 @@ export interface SubagentLaneItem {
   round?: number;
   stance?: string;
   verdict?: string;
+  role?: string;
+  mode?: string;
+  changed_files?: string[];
+  review_status?: string;
+  rounds?: number;
+}
+
+export interface TeamMailboxFeedItem {
+  id: string;
+  from: string;
+  to: string;
+  body: string;
+  review_verdict?: string | null;
+  resumed?: boolean;
 }
 
 export const LivePlanAndSubagents: React.FC<{
   planSteps: PlanStepItem[];
   subagents: SubagentLaneItem[];
+  mailboxMessages?: TeamMailboxFeedItem[];
   bots?: BotProfile[];
   avatarMap?: Record<string, BotAvatarConfig>;
   defaultCallerName?: string;
@@ -45,13 +60,14 @@ export const LivePlanAndSubagents: React.FC<{
 }> = ({
   planSteps,
   subagents,
+  mailboxMessages = [],
   bots = [],
   avatarMap = {},
   defaultCallerName = 'Gemini',
   councilMode = false,
   councilVerdict = null,
 }) => {
-  if (planSteps.length === 0 && subagents.length === 0 && !councilVerdict) return null;
+  if (planSteps.length === 0 && subagents.length === 0 && mailboxMessages.length === 0 && !councilVerdict) return null;
   const knownBotNames = bots.map((b) => b.name);
   const [expandedGoals, setExpandedGoals] = React.useState<Record<string, boolean>>({});
   const isCouncil =
@@ -170,22 +186,81 @@ export const LivePlanAndSubagents: React.FC<{
                       <CheckCircle2 size={14} color="var(--ok)" style={{ flexShrink: 0 }} />
                     )}
                     <span className="badge">{targetName}</span>
+                    {(sa.role || showBotRole) && (
+                      <span className="team-pill-badge">
+                        {sa.role || matchedBot?.role}
+                      </span>
+                    )}
+                    {sa.mode && (
+                      <span
+                        className={`team-pill-badge ${
+                          sa.mode === 'implement'
+                            ? 'mode-implement'
+                            : sa.mode === 'review'
+                              ? 'mode-review'
+                              : ''
+                        }`}
+                      >
+                        {sa.mode}
+                      </span>
+                    )}
+                    {sa.review_status && sa.review_status !== 'pending' && (
+                      <span
+                        className={`team-pill-badge ${
+                          sa.review_status === 'approved'
+                            ? 'verdict-approved'
+                            : 'verdict-changes'
+                        }`}
+                      >
+                        {sa.review_status === 'approved' ? 'Approved' : 'Revision requested'}
+                      </span>
+                    )}
+                    {sa.rounds !== undefined && sa.rounds > 1 && (
+                      <span className="badge blue">Rev #{sa.rounds}</span>
+                    )}
                     {sa.round !== undefined && (
                       <span className="badge blue">Round {sa.round}</span>
                     )}
                     {sa.stance && (
                       <span className="badge">{sa.stance}</span>
                     )}
-                    {showBotRole && (
-                      <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                        {matchedBot?.role}
-                      </span>
-                    )}
                   </div>
-                  <span className={`badge ${sa.status === 'completed' ? 'ok' : ''}`} style={{ flexShrink: 0 }}>
-                    {sa.status === 'completed' ? `Reported (${sa.evidence_count ?? 0})` : 'Running'}
+                  <span
+                    className={`badge ${
+                      sa.status === 'completed'
+                        ? 'ok'
+                        : sa.status === 'failed'
+                          ? 'danger'
+                          : sa.status === 'needs_revision'
+                            ? 'warn'
+                            : ''
+                    }`}
+                    style={{ flexShrink: 0 }}
+                  >
+                    {sa.status === 'completed'
+                      ? `Reported (${sa.evidence_count ?? sa.changed_files?.length ?? 0})`
+                      : sa.status === 'needs_revision'
+                        ? 'Revising'
+                        : sa.status === 'failed'
+                          ? 'Failed'
+                          : sa.status === 'canceled'
+                            ? 'Stopped'
+                            : 'Running'}
                   </span>
                 </div>
+
+                {Array.isArray(sa.changed_files) && sa.changed_files.length > 0 && (
+                  <div className="team-pill-row" data-testid="subagent-changed-files">
+                    {sa.changed_files.slice(0, 6).map((cf) => (
+                      <span key={cf} className="team-pill-badge">
+                        {cf}
+                      </span>
+                    ))}
+                    {sa.changed_files.length > 6 && (
+                      <span className="team-pill-badge">+{sa.changed_files.length - 6} files</span>
+                    )}
+                  </div>
+                )}
 
                 {reportContent && (
                   <div
@@ -199,6 +274,32 @@ export const LivePlanAndSubagents: React.FC<{
               </div>
             );
           })}
+          {mailboxMessages.length > 0 && (
+            <div className="team-mailbox-feed" data-testid="team-mailbox-feed">
+              <strong style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                Team Mailbox &amp; Review ({mailboxMessages.length})
+              </strong>
+              {mailboxMessages.slice(-6).map((mb) => (
+                <div key={mb.id} className="team-mailbox-msg">
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginBottom: 2 }}>
+                    <strong style={{ color: 'var(--text)' }}>{mb.from}</strong>
+                    <span>&rarr;</span>
+                    <span className="mention-bot-blue">@{mb.to}</span>
+                    {mb.review_verdict && (
+                      <span
+                        className={`team-pill-badge ${
+                          mb.review_verdict === 'approved' ? 'verdict-approved' : 'verdict-changes'
+                        }`}
+                      >
+                        {mb.review_verdict === 'approved' ? 'Approved' : 'Changes requested'}
+                      </span>
+                    )}
+                  </div>
+                  <div>{mb.body}</div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 

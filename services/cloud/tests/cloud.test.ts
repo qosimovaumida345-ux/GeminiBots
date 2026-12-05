@@ -1941,4 +1941,103 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       await db.close();
     }
   });
+
+  it('continues /v1/ai/runs automatically when goal_mode is active and strips completion sentinel', async () => {
+    const db = await createDatabase();
+    process.env.JWT_SECRET = 'test-cloud-runs-goal-jwt-123';
+    process.env.NVIDIA_NIM_API_KEY = 'nvapi-cloud-goal-test-key';
+
+    let stepCall = 0;
+    const seenBodies: string[] = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes('integrate.api.nvidia.com')) {
+        stepCall += 1;
+        seenBodies.push(String(init?.body || ''));
+        if (stepCall === 1) {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  finish_reason: 'stop',
+                  message: {
+                    content: '1-qism yakunlandi, keyin davom ettiraman.',
+                  },
+                },
+              ],
+              usage: { total_tokens: 120 },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: {
+                  content: 'Barcha bosqichlar yakunlandi.\n<!-- GOAL_COMPLETE -->',
+                },
+              },
+            ],
+            usage: { total_tokens: 210 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      throw new Error(`Unexpected fetch URL in goal_mode cloud test: ${url}`);
+    };
+
+    await db.query(`INSERT INTO users(id, email, display_name) VALUES ('usr_goal', 'goal@gmail.com', 'Goal User')`);
+    const app = await buildCloudApp(db, { fetchFn: mockFetch });
+    const token = signAccessToken('usr_goal', 'goal@gmail.com');
+
+    try {
+      const startRes = await app.inject({
+        method: 'POST',
+        url: '/v1/ai/runs',
+        headers: { authorization: `Bearer ${token}` },
+        payload: {
+          idempotency_key: 'idem_cloud_goal_1',
+          model_id: 'gemini-4-neon',
+          user_prompt: 'Build and verify all parts before finishing',
+          goal_mode: true,
+        },
+      });
+      expect(startRes.statusCode).toBe(201);
+      const runId = startRes.json().run_id as string;
+
+      let detailJson: any = null;
+      for (let i = 0; i < 40; i++) {
+        const res = await app.inject({
+          method: 'GET',
+          url: `/v1/ai/runs/${runId}`,
+          headers: { authorization: `Bearer ${token}` },
+        });
+        const parsed = res.json();
+        if (parsed.run?.status === 'completed' || parsed.run?.status === 'failed') {
+          detailJson = parsed;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+
+      expect(detailJson).not.toBeNull();
+      expect(detailJson.run.status).toBe('completed');
+      expect(detailJson.run.final_text).toContain('Barcha bosqichlar yakunlandi.');
+      expect(detailJson.run.final_text).not.toContain('<!-- GOAL_COMPLETE -->');
+      expect(stepCall).toBe(2);
+      expect(seenBodies[1]).toContain('GOAL');
+      const syncRes = await app.inject({
+        method: 'GET',
+        url: `/v1/ai/runs/sync?run_id=${encodeURIComponent(runId)}&after_seq=0`,
+        headers: { authorization: `Bearer ${token}` },
+      });
+      const eventKinds = (syncRes.json().events || []).map((e: any) => e.kind);
+      expect(eventKinds).toContain('goal_continuation_enforced');
+    } finally {
+      await app.close();
+      await db.close();
+    }
+  });
 });

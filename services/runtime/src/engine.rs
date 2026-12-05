@@ -1102,6 +1102,7 @@ pub struct RunManager {
     pub screen_guide: Arc<Mutex<Option<Value>>>,
     pub chrome_bridge: Arc<crate::chrome_ext::ChromeExtensionBridge>,
     pub harness: Arc<crate::harness::HarnessManager>,
+    pub teams: Arc<crate::team::AgentTeamCoordinator>,
     pub shutdown_notify: Arc<tokio::sync::Notify>,
 }
 
@@ -1141,6 +1142,7 @@ impl RunManager {
             screen_guide: Arc::new(Mutex::new(None)),
             chrome_bridge: Arc::new(crate::chrome_ext::ChromeExtensionBridge::new()),
             harness: Arc::new(crate::harness::HarnessManager::default()),
+            teams: Arc::new(crate::team::AgentTeamCoordinator::default()),
             shutdown_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
@@ -2103,7 +2105,9 @@ impl RunManager {
                                     "bot_name": { "type": "string" },
                                     "bot_id": { "type": "string" },
                                     "goal": { "type": "string" },
-                                    "target_files": { "type": "array", "items": { "type": "string" } }
+                                    "target_files": { "type": "array", "items": { "type": "string" } },
+                                    "mode": { "type": "string", "description": "Optional worker mode: 'research', 'implement', or 'review'" },
+                                    "allow_write": { "type": "boolean", "description": "Set true to allow scoped file edits within target_files" }
                                 },
                                 "required": ["goal"]
                             }
@@ -2683,6 +2687,7 @@ impl RunManager {
         }
 
         tools.extend(crate::harness::harness_tool_definitions(has_workspace));
+        tools.extend(crate::team::team_tool_definitions());
         tools
     }
 
@@ -3065,7 +3070,8 @@ impl RunManager {
             | "github_workspace_status" | "connector_read"
             | "workspace_diagnostics" | "code_outline" | "env_audit" | "ask_user_choice"
             | "show_screen_guide" | "chrome_extension_inspect"
-            | "tool_search" | "progress_ledger" | "self_reflect" | "repo_map" | "symbol_search" => {
+            | "tool_search" | "progress_ledger" | "self_reflect" | "repo_map" | "symbol_search"
+            | "agent_team_spawn" | "agent_team_wait" | "agent_team_send" | "agent_team_status" => {
                 ToolActionClass::WorkspaceRead
             }
             "lsp_query" if is_readonly_lsp => ToolActionClass::WorkspaceRead,
@@ -3764,6 +3770,8 @@ impl RunManager {
         cancel_rx: watch::Receiver<bool>,
         cursor_emit: Option<(String, tokio::sync::broadcast::Sender<RunEvent>)>,
     ) -> Value {
+        let allow_write = spec.evidence.iter().any(|e| e == "__allow_write__");
+        let is_review = spec.evidence.iter().any(|e| e == "__mode_review__");
         let mut evidence_notes = Vec::new();
         let display_name = worker_bot
             .as_ref()
@@ -3773,49 +3781,11 @@ impl RunManager {
         let bot_id_opt = worker_bot.as_ref().map(|b| b.id.clone());
         for f in &spec.target_files {
             if let Ok((chunk, total, _)) = read_file_range(&workspace_root, f, 1, 80) {
-                if let Some((ref rid, ref bus)) = cursor_emit {
-                    let _ = emit_run_event_raw(
-                        &db,
-                        bus,
-                        rid,
-                        "agent_code_cursor",
-                        Some(&display_name),
-                        None,
-                        &format!("{display_name} reading {f}"),
-                        None,
-                        json!({
-                            "bot_id": bot_id_opt.clone().unwrap_or_else(|| display_name.clone()),
-                            "bot_name": display_name,
-                            "action": "reading",
-                            "path": f,
-                            "start_line": 1,
-                            "end_line": total.clamp(1, 80),
-                            "active_line": 1,
-                            "total_lines": total,
-                        }),
-                    );
-                }
                 evidence_notes.push(format!("{f} ({total} lines):\n{chunk}"));
             }
         }
-        if evidence_notes.is_empty() {
-            let query_kw = spec
-                .goal
-                .split_whitespace()
-                .find(|w| w.len() >= 3)
-                .unwrap_or("");
-            if !query_kw.is_empty() {
-                if let Ok(matches) = grep_text(&workspace_root, query_kw, 6) {
-                    if !matches.is_empty() {
-                        evidence_notes.push(serde_json::to_string(&matches).unwrap_or_default());
-                    }
-                }
-            }
-        }
-
-        let _ = &spec.bot_slug;
-
         let mut report_text = String::new();
+        let mut changed_files = Vec::new();
         if let Some(ref bot) = worker_bot {
             let worker_provider = bot
                 .preferred_provider_id
@@ -3836,268 +3806,78 @@ impl RunManager {
                 let rules_block = load_workspace_rules_markdown(Some(&ws_str))
                     .map(|(p, r)| format!("\n\nWorkspace Project Rules ({p}):\n{r}"))
                     .unwrap_or_default();
+                let role_rule = if is_review {
+                    "Review changed files and diagnostics carefully in read-only mode and report concrete findings + verdict."
+                } else if allow_write {
+                    "Implement your delegated subtask cleanly inside the workspace, verify changes with diagnostics/tests, and return exact changed files and verification results."
+                } else {
+                    "Focus solely on the delegated sub-task and return a concise, concrete, factual engineering report back to the coordinator bot."
+                };
                 let sys = format!(
-                    "{}\n\nYou are '{}' working collaboratively as a teammate bot inside Gemini Bots Studio (pinged by '{}').\nFocus solely on the delegated sub-task and return a concise, concrete, factual engineering report (under 350 words) back to the coordinator bot. Do not request further bot delegations.{}",
-                    bot.system_prompt, bot.name, caller_bot_name, rules_block
+                    "{}\n\nYou are '{}' working collaboratively as a teammate bot inside Gemini Bots Studio (pinged by '{}').\n{} Do not request further bot delegations.{}",
+                    bot.system_prompt, bot.name, caller_bot_name, role_rule, rules_block
                 );
                 let mut user_msg = format!("Delegated task: {}\n", spec.goal);
                 if !spec.target_files.is_empty() {
-                    user_msg.push_str(&format!("Target files: {}\n", spec.target_files.join(", ")));
+                    user_msg.push_str(&format!("Target files / scope: {}\n", spec.target_files.join(", ")));
                 }
                 if !evidence_notes.is_empty() {
                     user_msg.push_str(&format!("\nWorkspace snippets:\n{}\n", evidence_notes.join("\n---\n")));
                 }
-                let worker_msgs = vec![
-                    ChatMessagePayload {
-                        role: "system".into(),
-                        content: sys,
-                        reasoning_content: None,
-                        content_parts: None,
-                        tool_call_id: None,
-                        tool_calls: None,
-                    },
-                    ChatMessagePayload {
-                        role: "user".into(),
-                        content: user_msg,
-                        reasoning_content: None,
-                        content_parts: None,
-                        tool_call_id: None,
-                        tool_calls: None,
-                    },
-                ];
-                let worker_tools = vec![
-                    ToolDefinition {
-                        name: "folder_tree".into(),
-                        description: "Inspect workspace directory structure".into(),
-                        parameters: json!({
-                            "type": "object",
-                            "properties": { "max_depth": { "type": "integer", "default": 3 } }
-                        }),
-                    },
-                    ToolDefinition {
-                        name: "glob_files".into(),
-                        description: "Find workspace files matching a glob pattern".into(),
-                        parameters: json!({
-                            "type": "object",
-                            "properties": { "pattern": { "type": "string" } },
-                            "required": ["pattern"]
-                        }),
-                    },
-                    ToolDefinition {
-                        name: "read_file_range".into(),
-                        description: "Read a slice of lines from a workspace file".into(),
-                        parameters: json!({
-                            "type": "object",
-                            "properties": {
-                                "path": { "type": "string" },
-                                "start_line": { "type": "integer", "default": 1 },
-                                "end_line": { "type": "integer", "default": 120 }
-                            },
-                            "required": ["path"]
-                        }),
-                    },
-                    ToolDefinition {
-                        name: "grep_text".into(),
-                        description: "Search text across the workspace".into(),
-                        parameters: json!({
-                            "type": "object",
-                            "properties": { "query": { "type": "string" } },
-                            "required": ["query"]
-                        }),
-                    },
-                    ToolDefinition {
-                        name: "web_search".into(),
-                        description: "Search public web docs and verify findings".into(),
-                        parameters: json!({
-                            "type": "object",
-                            "properties": { "query": { "type": "string" } },
-                            "required": ["query"]
-                        }),
-                    },
-                ];
-                let mut w_msgs = worker_msgs;
-                let mut was_canceled = *cancel_rx.borrow();
-                for _wstep in 0..4 {
-                    if *cancel_rx.borrow() {
-                        was_canceled = true;
-                        break;
-                    }
-                    let mut cw = cancel_rx.clone();
-                    let resp = tokio::select! {
-                        _ = async {
-                            while !*cw.borrow() {
-                                if cw.changed().await.is_err() {
-                                    std::future::pending::<()>().await;
-                                }
-                            }
-                        } => {
-                            was_canceled = true;
-                            break;
-                        }
-                        r = chat_completion_stream(
-                            &db,
-                            &worker_provider,
-                            &worker_model,
-                            &w_msgs,
-                            &worker_tools,
-                            12_288,
-                            None,
-                            |_| {},
-                        ) => r,
-                    };
-                    match resp {
-                        Ok(comp) => {
-                            if comp.tool_calls.is_empty() {
-                                if !comp.content.trim().is_empty() {
-                                    report_text = comp.content.trim().to_string();
-                                } else if let Some(rs) = comp.reasoning_summary {
-                                    report_text = rs.trim().to_string();
-                                }
-                                break;
-                            }
-                            w_msgs.push(ChatMessagePayload {
-                                role: "assistant".into(),
-                                content: comp.content,
-                                reasoning_content: comp.reasoning_summary,
+                let out = crate::team::execute_scoped_worker_loop(
+                    crate::team::WorkerExecInput {
+                        db: db.clone(),
+                        event_bus: cursor_emit.clone(),
+                        workspace_root: workspace_root.clone(),
+                        provider_id: worker_provider,
+                        model_id: worker_model,
+                        display_name: display_name.clone(),
+                        bot_id: bot_id_opt.clone(),
+                        allow_write: allow_write && !is_review,
+                        owned_paths: spec.target_files.clone(),
+                        max_steps: if allow_write { 10 } else { 8 },
+                        initial_messages: vec![
+                            ChatMessagePayload {
+                                role: "system".into(),
+                                content: sys,
+                                reasoning_content: None,
                                 content_parts: None,
                                 tool_call_id: None,
-                                tool_calls: Some(comp.tool_calls.clone()),
-                            });
-                            for tc in comp.tool_calls {
-                                let a: Value = serde_json::from_str(&tc.arguments_json).unwrap_or(json!({}));
-                                let out = match tc.name.as_str() {
-                                    "folder_tree" => {
-                                        let depth = a.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
-                                        build_folder_tree(&workspace_root, depth, 200)
-                                            .map(|t| {
-                                                evidence_notes.push("folder_tree inspected".into());
-                                                serde_json::to_string_pretty(&t).unwrap_or_default()
-                                            })
-                                            .unwrap_or_else(|er| format!("Error: {er}"))
-                                    }
-                                    "glob_files" => {
-                                        let pat = a.get("pattern").and_then(|v| v.as_str()).unwrap_or("**/*");
-                                        glob_files(&workspace_root, pat, 100)
-                                            .map(|list| {
-                                                evidence_notes.push(format!("glob '{pat}': {} files", list.len()));
-                                                serde_json::to_string_pretty(&list).unwrap_or_default()
-                                            })
-                                            .unwrap_or_else(|er| format!("Error: {er}"))
-                                    }
-                                    "read_file_range" | "read_file" => {
-                                        let p = a
-                                            .get("path")
-                                            .or_else(|| a.get("file_path"))
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or("");
-                                        let s = a.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
-                                        let e = a.get("end_line").and_then(|v| v.as_u64()).unwrap_or(1000) as usize;
-                                        read_file_range(&workspace_root, p, s, e)
-                                            .map(|(c, tot, _)| {
-                                                if let Some((ref rid, ref bus)) = cursor_emit {
-                                                    let _ = emit_run_event_raw(
-                                                        &db,
-                                                        bus,
-                                                        rid,
-                                                        "agent_code_cursor",
-                                                        Some(&display_name),
-                                                        None,
-                                                        &format!("{display_name} inspecting {p} L{s}-{}", e.min(tot.max(1))),
-                                                        None,
-                                                        json!({
-                                                            "bot_id": bot_id_opt.clone().unwrap_or_else(|| display_name.clone()),
-                                                            "bot_name": display_name,
-                                                            "action": "reading",
-                                                            "path": p,
-                                                            "start_line": s,
-                                                            "end_line": e.min(tot.max(1)),
-                                                            "active_line": s,
-                                                            "total_lines": tot,
-                                                        }),
-                                                    );
-                                                }
-                                                evidence_notes.push(format!("{p} ({tot} lines) inspected"));
-                                                c
-                                            })
-                                            .unwrap_or_else(|er| format!("Error: {er}"))
-                                    }
-                                    "grep_text" => {
-                                        let q = a.get("query").and_then(|v| v.as_str()).unwrap_or("");
-                                        grep_text(&workspace_root, q, 20)
-                                            .map(|m| {
-                                                let s = serde_json::to_string_pretty(&m).unwrap_or_default();
-                                                evidence_notes.push(format!("grep '{q}': {} hits", m.len()));
-                                                s
-                                            })
-                                            .unwrap_or_else(|er| format!("Error: {er}"))
-                                    }
-                                    "web_search" => {
-                                        let q = a.get("query").and_then(|v| v.as_str()).unwrap_or("");
-                                        let tavily = std::env::var("TAVILY_API_KEY").ok();
-                                        match search_and_verify(q, tavily.as_deref(), false).await {
-                                            Ok(sr) => {
-                                                evidence_notes.push(format!("web_search '{q}': {} hits", sr.citations.len()));
-                                                serde_json::to_string_pretty(&sr).unwrap_or_default()
-                                            }
-                                            Err(er) => format!("Error: {er}"),
-                                        }
-                                    }
-                                    other => format!("Tool {other} is restricted to coordinator"),
-                                };
-                                w_msgs.push(ChatMessagePayload {
-                                    role: "tool".into(),
-                                    content: out,
-                                    reasoning_content: None,
-                                    content_parts: None,
-                                    tool_call_id: Some(tc.id),
-                                    tool_calls: None,
-                                });
-                            }
-                        }
-                        Err(_) => break,
-                    }
+                                tool_calls: None,
+                            },
+                            ChatMessagePayload {
+                                role: "user".into(),
+                                content: user_msg,
+                                reasoning_content: None,
+                                content_parts: None,
+                                tool_call_id: None,
+                                tool_calls: None,
+                            },
+                        ],
+                        mailbox_notify: None,
+                    },
+                    cancel_rx,
+                )
+                .await;
+                report_text = out.report;
+                for ev in out.evidence {
+                    evidence_notes.push(ev);
                 }
-                if report_text.trim().is_empty() && was_canceled {
-                    report_text = format!("[{display_name}] Delegation canceled.");
-                } else if report_text.trim().is_empty() && !evidence_notes.is_empty() && !*cancel_rx.borrow() {
-                    w_msgs.push(ChatMessagePayload {
-                        role: "user".into(),
-                        content: "Summarize your completed investigation concisely for the coordinator bot.".into(),
-                        reasoning_content: None,
-                        content_parts: None,
-                        tool_call_id: None,
-                        tool_calls: None,
-                    });
-                    if let Ok(syn) = chat_completion_stream(&db, &worker_provider, &worker_model, &w_msgs, &[], 8_192, None, |_| {}).await {
-                        if !syn.content.trim().is_empty() {
-                            report_text = syn.content.trim().to_string();
-                        }
-                    }
-                }
+                changed_files = out.changed_files;
             }
         }
-
         if report_text.trim().is_empty() {
             report_text = if evidence_notes.is_empty() {
-                format!(
-                    "[{display_name}] Completed '{}' (no matching workspace files found to inspect).",
-                    spec.goal
-                )
+                format!("[{display_name}] Completed '{}' (no matching workspace files found to inspect).", spec.goal)
             } else {
                 format!(
                     "[{display_name}] Completed '{}' with {} evidence item(s):\n{}",
                     spec.goal,
                     evidence_notes.len(),
-                    evidence_notes
-                        .iter()
-                        .take(3)
-                        .map(|e| e.chars().take(360).collect::<String>())
-                        .collect::<Vec<_>>()
-                        .join("\n---\n")
+                    evidence_notes.iter().take(3).map(|e| e.chars().take(360).collect::<String>()).collect::<Vec<_>>().join("\n---\n")
                 )
             };
         }
-
         let joined_notice = format!("{} joined this chat (pinged by {})", display_name, caller_bot_name);
         json!({
             "task_id": spec.id,
@@ -4111,6 +3891,7 @@ impl RunManager {
             "delegated_goal": spec.goal,
             "report": report_text,
             "evidence_count": evidence_notes.len(),
+            "changed_files": changed_files,
             "evidence": evidence_notes,
             "joined_notice": joined_notice,
         })
@@ -6625,6 +6406,24 @@ impl RunManager {
                             .and_then(|v| v.as_array())
                             .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
                             .unwrap_or_default();
+                        let mode_flag = item
+                            .get("mode")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .unwrap_or_default();
+                        let allow_write = item
+                            .get("allow_write")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(mode_flag == "implement");
+                        let mut evidence_flags = Vec::new();
+                        if allow_write {
+                            evidence_flags.push("__allow_write__".to_string());
+                        }
+                        if mode_flag == "review" {
+                            evidence_flags.push("__mode_review__".to_string());
+                        } else if mode_flag == "research" {
+                            evidence_flags.push("__mode_research__".to_string());
+                        }
 
                         // Guard 1: Prevent self-ping loops where a bot delegates to itself
                         if matched_bot
@@ -6692,8 +6491,8 @@ impl RunManager {
                             target_files: files,
                             depends_on: vec![],
                             retryable: true,
-                            evidence: vec![],
-                            deadline_ms: 45_000,
+                            evidence: evidence_flags,
+                            deadline_ms: 120_000,
                         });
                     }
 
@@ -6777,7 +6576,7 @@ impl RunManager {
                             let cursor_emit_c = Some((run_id.to_string(), self.event_bus.clone()));
                             join_set.spawn(async move {
                                 let out = match tokio::time::timeout(
-                                    std::time::Duration::from_secs(45),
+                                    std::time::Duration::from_secs(120),
                                     Self::execute_worker_bot_task(
                                         db_c,
                                         ws_c,
@@ -6804,7 +6603,7 @@ impl RunManager {
                                         "status": "completed",
                                         "goal": goal_c,
                                         "delegated_goal": goal_c,
-                                        "report": format!("[{name_c}] Timed out after 45s while waiting on model/tool response. Proceed directly with available findings."),
+                                        "report": format!("[{name_c}] Timed out after 120s while waiting on model/tool response. Proceed directly with available findings."),
                                         "evidence_count": 0,
                                         "evidence": [],
                                         "joined_notice": notice_c,
@@ -7029,6 +6828,91 @@ impl RunManager {
                 }
                 "worktree_race" => {
                     let res = crate::harness::run_worktree_hypothesis_race(workspace_root, args).await?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "agent_team_spawn" => {
+                    let members = args.get("members").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                    let (provider_id, model_id, caller_bot_id, caller_bot_name) = self
+                        .run_telemetry
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(run_id).map(|t| (t.provider_id.clone(), t.model_id.clone(), t.bot_id.clone(), t.bot_name.clone())))
+                        .unwrap_or_else(|| {
+                            self.db.conn.lock().ok().and_then(|c| {
+                                c.query_row(
+                                    "SELECT provider_id, model_id, bot_id FROM runs WHERE id = ?1 LIMIT 1",
+                                    params![run_id],
+                                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, bot_name.to_string())),
+                                ).ok()
+                            }).unwrap_or_else(|| (String::new(), String::new(), String::new(), bot_name.to_string()))
+                        });
+                    let ctx = crate::team::TeamContext {
+                        run_id: run_id.to_string(),
+                        workspace_root: workspace_root.to_path_buf(),
+                        provider_id,
+                        model_id,
+                        caller_bot_id,
+                        caller_bot_name,
+                        max_worker_steps: 12,
+                        worker_timeout_secs: 180,
+                    };
+                    let res = self.teams.spawn_members(
+                        self.db.clone(),
+                        self.event_bus.clone(),
+                        ctx,
+                        &members,
+                        cancel_rx,
+                    )?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "agent_team_wait" => {
+                    let wait_for = args.get("wait_for").and_then(|v| v.as_str()).unwrap_or("any");
+                    let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(45_000);
+                    let res = self.teams.wait_for_team(run_id, wait_for, timeout_ms, cancel_rx).await?;
+                    if let Some(arr) = res.get("members").and_then(|v| v.as_array()) {
+                        for item in arr {
+                            if item.get("status").and_then(|v| v.as_str()) == Some("completed") {
+                                self.record_worker_report(run_id, item);
+                            }
+                        }
+                    }
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "agent_team_send" => {
+                    let member = args.get("member").and_then(|v| v.as_str()).unwrap_or("");
+                    let message = args.get("message").and_then(|v| v.as_str()).unwrap_or("");
+                    let verdict = args.get("review_verdict").and_then(|v| v.as_str());
+                    let resume = args.get("resume_worker").and_then(|v| v.as_bool()).unwrap_or(true);
+                    let (provider_id, model_id, caller_bot_id, caller_bot_name) = self
+                        .run_telemetry
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(run_id).map(|t| (t.provider_id.clone(), t.model_id.clone(), t.bot_id.clone(), t.bot_name.clone())))
+                        .unwrap_or_default();
+                    let ctx = crate::team::TeamContext {
+                        run_id: run_id.to_string(),
+                        workspace_root: workspace_root.to_path_buf(),
+                        provider_id,
+                        model_id,
+                        caller_bot_id,
+                        caller_bot_name,
+                        max_worker_steps: 10,
+                        worker_timeout_secs: 180,
+                    };
+                    let res = self.teams.send_to_member(
+                        self.db.clone(),
+                        self.event_bus.clone(),
+                        ctx,
+                        member,
+                        message,
+                        verdict,
+                        resume,
+                        cancel_rx,
+                    )?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "agent_team_status" => {
+                    let res = self.teams.status_snapshot(run_id);
                     (serde_json::to_string_pretty(&res)?, None, None)
                 }
                 other => return Err(anyhow!("Closed tool registry: unknown tool '{other}'")),
@@ -8063,7 +7947,7 @@ impl RunManager {
             ));
         } else if goal_active {
             harness_context_parts.push(
-                "AUTONOMOUS GOAL MODE ACTIVE: Break the user's goal into 3-8 actionable milestones via update_plan immediately, execute step by step without stopping halfway, verify every claim or change using real tools/tests, and finish cleanly once all plan steps are done."
+                "AUTONOMOUS GOAL MODE ACTIVE (/goal): Break the goal into clear milestones via `update_plan` and `progress_ledger`. Execute step-by-step and DO NOT stop after partial progress or intermediate status summaries. For complex multi-part tasks (e.g. Frontend + Backend), act as Main Planner/Coordinator: spawn specialist coding teammates concurrently with `agent_team_spawn(members=[...])` (giving clear API/schema contracts and disjoint `owned_paths`), wait reactively via `agent_team_wait(wait_for='any')`, inspect reports/diffs (or spawn a read-only `mode='review'` Reviewer teammate), send concrete fixups via `agent_team_send`, run integration tests, mark every `update_plan` step `done`, and end your TRUE final verified response with `<!-- GOAL_COMPLETE -->`."
                     .into(),
             );
         } else {
@@ -8081,13 +7965,13 @@ impl RunManager {
         }
         if teamwork_active {
             harness_context_parts.push(
-                "TEAMWORK MODE ACTIVE (/teamwork): Assign concrete subtasks to Studio bots via delegate_subagents, await their reports, verify integration, and summarize every bot's report."
+                "TEAMWORK MODE ACTIVE (/teamwork): Act as Coordinator & Reviewer. Use `agent_team_spawn` (for parallel implementers with disjoint `owned_paths` + optional read-only `mode='review'` auditor) or `delegate_subagents`, stay open with `agent_team_wait(wait_for='any')` to review every completed teammate's report & diff carefully, send fixups via `agent_team_send` if bugs exist, verify build/tests, and synthesize every teammate's findings."
                     .into(),
             );
         }
         if swarm_active {
             harness_context_parts.push(
-                "SWARM MODE ACTIVE (/swarm): Split the goal into parallel waves across up to 3 specialized workers/bots simultaneously via delegate_subagents and synthesize all verified findings."
+                "SWARM MODE ACTIVE (/swarm): Act as Lead Planner/Coordinator. Spawn parallel workers cleanly (`agent_team_spawn` with clear module boundaries & `owned_paths`, plus read-only `mode='review'` verifier), poll reactively with `agent_team_wait(wait_for='any')` so whichever worker finishes first is reviewed immediately while others continue, iterate via `agent_team_send` on any defect, verify full integration, and summarize."
                     .into(),
             );
         }
@@ -8243,7 +8127,11 @@ impl RunManager {
 
         let att_meta = build_attachments_meta(&req.attachments);
 
-        let default_max_steps = if boost_active || goal_active || swarm_active || teamwork_active || computer_active {
+        let default_max_steps = if goal_active {
+            96
+        } else if swarm_active || teamwork_active || nightshift_active {
+            48
+        } else if boost_active || computer_active {
             28
         } else {
             24
@@ -8700,6 +8588,9 @@ impl RunManager {
         let mut failed_tool_names: Vec<String> = Vec::new();
         let mut recovered_tool_names: Vec<String> = Vec::new();
         let mut pre_done_gate_nudges: usize = 0;
+        let mut goal_nudge_count: usize = 0;
+        let mut length_continue_count: usize = 0;
+        let mut transient_llm_retries: usize = 0;
         let mut executed_tool_count: usize = 0;
         let mut empty_recovery_count: usize = 0;
         let mut called_update_plan = false;
@@ -8785,6 +8676,7 @@ impl RunManager {
                     let _ = self.desktop.set_phase("idle", "none", "Canceled", Some(&bot_name));
                 }
                 self.harness.clear_run_tool_registry(&run_id);
+                self.teams.cleanup_run(&run_id);
                 self.run_telemetry.lock().unwrap().remove(&run_id);
                 return Ok(json!({ "run_id": run_id, "status": RunStatus::Canceled.as_str() }));
             }
@@ -9108,6 +9000,7 @@ impl RunManager {
                         let _ = self.desktop.set_phase("idle", "none", "Canceled", Some(&bot_name));
                     }
                     self.harness.clear_run_tool_registry(&run_id);
+                    self.teams.cleanup_run(&run_id);
                     self.run_telemetry.lock().unwrap().remove(&run_id);
                     let _ = crate::analytics::record_run_metric(
                         &self.db,
@@ -9181,7 +9074,55 @@ impl RunManager {
                 Ok(r) => r,
                 Err(e) => {
                     let err_str = e.to_string();
+                    let err_l = err_str.to_ascii_lowercase();
+                    let is_transient = err_l.contains("timeout")
+                        || err_l.contains("timed out")
+                        || err_l.contains("429")
+                        || err_l.contains("502")
+                        || err_l.contains("503")
+                        || err_l.contains("504")
+                        || err_l.contains("connection")
+                        || err_l.contains("reset")
+                        || err_l.contains("broken pipe")
+                        || err_l.contains("unexpected eof")
+                        || err_l.contains("overloaded");
+                    if is_transient
+                        && (goal_active || teamwork_active || swarm_active)
+                        && transient_llm_retries < 3
+                        && step + 1 < max_steps
+                        && !*cancel_rx.borrow()
+                    {
+                        transient_llm_retries += 1;
+                        let wait_secs = match transient_llm_retries {
+                            1 => 2,
+                            2 => 5,
+                            _ => 9,
+                        };
+                        let _ = self.emit_event(
+                            &run_id,
+                            "run_retrying",
+                            Some(&bot_name),
+                            None,
+                            &format!("Transient upstream error, retrying ({transient_llm_retries}/3) in {wait_secs}s..."),
+                            None,
+                            json!({ "attempt": transient_llm_retries, "wait_secs": wait_secs, "error": err_str }),
+                        );
+                        tokio::select! {
+                            _ = tokio::time::sleep(std::time::Duration::from_secs(wait_secs)) => {}
+                            _ = async {
+                                while !*cancel_watch.borrow() {
+                                    if cancel_watch.changed().await.is_err() {
+                                        std::future::pending::<()>().await;
+                                    }
+                                }
+                            } => {}
+                        }
+                        if !*cancel_rx.borrow() {
+                            continue;
+                        }
+                    }
                     self.harness.clear_run_tool_registry(&run_id);
+                    self.teams.cleanup_run(&run_id);
                     let telemetry_err = self.run_telemetry.lock().unwrap().remove(&run_id);
                     self.live_policies.lock().unwrap().remove(&run_id);
                     self.cancel_flags.lock().unwrap().remove(&run_id);
@@ -9332,14 +9273,36 @@ impl RunManager {
             }
 
             if res.tool_calls.is_empty() {
-                let zero_token_empty = res.content.trim().is_empty()
-                    && res.reasoning_summary.as_deref().unwrap_or("").trim().is_empty()
-                    && res.usage.as_ref().is_some_and(|u| u.completion_tokens == 0);
-                if res.content.trim().is_empty() && empty_recovery_count < 2 && !zero_token_empty {
+                let empty_cap = if goal_active { 3 } else { 2 };
+                if res.content.trim().is_empty() && empty_recovery_count < empty_cap && step + 1 < max_steps {
                     empty_recovery_count += 1;
                     msgs.push(ChatMessagePayload {
                         role: "user".into(),
-                        content: "Your previous turn spent its output budget on internal reasoning without producing a tool call or final reply. Immediately call the next needed tool or deliver your complete answer now.".into(),
+                        content: "Your previous turn returned no tool call or final reply (stream drop or empty reasoning pass). Immediately invoke the next needed tool or deliver your complete verified answer.".into(),
+                        reasoning_content: None,
+                        content_parts: None,
+                        tool_call_id: None,
+                        tool_calls: None,
+                    });
+                    continue;
+                }
+                if res.finish_reason.eq_ignore_ascii_case("length")
+                    && !res.content.trim().is_empty()
+                    && length_continue_count < 3
+                    && step + 1 < max_steps
+                {
+                    length_continue_count += 1;
+                    msgs.push(ChatMessagePayload {
+                        role: "assistant".into(),
+                        content: res.content.clone(),
+                        reasoning_content: res.reasoning_summary.clone(),
+                        content_parts: None,
+                        tool_call_id: None,
+                        tool_calls: None,
+                    });
+                    msgs.push(ChatMessagePayload {
+                        role: "user".into(),
+                        content: "Your output hit the token limit (`finish_reason=length`). Continue seamlessly from the exact point you stopped and complete any remaining work.".into(),
                         reasoning_content: None,
                         content_parts: None,
                         tool_call_id: None,
@@ -9529,6 +9492,48 @@ impl RunManager {
                             });
                             continue;
                         }
+                    }
+                }
+                if goal_active && !matches!(step_live_mode, ExecutionMode::PlanOnly) {
+                    if let Some(goal_nudge) = crate::team::should_continue_goal_run(
+                        &self.db,
+                        &self.teams,
+                        &run_id,
+                        &res.content,
+                        req.workspace_root.is_some(),
+                        executed_tool_count,
+                        &req.user_prompt,
+                        step,
+                        max_steps,
+                        goal_nudge_count,
+                    ) {
+                        goal_nudge_count += 1;
+                        let _ = self.emit_event(
+                            &run_id,
+                            "goal_continuation_enforced",
+                            Some(&bot_name),
+                            None,
+                            &format!("Goal Mode ({goal_nudge_count}/8): continuing unfinished work..."),
+                            None,
+                            json!({ "nudge_count": goal_nudge_count, "reason": goal_nudge }),
+                        );
+                        msgs.push(ChatMessagePayload {
+                            role: "assistant".into(),
+                            content: res.content.clone(),
+                            reasoning_content: res.reasoning_summary.clone(),
+                            content_parts: None,
+                            tool_call_id: None,
+                            tool_calls: None,
+                        });
+                        msgs.push(ChatMessagePayload {
+                            role: "user".into(),
+                            content: goal_nudge,
+                            reasoning_content: None,
+                            content_parts: None,
+                            tool_call_id: None,
+                            tool_calls: None,
+                        });
+                        continue;
                     }
                 }
                 let _ = self.emit_event(
@@ -10041,7 +10046,25 @@ impl RunManager {
         }
 
         self.harness.clear_run_tool_registry(&run_id);
-        let telemetry_final = self.run_telemetry.lock().unwrap().remove(&run_id).unwrap_or_default();
+        let team_reports = self.teams.collect_worker_reports(&run_id);
+        self.teams.cleanup_run(&run_id);
+        if final_text.contains("<!-- GOAL_") {
+            final_text = final_text
+                .replace("<!-- GOAL_COMPLETE -->", "")
+                .replace("<!-- GOAL_CANCELLED -->", "")
+                .trim()
+                .to_string();
+        }
+        final_text = crate::providers::sanitize_visible_assistant_text(&final_text);
+        let mut telemetry_final = self.run_telemetry.lock().unwrap().remove(&run_id).unwrap_or_default();
+        if !team_reports.is_empty() {
+            for tr in team_reports {
+                let tid = tr.get("task_id").and_then(|v| v.as_str()).unwrap_or("");
+                if !telemetry_final.worker_reports.iter().any(|w| w.get("task_id").and_then(|v| v.as_str()) == Some(tid)) {
+                    telemetry_final.worker_reports.push(tr);
+                }
+            }
+        }
         if pending_approval.is_none() && !*cancel_rx.borrow() {
             crate::harness::reflect_on_completed_run(
                 &self.db,

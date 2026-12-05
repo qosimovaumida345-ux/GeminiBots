@@ -30,6 +30,7 @@ pub mod scheduler;
 pub mod search;
 pub mod security;
 pub mod server;
+pub mod team;
 pub mod terminal_ws;
 pub mod tools;
 pub mod vault;

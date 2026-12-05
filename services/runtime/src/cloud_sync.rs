@@ -408,6 +408,7 @@ pub fn start_cloud_run_from_local(
             "reasoning_effort": args.reasoning_effort.unwrap_or_else(|| "medium".to_string()),
             "user_prompt": args.user_prompt,
             "image_mode": args.image_mode,
+            "goal_mode": args.goal_mode,
             "history": history,
             "workspace_context": workspace_context,
         });
@@ -551,6 +552,7 @@ pub struct StartCloudRunArgs {
     pub reasoning_effort: Option<String>,
     pub user_prompt: String,
     pub image_mode: bool,
+    pub goal_mode: bool,
 }
 
 fn mark_local_run_failed(

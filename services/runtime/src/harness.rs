@@ -44,6 +44,11 @@ pub const CORE_TOOL_NAMES: &[&str] = &[
     "repo_map",
     "workspace_diagnostics",
     "self_reflect",
+    "agent_team_spawn",
+    "agent_team_wait",
+    "agent_team_send",
+    "agent_team_status",
+    "delegate_subagents",
 ];
 
 pub fn normalize_workspace_scope(workspace_root: Option<&str>) -> String {

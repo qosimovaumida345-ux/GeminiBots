@@ -51,7 +51,14 @@ function classifyToolPhase(toolName?: string): {
     case 'browser_run':
       return { label: 'Testing in browser', Icon: MonitorCheck };
     case 'delegate_subagents':
-      return { label: 'Running subagents', Icon: Users };
+    case 'agent_team_spawn':
+      return { label: 'Spawning agent team', Icon: Users };
+    case 'agent_team_wait':
+      return { label: 'Awaiting teammate report', Icon: Users };
+    case 'agent_team_send':
+      return { label: 'Reviewing & messaging team', Icon: Users };
+    case 'agent_team_status':
+      return { label: 'Inspecting team status', Icon: Users };
     default:
       return { label: 'Thinking', Icon: Loader2 };
   }

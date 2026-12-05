@@ -3782,3 +3782,360 @@ async fn test_m1_custom_slash_prompts_load_and_expand_in_run() {
     assert!(seen[0].contains("Please audit auth flow"));
     assert!(seen[0].contains("authToken"));
 }
+
+#[tokio::test]
+async fn goal_mode_enforces_continuation_when_model_pauses_without_completion_marker() {
+    async fn mock_goal_llm(
+        State(st): State<MockLlmState>,
+        Json(body): Json<Value>,
+    ) -> Sse<impl futures::stream::Stream<Item = Result<Event, Infallible>>> {
+        let idx = st.turn.fetch_add(1, Ordering::SeqCst);
+        st.seen_prompts.lock().unwrap().push(body.to_string());
+        let chunks: Vec<String> = match idx {
+            0 => vec![
+                // Simulates premature mid-task stop without calling any tool or emitting GOAL_COMPLETE
+                json!({"choices":[{"delta":{"content":"1-qism tayyor. Qolgan ishlarni keyin davom ettiraman."}}]}).to_string(),
+                json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":90,"completion_tokens":18,"total_tokens":108}}).to_string(),
+            ],
+            1 => vec![
+                json!({"choices":[{"delta":{"tool_calls":[
+                    {"index":0,"id":"c_goal_write","function":{"name":"write_file","arguments":"{\"path\":\"done.txt\",\"content\":\"goal_verified_ok\"}"}}
+                ]}}]}).to_string(),
+                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}).to_string(),
+            ],
+            _ => vec![
+                json!({"choices":[{"delta":{"content":"Hammasi to'liq yakunlandi va tekshirildi.\n<!-- GOAL_COMPLETE -->"}}]}).to_string(),
+                json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":140,"completion_tokens":16,"total_tokens":156}}).to_string(),
+            ],
+        };
+        let s = async_stream::stream! {
+            for c in chunks {
+                yield Ok(Event::default().data(c));
+            }
+            yield Ok(Event::default().data("[DONE]"));
+        };
+        Sse::new(s)
+    }
+
+    let mock_state = MockLlmState {
+        turn: Arc::new(AtomicUsize::new(0)),
+        seen_prompts: Arc::new(Mutex::new(Vec::new())),
+    };
+    let mock_app = Router::new()
+        .route("/v1/chat/completions", post(mock_goal_llm))
+        .with_state(mock_state.clone());
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_app).await;
+    });
+
+    let dir = tempdir().unwrap();
+    let db = Arc::new(Database::open_with_migrations(&dir.path().join("studio.db")).unwrap());
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    upsert_custom_provider(
+        &db,
+        Some("mock_goal".into()),
+        "Mock Goal".into(),
+        "openai_compat".into(),
+        format!("http://{mock_addr}/v1"),
+        None,
+        None,
+        None,
+        Some("sk-goal-test".into()),
+    )
+    .unwrap();
+
+    let global_skills_dir = dir.path().join("skills");
+    let runs = Arc::new(RunManager::with_dirs(
+        db.clone(),
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        global_skills_dir.clone(),
+    ));
+    let state = AppState {
+        db: db.clone(),
+        runs: runs.clone(),
+        google_auth: Arc::new(GoogleAuthManager::new()),
+        auth_token: None,
+        runtime_dir: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        global_skills_dir,
+        scope_nonce: Arc::new(Mutex::new("nonce-goal".into())),
+        preview: runs.preview.clone(),
+    };
+    let app = build_router(state);
+    let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rt_addr = rt_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(rt_listener, app).await;
+    });
+    let client = reqwest::Client::new();
+    let base = format!("http://{rt_addr}");
+
+    let run_res: Value = client
+        .post(format!("{base}/api/runs"))
+        .json(&json!({
+            "conversation_id": "conv_goal_1",
+            "workspace_root": ws.to_string_lossy(),
+            "bot_id": "bot_koordinator",
+            "execution_mode": "execute",
+            "permission_profile": "auto_approve",
+            "provider_id": "mock_goal",
+            "model_id": "mock-gpt",
+            "user_prompt": "Yangi fayl yarat va hammasi tayyor bolguncha toxtama.",
+            "goal_mode": true,
+            "async_mode": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(run_res["status"], "completed");
+    let run_id = run_res["run_id"].as_str().unwrap();
+    let final_response = run_res["content"].as_str().unwrap_or("");
+    assert!(
+        !final_response.contains("<!-- GOAL_COMPLETE -->"),
+        "Completion sentinel should be stripped from user-facing output"
+    );
+    assert!(
+        final_response.contains("Hammasi to'liq yakunlandi"),
+        "Expected post-continuation final summary, got: {final_response}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.join("done.txt")).unwrap(),
+        "goal_verified_ok"
+    );
+
+    let event_kinds: Vec<String> = {
+        let conn = db.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT kind FROM run_events WHERE run_id = ?1 ORDER BY seq ASC")
+            .unwrap();
+        stmt.query_map([run_id], |r| r.get::<_, String>(0))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect()
+    };
+    assert!(
+        event_kinds.iter().any(|k| k == "goal_continuation_enforced"),
+        "Expected goal_continuation_enforced event in run timeline, got: {event_kinds:?}"
+    );
+    assert!(mock_state.turn.load(Ordering::SeqCst) >= 3);
+}
+
+#[tokio::test]
+async fn agent_team_spawn_wait_review_and_reopen_e2e() {
+    #[derive(Clone)]
+    struct TeamMockState {
+        coord_turn: Arc<AtomicUsize>,
+        fe_turn: Arc<AtomicUsize>,
+        be_turn: Arc<AtomicUsize>,
+    }
+
+    async fn mock_team_llm(
+        State(st): State<TeamMockState>,
+        Json(body): Json<Value>,
+    ) -> Sse<impl futures::stream::Stream<Item = Result<Event, Infallible>>> {
+        let sys_prompt = body["messages"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or("");
+
+        let chunks: Vec<String> = if sys_prompt.contains("You are team member 'frontend-dev'") {
+            let t = st.fe_turn.fetch_add(1, Ordering::SeqCst);
+            match t {
+                0 => vec![
+                    json!({"choices":[{"delta":{"tool_calls":[
+                        {"index":0,"id":"fe_w1","function":{"name":"write_file","arguments":"{\"path\":\"ui/button.tsx\",\"content\":\"export const Button = () => '<button>v1</button>';\"}"}}
+                    ]}}]}).to_string(),
+                    json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}).to_string(),
+                ],
+                1 => vec![
+                    json!({"choices":[{"delta":{"content":"Created ui/button.tsx v1"}}]}).to_string(),
+                    json!({"choices":[{"delta":{},"finish_reason":"stop"}]}).to_string(),
+                ],
+                2 => vec![
+                    json!({"choices":[{"delta":{"tool_calls":[
+                        {"index":0,"id":"fe_w2","function":{"name":"write_file","arguments":"{\"path\":\"ui/button.tsx\",\"content\":\"export const Button = () => '<button aria-label=\\\"save\\\">v2</button>';\"}"}}
+                    ]}}]}).to_string(),
+                    json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}).to_string(),
+                ],
+                _ => vec![
+                    json!({"choices":[{"delta":{"content":"Fixed ui/button.tsx v2 with aria-label"}}]}).to_string(),
+                    json!({"choices":[{"delta":{},"finish_reason":"stop"}]}).to_string(),
+                ],
+            }
+        } else if sys_prompt.contains("You are team member 'backend-dev'") {
+            let t = st.be_turn.fetch_add(1, Ordering::SeqCst);
+            match t {
+                0 => vec![
+                    json!({"choices":[{"delta":{"tool_calls":[
+                        {"index":0,"id":"be_w1","function":{"name":"write_file","arguments":"{\"path\":\"api/route.ts\",\"content\":\"export const handler = () => ({ ok: true });\"}"}}
+                    ]}}]}).to_string(),
+                    json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}).to_string(),
+                ],
+                _ => vec![
+                    json!({"choices":[{"delta":{"content":"Created api/route.ts handler"}}]}).to_string(),
+                    json!({"choices":[{"delta":{},"finish_reason":"stop"}]}).to_string(),
+                ],
+            }
+        } else {
+            let t = st.coord_turn.fetch_add(1, Ordering::SeqCst);
+            match t {
+                0 => vec![
+                    json!({"choices":[{"delta":{"tool_calls":[
+                        {"index":0,"id":"c_spawn","function":{"name":"agent_team_spawn","arguments":serde_json::to_string(&json!({
+                            "members": [
+                                {"name":"frontend-dev","role":"Frontend Engineer","mode":"implement","goal":"Build ui/button.tsx","owned_paths":["ui/**"]},
+                                {"name":"backend-dev","role":"Backend Engineer","mode":"implement","goal":"Build api/route.ts","owned_paths":["api/**"]}
+                            ]
+                        })).unwrap()}}
+                    ]}}]}).to_string(),
+                    json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}).to_string(),
+                ],
+                1 => vec![
+                    json!({"choices":[{"delta":{"tool_calls":[
+                        {"index":0,"id":"c_wait1","function":{"name":"agent_team_wait","arguments":"{\"wait_for\":\"all\",\"timeout_ms\":20000}"}}
+                    ]}}]}).to_string(),
+                    json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}).to_string(),
+                ],
+                2 => vec![
+                    json!({"choices":[{"delta":{"tool_calls":[
+                        {"index":0,"id":"c_rev","function":{"name":"agent_team_send","arguments":"{\"member\":\"frontend-dev\",\"review_verdict\":\"changes_requested\",\"message\":\"Add aria-label and update Button to v2\",\"resume_worker\":true}"}}
+                    ]}}]}).to_string(),
+                    json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}).to_string(),
+                ],
+                3 => vec![
+                    json!({"choices":[{"delta":{"tool_calls":[
+                        {"index":0,"id":"c_wait2","function":{"name":"agent_team_wait","arguments":"{\"wait_for\":\"all\",\"timeout_ms\":20000}"}}
+                    ]}}]}).to_string(),
+                    json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}).to_string(),
+                ],
+                _ => vec![
+                    json!({"choices":[{"delta":{"content":"Frontend va Backend jamoasi yakunlandi va review tasdiqlandi.\n<!-- GOAL_COMPLETE -->"}}]}).to_string(),
+                    json!({"choices":[{"delta":{},"finish_reason":"stop"}]}).to_string(),
+                ],
+            }
+        };
+
+        let s = async_stream::stream! {
+            for c in chunks {
+                yield Ok(Event::default().data(c));
+            }
+            yield Ok(Event::default().data("[DONE]"));
+        };
+        Sse::new(s)
+    }
+
+    let mock_state = TeamMockState {
+        coord_turn: Arc::new(AtomicUsize::new(0)),
+        fe_turn: Arc::new(AtomicUsize::new(0)),
+        be_turn: Arc::new(AtomicUsize::new(0)),
+    };
+    let mock_app = Router::new()
+        .route("/v1/chat/completions", post(mock_team_llm))
+        .with_state(mock_state.clone());
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_app).await;
+    });
+
+    let dir = tempdir().unwrap();
+    let db = Arc::new(Database::open_with_migrations(&dir.path().join("studio.db")).unwrap());
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    upsert_custom_provider(
+        &db,
+        Some("mock_team".into()),
+        "Mock Team".into(),
+        "openai_compat".into(),
+        format!("http://{mock_addr}/v1"),
+        None,
+        None,
+        None,
+        Some("sk-team-test".into()),
+    )
+    .unwrap();
+
+    let global_skills_dir = dir.path().join("skills");
+    let runs = Arc::new(RunManager::with_dirs(
+        db.clone(),
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        global_skills_dir.clone(),
+    ));
+    let state = AppState {
+        db: db.clone(),
+        runs: runs.clone(),
+        google_auth: Arc::new(GoogleAuthManager::new()),
+        auth_token: None,
+        runtime_dir: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        global_skills_dir,
+        scope_nonce: Arc::new(Mutex::new("nonce-team".into())),
+        preview: runs.preview.clone(),
+    };
+    let app = build_router(state);
+    let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rt_addr = rt_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(rt_listener, app).await;
+    });
+    let client = reqwest::Client::new();
+    let base = format!("http://{rt_addr}");
+
+    let run_res: Value = client
+        .post(format!("{base}/api/runs"))
+        .json(&json!({
+            "conversation_id": "conv_team_1",
+            "workspace_root": ws.to_string_lossy(),
+            "bot_id": "bot_koordinator",
+            "execution_mode": "execute",
+            "permission_profile": "auto_approve",
+            "provider_id": "mock_team",
+            "model_id": "mock-gpt",
+            "user_prompt": "Frontend va Backend agentlarini ochib hamkorlikda qildir va review qil.",
+            "goal_mode": true,
+            "async_mode": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(run_res["status"], "completed");
+    let button_code = std::fs::read_to_string(ws.join("ui").join("button.tsx")).unwrap();
+    assert!(
+        button_code.contains("aria-label") && button_code.contains("v2"),
+        "Expected reopened frontend worker to write v2 ui/button.tsx, got: {button_code}"
+    );
+    let api_code = std::fs::read_to_string(ws.join("api").join("route.ts")).unwrap();
+    assert!(api_code.contains("ok: true"));
+
+    let run_id = run_res["run_id"].as_str().unwrap();
+    let event_kinds: Vec<String> = {
+        let conn = db.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT kind FROM run_events WHERE run_id = ?1 ORDER BY seq ASC")
+            .unwrap();
+        stmt.query_map([run_id], |r| r.get::<_, String>(0))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect()
+    };
+    assert!(
+        event_kinds.iter().any(|k| k == "subagent_reopened"),
+        "Expected subagent_reopened event, got: {event_kinds:?}"
+    );
+    assert!(
+        event_kinds.iter().any(|k| k == "team_mailbox_message"),
+        "Expected team_mailbox_message event, got: {event_kinds:?}"
+    );
+}

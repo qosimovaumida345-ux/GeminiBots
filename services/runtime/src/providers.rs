@@ -1028,46 +1028,180 @@ pub struct CompletionRequestOptions<'a> {
     pub disable_thinking: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum StreamSplitMode {
+    #[default]
+    Normal,
+    Think(&'static str),
+    ToolMarkup(&'static str),
+}
+
+const THINK_TAGS: &[(&str, &str)] = &[
+    ("<think>", "</think>"),
+    ("<thinking>", "</thinking>"),
+    ("<thought>", "</thought>"),
+];
+
+const TOOL_MARKUP_TAGS: &[(&str, &str)] = &[
+    ("<minimax:tool_call>", "</minimax:tool_call>"),
+    ("<function_calls>", "</function_calls>"),
+    ("<function_call>", "</function_call>"),
+    ("<tool_calls>", "</tool_calls>"),
+    ("<tool_call>", "</tool_call>"),
+    ("<function=", "</function>"),
+    ("<invoke", "</invoke>"),
+    ("[TOOL_CALLS]", "[/TOOL_CALLS]"),
+    ("[TOOL_CALL]", "[/TOOL_CALL]"),
+    ("<｜tool▁calls▁begin｜>", "<｜tool▁calls▁end｜>"),
+    ("<｜tool▁call▁begin｜>", "<｜tool▁call▁end｜>"),
+    ("<|tool_calls_begin|>", "<|tool_calls_end|>"),
+    ("<|tool_call_begin|>", "<|tool_call_end|>"),
+];
+
 #[derive(Debug, Default)]
 struct ThinkTagSplitter {
-    in_think: bool,
+    mode: StreamSplitMode,
     pending: String,
     emitted_content_any: bool,
+    captured_tool_markup: String,
 }
 
 impl ThinkTagSplitter {
+    fn find_earliest_open_tag(haystack: &str) -> Option<(usize, usize, StreamSplitMode)> {
+        let lower = haystack.to_ascii_lowercase();
+        let mut best: Option<(usize, usize, StreamSplitMode)> = None;
+        for &(open, close) in THINK_TAGS {
+            if let Some(pos) = lower.find(open) {
+                if best.is_none_or(|b| pos < b.0) {
+                    best = Some((pos, open.len(), StreamSplitMode::Think(close)));
+                }
+            }
+        }
+        for &(open, close) in TOOL_MARKUP_TAGS {
+            let pos_opt = if open.is_ascii() {
+                lower.find(&open.to_ascii_lowercase())
+            } else {
+                haystack.find(open)
+            };
+            if let Some(pos) = pos_opt {
+                if best.is_none_or(|b| pos < b.0) {
+                    best = Some((pos, open.len(), StreamSplitMode::ToolMarkup(close)));
+                }
+            }
+        }
+        best
+    }
+
+    fn max_partial_open_hold(pending: &str) -> usize {
+        let bytes = pending.as_bytes();
+        let mut hold = 0usize;
+        for &(open, _) in THINK_TAGS.iter().chain(TOOL_MARKUP_TAGS.iter()) {
+            let open_bytes = open.as_bytes();
+            let max_k = (open_bytes.len().saturating_sub(1)).min(bytes.len());
+            for k in (1..=max_k).rev() {
+                if k <= hold {
+                    break;
+                }
+                let start = bytes.len() - k;
+                if !pending.is_char_boundary(start) {
+                    continue;
+                }
+                let matched = if open.is_ascii() {
+                    bytes[start..].eq_ignore_ascii_case(&open_bytes[..k])
+                } else {
+                    bytes[start..] == open_bytes[..k]
+                };
+                if matched {
+                    hold = k;
+                    break;
+                }
+            }
+        }
+        hold
+    }
+
+    fn max_partial_close_hold(pending: &str, close: &str) -> usize {
+        let bytes = pending.as_bytes();
+        let close_bytes = close.as_bytes();
+        let max_k = (close_bytes.len().saturating_sub(1)).min(bytes.len());
+        for k in (1..=max_k).rev() {
+            let start = bytes.len() - k;
+            if !pending.is_char_boundary(start) {
+                continue;
+            }
+            let matched = if close.is_ascii() {
+                bytes[start..].eq_ignore_ascii_case(&close_bytes[..k])
+            } else {
+                bytes[start..] == close_bytes[..k]
+            };
+            if matched {
+                return k;
+            }
+        }
+        0
+    }
+
     fn push<F: FnMut(StreamDelta)>(&mut self, chunk: &str, out_content: &mut String, out_reasoning: &mut String, mut emit: F) {
         if chunk.is_empty() {
             return;
         }
         self.pending.push_str(chunk);
         loop {
-            let tag = if self.in_think { "</think>" } else { "<think>" };
-            let lower_pending = self.pending.to_ascii_lowercase();
-            if let Some(pos) = lower_pending.find(tag) {
-                let seg = self.pending[..pos].to_string();
-                self.emit_segment(&seg, out_content, out_reasoning, &mut emit);
-                self.pending.drain(..pos + tag.len());
-                self.in_think = !self.in_think;
-                continue;
-            }
-            let bytes = self.pending.as_bytes();
-            let tag_bytes = tag.as_bytes();
-            let max_k = (tag_bytes.len() - 1).min(bytes.len());
-            let mut hold = 0usize;
-            for k in (1..=max_k).rev() {
-                if bytes[bytes.len() - k..].eq_ignore_ascii_case(&tag_bytes[..k]) {
-                    hold = k;
+            match self.mode {
+                StreamSplitMode::Normal => {
+                    if let Some((pos, open_len, next_mode)) = Self::find_earliest_open_tag(&self.pending) {
+                        let seg = self.pending[..pos].to_string();
+                        self.emit_segment(&seg, out_content, out_reasoning, &mut emit);
+                        let tag_slice = self.pending[pos..pos + open_len].to_string();
+                        self.pending.drain(..pos + open_len);
+                        if matches!(next_mode, StreamSplitMode::ToolMarkup(_)) {
+                            self.captured_tool_markup.push_str(&tag_slice);
+                        }
+                        self.mode = next_mode;
+                        continue;
+                    }
+                    let hold = Self::max_partial_open_hold(&self.pending);
+                    let mut emit_len = self.pending.len().saturating_sub(hold);
+                    while emit_len > 0 && !self.pending.is_char_boundary(emit_len) {
+                        emit_len -= 1;
+                    }
+                    if emit_len > 0 {
+                        let seg = self.pending[..emit_len].to_string();
+                        self.emit_segment(&seg, out_content, out_reasoning, &mut emit);
+                        self.pending.drain(..emit_len);
+                    }
+                    break;
+                }
+                StreamSplitMode::Think(close_tag) | StreamSplitMode::ToolMarkup(close_tag) => {
+                    let close_pos = if close_tag.is_ascii() {
+                        self.pending.to_ascii_lowercase().find(close_tag)
+                    } else {
+                        self.pending.find(close_tag)
+                    };
+                    if let Some(pos) = close_pos {
+                        let seg = self.pending[..pos].to_string();
+                        self.emit_segment(&seg, out_content, out_reasoning, &mut emit);
+                        if matches!(self.mode, StreamSplitMode::ToolMarkup(_)) {
+                            self.captured_tool_markup.push_str(close_tag);
+                            self.captured_tool_markup.push('\n');
+                        }
+                        self.pending.drain(..pos + close_tag.len());
+                        self.mode = StreamSplitMode::Normal;
+                        continue;
+                    }
+                    let hold = Self::max_partial_close_hold(&self.pending, close_tag);
+                    let mut emit_len = self.pending.len().saturating_sub(hold);
+                    while emit_len > 0 && !self.pending.is_char_boundary(emit_len) {
+                        emit_len -= 1;
+                    }
+                    if emit_len > 0 {
+                        let seg = self.pending[..emit_len].to_string();
+                        self.emit_segment(&seg, out_content, out_reasoning, &mut emit);
+                        self.pending.drain(..emit_len);
+                    }
                     break;
                 }
             }
-            let emit_len = bytes.len() - hold;
-            if emit_len > 0 && self.pending.is_char_boundary(emit_len) {
-                let seg = self.pending[..emit_len].to_string();
-                self.emit_segment(&seg, out_content, out_reasoning, &mut emit);
-                self.pending.drain(..emit_len);
-            }
-            break;
         }
     }
 
@@ -1082,21 +1216,413 @@ impl ThinkTagSplitter {
         if seg.is_empty() {
             return;
         }
-        if self.in_think {
-            out_reasoning.push_str(seg);
-            emit(StreamDelta::Reasoning(seg.to_string()));
-        } else {
-            let cleaned = if !self.emitted_content_any && !out_reasoning.is_empty() {
-                seg.trim_start_matches(['\r', '\n'])
-            } else {
-                seg
-            };
-            if !cleaned.is_empty() {
-                self.emitted_content_any = true;
-                out_content.push_str(cleaned);
-                emit(StreamDelta::Content(cleaned.to_string()));
+        match self.mode {
+            StreamSplitMode::Think(_) => {
+                out_reasoning.push_str(seg);
+                emit(StreamDelta::Reasoning(seg.to_string()));
+            }
+            StreamSplitMode::ToolMarkup(_) => {
+                // Capture tool-call markup for structured parsing WITHOUT streaming raw tags/JSON to UI.
+                self.captured_tool_markup.push_str(seg);
+            }
+            StreamSplitMode::Normal => {
+                let cleaned = if !self.emitted_content_any && !out_reasoning.is_empty() {
+                    seg.trim_start_matches(['\r', '\n'])
+                } else {
+                    seg
+                };
+                if !cleaned.is_empty() {
+                    self.emitted_content_any = true;
+                    out_content.push_str(cleaned);
+                    // Suppress sentinel comments from live UI stream while keeping them in out_content for goal gate checks
+                    let visible_delta = cleaned
+                        .replace("<!-- GOAL_COMPLETE -->", "")
+                        .replace("<!-- GOAL_CANCELLED -->", "");
+                    if !visible_delta.is_empty() {
+                        emit(StreamDelta::Content(visible_delta));
+                    }
+                }
             }
         }
+    }
+}
+
+fn strip_delimited_span(input: &str, open_pat: &str, close_pat: Option<&str>, case_insensitive: bool) -> String {
+    let mut out = input.to_string();
+    loop {
+        let pos = if case_insensitive {
+            out.to_ascii_lowercase().find(&open_pat.to_ascii_lowercase())
+        } else {
+            out.find(open_pat)
+        };
+        let Some(start) = pos else { break };
+        if let Some(close) = close_pat {
+            let rest = &out[start + open_pat.len()..];
+            let end_rel = if case_insensitive {
+                rest.to_ascii_lowercase().find(&close.to_ascii_lowercase())
+            } else {
+                rest.find(close)
+            };
+            if let Some(rel) = end_rel {
+                let end = start + open_pat.len() + rel + close.len();
+                out.replace_range(start..end, "");
+                continue;
+            }
+        }
+        out.truncate(start);
+        break;
+    }
+    out
+}
+
+fn find_matching_brace_end(s: &str, open_idx: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    for (rel, ch) in s[open_idx..].char_indices() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open_idx + rel + ch.len_utf8());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_tool_json_value(v: &Value, out_tools: &mut Vec<ToolCallSpec>) {
+    if let Some(arr) = v.get("tool_calls").and_then(|x| x.as_array()) {
+        for item in arr {
+            parse_tool_json_value(item, out_tools);
+        }
+        return;
+    }
+    if let Some(arr) = v.as_array() {
+        for item in arr {
+            parse_tool_json_value(item, out_tools);
+        }
+        return;
+    }
+    let fn_obj = v.get("function").filter(|f| f.is_object()).unwrap_or(v);
+    let name = fn_obj
+        .get("name")
+        .or_else(|| fn_obj.get("tool"))
+        .or_else(|| fn_obj.get("tool_name"))
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(name) = name else { return };
+    if name.contains(' ') || name.len() > 80 {
+        return;
+    }
+    let args_val = fn_obj
+        .get("arguments")
+        .or_else(|| fn_obj.get("parameters"))
+        .or_else(|| fn_obj.get("params"))
+        .or_else(|| fn_obj.get("input"));
+    let Some(args_val) = args_val else { return };
+    let args_json = if let Some(s) = args_val.as_str() {
+        if s.trim().is_empty() { "{}".to_string() } else { s.trim().to_string() }
+    } else if args_val.is_object() {
+        args_val.to_string()
+    } else {
+        return;
+    };
+    let id = v
+        .get("id")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| format!("text_call_{}", out_tools.len() + 1));
+    if !out_tools.iter().any(|existing| existing.name == name && existing.arguments_json == args_json) {
+        out_tools.push(ToolCallSpec {
+            id,
+            name: name.to_string(),
+            arguments_json: args_json,
+        });
+    }
+}
+
+fn parse_xml_tool_invocations(raw: &str, out_tools: &mut Vec<ToolCallSpec>) {
+    // Handles <invoke name="tool_name"><parameter name="k">v</parameter></invoke>
+    // and <function=tool_name><parameter=k>v</parameter></function>
+    let mut cursor = 0usize;
+    while cursor < raw.len() {
+        let slice = &raw[cursor..];
+        let lower = slice.to_ascii_lowercase();
+        if let Some(inv_rel) = lower.find("<invoke") {
+            let start = cursor + inv_rel;
+            let rest = &raw[start..];
+            if let Some(gt_rel) = rest.find('>') {
+                let header = &rest[..gt_rel];
+                let end_rel = rest.to_ascii_lowercase().find("</invoke>").unwrap_or(rest.len());
+                let body = &rest[gt_rel + 1..end_rel];
+                if let Some(name_start) = header.find("name=\"") {
+                    let after = &header[name_start + 6..];
+                    if let Some(q) = after.find('"') {
+                        let tool_name = after[..q].trim();
+                        let mut params = serde_json::Map::new();
+                        let mut p_cur = 0usize;
+                        while p_cur < body.len() {
+                            let b_slice = &body[p_cur..];
+                            let Some(ps) = b_slice.to_ascii_lowercase().find("<parameter") else { break };
+                            let p_rest = &b_slice[ps..];
+                            let Some(pgt) = p_rest.find('>') else { break };
+                            let p_hdr = &p_rest[..pgt];
+                            let p_end = p_rest.to_ascii_lowercase().find("</parameter>").unwrap_or(p_rest.len());
+                            let val_raw = p_rest[pgt + 1..p_end].trim();
+                            let p_name = if let Some(ns) = p_hdr.find("name=\"") {
+                                let a = &p_hdr[ns + 6..];
+                                a.find('"').map(|q2| a[..q2].trim()).unwrap_or("")
+                            } else if let Some(eq) = p_hdr.find('=') {
+                                p_hdr[eq + 1..].trim().trim_matches('"')
+                            } else {
+                                ""
+                            };
+                            if !p_name.is_empty() {
+                                let parsed_val = serde_json::from_str::<Value>(val_raw)
+                                    .unwrap_or_else(|_| Value::String(val_raw.to_string()));
+                                params.insert(p_name.to_string(), parsed_val);
+                            }
+                            p_cur += ps + p_end + "</parameter>".len().min(p_rest.len().saturating_sub(p_end));
+                            if p_end == p_rest.len() {
+                                break;
+                            }
+                        }
+                        if !tool_name.is_empty() {
+                            let args_json = Value::Object(params).to_string();
+                            if !out_tools.iter().any(|t| t.name == tool_name && t.arguments_json == args_json) {
+                                out_tools.push(ToolCallSpec {
+                                    id: format!("xml_call_{}", out_tools.len() + 1),
+                                    name: tool_name.to_string(),
+                                    arguments_json: args_json,
+                                });
+                            }
+                        }
+                    }
+                }
+                cursor = start + end_rel + 1;
+                continue;
+            }
+        }
+        break;
+    }
+
+    let mut f_cur = 0usize;
+    while f_cur < raw.len() {
+        let slice = &raw[f_cur..];
+        let lower = slice.to_ascii_lowercase();
+        let Some(fs) = lower.find("<function=") else { break };
+        let start = f_cur + fs;
+        let rest = &raw[start..];
+        let Some(gt) = rest.find('>') else { break };
+        let tool_name = rest[10..gt].trim().trim_matches('"');
+        let end_rel = rest.to_ascii_lowercase().find("</function>").unwrap_or(rest.len());
+        let body = &rest[gt + 1..end_rel];
+        let mut params = serde_json::Map::new();
+        let mut p_cur = 0usize;
+        while p_cur < body.len() {
+            let b_slice = &body[p_cur..];
+            let Some(ps) = b_slice.to_ascii_lowercase().find("<parameter=") else { break };
+            let p_rest = &b_slice[ps..];
+            let Some(pgt) = p_rest.find('>') else { break };
+            let p_name = p_rest[11..pgt].trim().trim_matches('"');
+            let p_end = p_rest.to_ascii_lowercase().find("</parameter>").unwrap_or(p_rest.len());
+            let val_raw = p_rest[pgt + 1..p_end].trim();
+            if !p_name.is_empty() {
+                let parsed_val = serde_json::from_str::<Value>(val_raw)
+                    .unwrap_or_else(|_| Value::String(val_raw.to_string()));
+                params.insert(p_name.to_string(), parsed_val);
+            }
+            p_cur += ps + p_end + 1;
+        }
+        if !tool_name.is_empty() {
+            let args_json = Value::Object(params).to_string();
+            if !out_tools.iter().any(|t| t.name == tool_name && t.arguments_json == args_json) {
+                out_tools.push(ToolCallSpec {
+                    id: format!("fn_call_{}", out_tools.len() + 1),
+                    name: tool_name.to_string(),
+                    arguments_json: args_json,
+                });
+            }
+        }
+        f_cur = start + end_rel + 1;
+    }
+}
+
+/// Removes any raw model tool-call markup (`<tool_call>`, `<minimax:tool_call>`,
+/// `<invoke>`, `<function=...>`, `[TOOL_CALL]`, DeepSeek tool delimiters, `call:default_api:...`,
+/// standalone JSON tool payloads, and completion sentinels) before displaying or storing text.
+pub fn sanitize_visible_assistant_text(raw: &str) -> String {
+    let mut out = raw.to_string();
+    for &(open, close) in TOOL_MARKUP_TAGS {
+        out = strip_delimited_span(&out, open, Some(close), open.is_ascii());
+    }
+    for &(open, close) in THINK_TAGS {
+        out = strip_delimited_span(&out, open, Some(close), true);
+    }
+    out = out
+        .replace("<!-- GOAL_COMPLETE -->", "")
+        .replace("<!-- GOAL_CANCELLED -->", "");
+
+    // Strip `call:default_api:tool_name{...}` and standalone JSON tool call objects
+    let mut idx = 0usize;
+    let mut stripped = String::with_capacity(out.len());
+    while idx < out.len() {
+        let rest = &out[idx..];
+        let trimmed_line = rest.trim_start_matches([' ', '\t']);
+        let leading_ws = rest.len() - trimmed_line.len();
+        if let Some(after_call) = trimmed_line.strip_prefix("call:") {
+            if let Some(brace_rel) = after_call.find('{') {
+                let fn_part = after_call[..brace_rel].trim();
+                if !fn_part.is_empty() && fn_part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':') {
+                    let abs_brace = idx + leading_ws + "call:".len() + brace_rel;
+                    if let Some(end_brace) = find_matching_brace_end(&out, abs_brace) {
+                        idx = end_brace;
+                        continue;
+                    }
+                }
+            }
+        }
+        if trimmed_line.starts_with('{') && (idx == 0 || out[..idx].ends_with('\n')) {
+            let abs_brace = idx + leading_ws;
+            if let Some(end_brace) = find_matching_brace_end(&out, abs_brace) {
+                let candidate = &out[abs_brace..end_brace];
+                if let Ok(v) = serde_json::from_str::<Value>(candidate) {
+                    let mut tmp = Vec::new();
+                    parse_tool_json_value(&v, &mut tmp);
+                    if !tmp.is_empty() {
+                        idx = end_brace;
+                        continue;
+                    }
+                }
+            }
+        }
+        if let Some(ch) = rest.chars().next() {
+            stripped.push(ch);
+            idx += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    // Also remove empty markdown ```json / ```tool_call fences left after stripping
+    let mut cleaned_lines: Vec<&str> = Vec::new();
+    let lines: Vec<&str> = stripped.lines().collect();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let tr = lines[i].trim();
+        if (tr == "```json" || tr == "```tool_call" || tr == "```")
+            && i + 1 < lines.len()
+            && lines[i + 1].trim() == "```"
+        {
+            i += 2;
+            continue;
+        }
+        cleaned_lines.push(lines[i]);
+        i += 1;
+    }
+    let joined = cleaned_lines.join("\n");
+    joined.trim().to_string()
+}
+
+pub(crate) fn extract_textual_tool_calls_and_sanitize(
+    captured_markup: &str,
+    content: &mut String,
+    out_tools: &mut Vec<ToolCallSpec>,
+) {
+    let had_structured = !out_tools.is_empty();
+    let mut extracted = Vec::new();
+    if !captured_markup.trim().is_empty() {
+        let mut cursor = 0usize;
+        while cursor < captured_markup.len() {
+            let slice = &captured_markup[cursor..];
+            let lower = slice.to_ascii_lowercase();
+            let next_brace = slice.find('{').map(|r| cursor + r);
+            let next_invoke = lower.find("<invoke").map(|r| cursor + r);
+            let next_fn = lower.find("<function=").map(|r| cursor + r);
+            match [next_brace, next_invoke, next_fn].into_iter().flatten().min() {
+                Some(pos) if Some(pos) == next_brace => {
+                    if let Some(end) = find_matching_brace_end(captured_markup, pos) {
+                        if let Ok(v) = serde_json::from_str::<Value>(&captured_markup[pos..end]) {
+                            parse_tool_json_value(&v, &mut extracted);
+                        }
+                        cursor = end;
+                    } else {
+                        cursor = pos + 1;
+                    }
+                }
+                Some(pos) if Some(pos) == next_invoke => {
+                    let rest = &captured_markup[pos..];
+                    let end = rest
+                        .to_ascii_lowercase()
+                        .find("</invoke>")
+                        .map(|r| pos + r + "</invoke>".len())
+                        .unwrap_or(captured_markup.len());
+                    parse_xml_tool_invocations(&captured_markup[pos..end], &mut extracted);
+                    cursor = end;
+                }
+                Some(pos) => {
+                    let rest = &captured_markup[pos..];
+                    let end = rest
+                        .to_ascii_lowercase()
+                        .find("</function>")
+                        .map(|r| pos + r + "</function>".len())
+                        .unwrap_or(captured_markup.len());
+                    parse_xml_tool_invocations(&captured_markup[pos..end], &mut extracted);
+                    cursor = end;
+                }
+                None => break,
+            }
+        }
+    }
+
+    // Fallback: also inspect bare JSON tool payloads or call:default_api:... in content if structured tools are empty
+    if !had_structured {
+        let mut cursor = 0usize;
+        while let Some(rel) = content[cursor..].find('{') {
+            let abs = cursor + rel;
+            if let Some(end) = find_matching_brace_end(content, abs) {
+                if let Ok(v) = serde_json::from_str::<Value>(&content[abs..end]) {
+                    parse_tool_json_value(&v, &mut extracted);
+                }
+                cursor = end;
+            } else {
+                break;
+            }
+        }
+        out_tools.extend(extracted);
+    }
+
+    // Preserve GOAL_COMPLETE / GOAL_CANCELLED sentinels only until engine goal-gate consumes them
+    let had_complete = content.contains("<!-- GOAL_COMPLETE -->");
+    let had_cancelled = content.contains("<!-- GOAL_CANCELLED -->");
+    *content = sanitize_visible_assistant_text(content);
+    if had_complete {
+        if !content.is_empty() {
+            content.push('\n');
+        }
+        content.push_str("<!-- GOAL_COMPLETE -->");
+    } else if had_cancelled {
+        if !content.is_empty() {
+            content.push('\n');
+        }
+        content.push_str("<!-- GOAL_CANCELLED -->");
     }
 }
 
@@ -1606,6 +2132,7 @@ where
 
             let mut text = String::new();
             let mut reasoning = String::new();
+            let mut anthropic_splitter = ThinkTagSplitter::default();
             let mut active_tool_id: Option<String> = None;
             let mut active_tool_name: Option<String> = None;
             let mut active_tool_args = String::new();
@@ -1641,8 +2168,7 @@ where
                                         match d.get("type").and_then(|t| t.as_str()) {
                                             Some("text_delta") => {
                                                 if let Some(t) = d.get("text").and_then(|x| x.as_str()) {
-                                                    text.push_str(t);
-                                                    on_delta(StreamDelta::Content(t.to_string()));
+                                                    anthropic_splitter.push(t, &mut text, &mut reasoning, &mut on_delta);
                                                 }
                                             }
                                             Some("thinking_delta") => {
@@ -1694,6 +2220,8 @@ where
                     }
                 }
             }
+            anthropic_splitter.flush(&mut text, &mut reasoning, &mut on_delta);
+            extract_textual_tool_calls_and_sanitize(&anthropic_splitter.captured_tool_markup, &mut text, &mut out_tools);
             Ok(CompletionResult {
                 content: text,
                 reasoning_summary: if reasoning.is_empty() { None } else { Some(reasoning) },
@@ -1805,6 +2333,7 @@ where
 
             let mut text = String::new();
             let mut reasoning = String::new();
+            let mut gemini_splitter = ThinkTagSplitter::default();
             let mut out_tools = Vec::new();
             let mut usage: Option<ProviderUsageRecord> = None;
 
@@ -1833,8 +2362,7 @@ where
                                                 reasoning.push_str(t);
                                                 on_delta(StreamDelta::Reasoning(t.to_string()));
                                             } else {
-                                                text.push_str(t);
-                                                on_delta(StreamDelta::Content(t.to_string()));
+                                                gemini_splitter.push(t, &mut text, &mut reasoning, &mut on_delta);
                                             }
                                         }
                                         if let Some(fc) = p.get("functionCall") {
@@ -1872,8 +2400,7 @@ where
                 {
                     for (idx, p) in parts.iter().enumerate() {
                         if let Some(t) = p.get("text").and_then(|x| x.as_str()) {
-                            text.push_str(t);
-                            on_delta(StreamDelta::Content(t.to_string()));
+                            gemini_splitter.push(t, &mut text, &mut reasoning, &mut on_delta);
                         }
                         if let Some(fc) = p.get("functionCall") {
                             let name = fc.get("name").and_then(|x| x.as_str()).unwrap_or_default().to_string();
@@ -1888,6 +2415,8 @@ where
                 }
             }
 
+            gemini_splitter.flush(&mut text, &mut reasoning, &mut on_delta);
+            extract_textual_tool_calls_and_sanitize(&gemini_splitter.captured_tool_markup, &mut text, &mut out_tools);
             Ok(CompletionResult {
                 content: text,
                 reasoning_summary: if reasoning.is_empty() { None } else { Some(reasoning) },
@@ -2129,6 +2658,7 @@ where
                         out_tools.push(ToolCallSpec { id, name, arguments_json: args });
                     }
                 }
+                extract_textual_tool_calls_and_sanitize(&splitter.captured_tool_markup, &mut content, &mut out_tools);
                 let usage = v.get("usage").map(|u| ProviderUsageRecord {
                     prompt_tokens: u.get("prompt_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
                     completion_tokens: u.get("completion_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
@@ -2243,8 +2773,17 @@ where
                 process_sse_line(&raw_buf);
             }
             think_splitter.flush(&mut content, &mut reasoning, &mut on_delta);
+            let mut out_tools: Vec<ToolCallSpec> = tool_acc
+                .into_iter()
+                .map(|(idx, (id, name, args))| ToolCallSpec {
+                    id: if id.is_empty() { format!("call_{idx}") } else { id },
+                    name,
+                    arguments_json: if args.is_empty() { "{}".into() } else { args },
+                })
+                .collect();
+            extract_textual_tool_calls_and_sanitize(&think_splitter.captured_tool_markup, &mut content, &mut out_tools);
             if let Some(err_msg) = sse_error {
-                if content.is_empty() && tool_acc.is_empty() {
+                if content.is_empty() && out_tools.is_empty() {
                     let cleaned = if provider.kind == "gemini_studio" {
                         sanitize_studio_error(&err_msg)
                     } else {
@@ -2253,15 +2792,6 @@ where
                     return Err(anyhow!("Upstream stream error: {cleaned}"));
                 }
             }
-
-            let out_tools = tool_acc
-                .into_iter()
-                .map(|(idx, (id, name, args))| ToolCallSpec {
-                    id: if id.is_empty() { format!("call_{idx}") } else { id },
-                    name,
-                    arguments_json: if args.is_empty() { "{}".into() } else { args },
-                })
-                .collect();
 
             Ok(CompletionResult {
                 content,
@@ -2414,5 +2944,44 @@ mod tests {
         );
         assert_eq!(vision_body["reasoning_effort"], "low");
         assert_eq!(vision_body["chat_template_kwargs"], json!({ "enable_thinking": false, "clear_thinking": true }));
+    }
+
+    #[test]
+    fn suppresses_and_extracts_leaked_tool_call_markup_across_chunks() {
+        let mut splitter = ThinkTagSplitter::default();
+        let mut content = String::new();
+        let mut reasoning = String::new();
+        let mut streamed_ui = String::new();
+        let chunks = [
+            "Tekshiryapman.\n<too",
+            "l_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"src/app.ts\"}}</to",
+            "ol_call>\n<invoke name=\"folder_tree\"><parameter name=\"max_depth\">2</parameter></invoke>\nTayyor.",
+        ];
+        for ch in chunks {
+            splitter.push(ch, &mut content, &mut reasoning, |d| {
+                if let StreamDelta::Content(s) = d {
+                    streamed_ui.push_str(&s);
+                }
+            });
+        }
+        splitter.flush(&mut content, &mut reasoning, |d| {
+            if let StreamDelta::Content(s) = d {
+                streamed_ui.push_str(&s);
+            }
+        });
+        let mut tools = Vec::new();
+        extract_textual_tool_calls_and_sanitize(&splitter.captured_tool_markup, &mut content, &mut tools);
+        assert!(!streamed_ui.contains("tool_call"));
+        assert!(!streamed_ui.contains("invoke"));
+        assert!(!streamed_ui.contains("read_file"));
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0].name, "read_file");
+        assert_eq!(tools[1].name, "folder_tree");
+        assert!(!content.contains("tool_call"));
+        assert!(!content.contains("invoke"));
+        assert!(content.contains("Tayyor."));
+        // Legit prose JSON without arguments/parameters should NOT be stripped
+        let safe_prose = "Example config:\n```json\n{\"name\": \"Kai\", \"role\": \"operator\"}\n```";
+        assert_eq!(sanitize_visible_assistant_text(safe_prose), safe_prose);
     }
 }

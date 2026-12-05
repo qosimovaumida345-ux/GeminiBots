@@ -2,7 +2,9 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { AnalyticsView } from '../src/components/AnalyticsView';
+import { LivePlanAndSubagents } from '../src/components/LivePlanAndSubagents';
 import { ScreenAnnotateOverlay } from '../src/components/ScreenAnnotateOverlay';
+import { renderSafeMarkdown, stripLeakedToolMarkup } from '../src/lib/markdown';
 import { translate } from '../src/lib/i18n';
 import { RuntimeApiClient } from '../src/lib/runtime';
 import { computePeakAmplitude, normalizeSoftVoiceSamples } from '../src/lib/voiceRecorder';
@@ -100,5 +102,83 @@ describe('v1.0.7 Agent Harness 2.0, Self-Improvement & Voice/Annotate Fixes', ()
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it('strips leaked tool-call XML/JSON markup from streaming and final UI Markdown while keeping safe JSON prose', () => {
+    const leaked =
+      'Boshladim.\n<tool_call>{"name":"read_file","arguments":{"path":"src/App.tsx"}}</tool_call>\n' +
+      '<minimax:tool_call><invoke name="terminal_exec"><parameter name="executable">npm</parameter></invoke></minimax:tool_call>\n' +
+      '<function=write_file><parameter=path>a.txt</parameter></function>\n' +
+      '<!-- GOAL_COMPLETE -->\nNatija tayyor.';
+    const stripped = stripLeakedToolMarkup(leaked, false);
+    expect(stripped).not.toContain('tool_call');
+    expect(stripped).not.toContain('minimax');
+    expect(stripped).not.toContain('invoke');
+    expect(stripped).not.toContain('GOAL_COMPLETE');
+    expect(stripped).toContain('Natija tayyor.');
+
+    // Unclosed in-flight streaming tag must also be hidden immediately
+    const streamingPartial = stripLeakedToolMarkup('Tekshiryapman.\n<tool_call>{"name":"edit_file', true);
+    expect(streamingPartial).toBe('Tekshiryapman.');
+
+    const html = renderSafeMarkdown(leaked, false, ['Koordinator']);
+    expect(html).toContain('Natija tayyor.');
+    expect(html).not.toContain('read_file');
+
+    const safeProse = 'Config example:\n```json\n{"name": "Kai", "role": "operator"}\n```';
+    expect(stripLeakedToolMarkup(safeProse, false)).toContain('"Kai"');
+  });
+
+  it('renders live Agent Team coordinator lanes, role/mode/review badges, changed files, and mailbox feed', () => {
+    const html = renderToStaticMarkup(
+      <LivePlanAndSubagents
+        planSteps={[
+          { title: 'Frontend + Backend team build', status: 'in_progress' },
+          { title: 'Integration verification', status: 'pending' },
+        ]}
+        subagents={[
+          {
+            task_id: 'tm_fe',
+            bot_name: 'frontend-dev',
+            caller_bot_name: 'Koordinator',
+            role: 'Frontend Engineer',
+            mode: 'implement',
+            delegated_goal: 'Build Sidebar component',
+            status: 'completed',
+            changed_files: ['src/components/Sidebar.tsx'],
+            review_status: 'changes_requested',
+            rounds: 2,
+            report: 'Updated `Sidebar.tsx` with accessible focus states.',
+          },
+          {
+            task_id: 'tm_rev',
+            bot_name: 'reviewer',
+            caller_bot_name: 'Koordinator',
+            role: 'Code Reviewer',
+            mode: 'review',
+            delegated_goal: 'Audit frontend/backend API contract',
+            status: 'running',
+            review_status: 'pending',
+          },
+        ]}
+        mailboxMessages={[
+          {
+            id: 'mb_1',
+            from: 'coordinator',
+            to: 'frontend-dev',
+            review_verdict: 'changes_requested',
+            body: 'Please add keyboard Escape handler to modal.',
+            resumed: true,
+          },
+        ]}
+      />,
+    );
+    expect(html).toContain('Frontend Engineer');
+    expect(html).toContain('mode-implement');
+    expect(html).toContain('src/components/Sidebar.tsx');
+    expect(html).toContain('Revision requested');
+    expect(html).toContain('Rev #2');
+    expect(html).toContain('data-testid="team-mailbox-feed"');
+    expect(html).toContain('Please add keyboard Escape handler to modal.');
   });
 });
