@@ -79,6 +79,16 @@ fn harness_scratch_logs_dir(run_id: &str) -> PathBuf {
 fn shell_escape_or_direct_command(command: &str) -> (String, Vec<String>) {
     #[cfg(windows)]
     {
+        let trimmed = command.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        for prefix in ["cmd.exe /c ", "cmd /c "] {
+            if lower.starts_with(prefix) {
+                let rest = trimmed[prefix.len()..].trim();
+                if !rest.is_empty() {
+                    return ("cmd.exe".to_string(), vec!["/C".to_string(), rest.to_string()]);
+                }
+            }
+        }
         (
             "powershell".to_string(),
             vec![
@@ -3923,10 +3933,14 @@ fn handles_valid_input() {
     async fn bg_shell_start_read_stop_lifecycle() {
         let dir = tempdir().unwrap();
         let mgr = Arc::new(BackgroundShellManager::default());
+        #[cfg(windows)]
+        let bg_cmd = "cmd /C echo harness_bg_ok";
+        #[cfg(not(windows))]
+        let bg_cmd = "echo harness_bg_ok";
         let started = mgr
             .handle_tool(
                 dir.path(),
-                &json!({ "action": "start", "command": "echo harness_bg_ok" }),
+                &json!({ "action": "start", "command": bg_cmd }),
             )
             .await
             .unwrap();
@@ -3987,7 +4001,7 @@ fn handles_valid_input() {
         // Corrupt file then verify with failing check command
         std::fs::write(&target, "broken").unwrap();
         #[cfg(windows)]
-        let fail_cmd = "powershell -Command \"exit 1\"";
+        let fail_cmd = "cmd /C exit 1";
         #[cfg(not(windows))]
         let fail_cmd = "false";
 
