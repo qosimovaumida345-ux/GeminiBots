@@ -25,6 +25,7 @@ import {
   Globe,
   History,
   Image as ImageIcon,
+  Layers,
   Lock,
   MessageSquarePlus,
   Mic,
@@ -48,6 +49,7 @@ import {
   ShieldOff,
   SlidersHorizontal,
   Square,
+  Target,
   ThumbsDown,
   ThumbsUp,
   Trash2,
@@ -55,6 +57,7 @@ import {
   Volume2,
   VolumeX,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   APP_VERSION,
@@ -593,6 +596,42 @@ export function resolveBackgroundRunStatus(opts: {
   if (opts.hasPendingChoice) return 'waiting_choice';
   if (opts.hasPendingApproval) return 'waiting_approval';
   return 'running';
+}
+
+const FROST_CORNER_SVG = (
+  <svg viewBox="0 0 180 180" fill="none" aria-hidden="true">
+    <defs>
+      <linearGradient id="chatFrostGrad" x1="0" y1="0" x2="180" y2="180" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stopColor="#f0f9ff" stopOpacity="0.95" />
+        <stop offset="50%" stopColor="#bae6fd" stopOpacity="0.58" />
+        <stop offset="100%" stopColor="#7dd3fc" stopOpacity="0" />
+      </linearGradient>
+    </defs>
+    <path
+      d="M0 0 L156 0 C118 14 96 28 74 52 C52 76 28 112 0 156 Z"
+      fill="url(#chatFrostGrad)"
+      opacity="0.22"
+    />
+    <g stroke="url(#chatFrostGrad)" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M4 4 L142 18 M28 7 L56 26 M52 9 L86 38 M84 12 L118 42" strokeWidth="1.35" opacity="0.82" />
+      <path d="M4 4 L18 142 M7 28 L26 56 M9 52 L38 86 M12 84 L42 118" strokeWidth="1.35" opacity="0.82" />
+      <path d="M4 4 L96 96 M30 30 L56 20 M30 30 L20 56 M54 54 L84 44 M54 54 L44 84" strokeWidth="1.45" opacity="0.9" />
+      <path d="M72 72 L94 64 M72 72 L64 94 M16 14 L34 6 M14 16 L6 34" strokeWidth="1.1" opacity="0.72" />
+    </g>
+  </svg>
+);
+
+function ChatFreezeOverlay() {
+  return (
+    <div className="chat-freeze-overlay" data-testid="chat-freeze-overlay" aria-hidden="true">
+      <div className="chat-freeze-edge-top" />
+      <div className="chat-freeze-edge-bottom" />
+      <div className="chat-freeze-corner tl">{FROST_CORNER_SVG}</div>
+      <div className="chat-freeze-corner tr">{FROST_CORNER_SVG}</div>
+      <div className="chat-freeze-corner bl">{FROST_CORNER_SVG}</div>
+      <div className="chat-freeze-corner br">{FROST_CORNER_SVG}</div>
+    </div>
+  );
 }
 
 export function App() {
@@ -2540,7 +2579,7 @@ export function App() {
         prev.some((x) => x.seq === ev.seq && x.run_id === ev.run_id) ? prev : [...prev, ev],
       );
 
-      if (!['token_delta', 'reasoning_delta', 'action_frame'].includes(ev.kind)) {
+      if (!['token_delta', 'reasoning_delta', 'action_frame', 'tool_output_delta'].includes(ev.kind)) {
         if (ev.kind === 'subagent_started') {
           const activeTarget = String(
             ev.payload?.bot_name || ev.payload?.member || ev.agent_id || 'Bot',
@@ -3309,6 +3348,17 @@ export function App() {
             );
           }
         }
+      } else if (ev.kind === 'run_steered') {
+        setRunStatusForConv(targetConvId, (cur) => ({
+          ...cur,
+          state: 'running',
+          text: String(ev.summary || 'Live operator steering injected'),
+        }));
+      } else if (ev.kind === 'budget_warning' || ev.kind === 'budget_limit_reached') {
+        setRunStatusForConv(targetConvId, (cur) => ({
+          ...cur,
+          text: String(ev.summary || (ev.kind === 'budget_limit_reached' ? 'Budget cap reached — wrapping up' : 'Budget >=80% — wrapping up')),
+        }));
       } else if (ev.kind === 'browser_handover_required') {
         const handover: PendingBrowserHandover = {
           run_id: String(ev.payload?.run_id || ev.run_id || runId),
@@ -4008,10 +4058,21 @@ export function App() {
       setPendingApprovalForConv(sendingConvId, null);
       setPendingHandoverForConv(sendingConvId, null);
       setPendingChoiceForConv(sendingConvId, null);
+      const cloudModeLabels = [
+        parsed.goalMode && 'Goal',
+        parsed.boostMode && 'Boost',
+        parsed.teamworkMode && 'Teamwork',
+        parsed.swarmMode && 'Swarm',
+        parsed.councilMode && 'Council',
+      ]
+        .filter(Boolean)
+        .join(' + ');
       setRunStatusForConv(sendingConvId, {
         state: 'running',
         text: parsed.cloudMode
-          ? 'Starting persistent Cloud run...'
+          ? cloudModeLabels
+            ? `Starting persistent Cloud run (${cloudModeLabels})...`
+            : 'Starting persistent Cloud run...'
           : parsed.imageMode
             ? 'Generating image with Nano Banana...'
             : parsed.councilMode
@@ -4267,6 +4328,27 @@ export function App() {
         ),
     );
     handleTerminalRunOutcome(client, stoppingRunId, convId, 'canceled', workspaceRoot, 'Canceled');
+  };
+
+  const handleSteer = async () => {
+    const convId = activeConvIdRef.current;
+    const steeringRunId = activeRunIdByConvRef.current[convId] || activeRunId;
+    const note = (draftByConv[convId] ?? currentDraft ?? '').trim();
+    if (!client || !steeringRunId || !note) return;
+    try {
+      await client.steerRun(steeringRunId, note);
+      setDraftByConv((prev) => ({ ...prev, [convId]: '' }));
+      setRunStatusForConv(convId, (cur) => ({
+        ...cur,
+        state: 'running',
+        text: 'Steering note queued for next agent step',
+      }));
+    } catch (err: any) {
+      setRunStatusForConv(convId, (cur) => ({
+        ...cur,
+        text: `Steer error: ${err?.message || 'Run not active'}`,
+      }));
+    }
   };
 
   const handleApprovalDecision = async (approve: boolean, decisionScope?: ApprovalDecisionScope) => {
@@ -5642,6 +5724,11 @@ export function App() {
       } else if (item.label === '/ask') {
         handleChangePermissionProfile('ask_every_time');
         setCurrentDraft(cleaned);
+      } else if (item.label === '/cloud') {
+        setCloudMode(true);
+        handleChangeExecutionMode('execute');
+        setCurrentDraft(cleaned);
+        setRunStatusText('Cloud Mode active — combines cleanly with Goal, Boost, Teamwork, Swarm & Council');
       } else if (item.label === '/image') {
         setImageMode(true);
         handleChangeExecutionMode('execute');
@@ -6598,6 +6685,7 @@ export function App() {
                   </div>
                 )}
                 <div className={`chat-stage ${isHomeEmpty ? 'empty-stage' : ''}`}>
+                  <ChatFreezeOverlay />
                   <div className="reading-column">
                     {isHomeEmpty ? (
                       <div className="hero-bot-stage">
@@ -6636,6 +6724,7 @@ export function App() {
                       </div>
                     ) : (
                       <div className="messages-viewport-wrap">
+                        <ChatFreezeOverlay />
                         <div
                           className="messages-scroll"
                           ref={messagesScrollRef}
@@ -7218,8 +7307,16 @@ export function App() {
                         </div>
                       )}
 
-                      {(goalMode || boostMode || teamworkMode || swarmMode || councilMode || nightshiftMode || browserMode || computerMode || imageMode || autoVerify) && (
+                      {(cloudMode || goalMode || boostMode || teamworkMode || swarmMode || councilMode || nightshiftMode || browserMode || computerMode || imageMode || autoVerify) && (
                         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
+                          {cloudMode && (
+                            <span className="composer-mode-chip cloud-chip" data-testid="cloud-mode-active-chip">
+                              <Cloud size={11} /> Cloud Run
+                              <button type="button" className="attachment-remove-btn" aria-label="Exit Cloud Mode" onClick={() => setCloudMode(false)}>
+                                <X size={11} />
+                              </button>
+                            </span>
+                          )}
                           {goalMode && (
                             <span className="composer-mode-chip" data-testid="goal-mode-active-chip">
                               Goal Mode Active
@@ -7320,6 +7417,86 @@ export function App() {
                           ))}
                         </div>
                       )}
+
+                      <div className="composer-mode-switches" data-testid="composer-mode-switches" role="group" aria-label="Execution Mode Switches">
+                        <button
+                          type="button"
+                          className={`mode-switch-pill ${goalMode ? 'active' : ''}`}
+                          aria-pressed={goalMode}
+                          data-testid="mode-switch-goal"
+                          title="Autonomous completion loop with checklists & verification (/goal)"
+                          onClick={() => {
+                            const next = !goalMode;
+                            setGoalMode(next);
+                            if (next) setExecutionMode('execute');
+                            window.setTimeout(() => composerInputRef.current?.focus(), 20);
+                          }}
+                        >
+                          <span className="mode-switch-dot" aria-hidden="true" />
+                          <Target size={11} />
+                          <span>Goal</span>
+                        </button>
+                        <button
+                          type="button"
+                          className={`mode-switch-pill ${boostMode ? 'active' : ''}`}
+                          aria-pressed={boostMode}
+                          data-testid="mode-switch-boost"
+                          title="Deep multi-pass reasoning & edge-case verification (/boost)"
+                          onClick={() => {
+                            setBoostMode((v) => !v);
+                            window.setTimeout(() => composerInputRef.current?.focus(), 20);
+                          }}
+                        >
+                          <span className="mode-switch-dot" aria-hidden="true" />
+                          <Zap size={11} />
+                          <span>Boost</span>
+                        </button>
+                        <button
+                          type="button"
+                          className={`mode-switch-pill ${teamworkMode ? 'active' : ''}`}
+                          aria-pressed={teamworkMode}
+                          data-testid="mode-switch-teamwork"
+                          title="Collaborate across specialized Studio bot roles (/teamwork)"
+                          onClick={() => {
+                            setTeamworkMode((v) => !v);
+                            window.setTimeout(() => composerInputRef.current?.focus(), 20);
+                          }}
+                        >
+                          <span className="mode-switch-dot" aria-hidden="true" />
+                          <Users size={11} />
+                          <span>Teamwork</span>
+                        </button>
+                        <button
+                          type="button"
+                          className={`mode-switch-pill ${swarmMode ? 'active' : ''}`}
+                          aria-pressed={swarmMode}
+                          data-testid="mode-switch-swarm"
+                          title="Parallel multi-lane execution & synthesis (/swarm)"
+                          onClick={() => {
+                            setSwarmMode((v) => !v);
+                            window.setTimeout(() => composerInputRef.current?.focus(), 20);
+                          }}
+                        >
+                          <span className="mode-switch-dot" aria-hidden="true" />
+                          <Layers size={11} />
+                          <span>Swarm</span>
+                        </button>
+                        <button
+                          type="button"
+                          className={`mode-switch-pill ${councilMode ? 'active' : ''}`}
+                          aria-pressed={councilMode}
+                          data-testid="mode-switch-council"
+                          title="Multi-perspective architectural debate & verdict (/council)"
+                          onClick={() => {
+                            setCouncilMode((v) => !v);
+                            window.setTimeout(() => composerInputRef.current?.focus(), 20);
+                          }}
+                        >
+                          <span className="mode-switch-dot" aria-hidden="true" />
+                          <Scale size={11} />
+                          <span>Council</span>
+                        </button>
+                      </div>
 
                       <textarea
                         ref={composerInputRef}
@@ -7622,6 +7799,16 @@ export function App() {
 
                           {activeRunId ? (
                             <>
+                              <button
+                                type="button"
+                                className="pill-btn"
+                                data-testid="steer-run-btn"
+                                disabled={!currentDraft.trim() || sendingConvIdState === activeConvId}
+                                onClick={() => void handleSteer()}
+                                title="Steer the active run immediately at the next step without stopping"
+                              >
+                                Steer
+                              </button>
                               <button
                                 type="button"
                                 className="pill-btn primary"

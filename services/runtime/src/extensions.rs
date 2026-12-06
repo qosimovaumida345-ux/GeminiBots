@@ -985,11 +985,30 @@ fn expand_windows_env_vars(input: &str, env_map: &BTreeMap<String, String>) -> S
     out
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpNotificationEvent {
+    pub server_id: String,
+    pub method: String,
+    pub params: Value,
+    pub received_at: String,
+}
+
 async fn read_rpc_response_by_id(
     reader: &mut Lines<BufReader<ChildStdout>>,
     expected_id: i64,
     dur: Duration,
     stderr_tail: Option<&Arc<StdMutex<VecDeque<String>>>>,
+) -> Result<Value> {
+    read_rpc_response_by_id_with_notifs(reader, expected_id, dur, stderr_tail, None, "").await
+}
+
+async fn read_rpc_response_by_id_with_notifs(
+    reader: &mut Lines<BufReader<ChildStdout>>,
+    expected_id: i64,
+    dur: Duration,
+    stderr_tail: Option<&Arc<StdMutex<VecDeque<String>>>>,
+    notif_sink: Option<&Arc<StdMutex<VecDeque<McpNotificationEvent>>>>,
+    server_id: &str,
 ) -> Result<Value> {
     let deadline = tokio::time::Instant::now() + dur;
     loop {
@@ -1033,7 +1052,23 @@ async fn read_rpc_response_by_id(
         if resp_id == Some(expected_id) {
             return Ok(resp);
         }
-        // Otherwise it's a server notification or another message; continue reading.
+        if resp_id.is_none() {
+            if let Some(sink) = notif_sink {
+                if let Some(method) = resp.get("method").and_then(|v| v.as_str()) {
+                    if let Ok(mut q) = sink.lock() {
+                        if q.len() >= 100 {
+                            q.pop_front();
+                        }
+                        q.push_back(McpNotificationEvent {
+                            server_id: server_id.to_string(),
+                            method: method.to_string(),
+                            params: resp.get("params").cloned().unwrap_or(json!({})),
+                            received_at: Utc::now().to_rfc3339(),
+                        });
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1295,9 +1330,12 @@ struct PersistentStdioInner {
 }
 
 struct PersistentStdioSession {
+    server_id: String,
     signature: String,
     started_at: Instant,
     tools: Vec<McpToolSpec>,
+    notifications: Arc<StdMutex<VecDeque<McpNotificationEvent>>>,
+    subscribed_uris: Arc<StdMutex<HashSet<String>>>,
     inner: tokio::sync::Mutex<PersistentStdioInner>,
 }
 
@@ -1330,6 +1368,8 @@ impl PersistentStdioSession {
         let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("Missing MCP stdin handle"))?;
         let stdout = child.stdout.take().ok_or_else(|| anyhow!("Missing MCP stdout handle"))?;
         let stderr_tail = Arc::new(StdMutex::new(VecDeque::with_capacity(16)));
+        let notifications = Arc::new(StdMutex::new(VecDeque::with_capacity(64)));
+        let subscribed_uris = Arc::new(StdMutex::new(HashSet::new()));
         if let Some(stderr) = child.stderr.take() {
             let tail_clone = stderr_tail.clone();
             tokio::spawn(async move {
@@ -1354,13 +1394,24 @@ impl PersistentStdioSession {
             "method": "initialize",
             "params": {
                 "protocolVersion": "2025-03-26",
-                "capabilities": { "tools": { "listChanged": true } },
-                "clientInfo": { "name": "GeminiBotsRuntime", "version": "1.0.0" }
+                "capabilities": {
+                    "tools": { "listChanged": true },
+                    "resources": { "subscribe": true, "listChanged": true }
+                },
+                "clientInfo": { "name": "GeminiBotsRuntime", "version": "1.1.0" }
             }
         });
         stdin.write_all(format!("{init_msg}\n").as_bytes()).await?;
         stdin.flush().await?;
-        let init_resp = read_rpc_response_by_id(&mut reader, init_id, dur, Some(&stderr_tail)).await?;
+        let init_resp = read_rpc_response_by_id_with_notifs(
+            &mut reader,
+            init_id,
+            dur,
+            Some(&stderr_tail),
+            Some(&notifications),
+            &record.id,
+        )
+        .await?;
         if let Some(err) = init_resp.get("error") {
             let _ = child.kill().await;
             return Err(anyhow!("MCP initialize error: {err}"));
@@ -1381,7 +1432,15 @@ impl PersistentStdioSession {
             let list_msg = json!({ "jsonrpc": "2.0", "id": lid, "method": "tools/list", "params": params });
             stdin.write_all(format!("{list_msg}\n").as_bytes()).await?;
             stdin.flush().await?;
-            let resp = read_rpc_response_by_id(&mut reader, lid, dur, Some(&stderr_tail)).await?;
+            let resp = read_rpc_response_by_id_with_notifs(
+                &mut reader,
+                lid,
+                dur,
+                Some(&stderr_tail),
+                Some(&notifications),
+                &record.id,
+            )
+            .await?;
             if let Some(arr) = resp.get("result").and_then(|r| r.get("tools")).and_then(|t| t.as_array()) {
                 for t in arr {
                     all_tools.push(McpToolSpec {
@@ -1404,9 +1463,12 @@ impl PersistentStdioSession {
         let signature = McpManager::record_signature(record);
 
         Ok(Self {
+            server_id: record.id.clone(),
             signature,
             started_at: Instant::now(),
             tools: all_tools,
+            notifications,
+            subscribed_uris,
             inner: tokio::sync::Mutex::new(PersistentStdioInner {
                 child,
                 stdin,
@@ -1429,19 +1491,63 @@ impl PersistentStdioSession {
             return Err(anyhow!("MCP stdio process exited ({status})"));
         }
         let cid = NEXT_RPC_ID.fetch_add(1, Ordering::Relaxed);
+        let prog_tok = format!("mcp_prog_{cid}");
         let call_msg = json!({
             "jsonrpc": "2.0",
             "id": cid,
             "method": "tools/call",
-            "params": { "name": tool_name, "arguments": arguments }
+            "params": {
+                "name": tool_name,
+                "arguments": arguments,
+                "_meta": { "progressToken": prog_tok }
+            }
         });
         guard.stdin.write_all(format!("{call_msg}\n").as_bytes()).await?;
         guard.stdin.flush().await?;
         let tail = guard.stderr_tail.clone();
         let dur = Duration::from_millis(timeout_ms.max(2000));
-        let resp = read_rpc_response_by_id(&mut guard.reader, cid, dur, Some(&tail)).await?;
+        let resp = read_rpc_response_by_id_with_notifs(
+            &mut guard.reader,
+            cid,
+            dur,
+            Some(&tail),
+            Some(&self.notifications),
+            &self.server_id,
+        )
+        .await?;
         if let Some(err) = resp.get("error") {
             return Err(anyhow!("MCP tool error: {err}"));
+        }
+        Ok(resp.get("result").cloned())
+    }
+
+    async fn rpc_request(&self, method: &str, params: Value, timeout_ms: u64) -> Result<Option<Value>> {
+        let mut guard = self.inner.lock().await;
+        if let Ok(Some(status)) = guard.child.try_wait() {
+            return Err(anyhow!("MCP stdio process exited ({status})"));
+        }
+        let cid = NEXT_RPC_ID.fetch_add(1, Ordering::Relaxed);
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "id": cid,
+            "method": method,
+            "params": params
+        });
+        guard.stdin.write_all(format!("{msg}\n").as_bytes()).await?;
+        guard.stdin.flush().await?;
+        let tail = guard.stderr_tail.clone();
+        let dur = Duration::from_millis(timeout_ms.max(2000));
+        let resp = read_rpc_response_by_id_with_notifs(
+            &mut guard.reader,
+            cid,
+            dur,
+            Some(&tail),
+            Some(&self.notifications),
+            &self.server_id,
+        )
+        .await?;
+        if let Some(err) = resp.get("error") {
+            return Err(anyhow!("MCP error ({method}): {err}"));
         }
         Ok(resp.get("result").cloned())
     }
@@ -1745,6 +1851,94 @@ impl McpManager {
             .await?;
             Ok(res)
         }
+    }
+
+    pub async fn list_resources(
+        &self,
+        db: Option<&Database>,
+        record: &McpServerRecord,
+        timeout_ms: u64,
+    ) -> Result<Value> {
+        if record.transport != "stdio" {
+            return Ok(json!({ "resources": [], "note": "Resource listing currently supported on persistent stdio MCP servers" }));
+        }
+        let _ = self.ensure_connected(db, record, timeout_ms.min(15_000)).await?;
+        let sess = {
+            let map = self.stdio_sessions.lock().await;
+            map.get(&record.id)
+                .cloned()
+                .ok_or_else(|| anyhow!("MCP session missing after connect"))?
+        };
+        let res = sess.rpc_request("resources/list", json!({}), timeout_ms).await?;
+        Ok(res.unwrap_or_else(|| json!({ "resources": [] })))
+    }
+
+    pub async fn read_resource(
+        &self,
+        db: Option<&Database>,
+        record: &McpServerRecord,
+        uri: &str,
+        timeout_ms: u64,
+    ) -> Result<Value> {
+        if record.transport != "stdio" {
+            return Err(anyhow!("Resource read requires persistent stdio MCP transport"));
+        }
+        let _ = self.ensure_connected(db, record, timeout_ms.min(15_000)).await?;
+        let sess = {
+            let map = self.stdio_sessions.lock().await;
+            map.get(&record.id)
+                .cloned()
+                .ok_or_else(|| anyhow!("MCP session missing after connect"))?
+        };
+        let res = sess
+            .rpc_request("resources/read", json!({ "uri": uri }), timeout_ms)
+            .await?;
+        Ok(res.unwrap_or_else(|| json!({})))
+    }
+
+    pub async fn subscribe_resource(
+        &self,
+        db: Option<&Database>,
+        record: &McpServerRecord,
+        uri: &str,
+        timeout_ms: u64,
+    ) -> Result<Value> {
+        if record.transport != "stdio" {
+            return Err(anyhow!("Resource subscribe requires persistent stdio MCP transport"));
+        }
+        let _ = self.ensure_connected(db, record, timeout_ms.min(15_000)).await?;
+        let sess = {
+            let map = self.stdio_sessions.lock().await;
+            map.get(&record.id)
+                .cloned()
+                .ok_or_else(|| anyhow!("MCP session missing after connect"))?
+        };
+        let _ = sess
+            .rpc_request("resources/subscribe", json!({ "uri": uri }), timeout_ms)
+            .await?;
+        if let Ok(mut subs) = sess.subscribed_uris.lock() {
+            subs.insert(uri.to_string());
+        }
+        Ok(json!({ "ok": true, "server_id": record.id, "subscribed_uri": uri }))
+    }
+
+    pub async fn recent_notifications(&self, server_id: Option<&str>) -> Vec<McpNotificationEvent> {
+        let sessions: Vec<Arc<PersistentStdioSession>> = {
+            let map = self.stdio_sessions.lock().await;
+            map.iter()
+                .filter(|(k, _)| server_id.is_none_or(|id| *k == id))
+                .map(|(_, s)| s.clone())
+                .collect()
+        };
+        let mut all = Vec::new();
+        for s in sessions {
+            if let Ok(q) = s.notifications.lock() {
+                all.extend(q.iter().cloned());
+            }
+        }
+        all.sort_by(|a, b| b.received_at.cmp(&a.received_at));
+        all.truncate(50);
+        all
     }
 }
 

@@ -3,7 +3,7 @@ import { describe, expect, it, beforeAll, afterAll, beforeEach, afterEach } from
 import Stripe from 'stripe';
 import { createDatabase, shouldUsePostgresSsl, type DbAdapter } from '../src/db.js';
 import { buildCloudApp, hasImageUrlParts, resolveNimFallbackModels, resolveNimUpstreamModel } from '../src/app.js';
-import { assertSafePublicUrl, sanitizeCloudRelativePath } from '../src/cloudRuns.js';
+import { assertSafePublicUrl, runCloudWorkspaceVerify, sanitizeCloudRelativePath } from '../src/cloudRuns.js';
 import {
   ImageGenApiError,
   generateImagesViaApi,
@@ -2425,6 +2425,159 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       });
       expect(postRevoke.statusCode).toBe(403);
       expect(postRevoke.json().code).toBe('client_proof_revoked');
+    } finally {
+      if (prevRunCrate === undefined) delete process.env.RUNCRATE_API_KEY;
+      else process.env.RUNCRATE_API_KEY = prevRunCrate;
+      if (prevOpenCode === undefined) delete process.env.OPENCODE_API_KEY;
+      else process.env.OPENCODE_API_KEY = prevOpenCode;
+      if (prevNim === undefined) delete process.env.NVIDIA_NIM_API_KEY;
+      else process.env.NVIDIA_NIM_API_KEY = prevNim;
+      if (prevAdmins === undefined) delete process.env.ADMIN_EMAILS;
+      else process.env.ADMIN_EMAILS = prevAdmins;
+      await app.close();
+      await db.close();
+    }
+  });
+
+  it('supports Admin Live Provider/Model Routing, unified user chat visibility, composable Cloud modes, and sandbox verifier', async () => {
+    const db = await createDatabase();
+    const prevRunCrate = process.env.RUNCRATE_API_KEY;
+    const prevOpenCode = process.env.OPENCODE_API_KEY;
+    const prevNim = process.env.NVIDIA_NIM_API_KEY;
+    const prevAdmins = process.env.ADMIN_EMAILS;
+
+    process.env.RUNCRATE_API_KEY = 'rc_route_key';
+    process.env.OPENCODE_API_KEY = 'oc_route_key';
+    process.env.NVIDIA_NIM_API_KEY = 'nim_route_key';
+    process.env.ADMIN_EMAILS = 'qosimovaumida345@gmail.com';
+
+    const hitUrls: string[] = [];
+    const hitModels: string[] = [];
+
+    const app = await buildCloudApp(db, {
+      verifyGoogleToken: async ({ id_token }) => {
+        if (id_token === 'admin') return { email: 'qosimovaumida345@gmail.com', name: 'Kai Admin' };
+        if (id_token === 'bob') return { email: 'bob.user@gmail.com', name: 'Bob' };
+        throw new Error('bad tok');
+      },
+      fetchFn: async (url: any, init?: any) => {
+        hitUrls.push(String(url));
+        const parsed = init?.body ? JSON.parse(String(init.body)) : {};
+        if (parsed.model) hitModels.push(String(parsed.model));
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: 'Live routed response ok' } }],
+            usage: { prompt_tokens: 10, completion_tokens: 12, total_tokens: 22 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      },
+    });
+
+    try {
+      const adminSess = (
+        await app.inject({ method: 'POST', url: '/v1/auth/google', payload: { id_token: 'admin' } })
+      ).json();
+      const bobSess = (
+        await app.inject({
+          method: 'POST',
+          url: '/v1/auth/google',
+          payload: { id_token: 'bob', client_app: 'gemini-bots-desktop', client_version: '1.1.0' },
+        })
+      ).json();
+
+      // 1. Admin reads & updates live provider + model routing
+      const getRoutingRes = await app.inject({
+        method: 'GET',
+        url: '/v1/admin/providers/routing',
+        headers: { authorization: `Bearer ${adminSess.access_token}` },
+      });
+      expect(getRoutingRes.statusCode).toBe(200);
+      expect(getRoutingRes.json().routing.mode).toBe('auto');
+
+      const putRoutingRes = await app.inject({
+        method: 'PUT',
+        url: '/v1/admin/providers/routing',
+        headers: { authorization: `Bearer ${adminSess.access_token}` },
+        payload: {
+          mode: 'pinned',
+          pinned_provider: 'opencode',
+          disabled_providers: ['runcrate'],
+          global_model_override: 'opencode-live-override-v1',
+        },
+      });
+      expect(putRoutingRes.statusCode).toBe(200);
+      expect(putRoutingRes.json().routing.mode).toBe('pinned');
+      expect(putRoutingRes.json().routing.pinned_provider).toBe('opencode');
+
+      // 2. Chat completion routes immediately to pinned opencode + override model
+      const chatPayload = {
+        model: 'gemini-4-neon',
+        messages: [{ role: 'user', content: 'Test live pinned route' }],
+        stream: false,
+      };
+      const chatRes = await app.inject({
+        method: 'POST',
+        url: '/v1/ai/chat/completions',
+        headers: proofHeaders(bobSess, 'POST', '/v1/ai/chat/completions', chatPayload),
+        payload: chatPayload,
+      });
+      expect(chatRes.statusCode).toBe(200);
+      expect(hitUrls[0]).toContain('opencode.ai');
+      expect(hitModels[0]).toBe('opencode-live-override-v1');
+
+      // 3. Composable Cloud Run flags (boost + teamwork + swarm + council + full workspace)
+      const cloudRunPayload = {
+        idempotency_key: 'idem_bob_cloud_1',
+        conversation_id: 'conv_bob_1',
+        user_prompt: 'Inspect repo and verify everything cleanly',
+        model_id: 'gemini-4-neon',
+        goal_mode: true,
+        boost_mode: true,
+        teamwork_mode: true,
+        swarm_mode: true,
+        council_mode: true,
+        workspace_context: {
+          workspace_name: 'demo',
+          files: [{ path: 'src/index.js', content: 'export const v = 1;\n' }],
+        },
+      };
+      const runRes = await app.inject({
+        method: 'POST',
+        url: '/v1/ai/runs',
+        headers: proofHeaders(bobSess, 'POST', '/v1/ai/runs', cloudRunPayload),
+        payload: cloudRunPayload,
+      });
+      expect(runRes.statusCode).toBe(201);
+      expect(runRes.json().run.id).toMatch(/^crun_/);
+
+      // 4. Unified admin chats merges both chat completions & runs for Bob
+      const unifiedChatsRes = await app.inject({
+        method: 'GET',
+        url: '/v1/admin/chats?limit=30',
+        headers: { authorization: `Bearer ${adminSess.access_token}` },
+      });
+      expect(unifiedChatsRes.statusCode).toBe(200);
+      const bobChats = unifiedChatsRes.json().chats.filter((c: any) => c.user_email === 'bob.user@gmail.com');
+      expect(bobChats.length).toBeGreaterThanOrEqual(2);
+
+      // 5. Ephemeral Cloud sandbox verifier catches broken JS/JSON and passes clean code
+      const validFiles = new Map<string, string>([
+        ['ok.js', 'const sum = (a, b) => a + b;\nconsole.log(sum(2, 3));\n'],
+        ['cfg.json', '{"ok": true}'],
+      ]);
+      const okVerify = await runCloudWorkspaceVerify(validFiles);
+      expect(okVerify.ok).toBe(true);
+      expect(okVerify.errors).toHaveLength(0);
+
+      const badFiles = new Map<string, string>([
+        ['broken.js', 'function oops( { return 1; }\n'],
+        ['bad.json', '{ "missing": '],
+      ]);
+      const badVerify = await runCloudWorkspaceVerify(badFiles);
+      expect(badVerify.ok).toBe(false);
+      expect(badVerify.errors.some((e) => e.path === 'broken.js')).toBe(true);
+      expect(badVerify.errors.some((e) => e.path === 'bad.json')).toBe(true);
     } finally {
       if (prevRunCrate === undefined) delete process.env.RUNCRATE_API_KEY;
       else process.env.RUNCRATE_API_KEY = prevRunCrate;

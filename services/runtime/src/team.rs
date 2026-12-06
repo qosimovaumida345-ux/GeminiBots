@@ -74,9 +74,17 @@ struct TeamMemberState {
     abort_handle: Option<AbortHandle>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileLease {
+    pub path: String,
+    pub owner: String,
+    pub acquired_at: String,
+}
+
 pub struct TeamSession {
     members: HashMap<String, TeamMemberState>,
     mailbox: VecDeque<TeamMailboxMessage>,
+    file_leases: HashMap<String, FileLease>,
     notify: Arc<Notify>,
 }
 
@@ -85,6 +93,7 @@ impl TeamSession {
         Self {
             members: HashMap::new(),
             mailbox: VecDeque::new(),
+            file_leases: HashMap::new(),
             notify: Arc::new(Notify::new()),
         }
     }
@@ -587,6 +596,8 @@ impl AgentTeamCoordinator {
                     m.updated_at = now.clone();
                     m.abort_handle = None;
                 }
+                g.file_leases
+                    .retain(|_, lease| !lease.owner.eq_ignore_ascii_case(&display_name));
                 g.mailbox.push_back(TeamMailboxMessage {
                     id: format!("mb_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
                     from: display_name.clone(),
@@ -1651,6 +1662,31 @@ async fn execute_worker_tool_call(
                 let prop = prepare_patch(&input.workspace_root, path, &new_c)?;
                 let (cur_start, cur_end, total_lines) = extract_patch_line_range(&prop.unified_diff, &new_c);
                 let rel_norm = prop.relative_path.clone();
+                if let Some((ref sess_arc, ref owner_name)) = input.mailbox_notify {
+                    let lease_key = rel_norm.replace('\\', "/").to_ascii_lowercase();
+                    if let Ok(mut g) = sess_arc.lock() {
+                        if let Some(existing) = g.file_leases.get(&lease_key) {
+                            let holder_active = g.members.values().any(|m| {
+                                m.name.eq_ignore_ascii_case(&existing.owner) && m.status == "running"
+                            });
+                            if holder_active && !existing.owner.eq_ignore_ascii_case(owner_name) {
+                                return Err(anyhow!(
+                                    "File lease conflict: '{}' is currently locked by teammate '@{}'. Coordinate via `send_team_message` instead of overwriting.",
+                                    rel_norm,
+                                    existing.owner
+                                ));
+                            }
+                        }
+                        g.file_leases.insert(
+                            lease_key,
+                            FileLease {
+                                path: rel_norm.clone(),
+                                owner: owner_name.clone(),
+                                acquired_at: Utc::now().to_rfc3339(),
+                            },
+                        );
+                    }
+                }
                 apply_patch(&input.workspace_root, &rel_norm, prop.base_sha256.as_deref(), &new_c)?;
                 if changed_set.insert(rel_norm.clone()) {
                     changed_files.push(rel_norm.clone());
@@ -1832,7 +1868,120 @@ pub fn team_tool_definitions() -> Vec<ToolDefinition> {
             description: "Inspect live status, changed files, review states, and recent mailbox messages of all team members.".into(),
             parameters: json!({ "type": "object", "properties": {} }),
         },
+        ToolDefinition {
+            name: "agent_team_verify".into(),
+            description: "Verify merge integrity (zero conflict markers) and run an isolated read-only adversarial Reviewer verification pass over changed files.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "goal": { "type": "string" },
+                    "changed_files": { "type": "array", "items": { "type": "string" } },
+                    "evidence_summary": { "type": "string" }
+                },
+                "required": ["goal"]
+            }),
+        },
     ]
+}
+
+pub fn verify_team_merge_integrity(workspace_root: &std::path::Path, changed_files: &[String]) -> Value {
+    let mut conflicts: Vec<Value> = Vec::new();
+    let mut checked = 0usize;
+    let paths: Vec<String> = if !changed_files.is_empty() {
+        changed_files.to_vec()
+    } else {
+        std::process::Command::new("git")
+            .args(["diff", "--name-only"])
+            .current_dir(workspace_root)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .map(|l| l.trim().replace('\\', "/"))
+                    .filter(|l| !l.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    for rel in &paths {
+        let Ok(abs) = crate::security::resolve_within_workspace(workspace_root, rel) else {
+            continue;
+        };
+        let Ok(raw) = std::fs::read_to_string(&abs) else {
+            continue;
+        };
+        checked += 1;
+        let has_conflict = raw.lines().any(|l| {
+            let t = l.trim_start();
+            t.starts_with("<<<<<<<") || t.starts_with("=======") || t.starts_with(">>>>>>>")
+        });
+        if has_conflict {
+            conflicts.push(json!({ "path": rel, "issue": "Unresolved merge conflict marker" }));
+        }
+    }
+
+    json!({
+        "ok": conflicts.is_empty(),
+        "checked_files": checked,
+        "conflicts": conflicts,
+    })
+}
+
+pub async fn run_adversarial_verifier(
+    db: Arc<Database>,
+    workspace_root: &std::path::Path,
+    provider_id: &str,
+    model_id: &str,
+    goal: &str,
+    changed_files: &[String],
+    evidence_summary: &str,
+) -> Result<Value> {
+    let merge_check = verify_team_merge_integrity(workspace_root, changed_files);
+    let diff_text = git_inspect(workspace_root, "diff_full")
+        .await
+        .unwrap_or_default()
+        .chars()
+        .take(14_000)
+        .collect::<String>();
+
+    let review_prompt = format!(
+        "GOAL:\n{goal}\n\nCHANGED FILES:\n{}\n\nTEST & VERIFICATION EVIDENCE:\n{evidence_summary}\n\nGIT DIFF:\n{diff_text}\n\nRespond strictly with JSON: {{\"verdict\":\"approved\"|\"changes_requested\",\"issues\":[\"...\"],\"summary\":\"...\"}}",
+        changed_files.join(", ")
+    );
+    let msgs = vec![
+        ChatMessagePayload {
+            role: "system".into(),
+            content: "You are an isolated adversarial Code Reviewer. You have zero shared author bias. Reject incomplete implementations, broken edge cases, missing error handling, or unverified claims.".into(),
+            reasoning_content: None,
+            content_parts: None,
+            tool_call_id: None,
+            tool_calls: None,
+        },
+        ChatMessagePayload {
+            role: "user".into(),
+            content: review_prompt,
+            reasoning_content: None,
+            content_parts: None,
+            tool_call_id: None,
+            tool_calls: None,
+        },
+    ];
+    let comp = chat_completion_stream(&db, provider_id, model_id, &msgs, &[], 2_048, Some(0.1), |_| {}).await;
+    match comp {
+        Ok(res) => Ok(json!({
+            "ok": merge_check["ok"].as_bool().unwrap_or(true),
+            "merge_integrity": merge_check,
+            "verifier_review": res.content.trim(),
+        })),
+        Err(err) => Ok(json!({
+            "ok": merge_check["ok"].as_bool().unwrap_or(true),
+            "merge_integrity": merge_check,
+            "verifier_review_error": err.to_string(),
+        })),
+    }
 }
 
 /// Deterministic `/goal` Completion Gate: prevents premature chat termination before plan steps,

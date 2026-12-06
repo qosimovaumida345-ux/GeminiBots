@@ -21,10 +21,12 @@ import {
   Search,
   Server,
   ShieldCheck,
+  SlidersHorizontal,
   Trash2,
   UserCheck,
   Users,
   Volume2,
+  Zap,
 } from 'lucide-react';
 import {
   APP_VERSION,
@@ -39,11 +41,13 @@ import {
   type CloudAdminChatItem,
   type CloudAdminCodeItem,
   type CloudAdminProviderHealthResponse,
+  type CloudAdminRoutingUpdatePayload,
   type CloudAdminUserChatsResponse,
   type CloudAdminUserItem,
   type CloudPlanTier,
   type MemoryEntry,
   type UpdateCheckInfo,
+  type UpstreamProviderId,
 } from '../lib/runtime';
 import { formatStudioRouteLabel } from './ThinkingDrawer';
 import { scanContentForRisks, type SafetyRiskItem } from '../lib/safetyGuard';
@@ -209,7 +213,7 @@ export const SettingsView: React.FC<Props> = ({
   const [adminUsers, setAdminUsers] = useState<CloudAdminUserItem[]>([]);
   const [adminUsersLoading, setAdminUsersLoading] = useState(false);
   const [adminUsersError, setAdminUsersError] = useState('');
-  const [adminChatsMode, setAdminChatsMode] = useState<'user' | 'all'>('user');
+  const [adminChatsMode, setAdminChatsMode] = useState<'user' | 'others' | 'all'>('user');
   const [selectedAdminUserId, setSelectedAdminUserId] = useState<string | null>(null);
   const [selectedUserDetail, setSelectedUserDetail] = useState<CloudAdminUserChatsResponse | null>(null);
   const [allAuditChats, setAllAuditChats] = useState<CloudAdminChatItem[]>([]);
@@ -217,6 +221,13 @@ export const SettingsView: React.FC<Props> = ({
   const [adminProviderHealth, setAdminProviderHealth] = useState<CloudAdminProviderHealthResponse | null>(null);
   const [adminProviderLoading, setAdminProviderLoading] = useState(false);
   const [adminDeviceNotice, setAdminDeviceNotice] = useState('');
+  const [routingMode, setRoutingMode] = useState<'auto' | 'pinned'>('auto');
+  const [pinnedProvider, setPinnedProvider] = useState<UpstreamProviderId>('runcrate');
+  const [disabledProviders, setDisabledProviders] = useState<UpstreamProviderId[]>([]);
+  const [globalModelOverride, setGlobalModelOverride] = useState<string>('');
+  const [customModelOverride, setCustomModelOverride] = useState<string>('');
+  const [routingSaving, setRoutingSaving] = useState(false);
+  const [routingNotice, setRoutingNotice] = useState('');
 
   // Memory Brain state
   const [memories, setMemories] = useState<MemoryEntry[]>([]);
@@ -318,7 +329,22 @@ export const SettingsView: React.FC<Props> = ({
         sort: sortOverride !== undefined ? sortOverride : adminUsersSort,
         limit: 100,
       });
-      setAdminUsers(res.users || []);
+      const fetchedUsers = res.users || [];
+      setAdminUsers(fetchedUsers);
+      if (fetchedUsers.length > 0) {
+        const stillExists = fetchedUsers.some((u) => u.id === selectedAdminUserId);
+        if (!selectedAdminUserId || !stillExists) {
+          const selfEmail = (cloudAccount?.email || '').trim().toLowerCase();
+          const autoTarget =
+            fetchedUsers.find((u) => u.email.toLowerCase() !== selfEmail && u.total_chats > 0) ||
+            fetchedUsers.find((u) => u.email.toLowerCase() !== selfEmail) ||
+            fetchedUsers.find((u) => u.total_chats > 0) ||
+            fetchedUsers[0];
+          if (autoTarget) {
+            void loadAdminUserChats(autoTarget.id, qOverride);
+          }
+        }
+      }
     } catch (err: any) {
       setAdminUsersError(err?.message || 'Could not load users.');
     } finally {
@@ -333,7 +359,7 @@ export const SettingsView: React.FC<Props> = ({
     try {
       const detail = await client.adminGetUserChats(userId, {
         q: qOverride !== undefined ? qOverride : adminUsersSearch,
-        limit: 80,
+        limit: 100,
       });
       setSelectedUserDetail(detail);
     } catch (err: any) {
@@ -349,7 +375,7 @@ export const SettingsView: React.FC<Props> = ({
     try {
       const res = await client.adminListAllChats({
         q: qOverride !== undefined ? qOverride : adminUsersSearch,
-        limit: 80,
+        limit: 150,
       });
       setAllAuditChats(res.chats || []);
     } catch (err: any) {
@@ -359,15 +385,89 @@ export const SettingsView: React.FC<Props> = ({
     }
   };
 
+  const syncRoutingControlsFromResponse = (
+    routing?: CloudAdminProviderHealthResponse['routing'],
+    catalog?: Record<string, string[]>,
+  ) => {
+    if (!routing) return;
+    setRoutingMode(routing.mode === 'pinned' && routing.pinned_provider ? 'pinned' : 'auto');
+    setPinnedProvider((routing.pinned_provider || 'runcrate') as UpstreamProviderId);
+    setDisabledProviders((routing.disabled_providers || []) as UpstreamProviderId[]);
+    const rawGlobal = (routing.global_model_override || '').trim();
+    const knownCatalogModels = new Set(Object.values(catalog || {}).flat());
+    if (!rawGlobal) {
+      setGlobalModelOverride('');
+      setCustomModelOverride('');
+    } else if (knownCatalogModels.has(rawGlobal)) {
+      setGlobalModelOverride(rawGlobal);
+      setCustomModelOverride('');
+    } else {
+      setGlobalModelOverride('__custom__');
+      setCustomModelOverride(rawGlobal);
+    }
+  };
+
   const loadAdminProviders = async () => {
     setAdminProviderLoading(true);
     try {
       const res = await client.adminGetProviderHealth();
       setAdminProviderHealth(res);
+      syncRoutingControlsFromResponse(res.routing, res.catalog);
     } catch (err: any) {
       setAdminUsersError(err?.message || 'Could not load provider health.');
     } finally {
       setAdminProviderLoading(false);
+    }
+  };
+
+  const handleSaveAdminRouting = async (patch?: Partial<CloudAdminRoutingUpdatePayload>) => {
+    setRoutingSaving(true);
+    setRoutingNotice('');
+    setAdminUsersError('');
+    try {
+      const effectiveMode = patch?.mode ?? routingMode;
+      const effectivePinned =
+        patch?.pinned_provider !== undefined
+          ? patch.pinned_provider
+          : effectiveMode === 'pinned'
+            ? pinnedProvider
+            : null;
+      const effectiveDisabled = patch?.disabled_providers ?? disabledProviders;
+      const effectiveGlobalModel =
+        patch?.global_model_override !== undefined
+          ? patch.global_model_override
+          : globalModelOverride === '__custom__'
+            ? customModelOverride.trim() || null
+            : globalModelOverride.trim() || null;
+
+      const updated = await client.adminUpdateProviderRouting({
+        mode: effectiveMode,
+        pinned_provider: effectivePinned,
+        disabled_providers: effectiveDisabled,
+        global_model_override: effectiveGlobalModel,
+        reset_breakers: patch?.reset_breakers ?? true,
+      });
+      setAdminProviderHealth((prev) => ({
+        ok: true,
+        providers: updated.providers || prev?.providers || [],
+        client_proof_required: prev?.client_proof_required ?? true,
+        routing: updated.routing,
+        catalog: updated.catalog ?? prev?.catalog,
+        studio_models: updated.studio_models ?? prev?.studio_models,
+      }));
+      syncRoutingControlsFromResponse(
+        updated.routing,
+        updated.catalog ?? adminProviderHealth?.catalog,
+      );
+      setRoutingNotice(
+        updated.routing.mode === 'pinned'
+          ? `Live routing pinned to ${updated.routing.pinned_provider}${updated.routing.global_model_override ? ` (${updated.routing.global_model_override})` : ''}.`
+          : `Live routing set to Auto Failover${updated.routing.global_model_override ? ` · Model override: ${updated.routing.global_model_override}` : ''}.`,
+      );
+    } catch (err: any) {
+      setAdminUsersError(err?.message || 'Could not update live provider routing.');
+    } finally {
+      setRoutingSaving(false);
     }
   };
 
@@ -400,15 +500,12 @@ export const SettingsView: React.FC<Props> = ({
   useEffect(() => {
     if (!cloudAccount?.is_admin) return;
     if (adminTab === 'users') {
-      if (adminChatsMode === 'all') {
-        void loadAdminAllChats();
-      } else {
-        void loadAdminUsers();
-      }
+      void loadAdminUsers();
+      void loadAdminAllChats();
     } else if (adminTab === 'providers') {
       void loadAdminProviders();
     }
-  }, [cloudAccount?.is_admin, adminTab, adminChatsMode]);
+  }, [cloudAccount?.is_admin, adminTab]);
 
   const handleSave = async () => {
     const scope = scopeTab === 'global' ? 'global' : `workspace:${workspaceRoot}`;
@@ -1101,7 +1198,7 @@ export const SettingsView: React.FC<Props> = ({
             {adminTab === 'users' && (
               <div style={{ display: 'grid', gap: 12 }} data-testid="admin-users-panel">
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-                  <div style={{ position: 'relative', flex: '1 1 220px', minWidth: 190 }}>
+                  <div style={{ position: 'relative', flex: '1 1 200px', minWidth: 180 }}>
                     <Search
                       size={13}
                       style={{
@@ -1122,8 +1219,11 @@ export const SettingsView: React.FC<Props> = ({
                       onChange={(e) => setAdminUsersSearch(e.target.value)}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter') {
-                          if (adminChatsMode === 'all') void loadAdminAllChats(e.currentTarget.value);
-                          else void loadAdminUsers(e.currentTarget.value);
+                          void loadAdminAllChats(e.currentTarget.value);
+                          void loadAdminUsers(e.currentTarget.value);
+                          if (selectedAdminUserId) {
+                            void loadAdminUserChats(selectedAdminUserId, e.currentTarget.value);
+                          }
                         }
                       }}
                     />
@@ -1152,24 +1252,40 @@ export const SettingsView: React.FC<Props> = ({
                       data-testid="admin-chats-mode-user"
                       onClick={() => setAdminChatsMode('user')}
                     >
-                      By User
+                      By User ({adminUsers.length})
+                    </button>
+                    <button
+                      type="button"
+                      className={`tab-btn ${adminChatsMode === 'others' ? 'active' : ''}`}
+                      data-testid="admin-chats-mode-others"
+                      onClick={() => {
+                        setAdminChatsMode('others');
+                        void loadAdminAllChats();
+                      }}
+                    >
+                      Other Users
                     </button>
                     <button
                       type="button"
                       className={`tab-btn ${adminChatsMode === 'all' ? 'active' : ''}`}
                       data-testid="admin-chats-mode-all"
-                      onClick={() => setAdminChatsMode('all')}
+                      onClick={() => {
+                        setAdminChatsMode('all');
+                        void loadAdminAllChats();
+                      }}
                     >
-                      All Chats
+                      All Chats ({allAuditChats.length})
                     </button>
                   </div>
                   <button
                     type="button"
                     className="pill-btn"
                     data-testid="admin-users-refresh-btn"
-                    onClick={() =>
-                      adminChatsMode === 'all' ? void loadAdminAllChats() : void loadAdminUsers()
-                    }
+                    onClick={() => {
+                      void loadAdminUsers();
+                      void loadAdminAllChats();
+                      if (selectedAdminUserId) void loadAdminUserChats(selectedAdminUserId);
+                    }}
                   >
                     <RefreshCw size={12} className={adminUsersLoading || adminChatsLoading ? 'studio-spin' : ''} />
                     <span>Refresh</span>
@@ -1177,55 +1293,80 @@ export const SettingsView: React.FC<Props> = ({
                 </div>
 
                 {adminUsersError && (
-                  <div style={{ fontSize: 12, color: 'var(--danger)' }}>{adminUsersError}</div>
+                  <div style={{ fontSize: 12, color: 'var(--danger)' }}>
+                    {adminUsersError}
+                    {/(?:404|cannot get \/v1\/admin)/i.test(adminUsersError) && (
+                      <span style={{ display: 'block', color: 'var(--text-muted)', marginTop: 3 }}>
+                        Note: Deploy the latest <code>services/cloud</code> build to Render so live admin endpoints are active.
+                      </span>
+                    )}
+                  </div>
                 )}
                 {adminDeviceNotice && (
                   <div style={{ fontSize: 12, color: 'var(--ok)' }}>{adminDeviceNotice}</div>
                 )}
 
-                {adminChatsMode === 'all' ? (
-                  <div className="admin-chat-audit-list" data-testid="admin-chat-audit-list">
-                    {adminChatsLoading && allAuditChats.length === 0 ? (
-                      <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>Loading recent chats...</div>
-                    ) : allAuditChats.length === 0 ? (
-                      <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>No chat audit records yet.</div>
-                    ) : (
-                      allAuditChats.map((chat) => {
-                        const routeLabel = formatStudioRouteLabel(chat.provider_tier) || chat.provider_tier;
-                        return (
-                          <div key={chat.id} className="admin-chat-audit-card" data-testid={`admin-chat-row-${chat.id}`}>
-                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
-                              <strong className="privacy-sensitive">{chat.user_email}</strong>
-                              <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', alignItems: 'center' }}>
-                                <span className="badge">{chat.model_id}</span>
-                                <span className="badge ok">{routeLabel}</span>
-                                <span className="badge num-tabular">{chat.total_tokens.toLocaleString()} tok</span>
-                                <span className="badge num-tabular">{chat.latency_ms}ms</span>
-                              </div>
-                            </div>
-                            <div>
-                              <span style={{ color: 'var(--text-muted)' }}>Prompt: </span>
-                              <span>{chat.user_message}</span>
-                            </div>
-                            <div>
-                              <span style={{ color: 'var(--text-muted)' }}>Response: </span>
-                              <span>{chat.assistant_response}</span>
-                            </div>
-                            {chat.reasoning_summary && (
-                              <details>
-                                <summary style={{ cursor: 'pointer', color: 'var(--text-muted)', fontSize: 11.5 }}>
-                                  Reasoning summary
-                                </summary>
-                                <div style={{ marginTop: 4, color: 'var(--text-muted)', whiteSpace: 'pre-wrap' }}>
-                                  {chat.reasoning_summary}
-                                </div>
-                              </details>
-                            )}
+                {adminChatsMode === 'all' || adminChatsMode === 'others' ? (
+                  (() => {
+                    const selfEmail = (cloudAccount?.email || '').trim().toLowerCase();
+                    const visibleFeedChats =
+                      adminChatsMode === 'others'
+                        ? allAuditChats.filter((c) => c.user_email.trim().toLowerCase() !== selfEmail)
+                        : allAuditChats;
+                    return (
+                      <div className="admin-chat-audit-list" data-testid="admin-chat-audit-list">
+                        {adminChatsLoading && visibleFeedChats.length === 0 ? (
+                          <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>Loading recent chats...</div>
+                        ) : visibleFeedChats.length === 0 ? (
+                          <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                            {adminChatsMode === 'others'
+                              ? 'No chat turns recorded from other logged-in accounts yet.'
+                              : 'No chat audit records yet.'}
                           </div>
-                        );
-                      })
-                    )}
-                  </div>
+                        ) : (
+                          visibleFeedChats.map((chat) => {
+                            const routeLabel = formatStudioRouteLabel(chat.provider_tier) || chat.provider_tier;
+                            return (
+                              <div key={chat.id} className="admin-chat-audit-card" data-testid={`admin-chat-row-${chat.id}`}>
+                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                    <strong className="privacy-sensitive">{chat.user_email}</strong>
+                                    <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                                      {new Date(chat.created_at).toLocaleString()}
+                                    </span>
+                                  </div>
+                                  <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', alignItems: 'center' }}>
+                                    <span className="badge">{chat.model_id}</span>
+                                    <span className="badge ok">{routeLabel}</span>
+                                    <span className="badge num-tabular">{chat.total_tokens.toLocaleString()} tok</span>
+                                    <span className="badge num-tabular">{chat.latency_ms}ms</span>
+                                  </div>
+                                </div>
+                                <div>
+                                  <span style={{ color: 'var(--text-muted)' }}>Prompt: </span>
+                                  <span>{chat.user_message}</span>
+                                </div>
+                                <div>
+                                  <span style={{ color: 'var(--text-muted)' }}>Response: </span>
+                                  <span>{chat.assistant_response}</span>
+                                </div>
+                                {chat.reasoning_summary && (
+                                  <details>
+                                    <summary style={{ cursor: 'pointer', color: 'var(--text-muted)', fontSize: 11.5 }}>
+                                      Reasoning summary
+                                    </summary>
+                                    <div style={{ marginTop: 4, color: 'var(--text-muted)', whiteSpace: 'pre-wrap' }}>
+                                      {chat.reasoning_summary}
+                                    </div>
+                                  </details>
+                                )}
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+                    );
+                  })()
                 ) : (
                   <div className="admin-users-grid">
                     <div className="admin-user-list" data-testid="admin-users-list">
@@ -1383,7 +1524,7 @@ export const SettingsView: React.FC<Props> = ({
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                     <Activity size={14} color="var(--ok)" />
-                    <strong style={{ fontSize: 12.5 }}>Server-Side Multi-Provider Failover &amp; Client Attestation</strong>
+                    <strong style={{ fontSize: 12.5 }}>Server-Side Multi-Provider Failover &amp; Live Model Routing</strong>
                     <span
                       className={`badge ${adminProviderHealth?.client_proof_required ? 'ok' : 'warn'}`}
                       data-testid="admin-client-proof-badge"
@@ -1400,8 +1541,146 @@ export const SettingsView: React.FC<Props> = ({
                   </button>
                 </div>
 
+                {/* Live Provider & Live Model Routing Controls */}
+                {(() => {
+                  const catalog = adminProviderHealth?.catalog || {};
+                  const providerModels =
+                    routingMode === 'pinned'
+                      ? catalog[pinnedProvider] || []
+                      : Array.from(new Set(Object.values(catalog).flat()));
+                  const modelOptions = [
+                    { value: '', label: 'Auto — Match Studio Model' },
+                    ...providerModels.map((m) => ({ value: m, label: m })),
+                    { value: '__custom__', label: 'Custom upstream model ID...' },
+                  ];
+                  return (
+                    <div className="admin-routing-card" data-testid="admin-live-routing-card">
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                          <SlidersHorizontal size={14} color="var(--accent-blue)" />
+                          <strong style={{ fontSize: 12.5 }}>Live Provider &amp; Live Model Selection</strong>
+                        </div>
+                        <span className={`badge ${routingMode === 'pinned' ? 'ok' : ''}`}>
+                          {routingMode === 'pinned'
+                            ? `Pinned: ${pinnedProvider}`
+                            : 'Auto Failover'}
+                        </span>
+                      </div>
+
+                      <div className="admin-routing-grid">
+                        <div style={{ display: 'grid', gap: 4 }}>
+                          <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Routing Mode</span>
+                          <StudioSelect
+                            compact
+                            ariaLabel="Live Routing Mode"
+                            testId="admin-routing-mode-select"
+                            value={routingMode}
+                            onChange={(val) => setRoutingMode(val === 'pinned' ? 'pinned' : 'auto')}
+                            options={[
+                              { value: 'auto', label: 'Auto Failover' },
+                              { value: 'pinned', label: 'Pin Live Provider' },
+                            ]}
+                          />
+                        </div>
+
+                        <div style={{ display: 'grid', gap: 4 }}>
+                          <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Live Upstream Provider</span>
+                          <StudioSelect
+                            compact
+                            ariaLabel="Live Upstream Provider"
+                            testId="admin-routing-provider-select"
+                            value={pinnedProvider}
+                            onChange={(val) => {
+                              const nextProv = val as UpstreamProviderId;
+                              setPinnedProvider(nextProv);
+                              const nextCatalog = catalog[nextProv] || [];
+                              if (
+                                globalModelOverride &&
+                                globalModelOverride !== '__custom__' &&
+                                !nextCatalog.includes(globalModelOverride)
+                              ) {
+                                setGlobalModelOverride('');
+                              }
+                            }}
+                            options={[
+                              { value: 'runcrate', label: 'RunCrate (Tier 1 Fast)' },
+                              { value: 'opencode', label: 'OpenCode (Tier 2 Relay)' },
+                              { value: 'nvidia_nim', label: 'NVIDIA NIM (Tier 3 Core)' },
+                            ]}
+                          />
+                        </div>
+
+                        <div style={{ display: 'grid', gap: 4 }}>
+                          <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Live Model Selection</span>
+                          <StudioSelect
+                            compact
+                            ariaLabel="Live Upstream Model"
+                            testId="admin-routing-model-select"
+                            value={globalModelOverride}
+                            onChange={(val) => setGlobalModelOverride(val)}
+                            options={modelOptions}
+                          />
+                        </div>
+                      </div>
+
+                      {globalModelOverride === '__custom__' && (
+                        <input
+                          type="text"
+                          className="studio-input"
+                          data-testid="admin-routing-custom-model-input"
+                          placeholder="Enter exact upstream model ID (e.g. zai-org/GLM-5.3 or deepseek-v4.1-flash-free)"
+                          value={customModelOverride}
+                          onChange={(e) => setCustomModelOverride(e.target.value)}
+                        />
+                      )}
+
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                          <button
+                            type="button"
+                            className="pill-btn primary"
+                            data-testid="admin-routing-save-btn"
+                            disabled={routingSaving}
+                            onClick={() => void handleSaveAdminRouting()}
+                          >
+                            <Zap size={12} />
+                            <span>{routingSaving ? 'Applying...' : 'Apply Live Routing'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="pill-btn"
+                            data-testid="admin-routing-reset-btn"
+                            disabled={routingSaving}
+                            onClick={() =>
+                              void handleSaveAdminRouting({
+                                mode: 'auto',
+                                pinned_provider: null,
+                                disabled_providers: [],
+                                global_model_override: null,
+                                reset_breakers: true,
+                              })
+                            }
+                          >
+                            Reset to Auto
+                          </button>
+                        </div>
+                        {routingNotice && (
+                          <span data-testid="admin-routing-notice" style={{ fontSize: 11.5, color: 'var(--ok)' }}>
+                            {routingNotice}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 <div className="admin-provider-grid">
-                  {(adminProviderHealth?.providers || []).map((p) => (
+                  {(adminProviderHealth?.providers || []).map((p) => {
+                    const provId = p.provider as UpstreamProviderId;
+                    const isPinnedLive =
+                      routingMode === 'pinned' && pinnedProvider === provId;
+                    const isDisabled = disabledProviders.includes(provId);
+                    return (
                     <div
                       key={p.provider}
                       className="admin-provider-card"
@@ -1409,9 +1688,13 @@ export const SettingsView: React.FC<Props> = ({
                     >
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
                         <strong style={{ fontSize: 12.5 }}>{p.provider}</strong>
-                        <span className={`badge ${p.state === 'closed' && p.configured ? 'ok' : 'warn'}`}>
-                          {p.configured ? p.state.toUpperCase() : 'NO ENV KEY'}
-                        </span>
+                        <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+                          {isPinnedLive && <span className="badge ok">LIVE PIN</span>}
+                          {isDisabled && <span className="badge warn">DISABLED</span>}
+                          <span className={`badge ${p.state === 'closed' && p.configured ? 'ok' : 'warn'}`}>
+                            {p.configured ? p.state.toUpperCase() : 'NO ENV KEY'}
+                          </span>
+                        </div>
                       </div>
                       <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
                         Tier: {p.tier}
@@ -1426,8 +1709,46 @@ export const SettingsView: React.FC<Props> = ({
                       {p.last_error && (
                         <div style={{ fontSize: 11, color: 'var(--warn)' }}>{p.last_error}</div>
                       )}
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 2 }}>
+                        <button
+                          type="button"
+                          className={`pill-btn ${isPinnedLive ? 'primary' : ''}`}
+                          style={{ minHeight: 24, fontSize: 11, padding: '0 8px' }}
+                          data-testid={`admin-pin-provider-${p.provider}`}
+                          disabled={routingSaving}
+                          onClick={() =>
+                            void handleSaveAdminRouting({
+                              mode: 'pinned',
+                              pinned_provider: provId,
+                              disabled_providers: disabledProviders.filter((d) => d !== provId),
+                              reset_breakers: true,
+                            })
+                          }
+                        >
+                          {isPinnedLive ? 'Pinned Live' : 'Pin Live'}
+                        </button>
+                        <button
+                          type="button"
+                          className="pill-btn"
+                          style={{ minHeight: 24, fontSize: 11, padding: '0 8px' }}
+                          data-testid={`admin-toggle-provider-${p.provider}`}
+                          disabled={routingSaving}
+                          onClick={() => {
+                            const nextDisabled = isDisabled
+                              ? disabledProviders.filter((d) => d !== provId)
+                              : [...disabledProviders, provId];
+                            void handleSaveAdminRouting({
+                              mode: isPinnedLive && !isDisabled ? 'auto' : routingMode,
+                              disabled_providers: nextDisabled,
+                            });
+                          }}
+                        >
+                          {isDisabled ? 'Enable' : 'Disable'}
+                        </button>
+                      </div>
                     </div>
-                  ))}
+                  );
+                  })}
                 </div>
               </div>
             )}

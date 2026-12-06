@@ -47,6 +47,31 @@ export function extractLiveToolTrace(recentEvents: RunEvent[]): ToolTraceStep[] 
   const byCallId = new Map<string, number>();
 
   for (const ev of recentEvents) {
+    if (ev.kind === 'tool_output_delta') {
+      const p = (ev.payload || {}) as Record<string, any>;
+      const callId = String(p.tool_call_id || ev.tool_call_id || '').trim();
+      const tool = String(p.tool || 'terminal_exec');
+      const deltaLine = String(p.line || ev.summary || '').trimEnd();
+      if (!deltaLine) continue;
+      let matchIdx = callId && byCallId.has(callId) ? (byCallId.get(callId) as number) : -1;
+      if (matchIdx < 0) {
+        for (let i = steps.length - 1; i >= 0; i--) {
+          if (steps[i].status === 'running' && steps[i].tool === tool) {
+            matchIdx = i;
+            break;
+          }
+        }
+      }
+      if (matchIdx >= 0) {
+        const prev = steps[matchIdx].output_preview || '';
+        const merged = prev ? `${prev}\n${deltaLine}` : deltaLine;
+        steps[matchIdx] = {
+          ...steps[matchIdx],
+          output_preview: merged.length > 360 ? merged.slice(-360) : merged,
+        };
+      }
+      continue;
+    }
     if (ev.kind !== 'tool_started' && ev.kind !== 'tool_completed' && ev.kind !== 'tool_failed') {
       continue;
     }
@@ -143,6 +168,8 @@ function classifyToolCategory(toolName?: string): string {
       return 'read';
     case 'grep_text':
     case 'symbol_search':
+    case 'semantic_code_search':
+    case 'mcp_resource':
       return 'search';
     case 'folder_tree':
     case 'glob_files':
@@ -150,10 +177,13 @@ function classifyToolCategory(toolName?: string): string {
     case 'code_outline':
     case 'git_inspect':
     case 'workspace_diagnostics':
+    case 'affected_tests':
     case 'audit_packages':
       return 'analyze';
     case 'edit_file_block':
+    case 'edit_file_hashed':
     case 'edit_file_lines':
+    case 'ast_edit_symbol':
     case 'apply_patch':
     case 'write_file':
     case 'revert_patch':
@@ -170,6 +200,7 @@ function classifyToolCategory(toolName?: string): string {
     case 'agent_team_wait':
     case 'agent_team_send':
     case 'agent_team_status':
+    case 'agent_team_verify':
       return 'team';
     default:
       return 'tool';
@@ -206,15 +237,20 @@ function classifyToolPhase(toolName?: string): {
     case 'glob_files':
     case 'grep_text':
     case 'symbol_search':
+    case 'semantic_code_search':
     case 'repo_map':
     case 'code_outline':
     case 'read_file_range':
     case 'read_file':
     case 'git_inspect':
     case 'workspace_diagnostics':
+    case 'affected_tests':
+    case 'mcp_resource':
       return { label: 'Analyzing code', Icon: FileSearch };
     case 'edit_file_block':
+    case 'edit_file_hashed':
     case 'edit_file_lines':
+    case 'ast_edit_symbol':
     case 'apply_patch':
     case 'write_file':
     case 'revert_patch':
@@ -238,7 +274,8 @@ function classifyToolPhase(toolName?: string): {
     case 'agent_team_send':
       return { label: 'Reviewing & messaging team', Icon: Users };
     case 'agent_team_status':
-      return { label: 'Inspecting team status', Icon: Users };
+    case 'agent_team_verify':
+      return { label: 'Verifying team changes', Icon: Users };
     default:
       return { label: 'Working', Icon: Loader2 };
   }
@@ -253,8 +290,21 @@ export const ActivityVisualizer: React.FC<{
   const [openOutputs, setOpenOutputs] = useState<Record<string, boolean>>({});
 
   const traceSteps = useMemo(() => extractLiveToolTrace(recentEvents), [recentEvents]);
+  const harnessNotices = useMemo(() => {
+    const out: Array<{ key: string; label: string; tone: string }> = [];
+    for (const ev of recentEvents.slice(-12)) {
+      if (ev.kind === 'run_steered') {
+        out.push({ key: `steer_${ev.seq}`, label: 'Steered live', tone: 'ok' });
+      } else if (ev.kind === 'budget_warning') {
+        out.push({ key: `bwarn_${ev.seq}`, label: 'Budget >=80%', tone: 'warn' });
+      } else if (ev.kind === 'budget_limit_reached') {
+        out.push({ key: `bstop_${ev.seq}`, label: 'Budget cap reached', tone: 'danger' });
+      }
+    }
+    return out.slice(-3);
+  }, [recentEvents]);
 
-  if (!statusText && state === 'idle' && traceSteps.length === 0) return null;
+  if (!statusText && state === 'idle' && traceSteps.length === 0 && harnessNotices.length === 0) return null;
 
   const latestToolEvent = [...recentEvents]
     .reverse()
@@ -305,6 +355,11 @@ export const ActivityVisualizer: React.FC<{
           >
             {displayStatus}
           </span>
+          {harnessNotices.map((n) => (
+            <span key={n.key} className={`badge ${n.tone}`} style={{ fontSize: 10 }}>
+              {n.label}
+            </span>
+          ))}
         </div>
         {traceSteps.length > 5 && (
           <button

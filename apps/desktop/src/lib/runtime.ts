@@ -659,10 +659,36 @@ export interface CloudAdminProviderHealthItem {
   last_latency_ms: number | null;
 }
 
+export type UpstreamProviderId = 'runcrate' | 'opencode' | 'nvidia_nim';
+
+export interface CloudAdminRoutingConfig {
+  mode: 'auto' | 'pinned';
+  pinned_provider: UpstreamProviderId | null;
+  provider_order: UpstreamProviderId[];
+  disabled_providers: UpstreamProviderId[];
+  global_model_override: string | null;
+  model_overrides: Record<string, string>;
+  updated_by?: string | null;
+  updated_at?: string | null;
+}
+
+export interface CloudAdminRoutingUpdatePayload {
+  mode?: 'auto' | 'pinned';
+  pinned_provider?: UpstreamProviderId | null;
+  provider_order?: UpstreamProviderId[];
+  disabled_providers?: UpstreamProviderId[];
+  global_model_override?: string | null;
+  model_overrides?: Record<string, string>;
+  reset_breakers?: boolean;
+}
+
 export interface CloudAdminProviderHealthResponse {
   ok: boolean;
   providers: CloudAdminProviderHealthItem[];
   client_proof_required: boolean;
+  routing?: CloudAdminRoutingConfig;
+  catalog?: Record<string, string[]>;
+  studio_models?: Array<{ id: string; name: string }>;
 }
 
 export interface WorkspaceBootstrapAgentsResponse {
@@ -1451,6 +1477,30 @@ export class RuntimeApiClient {
     return this.req('/api/cloud/admin/providers/health');
   }
 
+  async adminGetProviderRouting(): Promise<{
+    ok: boolean;
+    routing: CloudAdminRoutingConfig;
+    catalog?: Record<string, string[]>;
+    studio_models?: Array<{ id: string; name: string }>;
+  }> {
+    return this.req('/api/cloud/admin/providers/routing');
+  }
+
+  async adminUpdateProviderRouting(
+    payload: CloudAdminRoutingUpdatePayload,
+  ): Promise<{
+    ok: boolean;
+    routing: CloudAdminRoutingConfig;
+    providers?: CloudAdminProviderHealthItem[];
+    catalog?: Record<string, string[]>;
+    studio_models?: Array<{ id: string; name: string }>;
+  }> {
+    return this.req('/api/cloud/admin/providers/routing', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  }
+
   async bootstrapAgentsMd(
     workspaceRoot: string,
     opts?: { dry_run?: boolean; overwrite?: boolean },
@@ -1965,6 +2015,16 @@ export class RuntimeApiClient {
   ): Promise<{ ok: boolean; removed: boolean; run_id: string }> {
     return this.req(`/api/runs/${encodeURIComponent(runId)}/queue`, {
       method: 'DELETE',
+    });
+  }
+
+  async steerRun(
+    runId: string,
+    message: string,
+  ): Promise<{ ok: boolean; run_id: string; queued: boolean }> {
+    return this.req(`/api/runs/${encodeURIComponent(runId)}/steer`, {
+      method: 'POST',
+      body: JSON.stringify({ message }),
     });
   }
 

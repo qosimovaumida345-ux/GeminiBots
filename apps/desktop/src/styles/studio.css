@@ -2672,6 +2672,63 @@ select {
   font-weight: 500;
 }
 
+.composer-mode-chip.cloud-chip {
+  border-color: rgba(56, 189, 248, 0.5);
+  background: rgba(14, 165, 233, 0.14);
+  color: #7dd3fc;
+}
+
+.composer-mode-switches {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 6px;
+}
+
+.mode-switch-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 24px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(186, 230, 253, 0.14);
+  background: rgba(255, 255, 255, 0.035);
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+
+.mode-switch-pill:hover {
+  border-color: rgba(186, 230, 253, 0.3);
+  color: var(--text);
+  background: rgba(186, 230, 253, 0.07);
+}
+
+.mode-switch-pill.active {
+  border-color: rgba(56, 189, 248, 0.58);
+  background: rgba(14, 165, 233, 0.16);
+  color: #bae6fd;
+  box-shadow: 0 0 12px rgba(56, 189, 248, 0.16);
+}
+
+.mode-switch-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.45);
+  transition: background-color 140ms ease, box-shadow 140ms ease;
+}
+
+.mode-switch-pill.active .mode-switch-dot {
+  background: #38bdf8;
+  box-shadow: 0 0 7px rgba(56, 189, 248, 0.9);
+}
+
 /* Attachments & Auth Gate Strip */
 .composer-shell.drag-active {
   border-color: rgba(255, 255, 255, 0.36);
@@ -5759,65 +5816,189 @@ html[data-reduced-motion='true'] .screen-guide-spotlight-box {
   border: 1px solid var(--border);
 }
 
-/* Winter / New Year Frosted Theme & Glacial Freeze Effects (Always Active) */
+.admin-routing-card {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--chrome);
+  border: 1px solid rgba(96, 165, 250, 0.28);
+}
+
+.admin-routing-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 780px) {
+  .admin-routing-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* Winter / New Year Frosted Theme & Full Glacial Freeze Effects (Always Active) */
 .winter-frost-vignette {
   position: fixed;
   inset: 0;
   pointer-events: none;
   z-index: 44;
   background:
-    radial-gradient(ellipse 34% 24% at 0% 0%, rgba(186, 230, 253, 0.14), transparent 72%),
-    radial-gradient(ellipse 34% 24% at 100% 0%, rgba(253, 230, 138, 0.06), rgba(186, 230, 253, 0.12) 48%, transparent 74%),
-    radial-gradient(ellipse 34% 26% at 0% 100%, rgba(125, 211, 252, 0.11), transparent 72%),
-    radial-gradient(ellipse 34% 26% at 100% 100%, rgba(125, 211, 252, 0.11), transparent 72%),
-    linear-gradient(180deg, rgba(224, 242, 254, 0.045) 0%, transparent 90px);
+    radial-gradient(ellipse 42% 30% at 0% 0%, rgba(186, 230, 253, 0.22), transparent 72%),
+    radial-gradient(ellipse 42% 30% at 100% 0%, rgba(253, 230, 138, 0.08), rgba(186, 230, 253, 0.2) 48%, transparent 74%),
+    radial-gradient(ellipse 42% 32% at 0% 100%, rgba(125, 211, 252, 0.18), transparent 72%),
+    radial-gradient(ellipse 42% 32% at 100% 100%, rgba(125, 211, 252, 0.18), transparent 72%),
+    linear-gradient(180deg, rgba(224, 242, 254, 0.075) 0%, transparent 110px);
   box-shadow:
-    inset 0 1px 0 rgba(224, 242, 254, 0.16),
-    inset 0 0 42px rgba(56, 189, 248, 0.05);
+    inset 0 1px 0 rgba(240, 249, 255, 0.24),
+    inset 0 0 64px rgba(56, 189, 248, 0.085);
 }
 
 [data-winter-theme='true'] .studio-root {
   background-image:
-    radial-gradient(ellipse 75% 42% at 50% -10%, rgba(125, 211, 252, 0.095), transparent 70%),
-    radial-gradient(circle at 88% 12%, rgba(253, 230, 138, 0.045), rgba(96, 165, 250, 0.06) 35%, transparent 55%);
+    radial-gradient(ellipse 82% 48% at 50% -10%, rgba(125, 211, 252, 0.14), transparent 72%),
+    radial-gradient(circle at 88% 12%, rgba(253, 230, 138, 0.055), rgba(96, 165, 250, 0.09) 38%, transparent 60%);
 }
 
 [data-winter-theme='true'] .sidebar {
-  background: linear-gradient(180deg, #13161e 0%, #101218 100%);
-  border-right-color: rgba(186, 230, 253, 0.12);
+  background: linear-gradient(180deg, #131926 0%, #0e131c 100%);
+  border-right-color: rgba(186, 230, 253, 0.22);
+  box-shadow: inset -1px 0 0 rgba(224, 242, 254, 0.06);
 }
 
 [data-winter-theme='true'] .global-workspace-bar {
-  border-bottom-color: rgba(186, 230, 253, 0.12);
-  background: linear-gradient(180deg, rgba(22, 26, 36, 0.72) 0%, rgba(18, 20, 26, 0.38) 100%);
+  border-bottom-color: rgba(186, 230, 253, 0.2);
+  background: linear-gradient(180deg, rgba(22, 30, 44, 0.78) 0%, rgba(16, 21, 30, 0.48) 100%);
+}
+
+[data-winter-theme='true'] .chat-stage.empty-stage {
+  border-radius: 16px;
+  border: 1px solid rgba(186, 230, 253, 0.26);
+  background:
+    linear-gradient(135deg, rgba(224, 242, 254, 0.055) 0%, rgba(15, 23, 42, 0.14) 50%, rgba(186, 230, 253, 0.045) 100%);
+  box-shadow:
+    inset 0 0 44px rgba(186, 230, 253, 0.12),
+    inset 0 1px 0 rgba(240, 249, 255, 0.32);
+}
+
+[data-winter-theme='true'] .messages-viewport-wrap {
+  border-radius: 16px;
+  border: 1px solid rgba(186, 230, 253, 0.34);
+  background:
+    linear-gradient(142deg, rgba(224, 242, 254, 0.06) 0%, rgba(14, 22, 36, 0.24) 48%, rgba(186, 230, 253, 0.05) 100%);
+  box-shadow:
+    inset 0 0 46px rgba(186, 230, 253, 0.15),
+    inset 0 1px 0 rgba(240, 249, 255, 0.42),
+    inset 0 -1px 0 rgba(125, 211, 252, 0.26),
+    0 0 32px rgba(56, 189, 248, 0.1);
+}
+
+.chat-freeze-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 6;
+  overflow: hidden;
+  border-radius: inherit;
+  box-shadow: inset 0 0 28px rgba(186, 230, 253, 0.14);
+}
+
+.chat-freeze-edge-top {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 20px;
+  background: linear-gradient(
+    180deg,
+    rgba(224, 242, 254, 0.22) 0%,
+    rgba(186, 230, 253, 0.06) 55%,
+    transparent 100%
+  );
+  border-top: 1px solid rgba(240, 249, 255, 0.38);
+}
+
+.chat-freeze-edge-bottom {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  height: 18px;
+  background: linear-gradient(
+    0deg,
+    rgba(186, 230, 253, 0.18) 0%,
+    rgba(125, 211, 252, 0.04) 60%,
+    transparent 100%
+  );
+  border-bottom: 1px solid rgba(186, 230, 253, 0.26);
+}
+
+.chat-freeze-corner {
+  position: absolute;
+  width: 138px;
+  height: 138px;
+  opacity: 0.78;
+  filter: drop-shadow(0 0 8px rgba(125, 211, 252, 0.36));
+}
+
+.chat-freeze-corner svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.chat-freeze-corner.tl {
+  top: 0;
+  left: 0;
+}
+
+.chat-freeze-corner.tr {
+  top: 0;
+  right: 0;
+  transform: scaleX(-1);
+}
+
+.chat-freeze-corner.bl {
+  bottom: 0;
+  left: 0;
+  transform: scaleY(-1);
+}
+
+.chat-freeze-corner.br {
+  bottom: 0;
+  right: 0;
+  transform: scale(-1, -1);
 }
 
 [data-winter-theme='true'] .composer-shell {
   position: relative;
-  border-color: rgba(186, 230, 253, 0.16);
-  background: linear-gradient(180deg, rgba(31, 35, 46, 0.94) 0%, rgba(25, 27, 34, 0.96) 100%);
+  border-color: rgba(186, 230, 253, 0.28);
+  background: linear-gradient(180deg, rgba(28, 36, 52, 0.94) 0%, rgba(21, 26, 36, 0.96) 100%);
   box-shadow:
-    inset 0 1px 0 rgba(224, 242, 254, 0.08),
-    inset 0 0 22px rgba(186, 230, 253, 0.04),
-    0 12px 32px rgba(0, 0, 0, 0.42);
+    inset 0 1px 0 rgba(240, 249, 255, 0.18),
+    inset 0 0 28px rgba(186, 230, 253, 0.08),
+    0 12px 32px rgba(0, 0, 0, 0.45);
 }
 
 [data-winter-theme='true'] .composer-shell:focus-within {
-  border-color: rgba(125, 211, 252, 0.38);
+  border-color: rgba(125, 211, 252, 0.48);
   box-shadow:
-    inset 0 1px 0 rgba(224, 242, 254, 0.14),
-    0 0 24px rgba(56, 189, 248, 0.11),
-    0 12px 32px rgba(0, 0, 0, 0.46);
+    inset 0 1px 0 rgba(240, 249, 255, 0.22),
+    0 0 28px rgba(56, 189, 248, 0.16),
+    0 12px 32px rgba(0, 0, 0, 0.48);
 }
 
 [data-winter-theme='true'] .msg-user {
-  border-color: rgba(186, 230, 253, 0.16);
-  box-shadow: inset 0 1px 0 rgba(224, 242, 254, 0.14);
+  border-color: rgba(186, 230, 253, 0.26);
+  background: linear-gradient(135deg, rgba(34, 48, 70, 0.78) 0%, rgba(25, 34, 50, 0.84) 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(240, 249, 255, 0.2),
+    inset 0 0 18px rgba(186, 230, 253, 0.06);
 }
 
 [data-winter-theme='true'] .panel-card,
 [data-winter-theme='true'] .thinking-drawer {
-  border-color: rgba(186, 230, 253, 0.12);
+  border-color: rgba(186, 230, 253, 0.18);
 }
 
 .pill-btn,

@@ -535,6 +535,32 @@ CREATE TABLE IF NOT EXISTS message_feedback (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_message_feedback_conv ON message_feedback(conversation_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS code_search_index (
+    workspace_scope TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    chunk_id TEXT NOT NULL,
+    symbol_name TEXT,
+    start_line INTEGER NOT NULL,
+    end_line INTEGER NOT NULL,
+    file_hash TEXT NOT NULL,
+    content TEXT NOT NULL,
+    tokens_json TEXT NOT NULL,
+    vec_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (workspace_scope, rel_path, chunk_id)
+);
+CREATE INDEX IF NOT EXISTS idx_code_search_scope ON code_search_index(workspace_scope, rel_path);
+
+CREATE TABLE IF NOT EXISTS harness_replay_traces (
+    run_id TEXT PRIMARY KEY,
+    workspace_scope TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    trace_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_harness_replay_scope ON harness_replay_traces(workspace_scope, created_at DESC);
 "#;
 
 impl Database {

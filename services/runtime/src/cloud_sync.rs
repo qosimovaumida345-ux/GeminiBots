@@ -91,22 +91,239 @@ fn is_skipped_dir_or_secret_file(name: &str) -> bool {
         lower.as_str(),
         ".git"
             | "node_modules"
+            | "bower_components"
+            | "jspm_packages"
             | "target"
             | "dist"
             | "build"
+            | "out"
             | ".next"
             | ".nuxt"
+            | ".output"
+            | ".svelte-kit"
+            | ".parcel-cache"
+            | ".turbo"
+            | ".vite"
+            | ".cache"
             | ".venv"
             | "venv"
+            | "env"
             | "__pycache__"
-            | ".turbo"
+            | ".pytest_cache"
+            | ".mypy_cache"
+            | ".ruff_cache"
+            | ".tox"
+            | "site-packages"
+            | "vendor"
+            | "pods"
+            | "carthage"
+            | ".gradle"
+            | ".mvn"
+            | "obj"
+            | "coverage"
+            | ".nyc_output"
+            | "playwright-report"
+            | "test-results"
+            | ".geminibots"
+            | ".gemini-bots"
+            | ".idea"
+            | "third_party"
+            | "extern"
+            | "external"
+            | "submodules"
+            | ".cargo"
+            | ".rustup"
+            | "pkg"
     ) || lower.starts_with(".env")
         || lower.ends_with(".pem")
         || lower.ends_with(".key")
         || lower.ends_with(".p12")
         || lower.ends_with(".pfx")
+        || lower.ends_with(".jks")
+        || lower.ends_with(".keystore")
         || lower.contains("id_rsa")
         || lower.contains("id_ed25519")
+}
+
+fn is_skipped_library_or_binary_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "package-lock.json"
+            | "yarn.lock"
+            | "pnpm-lock.yaml"
+            | "bun.lock"
+            | "bun.lockb"
+            | "cargo.lock"
+            | "poetry.lock"
+            | "pipfile.lock"
+            | "composer.lock"
+            | "gemfile.lock"
+            | "go.sum"
+            | ".ds_store"
+            | "thumbs.db"
+    ) {
+        return true;
+    }
+    if lower.ends_with(".min.js")
+        || lower.ends_with(".min.css")
+        || lower.ends_with(".bundle.js")
+        || lower.ends_with(".chunk.js")
+        || lower.ends_with(".map")
+    {
+        return true;
+    }
+    let ext = lower.rsplit('.').next().unwrap_or("");
+    if ext != lower {
+        return matches!(
+            ext,
+            "png"
+                | "jpg"
+                | "jpeg"
+                | "gif"
+                | "webp"
+                | "ico"
+                | "bmp"
+                | "tiff"
+                | "tif"
+                | "mp4"
+                | "mov"
+                | "avi"
+                | "mkv"
+                | "webm"
+                | "mp3"
+                | "wav"
+                | "ogg"
+                | "flac"
+                | "woff"
+                | "woff2"
+                | "ttf"
+                | "otf"
+                | "eot"
+                | "pdf"
+                | "zip"
+                | "tar"
+                | "gz"
+                | "tgz"
+                | "7z"
+                | "rar"
+                | "exe"
+                | "dll"
+                | "so"
+                | "dylib"
+                | "wasm"
+                | "a"
+                | "o"
+                | "obj"
+                | "lib"
+                | "pdb"
+                | "pyc"
+                | "pyo"
+                | "class"
+                | "jar"
+                | "war"
+                | "sqlite"
+                | "sqlite3"
+                | "db"
+                | "db-shm"
+                | "db-wal"
+                | "msi"
+                | "dmg"
+                | "deb"
+                | "rpm"
+                | "glb"
+                | "gltf"
+                | "fbx"
+                | "blend"
+                | "psd"
+                | "ai"
+                | "xlsx"
+                | "xls"
+                | "docx"
+                | "doc"
+                | "pptx"
+                | "ppt"
+        );
+    }
+    false
+}
+
+fn code_file_priority(rel_posix: &str, file_name_lower: &str, lower_prompt: &str) -> u8 {
+    let prompt_hit = (!lower_prompt.is_empty() && lower_prompt.contains(&rel_posix.to_ascii_lowercase()))
+        || (!file_name_lower.is_empty() && !lower_prompt.is_empty() && lower_prompt.contains(file_name_lower));
+    if prompt_hit
+        || matches!(
+            file_name_lower,
+            "package.json"
+                | "cargo.toml"
+                | "tsconfig.json"
+                | "pyproject.toml"
+                | "go.mod"
+                | "readme.md"
+                | "agents.md"
+        )
+    {
+        return 0;
+    }
+    let ext = file_name_lower.rsplit('.').next().unwrap_or("");
+    if matches!(
+        ext,
+        "rs" | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "py"
+            | "go"
+            | "java"
+            | "kt"
+            | "cs"
+            | "cpp"
+            | "cc"
+            | "c"
+            | "h"
+            | "hpp"
+            | "swift"
+            | "rb"
+            | "php"
+            | "vue"
+            | "svelte"
+            | "lua"
+            | "luau"
+            | "dart"
+            | "zig"
+            | "ex"
+            | "exs"
+            | "scala"
+            | "sql"
+            | "graphql"
+    ) {
+        return 1;
+    }
+    if matches!(
+        ext,
+        "css"
+            | "scss"
+            | "sass"
+            | "less"
+            | "html"
+            | "htm"
+            | "xml"
+            | "json"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "md"
+            | "sh"
+            | "ps1"
+            | "bat"
+            | "cmd"
+    ) || matches!(file_name_lower, "dockerfile" | "makefile")
+    {
+        return 2;
+    }
+    3
 }
 
 fn scrub_secrets(raw: &str) -> String {
@@ -114,6 +331,12 @@ fn scrub_secrets(raw: &str) -> String {
 }
 
 pub fn collect_workspace_context(workspace_root: Option<&str>, user_prompt: &str) -> Option<Value> {
+    const MAX_TREE_LINES: usize = 3000;
+    const MAX_FILES: usize = 500;
+    const MAX_FILE_BYTES: u64 = 256 * 1024;
+    const MAX_FILE_CHARS: usize = 180_000;
+    const MAX_TOTAL_BYTES: usize = 12 * 1024 * 1024;
+
     let root_str = workspace_root?.trim();
     if root_str.is_empty() {
         return None;
@@ -129,11 +352,12 @@ pub fn collect_workspace_context(workspace_root: Option<&str>, user_prompt: &str
         .to_string();
 
     let mut tree_lines: Vec<String> = Vec::new();
-    let mut candidate_files: Vec<(String, PathBuf)> = Vec::new();
+    let mut candidate_files: Vec<(u8, usize, String, PathBuf)> = Vec::new();
     let lower_prompt = user_prompt.to_ascii_lowercase();
+    let mut total_files_scanned: usize = 0;
 
     for entry in WalkDir::new(root)
-        .max_depth(4)
+        .max_depth(12)
         .into_iter()
         .filter_entry(|e| {
             if e.depth() == 0 {
@@ -147,6 +371,10 @@ pub fn collect_workspace_context(workspace_root: Option<&str>, user_prompt: &str
         if entry.depth() == 0 {
             continue;
         }
+        let name = entry.file_name().to_string_lossy();
+        if entry.file_type().is_file() && is_skipped_library_or_binary_file(&name) {
+            continue;
+        }
         let Ok(rel) = entry.path().strip_prefix(root) else {
             continue;
         };
@@ -154,43 +382,70 @@ pub fn collect_workspace_context(workspace_root: Option<&str>, user_prompt: &str
         if rel_posix.is_empty() {
             continue;
         }
-        if tree_lines.len() < 100 {
+        if tree_lines.len() < MAX_TREE_LINES {
             tree_lines.push(rel_posix.clone());
         }
         if entry.file_type().is_file() {
-            let file_name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            let priority = matches!(
-                file_name.as_str(),
-                "package.json" | "cargo.toml" | "tsconfig.json" | "readme.md" | "pyproject.toml"
-            ) || lower_prompt.contains(&rel_posix.to_ascii_lowercase())
-                || (!file_name.is_empty() && lower_prompt.contains(&file_name));
-            if priority {
-                candidate_files.push((rel_posix, entry.path().to_path_buf()));
-            }
+            total_files_scanned += 1;
+            let file_name_lower = name.to_ascii_lowercase();
+            let prio = code_file_priority(&rel_posix, &file_name_lower, &lower_prompt);
+            candidate_files.push((prio, rel_posix.len(), rel_posix, entry.path().to_path_buf()));
         }
     }
 
+    candidate_files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+
     let mut attached_files: Vec<Value> = Vec::new();
-    for (rel, path) in candidate_files.into_iter().take(6) {
+    let mut total_bytes_loaded: usize = 0;
+    let mut truncated = false;
+
+    for (_, _, rel, path) in candidate_files {
+        if attached_files.len() >= MAX_FILES || total_bytes_loaded >= MAX_TOTAL_BYTES {
+            truncated = true;
+            break;
+        }
         let Ok(meta) = std::fs::metadata(&path) else {
             continue;
         };
-        if meta.len() > 48 * 1024 {
+        if meta.len() > MAX_FILE_BYTES {
             continue;
         }
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            let trimmed: String = scrub_secrets(&raw).chars().take(8000).collect();
-            attached_files.push(json!({
-                "path": rel,
-                "content": trimmed,
-            }));
+        let Ok(raw_bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        if raw_bytes.iter().take(4096).any(|&b| b == 0) {
+            continue;
         }
+        let Ok(raw_text) = String::from_utf8(raw_bytes) else {
+            continue;
+        };
+        let scrubbed = scrub_secrets(&raw_text);
+        let content: String = if scrubbed.chars().count() > MAX_FILE_CHARS {
+            truncated = true;
+            scrubbed.chars().take(MAX_FILE_CHARS).collect()
+        } else {
+            scrubbed
+        };
+        if total_bytes_loaded + content.len() > MAX_TOTAL_BYTES {
+            truncated = true;
+            continue;
+        }
+        total_bytes_loaded += content.len();
+        attached_files.push(json!({
+            "path": rel,
+            "content": content,
+        }));
     }
 
+    let total_files_loaded = attached_files.len();
     Some(json!({
         "workspace_name": ws_name,
         "tree_lines": tree_lines,
         "files": attached_files,
+        "total_files_scanned": total_files_scanned,
+        "total_files_loaded": total_files_loaded,
+        "total_bytes_loaded": total_bytes_loaded,
+        "truncated": truncated,
     }))
 }
 
@@ -401,6 +656,11 @@ pub fn start_cloud_run_from_local(
         };
 
         let workspace_context = collect_workspace_context(args.workspace_root.as_deref(), &args.user_prompt);
+        let loaded_files_count = workspace_context
+            .as_ref()
+            .and_then(|v| v.get("total_files_loaded"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
         let payload = json!({
             "idempotency_key": format!("idem_{}", local_run_id),
             "title": args.user_prompt.chars().take(60).collect::<String>(),
@@ -411,11 +671,15 @@ pub fn start_cloud_run_from_local(
             "user_prompt": args.user_prompt,
             "image_mode": args.image_mode,
             "goal_mode": args.goal_mode,
+            "boost_mode": args.boost_mode,
+            "teamwork_mode": args.teamwork_mode,
+            "swarm_mode": args.swarm_mode,
+            "council_mode": args.council_mode,
             "history": history,
             "workspace_context": workspace_context,
         });
 
-        let client = match build_cloud_http_client(45) {
+        let client = match build_cloud_http_client(120) {
             Ok(c) => c,
             Err(e) => {
                 mark_local_run_failed(&db, &runs, &local_run_id, &bot_name, &e.to_string());
@@ -523,12 +787,19 @@ pub fn start_cloud_run_from_local(
             "cloud_run_linked",
             Some(&bot_name),
             None,
-            &format!("Running persistently in Cloud ({cloud_run_id})"),
+            &format!(
+                "Running persistently in Cloud ({cloud_run_id}) with {loaded_files_count} source files"
+            ),
             None,
             json!({
                 "cloud_run_id": cloud_run_id,
                 "cloud_conversation_id": cloud_conv_id,
                 "cloud_mode": true,
+                "boost_mode": args.boost_mode,
+                "teamwork_mode": args.teamwork_mode,
+                "swarm_mode": args.swarm_mode,
+                "council_mode": args.council_mode,
+                "workspace_files_loaded": loaded_files_count,
             }),
         );
 
@@ -560,6 +831,10 @@ pub struct StartCloudRunArgs {
     pub user_prompt: String,
     pub image_mode: bool,
     pub goal_mode: bool,
+    pub boost_mode: bool,
+    pub teamwork_mode: bool,
+    pub swarm_mode: bool,
+    pub council_mode: bool,
 }
 
 fn mark_local_run_failed(
@@ -1550,5 +1825,38 @@ mod tests {
         assert_eq!(apply_res["applied_paths"], json!(["src/hello.txt"]));
         let written = std::fs::read_to_string(ws_dir.join("src/hello.txt")).unwrap();
         assert_eq!(written, "hello cloud v1.0.7\n");
+    }
+
+    #[test]
+    fn collect_workspace_context_loads_source_and_excludes_libraries_secrets() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path();
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(ws.join("node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(ws.join("target/debug")).unwrap();
+        std::fs::create_dir_all(ws.join(".git/objects")).unwrap();
+
+        std::fs::write(ws.join("src/main.ts"), "export const ok = true;\n").unwrap();
+        std::fs::write(ws.join("package.json"), "{\"name\":\"demo\"}\n").unwrap();
+        std::fs::write(ws.join("package-lock.json"), "{\"lockfileVersion\":3}\n").unwrap();
+        std::fs::write(ws.join(".env"), "API_KEY=secret\n").unwrap();
+        std::fs::write(ws.join("node_modules/pkg/index.js"), "module.exports = 1;\n").unwrap();
+        std::fs::write(ws.join("target/debug/out.rs"), "fn dead() {}\n").unwrap();
+        std::fs::write(ws.join(".git/objects/blob"), "raw").unwrap();
+
+        let ctx = collect_workspace_context(Some(ws.to_string_lossy().as_ref()), "inspect repo").unwrap();
+        let files = ctx["files"].as_array().unwrap();
+        let paths: Vec<String> = files
+            .iter()
+            .filter_map(|f| f["path"].as_str().map(String::from))
+            .collect();
+
+        assert!(paths.contains(&"src/main.ts".to_string()));
+        assert!(paths.contains(&"package.json".to_string()));
+        assert!(!paths.iter().any(|p| p.contains("node_modules")));
+        assert!(!paths.iter().any(|p| p.contains("target/")));
+        assert!(!paths.iter().any(|p| p.contains(".git")));
+        assert!(!paths.contains(&"package-lock.json".to_string()));
+        assert!(!paths.contains(&".env".to_string()));
     }
 }

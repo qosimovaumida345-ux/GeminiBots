@@ -97,14 +97,15 @@ function drawDendriticCrystal(
   ctx.strokeStyle = armColor;
   ctx.fillStyle = armColor;
 
-  if (variant === 3) {
-    // Crisp hexagonal plate crystal + mini corner rays
+  if (variant >= 3) {
+    // Crisp diamond + double-branch star crystal (variants 3 & 4)
     ctx.lineWidth = Math.max(1.2, r * 0.14);
     ctx.beginPath();
     for (let i = 0; i < 6; i++) {
       const a = (i * Math.PI) / 3;
-      const px = Math.cos(a) * r * 0.62;
-      const py = Math.sin(a) * r * 0.62;
+      const rad = variant === 4 ? r * 0.44 : r * 0.62;
+      const px = Math.cos(a) * rad;
+      const py = Math.sin(a) * rad;
       if (i === 0) ctx.moveTo(px, py);
       else ctx.lineTo(px, py);
     }
@@ -116,11 +117,17 @@ function drawDendriticCrystal(
       ctx.rotate((i * Math.PI) / 3);
       ctx.beginPath();
       ctx.moveTo(0, 0);
-      ctx.lineTo(r * 0.95, 0);
-      ctx.moveTo(r * 0.68, 0);
-      ctx.lineTo(r * 0.86, -r * 0.18);
-      ctx.moveTo(r * 0.68, 0);
-      ctx.lineTo(r * 0.86, r * 0.18);
+      ctx.lineTo(r * 0.96, 0);
+      if (variant === 4) {
+        ctx.moveTo(r * 0.48, 0);
+        ctx.lineTo(r * 0.64, -r * 0.22);
+        ctx.moveTo(r * 0.48, 0);
+        ctx.lineTo(r * 0.64, r * 0.22);
+      }
+      ctx.moveTo(r * 0.7, 0);
+      ctx.lineTo(r * 0.88, -r * 0.19);
+      ctx.moveTo(r * 0.7, 0);
+      ctx.lineTo(r * 0.88, r * 0.19);
       ctx.stroke();
       ctx.restore();
     }
@@ -193,7 +200,7 @@ function createSnowflakeSprites(): HTMLCanvasElement[] {
   if (typeof document === 'undefined') return [];
   const sprites: HTMLCanvasElement[] = [];
   const spritePx = 48;
-  for (let v = 0; v < 4; v++) {
+  for (let v = 0; v < 5; v++) {
     try {
       const off = document.createElement('canvas');
       off.width = spritePx;
@@ -211,36 +218,36 @@ function createSnowflakeSprites(): HTMLCanvasElement[] {
 }
 
 function createFlakes(width: number, height: number, subtle: boolean): SnowflakeParticle[] {
-  const count = subtle ? 30 : 58;
+  const count = subtle ? 44 : 92;
   const flakes: SnowflakeParticle[] = [];
   for (let i = 0; i < count; i++) {
     const depth = (i % 3) as 0 | 1 | 2;
     const size =
-      depth === 2 ? 15 + (i % 4) * 2.2 : depth === 1 ? 10.5 + (i % 3) * 1.6 : 7 + (i % 3) * 1.1;
+      depth === 2 ? 16 + (i % 5) * 2.1 : depth === 1 ? 11 + (i % 4) * 1.6 : 7.5 + (i % 3) * 1.2;
     const opacity = subtle
       ? depth === 2
-        ? 0.44
+        ? 0.48
         : depth === 1
-          ? 0.3
-          : 0.2
+          ? 0.34
+          : 0.22
       : depth === 2
-        ? 0.72
+        ? 0.82
         : depth === 1
-          ? 0.5
-          : 0.34;
+          ? 0.58
+          : 0.38;
     flakes.push({
       x: (i * 197.3) % Math.max(width, 320),
       y: (i * 113.7) % Math.max(height, 240),
       size,
-      speedY: depth === 2 ? 32 + (i % 6) * 3 : depth === 1 ? 21 + (i % 5) * 2 : 14 + (i % 4) * 1.5,
-      speedX: ((i % 5) - 2) * 3.2,
-      driftAmp: depth === 2 ? 18 : depth === 1 ? 12 : 7,
+      speedY: depth === 2 ? 34 + (i % 6) * 3 : depth === 1 ? 22 + (i % 5) * 2 : 14 + (i % 4) * 1.5,
+      speedX: ((i % 5) - 2) * 3.4,
+      driftAmp: depth === 2 ? 19 : depth === 1 ? 13 : 8,
       phase: i * 0.85,
       rot: (i * 0.65) % (Math.PI * 2),
       rotSpeed: (i % 2 === 0 ? 1 : -1) * (0.28 + (i % 4) * 0.14),
       opacity,
       depth,
-      spriteIdx: i % 4,
+      spriteIdx: i % 5,
     });
   }
   return flakes;
@@ -440,6 +447,40 @@ function drawComposerSnowDrift(
   }
 }
 
+function drawChatViewportFrostRim(
+  ctx: CanvasRenderingContext2D,
+  rect: DOMRect,
+  tSec: number,
+) {
+  if (rect.width < 180 || rect.height < 80) return;
+  const x0 = rect.left + 12;
+  const w = Math.max(80, rect.width - 24);
+  const topY = rect.top + 1;
+
+  // Delicate frost glaze along the top chat border
+  ctx.save();
+  const topRim = ctx.createLinearGradient(0, topY, 0, topY + 14);
+  topRim.addColorStop(0, 'rgba(224, 242, 254, 0.26)');
+  topRim.addColorStop(1, 'rgba(186, 230, 253, 0)');
+  ctx.fillStyle = topRim;
+  ctx.fillRect(x0, topY, w, 14);
+
+  // Subtle corner hanging crystal icicles framing the chat pane without blocking content
+  const spacing = 38;
+  const count = Math.floor(w / spacing);
+  for (let i = 0; i <= count; i++) {
+    const norm = i / Math.max(1, count);
+    const edgeWeight = Math.max(1 - norm * 3.1, (norm - 0.68) * 3.1);
+    if (edgeWeight <= 0) continue;
+    const ix = x0 + (i * spacing) % w;
+    const len = 5 + ((i * 7) % 6) * edgeWeight + Math.min(4, edgeWeight * 4);
+    const halfW = 1.2 + ((i % 3) * 0.35);
+    const glint = 0.35 + 0.65 * Math.max(0, Math.sin(tSec * 1.6 + i * 1.1));
+    drawIcicle(ctx, ix, topY, len, halfW, glint);
+  }
+  ctx.restore();
+}
+
 export const SnowfallOverlay: React.FC<SnowfallOverlayProps> = ({
   enabled = true,
   subtle = false,
@@ -476,20 +517,31 @@ export const SnowfallOverlay: React.FC<SnowfallOverlayProps> = ({
     const drift = createInitialDrift();
     const sparkles: FrostSparkle[] = [];
     let cachedComposerRect: DOMRect | null = null;
+    let cachedChatRect: DOMRect | null = null;
     let lastRectQueryMs = 0;
 
-    const refreshComposerRect = (nowMs: number) => {
-      if (nowMs - lastRectQueryMs < 240) return cachedComposerRect;
+    const refreshOverlayRects = (nowMs: number) => {
+      if (nowMs - lastRectQueryMs < 240) {
+        return { compRect: cachedComposerRect, chatRect: cachedChatRect };
+      }
       lastRectQueryMs = nowMs;
       const el = document.querySelector('.composer-shell');
       if (!el) {
         cachedComposerRect = null;
-        return null;
+      } else {
+        const r = el.getBoundingClientRect();
+        cachedComposerRect =
+          r.width > 80 && r.bottom > 0 && r.top < height ? r : null;
       }
-      const r = el.getBoundingClientRect();
-      cachedComposerRect =
-        r.width > 80 && r.bottom > 0 && r.top < height ? r : null;
-      return cachedComposerRect;
+      const chatEl = document.querySelector('.messages-viewport-wrap');
+      if (!chatEl) {
+        cachedChatRect = null;
+      } else {
+        const cr = chatEl.getBoundingClientRect();
+        cachedChatRect =
+          cr.width > 120 && cr.bottom > 0 && cr.top < height ? cr : null;
+      }
+      return { compRect: cachedComposerRect, chatRect: cachedChatRect };
     };
 
     const drawParticle = (
@@ -516,7 +568,10 @@ export const SnowfallOverlay: React.FC<SnowfallOverlayProps> = ({
     const renderStatic = () => {
       if (!ctx) return;
       ctx.clearRect(0, 0, width, height);
-      const compRect = refreshComposerRect(performance.now());
+      const { compRect, chatRect } = refreshOverlayRects(performance.now());
+      if (chatRect && !subtle) {
+        drawChatViewportFrostRim(ctx, chatRect, 0);
+      }
       if (compRect && !subtle) {
         drawComposerSnowDrift(ctx, compRect, drift, 0);
       }
@@ -541,7 +596,10 @@ export const SnowfallOverlay: React.FC<SnowfallOverlayProps> = ({
       const dt = Math.min(0.05, Math.max(0.004, (nowMs - prevMs) / 1000));
       prevMs = nowMs;
       const tSec = nowMs / 1000;
-      const compRect = !subtle ? refreshComposerRect(nowMs) : null;
+      const { compRect, chatRect } = !subtle
+        ? refreshOverlayRects(nowMs)
+        : { compRect: null, chatRect: null };
+      const windGust = Math.sin(tSec * 0.32) * 14 + Math.cos(tSec * 0.71) * 6;
 
       // Gentle equilibrium settle/sublimate preserving asymmetrical multi-mound silhouette
       for (let i = 0; i < DRIFT_BUCKETS; i++) {
@@ -552,13 +610,31 @@ export const SnowfallOverlay: React.FC<SnowfallOverlayProps> = ({
       if (ctx) {
         ctx.clearRect(0, 0, width, height);
 
+        if (chatRect) {
+          drawChatViewportFrostRim(ctx, chatRect, tSec);
+          if (sparkles.length < 28 && Math.random() < dt * 9) {
+            const onLeft = Math.random() < 0.5;
+            const sx = onLeft
+              ? chatRect.left + 8 + Math.random() * 64
+              : chatRect.right - 8 - Math.random() * 64;
+            const sy = chatRect.top + 10 + Math.random() * Math.max(40, chatRect.height - 20);
+            sparkles.push({
+              x: sx,
+              y: sy,
+              life: 0,
+              maxLife: 0.75,
+              size: 1.9,
+            });
+          }
+        }
+
         if (compRect) {
           drawComposerSnowDrift(ctx, compRect, drift, tSec);
         }
 
         for (const f of flakes) {
           f.y += f.speedY * dt;
-          f.x += f.speedX * dt;
+          f.x += (f.speedX + windGust * (0.25 + f.depth * 0.25)) * dt;
           f.rot += f.rotSpeed * dt;
 
           const sway = Math.sin(tSec * (0.7 + f.depth * 0.22) + f.phase) * f.driftAmp;

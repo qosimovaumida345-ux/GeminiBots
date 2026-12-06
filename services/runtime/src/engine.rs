@@ -33,7 +33,7 @@ use crate::tools::{
     extract_related_exports_hints, git_inspect, glob_files, grep_text, is_git_push_command,
     prepare_block_edit, prepare_hashed_edit, prepare_line_range_edit, prepare_patch,
     read_file_range, read_file_range_with_options, revert_patch_preserving_user_edits,
-    run_terminal_command, verify_response_file_references, TerminalRunSpec,
+    run_terminal_command_streaming, verify_response_file_references, TerminalRunSpec,
 };
 use anyhow::{anyhow, Result};
 use chrono::Utc;
@@ -42,6 +42,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, oneshot, watch, Semaphore};
 
@@ -1103,6 +1104,7 @@ pub struct RunManager {
     pub chrome_bridge: Arc<crate::chrome_ext::ChromeExtensionBridge>,
     pub harness: Arc<crate::harness::HarnessManager>,
     pub teams: Arc<crate::team::AgentTeamCoordinator>,
+    pub steering_queues: Arc<Mutex<HashMap<String, VecDeque<String>>>>,
     pub shutdown_notify: Arc<tokio::sync::Notify>,
 }
 
@@ -1143,6 +1145,7 @@ impl RunManager {
             chrome_bridge: Arc::new(crate::chrome_ext::ChromeExtensionBridge::new()),
             harness: Arc::new(crate::harness::HarnessManager::default()),
             teams: Arc::new(crate::team::AgentTeamCoordinator::default()),
+            steering_queues: Arc::new(Mutex::new(HashMap::new())),
             shutdown_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
@@ -1717,6 +1720,43 @@ impl RunManager {
         )
     }
 
+    pub fn push_steering_note(&self, run_id: &str, note: String) -> bool {
+        let clean = note.trim().to_string();
+        if clean.is_empty() {
+            return false;
+        }
+        let is_active = self
+            .cancel_flags
+            .lock()
+            .map(|m| m.contains_key(run_id))
+            .unwrap_or(false)
+            || self
+                .active_conv_runs
+                .lock()
+                .map(|m| m.values().any(|id| id == run_id))
+                .unwrap_or(false);
+        if !is_active {
+            return false;
+        }
+        if let Ok(mut q) = self.steering_queues.lock() {
+            let entry = q.entry(run_id.to_string()).or_default();
+            if entry.len() >= 20 {
+                entry.pop_front();
+            }
+            entry.push_back(clean);
+        }
+        true
+    }
+
+    pub fn drain_steering_notes(&self, run_id: &str) -> Vec<String> {
+        self.steering_queues
+            .lock()
+            .ok()
+            .and_then(|mut q| q.remove(run_id))
+            .map(|dq| dq.into_iter().collect())
+            .unwrap_or_default()
+    }
+
     pub fn cancel_run(&self, run_id: &str) -> Result<Vec<String>> {
         let mut canceled_ids = vec![run_id.to_string()];
         {
@@ -1739,6 +1779,11 @@ impl RunManager {
                 if let Some(tx) = map.get(id) {
                     let _ = tx.send(true);
                 }
+            }
+        }
+        if let Ok(mut sq) = self.steering_queues.lock() {
+            for id in &canceled_ids {
+                sq.remove(id);
             }
         }
         if let Ok(mut hw) = self.handover_waiters.lock() {
@@ -3095,6 +3140,13 @@ impl RunManager {
             && args.get("action").and_then(|v| v.as_str()).unwrap_or("checkpoint") == "checkpoint";
         let is_race_readonly = tool_name == "worktree_race"
             && !args.get("apply_winner").and_then(|v| v.as_bool()).unwrap_or(true);
+        let is_ast_edit_dry_run = tool_name == "ast_edit_symbol"
+            && args.get("dry_run").and_then(|d| d.as_bool()).unwrap_or(false);
+        let is_readonly_mcp_resource = tool_name == "mcp_resource"
+            && matches!(
+                args.get("action").and_then(|v| v.as_str()).unwrap_or("list"),
+                "list" | "read" | "notifications"
+            );
 
         let class = match tool_name {
             "folder_tree" | "glob_files" | "grep_text" | "read_file_range" | "read_file" | "git_inspect"
@@ -3104,11 +3156,15 @@ impl RunManager {
             | "workspace_diagnostics" | "code_outline" | "env_audit" | "ask_user_choice"
             | "show_screen_guide" | "chrome_extension_inspect"
             | "tool_search" | "progress_ledger" | "scratchpad" | "self_reflect" | "repo_map" | "symbol_search"
+            | "semantic_code_search" | "affected_tests" | "agent_team_verify"
             | "agent_team_spawn" | "agent_team_wait" | "agent_team_send" | "agent_team_status" => {
                 ToolActionClass::WorkspaceRead
             }
             "lsp_query" if is_readonly_lsp => ToolActionClass::WorkspaceRead,
             "lsp_query" => ToolActionClass::WorkspacePatch,
+            "ast_edit_symbol" if is_ast_edit_dry_run => ToolActionClass::WorkspaceRead,
+            "mcp_resource" if is_readonly_mcp_resource => ToolActionClass::WorkspaceRead,
+            "mcp_resource" => ToolActionClass::BrowserLocalTest,
             "bg_shell" if is_readonly_bg_shell => ToolActionClass::WorkspaceRead,
             "bg_shell" | "batch_script" => ToolActionClass::TerminalTestOrBuild,
             "regression_guard" if is_readonly_reg_guard => ToolActionClass::WorkspaceRead,
@@ -3136,6 +3192,7 @@ impl RunManager {
             | "edit_file_block"
             | "edit_file_hashed"
             | "edit_file_lines"
+            | "ast_edit_symbol"
             | "revert_patch"
             | "delete_file"
             | "github_commit" => {
@@ -4815,7 +4872,46 @@ impl RunManager {
                     let had_pending_external = crate::checkpoints::scan_external_edits(workspace_root)
                         .map(|v| !v.is_empty())
                         .unwrap_or(false);
-                    let res = run_terminal_command(workspace_root, spec, cancel_rx).await?;
+                    let db_stream = Arc::clone(&self.db);
+                    let bus_stream = self.event_bus.clone();
+                    let run_id_stream = run_id.to_string();
+                    let bot_stream = bot_name.to_string();
+                    let tc_stream = tc_id.to_string();
+                    let emitted_chunks = Arc::new(AtomicUsize::new(0));
+                    let res = run_terminal_command_streaming(
+                        workspace_root,
+                        spec,
+                        cancel_rx,
+                        move |stream_kind, line| {
+                            let clean = line.trim_end();
+                            if clean.is_empty() {
+                                return;
+                            }
+                            let seq_chunk = emitted_chunks.fetch_add(1, Ordering::Relaxed);
+                            if seq_chunk >= 60 {
+                                return;
+                            }
+                            let clipped: String = clean.chars().take(400).collect();
+                            let _ = emit_run_event_raw(
+                                &db_stream,
+                                &bus_stream,
+                                &run_id_stream,
+                                "tool_output_delta",
+                                Some(&bot_stream),
+                                Some(&tc_stream),
+                                &clipped,
+                                None,
+                                json!({
+                                    "tool": "terminal_exec",
+                                    "tool_call_id": tc_stream,
+                                    "stream": stream_kind,
+                                    "line": clipped,
+                                    "seq_chunk": seq_chunk,
+                                }),
+                            );
+                        },
+                    )
+                    .await?;
                     if !had_pending_external {
                         let _ = crate::checkpoints::ack_external_edits(workspace_root, None);
                     }
@@ -4847,7 +4943,14 @@ impl RunManager {
                     let aid = store_text_artifact(&self.db, Some(run_id), "terminal_log", "Terminal Output", &res.full_log)?;
                     let mut out_val = serde_json::to_value(&res)?;
                     if !term_ok {
+                        let structured_diags = crate::harness_v4::parse_structured_diagnostics(&res.full_log);
                         if let Some(obj) = out_val.as_object_mut() {
+                            if !structured_diags.is_empty() {
+                                obj.insert(
+                                    "structured_diagnostics".to_string(),
+                                    serde_json::to_value(&structured_diags).unwrap_or(Value::Null),
+                                );
+                            }
                             obj.insert(
                                 "agent_guidance".to_string(),
                                 Value::String(
@@ -6913,7 +7016,155 @@ impl RunManager {
                     (serde_json::to_string_pretty(&json!({ "symbols": hits }))?, None, None)
                 }
                 "lsp_query" => {
-                    let res = crate::harness::run_lsp_query(workspace_root, args, cancel_rx).await?;
+                    let res = crate::harness::run_lsp_query_with_pool(
+                        Some(&self.harness.lsp_pool),
+                        workspace_root,
+                        args,
+                        cancel_rx,
+                    )
+                    .await?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "semantic_code_search" => {
+                    let q = args
+                        .get("query")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| anyhow!("query is required"))?;
+                    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+                    let res = crate::harness_v4::hybrid_semantic_search(
+                        &self.db,
+                        workspace_root,
+                        q,
+                        limit,
+                    )?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "ast_edit_symbol" => {
+                    let path = args
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| anyhow!("path is required"))?;
+                    let symbol_name = args
+                        .get("symbol_name")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| anyhow!("symbol_name is required"))?;
+                    let new_body = args
+                        .get("new_body")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| anyhow!("new_body is required"))?;
+                    let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let res = crate::harness_v4::ast_edit_symbol(
+                        workspace_root,
+                        path,
+                        symbol_name,
+                        new_body,
+                        dry_run,
+                    )?;
+                    if !dry_run {
+                        if let Ok(abs) = resolve_within_workspace(workspace_root, path) {
+                            crate::checkpoints::record_runtime_write(workspace_root, &abs);
+                        }
+                        if let Ok(mut tm) = self.run_telemetry.lock() {
+                            let t = tm.entry(run_id.to_string()).or_default();
+                            let norm = path.trim().replace('\\', "/");
+                            if !t.changed_files.contains(&norm) {
+                                t.changed_files.push(norm);
+                            }
+                        }
+                    }
+                    let ph = if !dry_run {
+                        Some(collect_file_hashes(workspace_root, &[path.to_string()]))
+                    } else {
+                        None
+                    };
+                    (serde_json::to_string_pretty(&res)?, None, ph)
+                }
+                "affected_tests" => {
+                    let changed_files: Vec<String> = args
+                        .get("changed_files")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str().map(String::from))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let mut res = crate::harness_v4::select_affected_tests(workspace_root, &changed_files);
+                    if let (Some(good), Some(bad)) = (
+                        args.get("good_ref").and_then(|v| v.as_str()),
+                        args.get("bad_ref").and_then(|v| v.as_str()),
+                    ) {
+                        let cmd = args
+                            .get("test_command")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("cargo test");
+                        if let Some(obj) = res.as_object_mut() {
+                            obj.insert(
+                                "git_bisect_plan".to_string(),
+                                crate::harness_v4::git_bisect_plan(workspace_root, good, bad, cmd),
+                            );
+                        }
+                    }
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "mcp_resource" => {
+                    let action = args
+                        .get("action")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("list")
+                        .trim();
+                    let server_id = args
+                        .get("server_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let res = match action {
+                        "notifications" => {
+                            let events = self.mcp.recent_notifications(server_id).await;
+                            json!({ "ok": true, "notifications": events })
+                        }
+                        "list" => {
+                            if let Some(sid) = server_id {
+                                let rec = find_mcp_record(&self.db, sid)?
+                                    .ok_or_else(|| anyhow!("MCP server not found: {sid}"))?;
+                                self.mcp.list_resources(Some(&self.db), &rec, 20_000).await?
+                            } else {
+                                let records = load_mcp_records(&self.db, true)?;
+                                let mut combined = Vec::new();
+                                for rec in records {
+                                    if rec.transport == "stdio" {
+                                        if let Ok(v) = self.mcp.list_resources(Some(&self.db), &rec, 12_000).await {
+                                            combined.push(json!({ "server_id": rec.id, "server_name": rec.name, "data": v }));
+                                        }
+                                    }
+                                }
+                                json!({ "ok": true, "servers": combined })
+                            }
+                        }
+                        "read" => {
+                            let sid = server_id.ok_or_else(|| anyhow!("server_id is required for action 'read'"))?;
+                            let uri = args
+                                .get("uri")
+                                .and_then(|v| v.as_str())
+                                .ok_or_else(|| anyhow!("uri is required for action 'read'"))?;
+                            let rec = find_mcp_record(&self.db, sid)?
+                                .ok_or_else(|| anyhow!("MCP server not found: {sid}"))?;
+                            self.mcp.read_resource(Some(&self.db), &rec, uri, 20_000).await?
+                        }
+                        "subscribe" => {
+                            let sid = server_id.ok_or_else(|| anyhow!("server_id is required for action 'subscribe'"))?;
+                            let uri = args
+                                .get("uri")
+                                .and_then(|v| v.as_str())
+                                .ok_or_else(|| anyhow!("uri is required for action 'subscribe'"))?;
+                            let rec = find_mcp_record(&self.db, sid)?
+                                .ok_or_else(|| anyhow!("MCP server not found: {sid}"))?;
+                            self.mcp.subscribe_resource(Some(&self.db), &rec, uri, 20_000).await?
+                        }
+                        other_act => {
+                            return Err(anyhow!("Unknown mcp_resource action '{other_act}'"));
+                        }
+                    };
                     (serde_json::to_string_pretty(&res)?, None, None)
                 }
                 "bg_shell" => {
@@ -7017,12 +7268,65 @@ impl RunManager {
                     let res = self.teams.status_snapshot(run_id);
                     (serde_json::to_string_pretty(&res)?, None, None)
                 }
+                "agent_team_verify" => {
+                    let goal = args
+                        .get("goal")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Verify workspace changes");
+                    let changed_files: Vec<String> = args
+                        .get("changed_files")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str().map(String::from))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let evidence = args
+                        .get("evidence_summary")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let (provider_id, model_id) = self
+                        .run_telemetry
+                        .lock()
+                        .ok()
+                        .and_then(|m| {
+                            m.get(run_id)
+                                .map(|t| (t.provider_id.clone(), t.model_id.clone()))
+                        })
+                        .unwrap_or_else(|| {
+                            self.db
+                                .conn
+                                .lock()
+                                .ok()
+                                .and_then(|c| {
+                                    c.query_row(
+                                        "SELECT provider_id, model_id FROM runs WHERE id = ?1 LIMIT 1",
+                                        params![run_id],
+                                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                                    )
+                                    .ok()
+                                })
+                                .unwrap_or_default()
+                        });
+                    let res = crate::team::run_adversarial_verifier(
+                        self.db.clone(),
+                        workspace_root,
+                        &provider_id,
+                        &model_id,
+                        goal,
+                        &changed_files,
+                        evidence,
+                    )
+                    .await?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
                 other => return Err(anyhow!("Closed tool registry: unknown tool '{other}'")),
             };
 
         if matches!(
             tool_name,
-            "write_file" | "edit_file_block" | "edit_file_lines" | "apply_patch"
+            "write_file" | "edit_file_block" | "edit_file_hashed" | "edit_file_lines" | "ast_edit_symbol" | "apply_patch"
         ) {
             let mut edited_paths: Vec<String> = post_hashes
                 .as_ref()
@@ -7032,6 +7336,9 @@ impl RunManager {
                 if let Some(p) = args.get("path").or_else(|| args.get("file_path")).and_then(|v| v.as_str()) {
                     edited_paths.push(p.to_string());
                 }
+            }
+            for ep in &edited_paths {
+                self.harness.lsp_pool.notify_file_changed(workspace_root, ep).await;
             }
             if let Some(post_note) =
                 crate::harness::run_post_edit_hooks(&self.db, workspace_root, tool_name, &edited_paths).await
@@ -8807,6 +9114,11 @@ impl RunManager {
         let mut first_ttft_ms: Option<u64> = None;
         let mut last_step_effort: String = effective_reasoning_effort.clone();
         let mut budget_warned = false;
+        let mut budget_governor = crate::harness_v4::RunBudgetGovernor::new(req.max_cost_usd, None);
+        let mut budget_hard_stopped = false;
+        let mut steps_executed: usize = 0;
+        let mut total_failed_tools: usize = 0;
+        let mut loop_interventions: usize = 0;
         let mut inspected_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
         let prompt_file_refs: Vec<String> = effective_user_prompt
             .split_whitespace()
@@ -8856,14 +9168,37 @@ impl RunManager {
             };
 
         for step in 0..max_steps {
+            steps_executed += 1;
             if *cancel_rx.borrow() {
                 if computer_active {
                     let _ = self.desktop.set_phase("idle", "none", "Canceled", Some(&bot_name));
                 }
+                self.drain_steering_notes(&run_id);
                 self.harness.clear_run_tool_registry(&run_id);
                 self.teams.cleanup_run(&run_id);
                 self.run_telemetry.lock().unwrap().remove(&run_id);
                 return Ok(json!({ "run_id": run_id, "status": RunStatus::Canceled.as_str() }));
+            }
+            let steering_notes = self.drain_steering_notes(&run_id);
+            if !steering_notes.is_empty() {
+                let joined_notes = steering_notes.join("\n- ");
+                let _ = self.emit_event(
+                    &run_id,
+                    "run_steered",
+                    Some(&bot_name),
+                    None,
+                    &format!("Live operator steering injected ({} note(s))", steering_notes.len()),
+                    None,
+                    json!({ "notes": steering_notes }),
+                );
+                msgs.push(ChatMessagePayload {
+                    role: "user".into(),
+                    content: format!("<live_operator_steering>\n- {joined_notes}\n</live_operator_steering>"),
+                    reasoning_content: None,
+                    content_parts: None,
+                    tool_call_id: None,
+                    tool_calls: None,
+                });
             }
 
             let loaded_skills_placeholder = {
@@ -8935,13 +9270,20 @@ impl RunManager {
                         let cp_json = serde_json::to_string(&cp.checkpoint).unwrap_or_default();
                         msgs = rebuild_compacted_messages(&msgs, &cp_json);
                         let ledger_blk = crate::harness::render_ledger_context_block(&self.db, &run_id);
-                        if !ledger_blk.is_empty() {
-                            if let Some(sys_msg) = msgs.first_mut() {
-                                if !sys_msg.content.contains("<long_horizon_progress_ledger>") {
-                                    sys_msg.content.push_str("\n\n");
-                                    sys_msg.content.push_str(&ledger_blk);
-                                }
-                            }
+                        if !ledger_blk.is_empty()
+                            && !msgs
+                                .iter()
+                                .any(|m| m.content.contains("<long_horizon_progress_ledger>"))
+                        {
+                            // Keep msgs[0] immutable for KV prompt-cache prefix pinning; append ledger snapshot after compaction.
+                            msgs.push(ChatMessagePayload {
+                                role: "user".into(),
+                                content: ledger_blk,
+                                reasoning_content: None,
+                                content_parts: None,
+                                tool_call_id: None,
+                                tool_calls: None,
+                            });
                         }
                         if let Some(scratch) = req
                             .workspace_root
@@ -9094,9 +9436,12 @@ impl RunManager {
             let reasoning_c1 = Arc::clone(&step_reasoning_seen_cell);
             let mut last_tool_cursor_emit = std::time::Instant::now() - std::time::Duration::from_secs(1);
             let mut last_tool_cursor_lines = 0usize;
-            let step_tools = self
-                .harness
-                .active_tools_for_run(&run_id, &tools, defer_tools_enabled);
+            let step_tools = if budget_hard_stopped {
+                Vec::new()
+            } else {
+                self.harness
+                    .active_tools_for_run(&run_id, &tools, defer_tools_enabled)
+            };
             let stream_fut = chat_completion_stream_with_reasoning(
                 &self.db,
                 &req.provider_id,
@@ -9456,6 +9801,61 @@ impl RunManager {
                     u.prompt_tokens.saturating_add(u.completion_tokens)
                 });
                 agg_cost_usd += u.cost_usd.unwrap_or(0.0);
+                budget_governor.record_turn(
+                    u.prompt_tokens,
+                    u.completion_tokens,
+                    u.cached_tokens.unwrap_or(0),
+                    None,
+                    None,
+                );
+                match budget_governor.evaluate() {
+                    crate::harness_v4::BudgetDecision::Continue => {}
+                    crate::harness_v4::BudgetDecision::WarnWrapUp(msg) => {
+                        let _ = self.emit_event(
+                            &run_id,
+                            "budget_warning",
+                            Some(&bot_name),
+                            None,
+                            &msg,
+                            None,
+                            json!({
+                                "estimated_cost_usd": budget_governor.estimated_cost_usd,
+                                "total_tokens": agg_total_tokens,
+                            }),
+                        );
+                        msgs.push(ChatMessagePayload {
+                            role: "user".into(),
+                            content: msg,
+                            reasoning_content: None,
+                            content_parts: None,
+                            tool_call_id: None,
+                            tool_calls: None,
+                        });
+                    }
+                    crate::harness_v4::BudgetDecision::HardStop(msg) => {
+                        budget_hard_stopped = true;
+                        let _ = self.emit_event(
+                            &run_id,
+                            "budget_limit_reached",
+                            Some(&bot_name),
+                            None,
+                            &msg,
+                            None,
+                            json!({
+                                "estimated_cost_usd": budget_governor.estimated_cost_usd,
+                                "total_tokens": agg_total_tokens,
+                            }),
+                        );
+                        msgs.push(ChatMessagePayload {
+                            role: "user".into(),
+                            content: msg,
+                            reasoning_content: None,
+                            content_parts: None,
+                            tool_call_id: None,
+                            tool_calls: None,
+                        });
+                    }
+                }
             }
             let step_completion_toks = res.usage.as_ref().map(|u| u.completion_tokens).unwrap_or(0);
             let step_tps = if step_llm_ms > 0 && step_completion_toks > 0 {
@@ -9905,6 +10305,7 @@ impl RunManager {
                                     tool_calls: None,
                                 });
                                 if let Some(intervention) = loop_hit {
+                                    loop_interventions += 1;
                                     let _ = self.emit_event(
                                         &run_id,
                                         "loop_breaker_triggered",
@@ -9935,6 +10336,7 @@ impl RunManager {
                                 });
                             }
                             Err(err) => {
+                                total_failed_tools += 1;
                                 let err_str = err.to_string();
                                 if !failed_tool_names.contains(&tc.name) {
                                     failed_tool_names.push(tc.name.clone());
@@ -9949,6 +10351,7 @@ impl RunManager {
                                     tool_calls: None,
                                 });
                                 if let Some(intervention) = loop_hit {
+                                    loop_interventions += 1;
                                     let _ = self.emit_event(
                                         &run_id,
                                         "loop_breaker_triggered",
@@ -10175,6 +10578,7 @@ impl RunManager {
                                 tool_calls: None,
                             });
                             if let Some(intervention) = loop_hit {
+                                loop_interventions += 1;
                                 let _ = self.emit_event(
                                     &run_id,
                                     "loop_breaker_triggered",
@@ -10195,6 +10599,7 @@ impl RunManager {
                             }
                         }
                         Err(err) => {
+                            total_failed_tools += 1;
                             let err_str = err.to_string();
                             if !failed_tool_names.contains(&tc.name) {
                                 failed_tool_names.push(tc.name.clone());
@@ -10209,6 +10614,7 @@ impl RunManager {
                                 tool_calls: None,
                             });
                             if let Some(intervention) = loop_hit {
+                                loop_interventions += 1;
                                 let _ = self.emit_event(
                                     &run_id,
                                     "loop_breaker_triggered",
@@ -10665,6 +11071,30 @@ impl RunManager {
                         "generated_images": telemetry_final.generated_images,
                     }),
                 );
+                let replay_rec = crate::harness_v4::ReplayTraceRecord {
+                    run_id: run_id.clone(),
+                    workspace_scope: original_workspace_root
+                        .as_deref()
+                        .unwrap_or("global")
+                        .replace('\\', "/"),
+                    model_id: req.model_id.clone(),
+                    status: "completed".to_string(),
+                    steps: steps_executed,
+                    tool_calls_total: executed_tool_count,
+                    tool_calls_failed: total_failed_tools,
+                    loop_interventions,
+                    changed_files: telemetry_final.changed_files.clone(),
+                    unresolved_diagnostics: 0,
+                    total_tokens: agg_total_tokens,
+                    estimated_cost_usd: if agg_cost_usd > 0.0 {
+                        agg_cost_usd
+                    } else {
+                        budget_governor.estimated_cost_usd
+                    },
+                    duration_ms: run_total_ms,
+                };
+                let _ = crate::harness_v4::record_replay_trace(&self.db, &replay_rec);
+                self.drain_steering_notes(&run_id);
             }
         }
 

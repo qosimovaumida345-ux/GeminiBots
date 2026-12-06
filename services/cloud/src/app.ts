@@ -63,8 +63,10 @@ import {
   verifyClientProofRequest,
 } from './clientProof.js';
 import {
+  AdminRoutingStore,
   ProviderCircuitBreaker,
   dispatchMultiProviderChat,
+  getProviderModelCatalog,
   sanitizeProviderErrorText,
 } from './upstreamRouter.js';
 import {
@@ -119,21 +121,29 @@ function extractTranscriptText(payload: any): string | null {
 }
 
 export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
-  const app = Fastify({ logger: false, bodyLimit: 16 * 1024 * 1024 });
+  const app = Fastify({ logger: false, bodyLimit: 32 * 1024 * 1024 });
   await app.register(cors, { origin: true });
 
   const fetchImpl: typeof fetch = deps.fetchFn ?? fetch;
   const googleVerifier =
     deps.verifyGoogleToken ?? ((input: GoogleTokenInput) => verifyGoogleToken(input, fetchImpl));
   const circuitBreaker = new ProviderCircuitBreaker();
+  const routingStore = new AdminRoutingStore();
+  await routingStore.load(db);
   const nonceGuard = new NonceReplayGuard();
-  const cloudRuns = new CloudRunManager(db, fetchImpl, Boolean(deps.fetchFn), circuitBreaker);
+  const cloudRuns = new CloudRunManager(
+    db,
+    fetchImpl,
+    Boolean(deps.fetchFn),
+    circuitBreaker,
+    routingStore,
+  );
   await cloudRuns.recoverStaleRunsOnBoot();
 
   // Capture raw body for Stripe webhook HMAC verification.
   app.addContentTypeParser(
     'application/json',
-    { parseAs: 'buffer', bodyLimit: 16 * 1024 * 1024 },
+    { parseAs: 'buffer', bodyLimit: 32 * 1024 * 1024 },
     (req, body, done) => {
       (req as any).rawBody = body;
       try {
@@ -504,6 +514,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       effectiveEffort,
       hasImages,
       breaker: circuitBreaker,
+      routingConfig: routingStore.get(),
       signal: abortController.signal,
     });
 
@@ -576,6 +587,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       let outputChars = 0;
       let streamedAssistantText = '';
       let streamedReasoningText = '';
+      const streamedToolNames = new Set<string>();
 
       const processSseLine = (rawLine: string) => {
         const line = rawLine.trim();
@@ -612,6 +624,12 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
             }
             if (Array.isArray(delta.tool_calls)) {
               outputChars += JSON.stringify(delta.tool_calls).length;
+              for (const tc of delta.tool_calls) {
+                const fnName = tc?.function?.name;
+                if (typeof fnName === 'string' && fnName.trim()) {
+                  streamedToolNames.add(fnName.trim());
+                }
+              }
             }
           }
         } catch {
@@ -648,6 +666,12 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
           observedUsageTokens > 0
             ? observedUsageTokens
             : Math.max(1, Math.ceil((inputChars + outputChars) / 4));
+        const auditAssistantText =
+          streamedAssistantText.trim().length > 0
+            ? streamedAssistantText
+            : streamedToolNames.size > 0
+              ? `[Tool Calls: ${Array.from(streamedToolNames).join(', ')}]`
+              : '';
         try {
           await recordDailyTokens(db, userId, usedTokens);
           await recordCloudChatAudit(db, {
@@ -658,7 +682,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
             modelId: body.model,
             providerTier: dispatch.providerTier,
             userMessage: lastUserPrompt,
-            assistantResponse: streamedAssistantText,
+            assistantResponse: auditAssistantText,
             reasoningSummary: streamedReasoningText || null,
             promptTokens: observedPromptTokens,
             completionTokens: observedCompletionTokens,
@@ -666,8 +690,8 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
             latencyMs: Date.now() - reqStartedMs,
             status: 'completed',
           });
-        } catch {
-          // Do not prevent closing SSE response
+        } catch (auditErr) {
+          console.error('[chatAudit] streaming audit hook failed:', auditErr);
         }
         if (!reply.raw.writableEnded) {
           reply.raw.end();
@@ -686,6 +710,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     let outputChars = 0;
     let assistantText = '';
     let reasoningSummary = '';
+    const msgToolNames: string[] = [];
     const msg = jsonResp?.choices?.[0]?.message;
     if (msg && typeof msg === 'object') {
       if (typeof msg.content === 'string') {
@@ -700,13 +725,26 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
         outputChars += msg.reasoning.length;
         if (!reasoningSummary) reasoningSummary = msg.reasoning;
       }
-      if (Array.isArray(msg.tool_calls)) outputChars += JSON.stringify(msg.tool_calls).length;
+      if (Array.isArray(msg.tool_calls)) {
+        outputChars += JSON.stringify(msg.tool_calls).length;
+        for (const tc of msg.tool_calls) {
+          if (typeof tc?.function?.name === 'string' && tc.function.name.trim()) {
+            msgToolNames.push(tc.function.name.trim());
+          }
+        }
+      }
     }
 
     const usedTokens =
       explicitTokens > 0
         ? explicitTokens
         : Math.max(1, Math.ceil((inputChars + outputChars) / 4));
+    const finalAuditText =
+      assistantText.trim().length > 0
+        ? assistantText
+        : msgToolNames.length > 0
+          ? `[Tool Calls: ${Array.from(new Set(msgToolNames)).join(', ')}]`
+          : '';
     await recordDailyTokens(db, userId, usedTokens);
     await recordCloudChatAudit(db, {
       userId,
@@ -716,7 +754,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       modelId: body.model,
       providerTier: dispatch.providerTier,
       userMessage: lastUserPrompt,
-      assistantResponse: assistantText,
+      assistantResponse: finalAuditText,
       reasoningSummary: reasoningSummary || null,
       promptTokens: promptFromUsage,
       completionTokens: completionFromUsage,
@@ -1218,6 +1256,10 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
         system_prompt: z.string().optional(),
         image_mode: z.boolean().optional(),
         goal_mode: z.boolean().optional(),
+        boost_mode: z.boolean().optional(),
+        teamwork_mode: z.boolean().optional(),
+        swarm_mode: z.boolean().optional(),
+        council_mode: z.boolean().optional(),
         history: z
           .array(
             z.object({
@@ -1239,6 +1281,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
               )
               .optional(),
           })
+          .passthrough()
           .optional(),
       })
       .parse(req.body);
@@ -1259,6 +1302,10 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       systemPrompt: body.system_prompt,
       imageMode: body.image_mode,
       goalMode: body.goal_mode,
+      boostMode: body.boost_mode,
+      teamworkMode: body.teamwork_mode,
+      swarmMode: body.swarm_mode,
+      councilMode: body.council_mode,
       history: body.history,
       workspaceContext: body.workspace_context,
     });
@@ -1690,13 +1737,54 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     return reply.send({ ok: true, device_id: deviceId, revoked: true });
   });
 
-  // Admin: live upstream failover circuit-breaker health
+  // Admin: live upstream failover circuit-breaker health & routing config
   app.get('/v1/admin/providers/health', async (req, reply) => {
     await requireAdmin(req);
     return reply.send({
       ok: true,
       providers: circuitBreaker.getHealthReport(),
       client_proof_required: isClientProofRequired(),
+      routing: routingStore.get(),
+      catalog: getProviderModelCatalog(),
+      studio_models: STUDIO_MODEL_SPECS.map((m) => ({ id: m.id, name: m.name })),
+    });
+  });
+
+  app.get('/v1/admin/providers/routing', async (req, reply) => {
+    await requireAdmin(req);
+    return reply.send({
+      ok: true,
+      routing: routingStore.get(),
+      catalog: getProviderModelCatalog(),
+      studio_models: STUDIO_MODEL_SPECS.map((m) => ({ id: m.id, name: m.name })),
+    });
+  });
+
+  app.put('/v1/admin/providers/routing', async (req, reply) => {
+    const admin = await requireAdmin(req);
+    const providerIdSchema = z.enum(['runcrate', 'opencode', 'nvidia_nim']);
+    const body = z
+      .object({
+        mode: z.enum(['auto', 'pinned']).optional(),
+        pinned_provider: providerIdSchema.nullable().optional(),
+        provider_order: z.array(providerIdSchema).optional(),
+        disabled_providers: z.array(providerIdSchema).optional(),
+        global_model_override: z.string().nullable().optional(),
+        model_overrides: z.record(z.string(), z.string()).optional(),
+        reset_breakers: z.boolean().optional(),
+      })
+      .parse(req.body ?? {});
+
+    const routing = await routingStore.save(db, body, admin.email);
+    if (body.reset_breakers !== false) {
+      circuitBreaker.reset();
+    }
+    return reply.send({
+      ok: true,
+      routing,
+      providers: circuitBreaker.getHealthReport(),
+      catalog: getProviderModelCatalog(),
+      studio_models: STUDIO_MODEL_SPECS.map((m) => ({ id: m.id, name: m.name })),
     });
   });
 

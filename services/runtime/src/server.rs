@@ -163,6 +163,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/cloud/admin/providers/health",
             get(api_cloud_admin_providers_health),
         )
+        .route(
+            "/api/cloud/admin/providers/routing",
+            get(api_cloud_admin_providers_routing_get).put(api_cloud_admin_providers_routing_put),
+        )
         .route("/api/workspaces", get(list_workspaces).post(select_workspace))
         .route("/api/workspaces/remove", post(remove_workspace))
         .route("/api/workspaces/:id", delete(delete_workspace))
@@ -226,6 +230,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/runs/:id/events", get(stream_run_events))
         .route("/api/runs/:id/policy", patch(update_run_policy))
         .route("/api/runs/:id/cancel", post(cancel_run))
+        .route("/api/runs/:id/steer", post(api_steer_run))
         .route("/api/runs/:id/choice", post(api_submit_run_choice))
         .route("/api/runs/:id/tool", post(run_direct_tool))
         .route("/api/runs/:id/diffs", get(api_get_run_diffs))
@@ -239,6 +244,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/harness/instincts/:id", delete(api_delete_instinct))
         .route("/api/harness/instincts/:id/promote", post(api_promote_instinct))
         .route("/api/harness/self-audit", post(api_run_self_audit))
+        .route("/api/harness/semantic-search", post(api_harness_semantic_search))
+        .route("/api/harness/affected-tests", post(api_harness_affected_tests))
+        .route("/api/harness/replay-eval", post(api_harness_replay_eval))
         .route("/api/harness/hooks", post(api_upsert_harness_hook))
         .route("/api/harness/hooks/:id", delete(api_delete_harness_hook))
         .route("/api/harness/bg-shells/:id/stop", post(api_stop_bg_shell))
@@ -308,6 +316,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/mcp/import-json", post(api_import_mcp_json))
         .route("/api/mcp/servers/:id", patch(api_toggle_mcp).delete(api_delete_mcp))
         .route("/api/mcp/servers/:id/reconnect", post(api_reconnect_mcp))
+        .route("/api/mcp/servers/:id/resources", get(api_mcp_list_resources))
+        .route("/api/mcp/servers/:id/resources/read", post(api_mcp_read_resource))
+        .route("/api/mcp/servers/:id/resources/subscribe", post(api_mcp_subscribe_resource))
+        .route("/api/mcp/:id/resources", get(api_mcp_list_resources))
+        .route("/api/mcp/:id/resources/read", post(api_mcp_read_resource))
+        .route("/api/mcp/:id/resources/subscribe", post(api_mcp_subscribe_resource))
+        .route("/api/mcp/notifications", get(api_mcp_notifications))
         .route("/api/mcp/probe", post(api_probe_mcp))
         .route("/api/plugins", get(api_list_plugins).post(api_install_plugin))
         .route("/api/free-apis", get(api_list_free_apis))
@@ -1932,6 +1947,10 @@ async fn start_run(
                 user_prompt: req.user_prompt.clone(),
                 image_mode: req.image_mode,
                 goal_mode: req.goal_mode,
+                boost_mode: req.boost_mode,
+                teamwork_mode: req.teamwork_mode,
+                swarm_mode: req.swarm_mode,
+                council_mode: req.council_mode,
             },
         );
         return Ok(Json(json!({
@@ -2235,6 +2254,34 @@ async fn cancel_run(
         crate::cloud_sync::cancel_cloud_run_best_effort(&db_cancel, &rid_cancel).await;
     });
     Ok(Json(json!({ "ok": true, "canceled_run_ids": canceled })))
+}
+
+#[derive(Deserialize)]
+struct SteerRunBody {
+    message: String,
+}
+
+async fn api_steer_run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(run_id): AxPath<String>,
+    Json(body): Json<SteerRunBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let msg = body.message.trim().to_string();
+    if msg.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Steering message cannot be empty" })),
+        ));
+    }
+    if !state.runs.push_steering_note(&run_id, msg) {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "Run is not active for live steering" })),
+        ));
+    }
+    Ok(Json(json!({ "ok": true, "run_id": run_id, "queued": true })))
 }
 
 #[derive(Deserialize)]
@@ -2916,6 +2963,83 @@ async fn api_probe_mcp(
             .map_err(err_resp)?
     };
     Ok(Json(json!({ "tools": tools, "call_result": call_res })))
+}
+
+#[derive(Deserialize)]
+struct McpResourceUriBody {
+    uri: String,
+}
+
+#[derive(Deserialize)]
+struct McpNotificationsQuery {
+    server_id: Option<String>,
+}
+
+async fn api_mcp_list_resources(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(server_id): AxPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let rec = find_mcp_record(&state.db, &server_id)
+        .map_err(err_resp)?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({ "error": "MCP server not found" }))))?;
+    let res = state
+        .runs
+        .mcp
+        .list_resources(Some(&state.db), &rec, 20_000)
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(res))
+}
+
+async fn api_mcp_read_resource(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(server_id): AxPath<String>,
+    Json(body): Json<McpResourceUriBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let rec = find_mcp_record(&state.db, &server_id)
+        .map_err(err_resp)?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({ "error": "MCP server not found" }))))?;
+    let res = state
+        .runs
+        .mcp
+        .read_resource(Some(&state.db), &rec, body.uri.trim(), 20_000)
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(res))
+}
+
+async fn api_mcp_subscribe_resource(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(server_id): AxPath<String>,
+    Json(body): Json<McpResourceUriBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let rec = find_mcp_record(&state.db, &server_id)
+        .map_err(err_resp)?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({ "error": "MCP server not found" }))))?;
+    let res = state
+        .runs
+        .mcp
+        .subscribe_resource(Some(&state.db), &rec, body.uri.trim(), 20_000)
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(res))
+}
+
+async fn api_mcp_notifications(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<McpNotificationsQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let sid = q.server_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let events = state.runs.mcp.recent_notifications(sid).await;
+    Ok(Json(json!({ "ok": true, "notifications": events })))
 }
 
 async fn api_list_plugins(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
@@ -3915,6 +4039,80 @@ async fn api_run_self_audit(
 }
 
 #[derive(Deserialize)]
+struct HarnessSemanticSearchBody {
+    workspace_root: String,
+    query: String,
+    limit: Option<usize>,
+}
+
+async fn api_harness_semantic_search(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<HarnessSemanticSearchBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let ws = dunce_canonicalize(Path::new(body.workspace_root.trim())).map_err(|e| err_resp(e.into()))?;
+    let limit = body.limit.unwrap_or(10).clamp(1, 50);
+    let res = crate::harness_v4::hybrid_semantic_search(&state.db, &ws, &body.query, limit)
+        .map_err(err_resp)?;
+    Ok(Json(res))
+}
+
+#[derive(Deserialize)]
+struct HarnessAffectedTestsBody {
+    workspace_root: String,
+    #[serde(default)]
+    changed_files: Vec<String>,
+}
+
+async fn api_harness_affected_tests(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<HarnessAffectedTestsBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let ws = dunce_canonicalize(Path::new(body.workspace_root.trim())).map_err(|e| err_resp(e.into()))?;
+    let res = crate::harness_v4::select_affected_tests(&ws, &body.changed_files);
+    Ok(Json(res))
+}
+
+#[derive(Deserialize)]
+struct HarnessReplayEvalBody {
+    run_id: String,
+    #[serde(default)]
+    expectations: crate::harness_v4::ReplayExpectations,
+}
+
+async fn api_harness_replay_eval(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<HarnessReplayEvalBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    use rusqlite::OptionalExtension;
+    check_auth(&state, &headers)?;
+    let trace_json: Option<String> = {
+        let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+        conn.query_row(
+            "SELECT trace_json FROM harness_replay_traces WHERE run_id = ?1 LIMIT 1",
+            params![body.run_id.trim()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| err_resp(e.into()))?
+    };
+    let Some(raw_json) = trace_json else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Replay trace not found for run_id" })),
+        ));
+    };
+    let trace: crate::harness_v4::ReplayTraceRecord =
+        serde_json::from_str(&raw_json).map_err(|e| err_resp(e.into()))?;
+    let report = crate::harness_v4::evaluate_replay_trace(&trace, &body.expectations);
+    Ok(Json(json!({ "ok": true, "trace": trace, "eval": report })))
+}
+
+#[derive(Deserialize)]
 struct UpsertHarnessHookBody {
     id: Option<String>,
     workspace_root: Option<String>,
@@ -4555,16 +4753,18 @@ async fn proxy_cloud_json(
             )
         })?;
 
-        if resp.status().as_u16() == 401 && !refreshed {
+        let st = resp.status();
+        let raw = resp.text().await.unwrap_or_default();
+        if (st.as_u16() == 401
+            || crate::google_auth::is_retryable_cloud_proof_error(st.as_u16(), &raw))
+            && !refreshed
+        {
             refreshed = true;
             jwt = force_refresh_cloud_access_token(db)
                 .await
                 .map_err(|e| (StatusCode::UNAUTHORIZED, Json(json!({ "error": e.to_string() }))))?;
             continue;
         }
-
-        let st = resp.status();
-        let raw = resp.text().await.unwrap_or_default();
         let parsed_val: Option<Value> = serde_json::from_str(&raw).ok();
 
         if !st.is_success() {
@@ -4871,6 +5071,23 @@ async fn api_cloud_admin_providers_health(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
     proxy_cloud_json(&state.db, reqwest::Method::GET, "/v1/admin/providers/health", None).await
+}
+
+async fn api_cloud_admin_providers_routing_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    proxy_cloud_json(&state.db, reqwest::Method::GET, "/v1/admin/providers/routing", None).await
+}
+
+async fn api_cloud_admin_providers_routing_put(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    proxy_cloud_json(&state.db, reqwest::Method::PUT, "/v1/admin/providers/routing", Some(body)).await
 }
 
 #[derive(Deserialize)]

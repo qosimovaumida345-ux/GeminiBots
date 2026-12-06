@@ -1,5 +1,9 @@
+import type { DbAdapter } from './db.js';
 import {
   buildNimUpstreamPayload,
+  GEMINI_4_NIM_MODEL_MAP,
+  NIM_FAILOVER_CHAIN,
+  NIM_VISION_FALLBACK_MODEL,
   resolveNimFallbackModels,
   resolveNimUpstreamModel,
   type StudioReasoningEffort,
@@ -7,6 +11,28 @@ import {
 
 export type UpstreamProviderId = 'runcrate' | 'opencode' | 'nvidia_nim';
 export type PublicProviderTier = 'tier1-fast' | 'tier2-relay' | 'tier3-core';
+
+export const ALL_UPSTREAM_PROVIDERS: UpstreamProviderId[] = ['runcrate', 'opencode', 'nvidia_nim'];
+
+export interface AdminRoutingConfig {
+  mode: 'auto' | 'pinned';
+  pinned_provider: UpstreamProviderId | null;
+  provider_order: UpstreamProviderId[];
+  disabled_providers: UpstreamProviderId[];
+  global_model_override: string | null;
+  model_overrides: Record<string, string>;
+  updated_by: string | null;
+  updated_at: string | null;
+}
+
+export interface AdminRoutingPatch {
+  mode?: 'auto' | 'pinned';
+  pinned_provider?: UpstreamProviderId | null;
+  provider_order?: UpstreamProviderId[];
+  disabled_providers?: UpstreamProviderId[];
+  global_model_override?: string | null;
+  model_overrides?: Record<string, string>;
+}
 
 export interface ProviderHealthEntry {
   provider: UpstreamProviderId;
@@ -71,6 +97,198 @@ export function resolveOpenCodeModels(requestedModel: string): string[] {
   return OPENCODE_MODEL_MAP[key] || ['deepseek-v4.1-flash-free', 'minimax-m3-free'];
 }
 
+export function getProviderModelCatalog(): Record<UpstreamProviderId, string[]> {
+  const unique = (items: string[]) => Array.from(new Set(items.map((s) => s.trim()).filter(Boolean)));
+  return {
+    runcrate: unique(Object.values(RUNCRATE_MODEL_MAP).flat()),
+    opencode: unique(Object.values(OPENCODE_MODEL_MAP).flat()),
+    nvidia_nim: unique([
+      ...Object.values(GEMINI_4_NIM_MODEL_MAP),
+      ...NIM_FAILOVER_CHAIN,
+      NIM_VISION_FALLBACK_MODEL,
+    ]),
+  };
+}
+
+function isUpstreamProviderId(val: unknown): val is UpstreamProviderId {
+  return val === 'runcrate' || val === 'opencode' || val === 'nvidia_nim';
+}
+
+function parseJsonField<T>(raw: unknown, fallback: T): T {
+  if (raw === null || raw === undefined) return fallback;
+  if (typeof raw === 'string') {
+    try {
+      return JSON.parse(raw) as T;
+    } catch {
+      return fallback;
+    }
+  }
+  return raw as T;
+}
+
+function normalizeProviderOrder(raw: unknown, fallback: UpstreamProviderId[]): UpstreamProviderId[] {
+  const list = Array.isArray(raw) ? raw.filter(isUpstreamProviderId) : [];
+  const out: UpstreamProviderId[] = [];
+  for (const p of [...list, ...fallback, ...ALL_UPSTREAM_PROVIDERS]) {
+    if (!out.includes(p)) out.push(p);
+  }
+  return out;
+}
+
+function normalizeModelOverrides(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const cleanKey = stripBrandPrefix(k);
+    const cleanVal = typeof v === 'string' ? v.trim() : '';
+    if (cleanKey && cleanVal) {
+      out[cleanKey] = cleanVal;
+    }
+  }
+  return out;
+}
+
+export function defaultAdminRoutingConfig(): AdminRoutingConfig {
+  return {
+    mode: 'auto',
+    pinned_provider: null,
+    provider_order: [...ALL_UPSTREAM_PROVIDERS],
+    disabled_providers: [],
+    global_model_override: null,
+    model_overrides: {},
+    updated_by: null,
+    updated_at: null,
+  };
+}
+
+export class AdminRoutingStore {
+  private current: AdminRoutingConfig = defaultAdminRoutingConfig();
+
+  get(): AdminRoutingConfig {
+    return {
+      ...this.current,
+      provider_order: [...this.current.provider_order],
+      disabled_providers: [...this.current.disabled_providers],
+      model_overrides: { ...this.current.model_overrides },
+    };
+  }
+
+  async load(db: DbAdapter): Promise<AdminRoutingConfig> {
+    try {
+      const res = await db.query<{
+        mode: string | null;
+        pinned_provider: string | null;
+        provider_order_json: unknown;
+        disabled_providers_json: unknown;
+        global_model_override: string | null;
+        model_overrides_json: unknown;
+        updated_by: string | null;
+        updated_at: string | Date | null;
+      }>(`SELECT * FROM admin_routing_config WHERE id = 'default' LIMIT 1`);
+      if (res.rows.length > 0) {
+        const row = res.rows[0];
+        const pinned = isUpstreamProviderId(row.pinned_provider) ? row.pinned_provider : null;
+        const mode: 'auto' | 'pinned' = row.mode === 'pinned' && pinned ? 'pinned' : 'auto';
+        const orderRaw = parseJsonField<unknown[]>(row.provider_order_json, ALL_UPSTREAM_PROVIDERS);
+        const disabledRaw = parseJsonField<unknown[]>(row.disabled_providers_json, []);
+        const overridesRaw = parseJsonField<Record<string, unknown>>(row.model_overrides_json, {});
+        const globalOverride =
+          typeof row.global_model_override === 'string' && row.global_model_override.trim()
+            ? row.global_model_override.trim()
+            : null;
+        this.current = {
+          mode,
+          pinned_provider: pinned,
+          provider_order: normalizeProviderOrder(orderRaw, ALL_UPSTREAM_PROVIDERS),
+          disabled_providers: Array.from(new Set(disabledRaw.filter(isUpstreamProviderId))),
+          global_model_override: globalOverride,
+          model_overrides: normalizeModelOverrides(overridesRaw),
+          updated_by: row.updated_by || null,
+          updated_at: row.updated_at ? new Date(row.updated_at).toISOString() : null,
+        };
+      }
+    } catch {
+      // Keep default routing config if migration is unavailable during partial bootstrap
+    }
+    return this.get();
+  }
+
+  async save(
+    db: DbAdapter,
+    patch: AdminRoutingPatch,
+    adminEmail: string,
+  ): Promise<AdminRoutingConfig> {
+    const prev = this.get();
+    const nextPinned =
+      patch.pinned_provider !== undefined
+        ? isUpstreamProviderId(patch.pinned_provider)
+          ? patch.pinned_provider
+          : null
+        : prev.pinned_provider;
+    const requestedMode = patch.mode ?? prev.mode;
+    const nextMode: 'auto' | 'pinned' =
+      requestedMode === 'pinned' && nextPinned ? 'pinned' : 'auto';
+    const nextOrder =
+      patch.provider_order !== undefined
+        ? normalizeProviderOrder(patch.provider_order, prev.provider_order)
+        : prev.provider_order;
+    const nextDisabled =
+      patch.disabled_providers !== undefined
+        ? Array.from(new Set(patch.disabled_providers.filter(isUpstreamProviderId))).filter(
+            (p) => !(nextMode === 'pinned' && p === nextPinned),
+          )
+        : prev.disabled_providers.filter((p) => !(nextMode === 'pinned' && p === nextPinned));
+    const nextGlobalModel =
+      patch.global_model_override !== undefined
+        ? typeof patch.global_model_override === 'string' && patch.global_model_override.trim()
+          ? patch.global_model_override.trim()
+          : null
+        : prev.global_model_override;
+    const nextModelOverrides =
+      patch.model_overrides !== undefined
+        ? normalizeModelOverrides(patch.model_overrides)
+        : prev.model_overrides;
+
+    const nowIso = new Date().toISOString();
+    await db.query(
+      `INSERT INTO admin_routing_config(
+         id, mode, pinned_provider, provider_order_json, disabled_providers_json,
+         global_model_override, model_overrides_json, updated_by, updated_at
+       ) VALUES ('default', $1, $2, $3, $4, $5, $6, $7, NOW())
+       ON CONFLICT(id) DO UPDATE SET
+         mode = EXCLUDED.mode,
+         pinned_provider = EXCLUDED.pinned_provider,
+         provider_order_json = EXCLUDED.provider_order_json,
+         disabled_providers_json = EXCLUDED.disabled_providers_json,
+         global_model_override = EXCLUDED.global_model_override,
+         model_overrides_json = EXCLUDED.model_overrides_json,
+         updated_by = EXCLUDED.updated_by,
+         updated_at = NOW()`,
+      [
+        nextMode,
+        nextPinned,
+        JSON.stringify(nextOrder),
+        JSON.stringify(nextDisabled),
+        nextGlobalModel,
+        JSON.stringify(nextModelOverrides),
+        adminEmail.trim().toLowerCase(),
+      ],
+    );
+
+    this.current = {
+      mode: nextMode,
+      pinned_provider: nextPinned,
+      provider_order: nextOrder,
+      disabled_providers: nextDisabled,
+      global_model_override: nextGlobalModel,
+      model_overrides: nextModelOverrides,
+      updated_by: adminEmail.trim().toLowerCase(),
+      updated_at: nowIso,
+    };
+    return this.get();
+  }
+}
+
 interface BreakerRecord {
   openedUntilMs: number;
   lastStatus: number | null;
@@ -133,6 +351,23 @@ export class ProviderCircuitBreaker {
     rec.lastStatus = status;
     rec.lastError = errorText.slice(0, 240);
     rec.failCount += 1;
+  }
+
+  reset(provider?: UpstreamProviderId): void {
+    if (provider) {
+      const rec = this.records.get(provider);
+      if (rec) {
+        rec.openedUntilMs = 0;
+        rec.lastError = null;
+        rec.lastStatus = null;
+      }
+      return;
+    }
+    for (const rec of this.records.values()) {
+      rec.openedUntilMs = 0;
+      rec.lastError = null;
+      rec.lastStatus = null;
+    }
   }
 
   getHealthReport(env: NodeJS.ProcessEnv = process.env, nowMs = Date.now()): ProviderHealthEntry[] {
@@ -252,14 +487,26 @@ export async function dispatchMultiProviderChat(params: {
   effectiveEffort: StudioReasoningEffort;
   hasImages: boolean;
   breaker: ProviderCircuitBreaker;
+  routingConfig?: AdminRoutingConfig;
   signal?: AbortSignal;
   env?: NodeJS.ProcessEnv;
 }): Promise<MultiProviderDispatchResult> {
   const env = params.env ?? process.env;
-  const order: UpstreamProviderId[] = ['runcrate', 'opencode', 'nvidia_nim'];
+  const routing = params.routingConfig;
+  const isPinned = routing?.mode === 'pinned' && Boolean(routing.pinned_provider);
+  const disabledSet = new Set<UpstreamProviderId>(routing?.disabled_providers ?? []);
+  const baseOrder =
+    routing?.provider_order && routing.provider_order.length > 0
+      ? routing.provider_order
+      : ALL_UPSTREAM_PROVIDERS;
+  const order: UpstreamProviderId[] =
+    isPinned && routing?.pinned_provider
+      ? [routing.pinned_provider]
+      : baseOrder.filter((p) => !disabledSet.has(p));
+
   const configured = order.filter((p) => {
     if (!getProviderApiKey(p, env)) return false;
-    if (p === 'opencode' && params.hasImages) return false;
+    if (!isPinned && p === 'opencode' && params.hasImages) return false;
     return true;
   });
 
@@ -276,13 +523,22 @@ export async function dispatchMultiProviderChat(params: {
     };
   }
 
-  let candidateProviders = configured.filter((p) => !params.breaker.isOpen(p));
+  let candidateProviders = isPinned
+    ? configured
+    : configured.filter((p) => !params.breaker.isOpen(p));
   if (candidateProviders.length === 0) {
     // Half-open probe: prefer nvidia_nim fallback first, otherwise try configured list
-    candidateProviders = [...configured].sort((a, b) =>
-      a === 'nvidia_nim' ? 1 : b === 'nvidia_nim' ? -1 : 0,
-    ).reverse();
+    candidateProviders = [...configured]
+      .sort((a, b) => (a === 'nvidia_nim' ? 1 : b === 'nvidia_nim' ? -1 : 0))
+      .reverse();
   }
+
+  const canonicalKey = stripBrandPrefix(params.requestedModel);
+  const overrideModel = (
+    routing?.model_overrides?.[canonicalKey] ||
+    routing?.global_model_override ||
+    ''
+  ).trim();
 
   let lastResp: Response | null = null;
   let lastProvider: UpstreamProviderId | null = null;
@@ -296,12 +552,17 @@ export async function dispatchMultiProviderChat(params: {
     const apiKey = getProviderApiKey(provider, env);
     if (!apiKey) continue;
     const baseUrl = getProviderBaseUrl(provider, env);
-    const models =
+    const defaultModels =
       provider === 'runcrate'
         ? resolveRunCrateModels(params.requestedModel)
         : provider === 'opencode'
           ? resolveOpenCodeModels(params.requestedModel)
           : resolveNimFallbackModels(resolveNimUpstreamModel(params.requestedModel), params.hasImages);
+    const models = overrideModel
+      ? isPinned
+        ? [overrideModel]
+        : [overrideModel, ...defaultModels.filter((m) => m !== overrideModel)]
+      : defaultModels;
 
     let providerErroredStatus = 0;
     let providerErrSummary = '';

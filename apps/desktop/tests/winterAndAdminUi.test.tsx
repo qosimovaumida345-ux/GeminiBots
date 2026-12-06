@@ -8,7 +8,7 @@ import { SnowfallOverlay } from '../src/components/SnowfallOverlay';
 import { ThinkingDrawer } from '../src/components/ThinkingDrawer';
 import { ImageGenerationCard } from '../src/components/ImageGenerationCard';
 import { SettingsView } from '../src/components/SettingsView';
-import { ActivityVisualizer } from '../src/components/ActivityVisualizer';
+import { ActivityVisualizer, extractLiveToolTrace } from '../src/components/ActivityVisualizer';
 import { LivePlanAndSubagents } from '../src/components/LivePlanAndSubagents';
 import {
   ACCEPTED_DIFF_STORAGE_KEY,
@@ -460,5 +460,112 @@ describe('Winter Theme UI, Santa Hats on Bots, Upgraded Drawers, Admin Console &
     expect(teamHtml).toContain('data-testid="subagent-activity-log"');
     expect(teamHtml).toContain('$ npm run test:desktop');
     expect(teamHtml).toContain('Read services/runtime/src/engine.rs');
+  });
+
+  it('supports v1.1.0 Admin Live Routing panel, glacial freeze chat overlay, composable Cloud modes, live Steer client, and streaming deltas', async () => {
+    const client = new RuntimeApiClient({ baseUrl: 'http://127.0.0.1:43127', token: 'tok' });
+    const adminHtml = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        null,
+        React.createElement(SettingsView, {
+          client,
+          workspaceRoot: 'C:/repo',
+          globalSystemPrompt: '',
+          workspaceSystemPrompt: '',
+          fontMode: 'sans',
+          fontSize: '14px',
+          reducedMotion: false,
+          googleAuthStatus: { signed_in: true, user: { name: 'Kai', email: 'kai@example.com' } },
+          onOpenGoogleAuth: () => {},
+          onRefreshCloudAccount: async () => {},
+          onCloudAccountUpdated: () => {},
+          onSavePrompt: async () => {},
+          onChangeAppearance: async () => {},
+          cloudAccount: {
+            authenticated: true,
+            is_admin: true,
+            plan_code: 'ultra',
+            plan_name: 'Ultra',
+          } as any,
+        }),
+      ),
+    );
+    expect(adminHtml).toContain('data-testid="admin-tab-providers"');
+    expect(adminHtml.toLowerCase()).not.toContain('<select');
+    const settingsSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/SettingsView.tsx'), 'utf8');
+    expect(settingsSrc).toContain('data-testid="admin-live-routing-card"');
+    expect(settingsSrc).toContain('Other Users');
+    expect(settingsSrc).toContain('global_model_override');
+
+    const traced = extractLiveToolTrace([
+      {
+        run_id: 'r_stream',
+        seq: 1,
+        timestamp: new Date().toISOString(),
+        kind: 'tool_started',
+        summary: '$ cargo test',
+        tool_call_id: 'tc_stream_1',
+        payload: {
+          tool: 'terminal_exec',
+          tool_call_id: 'tc_stream_1',
+          category: 'terminal',
+          command: 'cargo test',
+          detail: '$ cargo test',
+        },
+      },
+      {
+        run_id: 'r_stream',
+        seq: 2,
+        timestamp: new Date().toISOString(),
+        kind: 'tool_output_delta',
+        summary: 'test result: ok. 12 passed',
+        tool_call_id: 'tc_stream_1',
+        payload: {
+          tool: 'terminal_exec',
+          tool_call_id: 'tc_stream_1',
+          stream: 'stdout',
+          line: 'test result: ok. 12 passed',
+        },
+      },
+    ]);
+    expect(traced).toHaveLength(1);
+    expect(traced[0].output_preview).toContain('test result: ok. 12 passed');
+
+    const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+    expect(appSrc).toContain('data-testid="composer-mode-switches"');
+    expect(appSrc).toContain('data-testid="steer-run-btn"');
+    expect(appSrc).toContain('chat-freeze-overlay');
+
+    const calls: Array<{ url: string; method: string; body?: string }> = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({
+        url: String(input),
+        method: init?.method || 'GET',
+        body: typeof init?.body === 'string' ? init.body : undefined,
+      });
+      return new Response(JSON.stringify({ ok: true, queued: true, run_id: 'run_steer_1' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      await client.steerRun('run_steer_1', 'Focus on src/engine.rs first');
+      await client.adminUpdateProviderRouting({ mode: 'pinned', pinned_provider: 'opencode' });
+      expect(calls[0]).toMatchObject({
+        url: 'http://127.0.0.1:43127/api/runs/run_steer_1/steer',
+        method: 'POST',
+      });
+      expect(JSON.parse(calls[0].body || '{}')).toEqual({
+        message: 'Focus on src/engine.rs first',
+      });
+      expect(calls[1]).toMatchObject({
+        url: 'http://127.0.0.1:43127/api/cloud/admin/providers/routing',
+        method: 'PUT',
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

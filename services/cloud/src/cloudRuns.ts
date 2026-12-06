@@ -1,7 +1,12 @@
 import crypto from 'node:crypto';
+import { execFile } from 'node:child_process';
 import dns from 'node:dns/promises';
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs/promises';
 import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
 import { type DbAdapter } from './db.js';
 import { getAccountQuotaStatus, recordDailyImages, recordDailyTokens } from './billing.js';
 import {
@@ -15,6 +20,7 @@ import {
 } from './nim.js';
 import { recordCloudChatAudit } from './chatAudit.js';
 import {
+  AdminRoutingStore,
   dispatchMultiProviderChat,
   ProviderCircuitBreaker,
   sanitizeProviderErrorText,
@@ -66,6 +72,10 @@ export interface WorkspaceContextInput {
   workspace_name?: string;
   tree_lines?: string[];
   files?: WorkspaceContextFileInput[];
+  total_files_scanned?: number;
+  total_files_loaded?: number;
+  total_bytes_loaded?: number;
+  truncated?: boolean;
 }
 
 export interface StartCloudRunInput {
@@ -84,6 +94,10 @@ export interface StartCloudRunInput {
   systemPrompt?: string;
   imageMode?: boolean;
   goalMode?: boolean;
+  boostMode?: boolean;
+  teamworkMode?: boolean;
+  swarmMode?: boolean;
+  councilMode?: boolean;
   history?: Array<{ role: 'user' | 'assistant' | 'system'; content: string }>;
   workspaceContext?: WorkspaceContextInput;
 }
@@ -221,6 +235,57 @@ const CLOUD_AGENT_TOOLS = [
   {
     type: 'function',
     function: {
+      name: 'list_workspace_files',
+      description:
+        'List files in the uploaded workspace (filtered by optional path prefix or filename substring). Use this to discover every source file.',
+      parameters: {
+        type: 'object',
+        properties: {
+          prefix: { type: 'string', description: 'Optional relative folder prefix (e.g. "src/components")' },
+          pattern: { type: 'string', description: 'Optional case-insensitive path substring filter' },
+          limit: { type: 'integer', minimum: 1, maximum: 500, description: 'Maximum paths to return (default 200)' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'read_workspace_file',
+      description:
+        'Read line-numbered source code from any uploaded file in the workspace. Always read relevant files before proposing edits.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Relative workspace file path (e.g. "src/App.tsx")' },
+          start_line: { type: 'integer', minimum: 1, description: '1-based start line (default 1)' },
+          end_line: { type: 'integer', minimum: 1, description: '1-based end line (default start_line + 299)' },
+        },
+        required: ['path'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'grep_workspace',
+      description:
+        'Search across all uploaded workspace source files for a string or regex pattern and return matching lines.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Substring or regex pattern to search for' },
+          is_regex: { type: 'boolean', description: 'Treat query as regular expression when true' },
+          path_prefix: { type: 'string', description: 'Optional folder/file prefix filter' },
+          max_matches: { type: 'integer', minimum: 1, maximum: 120, description: 'Max matches (default 40)' },
+        },
+        required: ['query'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'web_fetch',
       description: 'Fetch readable text from a public HTTP/HTTPS documentation or web URL.',
       parameters: {
@@ -265,7 +330,262 @@ const CLOUD_AGENT_TOOLS = [
       },
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'verify_cloud_workspace',
+      description:
+        'Run fast non-network sandbox verification (syntax check via node --check / JSON.parse / py_compile / structural bracket & conflict-marker audit) against workspace files and proposed patches inside an ephemeral temp directory.',
+      parameters: {
+        type: 'object',
+        properties: {
+          paths: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional subset of relative workspace paths to verify (defaults to loaded/patched code files)',
+          },
+          checks: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional checks filter, e.g. ["syntax", "json", "conflicts"]',
+          },
+        },
+      },
+    },
+  },
 ];
+
+const execFileAsync = promisify(execFile);
+
+function checkDelimiterBalance(content: string, ext: string): string | null {
+  const stack: Array<{ ch: string; line: number }> = [];
+  const pairs: Record<string, string> = { '(': ')', '[': ']', '{': '}' };
+  const closers: Record<string, string> = { ')': '(', ']': '[', '}': '{' };
+  const allowSingleQuoteString = ext !== '.rs';
+  const allowBacktickString = ['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx'].includes(ext);
+
+  let line = 1;
+  let inLineComment = false;
+  let inBlockComment = false;
+  let quote: string | null = null;
+  let escaped = false;
+
+  for (let i = 0; i < content.length; i++) {
+    const ch = content[i];
+    const next = content[i + 1] ?? '';
+    if (ch === '\n') {
+      line += 1;
+      inLineComment = false;
+      escaped = false;
+      continue;
+    }
+    if (inLineComment) continue;
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        inBlockComment = false;
+        i += 1;
+      }
+      continue;
+    }
+    if (quote) {
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (ch === '\\') {
+        escaped = true;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+
+    if (ch === '/' && next === '/') {
+      inLineComment = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      inBlockComment = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || (allowSingleQuoteString && ch === "'") || (allowBacktickString && ch === '`')) {
+      quote = ch;
+      continue;
+    }
+    if (ch in pairs) {
+      stack.push({ ch, line });
+    } else if (ch in closers) {
+      const top = stack.pop();
+      if (!top || top.ch !== closers[ch]) {
+        return `Unexpected '${ch}' at line ${line}`;
+      }
+    }
+  }
+
+  if (inBlockComment) return 'Unclosed block comment /* ... */';
+  if (stack.length > 0) {
+    const unclosed = stack[stack.length - 1];
+    return `Unclosed '${unclosed.ch}' opened at line ${unclosed.line}`;
+  }
+  return null;
+}
+
+export async function runCloudWorkspaceVerify(
+  workspaceFiles: Map<string, string>,
+  opts?: { paths?: string[]; checks?: string[] },
+): Promise<{
+  ok: boolean;
+  checked_files: string[];
+  errors: Array<{ path: string; check: string; message: string }>;
+  warnings: string[];
+}> {
+  const verifyExts = new Set([
+    '.js',
+    '.mjs',
+    '.cjs',
+    '.ts',
+    '.tsx',
+    '.jsx',
+    '.json',
+    '.rs',
+    '.py',
+    '.css',
+  ]);
+  const filterPaths = Array.isArray(opts?.paths)
+    ? opts!.paths
+        .map((p) => sanitizeCloudRelativePath(String(p || '')))
+        .filter((p): p is string => Boolean(p))
+    : [];
+  const candidates: Array<[string, string]> = [];
+  let totalBytes = 0;
+
+  if (filterPaths.length > 0) {
+    for (const rel of filterPaths) {
+      const body = workspaceFiles.get(rel);
+      if (body === undefined) continue;
+      if (totalBytes + body.length > 4 * 1024 * 1024) break;
+      totalBytes += body.length;
+      candidates.push([rel, body]);
+      if (candidates.length >= 120) break;
+    }
+  } else {
+    for (const [rel, body] of workspaceFiles.entries()) {
+      const ext = path.extname(rel).toLowerCase();
+      if (!verifyExts.has(ext)) continue;
+      if (totalBytes + body.length > 4 * 1024 * 1024) break;
+      totalBytes += body.length;
+      candidates.push([rel, body]);
+      if (candidates.length >= 120) break;
+    }
+  }
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gb-cloud-verify-'));
+  const resolvedRoot = path.resolve(tmpDir);
+  const errors: Array<{ path: string; check: string; message: string }> = [];
+  const warnings: string[] = [];
+  const checked_files: string[] = [];
+
+  try {
+    if (candidates.length === 0) {
+      warnings.push('No verifiable source or JSON files matched selection.');
+    }
+    for (const [rel, body] of candidates) {
+      const safeRel = sanitizeCloudRelativePath(rel);
+      if (!safeRel) continue;
+      const absTarget = path.resolve(resolvedRoot, safeRel);
+      if (!absTarget.startsWith(resolvedRoot + path.sep)) continue;
+      await fs.mkdir(path.dirname(absTarget), { recursive: true });
+      await fs.writeFile(absTarget, body, 'utf8');
+      checked_files.push(safeRel);
+
+      if (/^(?:<<<<<<<|=======|>>>>>>>)/m.test(body)) {
+        errors.push({
+          path: safeRel,
+          check: 'conflicts',
+          message: 'Unresolved git conflict markers detected',
+        });
+      }
+
+      const ext = path.extname(safeRel).toLowerCase();
+      if (ext === '.json') {
+        try {
+          JSON.parse(body);
+        } catch (e: any) {
+          errors.push({
+            path: safeRel,
+            check: 'json',
+            message: String(e?.message || e || 'Invalid JSON'),
+          });
+        }
+      } else if (ext === '.js' || ext === '.mjs' || ext === '.cjs') {
+        try {
+          await execFileAsync(process.execPath, ['--check', absTarget], {
+            cwd: resolvedRoot,
+            timeout: 5000,
+            maxBuffer: 256 * 1024,
+          });
+        } catch (e: any) {
+          const msg = String(e?.stderr || e?.message || 'node --check failed')
+            .trim()
+            .slice(0, 600);
+          errors.push({ path: safeRel, check: 'node --check', message: msg });
+        }
+      } else if (ext === '.py') {
+        let ranPy = false;
+        for (const pyCmd of ['python3', 'python']) {
+          try {
+            await execFileAsync(pyCmd, ['-m', 'py_compile', absTarget], {
+              cwd: resolvedRoot,
+              timeout: 5000,
+              maxBuffer: 256 * 1024,
+            });
+            ranPy = true;
+            break;
+          } catch (e: any) {
+            if (e?.code === 'ENOENT') continue;
+            ranPy = true;
+            const msg = String(e?.stderr || e?.message || 'py_compile failed')
+              .trim()
+              .slice(0, 600);
+            errors.push({ path: safeRel, check: 'py_compile', message: msg });
+            break;
+          }
+        }
+        if (!ranPy) {
+          warnings.push(`Python runtime unavailable for ${safeRel}; skipped py_compile.`);
+        }
+      } else if (ext === '.ts' || ext === '.rs' || ext === '.css') {
+        const balanceErr = checkDelimiterBalance(body, ext);
+        if (balanceErr) {
+          errors.push({ path: safeRel, check: 'structure', message: balanceErr });
+        }
+      }
+    }
+    return {
+      ok: errors.length === 0,
+      checked_files,
+      errors,
+      warnings,
+    };
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+function detectCloudModeFlags(input: StartCloudRunInput) {
+  const prompt = input.userPrompt || '';
+  return {
+    goalActive: Boolean(input.goalMode) || /(?:^|\s)\/goal(?:\s|$)/i.test(prompt),
+    boostActive: Boolean(input.boostMode) || /(?:^|\s)\/boost(?:\s|$)/i.test(prompt),
+    teamworkActive: Boolean(input.teamworkMode) || /(?:^|\s)\/teamwork(?:\s|$)/i.test(prompt),
+    swarmActive: Boolean(input.swarmMode) || /(?:^|\s)\/swarm(?:\s|$)/i.test(prompt),
+    councilActive: Boolean(input.councilMode) || /(?:^|\s)\/council(?:\s|$)/i.test(prompt),
+  };
+}
 
 export class CloudRunManager {
   private activeRuns = new Map<string, ActiveRunControl>();
@@ -277,6 +597,7 @@ export class CloudRunManager {
     private readonly fetchFn: typeof fetch = fetch,
     customFetchUsed = false,
     private readonly circuitBreaker: ProviderCircuitBreaker = new ProviderCircuitBreaker(),
+    private readonly routingStore?: AdminRoutingStore,
   ) {
     this.customFetchUsed = customFetchUsed;
   }
@@ -523,6 +844,28 @@ export class CloudRunManager {
        VALUES ($1, $2, $3, 'user', $4, $5, $6)`,
       [args.userMsgId, args.convId, args.input.userId, args.input.userPrompt, args.runId, args.input.modelId],
     );
+    const modes = detectCloudModeFlags(args.input);
+    const activeModes = [
+      modes.goalActive ? 'goal' : null,
+      modes.boostActive ? 'boost' : null,
+      modes.teamworkActive ? 'teamwork' : null,
+      modes.swarmActive ? 'swarm' : null,
+      modes.councilActive ? 'council' : null,
+    ].filter(Boolean) as string[];
+    const wsCtx = args.input.workspaceContext || null;
+    const rawWsJson = JSON.stringify(wsCtx);
+    const storedWsJson =
+      rawWsJson.length > 262_144 && wsCtx
+        ? JSON.stringify({
+            workspace_name: wsCtx.workspace_name,
+            total_files_scanned: wsCtx.total_files_scanned,
+            total_files_loaded: wsCtx.total_files_loaded ?? wsCtx.files?.length ?? 0,
+            total_bytes_loaded: wsCtx.total_bytes_loaded,
+            truncated: wsCtx.truncated,
+            tree_lines: (wsCtx.tree_lines || []).slice(0, 400),
+          })
+        : rawWsJson;
+
     await tx.query(
       `INSERT INTO runs(
          id, user_id, conversation_id, idempotency_key, model_id, status,
@@ -542,7 +885,7 @@ export class CloudRunManager {
         args.input.userPrompt,
         args.input.systemPrompt || null,
         Boolean(args.input.imageMode),
-        JSON.stringify(args.input.workspaceContext || null),
+        storedWsJson,
       ],
     );
     await tx.query(
@@ -556,6 +899,8 @@ export class CloudRunManager {
           execution_mode: args.executionMode,
           conversation_id: args.convId,
           cloud_run: true,
+          active_modes: activeModes,
+          workspace_files_loaded: wsCtx?.files?.length ?? 0,
         }),
       ],
     );
@@ -593,9 +938,40 @@ export class CloudRunManager {
         fullText = `Generated ${imgs.length} image(s) for: ${input.userPrompt}`;
         await this.appendEvent(runId, 'token_delta', 'Image summary', { delta: fullText });
       } else {
-        const messages = this.buildCloudConversationMessages(input, executionMode);
-        const goalActive = Boolean(input.goalMode) || /(?:^|\s)\/goal(?:\s|$)/i.test(input.userPrompt);
-        const maxSteps = executionMode === 'plan_only' ? 1 : goalActive ? 14 : 8;
+        const workspaceFiles = new Map<string, string>();
+        if (Array.isArray(input.workspaceContext?.files)) {
+          for (const f of input.workspaceContext.files) {
+            const safe = sanitizeCloudRelativePath(f.path);
+            if (safe && typeof f.content === 'string') {
+              workspaceFiles.set(safe, f.content);
+            }
+          }
+        }
+        const workspaceTreeLines = Array.isArray(input.workspaceContext?.tree_lines)
+          ? input.workspaceContext.tree_lines
+          : Array.from(workspaceFiles.keys());
+
+        const modes = detectCloudModeFlags(input);
+        const goalActive = modes.goalActive;
+        const effectiveCloudEffort = normalizeCloudReasoningEffort(
+          modes.boostActive && (effort === 'off' || effort === 'low' || effort === 'medium')
+            ? 'high'
+            : effort,
+        );
+        const messages = this.buildCloudConversationMessages(
+          input,
+          executionMode,
+          modes,
+          workspaceFiles.size,
+        );
+        const maxSteps =
+          executionMode === 'plan_only'
+            ? 1
+            : goalActive
+              ? 20
+              : modes.boostActive || modes.teamworkActive || modes.swarmActive || modes.councilActive
+                ? 16
+                : 12;
         let goalNudges = 0;
         let lengthContinues = 0;
         let transientRetries = 0;
@@ -617,7 +993,7 @@ export class CloudRunManager {
           const bodyPayload: Record<string, unknown> = {
             model: input.modelId,
             messages,
-            reasoning_effort: effort,
+            reasoning_effort: effectiveCloudEffort,
             stream: true,
           };
           if (executionMode !== 'plan_only') {
@@ -637,9 +1013,10 @@ export class CloudRunManager {
               fetchFn: this.fetchFn,
               body: bodyPayload,
               requestedModel: input.modelId,
-              effectiveEffort: normalizeCloudReasoningEffort(effort),
+              effectiveEffort: effectiveCloudEffort,
               hasImages: false,
               breaker: this.circuitBreaker,
+              routingConfig: this.routingStore?.get(),
               signal: ctrl.abortController.signal,
             });
             if (dispatch.providerTier !== 'none') {
@@ -749,6 +1126,8 @@ export class CloudRunManager {
               runId,
               userId: input.userId,
               toolCall: tc,
+              workspaceFiles,
+              workspaceTreeLines,
               pendingPatches,
               generatedImages,
               citations,
@@ -963,6 +1342,8 @@ export class CloudRunManager {
   private buildCloudConversationMessages(
     input: StartCloudRunInput,
     executionMode: string,
+    modes = detectCloudModeFlags(input),
+    loadedFileCount = input.workspaceContext?.files?.length ?? 0,
   ): Array<Record<string, any>> {
     const systemParts: string[] = [];
     if (input.systemPrompt?.trim()) {
@@ -974,33 +1355,63 @@ export class CloudRunManager {
     }
 
     if (executionMode === 'plan_only') {
-      systemParts.push('Execution mode is plan_only: analyze cleanly and output an actionable plan without proposing destructive edits.');
+      systemParts.push(
+        'Execution mode is plan_only: analyze cleanly using read_workspace_file / grep_workspace and output an actionable plan without proposing destructive edits.',
+      );
     } else if (input.workspaceContext) {
       systemParts.push(
-        'If workspace edits are requested, call propose_file_patch with clean complete file contents and relative paths so the desktop client can review/apply them on reconnect.',
+        `Full workspace source code (${loadedFileCount} source files, excluding dependencies/libraries) is loaded in your Cloud workspace. Always inspect relevant files with list_workspace_files, read_workspace_file, and grep_workspace before editing, and call propose_file_patch with clean complete file contents and relative paths so the desktop client applies them seamlessly.`,
       );
     }
-    if (Boolean(input.goalMode) || /(?:^|\s)\/goal(?:\s|$)/i.test(input.userPrompt)) {
+    if (modes.goalActive) {
       systemParts.push(
         'Goal Mode (/goal) is ACTIVE: complete EVERY requirement end-to-end before stopping, never stop after partial progress, and end your final verified response with <!-- GOAL_COMPLETE -->.',
+      );
+    }
+    if (modes.boostActive) {
+      systemParts.push(
+        'Boost Mode (/boost) is ACTIVE: apply deeper architectural verification, inspect edge cases and callers across files, double-check every type/import, and verify nothing breaks.',
+      );
+    }
+    if (modes.teamworkActive || modes.swarmActive) {
+      systemParts.push(
+        `${modes.swarmActive ? 'Swarm Parallel (/swarm)' : 'Teamwork (/teamwork)'} is ACTIVE alongside Cloud Run: structure your execution cleanly across research -> implementation -> adversarial self-review phases, reading every affected module before patching and summarizing each role outcome clearly.`,
+      );
+    }
+    if (modes.councilActive) {
+      systemParts.push(
+        'Council Debate (/council) is ACTIVE: evaluate architectural tradeoffs from multiple perspectives (correctness, security, performance, UX) before committing to edits or final recommendations.',
       );
     }
 
     if (input.workspaceContext) {
       const ctxLines: string[] = [];
       if (input.workspaceContext.workspace_name) {
-        ctxLines.push(`Workspace: ${input.workspaceContext.workspace_name}`);
+        ctxLines.push(
+          `Workspace: ${input.workspaceContext.workspace_name} (loaded source files: ${loadedFileCount}${typeof input.workspaceContext.total_files_scanned === 'number' ? ` / scanned: ${input.workspaceContext.total_files_scanned}` : ''})`,
+        );
       }
       if (Array.isArray(input.workspaceContext.tree_lines) && input.workspaceContext.tree_lines.length > 0) {
-        ctxLines.push('Workspace files:\n' + input.workspaceContext.tree_lines.slice(0, 120).join('\n'));
+        const previewTree = input.workspaceContext.tree_lines.slice(0, 500);
+        const moreNote =
+          input.workspaceContext.tree_lines.length > previewTree.length
+            ? `\n... (${input.workspaceContext.tree_lines.length - previewTree.length} more paths available via list_workspace_files)`
+            : '';
+        ctxLines.push('Workspace files:\n' + previewTree.join('\n') + moreNote);
       }
       if (Array.isArray(input.workspaceContext.files) && input.workspaceContext.files.length > 0) {
-        const snippets = input.workspaceContext.files.slice(0, 12).map((f) => {
+        let inlineBudget = 60_000;
+        const snippets: string[] = [];
+        for (const f of input.workspaceContext.files.slice(0, 16)) {
+          if (inlineBudget <= 0) break;
           const safePath = sanitizeCloudRelativePath(f.path) || f.path;
-          const body = String(f.content || '').slice(0, 12_000);
-          return `--- ${safePath} ---\n${body}`;
-        });
-        ctxLines.push(snippets.join('\n\n'));
+          const body = String(f.content || '').slice(0, Math.min(10_000, inlineBudget));
+          inlineBudget -= body.length;
+          snippets.push(`--- ${safePath} ---\n${body}`);
+        }
+        if (snippets.length > 0) {
+          ctxLines.push('Key preloaded files (use read_workspace_file / grep_workspace for all other files):\n' + snippets.join('\n\n'));
+        }
       }
       if (ctxLines.length > 0) {
         systemParts.push(ctxLines.join('\n\n'));
@@ -1204,6 +1615,8 @@ export class CloudRunManager {
     runId: string;
     userId: string;
     toolCall: { id: string; function: { name: string; arguments: string } };
+    workspaceFiles: Map<string, string>;
+    workspaceTreeLines: string[];
     pendingPatches: CloudPendingPatch[];
     generatedImages: CloudGeneratedImageRecord[];
     citations: CloudCitationRecord[];
@@ -1224,6 +1637,116 @@ export class CloudRunManager {
     });
 
     try {
+      if (name === 'list_workspace_files') {
+        const prefix = String(args.prefix || '')
+          .trim()
+          .replace(/\\/g, '/')
+          .replace(/^\.\//, '')
+          .toLowerCase();
+        const pattern = String(args.pattern || '').trim().toLowerCase();
+        const limit = Math.min(500, Math.max(1, Number(args.limit || 200)));
+
+        const allPaths = Array.from(
+          new Set([...params.workspaceFiles.keys(), ...params.workspaceTreeLines]),
+        ).sort((a, b) => a.localeCompare(b));
+        const matched = allPaths.filter((p) => {
+          const lower = p.toLowerCase();
+          if (prefix && !lower.startsWith(prefix)) return false;
+          if (pattern && !lower.includes(pattern)) return false;
+          return true;
+        });
+        return JSON.stringify({
+          ok: true,
+          total_loaded_files: params.workspaceFiles.size,
+          total_matched: matched.length,
+          files: matched.slice(0, limit).map((p) => ({
+            path: p,
+            loaded: params.workspaceFiles.has(p),
+            chars: params.workspaceFiles.get(p)?.length ?? 0,
+          })),
+        });
+      }
+
+      if (name === 'read_workspace_file') {
+        const safePath = sanitizeCloudRelativePath(String(args.path || ''));
+        if (!safePath) {
+          throw new Error('Invalid relative file path');
+        }
+        let resolvedPath = safePath;
+        let content = params.workspaceFiles.get(safePath);
+        if (content === undefined) {
+          const lowerTarget = safePath.toLowerCase();
+          for (const [k, v] of params.workspaceFiles.entries()) {
+            if (k.toLowerCase() === lowerTarget || k.toLowerCase().endsWith(`/${lowerTarget}`)) {
+              resolvedPath = k;
+              content = v;
+              break;
+            }
+          }
+        }
+        if (content === undefined) {
+          throw new Error(`File "${safePath}" is not loaded in workspace context`);
+        }
+        const lines = content.split(/\r?\n/);
+        const startLine = Math.max(1, Number(args.start_line || 1));
+        const requestedEnd = Number(args.end_line || startLine + 299);
+        const endLine = Math.min(lines.length, Math.max(startLine, Math.min(startLine + 399, requestedEnd)));
+        const slice = lines.slice(startLine - 1, endLine);
+        const formatted = slice
+          .map((line, i) => `${startLine + i} | ${line}`)
+          .join('\n')
+          .slice(0, 28_000);
+        return JSON.stringify({
+          ok: true,
+          path: resolvedPath,
+          total_lines: lines.length,
+          start_line: startLine,
+          end_line: endLine,
+          has_more: endLine < lines.length,
+          content: formatted,
+        });
+      }
+
+      if (name === 'grep_workspace') {
+        const query = String(args.query || '').trim();
+        if (!query) throw new Error('query is required');
+        const isRegex = Boolean(args.is_regex);
+        const pathPrefix = String(args.path_prefix || '')
+          .trim()
+          .replace(/\\/g, '/')
+          .replace(/^\.\//, '')
+          .toLowerCase();
+        const maxMatches = Math.min(120, Math.max(1, Number(args.max_matches || 40)));
+        const matcher = isRegex ? new RegExp(query, 'i') : null;
+        const lowerQ = query.toLowerCase();
+        const matches: Array<{ path: string; line: number; text: string }> = [];
+
+        for (const [filePath, body] of params.workspaceFiles.entries()) {
+          if (pathPrefix && !filePath.toLowerCase().startsWith(pathPrefix)) continue;
+          const lines = body.split(/\r?\n/);
+          for (let i = 0; i < lines.length; i++) {
+            const lineText = lines[i];
+            const hit = matcher ? matcher.test(lineText) : lineText.toLowerCase().includes(lowerQ);
+            if (hit) {
+              matches.push({
+                path: filePath,
+                line: i + 1,
+                text: lineText.trim().slice(0, 240),
+              });
+              if (matches.length >= maxMatches) break;
+            }
+          }
+          if (matches.length >= maxMatches) break;
+        }
+        return JSON.stringify({
+          ok: true,
+          query,
+          searched_files: params.workspaceFiles.size,
+          match_count: matches.length,
+          matches,
+        });
+      }
+
       if (name === 'propose_file_patch') {
         const safePath = sanitizeCloudRelativePath(String(args.path || ''));
         if (!safePath) {
@@ -1232,6 +1755,11 @@ export class CloudRunManager {
         const action = args.action === 'delete' ? 'delete' : 'upsert';
         const content = action === 'upsert' ? String(args.content ?? '') : undefined;
         const summary = String(args.summary || `Update ${safePath}`);
+        if (action === 'delete') {
+          params.workspaceFiles.delete(safePath);
+        } else {
+          params.workspaceFiles.set(safePath, content ?? '');
+        }
         const patch: CloudPendingPatch = {
           id: `cpatch_${crypto.randomUUID().slice(0, 12)}`,
           path: safePath,
@@ -1301,6 +1829,19 @@ export class CloudRunManager {
           citations: [cit],
         });
         return JSON.stringify({ ok: resp.ok, status: resp.status, url: url.toString(), excerpt: plain });
+      }
+
+      if (name === 'verify_cloud_workspace') {
+        const paths = Array.isArray(args.paths) ? args.paths.map((v: any) => String(v)) : undefined;
+        const checks = Array.isArray(args.checks) ? args.checks.map((v: any) => String(v)) : undefined;
+        const result = await runCloudWorkspaceVerify(params.workspaceFiles, { paths, checks });
+        await this.appendEvent(
+          params.runId,
+          'cloud_workspace_verified',
+          `Verified ${result.checked_files.length} file(s): ${result.ok ? 'passed' : `${result.errors.length} error(s)`}`,
+          result,
+        );
+        return JSON.stringify(result);
       }
 
       return JSON.stringify({ error: `Unsupported cloud tool: ${name}` });

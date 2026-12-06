@@ -75,9 +75,222 @@ export async function recordCloudChatAudit(
         entry.status || 'completed',
       ],
     );
-  } catch {
+  } catch (err) {
     // Audit persistence must never fail a user chat completion.
+    console.error('[chatAudit] failed to persist chat audit:', err);
   }
+}
+
+export interface UnifiedAuditChatRow {
+  id: string;
+  user_id: string;
+  user_email: string;
+  conversation_id: string | null;
+  device_id: string | null;
+  client_app: string | null;
+  model_id: string;
+  provider_tier: string;
+  user_message: string;
+  assistant_response: string;
+  reasoning_summary: string | null;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  latency_ms: number;
+  status: string;
+  created_at: string;
+}
+
+function toIsoString(val: unknown): string {
+  if (!val) return new Date(0).toISOString();
+  const d = new Date(val as any);
+  return Number.isNaN(d.getTime()) ? new Date(0).toISOString() : d.toISOString();
+}
+
+function buildAuditDedupKey(row: {
+  user_id: string;
+  conversation_id: string | null;
+  user_message: string;
+}): string {
+  return `${row.user_id}::${row.conversation_id || ''}::${String(row.user_message || '').trim().slice(0, 120)}`;
+}
+
+async function loadUnifiedAuditChats(
+  db: DbAdapter,
+  opts: { userId?: string; limit?: number } = {},
+): Promise<UnifiedAuditChatRow[]> {
+  const rowCap = opts.limit ?? 1500;
+  const auditSql = opts.userId
+    ? `SELECT id, user_id, user_email, conversation_id, device_id, client_app,
+              model_id, provider_tier, user_message, assistant_response, reasoning_summary,
+              prompt_tokens, completion_tokens, total_tokens, latency_ms, status, created_at
+       FROM cloud_chat_audit
+       WHERE user_id = $1
+       ORDER BY created_at DESC
+       LIMIT $2`
+    : `SELECT id, user_id, user_email, conversation_id, device_id, client_app,
+              model_id, provider_tier, user_message, assistant_response, reasoning_summary,
+              prompt_tokens, completion_tokens, total_tokens, latency_ms, status, created_at
+       FROM cloud_chat_audit
+       ORDER BY created_at DESC
+       LIMIT $1`;
+  const auditRes = await db.query<any>(auditSql, opts.userId ? [opts.userId, rowCap] : [rowCap]);
+
+  const merged: UnifiedAuditChatRow[] = auditRes.rows.map((c) => ({
+    id: String(c.id),
+    user_id: String(c.user_id),
+    user_email: String(c.user_email || '').trim().toLowerCase(),
+    conversation_id: c.conversation_id ? String(c.conversation_id) : null,
+    device_id: c.device_id ? String(c.device_id) : null,
+    client_app: c.client_app ? String(c.client_app) : null,
+    model_id: String(c.model_id || 'gemini-4-neon'),
+    provider_tier: String(c.provider_tier || 'tier3-core'),
+    user_message: String(c.user_message || ''),
+    assistant_response: String(c.assistant_response || ''),
+    reasoning_summary: c.reasoning_summary ? String(c.reasoning_summary) : null,
+    prompt_tokens: Number(c.prompt_tokens || 0),
+    completion_tokens: Number(c.completion_tokens || 0),
+    total_tokens: Number(c.total_tokens || 0),
+    latency_ms: Number(c.latency_ms || 0),
+    status: String(c.status || 'completed'),
+    created_at: toIsoString(c.created_at),
+  }));
+
+  const seenAuditBuckets = new Map<string, number[]>();
+  const rememberBucket = (row: UnifiedAuditChatRow) => {
+    const k = buildAuditDedupKey(row);
+    const ts = new Date(row.created_at).getTime();
+    const arr = seenAuditBuckets.get(k) || [];
+    arr.push(ts);
+    seenAuditBuckets.set(k, arr);
+  };
+  const hasDuplicateInBuckets = (row: UnifiedAuditChatRow) => {
+    const k = buildAuditDedupKey(row);
+    const ts = new Date(row.created_at).getTime();
+    const arr = seenAuditBuckets.get(k);
+    if (!arr) return false;
+    return arr.some((existingTs) => Math.abs(existingTs - ts) <= 180_000);
+  };
+  for (const row of merged) {
+    rememberBucket(row);
+  }
+
+  // Merge historical & active durable Cloud Runs from `runs` (pre-005 or non-completed runs)
+  try {
+    const runsSql = opts.userId
+      ? `SELECT r.id, r.user_id, u.email AS user_email, r.conversation_id, r.model_id,
+                r.user_prompt, r.final_text, r.error_message, r.reasoning_summary,
+                r.status, r.created_at, r.ended_at
+         FROM runs r
+         JOIN users u ON u.id = r.user_id
+         WHERE r.user_id = $1
+         ORDER BY r.created_at DESC
+         LIMIT 800`
+      : `SELECT r.id, r.user_id, u.email AS user_email, r.conversation_id, r.model_id,
+                r.user_prompt, r.final_text, r.error_message, r.reasoning_summary,
+                r.status, r.created_at, r.ended_at
+         FROM runs r
+         JOIN users u ON u.id = r.user_id
+         ORDER BY r.created_at DESC
+         LIMIT 800`;
+    const runsRes = await db.query<any>(runsSql, opts.userId ? [opts.userId] : []);
+    for (const r of runsRes.rows) {
+      const prompt = String(r.user_prompt || '').trim();
+      if (!prompt) continue;
+      const createdAtIso = toIsoString(r.created_at);
+      const endedMs = r.ended_at ? new Date(r.ended_at).getTime() : 0;
+      const startMs = new Date(createdAtIso).getTime();
+      const row: UnifiedAuditChatRow = {
+        id: `run_${r.id}`,
+        user_id: String(r.user_id),
+        user_email: String(r.user_email || '').trim().toLowerCase(),
+        conversation_id: r.conversation_id ? String(r.conversation_id) : null,
+        device_id: null,
+        client_app: 'cloud-run',
+        model_id: String(r.model_id || 'gemini-4-neon'),
+        provider_tier: 'cloud-run',
+        user_message: prompt.slice(0, 12_000),
+        assistant_response: String(r.final_text || r.error_message || '').slice(0, 24_000),
+        reasoning_summary: r.reasoning_summary ? String(r.reasoning_summary).slice(0, 12_000) : null,
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        total_tokens: 0,
+        latency_ms: endedMs > startMs ? endedMs - startMs : 0,
+        status: String(r.status || 'completed'),
+        created_at: createdAtIso,
+      };
+      if (!hasDuplicateInBuckets(row)) {
+        merged.push(row);
+        rememberBucket(row);
+      }
+    }
+  } catch (err) {
+    console.error('[chatAudit] fallback runs lookup error:', err);
+  }
+
+  // Merge any persisted conversation message turns not covered by cloud_chat_audit or runs
+  try {
+    const msgsSql = opts.userId
+      ? `SELECT m.id, m.conversation_id, m.user_id, u.email AS user_email, m.role, m.content,
+                m.model_id, m.reasoning_summary, m.created_at
+         FROM messages m
+         JOIN users u ON u.id = m.user_id
+         WHERE m.user_id = $1
+         ORDER BY m.created_at ASC
+         LIMIT 2000`
+      : `SELECT m.id, m.conversation_id, m.user_id, u.email AS user_email, m.role, m.content,
+                m.model_id, m.reasoning_summary, m.created_at
+         FROM messages m
+         JOIN users u ON u.id = m.user_id
+         ORDER BY m.created_at ASC
+         LIMIT 2000`;
+    const msgsRes = await db.query<any>(msgsSql, opts.userId ? [opts.userId] : []);
+    const byConv = new Map<string, any[]>();
+    for (const m of msgsRes.rows) {
+      const key = `${m.user_id}::${m.conversation_id}`;
+      const list = byConv.get(key) || [];
+      list.push(m);
+      byConv.set(key, list);
+    }
+    for (const list of byConv.values()) {
+      for (let i = 0; i < list.length; i++) {
+        const cur = list[i];
+        if (String(cur.role || '').toLowerCase() !== 'user') continue;
+        const next = list[i + 1];
+        const hasAssistant = next && String(next.role || '').toLowerCase() === 'assistant';
+        const row: UnifiedAuditChatRow = {
+          id: `msg_${cur.id}`,
+          user_id: String(cur.user_id),
+          user_email: String(cur.user_email || '').trim().toLowerCase(),
+          conversation_id: cur.conversation_id ? String(cur.conversation_id) : null,
+          device_id: null,
+          client_app: 'cloud-history',
+          model_id: String((hasAssistant ? next.model_id : cur.model_id) || 'gemini-4-neon'),
+          provider_tier: 'cloud-history',
+          user_message: String(cur.content || '').slice(0, 12_000),
+          assistant_response: hasAssistant ? String(next.content || '').slice(0, 24_000) : '',
+          reasoning_summary:
+            hasAssistant && next.reasoning_summary ? String(next.reasoning_summary).slice(0, 12_000) : null,
+          prompt_tokens: 0,
+          completion_tokens: 0,
+          total_tokens: 0,
+          latency_ms: 0,
+          status: hasAssistant ? 'completed' : 'pending',
+          created_at: toIsoString(hasAssistant ? next.created_at : cur.created_at),
+        };
+        if (!row.user_message.trim()) continue;
+        if (!hasDuplicateInBuckets(row)) {
+          merged.push(row);
+          rememberBucket(row);
+        }
+      }
+    }
+  } catch (err) {
+    console.error('[chatAudit] fallback messages lookup error:', err);
+  }
+
+  merged.sort((a, b) => b.created_at.localeCompare(a.created_at));
+  return merged;
 }
 
 export interface AdminUserSummary {
@@ -143,18 +356,7 @@ export async function listAdminUsersWithStats(
     });
   }
 
-  const chatsRes = await db.query<{
-    user_id: string;
-    model_id: string;
-    provider_tier: string;
-    client_app: string | null;
-    created_at: string | Date;
-  }>(
-    `SELECT user_id, model_id, provider_tier, client_app, created_at
-     FROM cloud_chat_audit
-     ORDER BY created_at DESC
-     LIMIT 3000`,
-  );
+  const unifiedChats = await loadUnifiedAuditChats(db, { limit: 3000 });
   const chatStats = new Map<
     string,
     {
@@ -165,9 +367,9 @@ export async function listAdminUsersWithStats(
       lastClientApp: string | null;
     }
   >();
-  for (const c of chatsRes.rows) {
+  for (const c of unifiedChats) {
     const existing = chatStats.get(c.user_id);
-    const iso = c.created_at ? new Date(c.created_at).toISOString() : null;
+    const iso = c.created_at || null;
     if (!existing) {
       chatStats.set(c.user_id, {
         count: 1,
@@ -188,20 +390,33 @@ export async function listAdminUsersWithStats(
   }
 
   const devRes = await db.query<{
+    device_id: string;
     user_id: string;
     client_app: string;
     client_version: string;
     revoked_at: string | Date | null;
     last_seen_at: string | Date;
   }>(
-    `SELECT user_id, client_app, client_version, revoked_at, last_seen_at
+    `SELECT device_id, user_id, client_app, client_version, revoked_at, last_seen_at
      FROM device_proof_keys`,
   );
+  const legacyDevRes = await db
+    .query<{
+      id: string;
+      user_id: string;
+      device_name: string;
+      revoked_at: string | Date | null;
+      created_at: string | Date;
+    }>(`SELECT id, user_id, device_name, revoked_at, created_at FROM devices`)
+    .catch(() => ({ rows: [] as any[] }));
+
+  const seenDeviceIds = new Set<string>();
   const devStats = new Map<
     string,
     { active: number; total: number; lastSeenAt: string | null; lastClientApp: string | null }
   >();
   for (const d of devRes.rows) {
+    seenDeviceIds.add(d.device_id);
     const cur = devStats.get(d.user_id) || {
       active: 0,
       total: 0,
@@ -216,6 +431,23 @@ export async function listAdminUsersWithStats(
       cur.lastClientApp = `${d.client_app}/${d.client_version}`;
     }
     devStats.set(d.user_id, cur);
+  }
+  for (const ld of legacyDevRes.rows) {
+    if (seenDeviceIds.has(ld.id)) continue;
+    const cur = devStats.get(ld.user_id) || {
+      active: 0,
+      total: 0,
+      lastSeenAt: null,
+      lastClientApp: null,
+    };
+    cur.total += 1;
+    if (!ld.revoked_at) cur.active += 1;
+    const seenIso = ld.created_at ? new Date(ld.created_at).toISOString() : null;
+    if (seenIso && (!cur.lastSeenAt || seenIso > cur.lastSeenAt)) {
+      cur.lastSeenAt = seenIso;
+      cur.lastClientApp = ld.device_name || 'desktop-device';
+    }
+    devStats.set(ld.user_id, cur);
   }
 
   let items: AdminUserSummary[] = usersRes.rows.map((u) => {
@@ -303,22 +535,42 @@ export async function getAdminUserChats(
      ORDER BY last_seen_at DESC`,
     [userId],
   );
+  const legacyDevRes = await db
+    .query<any>(
+      `SELECT id, device_name, revoked_at, created_at
+       FROM devices
+       WHERE user_id = $1
+       ORDER BY created_at DESC`,
+      [userId],
+    )
+    .catch(() => ({ rows: [] as any[] }));
 
-  const chatsRes = await db.query<any>(
-    `SELECT id, user_id, user_email, conversation_id, device_id, client_app,
-            model_id, provider_tier, user_message, assistant_response, reasoning_summary,
-            prompt_tokens, completion_tokens, total_tokens, latency_ms, status, created_at
-     FROM cloud_chat_audit
-     WHERE user_id = $1
-     ORDER BY created_at DESC`,
-    [userId],
-  );
+  const devicesList = devRes.rows.map((d) => ({
+    device_id: d.device_id,
+    client_app: d.client_app,
+    client_version: d.client_version,
+    revoked_at: d.revoked_at ? new Date(d.revoked_at).toISOString() : null,
+    last_seen_at: new Date(d.last_seen_at).toISOString(),
+    created_at: new Date(d.created_at).toISOString(),
+  }));
+  const seenDevSet = new Set(devicesList.map((d) => d.device_id));
+  for (const ld of legacyDevRes.rows) {
+    if (seenDevSet.has(ld.id)) continue;
+    devicesList.push({
+      device_id: ld.id,
+      client_app: ld.device_name || 'desktop-device',
+      client_version: 'legacy',
+      revoked_at: ld.revoked_at ? new Date(ld.revoked_at).toISOString() : null,
+      last_seen_at: new Date(ld.created_at).toISOString(),
+      created_at: new Date(ld.created_at).toISOString(),
+    });
+  }
 
+  let chats = await loadUnifiedAuditChats(db, { userId, limit: 1500 });
   const q = (opts.q || '').trim().toLowerCase();
   const limit = Math.min(200, Math.max(1, Number(opts.limit || 100)));
   const offset = Math.max(0, Number(opts.offset || 0));
 
-  let chats = chatsRes.rows;
   if (q) {
     chats = chats.filter(
       (c) =>
@@ -337,19 +589,9 @@ export async function getAdminUserChats(
       is_admin: isAdminEmail(userRow.email),
       created_at: new Date(userRow.created_at).toISOString(),
     },
-    devices: devRes.rows.map((d) => ({
-      device_id: d.device_id,
-      client_app: d.client_app,
-      client_version: d.client_version,
-      revoked_at: d.revoked_at ? new Date(d.revoked_at).toISOString() : null,
-      last_seen_at: new Date(d.last_seen_at).toISOString(),
-      created_at: new Date(d.created_at).toISOString(),
-    })),
+    devices: devicesList,
     total_chats: chats.length,
-    chats: chats.slice(offset, offset + limit).map((c) => ({
-      ...c,
-      created_at: new Date(c.created_at).toISOString(),
-    })),
+    chats: chats.slice(offset, offset + limit),
   };
 }
 
@@ -359,15 +601,7 @@ export async function listAdminRecentChats(
 ) {
   const limit = Math.min(200, Math.max(1, Number(opts.limit || 80)));
   const q = (opts.q || '').trim().toLowerCase();
-  const res = await db.query<any>(
-    `SELECT id, user_id, user_email, conversation_id, device_id, client_app,
-            model_id, provider_tier, user_message, assistant_response, reasoning_summary,
-            prompt_tokens, completion_tokens, total_tokens, latency_ms, status, created_at
-     FROM cloud_chat_audit
-     ORDER BY created_at DESC
-     LIMIT 400`,
-  );
-  let rows = res.rows;
+  let rows = await loadUnifiedAuditChats(db, { limit: 1500 });
   if (q) {
     rows = rows.filter(
       (c) =>
@@ -377,8 +611,5 @@ export async function listAdminRecentChats(
         String(c.model_id || '').toLowerCase().includes(q),
     );
   }
-  return rows.slice(0, limit).map((c) => ({
-    ...c,
-    created_at: new Date(c.created_at).toISOString(),
-  }));
+  return rows.slice(0, limit);
 }

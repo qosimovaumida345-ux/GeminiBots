@@ -51,6 +51,11 @@ pub const CORE_TOOL_NAMES: &[&str] = &[
     "agent_team_wait",
     "agent_team_send",
     "agent_team_status",
+    "agent_team_verify",
+    "semantic_code_search",
+    "ast_edit_symbol",
+    "affected_tests",
+    "mcp_resource",
     "delegate_subagents",
 ];
 
@@ -273,8 +278,16 @@ impl ToolSearchRegistry {
                 &["db_inspect_query"],
             ),
             (
-                &["lsp", "definition", "references", "rename symbol", "symbol"],
-                &["lsp_query", "symbol_search", "code_outline", "repo_map"],
+                &["lsp", "definition", "references", "rename symbol", "symbol", "ast"],
+                &["lsp_query", "symbol_search", "code_outline", "repo_map", "ast_edit_symbol", "semantic_code_search"],
+            ),
+            (
+                &["semantic", "where is", "how does", "find code", "search code"],
+                &["semantic_code_search", "repo_map"],
+            ),
+            (
+                &["test", "tests", "verify", "review", "pytest", "vitest", "cargo"],
+                &["affected_tests", "regression_guard", "agent_team_verify"],
             ),
             (
                 &["background", "server", "daemon", "watch", "bg_shell", "dev server"],
@@ -289,8 +302,8 @@ impl ToolSearchRegistry {
                 &["connector_read", "connector_action"],
             ),
             (
-                &["mcp", "extension", "chrome extension", "subagent", "team", "delegate"],
-                &["mcp_list_tools", "mcp_call", "chrome_extension_inspect", "delegate_subagents"],
+                &["mcp", "extension", "chrome extension", "subagent", "team", "delegate", "resource"],
+                &["mcp_list_tools", "mcp_call", "mcp_resource", "chrome_extension_inspect", "delegate_subagents", "agent_team_verify"],
             ),
             (
                 &["memory", "remember", "eslab qol", "instinct", "skill"],
@@ -1655,6 +1668,15 @@ pub async fn run_lsp_query(
     args: &Value,
     cancel_rx: watch::Receiver<bool>,
 ) -> Result<Value> {
+    run_lsp_query_with_pool(None, workspace_root, args, cancel_rx).await
+}
+
+pub async fn run_lsp_query_with_pool(
+    lsp_pool: Option<&crate::harness_v4::WarmLspPool>,
+    workspace_root: &Path,
+    args: &Value,
+    cancel_rx: watch::Receiver<bool>,
+) -> Result<Value> {
     let action = args
         .get("action")
         .and_then(|v| v.as_str())
@@ -1695,24 +1717,43 @@ pub async fn run_lsp_query(
         return Err(anyhow!("`symbol` or `path`+`line` is required"));
     };
 
-    // Try real stdio LSP initialize handshake only when `path` exists AND LSP binary is on PATH
+    // Try warm persistent LSP pool first, then fallback to one-shot stdio LSP handshake
     let lsp_bin = rel_path
         .and_then(|p| Path::new(p).extension().and_then(|e| e.to_str()))
         .and_then(detect_lsp_command_for_ext);
     if let (Some((bin, bin_args)), Some(rel)) = (lsp_bin, rel_path) {
-        if matches!(action.as_str(), "definition" | "references") {
-            if let Ok(Some(lsp_res)) = try_real_lsp_position_request(
-                workspace_root,
-                bin,
-                &bin_args,
-                rel,
-                line.saturating_sub(1),
-                col,
-                &action,
-            )
-            .await
-            {
-                return Ok(lsp_res);
+        if matches!(action.as_str(), "definition" | "references" | "rename") {
+            if let Some(pool) = lsp_pool {
+                if let Ok(Some(lsp_res)) = pool
+                    .query_position(
+                        workspace_root,
+                        bin,
+                        &bin_args,
+                        rel,
+                        line.saturating_sub(1),
+                        col,
+                        &action,
+                        new_name,
+                    )
+                    .await
+                {
+                    return Ok(lsp_res);
+                }
+            }
+            if matches!(action.as_str(), "definition" | "references") {
+                if let Ok(Some(lsp_res)) = try_real_lsp_position_request(
+                    workspace_root,
+                    bin,
+                    &bin_args,
+                    rel,
+                    line.saturating_sub(1),
+                    col,
+                    &action,
+                )
+                .await
+                {
+                    return Ok(lsp_res);
+                }
             }
         }
     }
@@ -1744,7 +1785,6 @@ pub async fn run_lsp_query(
             if !is_valid_identifier(next_sym) {
                 return Err(anyhow!("Invalid target identifier '{next_sym}'"));
             }
-            let re = Regex::new(&format!(r"\b{}\b", regex::escape(&inferred_symbol)))?;
             let refs = find_identifier_occurrences(workspace_root, &inferred_symbol, 500)?;
             let mut by_file: BTreeMap<String, usize> = BTreeMap::new();
             for r in &refs {
@@ -1753,27 +1793,29 @@ pub async fn run_lsp_query(
                 }
             }
             let mut changed_files = Vec::new();
-            if !dry_run {
-                for rel in by_file.keys() {
-                    let abs = resolve_within_workspace(workspace_root, rel)?;
-                    let before = std::fs::read_to_string(&abs)?;
-                    let after = re.replace_all(&before, next_sym).to_string();
-                    if after != before {
-                        std::fs::write(&abs, after.as_bytes())?;
-                        record_runtime_write(workspace_root, &abs);
-                        changed_files.push(rel.clone());
-                    }
+            let mut scope_safe_hits = 0usize;
+            for rel in by_file.keys() {
+                let abs = resolve_within_workspace(workspace_root, rel)?;
+                let before = std::fs::read_to_string(&abs)?;
+                let ext = abs.extension().and_then(|e| e.to_str()).unwrap_or("");
+                let (after, hits) =
+                    crate::harness_v4::scope_safe_rename_in_source(&before, ext, &inferred_symbol, next_sym);
+                scope_safe_hits += hits;
+                if !dry_run && after != before {
+                    std::fs::write(&abs, after.as_bytes())?;
+                    record_runtime_write(workspace_root, &abs);
+                    changed_files.push(rel.clone());
                 }
             }
             Ok(json!({
                 "action": "rename",
-                "provider": "ast_word_boundary_rename",
+                "provider": "ast_scope_safe_rename",
                 "old_name": inferred_symbol,
                 "new_name": next_sym,
                 "dry_run": dry_run,
                 "files_matched": by_file,
                 "changed_files": changed_files,
-                "total_occurrences": refs.len(),
+                "total_occurrences": scope_safe_hits.max(refs.len()),
             }))
         }
         other => Err(anyhow!("Unknown lsp_query action: {other}")),
@@ -3266,6 +3308,7 @@ pub fn apply_bot_evolution_proposal(
 
 pub struct HarnessManager {
     pub bg_shells: Arc<BackgroundShellManager>,
+    pub lsp_pool: Arc<crate::harness_v4::WarmLspPool>,
     run_registries: Mutex<HashMap<String, ToolSearchRegistry>>,
 }
 
@@ -3273,6 +3316,7 @@ impl Default for HarnessManager {
     fn default() -> Self {
         Self {
             bg_shells: Arc::new(BackgroundShellManager::default()),
+            lsp_pool: Arc::new(crate::harness_v4::WarmLspPool::default()),
             run_registries: Mutex::new(HashMap::new()),
         }
     }
@@ -3399,10 +3443,59 @@ pub fn harness_tool_definitions(has_workspace: bool) -> Vec<ToolDefinition> {
                 }
             }),
         },
+        ToolDefinition {
+            name: "mcp_resource".into(),
+            description: "Inspect or subscribe to connected MCP server resources (`list`, `read`, `subscribe`, or poll `notifications`)".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "read", "subscribe", "notifications"] },
+                    "server_id": { "type": "string" },
+                    "uri": { "type": "string" }
+                },
+                "required": ["action"]
+            }),
+        },
     ];
 
     if has_workspace {
         defs.extend([
+            ToolDefinition {
+                name: "semantic_code_search".into(),
+                description: "Search the persistent hybrid BM25 + semantic trigram workspace index by natural language or symbol concept".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string" },
+                        "limit": { "type": "integer", "default": 10 }
+                    },
+                    "required": ["query"]
+                }),
+            },
+            ToolDefinition {
+                name: "ast_edit_symbol".into(),
+                description: "Structurally locate and replace a specific function, struct, class, or type symbol by name without corrupting neighboring code".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "symbol_name": { "type": "string" },
+                        "new_body": { "type": "string" },
+                        "dry_run": { "type": "boolean", "default": false }
+                    },
+                    "required": ["path", "symbol_name", "new_body"]
+                }),
+            },
+            ToolDefinition {
+                name: "affected_tests".into(),
+                description: "Compute exact affected test/typecheck commands for modified workspace files or current git diff".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "changed_files": { "type": "array", "items": { "type": "string" } }
+                    }
+                }),
+            },
             ToolDefinition {
                 name: "repo_map".into(),
                 description: "Build a ranked structural AST map of key source files and symbols across the workspace".into(),

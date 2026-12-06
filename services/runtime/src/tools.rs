@@ -1391,8 +1391,22 @@ pub fn detect_workspace_tasks(workspace_root: &Path) -> Vec<DetectedTaskCommand>
 pub async fn run_terminal_command(
     workspace_root: &Path,
     spec: TerminalRunSpec,
-    mut cancel_rx: watch::Receiver<bool>,
+    cancel_rx: watch::Receiver<bool>,
 ) -> Result<TerminalRunResult> {
+    run_terminal_command_streaming(workspace_root, spec, cancel_rx, |_, _| {}).await
+}
+
+/// Runs a structured command inside a Windows Job Object (when on Windows) and streams
+/// live `stdout`/`stderr` lines as they arrive.
+pub async fn run_terminal_command_streaming<F>(
+    workspace_root: &Path,
+    spec: TerminalRunSpec,
+    mut cancel_rx: watch::Receiver<bool>,
+    on_chunk: F,
+) -> Result<TerminalRunResult>
+where
+    F: Fn(&str, &str) + Send + Sync + 'static,
+{
     let cwd: PathBuf = match &spec.cwd_relative {
         Some(rel) if !rel.trim().is_empty() && rel != "." => resolve_within_workspace(workspace_root, rel)?,
         _ => crate::security::dunce_canonicalize(workspace_root)?,
@@ -1423,12 +1437,16 @@ pub async fn run_terminal_command(
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
+    let on_chunk = std::sync::Arc::new(on_chunk);
+    let on_chunk_out = on_chunk.clone();
+    let on_chunk_err = on_chunk;
 
     let out_task = tokio::spawn(async move {
         let mut buf = String::new();
         if let Some(s) = stdout {
             let mut lines = BufReader::new(s).lines();
             while let Ok(Some(line)) = lines.next_line().await {
+                on_chunk_out("stdout", &line);
                 buf.push_str(&line);
                 buf.push('\n');
             }
@@ -1440,6 +1458,7 @@ pub async fn run_terminal_command(
         if let Some(s) = stderr {
             let mut lines = BufReader::new(s).lines();
             while let Ok(Some(line)) = lines.next_line().await {
+                on_chunk_err("stderr", &line);
                 buf.push_str(&line);
                 buf.push('\n');
             }
@@ -1493,6 +1512,8 @@ pub struct JobGuard(windows_sys::Win32::Foundation::HANDLE);
 
 #[cfg(windows)]
 unsafe impl Send for JobGuard {}
+#[cfg(windows)]
+unsafe impl Sync for JobGuard {}
 
 #[cfg(windows)]
 impl Drop for JobGuard {
@@ -1512,7 +1533,8 @@ pub fn attach_to_kill_on_close_job(pid: u32) -> Option<JobGuard> {
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
         SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOB_OBJECT_LIMIT_PROCESS_MEMORY,
     };
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_ALL_ACCESS};
 
@@ -1522,13 +1544,27 @@ pub fn attach_to_kill_on_close_job(pid: u32) -> Option<JobGuard> {
             return None;
         }
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let ok_set = SetInformationJobObject(
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+            | JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+        info.BasicLimitInformation.ActiveProcessLimit = 64;
+        info.ProcessMemoryLimit = 2usize * 1024 * 1024 * 1024;
+        let mut ok_set = SetInformationJobObject(
             job,
             JobObjectExtendedLimitInformation,
             &info as *const _ as *const _,
             size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
         );
+        if ok_set == 0 {
+            let mut fallback: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            fallback.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            ok_set = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &fallback as *const _ as *const _,
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+        }
         if ok_set == 0 {
             CloseHandle(job);
             return None;
