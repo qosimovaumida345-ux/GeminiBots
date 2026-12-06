@@ -3,7 +3,7 @@ use base64::Engine as _;
 use chrono::Utc;
 use futures::StreamExt;
 use regex::Regex;
-use reqwest::header::AUTHORIZATION;
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -14,7 +14,9 @@ use walkdir::WalkDir;
 
 use crate::db::Database;
 use crate::engine::RunManager;
-use crate::google_auth::{ensure_cloud_access_token, force_refresh_cloud_access_token};
+use crate::google_auth::{
+    build_cloud_proof_headers, ensure_cloud_access_token, force_refresh_cloud_access_token,
+};
 use crate::image_gen::{generated_images_dir, sniff_image_format_and_dims};
 use crate::providers::cloud_base_url;
 
@@ -422,17 +424,22 @@ pub fn start_cloud_run_from_local(
         };
 
         let start_url = format!("{}/v1/ai/runs", cloud_base.trim_end_matches('/'));
+        let payload_bytes = serde_json::to_vec(&payload).unwrap_or_default();
         let mut active_token = token;
         let mut resp_opt = None;
         for attempt in 0..2 {
+            let proof_headers =
+                build_cloud_proof_headers(&db, "POST", "/v1/ai/runs", &payload_bytes);
             let res = client
                 .post(&start_url)
+                .headers(proof_headers)
                 .header(AUTHORIZATION, format!("Bearer {active_token}"))
-                .json(&payload)
+                .header(CONTENT_TYPE, "application/json")
+                .body(payload_bytes.clone())
                 .send()
                 .await;
             match res {
-                Ok(resp) if resp.status().as_u16() == 401 && attempt == 0 => {
+                Ok(resp) if matches!(resp.status().as_u16(), 401 | 403) && attempt == 0 => {
                     if let Ok(refreshed) = force_refresh_cloud_access_token(&db).await {
                         active_token = refreshed;
                         continue;
@@ -610,15 +617,17 @@ async fn bridge_cloud_sse_until_disconnect(
     let _guard = Guard(cloud_run_id.to_string());
 
     let client = build_cloud_http_client(300)?;
-    let sse_url = format!(
-        "{}/v1/ai/runs/{}/events?after_seq={}",
-        cloud_base.trim_end_matches('/'),
+    let sse_path = format!(
+        "/v1/ai/runs/{}/events?after_seq={}",
         url::form_urlencoded::byte_serialize(cloud_run_id.as_bytes()).collect::<String>(),
         after_seq
     );
+    let sse_url = format!("{}{}", cloud_base.trim_end_matches('/'), sse_path);
+    let proof_headers = build_cloud_proof_headers(db, "GET", &sse_path, b"");
 
     let resp = match client
         .get(&sse_url)
+        .headers(proof_headers)
         .header(AUTHORIZATION, format!("Bearer {token}"))
         .send()
         .await
@@ -1017,26 +1026,31 @@ pub async fn sync_pending_cloud_runs_with_base(
             }
         }
 
-        let sync_url = format!(
-            "{}/v1/ai/runs/sync?run_id={}&after_seq={}",
-            cloud_base.trim_end_matches('/'),
+        let sync_path = format!(
+            "/v1/ai/runs/sync?run_id={}&after_seq={}",
             url::form_urlencoded::byte_serialize(link.cloud_run_id.as_bytes()).collect::<String>(),
             link.last_synced_seq
         );
+        let sync_url = format!("{}{}", cloud_base.trim_end_matches('/'), sync_path);
 
         let mut active_token = token.clone();
         let resp_res = {
+            let proof_headers = build_cloud_proof_headers(db, "GET", &sync_path, b"");
             let first = client
                 .get(&sync_url)
+                .headers(proof_headers)
                 .header(AUTHORIZATION, format!("Bearer {active_token}"))
                 .send()
                 .await;
             match first {
-                Ok(r) if r.status().as_u16() == 401 && explicit_token.is_none() => {
+                Ok(r) if matches!(r.status().as_u16(), 401 | 403) && explicit_token.is_none() => {
                     if let Ok(refreshed) = force_refresh_cloud_access_token(db).await {
                         active_token = refreshed;
+                        let proof_headers_retry =
+                            build_cloud_proof_headers(db, "GET", &sync_path, b"");
                         client
                             .get(&sync_url)
+                            .headers(proof_headers_retry)
                             .header(AUTHORIZATION, format!("Bearer {active_token}"))
                             .send()
                             .await
@@ -1242,13 +1256,12 @@ pub async fn cancel_cloud_run_best_effort(db: &Database, local_run_id: &str) {
     let Ok(client) = build_cloud_http_client(10) else {
         return;
     };
-    let url = format!(
-        "{}/v1/ai/runs/{}/cancel",
-        cloud_base_url().trim_end_matches('/'),
-        cloud_run_id
-    );
+    let cancel_path = format!("/v1/ai/runs/{}/cancel", cloud_run_id);
+    let url = format!("{}{}", cloud_base_url().trim_end_matches('/'), cancel_path);
+    let proof_headers = build_cloud_proof_headers(db, "POST", &cancel_path, b"");
     let _ = client
         .post(&url)
+        .headers(proof_headers)
         .header(AUTHORIZATION, format!("Bearer {token}"))
         .send()
         .await;
@@ -1340,16 +1353,17 @@ pub async fn apply_cloud_patches(
         if let Ok(client) = build_cloud_http_client(8) {
             let base = cloud_base_url();
             for pid in &acked_ids {
-                let url = format!(
-                    "{}/v1/ai/runs/{}/patches/{}/ack",
-                    base.trim_end_matches('/'),
-                    link.cloud_run_id,
-                    pid
-                );
+                let ack_path = format!("/v1/ai/runs/{}/patches/{}/ack", link.cloud_run_id, pid);
+                let url = format!("{}{}", base.trim_end_matches('/'), ack_path);
+                let ack_bytes = serde_json::to_vec(&json!({ "status": next_status })).unwrap_or_default();
+                let proof_headers =
+                    build_cloud_proof_headers(db, "POST", &ack_path, &ack_bytes);
                 let _ = client
                     .post(&url)
+                    .headers(proof_headers)
                     .header(AUTHORIZATION, format!("Bearer {token}"))
-                    .json(&json!({ "status": next_status }))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(ack_bytes)
                     .send()
                     .await;
             }

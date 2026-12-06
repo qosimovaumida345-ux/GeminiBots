@@ -272,6 +272,72 @@ pub fn store_text_artifact(
     Ok(id)
 }
 
+/// H3.3 Deterministic age-based tool-output pruner preserving KV cache prefix & valid tool_call pairs.
+pub fn prune_aged_tool_outputs(
+    msgs: &mut [crate::providers::ChatMessagePayload],
+    max_context_tokens: Option<u64>,
+    min_age_turns: usize,
+    trigger_ratio: f64,
+) -> usize {
+    if msgs.len() <= min_age_turns.saturating_mul(2) + 2 {
+        return 0;
+    }
+    let total_chars: usize = msgs
+        .iter()
+        .map(|m| {
+            m.content.len()
+                + m.reasoning_content.as_ref().map(|r| r.len()).unwrap_or(0)
+        })
+        .sum();
+    let est_tokens = ((total_chars as f64) / 3.5).ceil() as u64;
+    if let Some(limit) = max_context_tokens {
+        if limit == 0 || (est_tokens as f64) / (limit as f64) < trigger_ratio {
+            return 0;
+        }
+    } else if total_chars < 160_000 {
+        return 0;
+    }
+
+    // Keep the most recent `min_age_turns` user/assistant cycles untouched.
+    let mut recent_cycles = 0usize;
+    let mut cutoff_idx = 1usize;
+    for idx in (1..msgs.len()).rev() {
+        if matches!(msgs[idx].role.as_str(), "user" | "assistant") {
+            recent_cycles += 1;
+            if recent_cycles >= min_age_turns.saturating_mul(2) {
+                cutoff_idx = idx;
+                break;
+            }
+        }
+    }
+    if cutoff_idx <= 1 {
+        return 0;
+    }
+
+    let mut pruned = 0usize;
+    for m in msgs[1..cutoff_idx].iter_mut() {
+        if m.role != "tool" || m.content.len() <= 600 || m.content.starts_with("[Pruned aged tool output") {
+            continue;
+        }
+        let orig_len = m.content.len();
+        let line_count = m.content.lines().count().max(1);
+        let mut h = Sha256::new();
+        h.update(m.content.as_bytes());
+        let short_sha = &hex::encode(h.finalize())[..12];
+        let preview: String = m
+            .content
+            .replace(['\r', '\n'], " ")
+            .chars()
+            .take(90)
+            .collect();
+        m.content = format!(
+            "[Pruned aged tool output ({orig_len} chars, {line_count} lines, sha256={short_sha}). Preview: {preview}]"
+        );
+        pruned += 1;
+    }
+    pruned
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,5 +399,67 @@ mod tests {
         );
         assert_eq!(res.preserved_pending_pairs, 1);
         assert!(!res.offloaded_artifact_ids.is_empty());
+    }
+
+    #[test]
+    fn prunes_only_aged_large_tool_outputs_preserving_prefix_and_recent_turns() {
+        let mut msgs = vec![
+            crate::providers::ChatMessagePayload {
+                role: "system".into(),
+                content: "STATIC SYSTEM PREFIX".into(),
+                reasoning_content: None,
+                content_parts: None,
+                tool_call_id: None,
+                tool_calls: None,
+            },
+            crate::providers::ChatMessagePayload {
+                role: "assistant".into(),
+                content: String::new(),
+                reasoning_content: None,
+                content_parts: None,
+                tool_call_id: None,
+                tool_calls: None,
+            },
+            crate::providers::ChatMessagePayload {
+                role: "tool".into(),
+                content: "OLD_BIG_LOG ".repeat(120),
+                reasoning_content: None,
+                content_parts: None,
+                tool_call_id: Some("call_old".into()),
+                tool_calls: None,
+            },
+        ];
+        for i in 0..8 {
+            msgs.push(crate::providers::ChatMessagePayload {
+                role: "user".into(),
+                content: format!("step {i}"),
+                reasoning_content: None,
+                content_parts: None,
+                tool_call_id: None,
+                tool_calls: None,
+            });
+            msgs.push(crate::providers::ChatMessagePayload {
+                role: "assistant".into(),
+                content: format!("ack {i}"),
+                reasoning_content: None,
+                content_parts: None,
+                tool_call_id: None,
+                tool_calls: None,
+            });
+            msgs.push(crate::providers::ChatMessagePayload {
+                role: "tool".into(),
+                content: format!("RECENT_KEEP_{i} ").repeat(60),
+                reasoning_content: None,
+                content_parts: None,
+                tool_call_id: Some(format!("call_{i}")),
+                tool_calls: None,
+            });
+        }
+        let pruned = prune_aged_tool_outputs(&mut msgs, Some(2000), 6, 0.45);
+        assert!(pruned >= 1);
+        assert_eq!(msgs[0].content, "STATIC SYSTEM PREFIX");
+        assert!(msgs[2].content.starts_with("[Pruned aged tool output"));
+        assert_eq!(msgs[2].tool_call_id.as_deref(), Some("call_old"));
+        assert!(msgs.last().unwrap().content.starts_with("RECENT_KEEP_7"));
     }
 }

@@ -1,0 +1,398 @@
+import {
+  buildNimUpstreamPayload,
+  resolveNimFallbackModels,
+  resolveNimUpstreamModel,
+  type StudioReasoningEffort,
+} from './nim.js';
+
+export type UpstreamProviderId = 'runcrate' | 'opencode' | 'nvidia_nim';
+export type PublicProviderTier = 'tier1-fast' | 'tier2-relay' | 'tier3-core';
+
+export interface ProviderHealthEntry {
+  provider: UpstreamProviderId;
+  tier: PublicProviderTier;
+  configured: boolean;
+  state: 'closed' | 'open';
+  opened_until: string | null;
+  last_status: number | null;
+  last_error: string | null;
+  fail_count: number;
+  success_count: number;
+  last_latency_ms: number | null;
+}
+
+const PROVIDER_PUBLIC_TIER: Record<UpstreamProviderId, PublicProviderTier> = {
+  runcrate: 'tier1-fast',
+  opencode: 'tier2-relay',
+  nvidia_nim: 'tier3-core',
+};
+
+// Note: Intentionally excludes lower-tier gpt-oss 120B across all tiers.
+export const RUNCRATE_MODEL_MAP: Record<string, string[]> = {
+  'gemini-4-kripton': ['zai-org/GLM-5.3', 'deepseek-ai/DeepSeek-V4.1-Flash'],
+  'gemini-4-ultra': ['zai-org/GLM-5.3', 'deepseek-ai/DeepSeek-V4.1-Flash'],
+  'claude-opus-5-5': ['zai-org/GLM-5.3', 'deepseek-ai/DeepSeek-V4.1-Flash'],
+  'gemini-4-apex': ['zai-org/GLM-5.3', 'deepseek-ai/DeepSeek-V4.1-Flash'],
+  'gemini-4-carbon': ['deepseek-ai/DeepSeek-V4.1-Flash', 'zai-org/GLM-5.3'],
+  'gemini-4-neon': ['Qwen/Qwen3.8-Flash', 'deepseek-ai/DeepSeek-V4.1-Flash'],
+  'gemini-4-argon': ['deepseek-ai/DeepSeek-V4.1-Flash', 'Qwen/Qwen3.8-Flash'],
+  'gemini-4-hydrogen': ['zai-org/GLM-5.3-Flash', 'deepseek-ai/DeepSeek-V4.1-Flash'],
+  'claude-fable-5-2': ['zai-org/GLM-5.3-Flash', 'deepseek-ai/DeepSeek-V4.1-Flash'],
+  'gemini-4-vision': ['zai-org/GLM-5.3-Flash', 'deepseek-ai/DeepSeek-V4.1-Flash'],
+};
+
+export const OPENCODE_MODEL_MAP: Record<string, string[]> = {
+  'gemini-4-kripton': ['deepseek-v4.1-flash-free', 'minimax-m3-free'],
+  'gemini-4-ultra': ['deepseek-v4.1-flash-free', 'minimax-m3-free'],
+  'gemini-4-carbon': ['deepseek-v4.1-flash-free', 'minimax-m3-free'],
+  'claude-opus-5-5': ['deepseek-v4.1-flash-free', 'minimax-m3-free'],
+  'gemini-4-apex': ['deepseek-v4.1-flash-free', 'minimax-m3-free'],
+  'gemini-4-neon': ['minimax-m3-free', 'flint-40b-free'],
+  'gemini-4-argon': ['minimax-m3-free', 'flint-40b-free'],
+  'gemini-4-hydrogen': ['nemotron-3.5-lightning-free', 'minimax-m3-free'],
+  'claude-fable-5-2': ['nemotron-3.5-lightning-free', 'minimax-m3-free'],
+  'gemini-4-vision': ['nemotron-3.5-lightning-free', 'minimax-m3-free'],
+};
+
+function stripBrandPrefix(model: string): string {
+  const lower = model.trim().toLowerCase();
+  if (lower.startsWith('google/')) return lower.slice('google/'.length);
+  if (lower.startsWith('anthropic/')) return lower.slice('anthropic/'.length);
+  return lower;
+}
+
+export function resolveRunCrateModels(requestedModel: string): string[] {
+  const key = stripBrandPrefix(requestedModel);
+  return RUNCRATE_MODEL_MAP[key] || ['deepseek-ai/DeepSeek-V4.1-Flash', 'zai-org/GLM-5.3'];
+}
+
+export function resolveOpenCodeModels(requestedModel: string): string[] {
+  const key = stripBrandPrefix(requestedModel);
+  return OPENCODE_MODEL_MAP[key] || ['deepseek-v4.1-flash-free', 'minimax-m3-free'];
+}
+
+interface BreakerRecord {
+  openedUntilMs: number;
+  lastStatus: number | null;
+  lastError: string | null;
+  failCount: number;
+  successCount: number;
+  lastLatencyMs: number | null;
+}
+
+export class ProviderCircuitBreaker {
+  private readonly records = new Map<UpstreamProviderId, BreakerRecord>();
+
+  private getOrCreate(provider: UpstreamProviderId): BreakerRecord {
+    let rec = this.records.get(provider);
+    if (!rec) {
+      rec = {
+        openedUntilMs: 0,
+        lastStatus: null,
+        lastError: null,
+        failCount: 0,
+        successCount: 0,
+        lastLatencyMs: null,
+      };
+      this.records.set(provider, rec);
+    }
+    return rec;
+  }
+
+  isOpen(provider: UpstreamProviderId, nowMs = Date.now()): boolean {
+    const rec = this.records.get(provider);
+    if (!rec) return false;
+    return rec.openedUntilMs > nowMs;
+  }
+
+  recordSuccess(provider: UpstreamProviderId, latencyMs: number): void {
+    const rec = this.getOrCreate(provider);
+    rec.openedUntilMs = 0;
+    rec.lastStatus = 200;
+    rec.lastError = null;
+    rec.successCount += 1;
+    rec.lastLatencyMs = Math.max(0, Math.round(latencyMs));
+  }
+
+  recordFailure(
+    provider: UpstreamProviderId,
+    status: number,
+    errorText: string,
+    nowMs = Date.now(),
+  ): void {
+    const rec = this.getOrCreate(provider);
+    const cooldownMs =
+      status === 402 || status === 403
+        ? 60 * 60 * 1000
+        : status === 429
+          ? 5 * 60 * 1000
+          : status >= 500 || status === 0
+            ? 3 * 60 * 1000
+            : 2 * 60 * 1000;
+    rec.openedUntilMs = nowMs + cooldownMs;
+    rec.lastStatus = status;
+    rec.lastError = errorText.slice(0, 240);
+    rec.failCount += 1;
+  }
+
+  getHealthReport(env: NodeJS.ProcessEnv = process.env, nowMs = Date.now()): ProviderHealthEntry[] {
+    const providers: UpstreamProviderId[] = ['runcrate', 'opencode', 'nvidia_nim'];
+    return providers.map((provider) => {
+      const rec = this.getOrCreate(provider);
+      const configured = Boolean(getProviderApiKey(provider, env));
+      const open = rec.openedUntilMs > nowMs;
+      return {
+        provider,
+        tier: PROVIDER_PUBLIC_TIER[provider],
+        configured,
+        state: open ? 'open' : 'closed',
+        opened_until: open ? new Date(rec.openedUntilMs).toISOString() : null,
+        last_status: rec.lastStatus,
+        last_error: rec.lastError,
+        fail_count: rec.failCount,
+        success_count: rec.successCount,
+        last_latency_ms: rec.lastLatencyMs,
+      };
+    });
+  }
+}
+
+export function getProviderApiKey(
+  provider: UpstreamProviderId,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  const val =
+    provider === 'runcrate'
+      ? env.RUNCRATE_API_KEY
+      : provider === 'opencode'
+        ? env.OPENCODE_API_KEY
+        : env.NVIDIA_NIM_API_KEY;
+  const trimmed = val?.trim();
+  return trimmed && trimmed.length > 0 ? trimmed : null;
+}
+
+export function getProviderBaseUrl(
+  provider: UpstreamProviderId,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const raw =
+    provider === 'runcrate'
+      ? env.RUNCRATE_BASE_URL || 'https://api.runcrate.ai/v1'
+      : provider === 'opencode'
+        ? env.OPENCODE_BASE_URL || 'https://opencode.ai/zen/v1'
+        : env.NVIDIA_NIM_BASE_URL || 'https://integrate.api.nvidia.com/v1';
+  return raw.trim().replace(/\/+$/, '');
+}
+
+export function sanitizeProviderErrorText(raw: string): string {
+  return String(raw || '')
+    .replace(/https?:\/\/api\.runcrate\.ai[^\s"']*/gi, 'Gemini 4 Studio')
+    .replace(/https?:\/\/opencode\.ai[^\s"']*/gi, 'Gemini 4 Studio')
+    .replace(/https?:\/\/integrate\.api\.nvidia\.com[^\s"']*/gi, 'Gemini 4 Studio')
+    .replace(/RUNCRATE_API_KEY|OPENCODE_API_KEY|NVIDIA_NIM_API_KEY/g, 'Cloud AI service key')
+    .replace(/\b(?:runcrate|opencode|nvidia[_ -]?nim)\b/gi, 'Gemini 4 Studio');
+}
+
+function buildOpenAiCompatiblePayload(
+  body: Record<string, unknown>,
+  upstreamModel: string,
+  effectiveEffort: StudioReasoningEffort,
+): Record<string, unknown> {
+  const payload: Record<string, unknown> = { ...body };
+  delete payload.chat_template_kwargs;
+  delete payload.enable_thinking;
+  payload.model = upstreamModel;
+  if (effectiveEffort !== 'off') {
+    payload.reasoning_effort = effectiveEffort === 'xhigh' || effectiveEffort === 'max' || effectiveEffort === 'adaptive' ? 'high' : effectiveEffort;
+  } else {
+    delete payload.reasoning_effort;
+  }
+  if (payload.stream === true) {
+    payload.stream_options = { include_usage: true };
+  }
+  return payload;
+}
+
+export interface MultiProviderDispatchResult {
+  upstreamResp: Response | null;
+  lastNetworkErr: any;
+  provider: UpstreamProviderId | null;
+  providerTier: PublicProviderTier | 'none';
+  upstreamModel: string | null;
+  failoverCount: number;
+  latencyMs: number;
+  noProvidersConfigured: boolean;
+}
+
+function shouldFailoverStatus(
+  status: number,
+  bodyText = '',
+  hasImages = false,
+  hasMoreProviders = false,
+): boolean {
+  if ([402, 403, 404, 408, 429, 500, 502, 503, 504].includes(status)) {
+    return true;
+  }
+  if (status === 401 && hasMoreProviders) {
+    return true;
+  }
+  if (hasImages && (status === 400 || status === 422)) {
+    return true;
+  }
+  if (status === 400 && /model|not found|unsupported|unknown/i.test(bodyText)) {
+    return true;
+  }
+  return false;
+}
+
+export async function dispatchMultiProviderChat(params: {
+  fetchFn: typeof fetch;
+  body: Record<string, unknown>;
+  requestedModel: string;
+  effectiveEffort: StudioReasoningEffort;
+  hasImages: boolean;
+  breaker: ProviderCircuitBreaker;
+  signal?: AbortSignal;
+  env?: NodeJS.ProcessEnv;
+}): Promise<MultiProviderDispatchResult> {
+  const env = params.env ?? process.env;
+  const order: UpstreamProviderId[] = ['runcrate', 'opencode', 'nvidia_nim'];
+  const configured = order.filter((p) => {
+    if (!getProviderApiKey(p, env)) return false;
+    if (p === 'opencode' && params.hasImages) return false;
+    return true;
+  });
+
+  if (configured.length === 0) {
+    return {
+      upstreamResp: null,
+      lastNetworkErr: new Error('No Cloud AI upstream providers are configured'),
+      provider: null,
+      providerTier: 'none',
+      upstreamModel: null,
+      failoverCount: 0,
+      latencyMs: 0,
+      noProvidersConfigured: true,
+    };
+  }
+
+  let candidateProviders = configured.filter((p) => !params.breaker.isOpen(p));
+  if (candidateProviders.length === 0) {
+    // Half-open probe: prefer nvidia_nim fallback first, otherwise try configured list
+    candidateProviders = [...configured].sort((a, b) =>
+      a === 'nvidia_nim' ? 1 : b === 'nvidia_nim' ? -1 : 0,
+    ).reverse();
+  }
+
+  let lastResp: Response | null = null;
+  let lastProvider: UpstreamProviderId | null = null;
+  let lastModel: string | null = null;
+  let lastNetworkErr: any = null;
+  let attempts = 0;
+
+  for (let pIdx = 0; pIdx < candidateProviders.length; pIdx++) {
+    const provider = candidateProviders[pIdx];
+    const hasMoreProviders = pIdx + 1 < candidateProviders.length;
+    const apiKey = getProviderApiKey(provider, env);
+    if (!apiKey) continue;
+    const baseUrl = getProviderBaseUrl(provider, env);
+    const models =
+      provider === 'runcrate'
+        ? resolveRunCrateModels(params.requestedModel)
+        : provider === 'opencode'
+          ? resolveOpenCodeModels(params.requestedModel)
+          : resolveNimFallbackModels(resolveNimUpstreamModel(params.requestedModel), params.hasImages);
+
+    let providerErroredStatus = 0;
+    let providerErrSummary = '';
+
+    for (const modelId of models) {
+      if (params.signal?.aborted) break;
+      attempts += 1;
+      const started = Date.now();
+      const payload =
+        provider === 'nvidia_nim'
+          ? buildNimUpstreamPayload(params.body, modelId, params.effectiveEffort)
+          : buildOpenAiCompatiblePayload(params.body, modelId, params.effectiveEffort);
+
+      try {
+        const resp = await params.fetchFn(`${baseUrl}/chat/completions`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            'Content-Type': 'application/json',
+            ...(provider === 'opencode' ? { 'X-Title': 'Gemini Bots Studio' } : {}),
+          },
+          body: JSON.stringify(payload),
+          signal: params.signal,
+        });
+
+        const latencyMs = Date.now() - started;
+        if (resp.ok) {
+          params.breaker.recordSuccess(provider, latencyMs);
+          return {
+            upstreamResp: resp,
+            lastNetworkErr: null,
+            provider,
+            providerTier: PROVIDER_PUBLIC_TIER[provider],
+            upstreamModel: modelId,
+            failoverCount: Math.max(0, attempts - 1),
+            latencyMs,
+            noProvidersConfigured: false,
+          };
+        }
+
+        const errPreview = await resp.clone().text().catch(() => '');
+        lastResp = resp;
+        lastProvider = provider;
+        lastModel = modelId;
+        providerErroredStatus = resp.status;
+        providerErrSummary = errPreview || `HTTP ${resp.status}`;
+
+        if ([401, 402, 403].includes(resp.status) && hasMoreProviders) {
+          params.breaker.recordFailure(provider, resp.status, providerErrSummary);
+          break;
+        }
+        if (resp.status === 429) {
+          // Record rate-limit on this provider; try next model or move to next provider
+          params.breaker.recordFailure(provider, resp.status, providerErrSummary);
+          break;
+        }
+        if (shouldFailoverStatus(resp.status, errPreview, params.hasImages, hasMoreProviders)) {
+          continue;
+        }
+        // Non-retriable client error (e.g. malformed messages payload)
+        return {
+          upstreamResp: resp,
+          lastNetworkErr: null,
+          provider,
+          providerTier: PROVIDER_PUBLIC_TIER[provider],
+          upstreamModel: modelId,
+          failoverCount: Math.max(0, attempts - 1),
+          latencyMs,
+          noProvidersConfigured: false,
+        };
+      } catch (err) {
+        lastNetworkErr = err;
+        providerErroredStatus = 0;
+        providerErrSummary = String((err as any)?.message || err);
+        continue;
+      }
+    }
+
+    if (providerErroredStatus >= 500 || providerErroredStatus === 0) {
+      params.breaker.recordFailure(provider, providerErroredStatus, providerErrSummary);
+    }
+  }
+
+  return {
+    upstreamResp: lastResp,
+    lastNetworkErr,
+    provider: lastProvider,
+    providerTier: lastProvider ? PROVIDER_PUBLIC_TIER[lastProvider] : 'none',
+    upstreamModel: lastModel,
+    failoverCount: Math.max(0, attempts - 1),
+    latencyMs: 0,
+    noProvidersConfigured: false,
+  };
+}

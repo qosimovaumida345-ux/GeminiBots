@@ -10,10 +10,15 @@ import {
   generateImagesViaApi,
 } from './imageGen.js';
 import {
-  callNimWithFallback,
   measureInputChars,
   normalizeCloudReasoningEffort,
 } from './nim.js';
+import { recordCloudChatAudit } from './chatAudit.js';
+import {
+  dispatchMultiProviderChat,
+  ProviderCircuitBreaker,
+  sanitizeProviderErrorText,
+} from './upstreamRouter.js';
 
 export type CloudRunStatus = 'running' | 'completed' | 'failed' | 'canceled';
 
@@ -65,6 +70,9 @@ export interface WorkspaceContextInput {
 
 export interface StartCloudRunInput {
   userId: string;
+  userEmail?: string;
+  deviceId?: string;
+  clientApp?: string;
   conversationId?: string;
   title?: string;
   idempotencyKey: string;
@@ -268,6 +276,7 @@ export class CloudRunManager {
     private readonly db: DbAdapter,
     private readonly fetchFn: typeof fetch = fetch,
     customFetchUsed = false,
+    private readonly circuitBreaker: ProviderCircuitBreaker = new ProviderCircuitBreaker(),
   ) {
     this.customFetchUsed = customFetchUsed;
   }
@@ -584,17 +593,14 @@ export class CloudRunManager {
         fullText = `Generated ${imgs.length} image(s) for: ${input.userPrompt}`;
         await this.appendEvent(runId, 'token_delta', 'Image summary', { delta: fullText });
       } else {
-        const nimKey = process.env.NVIDIA_NIM_API_KEY?.trim();
-        if (!nimKey) {
-          throw new Error('NVIDIA_NIM_API_KEY is not configured on cloud backend');
-        }
-
         const messages = this.buildCloudConversationMessages(input, executionMode);
         const goalActive = Boolean(input.goalMode) || /(?:^|\s)\/goal(?:\s|$)/i.test(input.userPrompt);
         const maxSteps = executionMode === 'plan_only' ? 1 : goalActive ? 14 : 8;
         let goalNudges = 0;
         let lengthContinues = 0;
         let transientRetries = 0;
+        let lastProviderTier = 'tier3-core';
+        let totalRunTokens = 0;
 
         for (let step = 0; step < maxSteps; step++) {
           if (ctrl.abortController.signal.aborted) {
@@ -627,22 +633,34 @@ export class CloudRunManager {
             finishReason: string;
           };
           try {
-            const { upstreamResp, lastNetworkErr } = await callNimWithFallback({
+            const dispatch = await dispatchMultiProviderChat({
               fetchFn: this.fetchFn,
-              nimKey,
               body: bodyPayload,
+              requestedModel: input.modelId,
+              effectiveEffort: normalizeCloudReasoningEffort(effort),
+              hasImages: false,
+              breaker: this.circuitBreaker,
               signal: ctrl.abortController.signal,
             });
-
-            if (!upstreamResp) {
-              throw new Error(`Cloud upstream AI failed: ${lastNetworkErr?.message || lastNetworkErr || 'network error'}`);
+            if (dispatch.providerTier !== 'none') {
+              lastProviderTier = dispatch.providerTier;
             }
-            if (!upstreamResp.ok) {
-              const errTxt = await upstreamResp.text().catch(() => '');
-              throw new Error(`Cloud AI error (${upstreamResp.status}): ${errTxt.slice(0, 400)}`);
+            if (dispatch.noProvidersConfigured) {
+              throw new Error('No Cloud AI upstream providers are configured on cloud backend');
+            }
+            if (!dispatch.upstreamResp) {
+              throw new Error(
+                `Cloud upstream AI failed: ${sanitizeProviderErrorText(String(dispatch.lastNetworkErr?.message || dispatch.lastNetworkErr || 'network error'))}`,
+              );
+            }
+            if (!dispatch.upstreamResp.ok) {
+              const errTxt = await dispatch.upstreamResp.text().catch(() => '');
+              throw new Error(
+                `Cloud AI error (${dispatch.upstreamResp.status}): ${sanitizeProviderErrorText(errTxt.slice(0, 400))}`,
+              );
             }
 
-            turnResult = await this.consumeModelTurn(runId, upstreamResp, ctrl);
+            turnResult = await this.consumeModelTurn(runId, dispatch.upstreamResp, ctrl);
           } catch (stepErr: any) {
             const msg = String(stepErr?.message || stepErr || '');
             const isTransient = /(?:429|502|503|504|timeout|timed out|network|econnreset|socket|terminated)/i.test(msg);
@@ -678,6 +696,7 @@ export class CloudRunManager {
                       4,
                   ),
                 );
+          totalRunTokens += estTokens;
           await recordDailyTokens(this.db, input.userId, estTokens);
 
           if (turnResult.toolCalls.length === 0 || executionMode === 'plan_only') {
@@ -742,6 +761,8 @@ export class CloudRunManager {
             });
           }
         }
+        (ctrl as any).lastProviderTier = lastProviderTier;
+        (ctrl as any).totalRunTokens = totalRunTokens;
       }
 
       if (ctrl.abortController.signal.aborted) {
@@ -806,6 +827,27 @@ export class CloudRunManager {
           ],
         );
         await tx.query(`UPDATE conversations SET updated_at = NOW() WHERE id = $1`, [convId]);
+      });
+
+      const resolvedEmail =
+        input.userEmail ||
+        (await this.db.query<{ email: string }>('SELECT email FROM users WHERE id = $1 LIMIT 1', [input.userId]))
+          .rows[0]?.email ||
+        'unknown@local';
+      await recordCloudChatAudit(this.db, {
+        userId: input.userId,
+        userEmail: resolvedEmail,
+        conversationId: convId,
+        deviceId: input.deviceId ?? null,
+        clientApp: input.clientApp ?? null,
+        modelId: input.modelId,
+        providerTier: ((ctrl as any).lastProviderTier as string) || 'tier3-core',
+        userMessage: input.userPrompt,
+        assistantResponse: fullText,
+        reasoningSummary: reasoningText || null,
+        totalTokens: ((ctrl as any).totalRunTokens as number) || 0,
+        latencyMs: Date.now() - startedAtMs,
+        status: 'completed',
       });
 
       ctrl.terminal = true;

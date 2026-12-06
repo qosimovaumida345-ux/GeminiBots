@@ -266,6 +266,9 @@ export interface RunUsageMetrics {
   thinking_tokens?: number;
   cached_tokens?: number;
   estimated_cost_usd?: number | null;
+  provider_tier?: string | null;
+  failover_count?: number | null;
+  upstream_latency_ms?: number | null;
 }
 
 export interface RunEventPayload {
@@ -281,6 +284,10 @@ export interface RunEventPayload {
   llm_ms?: number | null;
   tool_ms?: number | null;
   total_ms?: number | null;
+  provider_tier?: string | null;
+  failover_count?: number | null;
+  cached_tokens?: number | null;
+  upstream_latency_ms?: number | null;
   usage?: RunUsageMetrics | null;
   external_edits?: ExternalEditItem[];
   inline_diff?: string | null;
@@ -573,6 +580,99 @@ export interface CloudAdminCodeItem {
   redeemed_by_email?: string | null;
   redeemed_at?: string | null;
   created_at: string;
+}
+
+export interface CloudAdminUserItem {
+  id: string;
+  email: string;
+  display_name: string;
+  is_admin: boolean;
+  plan_code: string;
+  plan_expires_at: string | null;
+  tokens_used_today: number;
+  requests_today: number;
+  total_chats: number;
+  last_chat_at: string | null;
+  last_model_id: string | null;
+  last_provider_tier: string | null;
+  active_devices: number;
+  total_devices: number;
+  last_client_app: string | null;
+  last_seen_at: string | null;
+  created_at: string;
+}
+
+export interface CloudAdminDeviceItem {
+  device_id: string;
+  client_app: string;
+  client_version: string;
+  revoked_at: string | null;
+  last_seen_at: string;
+  created_at: string;
+}
+
+export interface CloudAdminChatItem {
+  id: string;
+  user_id: string;
+  user_email: string;
+  conversation_id: string | null;
+  device_id: string | null;
+  client_app: string | null;
+  model_id: string;
+  provider_tier: string;
+  user_message: string;
+  assistant_response: string;
+  reasoning_summary: string | null;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  latency_ms: number;
+  status: string;
+  created_at: string;
+}
+
+export interface CloudAdminUserChatsResponse {
+  ok: boolean;
+  user: {
+    id: string;
+    email: string;
+    display_name: string;
+    plan_code: string;
+    is_admin: boolean;
+    created_at: string;
+  };
+  devices: CloudAdminDeviceItem[];
+  total_chats: number;
+  chats: CloudAdminChatItem[];
+}
+
+export interface CloudAdminProviderHealthItem {
+  provider: 'runcrate' | 'opencode' | 'nvidia_nim' | string;
+  tier: string;
+  configured: boolean;
+  state: 'open' | 'closed' | string;
+  opened_until: string | null;
+  last_status: number | null;
+  last_error: string | null;
+  fail_count: number;
+  success_count: number;
+  last_latency_ms: number | null;
+}
+
+export interface CloudAdminProviderHealthResponse {
+  ok: boolean;
+  providers: CloudAdminProviderHealthItem[];
+  client_proof_required: boolean;
+}
+
+export interface WorkspaceBootstrapAgentsResponse {
+  ok?: boolean;
+  dry_run: boolean;
+  already_exists: boolean;
+  written: boolean;
+  path: string;
+  markdown: string;
+  [key: string]: unknown;
 }
 
 const MODEL_DISPLAY_FALLBACKS: Record<string, string> = {
@@ -1290,6 +1390,79 @@ export class RuntimeApiClient {
 
   async adminListCodes(): Promise<{ codes: CloudAdminCodeItem[] }> {
     return this.req('/api/cloud/admin/codes');
+  }
+
+  async adminListUsers(opts?: {
+    q?: string;
+    sort?: string;
+    limit?: number;
+  }): Promise<{ ok: boolean; users: CloudAdminUserItem[] }> {
+    const params = new URLSearchParams();
+    if (opts?.q && opts.q.trim()) params.set('q', opts.q.trim());
+    if (opts?.sort && opts.sort.trim()) params.set('sort', opts.sort.trim());
+    if (typeof opts?.limit === 'number' && Number.isFinite(opts.limit)) {
+      params.set('limit', String(Math.round(opts.limit)));
+    }
+    const qs = params.toString();
+    return this.req(`/api/cloud/admin/users${qs ? `?${qs}` : ''}`);
+  }
+
+  async adminGetUserChats(
+    userId: string,
+    opts?: { q?: string; limit?: number; offset?: number },
+  ): Promise<CloudAdminUserChatsResponse> {
+    const params = new URLSearchParams();
+    if (opts?.q && opts.q.trim()) params.set('q', opts.q.trim());
+    if (typeof opts?.limit === 'number' && Number.isFinite(opts.limit)) {
+      params.set('limit', String(Math.round(opts.limit)));
+    }
+    if (typeof opts?.offset === 'number' && Number.isFinite(opts.offset)) {
+      params.set('offset', String(Math.round(opts.offset)));
+    }
+    const qs = params.toString();
+    return this.req(
+      `/api/cloud/admin/users/${encodeURIComponent(userId)}/chats${qs ? `?${qs}` : ''}`,
+    );
+  }
+
+  async adminListAllChats(opts?: {
+    q?: string;
+    limit?: number;
+  }): Promise<{ ok: boolean; chats: CloudAdminChatItem[] }> {
+    const params = new URLSearchParams();
+    if (opts?.q && opts.q.trim()) params.set('q', opts.q.trim());
+    if (typeof opts?.limit === 'number' && Number.isFinite(opts.limit)) {
+      params.set('limit', String(Math.round(opts.limit)));
+    }
+    const qs = params.toString();
+    return this.req(`/api/cloud/admin/chats${qs ? `?${qs}` : ''}`);
+  }
+
+  async adminRevokeDevice(
+    deviceId: string,
+  ): Promise<{ ok: boolean; device_id: string; revoked: boolean }> {
+    return this.req(`/api/cloud/admin/devices/${encodeURIComponent(deviceId)}/revoke`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  }
+
+  async adminGetProviderHealth(): Promise<CloudAdminProviderHealthResponse> {
+    return this.req('/api/cloud/admin/providers/health');
+  }
+
+  async bootstrapAgentsMd(
+    workspaceRoot: string,
+    opts?: { dry_run?: boolean; overwrite?: boolean },
+  ): Promise<WorkspaceBootstrapAgentsResponse> {
+    return this.req('/api/workspace/bootstrap-agents-md', {
+      method: 'POST',
+      body: JSON.stringify({
+        workspace_root: workspaceRoot,
+        dry_run: opts?.dry_run ?? false,
+        overwrite: opts?.overwrite ?? false,
+      }),
+    });
   }
 
   async startRun(payload: RunStartPayload): Promise<RunStartResponse> {

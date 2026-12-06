@@ -31,6 +31,7 @@ import type {
   AgentCodeCursor,
   FolderTreeNode,
   InlineAiPatchResult,
+  PermissionProfile,
   PreviewStatus,
   RunFileDiffItem,
   RuntimeApiClient,
@@ -65,6 +66,7 @@ interface Props {
   agentCursors?: AgentCodeCursor[];
   selectedModelId?: string;
   selectedProviderId?: string;
+  permissionProfile?: PermissionProfile;
   conversationId?: string | null;
   activeRunId?: string | null;
   latestRunId?: string | null;
@@ -90,6 +92,72 @@ interface FloatingDiffHunk {
   startLine: number;
   endLine: number;
   lines: string[];
+}
+
+export const ACCEPTED_DIFF_STORAGE_KEY = 'geminibots.accepted_diff_keys.v1';
+
+function hashDiffFingerprint(raw: string): string {
+  const s = String(raw || '');
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return `${s.length}:${(h >>> 0).toString(16)}`;
+}
+
+export function buildPersistentDiffKey(
+  workspaceRoot: string | null | undefined,
+  runId: string | null | undefined,
+  filePath: string | null | undefined,
+  rawDiff: string,
+): string {
+  const normWs = String(workspaceRoot || '').trim().replace(/\\/g, '/').toLowerCase();
+  const normFile = String(filePath || '').trim().replace(/\\/g, '/');
+  return `${normWs}::${runId || 'changed'}::${normFile}::${hashDiffFingerprint(rawDiff)}`;
+}
+
+function loadAcceptedDiffKeys(): Record<string, boolean> {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return {};
+    const raw = window.localStorage.getItem(ACCEPTED_DIFF_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return {};
+    const map: Record<string, boolean> = {};
+    for (const k of parsed.slice(-500)) {
+      if (typeof k === 'string' && k) map[k] = true;
+    }
+    return map;
+  } catch {
+    return {};
+  }
+}
+
+function persistAcceptedDiffKeys(map: Record<string, boolean>): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    const keys = Object.keys(map).filter((k) => map[k]).slice(-500);
+    window.localStorage.setItem(ACCEPTED_DIFF_STORAGE_KEY, JSON.stringify(keys));
+  } catch {}
+}
+
+export function extractFocusedTerminalError(cmd: string, result: TerminalExecResult): string {
+  const rawStderr = String(result.stderr ?? result.stderr_preview ?? '').trim();
+  const rawStdout = String(result.stdout ?? result.stdout_preview ?? '').trim();
+  const combined = String(result.full_log || [rawStderr, rawStdout].filter(Boolean).join('\n')).trim();
+  const lines = combined
+    .split(/\r?\n/)
+    .map((l) => l.trimEnd())
+    .filter((l) => l.trim().length > 0);
+  const errorLines = lines.filter((l) => /(?:error|fail|not ok|exception|traceback|panic|assert|enoent)/i.test(l));
+  const selected =
+    errorLines.length > 0
+      ? lines.slice(Math.max(0, lines.indexOf(errorLines[0]) - 2), lines.indexOf(errorLines[0]) + 16)
+      : lines.slice(-18);
+  const excerpt = selected.slice(-18).join('\n').slice(0, 850) || 'Command failed with non-zero exit code.';
+  const code = result.exit_code ?? (result.timed_out ? 'timeout' : 'error');
+  return `Terminal error from \`${cmd}\` (exit ${code}) — diagnose and fix:\n\`\`\`\n${excerpt}\n\`\`\`\n`;
 }
 
 function parseFloatingDiffHunks(unifiedDiff?: string | null): FloatingDiffHunk[] {
@@ -205,6 +273,7 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
   agentCursors = [],
   selectedModelId,
   selectedProviderId,
+  permissionProfile = 'ask_every_time',
   conversationId = null,
   activeRunId = null,
   latestRunId = null,
@@ -256,7 +325,9 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
   const [inlinePatch, setInlinePatch] = useState<InlineAiPatchResult | null>(null);
   const [activeHunkIndex, setActiveHunkIndex] = useState(0);
   const [runDiffItems, setRunDiffItems] = useState<RunFileDiffItem[]>([]);
-  const [dismissedDiffKeys, setDismissedDiffKeys] = useState<Record<string, boolean>>({});
+  const [dismissedDiffKeys, setDismissedDiffKeys] = useState<Record<string, boolean>>(() =>
+    loadAcceptedDiffKeys(),
+  );
   const [autoDiffBusy, setAutoDiffBusy] = useState(false);
   const inlineInputRef = useRef<HTMLInputElement | null>(null);
   const editorTextareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -363,15 +434,46 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
     );
   }, [runDiffItems, activeFilePath]);
 
-  const autoDiffKey = useMemo(
-    () => `${activeRunDiffItem?.run_id || diffLookupRunId || 'changed'}:${activeFilePath || ''}`,
-    [activeRunDiffItem, diffLookupRunId, activeFilePath],
+  const rawAutoDiff = useMemo(
+    () => activeRunDiffItem?.unified_diff || activeChanged?.unifiedDiff || '',
+    [activeRunDiffItem, activeChanged],
   );
 
+  const autoDiffKey = useMemo(
+    () =>
+      buildPersistentDiffKey(
+        workspaceRoot,
+        activeRunDiffItem?.run_id || diffLookupRunId,
+        activeFilePath,
+        rawAutoDiff,
+      ),
+    [workspaceRoot, activeRunDiffItem, diffLookupRunId, activeFilePath, rawAutoDiff],
+  );
+
+  const allUnacceptedDiffKeys = useMemo(() => {
+    const keys: string[] = [];
+    for (const item of runDiffItems) {
+      if (item.reverted || !item.unified_diff) continue;
+      const k = buildPersistentDiffKey(
+        workspaceRoot,
+        item.run_id || diffLookupRunId,
+        item.path,
+        item.unified_diff,
+      );
+      if (!dismissedDiffKeys[k] && !keys.includes(k)) keys.push(k);
+    }
+    for (const p of changedPaths) {
+      const d = changedFiles[p]?.unifiedDiff;
+      if (!d) continue;
+      const k = buildPersistentDiffKey(workspaceRoot, diffLookupRunId, p, d);
+      if (!dismissedDiffKeys[k] && !keys.includes(k)) keys.push(k);
+    }
+    return keys;
+  }, [runDiffItems, changedPaths, changedFiles, workspaceRoot, diffLookupRunId, dismissedDiffKeys]);
+
   const autoDiffHunks = useMemo(() => {
-    const rawDiff = activeRunDiffItem?.unified_diff || activeChanged?.unifiedDiff || '';
-    return parseFloatingDiffHunks(rawDiff);
-  }, [activeRunDiffItem, activeChanged]);
+    return parseFloatingDiffHunks(rawAutoDiff);
+  }, [rawAutoDiff]);
 
   const patchDiffHunks = useMemo(() => {
     if (!inlinePatch?.diff) return [];
@@ -379,7 +481,8 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
   }, [inlinePatch]);
 
   const autoRunDiffVisible = Boolean(
-    !inlineBarOpen &&
+    permissionProfile !== 'full_access' &&
+      !inlineBarOpen &&
       activeFilePath &&
       viewMode === 'code' &&
       !editing &&
@@ -531,6 +634,17 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
     [lines],
   );
 
+  const markDiffKeysAccepted = (keys: string[]) => {
+    const clean = keys.filter(Boolean);
+    if (clean.length === 0) return;
+    setDismissedDiffKeys((prev) => {
+      const next = { ...prev };
+      for (const k of clean) next[k] = true;
+      persistAcceptedDiffKeys(next);
+      return next;
+    });
+  };
+
   const performWriteToDisk = async (targetContent: string, msg: string) => {
     if (!workspaceRoot || !activeFilePath) return;
     setSaving(true);
@@ -552,7 +666,7 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
       setInlinePatch(null);
       setPendingRiskConfirm(null);
       if (activeFilePath) {
-        setDismissedDiffKeys((prev) => ({ ...prev, [autoDiffKey]: true }));
+        markDiffKeysAccepted([autoDiffKey]);
       }
       setStatusMsg(msg);
       await onRefreshTree();
@@ -705,26 +819,31 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
     setPendingRiskConfirm(null);
     setInlineBarOpen(false);
     if (activeFilePath) {
-      setDismissedDiffKeys((prev) => ({ ...prev, [autoDiffKey]: true }));
+      markDiffKeysAccepted([autoDiffKey]);
     }
   };
 
   const handleDismissAutoDiff = () => {
-    setDismissedDiffKeys((prev) => ({ ...prev, [autoDiffKey]: true }));
+    markDiffKeysAccepted([autoDiffKey]);
     setStatusMsg(`Accepted changes in ${activeFilePath}.`);
+  };
+
+  const handleAcceptAllAutoDiffs = () => {
+    markDiffKeysAccepted([autoDiffKey, ...allUnacceptedDiffKeys]);
+    setStatusMsg('Accepted all workspace diffs.');
   };
 
   const handleRevertAutoDiff = async () => {
     if (!activeFilePath) return;
     if (!activeRunDiffItem?.run_id || typeof client.undoRunChanges !== 'function') {
-      setDismissedDiffKeys((prev) => ({ ...prev, [autoDiffKey]: true }));
+      markDiffKeysAccepted([autoDiffKey]);
       return;
     }
     setAutoDiffBusy(true);
     setErrMsg('');
     try {
       const res = await client.undoRunChanges(activeRunDiffItem.run_id, activeFilePath);
-      setDismissedDiffKeys((prev) => ({ ...prev, [autoDiffKey]: true }));
+      markDiffKeysAccepted([autoDiffKey]);
       setLocalRefreshNonce((n) => n + 1);
       await onRefreshTree();
       onUndoComplete?.(res);
@@ -1962,6 +2081,18 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
                         >
                           <X size={12} /> Reject
                         </button>
+                        {allUnacceptedDiffKeys.length > 1 && (
+                          <button
+                            type="button"
+                            className="pill-btn"
+                            style={{ minHeight: 26, fontSize: 11.5 }}
+                            data-testid="inline-ai-accept-all-btn"
+                            disabled={autoDiffBusy}
+                            onClick={handleAcceptAllAutoDiffs}
+                          >
+                            <Check size={12} /> Accept All ({allUnacceptedDiffKeys.length})
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="pill-btn primary"
@@ -2204,10 +2335,6 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
               terminalResult.full_log ||
               [termStdout, termStderr].filter(Boolean).join('\n') ||
               '(no output)';
-            const fixOutput =
-              terminalResult.full_log ||
-              [termStderr, termStdout].filter(Boolean).join('\n') ||
-              'Command failed';
             return (
             <div className="terminal-output-card" data-testid="code-terminal-output">
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
@@ -2221,12 +2348,12 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
                     style={{ minHeight: 24, padding: '0 10px', fontSize: 11.5 }}
                     data-testid="terminal-fix-error-btn"
                     onClick={() => {
-                      const prompt = `Fix this failing command \`${terminalCmdInput}\` (exit code ${terminalResult.exit_code ?? 'error'}):\n\`\`\`\n${fixOutput.slice(0, 2400)}\n\`\`\`\n`;
+                      const prompt = extractFocusedTerminalError(terminalCmdInput, terminalResult);
                       if (onDispatchSnippetToChat) onDispatchSnippetToChat(prompt);
                       else onSendSnippetToChat(prompt);
                     }}
                   >
-                    <Wrench size={12} /> Fix Error with Bot
+                    <Wrench size={12} /> Ask Bot
                   </button>
                 )}
               </div>

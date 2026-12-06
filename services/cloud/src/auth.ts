@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type { DbAdapter } from './db.js';
+import { issueDeviceProof } from './clientProof.js';
 
 function getJwtSecret(): string {
   return process.env.JWT_SECRET || 'dev-local-jwt-secret-change-in-render';
@@ -9,15 +10,22 @@ function b64url(buf: Buffer | string): string {
   return Buffer.from(buf).toString('base64url');
 }
 
-export function signAccessToken(userId: string, email: string, ttlSeconds = 900): string {
+export function signAccessToken(
+  userId: string,
+  email: string,
+  ttlSeconds = 900,
+  deviceId?: string,
+): string {
   const header = b64url(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
-  const payload = b64url(
-    JSON.stringify({
-      sub: userId,
-      email,
-      exp: Math.floor(Date.now() / 1000) + ttlSeconds,
-    }),
-  );
+  const payloadObj: Record<string, unknown> = {
+    sub: userId,
+    email,
+    exp: Math.floor(Date.now() / 1000) + ttlSeconds,
+  };
+  if (deviceId) {
+    payloadObj.did = deviceId;
+  }
+  const payload = b64url(JSON.stringify(payloadObj));
   const sig = crypto
     .createHmac('sha256', getJwtSecret())
     .update(`${header}.${payload}`)
@@ -25,7 +33,7 @@ export function signAccessToken(userId: string, email: string, ttlSeconds = 900)
   return `${header}.${payload}.${sig}`;
 }
 
-export function verifyAccessToken(token: string): { sub: string; email: string } | null {
+export function verifyAccessToken(token: string): { sub: string; email: string; did?: string } | null {
   if (!token || typeof token !== 'string') return null;
   const parts = token.split('.');
   if (parts.length !== 3) return null;
@@ -53,7 +61,11 @@ export function verifyAccessToken(token: string): { sub: string; email: string }
     if (decoded.exp < Math.floor(Date.now() / 1000)) {
       return null;
     }
-    return { sub: decoded.sub, email: decoded.email };
+    return {
+      sub: decoded.sub,
+      email: decoded.email,
+      ...(typeof decoded.did === 'string' && decoded.did ? { did: decoded.did } : {}),
+    };
   } catch {
     return null;
   }
@@ -176,7 +188,14 @@ export async function exchangePkceCode(
   code: string,
   codeVerifier: string,
   deviceName: string,
-): Promise<{ access_token: string; refresh_token: string; expires_in: number }> {
+  clientMeta?: { clientApp?: string; clientVersion?: string; fingerprintHash?: string },
+): Promise<{
+  access_token: string;
+  refresh_token: string;
+  expires_in: number;
+  device_id: string;
+  client_binding_secret: string;
+}> {
   const res = await db.query<{
     user_id: string;
     code_challenge: string;
@@ -196,23 +215,40 @@ export async function exchangePkceCode(
   const uRes = await db.query<{ email: string }>('SELECT email FROM users WHERE id = $1', [row.user_id]);
   const email = uRes.rows[0]?.email || 'user@local';
 
+  const deviceId = `dev_${crypto.randomUUID()}`;
   const refresh = `rt_${crypto.randomBytes(24).toString('hex')}`;
   await db.query(
     'INSERT INTO devices(id, user_id, device_name, refresh_token_hash) VALUES ($1,$2,$3,$4)',
-    [`dev_${crypto.randomUUID()}`, row.user_id, deviceName, sha256Hex(refresh)],
+    [deviceId, row.user_id, deviceName, sha256Hex(refresh)],
   );
+  const proof = await issueDeviceProof(db, {
+    userId: row.user_id,
+    deviceId,
+    clientApp: clientMeta?.clientApp,
+    clientVersion: clientMeta?.clientVersion,
+    fingerprintHash: clientMeta?.fingerprintHash,
+  });
 
   return {
-    access_token: signAccessToken(row.user_id, email, 900),
+    access_token: signAccessToken(row.user_id, email, 900, deviceId),
     refresh_token: refresh,
     expires_in: 900,
+    device_id: proof.device_id,
+    client_binding_secret: proof.client_binding_secret,
   };
 }
 
 export async function rotateRefreshToken(
   db: DbAdapter,
   refreshToken: string,
-): Promise<{ access_token: string; refresh_token: string; expires_in: number }> {
+  clientMeta?: { clientApp?: string; clientVersion?: string; fingerprintHash?: string },
+): Promise<{
+  access_token: string;
+  refresh_token: string;
+  expires_in: number;
+  device_id: string;
+  client_binding_secret: string;
+}> {
   const hash = sha256Hex(refreshToken);
   const res = await db.query<{ id: string; user_id: string; revoked_at: string | null }>(
     'SELECT id, user_id, revoked_at FROM devices WHERE refresh_token_hash = $1',
@@ -225,9 +261,18 @@ export async function rotateRefreshToken(
   const uRes = await db.query<{ email: string }>('SELECT email FROM users WHERE id = $1', [dev.user_id]);
   const nextRefresh = `rt_${crypto.randomBytes(24).toString('hex')}`;
   await db.query('UPDATE devices SET refresh_token_hash = $2 WHERE id = $1', [dev.id, sha256Hex(nextRefresh)]);
+  const proof = await issueDeviceProof(db, {
+    userId: dev.user_id,
+    deviceId: dev.id,
+    clientApp: clientMeta?.clientApp,
+    clientVersion: clientMeta?.clientVersion,
+    fingerprintHash: clientMeta?.fingerprintHash,
+  });
   return {
-    access_token: signAccessToken(dev.user_id, uRes.rows[0].email, 900),
+    access_token: signAccessToken(dev.user_id, uRes.rows[0].email, 900, dev.id),
     refresh_token: nextRefresh,
     expires_in: 900,
+    device_id: proof.device_id,
+    client_binding_secret: proof.client_binding_secret,
   };
 }

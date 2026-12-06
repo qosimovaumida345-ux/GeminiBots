@@ -54,7 +54,6 @@ import {
   Users,
   Volume2,
   VolumeX,
-  Wrench,
   X,
 } from 'lucide-react';
 import {
@@ -128,7 +127,8 @@ import { FolderTreeViewer } from './components/FolderTreeViewer';
 import { ImageGenerationCard } from './components/ImageGenerationCard';
 import { ActivityVisualizer } from './components/ActivityVisualizer';
 import { ThinkingDrawer, type ThinkingStepTelemetry } from './components/ThinkingDrawer';
-import { LivePlanAndSubagents, type PlanStepItem, type SubagentLaneItem, type TeamMailboxFeedItem } from './components/LivePlanAndSubagents';
+import { SnowfallOverlay } from './components/SnowfallOverlay';
+import { LivePlanAndSubagents, type PlanStepItem, type SubagentActivityItem, type SubagentLaneItem, type TeamMailboxFeedItem } from './components/LivePlanAndSubagents';
 import { AnalyticsView } from './components/AnalyticsView';
 import { CheckpointsDrawer } from './components/CheckpointsDrawer';
 import { CompareArenaView } from './components/CompareArenaView';
@@ -688,9 +688,6 @@ export function App() {
   >({});
   const [verdictsByConv, setVerdictsByConv] = useState<Record<string, string | null>>({});
   const [councilModeByConv, setCouncilModeByConv] = useState<Record<string, boolean>>({});
-  const [failedTermByConv, setFailedTermByConv] = useState<
-    Record<string, { exitCode: number; command: string; output: string } | null>
-  >({});
   const [justFinishedHappy, setJustFinishedHappy] = useState(false);
 
   const [showOnboarding, setShowOnboarding] = useState(false);
@@ -836,6 +833,10 @@ export function App() {
         llmMs?: number | null;
         toolMs?: number | null;
         totalMs?: number | null;
+        providerTier?: string | null;
+        failoverCount?: number | null;
+        cachedTokens?: number | null;
+        upstreamLatencyMs?: number | null;
         usage?: RunUsageMetrics | null;
         steps: ThinkingStepTelemetry[];
       }
@@ -870,6 +871,8 @@ export function App() {
   const [activeScreenGuide, setActiveScreenGuide] = useState<ScreenGuideSession | null>(null);
   const [checkpointsOpen, setCheckpointsOpen] = useState(false);
   const [externalEdits, setExternalEdits] = useState<ExternalEditItem[]>([]);
+  const externalEditsReqSeqRef = useRef(0);
+  const externalEditsDismissedWsRef = useRef<Record<string, boolean>>({});
 
   const sseUnsubsByConvRef = useRef<Map<string, () => void>>(new Map());
   const sseRunIdByConvRef = useRef<Map<string, string>>(new Map());
@@ -893,6 +896,9 @@ export function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const messagesScrollRef = useRef<HTMLDivElement | null>(null);
+  const shouldAutoScrollRef = useRef<boolean>(true);
+  const programmaticScrollRef = useRef<boolean>(false);
+  const [showJumpToBottom, setShowJumpToBottom] = useState(false);
   const activeCaptureRef = useRef<ActiveVoiceCapture | null>(null);
   const voiceModelRef = useRef('heygen/heygen-voice-1-turbo');
   const voiceNameRef = useRef('nadine');
@@ -944,7 +950,6 @@ export function App() {
   const activeLoadedSkillsBytes = loadedSkillsInfo.bytes;
   const councilVerdict = verdictsByConv[activeConvId] ?? null;
   const effectiveCouncilMode = councilMode || Boolean(councilModeByConv[activeConvId]);
-  const failedTerminalOutput = failedTermByConv[activeConvId] ?? null;
   const activeRunStatus = runStatusByConv[activeConvId] ?? { state: 'idle' as const, text: '' };
   const runStatusState = activeRunStatus.state;
   const runStatusText = activeRunStatus.text;
@@ -1124,12 +1129,6 @@ export function App() {
   const setCouncilModeForConv = (convId: string, val: boolean) => {
     setCouncilModeByConv((prev) => ({ ...prev, [convId]: val }));
   };
-  const setFailedTermForConv = (
-    convId: string,
-    val: { exitCode: number; command: string; output: string } | null,
-  ) => {
-    setFailedTermByConv((prev) => ({ ...prev, [convId]: val }));
-  };
   const setImageJobsForConv = (
     convId: string,
     updater:
@@ -1248,13 +1247,30 @@ export function App() {
     }
   };
 
+  const normalizeWsWatchKey = (wsRoot: string | null | undefined) =>
+    String(wsRoot || '').trim().replace(/\\/g, '/').toLowerCase();
+
   const refreshExternalEdits = async (apiClient = clientRef.current, wsRoot = workspaceRootRef.current) => {
     if (!apiClient || !wsRoot || !wsRoot.trim()) {
       setExternalEdits([]);
       return;
     }
+    const wsKey = normalizeWsWatchKey(wsRoot);
+    if (externalEditsDismissedWsRef.current[wsKey]) {
+      setExternalEdits([]);
+      return;
+    }
+    const hasRunning =
+      Boolean(activeRunIdRef.current) || Object.values(activeRunIdByConvRef.current).some(Boolean);
+    if (hasRunning) {
+      return;
+    }
+    const reqSeq = ++externalEditsReqSeqRef.current;
     try {
       const res = await apiClient.getExternalEdits(wsRoot);
+      if (reqSeq !== externalEditsReqSeqRef.current || externalEditsDismissedWsRef.current[wsKey]) {
+        return;
+      }
       const list = Array.isArray(res?.external_edits)
         ? res.external_edits
         : Array.isArray(res?.edits)
@@ -1618,7 +1634,7 @@ export function App() {
     void refreshExternalEdits(client, workspaceRoot);
     const timer = window.setInterval(() => {
       void refreshExternalEdits(client, workspaceRoot);
-    }, 2500);
+    }, 4500);
     const onFocus = () => {
       void refreshExternalEdits(client, workspaceRoot);
     };
@@ -1959,13 +1975,68 @@ export function App() {
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', 'dark');
+    document.documentElement.setAttribute('data-winter-theme', 'true');
     document.documentElement.setAttribute('data-font', fontMode);
     document.documentElement.setAttribute('data-reduced-motion', String(reducedMotion));
     document.documentElement.style.setProperty('--prose-size', fontSize);
   }, [fontMode, fontSize, reducedMotion]);
 
+  const scrollMessagesToBottom = (smooth = true) => {
+    shouldAutoScrollRef.current = true;
+    setShowJumpToBottom(false);
+    const el = messagesScrollRef.current;
+    if (el) {
+      programmaticScrollRef.current = true;
+      el.scrollTo({
+        top: el.scrollHeight,
+        behavior: smooth && !reducedMotion ? 'smooth' : 'auto',
+      });
+      window.requestAnimationFrame(() => {
+        programmaticScrollRef.current = false;
+      });
+    } else {
+      messagesEndRef.current?.scrollIntoView({ behavior: smooth && !reducedMotion ? 'smooth' : 'auto' });
+    }
+  };
+
+  const handleMessagesScroll = () => {
+    if (programmaticScrollRef.current) return;
+    const el = messagesScrollRef.current;
+    if (!el) return;
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distFromBottom <= 52) {
+      shouldAutoScrollRef.current = true;
+      if (showJumpToBottom) setShowJumpToBottom(false);
+    } else {
+      shouldAutoScrollRef.current = false;
+      if (!showJumpToBottom) setShowJumpToBottom(true);
+    }
+  };
+
+  const handleMessagesWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    if (e.deltaY < 0) {
+      shouldAutoScrollRef.current = false;
+      if (!showJumpToBottom) setShowJumpToBottom(true);
+    }
+  };
+
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth' });
+    shouldAutoScrollRef.current = true;
+    setShowJumpToBottom(false);
+  }, [activeConvId]);
+
+  useEffect(() => {
+    if (!shouldAutoScrollRef.current) return;
+    const el = messagesScrollRef.current;
+    if (el) {
+      programmaticScrollRef.current = true;
+      el.scrollTop = el.scrollHeight;
+      window.requestAnimationFrame(() => {
+        programmaticScrollRef.current = false;
+      });
+    } else {
+      messagesEndRef.current?.scrollIntoView({ behavior: 'auto' });
+    }
   }, [messages, runEvents, pendingApproval, reducedMotion]);
 
   const activeModelMeta = useMemo(
@@ -2509,6 +2580,8 @@ export function App() {
           setQueuedRunsForConv(targetConvId, (prev) => prev.filter((q) => q.run_id !== runId));
         }
       } else if (ev.kind === 'external_edit') {
+        const wsKey = normalizeWsWatchKey(wsRootSnapshot || workspaceRootRef.current);
+        if (externalEditsDismissedWsRef.current[wsKey]) return;
         if (wsRootSnapshot) {
           void refreshExternalEdits(apiClient, wsRootSnapshot);
         } else if (Array.isArray(ev.payload?.external_edits)) {
@@ -2849,6 +2922,82 @@ export function App() {
             review_status: reviewStatusVal,
           },
         ]);
+      } else if (ev.kind === 'subagent_progress') {
+        const tid = String(ev.payload?.task_id || '');
+        const bName = String(ev.payload?.bot_name || ev.agent_id || 'Worker');
+        const phase = String(ev.payload?.phase || 'working');
+        const detail = String(ev.payload?.detail || ev.summary || '').trim();
+        const callId = ev.payload?.tool_call_id ? String(ev.payload.tool_call_id) : '';
+        const toolName = ev.payload?.tool ? String(ev.payload.tool) : undefined;
+        const category = ev.payload?.category ? String(ev.payload.category) : undefined;
+        const target = ev.payload?.target ? String(ev.payload.target) : undefined;
+        const exitCode = typeof ev.payload?.exit_code === 'number' ? ev.payload.exit_code : null;
+        const okFlag = typeof ev.payload?.ok === 'boolean' ? ev.payload.ok : undefined;
+        const outPreview = ev.payload?.output_preview ? String(ev.payload.output_preview) : undefined;
+        const livePrev = ev.payload?.live_preview ? String(ev.payload.live_preview) : undefined;
+        const changedArr = Array.isArray(ev.payload?.changed_files)
+          ? (ev.payload.changed_files as unknown[]).map((f) => String(f))
+          : undefined;
+        const stepNum = typeof ev.payload?.step === 'number' ? ev.payload.step : undefined;
+
+        setSubagentsForConv(targetConvId, (prev) => {
+          const idx = prev.findIndex(
+            (s) =>
+              (tid && s.task_id === tid) ||
+              (bName && s.bot_name?.toLowerCase() === bName.toLowerCase() && s.status === 'running'),
+          );
+          if (idx < 0) return prev;
+          return prev.map((s, i) => {
+            if (i !== idx) return s;
+            let nextActivities: SubagentActivityItem[] = Array.isArray(s.activities) ? [...s.activities] : [];
+            if (phase === 'tool_started' && detail) {
+              const actId = callId || `act_${ev.seq}`;
+              if (!nextActivities.some((a) => a.id === actId)) {
+                nextActivities.push({
+                  id: actId,
+                  phase,
+                  tool: toolName,
+                  category,
+                  detail,
+                  target,
+                  step: stepNum,
+                });
+              }
+            } else if (phase === 'tool_completed') {
+              const matchIdx = nextActivities.findIndex(
+                (a) => (callId && a.id === callId) || (a.phase === 'tool_started' && a.tool === toolName),
+              );
+              const updatedItem: SubagentActivityItem = {
+                id: callId || `act_${ev.seq}`,
+                phase,
+                tool: toolName,
+                category,
+                detail: detail || (matchIdx >= 0 ? nextActivities[matchIdx].detail : toolName || 'Completed'),
+                target,
+                ok: okFlag ?? true,
+                exit_code: exitCode,
+                output_preview: outPreview,
+                step: stepNum,
+              };
+              if (matchIdx >= 0) {
+                nextActivities[matchIdx] = { ...nextActivities[matchIdx], ...updatedItem };
+              } else {
+                nextActivities.push(updatedItem);
+              }
+            }
+            if (nextActivities.length > 14) {
+              nextActivities = nextActivities.slice(-14);
+            }
+            return {
+              ...s,
+              current_phase: phase,
+              current_action: detail || s.current_action,
+              live_preview: livePrev ?? s.live_preview,
+              changed_files: changedArr && changedArr.length > 0 ? changedArr : s.changed_files,
+              activities: nextActivities,
+            };
+          });
+        });
       } else if (ev.kind === 'subagent_reopened') {
         const tid = String(ev.payload?.task_id || '');
         const memberName = String(ev.payload?.bot_name || ev.payload?.member || 'Teammate');
@@ -2985,6 +3134,10 @@ export function App() {
                     changed_files: changedFilesVal ?? s.changed_files,
                     review_status: reviewStatusVal ?? s.review_status,
                     rounds: roundsVal ?? s.rounds,
+                    current_action: undefined,
+                    current_phase: undefined,
+                    live_preview: undefined,
+                    activities: s.activities,
                   }
                 : s,
             );
@@ -3090,6 +3243,25 @@ export function App() {
             llm_ms: typeof p.llm_ms === 'number' ? p.llm_ms : null,
             tool_ms: typeof p.tool_ms === 'number' ? p.tool_ms : null,
             total_ms: typeof p.total_ms === 'number' ? p.total_ms : null,
+            provider_tier: (p.provider_tier ?? p.usage?.provider_tier ?? cur.providerTier ?? null) as string | null,
+            failover_count:
+              typeof p.failover_count === 'number'
+                ? p.failover_count
+                : typeof p.usage?.failover_count === 'number'
+                  ? p.usage.failover_count
+                  : cur.failoverCount ?? null,
+            cached_tokens:
+              typeof p.cached_tokens === 'number'
+                ? p.cached_tokens
+                : typeof p.usage?.cached_tokens === 'number'
+                  ? p.usage.cached_tokens
+                  : cur.cachedTokens ?? null,
+            upstream_latency_ms:
+              typeof p.upstream_latency_ms === 'number'
+                ? p.upstream_latency_ms
+                : typeof p.usage?.upstream_latency_ms === 'number'
+                  ? p.usage.upstream_latency_ms
+                  : cur.upstreamLatencyMs ?? null,
             usage: p.usage || null,
           };
           const filtered = cur.steps.filter((s) => s.step_index !== stepIdx);
@@ -3106,6 +3278,10 @@ export function App() {
               llmMs: nextStep.llm_ms ?? cur.llmMs,
               toolMs: nextStep.tool_ms ?? cur.toolMs,
               totalMs: nextStep.total_ms ?? cur.totalMs,
+              providerTier: nextStep.provider_tier ?? cur.providerTier,
+              failoverCount: nextStep.failover_count ?? cur.failoverCount,
+              cachedTokens: nextStep.cached_tokens ?? cur.cachedTokens,
+              upstreamLatencyMs: nextStep.upstream_latency_ms ?? cur.upstreamLatencyMs,
               usage: nextStep.usage ?? cur.usage,
               steps: [...filtered, nextStep],
             },
@@ -3132,55 +3308,6 @@ export function App() {
               cur.state === 'waiting' ? { ...cur, state: 'running' } : cur,
             );
           }
-        }
-        const rawExit = ev.payload?.exit_code ?? (ev.payload?.result as any)?.exit_code;
-        const exitCode = rawExit !== undefined && rawExit !== null ? Number(rawExit) : NaN;
-        if (Number.isFinite(exitCode) && exitCode !== 0) {
-          const outStr = String(
-            ev.payload?.full_log ||
-              ev.payload?.stderr ||
-              ev.payload?.output ||
-              (ev.payload?.result as any)?.full_log ||
-              (ev.payload?.result as any)?.stderr ||
-              ev.summary ||
-              'Terminal command failed',
-          );
-          const cmdStr = String(ev.payload?.command || ev.payload?.executable || 'command');
-          setFailedTermForConv(targetConvId, { exitCode, command: cmdStr, output: outStr });
-        } else if (Number.isFinite(exitCode) && exitCode === 0) {
-          setFailedTermForConv(targetConvId, null);
-        } else if (
-          (ev.kind === 'tool_completed' || ev.kind === 'tool_failed') &&
-          ev.payload?.tool === 'terminal_exec' &&
-          ev.artifact_id
-        ) {
-          const artId = ev.artifact_id;
-          const cmdStr = String(ev.payload?.command || ev.summary || 'terminal_exec');
-          void apiClient
-            .req<{ artifact?: { content_text?: string; summary?: string } }>(
-              `/api/artifacts/${encodeURIComponent(artId)}`,
-            )
-            .then((artRes) => {
-              const txt = String(artRes?.artifact?.content_text || artRes?.artifact?.summary || '');
-              const summaryText = `${ev.summary || ''} ${artRes?.artifact?.summary || ''}`;
-              const exitMatch = /exit(?:\s+code)?[:\s]+(\d+)/i.exec(`${summaryText}\n${txt}`);
-              const parsedExit = exitMatch ? Number(exitMatch[1]) : NaN;
-              const stderrSec = /=== STDERR ===\r?\n([\s\S]*)$/i.exec(txt)?.[1]?.trim() || '';
-              const hasFailure =
-                ev.kind === 'tool_failed' ||
-                (Number.isFinite(parsedExit) && parsedExit !== 0) ||
-                Boolean(stderrSec && /(?:error|fail|exception|traceback|assertion|not found)/i.test(stderrSec));
-              if (hasFailure) {
-                setFailedTermForConv(targetConvId, {
-                  exitCode: Number.isFinite(parsedExit) && parsedExit !== 0 ? parsedExit : 1,
-                  command: cmdStr,
-                  output: txt || ev.summary || 'Terminal command failed',
-                });
-              } else if (parsedExit === 0) {
-                setFailedTermForConv(targetConvId, null);
-              }
-            })
-            .catch(() => {});
         }
       } else if (ev.kind === 'browser_handover_required') {
         const handover: PendingBrowserHandover = {
@@ -3412,6 +3539,25 @@ export function App() {
               typeof p.total_ms === 'number'
                 ? p.total_ms
                 : cur.totalMs ?? elapsedFallback,
+            providerTier: (p.provider_tier ?? p.usage?.provider_tier ?? cur.providerTier ?? null) as string | null,
+            failoverCount:
+              typeof p.failover_count === 'number'
+                ? p.failover_count
+                : typeof p.usage?.failover_count === 'number'
+                  ? p.usage.failover_count
+                  : cur.failoverCount ?? null,
+            cachedTokens:
+              typeof p.cached_tokens === 'number'
+                ? p.cached_tokens
+                : typeof p.usage?.cached_tokens === 'number'
+                  ? p.usage.cached_tokens
+                  : cur.cachedTokens ?? null,
+            upstreamLatencyMs:
+              typeof p.upstream_latency_ms === 'number'
+                ? p.upstream_latency_ms
+                : typeof p.usage?.upstream_latency_ms === 'number'
+                  ? p.usage.upstream_latency_ms
+                  : cur.upstreamLatencyMs ?? null,
             usage: p.usage || cur.usage || null,
           };
           return {
@@ -3856,8 +4002,9 @@ export function App() {
       setSubagentsForConv(sendingConvId, []);
       setTeamMailboxForConv(sendingConvId, []);
       setVerdictsForConv(sendingConvId, null);
-      setFailedTermForConv(sendingConvId, null);
       setImageJobsForConv(sendingConvId, {});
+      shouldAutoScrollRef.current = true;
+      setShowJumpToBottom(false);
       setPendingApprovalForConv(sendingConvId, null);
       setPendingHandoverForConv(sendingConvId, null);
       setPendingChoiceForConv(sendingConvId, null);
@@ -4922,9 +5069,7 @@ export function App() {
             has_pending_tool_call: false,
           })),
           changed_files: Object.keys(changedFiles),
-          last_test: failedTerminalOutput
-            ? `exit ${failedTerminalOutput.exitCode}: ${failedTerminalOutput.command}`
-            : null,
+          last_test: null,
         }),
       });
       const cp = res.compaction?.checkpoint;
@@ -5250,18 +5395,19 @@ export function App() {
     });
     setView('chat');
     window.setTimeout(() => composerInputRef.current?.focus(), 20);
+    externalEditsReqSeqRef.current += 1;
     setExternalEdits([]);
     await client.ackExternalEdits(workspaceRoot, paths).catch(() => {});
   };
 
   const handleDismissExternalEdits = async () => {
-    if (!client || !workspaceRoot) {
-      setExternalEdits([]);
-      return;
+    externalEditsReqSeqRef.current += 1;
+    if (workspaceRoot) {
+      externalEditsDismissedWsRef.current[normalizeWsWatchKey(workspaceRoot)] = true;
     }
-    const paths = externalEdits.map((e) => e.path);
     setExternalEdits([]);
-    await client.ackExternalEdits(workspaceRoot, paths).catch(() => {});
+    if (!client || !workspaceRoot) return;
+    await client.ackExternalEdits(workspaceRoot).catch(() => {});
   };
 
   const handleChangeExecutionMode = (nextMode: ExecutionMode) => {
@@ -5726,7 +5872,6 @@ export function App() {
     paletteState.token,
     messages,
     changedFiles,
-    failedTerminalOutput,
     trimBusy,
     windowSnapOpen,
     workspacePrompts,
@@ -5755,7 +5900,13 @@ export function App() {
   const isSignedIn = Boolean(googleAuthStatus?.signed_in);
 
   return (
-    <div className="studio-root" data-privacy-blur={privacyBlur ? 'true' : 'false'}>
+    <div
+      className="studio-root"
+      data-privacy-blur={privacyBlur ? 'true' : 'false'}
+      data-winter-theme="true"
+    >
+      <div className="winter-frost-vignette" aria-hidden="true" />
+      <SnowfallOverlay />
       <WindowTitleBar
         petVisible={petVisible}
         onTogglePet={() => void handleTogglePet()}
@@ -6485,7 +6636,12 @@ export function App() {
                       </div>
                     ) : (
                       <div className="messages-viewport-wrap">
-                        <div className="messages-scroll" ref={messagesScrollRef}>
+                        <div
+                          className="messages-scroll"
+                          ref={messagesScrollRef}
+                          onScroll={handleMessagesScroll}
+                          onWheel={handleMessagesWheel}
+                        >
                           {messages.map((m) =>
                             m.role === 'user' ? (
                               <div key={m.id} className="msg-user" data-msg-id={m.id}>
@@ -6554,6 +6710,12 @@ export function App() {
                                     llmMs={msgTelemetry?.llmMs ?? m.llm_ms ?? null}
                                     toolMs={msgTelemetry?.toolMs ?? m.tool_ms ?? null}
                                     totalMs={msgTelemetry?.totalMs ?? m.total_ms ?? null}
+                                    providerTier={msgTelemetry?.providerTier ?? m.usage?.provider_tier ?? null}
+                                    failoverCount={msgTelemetry?.failoverCount ?? m.usage?.failover_count ?? null}
+                                    cachedTokens={msgTelemetry?.cachedTokens ?? m.usage?.cached_tokens ?? null}
+                                    upstreamLatencyMs={
+                                      msgTelemetry?.upstreamLatencyMs ?? m.usage?.upstream_latency_ms ?? null
+                                    }
                                     usage={msgTelemetry?.usage ?? m.usage ?? null}
                                     steps={msgTelemetry?.steps || []}
                                     startedAtMs={msgTelemetry?.startedAtMs ?? null}
@@ -6873,32 +7035,18 @@ export function App() {
                               <ActivityVisualizer state={visualizerStatusState} statusText={runStatusText} recentEvents={runEvents} />
                             </div>
                           </div>
-
-                          {failedTerminalOutput && (
-                            <div className="terminal-output-card failed" data-testid="failed-terminal-card">
-                              <div className="terminal-output-head">
-                                <span>
-                                  Command failed (exit {failedTerminalOutput.exitCode}): <code>{failedTerminalOutput.command}</code>
-                                </span>
-                                <button
-                                  type="button"
-                                  className="pill-btn primary"
-                                  data-testid="fix-terminal-error-btn"
-                                  onClick={() => {
-                                    const snippet = `Fix this terminal error (exit code ${failedTerminalOutput.exitCode}) from \`${failedTerminalOutput.command}\`:\n\`\`\`\n${failedTerminalOutput.output.slice(0, 1800)}\n\`\`\``;
-                                    setCurrentDraft(snippet);
-                                    setFailedTermForConv(activeConvIdRef.current, null);
-                                    composerInputRef.current?.focus();
-                                  }}
-                                >
-                                  <Wrench size={12} /> Fix Error with Bot
-                                </button>
-                              </div>
-                              <pre className="terminal-output-pre">{failedTerminalOutput.output.slice(0, 800)}</pre>
-                            </div>
-                          )}
                           <div ref={messagesEndRef} />
                         </div>
+                        {showJumpToBottom && (
+                          <button
+                            type="button"
+                            className="jump-to-bottom-btn"
+                            data-testid="jump-to-bottom-btn"
+                            onClick={() => scrollMessagesToBottom(true)}
+                          >
+                            <ChevronDown size={14} /> Jump to latest
+                          </button>
+                        )}
                       </div>
                     )}
 
@@ -7696,6 +7844,7 @@ export function App() {
               <WorkspaceCodePanel
                 client={client}
                 workspaceRoot={workspaceRoot}
+                permissionProfile={permissionProfile}
                 tree={workspaceTree}
                 activeFilePath={activeCodeFile}
                 changedFiles={changedFiles}

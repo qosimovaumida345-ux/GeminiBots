@@ -53,9 +53,27 @@ import {
   resolveNimFallbackModels,
   buildNimUpstreamPayload,
   measureInputChars,
-  callNimWithFallback,
 } from './nim.js';
 import { CloudRunManager } from './cloudRuns.js';
+import {
+  NonceReplayGuard,
+  isClientProofRequired,
+  issueDeviceProof,
+  parseClientHeader,
+  verifyClientProofRequest,
+} from './clientProof.js';
+import {
+  ProviderCircuitBreaker,
+  dispatchMultiProviderChat,
+  sanitizeProviderErrorText,
+} from './upstreamRouter.js';
+import {
+  extractLastUserPrompt,
+  getAdminUserChats,
+  listAdminRecentChats,
+  listAdminUsersWithStats,
+  recordCloudChatAudit,
+} from './chatAudit.js';
 
 export {
   STUDIO_MODEL_SPECS,
@@ -107,7 +125,9 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
   const fetchImpl: typeof fetch = deps.fetchFn ?? fetch;
   const googleVerifier =
     deps.verifyGoogleToken ?? ((input: GoogleTokenInput) => verifyGoogleToken(input, fetchImpl));
-  const cloudRuns = new CloudRunManager(db, fetchImpl, Boolean(deps.fetchFn));
+  const circuitBreaker = new ProviderCircuitBreaker();
+  const nonceGuard = new NonceReplayGuard();
+  const cloudRuns = new CloudRunManager(db, fetchImpl, Boolean(deps.fetchFn), circuitBreaker);
   await cloudRuns.recoverStaleRunsOnBoot();
 
   // Capture raw body for Stripe webhook HMAC verification.
@@ -133,17 +153,53 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       return reply.code(400).send({ error: 'Invalid request payload', issues: err.issues });
     }
     const statusCode = typeof err?.statusCode === 'number' ? err.statusCode : 500;
-    return reply.code(statusCode).send({ error: err?.message || 'Internal server error' });
+    const payload: Record<string, unknown> = {
+      error: err?.message || 'Internal server error',
+    };
+    if (typeof err?.code === 'string' && err.code) {
+      payload.code = err.code;
+    }
+    return reply.code(statusCode).send(payload);
   });
 
-  function requireUser(req: any): { userId: string; email: string } {
+  function requireUser(req: any): { userId: string; email: string; did?: string } {
     const auth = req.headers.authorization || '';
     const token = auth.startsWith('Bearer ') ? auth.slice(7) : '';
     const decoded = verifyAccessToken(token);
     if (!decoded) {
       throw Object.assign(new Error('Unauthorized (invalid token)'), { statusCode: 401 });
     }
-    return { userId: decoded.sub, email: decoded.email };
+    return { userId: decoded.sub, email: decoded.email, did: decoded.did };
+  }
+
+  async function requireVerifiedStudioClient(req: any): Promise<{
+    userId: string;
+    email: string;
+    deviceId: string | null;
+    clientApp: string | null;
+  }> {
+    const u = requireUser(req);
+    if (!isClientProofRequired()) {
+      return {
+        userId: u.userId,
+        email: u.email,
+        deviceId: u.did ?? null,
+        clientApp: parseClientHeader(req.headers['x-studio-client']).header,
+      };
+    }
+    const verified = await verifyClientProofRequest({
+      db,
+      req,
+      userId: u.userId,
+      tokenDeviceId: u.did,
+      nonceGuard,
+    });
+    return {
+      userId: u.userId,
+      email: u.email,
+      deviceId: verified.deviceId,
+      clientApp: verified.clientApp,
+    };
   }
 
   async function requireAdmin(req: any): Promise<{ userId: string; email: string }> {
@@ -190,12 +246,21 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
         id_token: z.string().nullable().optional(),
         access_token: z.string().nullable().optional(),
         device_name: z.string().nullable().optional(),
+        client_app: z.string().nullable().optional(),
+        client_version: z.string().nullable().optional(),
+        device_fingerprint: z.string().nullable().optional(),
       })
       .parse(req.body ?? {});
 
     const idToken = body.id_token?.trim() || undefined;
     const accessToken = body.access_token?.trim() || undefined;
     const deviceName = body.device_name?.trim() || 'Gemini Bots Desktop';
+    const headerMeta = parseClientHeader(
+      typeof req.headers['x-studio-client'] === 'string' ? req.headers['x-studio-client'] : undefined,
+    );
+    const clientApp = body.client_app?.trim() || headerMeta.clientApp;
+    const clientVersion = body.client_version?.trim() || headerMeta.clientVersion;
+    const fingerprintHash = body.device_fingerprint?.trim() || null;
 
     if (!idToken && !accessToken) {
       return reply.code(400).send({ error: 'id_token or access_token is required' });
@@ -281,24 +346,35 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
         await tx.query('DELETE FROM pending_plan_grants WHERE LOWER(email) = $1', [email]);
       }
 
+      const deviceId = `dev_${crypto.randomUUID()}`;
       const refreshToken = `rt_${crypto.randomBytes(24).toString('hex')}`;
       await tx.query(
         'INSERT INTO devices(id, user_id, device_name, refresh_token_hash) VALUES ($1,$2,$3,$4)',
-        [`dev_${crypto.randomUUID()}`, userId, deviceName, sha256Hex(refreshToken)],
+        [deviceId, userId, deviceName, sha256Hex(refreshToken)],
       );
 
       return {
         userId,
+        deviceId,
         refreshToken,
-        accessToken: signAccessToken(userId, email, 900),
+        accessToken: signAccessToken(userId, email, 900, deviceId),
       };
     });
 
+    const deviceProof = await issueDeviceProof(db, {
+      userId: session.userId,
+      deviceId: session.deviceId,
+      clientApp,
+      clientVersion,
+      fingerprintHash,
+    });
     const account = await getAccountQuotaStatus(db, session.userId);
     return reply.send({
       access_token: session.accessToken,
       refresh_token: session.refreshToken,
       expires_in: 900,
+      device_id: deviceProof.device_id,
+      client_binding_secret: deviceProof.client_binding_secret,
       user: {
         id: session.userId,
         email,
@@ -323,6 +399,14 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
 
     if (refreshToken) {
       const hash = sha256Hex(refreshToken);
+      const revRows = decoded
+        ? await db.query<{ id: string }>(
+            'SELECT id FROM devices WHERE user_id = $1 AND refresh_token_hash = $2',
+            [decoded.sub, hash],
+          )
+        : await db.query<{ id: string }>('SELECT id FROM devices WHERE refresh_token_hash = $1', [
+            hash,
+          ]);
       if (decoded) {
         await db.query(
           'UPDATE devices SET revoked_at = NOW() WHERE user_id = $1 AND refresh_token_hash = $2 AND revoked_at IS NULL',
@@ -334,9 +418,25 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
           [hash],
         );
       }
+      for (const r of revRows.rows) {
+        await db.query(
+          'UPDATE device_proof_keys SET revoked_at = NOW() WHERE device_id = $1 AND revoked_at IS NULL',
+          [r.id],
+        );
+      }
+      if (decoded?.did) {
+        await db.query(
+          'UPDATE device_proof_keys SET revoked_at = NOW() WHERE device_id = $1 AND user_id = $2 AND revoked_at IS NULL',
+          [decoded.did, decoded.sub],
+        );
+      }
     } else if (decoded) {
       await db.query(
         'UPDATE devices SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL',
+        [decoded.sub],
+      );
+      await db.query(
+        'UPDATE device_proof_keys SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL',
         [decoded.sub],
       );
     }
@@ -358,9 +458,9 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     return reply.send({ object: 'list', data: STUDIO_MODEL_SPECS });
   });
 
-  // Cloud AI Chat Completions Proxy (daily token quota enforcement + full reasoning effort routing)
+  // Cloud AI Chat Completions Proxy (Multi-provider RunCrate -> OpenCode -> NIM + Device Proof + Quota + Audit)
   app.post('/v1/ai/chat/completions', async (req, reply) => {
-    const { userId } = requireUser(req);
+    const { userId, email, deviceId, clientApp } = await requireVerifiedStudioClient(req);
     const body = z
       .object({
         model: z.string().trim().min(1),
@@ -384,12 +484,11 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       });
     }
 
-    const nimKey = process.env.NVIDIA_NIM_API_KEY?.trim();
-    if (!nimKey) {
-      return reply.code(503).send({ error: 'NVIDIA_NIM_API_KEY is not configured on cloud proxy' });
-    }
-
     const inputChars = measureInputChars(body.messages);
+    const lastUserPrompt = extractLastUserPrompt(body.messages);
+    const effectiveEffort = normalizeCloudReasoningEffort((body as any).reasoning_effort);
+    const hasImages = hasImageUrlParts(body.messages);
+    const reqStartedMs = Date.now();
 
     const abortController = new AbortController();
     reply.raw.on('close', () => {
@@ -398,17 +497,27 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       }
     });
 
-    const { upstreamResp, lastNetworkErr } = await callNimWithFallback({
+    const dispatch = await dispatchMultiProviderChat({
       fetchFn: fetchImpl,
-      nimKey,
       body,
+      requestedModel: body.model,
+      effectiveEffort,
+      hasImages,
+      breaker: circuitBreaker,
       signal: abortController.signal,
     });
 
+    if (dispatch.noProvidersConfigured) {
+      return reply.code(503).send({
+        error: 'No Cloud AI upstream providers are configured on cloud proxy',
+      });
+    }
+
+    const { upstreamResp, lastNetworkErr } = dispatch;
     if (!upstreamResp) {
-      return reply
-        .code(502)
-        .send({ error: `Upstream AI request failed: ${lastNetworkErr?.message || lastNetworkErr}` });
+      return reply.code(502).send({
+        error: `Upstream AI request failed: ${sanitizeProviderErrorText(String(lastNetworkErr?.message || lastNetworkErr || 'network error'))}`,
+      });
     }
 
     if (!upstreamResp.ok) {
@@ -419,10 +528,23 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       } catch {
         parsedErr = null;
       }
+      if (parsedErr && typeof parsedErr.error === 'string') {
+        parsedErr.error = sanitizeProviderErrorText(parsedErr.error);
+      } else if (parsedErr?.error && typeof parsedErr.error.message === 'string') {
+        parsedErr.error.message = sanitizeProviderErrorText(parsedErr.error.message);
+      }
       return reply
         .code(upstreamResp.status)
-        .send(parsedErr || { error: errText || `Upstream AI error (${upstreamResp.status})` });
+        .send(
+          parsedErr || {
+            error: sanitizeProviderErrorText(errText) || `Upstream AI error (${upstreamResp.status})`,
+          },
+        );
     }
+
+    reply.header('X-Studio-Provider-Tier', dispatch.providerTier);
+    reply.header('X-Studio-Failover-Count', String(dispatch.failoverCount));
+    reply.header('X-Studio-Upstream-Latency-Ms', String(dispatch.latencyMs));
 
     const contentType = (upstreamResp.headers.get('content-type') || '').toLowerCase();
     const shouldStream =
@@ -449,7 +571,11 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       const decoder = new TextDecoder('utf-8');
       let lineBuffer = '';
       let observedUsageTokens = 0;
+      let observedPromptTokens = 0;
+      let observedCompletionTokens = 0;
       let outputChars = 0;
+      let streamedAssistantText = '';
+      let streamedReasoningText = '';
 
       const processSseLine = (rawLine: string) => {
         const line = rawLine.trim();
@@ -459,10 +585,12 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
         try {
           const parsed = JSON.parse(data) as any;
           if (parsed?.usage && typeof parsed.usage === 'object') {
+            const pTok = Number(parsed.usage.prompt_tokens ?? 0);
+            const cTok = Number(parsed.usage.completion_tokens ?? 0);
+            if (pTok > observedPromptTokens) observedPromptTokens = pTok;
+            if (cTok > observedCompletionTokens) observedCompletionTokens = cTok;
             const total = Number(parsed.usage.total_tokens ?? 0);
-            const sum =
-              Number(parsed.usage.prompt_tokens ?? 0) +
-              Number(parsed.usage.completion_tokens ?? 0);
+            const sum = pTok + cTok;
             const candidate = total > 0 ? total : sum;
             if (candidate > observedUsageTokens) {
               observedUsageTokens = candidate;
@@ -470,10 +598,18 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
           }
           const delta = parsed?.choices?.[0]?.delta;
           if (delta && typeof delta === 'object') {
-            if (typeof delta.content === 'string') outputChars += delta.content.length;
-            if (typeof delta.reasoning_content === 'string')
+            if (typeof delta.content === 'string') {
+              outputChars += delta.content.length;
+              if (streamedAssistantText.length < 24_000) streamedAssistantText += delta.content;
+            }
+            if (typeof delta.reasoning_content === 'string') {
               outputChars += delta.reasoning_content.length;
-            if (typeof delta.reasoning === 'string') outputChars += delta.reasoning.length;
+              if (streamedReasoningText.length < 12_000) streamedReasoningText += delta.reasoning_content;
+            }
+            if (typeof delta.reasoning === 'string') {
+              outputChars += delta.reasoning.length;
+              if (streamedReasoningText.length < 12_000) streamedReasoningText += delta.reasoning;
+            }
             if (Array.isArray(delta.tool_calls)) {
               outputChars += JSON.stringify(delta.tool_calls).length;
             }
@@ -514,6 +650,22 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
             : Math.max(1, Math.ceil((inputChars + outputChars) / 4));
         try {
           await recordDailyTokens(db, userId, usedTokens);
+          await recordCloudChatAudit(db, {
+            userId,
+            userEmail: email,
+            deviceId,
+            clientApp,
+            modelId: body.model,
+            providerTier: dispatch.providerTier,
+            userMessage: lastUserPrompt,
+            assistantResponse: streamedAssistantText,
+            reasoningSummary: streamedReasoningText || null,
+            promptTokens: observedPromptTokens,
+            completionTokens: observedCompletionTokens,
+            totalTokens: usedTokens,
+            latencyMs: Date.now() - reqStartedMs,
+            status: 'completed',
+          });
         } catch {
           // Do not prevent closing SSE response
         }
@@ -525,18 +677,29 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     }
 
     const jsonResp = (await upstreamResp.json().catch(() => ({}))) as any;
+    const promptFromUsage = Number(jsonResp?.usage?.prompt_tokens ?? 0);
+    const completionFromUsage = Number(jsonResp?.usage?.completion_tokens ?? 0);
     const totalFromUsage = Number(jsonResp?.usage?.total_tokens ?? 0);
-    const sumFromUsage =
-      Number(jsonResp?.usage?.prompt_tokens ?? 0) +
-      Number(jsonResp?.usage?.completion_tokens ?? 0);
+    const sumFromUsage = promptFromUsage + completionFromUsage;
     const explicitTokens = totalFromUsage > 0 ? totalFromUsage : sumFromUsage;
 
     let outputChars = 0;
+    let assistantText = '';
+    let reasoningSummary = '';
     const msg = jsonResp?.choices?.[0]?.message;
     if (msg && typeof msg === 'object') {
-      if (typeof msg.content === 'string') outputChars += msg.content.length;
-      if (typeof msg.reasoning_content === 'string') outputChars += msg.reasoning_content.length;
-      if (typeof msg.reasoning === 'string') outputChars += msg.reasoning.length;
+      if (typeof msg.content === 'string') {
+        outputChars += msg.content.length;
+        assistantText = msg.content;
+      }
+      if (typeof msg.reasoning_content === 'string') {
+        outputChars += msg.reasoning_content.length;
+        reasoningSummary = msg.reasoning_content;
+      }
+      if (typeof msg.reasoning === 'string') {
+        outputChars += msg.reasoning.length;
+        if (!reasoningSummary) reasoningSummary = msg.reasoning;
+      }
       if (Array.isArray(msg.tool_calls)) outputChars += JSON.stringify(msg.tool_calls).length;
     }
 
@@ -545,13 +708,29 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
         ? explicitTokens
         : Math.max(1, Math.ceil((inputChars + outputChars) / 4));
     await recordDailyTokens(db, userId, usedTokens);
+    await recordCloudChatAudit(db, {
+      userId,
+      userEmail: email,
+      deviceId,
+      clientApp,
+      modelId: body.model,
+      providerTier: dispatch.providerTier,
+      userMessage: lastUserPrompt,
+      assistantResponse: assistantText,
+      reasoningSummary: reasoningSummary || null,
+      promptTokens: promptFromUsage,
+      completionTokens: completionFromUsage,
+      totalTokens: usedTokens,
+      latencyMs: Date.now() - reqStartedMs,
+      status: 'completed',
+    });
 
     return reply.code(upstreamResp.status).send(jsonResp);
   });
 
   // Cloud Voice TTS Proxy (OpenRouter Speech)
   app.post('/v1/voice/tts', async (req, reply) => {
-    const { userId } = requireUser(req);
+    const { userId } = await requireVerifiedStudioClient(req);
     const body = z
       .object({
         model: z.string().nullable().optional(),
@@ -663,7 +842,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
 
   // Cloud Voice STT Proxy (OpenRouter primary + NVIDIA NIM fallback)
   app.post('/v1/voice/transcribe', async (req, reply) => {
-    const { userId } = requireUser(req);
+    const { userId } = await requireVerifiedStudioClient(req);
     const body = z
       .object({
         audio_base64: z.string().min(1),
@@ -949,7 +1128,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
   });
 
   app.post('/v1/ai/images/generations', async (req, reply) => {
-    const { userId } = requireUser(req);
+    const { userId } = await requireVerifiedStudioClient(req);
     const body = z
       .object({
         prompt: z.string().trim().min(1).max(8000),
@@ -1023,9 +1202,9 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     }
   });
 
-  // Durable Cloud Background Runs & Offline Reconnect Auto-Sync (v1.0.7)
+  // Durable Cloud Background Runs & Offline Reconnect Auto-Sync (v1.0.7+)
   app.post('/v1/ai/runs', async (req, reply) => {
-    const { userId } = requireUser(req);
+    const { userId, email, deviceId, clientApp } = await requireVerifiedStudioClient(req);
     const body = z
       .object({
         idempotency_key: z.string().trim().min(4),
@@ -1066,6 +1245,9 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
 
     const started = await cloudRuns.startRun({
       userId,
+      userEmail: email,
+      deviceId: deviceId ?? undefined,
+      clientApp: clientApp ?? undefined,
       conversationId: body.conversation_id,
       title: body.title,
       idempotencyKey: body.idempotency_key,
@@ -1094,14 +1276,14 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
   });
 
   app.get('/v1/ai/runs', async (req, reply) => {
-    const { userId } = requireUser(req);
+    const { userId } = await requireVerifiedStudioClient(req);
     const q = req.query as { conversation_id?: string };
     const runs = await cloudRuns.listRuns(userId, q.conversation_id);
     return reply.send({ ok: true, runs });
   });
 
   app.get('/v1/ai/runs/sync', async (req, reply) => {
-    const { userId } = requireUser(req);
+    const { userId } = await requireVerifiedStudioClient(req);
     const q = req.query as {
       run_id?: string;
       conversation_id?: string;
@@ -1117,7 +1299,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
   });
 
   app.get('/v1/ai/runs/:id', async (req, reply) => {
-    const { userId } = requireUser(req);
+    const { userId } = await requireVerifiedStudioClient(req);
     const { id } = req.params as { id: string };
     const run = await cloudRuns.getRunDetail(userId, id);
     if (!run) {
@@ -1127,7 +1309,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
   });
 
   app.get('/v1/ai/runs/:id/events', async (req, reply) => {
-    const { userId } = requireUser(req);
+    const { userId } = await requireVerifiedStudioClient(req);
     const { id } = req.params as { id: string };
     const q = req.query as { after_seq?: string; last_seq?: string };
     const headerLastId = req.headers['last-event-id'];
@@ -1183,7 +1365,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
   });
 
   app.post('/v1/ai/runs/:id/cancel', async (req, reply) => {
-    const { userId } = requireUser(req);
+    const { userId } = await requireVerifiedStudioClient(req);
     const { id } = req.params as { id: string };
     const canceled = await cloudRuns.cancelRun(userId, id);
     if (!canceled) {
@@ -1193,7 +1375,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
   });
 
   app.post('/v1/ai/runs/:id/patches/:patchId/ack', async (req, reply) => {
-    const { userId } = requireUser(req);
+    const { userId } = await requireVerifiedStudioClient(req);
     const { id, patchId } = req.params as { id: string; patchId: string };
     const body = z
       .object({
@@ -1454,6 +1636,70 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     });
   });
 
+  // Admin: list users with quota usage, chat counts & client proof devices
+  app.get('/v1/admin/users', async (req, reply) => {
+    await requireAdmin(req);
+    const q = (req.query || {}) as { q?: string; sort?: string; limit?: string };
+    const users = await listAdminUsersWithStats(db, {
+      q: q.q,
+      sort: q.sort,
+      limit: q.limit ? Number(q.limit) : undefined,
+    });
+    return reply.send({ ok: true, users });
+  });
+
+  // Admin: inspect specific user's chat audit history & bound devices
+  app.get('/v1/admin/users/:userId/chats', async (req, reply) => {
+    await requireAdmin(req);
+    const { userId } = req.params as { userId: string };
+    const q = (req.query || {}) as { q?: string; limit?: string; offset?: string };
+    const data = await getAdminUserChats(db, userId, {
+      q: q.q,
+      limit: q.limit ? Number(q.limit) : undefined,
+      offset: q.offset ? Number(q.offset) : undefined,
+    });
+    if (!data) {
+      return reply.code(404).send({ error: 'User not found' });
+    }
+    return reply.send({ ok: true, ...data });
+  });
+
+  // Admin: global recent chat audit feed
+  app.get('/v1/admin/chats', async (req, reply) => {
+    await requireAdmin(req);
+    const q = (req.query || {}) as { q?: string; limit?: string };
+    const chats = await listAdminRecentChats(db, {
+      q: q.q,
+      limit: q.limit ? Number(q.limit) : undefined,
+    });
+    return reply.send({ ok: true, chats });
+  });
+
+  // Admin: revoke a device proof key immediately
+  app.post('/v1/admin/devices/:deviceId/revoke', async (req, reply) => {
+    await requireAdmin(req);
+    const { deviceId } = req.params as { deviceId: string };
+    await db.query(
+      'UPDATE device_proof_keys SET revoked_at = NOW() WHERE device_id = $1 AND revoked_at IS NULL',
+      [deviceId],
+    );
+    await db.query(
+      'UPDATE devices SET revoked_at = NOW() WHERE id = $1 AND revoked_at IS NULL',
+      [deviceId],
+    );
+    return reply.send({ ok: true, device_id: deviceId, revoked: true });
+  });
+
+  // Admin: live upstream failover circuit-breaker health
+  app.get('/v1/admin/providers/health', async (req, reply) => {
+    await requireAdmin(req);
+    return reply.send({
+      ok: true,
+      providers: circuitBreaker.getHealthReport(),
+      client_proof_required: isClientProofRequired(),
+    });
+  });
+
   // Auth PKCE endpoints
   app.post('/v1/auth/pkce/authorize', async (req, reply) => {
     const schema = z.object({
@@ -1498,14 +1744,23 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
         device_name: z.string().default('Gemini Bots Desktop'),
       })
       .parse(req.body);
+    const headerMeta = parseClientHeader(
+      typeof req.headers['x-studio-client'] === 'string' ? req.headers['x-studio-client'] : undefined,
+    );
+    const clientMeta = {
+      clientApp: headerMeta.clientApp,
+      clientVersion: headerMeta.clientVersion,
+    };
     try {
       if (body.refresh_token) {
-        return reply.send(await rotateRefreshToken(db, body.refresh_token));
+        return reply.send(await rotateRefreshToken(db, body.refresh_token, clientMeta));
       }
       if (!body.code || !body.code_verifier) {
         return reply.code(400).send({ error: 'code and code_verifier are required' });
       }
-      return reply.send(await exchangePkceCode(db, body.code, body.code_verifier, body.device_name));
+      return reply.send(
+        await exchangePkceCode(db, body.code, body.code_verifier, body.device_name, clientMeta),
+      );
     } catch (err: any) {
       return reply.code(401).send({ error: err.message });
     }

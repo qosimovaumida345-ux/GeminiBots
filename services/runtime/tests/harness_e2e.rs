@@ -1450,6 +1450,7 @@ async fn cloud_proxy_auth_retry_quota_voice_account_admin_and_zero_keys() {
             cloud_access_token: None,
             cloud_refresh_token: None,
             cloud_expires_at: None,
+            ..Default::default()
         },
     )
     .unwrap();

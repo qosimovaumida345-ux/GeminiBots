@@ -214,11 +214,30 @@ pub fn grep_text(workspace_root: &Path, query: &str, max_matches: usize) -> Resu
     Ok(out)
 }
 
+pub fn line_hash_tag(line: &str) -> String {
+    let mut hash: u32 = 0x811c_9dc5;
+    for &b in line.trim().as_bytes() {
+        hash ^= u32::from(b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    format!("{:02x}", (hash ^ (hash >> 8)) & 0xff)
+}
+
 pub fn read_file_range(
     workspace_root: &Path,
     requested_path: &str,
     start_line: usize,
     end_line: usize,
+) -> Result<(String, usize, bool)> {
+    read_file_range_with_options(workspace_root, requested_path, start_line, end_line, false)
+}
+
+pub fn read_file_range_with_options(
+    workspace_root: &Path,
+    requested_path: &str,
+    start_line: usize,
+    end_line: usize,
+    hashed: bool,
 ) -> Result<(String, usize, bool)> {
     let abs = resolve_within_workspace(workspace_root, requested_path)?;
     let bytes = std::fs::read(&abs).with_context(|| format!("Failed to read file: {}", abs.display()))?;
@@ -234,10 +253,150 @@ pub fn read_file_range(
     for (i, line) in lines.iter().enumerate() {
         let ln = i + 1;
         if ln >= s && ln <= e {
-            chunk.push_str(&format!("{ln}: {line}\n"));
+            if hashed {
+                let tag = line_hash_tag(line);
+                chunk.push_str(&format!("L{ln}#{tag}|{line}\n"));
+            } else {
+                chunk.push_str(&format!("{ln}: {line}\n"));
+            }
         }
     }
     Ok((chunk, total, e < total))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelatedExportHint {
+    pub path: String,
+    pub symbols: Vec<String>,
+}
+
+pub fn extract_related_exports_hints(
+    workspace_root: &Path,
+    requested_path: &str,
+    max_hints: usize,
+) -> Option<String> {
+    let abs = resolve_within_workspace(workspace_root, requested_path).ok()?;
+    let ext = abs
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())?;
+    if !matches!(ext.as_str(), "ts" | "tsx" | "js" | "jsx" | "mjs" | "rs" | "py") {
+        return None;
+    }
+    let text = std::fs::read_to_string(&abs).ok()?;
+    let parent_dir = abs.parent()?;
+    let mut candidate_rel_paths: Vec<PathBuf> = Vec::new();
+    let re_js_import =
+        regex::Regex::new(r#"(?m)(?:from|require\s*\(|import\s*\()\s*['"](\.\.?/[^'"]+)['"]"#).ok()?;
+    let re_rs_mod = regex::Regex::new(r"(?m)^\s*(?:pub\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;").ok()?;
+    let re_py_rel = regex::Regex::new(r"(?m)^\s*from\s+(\.[A-Za-z0-9_.]*)\s+import\s+").ok()?;
+
+    if matches!(ext.as_str(), "ts" | "tsx" | "js" | "jsx" | "mjs") {
+        for line in text.lines().take(70) {
+            if let Some(cap) = re_js_import.captures(line) {
+                let rel_spec = cap[1].trim();
+                let cleaned = rel_spec
+                    .strip_suffix(".js")
+                    .or_else(|| rel_spec.strip_suffix(".mjs"))
+                    .unwrap_or(rel_spec);
+                for cand_ext in ["ts", "tsx", "js", "jsx", "mjs"] {
+                    let p = parent_dir.join(format!("{cleaned}.{cand_ext}"));
+                    if p.is_file() {
+                        candidate_rel_paths.push(p);
+                        break;
+                    }
+                    let idx_p = parent_dir.join(cleaned).join(format!("index.{cand_ext}"));
+                    if idx_p.is_file() {
+                        candidate_rel_paths.push(idx_p);
+                        break;
+                    }
+                }
+            }
+        }
+    } else if ext == "rs" {
+        for line in text.lines().take(80) {
+            if let Some(cap) = re_rs_mod.captures(line) {
+                let m = &cap[1];
+                let p1 = parent_dir.join(format!("{m}.rs"));
+                let p2 = parent_dir.join(m).join("mod.rs");
+                if p1.is_file() {
+                    candidate_rel_paths.push(p1);
+                } else if p2.is_file() {
+                    candidate_rel_paths.push(p2);
+                }
+            }
+        }
+    } else if ext == "py" {
+        for line in text.lines().take(70) {
+            if let Some(cap) = re_py_rel.captures(line) {
+                let mod_spec = cap[1].trim_start_matches('.').replace('.', "/");
+                if !mod_spec.is_empty() {
+                    let p = parent_dir.join(format!("{mod_spec}.py"));
+                    if p.is_file() {
+                        candidate_rel_paths.push(p);
+                    }
+                }
+            }
+        }
+    }
+
+    let ws_canon = crate::security::dunce_canonicalize(workspace_root).ok()?;
+    let re_export_sym = regex::Regex::new(
+        r"(?m)^(?:export\s+(?:async\s+)?(?:function|const|let|class|interface|type|enum)\s+|pub(?:\([^)]*\))?\s+(?:async\s+)?(?:fn|struct|enum|trait|type|const)\s+|(?:async\s+)?def\s+|class\s+)([A-Za-z_][A-Za-z0-9_]*)",
+    )
+    .ok()?;
+
+    let mut hints: Vec<RelatedExportHint> = Vec::new();
+    let mut seen_paths = std::collections::HashSet::new();
+    for p in candidate_rel_paths {
+        let Ok(canon) = crate::security::dunce_canonicalize(&p) else {
+            continue;
+        };
+        if !canon.starts_with(&ws_canon) || canon == abs {
+            continue;
+        }
+        let rel_display = canon
+            .strip_prefix(&ws_canon)
+            .unwrap_or(&canon)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if !seen_paths.insert(rel_display.clone()) {
+            continue;
+        }
+        let Ok(src) = std::fs::read_to_string(&canon) else {
+            continue;
+        };
+        let mut syms = Vec::new();
+        for cap in re_export_sym.captures_iter(&src) {
+            let name = cap[1].to_string();
+            if !syms.contains(&name) {
+                syms.push(name);
+            }
+            if syms.len() >= 10 {
+                break;
+            }
+        }
+        if !syms.is_empty() {
+            hints.push(RelatedExportHint {
+                path: rel_display,
+                symbols: syms,
+            });
+            if hints.len() >= max_hints.max(1) {
+                break;
+            }
+        }
+    }
+
+    if hints.is_empty() {
+        return None;
+    }
+    let summary = hints
+        .into_iter()
+        .map(|h| format!("- {}: {}", h.path, h.symbols.join(", ")))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let capped: String = summary.chars().take(780).collect();
+    Some(format!("Related local exports:\n{capped}"))
 }
 
 fn decode_lossy_utf8_or_cp1251(bytes: &[u8]) -> String {
@@ -329,20 +488,256 @@ pub fn apply_patch(
     Ok(sha256_bytes(new_content.as_bytes()))
 }
 
+fn leading_indent(line: &str) -> &str {
+    let idx = line
+        .find(|c: char| c != ' ' && c != '\t')
+        .unwrap_or(line.len());
+    &line[..idx]
+}
+
+fn reindent_replacement_lines(
+    repl_lines: &[&str],
+    target_base_indent: &str,
+    matched_base_indent: &str,
+) -> Vec<String> {
+    repl_lines
+        .iter()
+        .map(|line| {
+            if line.trim().is_empty() {
+                String::new()
+            } else if !target_base_indent.is_empty() && line.starts_with(target_base_indent) {
+                format!("{matched_base_indent}{}", &line[target_base_indent.len()..])
+            } else if target_base_indent.is_empty() {
+                let extra = leading_indent(line);
+                if extra.is_empty() {
+                    format!("{matched_base_indent}{line}")
+                } else {
+                    format!("{matched_base_indent}{line}")
+                }
+            } else {
+                (*line).to_string()
+            }
+        })
+        .collect()
+}
+
 pub fn apply_block_edit_to_text(original: &str, target: &str, replacement: &str) -> Result<String> {
     if target.is_empty() {
         return Err(anyhow!("target block cannot be empty"));
     }
-    if !original.contains(target) {
+    if original.contains(target) {
+        let count = original.matches(target).count();
+        if count > 1 {
+            return Err(anyhow!(
+                "Target block appeared {count} times in file; provide more surrounding context"
+            ));
+        }
+        return Ok(original.replacen(target, replacement, 1));
+    }
+
+    // H3.6: Safe indentation-normalized unique fallback (applies ONLY on strictly 1 unique match)
+    let line_sep = if original.contains("\r\n") { "\r\n" } else { "\n" };
+    let had_trailing_nl = original.ends_with('\n');
+    let orig_norm = original.replace("\r\n", "\n");
+    let orig_lines: Vec<&str> = orig_norm
+        .trim_end_matches('\n')
+        .split('\n')
+        .collect();
+    let target_norm = target.replace("\r\n", "\n");
+    let target_lines: Vec<&str> = target_norm
+        .trim_end_matches('\n')
+        .split('\n')
+        .collect();
+    if target_lines.is_empty() || !target_lines.iter().any(|l| !l.trim().is_empty()) {
         return Err(anyhow!("Expected target block not found in file"));
     }
-    let count = original.matches(target).count();
-    if count > 1 {
+
+    let win_len = target_lines.len();
+    let mut matched_starts: Vec<usize> = Vec::new();
+    if win_len <= orig_lines.len() {
+        for start in 0..=(orig_lines.len() - win_len) {
+            let all_match = (0..win_len)
+                .all(|k| orig_lines[start + k].trim_start() == target_lines[k].trim_start());
+            if all_match {
+                matched_starts.push(start);
+            }
+        }
+    }
+
+    if matched_starts.len() > 1 {
         return Err(anyhow!(
-            "Target block appeared {count} times in file; provide more surrounding context"
+            "Target block matched {} locations with normalized indentation; provide more surrounding context",
+            matched_starts.len()
         ));
     }
-    Ok(original.replacen(target, replacement, 1))
+    if matched_starts.is_empty() {
+        return Err(anyhow!("Expected target block not found in file"));
+    }
+
+    let match_start = matched_starts[0];
+    let first_orig_nonempty = orig_lines[match_start..match_start + win_len]
+        .iter()
+        .find(|l| !l.trim().is_empty())
+        .copied()
+        .unwrap_or(orig_lines[match_start]);
+    let first_target_nonempty = target_lines
+        .iter()
+        .find(|l| !l.trim().is_empty())
+        .copied()
+        .unwrap_or(target_lines[0]);
+    let matched_indent = leading_indent(first_orig_nonempty);
+    let target_indent = leading_indent(first_target_nonempty);
+
+    let repl_norm = replacement.replace("\r\n", "\n");
+    let repl_raw_lines: Vec<&str> = if repl_norm.is_empty() {
+        Vec::new()
+    } else {
+        repl_norm.trim_end_matches('\n').split('\n').collect()
+    };
+    let repl_adjusted =
+        reindent_replacement_lines(&repl_raw_lines, target_indent, matched_indent);
+
+    let mut out_lines: Vec<String> = orig_lines.iter().map(|s| (*s).to_string()).collect();
+    out_lines.splice(match_start..(match_start + win_len), repl_adjusted);
+    let mut out = out_lines.join(line_sep);
+    if had_trailing_nl && !out.ends_with('\n') && !out.is_empty() {
+        out.push_str(line_sep);
+    }
+    Ok(out)
+}
+
+pub fn parse_line_anchor(anchor: &str) -> Result<(usize, Option<String>)> {
+    let trimmed = anchor.trim().trim_start_matches(['L', 'l']);
+    if let Some((num_part, hash_part)) = trimmed.split_once('#') {
+        let ln: usize = num_part
+            .trim()
+            .parse()
+            .map_err(|_| anyhow!("Invalid line number in anchor '{anchor}'"))?;
+        if ln == 0 {
+            return Err(anyhow!("Anchor line number must be >= 1"));
+        }
+        let hash_clean = hash_part
+            .split('|')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if hash_clean.is_empty() {
+            Ok((ln, None))
+        } else {
+            Ok((ln, Some(hash_clean)))
+        }
+    } else {
+        let ln: usize = trimmed
+            .parse()
+            .map_err(|_| anyhow!("Invalid line anchor '{anchor}' (expected e.g. 'L42#ab')"))?;
+        if ln == 0 {
+            return Err(anyhow!("Anchor line number must be >= 1"));
+        }
+        Ok((ln, None))
+    }
+}
+
+pub fn apply_hashed_edit_to_text(
+    original: &str,
+    start_anchor: &str,
+    end_anchor: Option<&str>,
+    replacement: &str,
+) -> Result<String> {
+    let (start_line, start_hash) = parse_line_anchor(start_anchor)?;
+    let (end_line, end_hash) = match end_anchor.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ea) => parse_line_anchor(ea)?,
+        None => (start_line, start_hash.clone()),
+    };
+    if end_line < start_line {
+        return Err(anyhow!(
+            "Invalid anchor range: start line {start_line} > end line {end_line}"
+        ));
+    }
+
+    let line_sep = if original.contains("\r\n") { "\r\n" } else { "\n" };
+    let had_trailing_nl = original.ends_with('\n');
+    let orig_norm = original.replace("\r\n", "\n");
+    let mut lines: Vec<String> = if orig_norm.is_empty() {
+        Vec::new()
+    } else {
+        orig_norm
+            .trim_end_matches('\n')
+            .split('\n')
+            .map(String::from)
+            .collect()
+    };
+    if start_line > lines.len() || end_line > lines.len() {
+        return Err(anyhow!(
+            "Anchor out of bounds: file has {} line(s), requested L{start_line}..L{end_line}",
+            lines.len()
+        ));
+    }
+
+    let format_ctx = |center_s: usize, center_e: usize, all_lines: &[String]| -> String {
+        let lo = center_s.saturating_sub(2).max(1);
+        let hi = (center_e + 2).min(all_lines.len());
+        (lo..=hi)
+            .map(|ln| {
+                let raw = &all_lines[ln - 1];
+                format!("L{ln}#{}|{raw}", line_hash_tag(raw))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    if let Some(ref exp_h) = start_hash {
+        let actual_h = line_hash_tag(&lines[start_line - 1]);
+        if actual_h != *exp_h {
+            return Err(anyhow!(
+                "Hash mismatch at L{start_line}: expected #{exp_h}, actual #{actual_h}. Re-anchored lines:\n{}",
+                format_ctx(start_line, end_line, &lines)
+            ));
+        }
+    }
+    if let Some(ref exp_eh) = end_hash {
+        let actual_eh = line_hash_tag(&lines[end_line - 1]);
+        if actual_eh != *exp_eh {
+            return Err(anyhow!(
+                "Hash mismatch at L{end_line}: expected #{exp_eh}, actual #{actual_eh}. Re-anchored lines:\n{}",
+                format_ctx(start_line, end_line, &lines)
+            ));
+        }
+    }
+
+    let repl_norm = replacement.replace("\r\n", "\n");
+    let repl_lines: Vec<String> = if repl_norm.is_empty() {
+        Vec::new()
+    } else {
+        repl_norm
+            .trim_end_matches('\n')
+            .split('\n')
+            .map(String::from)
+            .collect()
+    };
+    lines.splice((start_line - 1)..end_line, repl_lines);
+    let mut out = lines.join(line_sep);
+    if had_trailing_nl && !out.ends_with('\n') && !out.is_empty() {
+        out.push_str(line_sep);
+    }
+    Ok(out)
+}
+
+pub fn prepare_hashed_edit(
+    workspace_root: &Path,
+    requested_path: &str,
+    start_anchor: &str,
+    end_anchor: Option<&str>,
+    replacement: &str,
+) -> Result<PatchProposal> {
+    let abs = resolve_within_workspace(workspace_root, requested_path)?;
+    if !abs.exists() {
+        return Err(anyhow!("File not found: {requested_path}"));
+    }
+    let original = decode_lossy_utf8_or_cp1251(&std::fs::read(&abs)?);
+    let new_content = apply_hashed_edit_to_text(&original, start_anchor, end_anchor, replacement)
+        .map_err(|e| anyhow!("{e} ({requested_path})"))?;
+    prepare_patch(workspace_root, requested_path, &new_content)
 }
 
 pub fn apply_line_range_edit_to_text(
@@ -1755,5 +2150,79 @@ mod tests {
         assert!(!on_disk.contains("======="));
         assert!(!on_disk.contains(">>>>>>>"));
         assert!(on_disk.contains("extra = 42"));
+    }
+
+    #[test]
+    fn h3_hash_anchored_edit_indentation_fallback_and_related_exports() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path();
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(
+            ws.join("src/utils.ts"),
+            "export function calcTax(n: number) { return n * 0.1; }\nexport const TAX_RATE = 0.1;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("src/app.ts"),
+            "import { calcTax } from './utils';\nexport function runApp() {\r\n    const val = calcTax(10);\r\n    return val;\r\n}\r\n",
+        )
+        .unwrap();
+
+        // H3.1 hashed read + edit + drift rejection
+        let (hashed_view, _, _) =
+            read_file_range_with_options(ws, "src/app.ts", 1, 10, true).unwrap();
+        let line3_anchor = hashed_view
+            .lines()
+            .find(|l| l.starts_with("L3#"))
+            .unwrap()
+            .split('|')
+            .next()
+            .unwrap()
+            .to_string();
+        let edited = apply_hashed_edit_to_text(
+            "a\n    old_call();\nb\n",
+            &format!("L2#{}|", line_hash_tag("    old_call();")),
+            None,
+            "    new_call();",
+        )
+        .unwrap();
+        assert_eq!(edited, "a\n    new_call();\nb\n");
+
+        // Stale hash rejected cleanly with re-anchored hint
+        let stale_err = apply_hashed_edit_to_text(
+            "a\n    old_call();\nb\n",
+            "L2#00",
+            None,
+            "    new_call();",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(stale_err.contains("Hash mismatch at L2"));
+        assert!(line3_anchor.starts_with("L3#"));
+
+        // H3.6 indentation-normalized unique fallback + CRLF preservation + ambiguity guard
+        let orig_crlf = "fn main() {\r\n    let x = 1;\r\n    let y = 2;\r\n}\r\n";
+        let fallback_ok =
+            apply_block_edit_to_text(orig_crlf, "let x = 1;\nlet y = 2;", "let x = 42;\nlet y = 99;")
+                .unwrap();
+        assert_eq!(
+            fallback_ok,
+            "fn main() {\r\n    let x = 42;\r\n    let y = 99;\r\n}\r\n"
+        );
+        let exact_dup_err = apply_block_edit_to_text("  a();\n    a();\n", "a();", "b();").unwrap_err();
+        assert!(exact_dup_err.to_string().contains("2 times"));
+        let norm_dup_err = apply_block_edit_to_text(
+            "  a();\n    c();\n\n    a();\n      c();\n",
+            "\ta();\n\t  c();",
+            "\tb();\n\t  d();",
+        )
+        .unwrap_err();
+        assert!(norm_dup_err.to_string().contains("2 locations"));
+
+        // H3.9 related exports hint extraction
+        let hints = extract_related_exports_hints(ws, "src/app.ts", 3).unwrap();
+        assert!(hints.contains("src/utils.ts"));
+        assert!(hints.contains("calcTax"));
+        assert!(hints.contains("TAX_RATE"));
     }
 }

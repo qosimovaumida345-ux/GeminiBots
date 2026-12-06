@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   FileSearch,
   PencilLine,
@@ -10,6 +10,9 @@ import {
   CheckCircle2,
   AlertTriangle,
   Loader2,
+  ChevronDown,
+  ChevronRight,
+  Wrench,
 } from 'lucide-react';
 import type { RunEvent } from '../lib/runtime';
 
@@ -27,6 +30,173 @@ export const StudioStatusIcon: React.FC<{ active?: boolean; size?: number }> = (
 
 export const GeminiPrismIcon = StudioStatusIcon;
 
+export interface ToolTraceStep {
+  id: string;
+  tool: string;
+  category: string;
+  detail: string;
+  command?: string;
+  target?: string;
+  status: 'running' | 'ok' | 'error';
+  exit_code?: number | null;
+  output_preview?: string;
+}
+
+export function extractLiveToolTrace(recentEvents: RunEvent[]): ToolTraceStep[] {
+  const steps: ToolTraceStep[] = [];
+  const byCallId = new Map<string, number>();
+
+  for (const ev of recentEvents) {
+    if (ev.kind !== 'tool_started' && ev.kind !== 'tool_completed' && ev.kind !== 'tool_failed') {
+      continue;
+    }
+    const p = (ev.payload || {}) as Record<string, any>;
+    const tool = String(p.tool || 'tool');
+    const callId = String(p.tool_call_id || ev.tool_call_id || '').trim();
+    const category = String(p.category || classifyToolCategory(tool));
+    const command = p.command ? String(p.command) : undefined;
+    const target = p.target ? String(p.target) : undefined;
+    const detail = String(
+      p.detail ||
+        (command ? `$ ${command}` : '') ||
+        target ||
+        ev.summary ||
+        tool,
+    ).trim();
+
+    if (ev.kind === 'tool_started') {
+      const idx = steps.length;
+      if (callId) byCallId.set(callId, idx);
+      steps.push({
+        id: callId || `trace_${ev.seq}_${idx}`,
+        tool,
+        category,
+        detail,
+        command,
+        target,
+        status: 'running',
+      });
+    } else {
+      const exitCode = typeof p.exit_code === 'number' ? p.exit_code : null;
+      const okFlag =
+        ev.kind === 'tool_failed'
+          ? false
+          : typeof p.ok === 'boolean'
+            ? p.ok
+            : exitCode !== null
+              ? exitCode === 0
+              : true;
+      const outputPreview = String(
+        p.output_preview || (typeof p.output === 'string' ? p.output : '') || '',
+      )
+        .trim()
+        .slice(0, 360);
+
+      let matchIdx = callId && byCallId.has(callId) ? (byCallId.get(callId) as number) : -1;
+      if (matchIdx < 0) {
+        for (let i = steps.length - 1; i >= 0; i--) {
+          if (steps[i].status === 'running' && steps[i].tool === tool) {
+            matchIdx = i;
+            break;
+          }
+        }
+      }
+
+      if (matchIdx >= 0) {
+        steps[matchIdx] = {
+          ...steps[matchIdx],
+          category: category || steps[matchIdx].category,
+          detail: p.detail ? String(p.detail) : steps[matchIdx].detail || detail,
+          command: command || steps[matchIdx].command,
+          target: target || steps[matchIdx].target,
+          status: okFlag ? 'ok' : 'error',
+          exit_code: exitCode,
+          output_preview: outputPreview || steps[matchIdx].output_preview,
+        };
+      } else {
+        steps.push({
+          id: callId || `trace_${ev.seq}_${steps.length}`,
+          tool,
+          category,
+          detail,
+          command,
+          target,
+          status: okFlag ? 'ok' : 'error',
+          exit_code: exitCode,
+          output_preview: outputPreview || undefined,
+        });
+      }
+    }
+  }
+  return steps;
+}
+
+function classifyToolCategory(toolName?: string): string {
+  switch (toolName) {
+    case 'terminal_exec':
+    case 'bg_shell_start':
+    case 'bg_shell_read':
+    case 'bg_shell_stop':
+      return 'terminal';
+    case 'read_file_range':
+    case 'read_file':
+      return 'read';
+    case 'grep_text':
+    case 'symbol_search':
+      return 'search';
+    case 'folder_tree':
+    case 'glob_files':
+    case 'repo_map':
+    case 'code_outline':
+    case 'git_inspect':
+    case 'workspace_diagnostics':
+    case 'audit_packages':
+      return 'analyze';
+    case 'edit_file_block':
+    case 'edit_file_lines':
+    case 'apply_patch':
+    case 'write_file':
+    case 'revert_patch':
+    case 'delete_file':
+      return 'edit';
+    case 'web_search':
+    case 'browser_run':
+    case 'verify_ui':
+      return 'web';
+    case 'computer_use':
+      return 'computer';
+    case 'delegate_subagents':
+    case 'agent_team_spawn':
+    case 'agent_team_wait':
+    case 'agent_team_send':
+    case 'agent_team_status':
+      return 'team';
+    default:
+      return 'tool';
+  }
+}
+
+function CategoryIcon({ category, size = 12 }: { category: string; size?: number }) {
+  switch (category) {
+    case 'terminal':
+      return <Terminal size={size} />;
+    case 'read':
+    case 'search':
+    case 'analyze':
+      return <FileSearch size={size} />;
+    case 'edit':
+      return <PencilLine size={size} />;
+    case 'web':
+      return <Globe size={size} />;
+    case 'computer':
+      return <MonitorCheck size={size} />;
+    case 'team':
+      return <Users size={size} />;
+    default:
+      return <Wrench size={size} />;
+  }
+}
+
 function classifyToolPhase(toolName?: string): {
   label: string;
   Icon: React.FC<{ size?: number }>;
@@ -35,21 +205,31 @@ function classifyToolPhase(toolName?: string): {
     case 'folder_tree':
     case 'glob_files':
     case 'grep_text':
+    case 'symbol_search':
+    case 'repo_map':
+    case 'code_outline':
     case 'read_file_range':
+    case 'read_file':
     case 'git_inspect':
+    case 'workspace_diagnostics':
       return { label: 'Analyzing code', Icon: FileSearch };
     case 'edit_file_block':
     case 'edit_file_lines':
     case 'apply_patch':
+    case 'write_file':
     case 'revert_patch':
     case 'delete_file':
-      return { label: 'Preparing patch', Icon: PencilLine };
+      return { label: 'Editing files', Icon: PencilLine };
     case 'terminal_exec':
-      return { label: 'Running terminal / tests', Icon: Terminal };
+    case 'bg_shell_start':
+      return { label: 'Running command', Icon: Terminal };
     case 'web_search':
       return { label: 'Searching web', Icon: Globe };
     case 'browser_run':
+    case 'verify_ui':
       return { label: 'Testing in browser', Icon: MonitorCheck };
+    case 'computer_use':
+      return { label: 'Controlling desktop', Icon: MonitorCheck };
     case 'delegate_subagents':
     case 'agent_team_spawn':
       return { label: 'Spawning agent team', Icon: Users };
@@ -60,7 +240,7 @@ function classifyToolPhase(toolName?: string): {
     case 'agent_team_status':
       return { label: 'Inspecting team status', Icon: Users };
     default:
-      return { label: 'Thinking', Icon: Loader2 };
+      return { label: 'Working', Icon: Loader2 };
   }
 }
 
@@ -69,11 +249,16 @@ export const ActivityVisualizer: React.FC<{
   statusText: string;
   recentEvents: RunEvent[];
 }> = ({ state, statusText, recentEvents }) => {
-  if (!statusText && state === 'idle') return null;
+  const [traceExpanded, setTraceExpanded] = useState(false);
+  const [openOutputs, setOpenOutputs] = useState<Record<string, boolean>>({});
+
+  const traceSteps = useMemo(() => extractLiveToolTrace(recentEvents), [recentEvents]);
+
+  if (!statusText && state === 'idle' && traceSteps.length === 0) return null;
 
   const latestToolEvent = [...recentEvents]
     .reverse()
-    .find((e) => e.kind === 'tool_started' || e.kind === 'tool_completed');
+    .find((e) => e.kind === 'tool_started' || e.kind === 'tool_completed' || e.kind === 'tool_failed');
   const activeTool = (latestToolEvent?.payload?.tool as string | undefined) || undefined;
   const phase = classifyToolPhase(activeTool);
   const PhaseIcon =
@@ -89,6 +274,9 @@ export const ActivityVisualizer: React.FC<{
   const displayStatus =
     compactStatus.length > 140 ? `${compactStatus.slice(0, 137)}...` : compactStatus;
 
+  const visibleSteps = traceExpanded ? traceSteps : traceSteps.slice(-5);
+  const hiddenCount = traceSteps.length - visibleSteps.length;
+
   return (
     <div className="activity-strip compact-activity" data-testid="runtime-status-strip">
       {state === 'running' && <div className="studio-progress-bar" />}
@@ -103,7 +291,7 @@ export const ActivityVisualizer: React.FC<{
               state === 'error' ? 'danger' : state === 'waiting' ? 'warn' : state === 'idle' ? 'ok' : ''
             }`}
           >
-            {state === 'error' ? 'Error' : state === 'waiting' ? 'Approval Required' : state === 'idle' ? 'Ready' : phase.label}
+            {state === 'error' ? 'Error' : state === 'waiting' ? 'Approval Required' : state === 'idle' ? 'Done' : phase.label}
           </span>
           <span
             style={{
@@ -118,7 +306,78 @@ export const ActivityVisualizer: React.FC<{
             {displayStatus}
           </span>
         </div>
+        {traceSteps.length > 5 && (
+          <button
+            type="button"
+            className="tool-trace-toggle-btn"
+            onClick={() => setTraceExpanded((v) => !v)}
+          >
+            {traceExpanded ? 'Compact' : `All ${traceSteps.length} actions`}
+          </button>
+        )}
       </div>
+
+      {visibleSteps.length > 0 && (
+        <div className="live-tool-trace" data-testid="live-tool-trace">
+          {hiddenCount > 0 && (
+            <div style={{ fontSize: 10.5, color: 'var(--text-subtle)', paddingLeft: 2 }}>
+              +{hiddenCount} earlier step{hiddenCount === 1 ? '' : 's'}
+            </div>
+          )}
+          {visibleSteps.map((step) => {
+            const hasOut = Boolean(step.output_preview);
+            const isOutOpen = Boolean(openOutputs[step.id]);
+            return (
+              <div key={step.id} className={`tool-trace-item is-${step.status}`}>
+                <div
+                  className="tool-trace-row"
+                  onClick={
+                    hasOut
+                      ? () => setOpenOutputs((prev) => ({ ...prev, [step.id]: !prev[step.id] }))
+                      : undefined
+                  }
+                  style={{ cursor: hasOut ? 'pointer' : 'default' }}
+                >
+                  <span className="tool-trace-icon" aria-hidden="true">
+                    {step.status === 'running' ? (
+                      <Loader2 size={11.5} className="studio-spin" color="#38bdf8" />
+                    ) : (
+                      <CategoryIcon category={step.category} size={11.5} />
+                    )}
+                  </span>
+                  <span
+                    className={`tool-trace-detail ${step.category === 'terminal' ? 'is-mono' : ''}`}
+                    title={step.detail}
+                  >
+                    {step.detail}
+                  </span>
+                  <span className="tool-trace-status">
+                    {step.status === 'running' ? (
+                      <span className="tool-trace-chip is-running">Running</span>
+                    ) : step.status === 'error' ? (
+                      <span className="tool-trace-chip is-error">
+                        {typeof step.exit_code === 'number' ? `exit ${step.exit_code}` : 'Failed'}
+                      </span>
+                    ) : (
+                      <span className="tool-trace-chip is-ok">
+                        {typeof step.exit_code === 'number' ? `exit ${step.exit_code}` : 'Done'}
+                      </span>
+                    )}
+                    {hasOut && (
+                      <span className="tool-trace-chevron" aria-hidden="true">
+                        {isOutOpen ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                      </span>
+                    )}
+                  </span>
+                </div>
+                {hasOut && isOutOpen && (
+                  <pre className="tool-trace-output">{step.output_preview}</pre>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 };

@@ -49,6 +49,109 @@ pub struct GoogleTokenBundle {
     pub cloud_refresh_token: Option<String>,
     #[serde(default)]
     pub cloud_expires_at: Option<i64>,
+    #[serde(default)]
+    pub cloud_device_id: Option<String>,
+    #[serde(default)]
+    pub cloud_client_secret: Option<String>,
+}
+
+pub fn studio_client_header() -> String {
+    format!("gemini-bots-desktop/{}", env!("CARGO_PKG_VERSION"))
+}
+
+pub fn device_fingerprint_hash() -> String {
+    let host = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "desktop-host".to_string());
+    let user = std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| "desktop-user".to_string());
+    hex::encode(Sha256::digest(
+        format!("gemini-bots-desktop|{host}|{user}").as_bytes(),
+    ))
+}
+
+pub fn hmac_sha256_hex(key: &[u8], data: &[u8]) -> String {
+    const BLOCK_LEN: usize = 64;
+    let mut key_block = [0u8; BLOCK_LEN];
+    if key.len() > BLOCK_LEN {
+        let hashed = Sha256::digest(key);
+        key_block[..hashed.len()].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut i_pad = [0x36u8; BLOCK_LEN];
+    let mut o_pad = [0x5cu8; BLOCK_LEN];
+    for i in 0..BLOCK_LEN {
+        i_pad[i] ^= key_block[i];
+        o_pad[i] ^= key_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(i_pad);
+    inner.update(data);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(o_pad);
+    outer.update(inner_digest);
+    hex::encode(outer.finalize())
+}
+
+pub fn build_cloud_proof_headers(
+    db: &Database,
+    method: &str,
+    path_and_query: &str,
+    body_bytes: &[u8],
+) -> reqwest::header::HeaderMap {
+    let mut headers = reqwest::header::HeaderMap::new();
+    let client_header = studio_client_header();
+    if let Ok(hv) = reqwest::header::HeaderValue::from_str(&client_header) {
+        headers.insert(reqwest::header::HeaderName::from_static("x-studio-client"), hv);
+    }
+    let Ok(Some(tokens)) = load_stored_tokens(db) else {
+        return headers;
+    };
+    let (Some(device_id), Some(secret)) = (
+        tokens.cloud_device_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        tokens.cloud_client_secret.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) else {
+        return headers;
+    };
+    let ts = Utc::now().timestamp().to_string();
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let body_sha = hex::encode(Sha256::digest(body_bytes));
+    let canonical = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        method.to_ascii_uppercase(),
+        path_and_query,
+        ts,
+        nonce,
+        body_sha,
+        client_header,
+        device_id
+    );
+    let proof_hex = hmac_sha256_hex(secret.as_bytes(), canonical.as_bytes());
+    if let Ok(v) = reqwest::header::HeaderValue::from_str(device_id) {
+        headers.insert(reqwest::header::HeaderName::from_static("x-studio-device"), v);
+    }
+    if let Ok(v) = reqwest::header::HeaderValue::from_str(&ts) {
+        headers.insert(reqwest::header::HeaderName::from_static("x-studio-timestamp"), v);
+    }
+    if let Ok(v) = reqwest::header::HeaderValue::from_str(&nonce) {
+        headers.insert(reqwest::header::HeaderName::from_static("x-studio-nonce"), v);
+    }
+    if let Ok(v) = reqwest::header::HeaderValue::from_str(&proof_hex) {
+        headers.insert(reqwest::header::HeaderName::from_static("x-studio-proof"), v);
+    }
+    headers
+}
+
+pub fn is_retryable_cloud_proof_error(status: u16, raw_body: &str) -> bool {
+    status == 403
+        && (raw_body.contains("client_proof_missing")
+            || raw_body.contains("client_proof_unknown_device")
+            || raw_body.contains("client_proof_device_mismatch")
+            || raw_body.contains("client_proof_invalid"))
 }
 
 pub type GoogleTokenPayload = GoogleTokenBundle;
@@ -557,6 +660,8 @@ async fn exchange_code_and_fetch_profile(
             cloud_access_token: None,
             cloud_refresh_token: None,
             cloud_expires_at: None,
+            cloud_device_id: None,
+            cloud_client_secret: None,
         },
         GoogleUserProfile {
             sub,
@@ -977,6 +1082,7 @@ async fn ensure_cloud_access_token_with_urls(
     {
         let resp = client
             .post(format!("{cloud_base}/v1/auth/pkce/token"))
+            .header("x-studio-client", studio_client_header())
             .json(&json!({
                 "refresh_token": cloud_rt,
                 "device_name": "Gemini Bots Desktop"
@@ -998,6 +1104,12 @@ async fn ensure_cloud_access_token_with_urls(
                 tokens.cloud_access_token = Some(access_tok.to_string());
                 tokens.cloud_refresh_token = next_rt;
                 tokens.cloud_expires_at = Some(Utc::now().timestamp() + expires_in);
+                if let Some(did) = val["device_id"].as_str().filter(|s| !s.trim().is_empty()) {
+                    tokens.cloud_device_id = Some(did.to_string());
+                }
+                if let Some(cbs) = val["client_binding_secret"].as_str().filter(|s| !s.trim().is_empty()) {
+                    tokens.cloud_client_secret = Some(cbs.to_string());
+                }
                 if !save_tokens_if_session_unchanged(
                     db,
                     &session_access,
@@ -1049,10 +1161,14 @@ async fn ensure_cloud_access_token_with_urls(
         };
         let resp = client
             .post(format!("{cloud_base}/v1/auth/google"))
+            .header("x-studio-client", studio_client_header())
             .json(&json!({
                 "id_token": id_tok_opt,
                 "access_token": acc_tok_opt,
-                "device_name": "Gemini Bots Desktop"
+                "device_name": "Gemini Bots Desktop",
+                "client_app": "gemini-bots-desktop",
+                "client_version": env!("CARGO_PKG_VERSION"),
+                "device_fingerprint": device_fingerprint_hash(),
             }))
             .send()
             .await
@@ -1077,6 +1193,12 @@ async fn ensure_cloud_access_token_with_urls(
                 tokens.cloud_refresh_token = cloud_rt;
             }
             tokens.cloud_expires_at = Some(Utc::now().timestamp() + expires_in);
+            if let Some(did) = val["device_id"].as_str().filter(|s| !s.trim().is_empty()) {
+                tokens.cloud_device_id = Some(did.to_string());
+            }
+            if let Some(cbs) = val["client_binding_secret"].as_str().filter(|s| !s.trim().is_empty()) {
+                tokens.cloud_client_secret = Some(cbs.to_string());
+            }
             if !save_tokens_if_session_unchanged(
                 db,
                 &session_access,
@@ -1384,6 +1506,7 @@ mod tests {
                 cloud_access_token: None,
                 cloud_refresh_token: None,
                 cloud_expires_at: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1434,5 +1557,49 @@ mod tests {
         // 5. Logout clears both Google and Cloud tokens cleanly
         mgr.logout(&db).unwrap();
         assert!(load_stored_tokens(&db).unwrap().is_none());
+    }
+
+    #[test]
+    fn builds_rfc2104_hmac_and_signed_cloud_proof_headers() {
+        // Known RFC 4231 test vector 2: key = "Jefe", data = "what do ya want for nothing?"
+        let mac = hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?");
+        assert_eq!(
+            mac,
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+
+        let dir = tempdir().unwrap();
+        let db = Database::open_with_migrations(&dir.path().join("proof.db")).unwrap();
+        save_stored_tokens(
+            &db,
+            &GoogleTokenBundle {
+                access_token: "ya29.ok".into(),
+                cloud_access_token: Some("cloud.jwt".into()),
+                cloud_device_id: Some("dev_test_123".into()),
+                cloud_client_secret: Some("cbs_secret_abc".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let headers = build_cloud_proof_headers(&db, "post", "/v1/ai/chat/completions", br#"{"ok":true}"#);
+        assert!(headers
+            .get("x-studio-client")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("gemini-bots-desktop/"));
+        assert_eq!(headers.get("x-studio-device").unwrap().to_str().unwrap(), "dev_test_123");
+        let ts = headers.get("x-studio-timestamp").unwrap().to_str().unwrap();
+        let nonce = headers.get("x-studio-nonce").unwrap().to_str().unwrap();
+        let proof = headers.get("x-studio-proof").unwrap().to_str().unwrap();
+        assert_eq!(proof.len(), 64);
+
+        let body_sha = hex::encode(Sha256::digest(br#"{"ok":true}"#));
+        let canonical = format!(
+            "POST\n/v1/ai/chat/completions\n{ts}\n{nonce}\n{body_sha}\n{}\ndev_test_123",
+            studio_client_header()
+        );
+        assert_eq!(proof, hmac_sha256_hex(b"cbs_secret_abc", canonical.as_bytes()));
     }
 }

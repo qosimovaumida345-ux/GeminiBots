@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   Bot,
   Brain,
@@ -9,6 +10,8 @@ import {
   Download,
   Globe,
   KeyRound,
+  Lock,
+  MessageSquare,
   Moon,
   Plus,
   Puzzle,
@@ -16,9 +19,11 @@ import {
   RotateCw,
   Save,
   Search,
+  Server,
   ShieldCheck,
   Trash2,
   UserCheck,
+  Users,
   Volume2,
 } from 'lucide-react';
 import {
@@ -31,11 +36,16 @@ import {
   type BotProfile,
   type BrowserProfileRecord,
   type CloudAccountInfo,
+  type CloudAdminChatItem,
   type CloudAdminCodeItem,
+  type CloudAdminProviderHealthResponse,
+  type CloudAdminUserChatsResponse,
+  type CloudAdminUserItem,
   type CloudPlanTier,
   type MemoryEntry,
   type UpdateCheckInfo,
 } from '../lib/runtime';
+import { formatStudioRouteLabel } from './ThinkingDrawer';
 import { scanContentForRisks, type SafetyRiskItem } from '../lib/safetyGuard';
 import type { GoogleAuthStatus } from './GoogleAuthModal';
 import { StudioSelect } from './StudioSelect';
@@ -192,6 +202,22 @@ export const SettingsView: React.FC<Props> = ({
   const [codeError, setCodeError] = useState('');
   const [adminCodes, setAdminCodes] = useState<CloudAdminCodeItem[]>([]);
 
+  // Admin 3-tab Console state (Users & Chats + Providers & Security)
+  const [adminTab, setAdminTab] = useState<'plan' | 'users' | 'providers'>('plan');
+  const [adminUsersSearch, setAdminUsersSearch] = useState('');
+  const [adminUsersSort, setAdminUsersSort] = useState('last_active');
+  const [adminUsers, setAdminUsers] = useState<CloudAdminUserItem[]>([]);
+  const [adminUsersLoading, setAdminUsersLoading] = useState(false);
+  const [adminUsersError, setAdminUsersError] = useState('');
+  const [adminChatsMode, setAdminChatsMode] = useState<'user' | 'all'>('user');
+  const [selectedAdminUserId, setSelectedAdminUserId] = useState<string | null>(null);
+  const [selectedUserDetail, setSelectedUserDetail] = useState<CloudAdminUserChatsResponse | null>(null);
+  const [allAuditChats, setAllAuditChats] = useState<CloudAdminChatItem[]>([]);
+  const [adminChatsLoading, setAdminChatsLoading] = useState(false);
+  const [adminProviderHealth, setAdminProviderHealth] = useState<CloudAdminProviderHealthResponse | null>(null);
+  const [adminProviderLoading, setAdminProviderLoading] = useState(false);
+  const [adminDeviceNotice, setAdminDeviceNotice] = useState('');
+
   // Memory Brain state
   const [memories, setMemories] = useState<MemoryEntry[]>([]);
   const [memoryFilter, setMemoryFilter] = useState<'all' | 'global' | 'workspace'>('all');
@@ -283,13 +309,106 @@ export const SettingsView: React.FC<Props> = ({
     } catch {}
   };
 
+  const loadAdminUsers = async (qOverride?: string, sortOverride?: string) => {
+    setAdminUsersLoading(true);
+    setAdminUsersError('');
+    try {
+      const res = await client.adminListUsers({
+        q: qOverride !== undefined ? qOverride : adminUsersSearch,
+        sort: sortOverride !== undefined ? sortOverride : adminUsersSort,
+        limit: 100,
+      });
+      setAdminUsers(res.users || []);
+    } catch (err: any) {
+      setAdminUsersError(err?.message || 'Could not load users.');
+    } finally {
+      setAdminUsersLoading(false);
+    }
+  };
+
+  const loadAdminUserChats = async (userId: string, qOverride?: string) => {
+    setSelectedAdminUserId(userId);
+    setAdminChatsLoading(true);
+    setAdminDeviceNotice('');
+    try {
+      const detail = await client.adminGetUserChats(userId, {
+        q: qOverride !== undefined ? qOverride : adminUsersSearch,
+        limit: 80,
+      });
+      setSelectedUserDetail(detail);
+    } catch (err: any) {
+      setAdminUsersError(err?.message || 'Could not load user chat audit.');
+    } finally {
+      setAdminChatsLoading(false);
+    }
+  };
+
+  const loadAdminAllChats = async (qOverride?: string) => {
+    setAdminChatsLoading(true);
+    setAdminUsersError('');
+    try {
+      const res = await client.adminListAllChats({
+        q: qOverride !== undefined ? qOverride : adminUsersSearch,
+        limit: 80,
+      });
+      setAllAuditChats(res.chats || []);
+    } catch (err: any) {
+      setAdminUsersError(err?.message || 'Could not load chat audit feed.');
+    } finally {
+      setAdminChatsLoading(false);
+    }
+  };
+
+  const loadAdminProviders = async () => {
+    setAdminProviderLoading(true);
+    try {
+      const res = await client.adminGetProviderHealth();
+      setAdminProviderHealth(res);
+    } catch (err: any) {
+      setAdminUsersError(err?.message || 'Could not load provider health.');
+    } finally {
+      setAdminProviderLoading(false);
+    }
+  };
+
+  const handleRevokeDevice = async (deviceId: string) => {
+    setAdminDeviceNotice('');
+    try {
+      await client.adminRevokeDevice(deviceId);
+      setAdminDeviceNotice(`Device ${deviceId.slice(0, 12)}... revoked.`);
+      if (selectedAdminUserId) {
+        await loadAdminUserChats(selectedAdminUserId);
+      }
+      await loadAdminUsers();
+    } catch (err: any) {
+      setAdminUsersError(err?.message || 'Could not revoke device.');
+    }
+  };
+
   useEffect(() => {
     if (cloudAccount?.is_admin) {
       void loadAdminCodes();
     } else {
       setAdminCodes([]);
+      setAdminUsers([]);
+      setSelectedUserDetail(null);
+      setAllAuditChats([]);
+      setAdminProviderHealth(null);
     }
   }, [cloudAccount?.is_admin, client]);
+
+  useEffect(() => {
+    if (!cloudAccount?.is_admin) return;
+    if (adminTab === 'users') {
+      if (adminChatsMode === 'all') {
+        void loadAdminAllChats();
+      } else {
+        void loadAdminUsers();
+      }
+    } else if (adminTab === 'providers') {
+      void loadAdminProviders();
+    }
+  }, [cloudAccount?.is_admin, adminTab, adminChatsMode]);
 
   const handleSave = async () => {
     const scope = scopeTab === 'global' ? 'global' : `workspace:${workspaceRoot}`;
@@ -735,16 +854,56 @@ export const SettingsView: React.FC<Props> = ({
           )}
         </div>
 
-        {/* Admin Plan Manager Card (visible ONLY for is_admin === true) */}
+        {/* Admin Console (visible ONLY for is_admin === true) */}
         {cloudAccount?.is_admin === true && (
           <div className="panel-card" data-testid="admin-plan-manager-card" style={{ display: 'grid', gap: 16 }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <Crown size={16} color="var(--warn)" />
-                <strong>Admin Plan Manager</strong>
+                <strong>Admin Plan Manager &amp; Audit Console</strong>
               </div>
-              <span className="badge warn">Admin Console</span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <div className="admin-console-tabs" data-testid="admin-console-tabs" role="tablist">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={adminTab === 'plan'}
+                    data-testid="admin-tab-plan"
+                    className={`admin-console-tab ${adminTab === 'plan' ? 'active' : ''}`}
+                    onClick={() => setAdminTab('plan')}
+                  >
+                    <KeyRound size={13} />
+                    <span>Plan &amp; Codes</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={adminTab === 'users'}
+                    data-testid="admin-tab-users"
+                    className={`admin-console-tab ${adminTab === 'users' ? 'active' : ''}`}
+                    onClick={() => setAdminTab('users')}
+                  >
+                    <Users size={13} />
+                    <span>Users &amp; Chats</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={adminTab === 'providers'}
+                    data-testid="admin-tab-providers"
+                    className={`admin-console-tab ${adminTab === 'providers' ? 'active' : ''}`}
+                    onClick={() => setAdminTab('providers')}
+                  >
+                    <Server size={13} />
+                    <span>Providers &amp; Security</span>
+                  </button>
+                </div>
+                <span className="badge warn">Admin Console</span>
+              </div>
             </div>
+
+            {adminTab === 'plan' && (
+              <>
 
             {/* Direct Assign by Gmail */}
             <form
@@ -936,6 +1095,342 @@ export const SettingsView: React.FC<Props> = ({
                 </div>
               )}
             </div>
+              </>
+            )}
+
+            {adminTab === 'users' && (
+              <div style={{ display: 'grid', gap: 12 }} data-testid="admin-users-panel">
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                  <div style={{ position: 'relative', flex: '1 1 220px', minWidth: 190 }}>
+                    <Search
+                      size={13}
+                      style={{
+                        position: 'absolute',
+                        left: 10,
+                        top: '50%',
+                        transform: 'translateY(-50%)',
+                        color: 'var(--text-muted)',
+                      }}
+                    />
+                    <input
+                      type="text"
+                      className="studio-input privacy-sensitive"
+                      style={{ width: '100%', paddingLeft: 30 }}
+                      data-testid="admin-users-search"
+                      placeholder="Search email, model, or prompt..."
+                      value={adminUsersSearch}
+                      onChange={(e) => setAdminUsersSearch(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          if (adminChatsMode === 'all') void loadAdminAllChats(e.currentTarget.value);
+                          else void loadAdminUsers(e.currentTarget.value);
+                        }
+                      }}
+                    />
+                  </div>
+                  <StudioSelect
+                    compact
+                    ariaLabel="Sort Users"
+                    testId="admin-users-sort-select"
+                    value={adminUsersSort}
+                    onChange={(nextSort) => {
+                      setAdminUsersSort(nextSort);
+                      void loadAdminUsers(adminUsersSearch, nextSort);
+                    }}
+                    options={[
+                      { value: 'last_active', label: 'Last Active' },
+                      { value: 'tokens', label: 'Most Tokens' },
+                      { value: 'chats', label: 'Most Chats' },
+                      { value: 'email', label: 'Email A–Z' },
+                      { value: 'newest', label: 'Newest' },
+                    ]}
+                  />
+                  <div className="tab-bar">
+                    <button
+                      type="button"
+                      className={`tab-btn ${adminChatsMode === 'user' ? 'active' : ''}`}
+                      data-testid="admin-chats-mode-user"
+                      onClick={() => setAdminChatsMode('user')}
+                    >
+                      By User
+                    </button>
+                    <button
+                      type="button"
+                      className={`tab-btn ${adminChatsMode === 'all' ? 'active' : ''}`}
+                      data-testid="admin-chats-mode-all"
+                      onClick={() => setAdminChatsMode('all')}
+                    >
+                      All Chats
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    data-testid="admin-users-refresh-btn"
+                    onClick={() =>
+                      adminChatsMode === 'all' ? void loadAdminAllChats() : void loadAdminUsers()
+                    }
+                  >
+                    <RefreshCw size={12} className={adminUsersLoading || adminChatsLoading ? 'studio-spin' : ''} />
+                    <span>Refresh</span>
+                  </button>
+                </div>
+
+                {adminUsersError && (
+                  <div style={{ fontSize: 12, color: 'var(--danger)' }}>{adminUsersError}</div>
+                )}
+                {adminDeviceNotice && (
+                  <div style={{ fontSize: 12, color: 'var(--ok)' }}>{adminDeviceNotice}</div>
+                )}
+
+                {adminChatsMode === 'all' ? (
+                  <div className="admin-chat-audit-list" data-testid="admin-chat-audit-list">
+                    {adminChatsLoading && allAuditChats.length === 0 ? (
+                      <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>Loading recent chats...</div>
+                    ) : allAuditChats.length === 0 ? (
+                      <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>No chat audit records yet.</div>
+                    ) : (
+                      allAuditChats.map((chat) => {
+                        const routeLabel = formatStudioRouteLabel(chat.provider_tier) || chat.provider_tier;
+                        return (
+                          <div key={chat.id} className="admin-chat-audit-card" data-testid={`admin-chat-row-${chat.id}`}>
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+                              <strong className="privacy-sensitive">{chat.user_email}</strong>
+                              <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', alignItems: 'center' }}>
+                                <span className="badge">{chat.model_id}</span>
+                                <span className="badge ok">{routeLabel}</span>
+                                <span className="badge num-tabular">{chat.total_tokens.toLocaleString()} tok</span>
+                                <span className="badge num-tabular">{chat.latency_ms}ms</span>
+                              </div>
+                            </div>
+                            <div>
+                              <span style={{ color: 'var(--text-muted)' }}>Prompt: </span>
+                              <span>{chat.user_message}</span>
+                            </div>
+                            <div>
+                              <span style={{ color: 'var(--text-muted)' }}>Response: </span>
+                              <span>{chat.assistant_response}</span>
+                            </div>
+                            {chat.reasoning_summary && (
+                              <details>
+                                <summary style={{ cursor: 'pointer', color: 'var(--text-muted)', fontSize: 11.5 }}>
+                                  Reasoning summary
+                                </summary>
+                                <div style={{ marginTop: 4, color: 'var(--text-muted)', whiteSpace: 'pre-wrap' }}>
+                                  {chat.reasoning_summary}
+                                </div>
+                              </details>
+                            )}
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                ) : (
+                  <div className="admin-users-grid">
+                    <div className="admin-user-list" data-testid="admin-users-list">
+                      {adminUsersLoading && adminUsers.length === 0 ? (
+                        <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>Loading users...</div>
+                      ) : adminUsers.length === 0 ? (
+                        <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>No matching users found.</div>
+                      ) : (
+                        adminUsers.map((u) => {
+                          const isSelected = selectedAdminUserId === u.id;
+                          return (
+                            <button
+                              key={u.id}
+                              type="button"
+                              data-testid={`admin-user-row-${u.id}`}
+                              className={`admin-user-row ${isSelected ? 'selected' : ''}`}
+                              onClick={() => void loadAdminUserChats(u.id)}
+                            >
+                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                                <strong className="privacy-sensitive" style={{ fontSize: 12.5 }}>
+                                  {u.email}
+                                </strong>
+                                <span className={`badge ${u.plan_code !== 'basic' ? 'ok' : ''}`}>
+                                  {u.plan_code.toUpperCase()}
+                                </span>
+                              </div>
+                              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', fontSize: 11.5, color: 'var(--text-muted)' }}>
+                                <span className="num-tabular">{u.total_chats} chats</span>
+                                <span className="num-tabular">{u.tokens_used_today.toLocaleString()} tok today</span>
+                                <span className="num-tabular">{u.active_devices} devices</span>
+                                {u.last_client_app && <span>{u.last_client_app}</span>}
+                              </div>
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+
+                    <div style={{ display: 'grid', gap: 10 }}>
+                      {!selectedUserDetail ? (
+                        <div className="admin-chat-audit-card" style={{ color: 'var(--text-muted)' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                            <MessageSquare size={14} />
+                            <span>Select a logged-in user to inspect bound devices and full chat history.</span>
+                          </div>
+                        </div>
+                      ) : (
+                        <>
+                          <div className="admin-chat-audit-card" data-testid="admin-selected-user-header">
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+                              <div>
+                                <strong className="privacy-sensitive">{selectedUserDetail.user.email}</strong>
+                                <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                                  {selectedUserDetail.user.display_name} · {selectedUserDetail.total_chats} recorded chats
+                                </div>
+                              </div>
+                              <span className="badge">{selectedUserDetail.user.plan_code.toUpperCase()}</span>
+                            </div>
+
+                            {selectedUserDetail.devices.length > 0 && (
+                              <div style={{ display: 'grid', gap: 5, marginTop: 4 }}>
+                                <strong style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                                  Signed-in Studio Devices ({selectedUserDetail.devices.length})
+                                </strong>
+                                {selectedUserDetail.devices.map((dev) => (
+                                  <div
+                                    key={dev.device_id}
+                                    data-testid={`admin-device-row-${dev.device_id}`}
+                                    style={{
+                                      display: 'flex',
+                                      alignItems: 'center',
+                                      justifyContent: 'space-between',
+                                      gap: 6,
+                                      padding: '5px 8px',
+                                      borderRadius: 8,
+                                      background: 'var(--surface)',
+                                      border: '1px solid var(--border)',
+                                    }}
+                                  >
+                                    <span style={{ fontSize: 11.5 }}>
+                                      <code>{dev.device_id.slice(0, 14)}</code> · {dev.client_app}/{dev.client_version}
+                                    </span>
+                                    {dev.revoked_at ? (
+                                      <span className="badge warn">Revoked</span>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        className="pill-btn danger"
+                                        data-testid={`admin-revoke-device-${dev.device_id}`}
+                                        onClick={() => void handleRevokeDevice(dev.device_id)}
+                                      >
+                                        <Lock size={11} /> Revoke
+                                      </button>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="admin-chat-audit-list" data-testid="admin-chat-audit-list">
+                            {selectedUserDetail.chats.length === 0 ? (
+                              <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                                No chat turns recorded for this user yet.
+                              </div>
+                            ) : (
+                              selectedUserDetail.chats.map((chat) => {
+                                const routeLabel = formatStudioRouteLabel(chat.provider_tier) || chat.provider_tier;
+                                return (
+                                  <div key={chat.id} className="admin-chat-audit-card" data-testid={`admin-chat-row-${chat.id}`}>
+                                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+                                      <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                                        {new Date(chat.created_at).toLocaleString()}
+                                      </span>
+                                      <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+                                        <span className="badge">{chat.model_id}</span>
+                                        <span className="badge ok">{routeLabel}</span>
+                                        {chat.client_app && <span className="badge">{chat.client_app}</span>}
+                                        <span className="badge num-tabular">{chat.total_tokens.toLocaleString()} tok</span>
+                                      </div>
+                                    </div>
+                                    <div>
+                                      <span style={{ color: 'var(--text-muted)' }}>User: </span>
+                                      <span>{chat.user_message}</span>
+                                    </div>
+                                    <div>
+                                      <span style={{ color: 'var(--text-muted)' }}>Assistant: </span>
+                                      <span>{chat.assistant_response}</span>
+                                    </div>
+                                    {chat.reasoning_summary && (
+                                      <details>
+                                        <summary style={{ cursor: 'pointer', color: 'var(--text-muted)', fontSize: 11.5 }}>
+                                          Reasoning summary
+                                        </summary>
+                                        <div style={{ marginTop: 4, color: 'var(--text-muted)', whiteSpace: 'pre-wrap' }}>
+                                          {chat.reasoning_summary}
+                                        </div>
+                                      </details>
+                                    )}
+                                  </div>
+                                );
+                              })
+                            )}
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {adminTab === 'providers' && (
+              <div style={{ display: 'grid', gap: 12 }} data-testid="admin-providers-panel">
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <Activity size={14} color="var(--ok)" />
+                    <strong style={{ fontSize: 12.5 }}>Server-Side Multi-Provider Failover &amp; Client Attestation</strong>
+                    <span
+                      className={`badge ${adminProviderHealth?.client_proof_required ? 'ok' : 'warn'}`}
+                      data-testid="admin-client-proof-badge"
+                    >
+                      <ShieldCheck size={11} />{' '}
+                      {adminProviderHealth?.client_proof_required
+                        ? 'HMAC Client Proof Enforced'
+                        : 'Client Proof Optional'}
+                    </span>
+                  </div>
+                  <button type="button" className="pill-btn" onClick={() => void loadAdminProviders()}>
+                    <RefreshCw size={12} className={adminProviderLoading ? 'studio-spin' : ''} />
+                    <span>Refresh Health</span>
+                  </button>
+                </div>
+
+                <div className="admin-provider-grid">
+                  {(adminProviderHealth?.providers || []).map((p) => (
+                    <div
+                      key={p.provider}
+                      className="admin-provider-card"
+                      data-testid={`admin-provider-card-${p.provider}`}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                        <strong style={{ fontSize: 12.5 }}>{p.provider}</strong>
+                        <span className={`badge ${p.state === 'closed' && p.configured ? 'ok' : 'warn'}`}>
+                          {p.configured ? p.state.toUpperCase() : 'NO ENV KEY'}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                        Tier: {p.tier}
+                      </div>
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', fontSize: 11.5 }}>
+                        <span className="num-tabular">OK: {p.success_count}</span>
+                        <span className="num-tabular">Fails: {p.fail_count}</span>
+                        {typeof p.last_latency_ms === 'number' && (
+                          <span className="num-tabular">{p.last_latency_ms}ms</span>
+                        )}
+                      </div>
+                      {p.last_error && (
+                        <div style={{ fontSize: 11, color: 'var(--warn)' }}>{p.last_error}</div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.9] - 2026-12-06
+### New Year / Winter Frosted UI, Multi-Provider Router & Attestation, Live Telemetry Trace, Scroll Unlock, & New Showcase Intro Video
+- **Always-On Winter & New Year UI (`SnowfallOverlay.tsx`, `WinterSnowCanvas.tsx`, `GeminiBot3D.tsx`, `studio.css`, `web.css`)**: Added 6-pointed dendritic crystal snowfall, festive red Santa hats on all bot avatars, frosted glass corner vignettes, and sculpted asymmetrical snowdrifts + translucent mini-icicles atop `.composer-shell`.
+- **Multi-Provider Failover Router, Client App Attestation & Admin Console (`services/cloud/src/*`, `SettingsView.tsx`)**: Added server-side seamless failover routing across free & low-latency upstream providers with vendor-free telemetry (`Fast Route` / `Relay Route` / `Core Route`), HMAC-SHA256 `client_binding_secret` + nonce replay attestation, and a 3-tab `is_admin`-gated Admin Console (`Plan & Codes` | `Users & Chats` | `Providers & Security`).
+- **Agent Harness 3.0 & Real-Time Multi-Agent / Tool Trace (`team.rs`, `engine.rs`, `tools.rs`, `ActivityVisualizer.tsx`, `LivePlanAndSubagents.tsx`, `App.tsx`)**: Implemented `H3.1–H3.10` upgrades plus structured live execution traces (`$ <cmd>`, `Read <file>`, exit codes) for both main runs and concurrent multi-agent teammates (`subagent_progress`), unlocked chat auto-scrolling with a floating `Jump to latest` control, suppressed spammy `"Include in Context"` external-edit banners, persisted `Code / Files` accepted diffs across `Full Access` / panel toggles, and sleekly redesigned `ThinkingDrawer`.
+- **Updated Showcase Intro Video (`apps/web/public/gemini_bots_intro.mp4`)**: Replaced the GitHub Pages showcase intro video with the new release video.
+
 ## [1.0.8] - 2026-12-05
 ### Resilient `/goal` Orchestration, Agent Team Mailbox & Review Loops, Tool-Call Leak Prevention, New Brand Logo, & Web Showcase Fix
 - **Deterministic `/goal` Completion Gate & Resilient Continuation (`services/runtime/src/team.rs`, `engine.rs`, `cloud_sync.rs`, `services/cloud/src/cloudRuns.ts`)**: Eliminated premature mid-task `/goal` exits by enforcing plan/ledger/teammate completion gates, `finish_reason == "length"` auto-continuation, 0-token & transient network retry recovery, elevated `goal_mode` step budgets (`96` local / `14` cloud), and clean removal of internal `<!-- GOAL_COMPLETE -->` / `<!-- GOAL_CANCELLED -->` sentinels from user output.

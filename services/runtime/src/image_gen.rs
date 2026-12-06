@@ -1,6 +1,7 @@
 use crate::db::Database;
 use crate::google_auth::{
-    ensure_cloud_access_token, force_refresh_cloud_access_token, has_cloud_or_google_auth,
+    build_cloud_proof_headers, ensure_cloud_access_token, force_refresh_cloud_access_token,
+    has_cloud_or_google_auth, is_retryable_cloud_proof_error,
 };
 use crate::providers::{cloud_base_url, load_provider_key};
 use crate::security::resolve_within_workspace;
@@ -406,13 +407,21 @@ pub async fn generate_images(
         let mut jwt = ensure_cloud_access_token(db).await?;
         let cloud_url = format!("{}/v1/ai/images/generations", cloud_base_url());
         let mut used_direct_fallback = false;
+        let payload_bytes = serde_json::to_vec(&payload)?;
 
         for attempt in 0..2 {
+            let proof_headers = build_cloud_proof_headers(
+                db,
+                "POST",
+                "/v1/ai/images/generations",
+                &payload_bytes,
+            );
             let resp = client
                 .post(&cloud_url)
+                .headers(proof_headers)
                 .header(AUTHORIZATION, format!("Bearer {jwt}"))
                 .header(CONTENT_TYPE, "application/json")
-                .json(&payload)
+                .body(payload_bytes.clone())
                 .send()
                 .await
                 .map_err(|e| {
@@ -435,6 +444,12 @@ pub async fn generate_images(
             }
             if !status.is_success() {
                 let raw = resp.text().await.unwrap_or_default();
+                if attempt == 0 && is_retryable_cloud_proof_error(status.as_u16(), &raw) {
+                    if let Ok(refreshed) = force_refresh_cloud_access_token(db).await {
+                        jwt = refreshed;
+                        continue;
+                    }
+                }
                 let (code, msg) = extract_error_payload(&raw);
                 if status.as_u16() == 429 || code.as_deref() == Some("image_quota_exceeded") {
                     return Err(anyhow!("{msg}"));

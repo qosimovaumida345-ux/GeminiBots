@@ -27,6 +27,7 @@ export const BotAvatarPreview: React.FC<Props> = ({ bot, size = 56, active = fal
       height={size}
       viewBox="0 0 120 112"
       className={`bot-specimen-svg ${active ? 'is-active' : ''}`}
+      style={{ overflow: 'visible' }}
       onPointerMove={handleMove}
       onPointerLeave={() => setGaze({ x: 0, y: 0 })}
       role="img"
@@ -40,6 +41,15 @@ export const BotAvatarPreview: React.FC<Props> = ({ bot, size = 56, active = fal
         <linearGradient id={`sheen-${gradId}`} x1="0%" y1="0%" x2="0%" y2="100%">
           <stop offset="0%" stopColor="rgba(255,255,255,0.34)" />
           <stop offset="100%" stopColor="rgba(255,255,255,0)" />
+        </linearGradient>
+        <linearGradient id={`santa-red-${gradId}`} x1="10%" y1="8%" x2="90%" y2="92%">
+          <stop offset="0%" stopColor="#F87171" />
+          <stop offset="48%" stopColor="#DC2626" />
+          <stop offset="100%" stopColor="#991B1B" />
+        </linearGradient>
+        <linearGradient id={`santa-trim-${gradId}`} x1="0%" y1="0%" x2="0%" y2="100%">
+          <stop offset="0%" stopColor="#FFFFFF" />
+          <stop offset="100%" stopColor="#CBD5E1" />
         </linearGradient>
       </defs>
 
@@ -61,6 +71,23 @@ export const BotAvatarPreview: React.FC<Props> = ({ bot, size = 56, active = fal
       >
         <rect x="42" y="45" width="9" height="19" rx="4.5" fill={bot.eyeColor} />
         <rect x="69" y="45" width="9" height="19" rx="4.5" fill={bot.eyeColor} />
+      </g>
+      <g className="bot-santa-hat" data-testid="bot-santa-hat" pointerEvents="none" transform="translate(0, -1) rotate(-5 60 22)">
+        <path
+          d="M 39 20 C 42 5 57 -4 74 -1 C 83 1 89 8 88 15 C 83 11 77 10 73 14 C 75 16 77 18 79 20 Z"
+          fill={`url(#santa-red-${gradId})`}
+          stroke="rgba(127, 29, 29, 0.72)"
+          strokeWidth="1.2"
+          strokeLinejoin="round"
+        />
+        <path
+          d="M 36 20 C 35 16 40 13 45 15 C 49 12 56 12 60 15 C 65 12 72 12 76 15 C 81 13 85 16 84 20 C 85 24 80 26 75 24.5 C 70 26 64 26 60 24.5 C 55 26 49 26 45 24.5 C 40 26 35 24 36 20 Z"
+          fill={`url(#santa-trim-${gradId})`}
+          stroke="rgba(186, 230, 253, 0.7)"
+          strokeWidth="1.05"
+          strokeLinejoin="round"
+        />
+        <circle cx="89.5" cy="14.5" r="5.5" fill={`url(#santa-trim-${gradId})`} />
       </g>
     </svg>
   );

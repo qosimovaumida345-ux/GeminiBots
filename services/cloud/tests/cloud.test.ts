@@ -22,7 +22,30 @@ import {
   verifyAccessToken,
   verifyGoogleToken,
 } from '../src/auth.js';
+import { buildSignedProofHeaders, issueDeviceProof } from '../src/clientProof.js';
+import {
+  ProviderCircuitBreaker,
+  OPENCODE_MODEL_MAP,
+  RUNCRATE_MODEL_MAP,
+  dispatchMultiProviderChat,
+} from '../src/upstreamRouter.js';
 import { claimScheduleSlot } from '../src/worker.js';
+
+function proofHeaders(
+  session: { access_token: string; device_id: string; client_binding_secret: string },
+  method: string,
+  path: string,
+  payload?: any,
+) {
+  return buildSignedProofHeaders({
+    accessToken: session.access_token,
+    deviceId: session.device_id,
+    secret: session.client_binding_secret,
+    method,
+    path,
+    body: payload ?? null,
+  });
+}
 
 describe('Cloud API: Auth, Tenant Isolation, Stripe Billing & Durable Scheduler', () => {
   let db: DbAdapter;
@@ -432,15 +455,16 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       expect(adminQuota.json().percent_used).toBe(0);
       expect(adminQuota.json().tokens_used_today).toBe(6_500_000);
 
+      const adminChatPayload = {
+        model: 'gemini-4-ultra',
+        messages: [{ role: 'user', content: 'Hello admin' }],
+        stream: false,
+      };
       const adminChat = await app.inject({
         method: 'POST',
         url: '/v1/ai/chat/completions',
-        headers: { authorization: `Bearer ${adminJson.access_token}` },
-        payload: {
-          model: 'gemini-4-ultra',
-          messages: [{ role: 'user', content: 'Hello admin' }],
-          stream: false,
-        },
+        headers: proofHeaders(adminJson, 'POST', '/v1/ai/chat/completions', adminChatPayload),
+        payload: adminChatPayload,
       });
       expect(adminChat.statusCode).toBe(200);
       expect(upstreamCalls[0].body.model).toBe('stepfun-ai/step-5-preview');
@@ -460,15 +484,16 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       expect(userJson.account.daily_token_limit).toBe(QUOTA_PLANS.basic.dailyTokenLimit);
 
       // Stream completion relays SSE & records explicit usage.total_tokens (120)
+      const streamPayload = {
+        model: 'gemini-4-neon',
+        messages: [{ role: 'user', content: 'Say hi' }],
+        stream: true,
+      };
       const streamResp = await app.inject({
         method: 'POST',
         url: '/v1/ai/chat/completions',
-        headers: { authorization: `Bearer ${userJson.access_token}` },
-        payload: {
-          model: 'gemini-4-neon',
-          messages: [{ role: 'user', content: 'Say hi' }],
-          stream: true,
-        },
+        headers: proofHeaders(userJson, 'POST', '/v1/ai/chat/completions', streamPayload),
+        payload: streamPayload,
       });
       expect(streamResp.statusCode).toBe(200);
       expect(streamResp.headers['content-type']).toContain('text/event-stream');
@@ -486,16 +511,17 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       expect(quotaAfterStream.json().tokens_used_today).toBe(120);
 
       // Verify Hydrogen (GLM-5.3-Flash) low vs high chat_template_kwargs & reasoning_effort
+      const hydroLowPayload = {
+        model: 'gemini-4-hydrogen',
+        reasoning_effort: 'low',
+        messages: [{ role: 'user', content: 'Click start' }],
+        stream: false,
+      };
       const hydroLowResp = await app.inject({
         method: 'POST',
         url: '/v1/ai/chat/completions',
-        headers: { authorization: `Bearer ${adminJson.access_token}` },
-        payload: {
-          model: 'gemini-4-hydrogen',
-          reasoning_effort: 'low',
-          messages: [{ role: 'user', content: 'Click start' }],
-          stream: false,
-        },
+        headers: proofHeaders(adminJson, 'POST', '/v1/ai/chat/completions', hydroLowPayload),
+        payload: hydroLowPayload,
       });
       expect(hydroLowResp.statusCode).toBe(200);
       expect(upstreamCalls[2].body.model).toBe('z-ai/glm-5.3-flash');
@@ -505,16 +531,17 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
         clear_thinking: true,
       });
 
+      const hydroHighPayload = {
+        model: 'gemini-4-hydrogen',
+        reasoning_effort: 'high',
+        messages: [{ role: 'user', content: 'Plan carefully' }],
+        stream: false,
+      };
       const hydroHighResp = await app.inject({
         method: 'POST',
         url: '/v1/ai/chat/completions',
-        headers: { authorization: `Bearer ${adminJson.access_token}` },
-        payload: {
-          model: 'gemini-4-hydrogen',
-          reasoning_effort: 'high',
-          messages: [{ role: 'user', content: 'Plan carefully' }],
-          stream: false,
-        },
+        headers: proofHeaders(adminJson, 'POST', '/v1/ai/chat/completions', hydroHighPayload),
+        payload: hydroHighPayload,
       });
       expect(hydroHighResp.statusCode).toBe(200);
       expect(upstreamCalls[3].body.reasoning_effort).toBe('high');
@@ -524,32 +551,34 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
         clear_thinking: false,
       });
 
+      const claudeMaxPayload = {
+        model: 'claude-opus-5-5',
+        reasoning_effort: 'max',
+        messages: [{ role: 'user', content: 'Architect solution' }],
+        stream: false,
+      };
       const claudeMaxResp = await app.inject({
         method: 'POST',
         url: '/v1/ai/chat/completions',
-        headers: { authorization: `Bearer ${adminJson.access_token}` },
-        payload: {
-          model: 'claude-opus-5-5',
-          reasoning_effort: 'max',
-          messages: [{ role: 'user', content: 'Architect solution' }],
-          stream: false,
-        },
+        headers: proofHeaders(adminJson, 'POST', '/v1/ai/chat/completions', claudeMaxPayload),
+        payload: claudeMaxPayload,
       });
       expect(claudeMaxResp.statusCode).toBe(200);
       expect(upstreamCalls[4].body.model).toBe('moonshotai/kimi-k3.1-pro');
       expect(upstreamCalls[4].body.reasoning_effort).toBe('high');
       expect(upstreamCalls[4].body.max_tokens).toBe(65_536);
 
+      const claudeOffPayload = {
+        model: 'claude-fable-5-2',
+        reasoning_effort: 'off',
+        messages: [{ role: 'user', content: 'Instant reply' }],
+        stream: false,
+      };
       const claudeOffResp = await app.inject({
         method: 'POST',
         url: '/v1/ai/chat/completions',
-        headers: { authorization: `Bearer ${adminJson.access_token}` },
-        payload: {
-          model: 'claude-fable-5-2',
-          reasoning_effort: 'off',
-          messages: [{ role: 'user', content: 'Instant reply' }],
-          stream: false,
-        },
+        headers: proofHeaders(adminJson, 'POST', '/v1/ai/chat/completions', claudeOffPayload),
+        payload: claudeOffPayload,
       });
       expect(claudeOffResp.statusCode).toBe(200);
       expect(upstreamCalls[5].body.model).toBe('nvidia/nemotron-3.5-super-vl-120b-a12b');
@@ -572,34 +601,37 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
 
       // Exhaust Basic 5M/day cap -> 429 quota_exceeded across chat, TTS, and STT
       await recordDailyTokens(db, userJson.user.id, 5_000_000);
+      const blockedChatPayload = {
+        model: 'gemini-4-carbon',
+        reasoning_effort: 'high',
+        messages: [{ role: 'user', content: 'Should fail' }],
+      };
       const blockedChat = await app.inject({
         method: 'POST',
         url: '/v1/ai/chat/completions',
-        headers: { authorization: `Bearer ${userJson.access_token}` },
-        payload: {
-          model: 'gemini-4-carbon',
-          reasoning_effort: 'high',
-          messages: [{ role: 'user', content: 'Should fail' }],
-        },
+        headers: proofHeaders(userJson, 'POST', '/v1/ai/chat/completions', blockedChatPayload),
+        payload: blockedChatPayload,
       });
       expect(blockedChat.statusCode).toBe(429);
       expect(blockedChat.json().code).toBe('quota_exceeded');
       expect(blockedChat.json().quota.percent_used).toBe(100);
 
+      const blockedTtsPayload = { input: 'Should fail TTS' };
       const blockedTts = await app.inject({
         method: 'POST',
         url: '/v1/voice/tts',
-        headers: { authorization: `Bearer ${userJson.access_token}` },
-        payload: { input: 'Should fail TTS' },
+        headers: proofHeaders(userJson, 'POST', '/v1/voice/tts', blockedTtsPayload),
+        payload: blockedTtsPayload,
       });
       expect(blockedTts.statusCode).toBe(429);
       expect(blockedTts.json().code).toBe('quota_exceeded');
 
+      const blockedSttPayload = { audio_base64: 'UklGRg==' };
       const blockedStt = await app.inject({
         method: 'POST',
         url: '/v1/voice/transcribe',
-        headers: { authorization: `Bearer ${userJson.access_token}` },
-        payload: { audio_base64: 'UklGRg==' },
+        headers: proofHeaders(userJson, 'POST', '/v1/voice/transcribe', blockedSttPayload),
+        payload: blockedSttPayload,
       });
       expect(blockedStt.statusCode).toBe(429);
       expect(blockedStt.json().code).toBe('quota_exceeded');
@@ -655,23 +687,24 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
 
       // Split SSE chunk across reads + >1.5 MiB vision payload
       const bigVisionUrl = `data:image/png;base64,${'B'.repeat(1_600_000)}`;
+      const visionPayload = {
+        model: 'gemini-4-hydrogen',
+        stream: true,
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: 'Inspect screenshot' },
+              { type: 'image_url', image_url: { url: bigVisionUrl } },
+            ],
+          },
+        ],
+      };
       const visionStreamRes = await app.inject({
         method: 'POST',
         url: '/v1/ai/chat/completions',
-        headers: { authorization: `Bearer ${token}` },
-        payload: {
-          model: 'gemini-4-hydrogen',
-          stream: true,
-          messages: [
-            {
-              role: 'user',
-              content: [
-                { type: 'text', text: 'Inspect screenshot' },
-                { type: 'image_url', image_url: { url: bigVisionUrl } },
-              ],
-            },
-          ],
-        },
+        headers: proofHeaders(login, 'POST', '/v1/ai/chat/completions', visionPayload),
+        payload: visionPayload,
       });
       expect(visionStreamRes.statusCode).toBe(200);
       const q = await getAccountQuotaStatus(db, login.user.id);
@@ -680,27 +713,30 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       // Missing keys return 503 cleanly without recording tokens
       delete process.env.NVIDIA_NIM_API_KEY;
       delete process.env.OPENROUTER_API_KEY;
+      const missingNimPayload = { model: 'gemini-4-ultra', messages: [{ role: 'user', content: 'hi' }] };
       const missingNim = await app.inject({
         method: 'POST',
         url: '/v1/ai/chat/completions',
-        headers: { authorization: `Bearer ${token}` },
-        payload: { model: 'gemini-4-ultra', messages: [{ role: 'user', content: 'hi' }] },
+        headers: proofHeaders(login, 'POST', '/v1/ai/chat/completions', missingNimPayload),
+        payload: missingNimPayload,
       });
       expect(missingNim.statusCode).toBe(503);
 
+      const missingOrPayload = { input: 'hi' };
       const missingOr = await app.inject({
         method: 'POST',
         url: '/v1/voice/tts',
-        headers: { authorization: `Bearer ${token}` },
-        payload: { input: 'hi' },
+        headers: proofHeaders(login, 'POST', '/v1/voice/tts', missingOrPayload),
+        payload: missingOrPayload,
       });
       expect(missingOr.statusCode).toBe(503);
 
+      const missingSttPayload = { audio_base64: 'UklGRg==' };
       const missingStt = await app.inject({
         method: 'POST',
         url: '/v1/voice/transcribe',
-        headers: { authorization: `Bearer ${token}` },
-        payload: { audio_base64: 'UklGRg==' },
+        headers: proofHeaders(login, 'POST', '/v1/voice/transcribe', missingSttPayload),
+        payload: missingSttPayload,
       });
       expect(missingStt.statusCode).toBe(503);
     } finally {
@@ -789,23 +825,26 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
     });
 
     try {
-      const login = await app.inject({
-        method: 'POST',
-        url: '/v1/auth/google',
-        payload: { id_token: 'tok' },
-      });
-      const token = login.json().access_token;
+      const login = (
+        await app.inject({
+          method: 'POST',
+          url: '/v1/auth/google',
+          payload: { id_token: 'tok' },
+        })
+      ).json();
+      const token = login.access_token;
 
       // 1. SSE fallback token estimation: 8 input chars + 8 output chars = 16 / 4 = 4 tokens
+      const ssePayload = {
+        model: 'gemini-4-argon',
+        messages: [{ role: 'user', content: 'abcdefgh' }],
+        stream: true,
+      };
       const sseRes = await app.inject({
         method: 'POST',
         url: '/v1/ai/chat/completions',
-        headers: { authorization: `Bearer ${token}` },
-        payload: {
-          model: 'gemini-4-argon',
-          messages: [{ role: 'user', content: 'abcdefgh' }],
-          stream: true,
-        },
+        headers: proofHeaders(login, 'POST', '/v1/ai/chat/completions', ssePayload),
+        payload: ssePayload,
       });
       expect(sseRes.statusCode).toBe(200);
       expect(sseRes.body).toContain('12345678');
@@ -818,15 +857,16 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       expect(q1.json().tokens_used_today).toBe(4);
 
       // 2. TTS relay
+      const ttsPayload = {
+        model: 'fish-audio/s2.1-pro',
+        input: 'Salom Gemini Bots',
+        response_format: 'mp3',
+      };
       const ttsRes = await app.inject({
         method: 'POST',
         url: '/v1/voice/tts',
-        headers: { authorization: `Bearer ${token}` },
-        payload: {
-          model: 'fish-audio/s2.1-pro',
-          input: 'Salom Gemini Bots',
-          response_format: 'mp3',
-        },
+        headers: proofHeaders(login, 'POST', '/v1/voice/tts', ttsPayload),
+        payload: ttsPayload,
       });
       expect(ttsRes.statusCode).toBe(200);
       expect(ttsRes.headers['content-type']).toContain('audio/mpeg');
@@ -834,24 +874,26 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
 
       // 3. STT with OpenRouter failure -> NIM fallback, plus >1.5 MiB body check (no 413!)
       const largeAudioB64 = 'A'.repeat(1_600_000);
+      const sttFallbackPayload = {
+        audio_base64: `data:audio/wav;base64,${largeAudioB64}`,
+        mime_format: 'wav',
+      };
       const sttFallback = await app.inject({
         method: 'POST',
         url: '/v1/voice/transcribe',
-        headers: { authorization: `Bearer ${token}` },
-        payload: {
-          audio_base64: `data:audio/wav;base64,${largeAudioB64}`,
-          mime_format: 'wav',
-        },
+        headers: proofHeaders(login, 'POST', '/v1/voice/transcribe', sttFallbackPayload),
+        payload: sttFallbackPayload,
       });
       expect(sttFallback.statusCode).toBe(200);
       expect(sttFallback.json().text).toBe('Fallback transcript ok');
 
       // 4. STT via OpenRouter primary
+      const sttPrimaryPayload = { audio_base64: 'UklGRg==' };
       const sttPrimary = await app.inject({
         method: 'POST',
         url: '/v1/voice/transcribe',
-        headers: { authorization: `Bearer ${token}` },
-        payload: { audio_base64: 'UklGRg==' },
+        headers: proofHeaders(login, 'POST', '/v1/voice/transcribe', sttPrimaryPayload),
+        payload: sttPrimaryPayload,
       });
       expect(sttPrimary.statusCode).toBe(200);
       expect(sttPrimary.json().text).toBe('Salom OpenRouter');
@@ -1220,15 +1262,16 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       }
 
       // Runtime voice.rs sends { audio_base64, format, hint_lang: null }
+      const sttReqPayload = {
+        audio_base64: 'UklGRg==',
+        format: 'webm',
+        hint_lang: null,
+      };
       const sttRes = await app.inject({
         method: 'POST',
         url: '/v1/voice/transcribe',
-        headers: { authorization: `Bearer ${userJson.access_token}` },
-        payload: {
-          audio_base64: 'UklGRg==',
-          format: 'webm',
-          hint_lang: null,
-        },
+        headers: proofHeaders(userJson, 'POST', '/v1/voice/transcribe', sttReqPayload),
+        payload: sttReqPayload,
       });
       expect(sttRes.statusCode).toBe(200);
       expect(sttRes.json().text).toBe('Runtime voice ok');
@@ -1237,20 +1280,22 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
 
       // TTS rejects empty bytes or JSON error payload with 502 without charging extra tokens
       ttsMode = 'empty';
+      const emptyTtsPayload = { input: 'hello', voice: null, speed: null };
       const emptyTts = await app.inject({
         method: 'POST',
         url: '/v1/voice/tts',
-        headers: { authorization: `Bearer ${userJson.access_token}` },
-        payload: { input: 'hello', voice: null, speed: null },
+        headers: proofHeaders(userJson, 'POST', '/v1/voice/tts', emptyTtsPayload),
+        payload: emptyTtsPayload,
       });
       expect(emptyTts.statusCode).toBe(502);
 
       ttsMode = 'json_err';
+      const jsonErrTtsPayload = { input: 'hello' };
       const jsonErrTts = await app.inject({
         method: 'POST',
         url: '/v1/voice/tts',
-        headers: { authorization: `Bearer ${userJson.access_token}` },
-        payload: { input: 'hello' },
+        headers: proofHeaders(userJson, 'POST', '/v1/voice/tts', jsonErrTtsPayload),
+        payload: jsonErrTtsPayload,
       });
       expect(jsonErrTts.statusCode).toBe(502);
       expect(jsonErrTts.json().error).toBe('Voice synth error');
@@ -1310,18 +1355,19 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
 
       // Real HTTP listener SSE streaming preserves CORS headers and records usage
       const baseUrl = await app.listen({ port: 0, host: '127.0.0.1' });
+      const liveSseBodyStr = JSON.stringify({
+        model: 'gemini-4-ultra',
+        stream: true,
+        messages: [{ role: 'user', content: 'Stream live' }],
+      });
       const liveResp = await fetch(`${baseUrl}/v1/ai/chat/completions`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Origin: 'http://localhost:5173',
-          Authorization: `Bearer ${userJson.access_token}`,
+          ...proofHeaders(userJson, 'POST', '/v1/ai/chat/completions', liveSseBodyStr),
         },
-        body: JSON.stringify({
-          model: 'gemini-4-ultra',
-          stream: true,
-          messages: [{ role: 'user', content: 'Stream live' }],
-        }),
+        body: liveSseBodyStr,
       });
       expect(liveResp.status).toBe(200);
       expect(liveResp.headers.get('access-control-allow-origin')).toBe('http://localhost:5173');
@@ -1478,12 +1524,14 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       expect(healthRes.json().configured).toBe(true);
       expect(healthRes.json().upstream.accounts_ready).toBe(5);
 
-      const userLogin = await app.inject({
-        method: 'POST',
-        url: '/v1/auth/google',
-        payload: { access_token: 'free-tok' },
-      });
-      const userTok = userLogin.json().access_token;
+      const userSession = (
+        await app.inject({
+          method: 'POST',
+          url: '/v1/auth/google',
+          payload: { access_token: 'free-tok' },
+        })
+      ).json();
+      const userTok = userSession.access_token;
 
       const modelsRes = await app.inject({
         method: 'GET',
@@ -1494,11 +1542,12 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       expect(modelsRes.json().data[0].id).toBe('gemini-web-image');
 
       // Basic user: 3 free images/day (generate 2, then 1, then 4th is blocked with 429)
+      const img1Payload = { prompt: 'A minimal ceramic cup on oak wood', n: 2 };
       const img1 = await app.inject({
         method: 'POST',
         url: '/v1/ai/images/generations',
-        headers: { authorization: `Bearer ${userTok}` },
-        payload: { prompt: 'A minimal ceramic cup on oak wood', n: 2 },
+        headers: proofHeaders(userSession, 'POST', '/v1/ai/images/generations', img1Payload),
+        payload: img1Payload,
       });
       expect(img1.statusCode).toBe(200);
       expect(img1.json().data).toHaveLength(2);
@@ -1510,11 +1559,12 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
 
       // Test relative /images/... fallback conversion to b64_json
       upstreamImageMode = 'rel_url';
+      const img2Payload = { prompt: 'Studio watch photography', n: 1 };
       const img2 = await app.inject({
         method: 'POST',
         url: '/v1/ai/images/generations',
-        headers: { authorization: `Bearer ${userTok}` },
-        payload: { prompt: 'Studio watch photography', n: 1 },
+        headers: proofHeaders(userSession, 'POST', '/v1/ai/images/generations', img2Payload),
+        payload: img2Payload,
       });
       expect(img2.statusCode).toBe(200);
       expect(img2.json().data[0].b64_json).toBe(tinyPngB64);
@@ -1522,39 +1572,43 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
 
       // Exceeding 3/day returns 429 image_quota_exceeded
       upstreamImageMode = 'ok';
+      const imgBlockedPayload = { prompt: 'One too many', n: 1 };
       const imgBlocked = await app.inject({
         method: 'POST',
         url: '/v1/ai/images/generations',
-        headers: { authorization: `Bearer ${userTok}` },
-        payload: { prompt: 'One too many', n: 1 },
+        headers: proofHeaders(userSession, 'POST', '/v1/ai/images/generations', imgBlockedPayload),
+        payload: imgBlockedPayload,
       });
       expect(imgBlocked.statusCode).toBe(429);
       expect(imgBlocked.json().code).toBe('image_quota_exceeded');
 
       // Admin user has unlimited image quota and can test upstream errors cleanly
-      const adminLogin = await app.inject({
-        method: 'POST',
-        url: '/v1/auth/google',
-        payload: { access_token: 'admin-tok' },
-      });
-      const adminTok = adminLogin.json().access_token;
+      const adminSession = (
+        await app.inject({
+          method: 'POST',
+          url: '/v1/auth/google',
+          payload: { access_token: 'admin-tok' },
+        })
+      ).json();
 
       upstreamImageMode = '401';
+      const err401Payload = { prompt: 'Auth error test', n: 1 };
       const err401 = await app.inject({
         method: 'POST',
         url: '/v1/ai/images/generations',
-        headers: { authorization: `Bearer ${adminTok}` },
-        payload: { prompt: 'Auth error test', n: 1 },
+        headers: proofHeaders(adminSession, 'POST', '/v1/ai/images/generations', err401Payload),
+        payload: err401Payload,
       });
       expect(err401.statusCode).toBe(502);
       expect(err401.json().code).toBe('upstream_auth_error');
 
       upstreamImageMode = '502';
+      const err502Payload = { prompt: 'Failover busy test', n: 1 };
       const err502 = await app.inject({
         method: 'POST',
         url: '/v1/ai/images/generations',
-        headers: { authorization: `Bearer ${adminTok}` },
-        payload: { prompt: 'Failover busy test', n: 1 },
+        headers: proofHeaders(adminSession, 'POST', '/v1/ai/images/generations', err502Payload),
+        payload: err502Payload,
       });
       expect(err502.statusCode).toBe(502);
       expect(err502.json().code).toBe('upstream_error');
@@ -1580,15 +1634,16 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       expect(resolveNimFallbackModels('stepfun-ai/step-5-preview', true)[1]).toBe(
         'nvidia/nemotron-3.5-super-vl-120b-a12b',
       );
+      const failoverChatPayload = {
+        model: 'gemini-4-ultra',
+        stream: false,
+        messages: [{ role: 'user', content: 'Test failover' }],
+      };
       const chatRes = await app.inject({
         method: 'POST',
         url: '/v1/ai/chat/completions',
-        headers: { authorization: `Bearer ${adminTok}` },
-        payload: {
-          model: 'gemini-4-ultra',
-          stream: false,
-          messages: [{ role: 'user', content: 'Test failover' }],
-        },
+        headers: proofHeaders(adminSession, 'POST', '/v1/ai/chat/completions', failoverChatPayload),
+        payload: failoverChatPayload,
       });
       expect(chatRes.statusCode).toBe(200);
       expect(chatRes.json().choices[0].message.content).toBe('Failover succeeded!');
@@ -1792,8 +1847,18 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       expect(staleRow.rows[0].status).toBe('failed');
       expect(staleRow.rows[0].ended_at).toBeTruthy();
 
-      const tokenA = signAccessToken('usr_a', 'usera@gmail.com');
-      const tokenB = signAccessToken('usr_b', 'userb@gmail.com');
+      const proofA = await issueDeviceProof(db, { userId: 'usr_a' });
+      const proofB = await issueDeviceProof(db, { userId: 'usr_b' });
+      const sessionA = {
+        access_token: signAccessToken('usr_a', 'usera@gmail.com', 900, proofA.device_id),
+        device_id: proofA.device_id,
+        client_binding_secret: proofA.client_binding_secret,
+      };
+      const sessionB = {
+        access_token: signAccessToken('usr_b', 'userb@gmail.com', 900, proofB.device_id),
+        device_id: proofB.device_id,
+        client_binding_secret: proofB.client_binding_secret,
+      };
 
       // Security SSRF + Path checks
       await expect(assertSafePublicUrl('http://127.0.0.1:43111/secret', true)).rejects.toThrow();
@@ -1803,17 +1868,18 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       expect(sanitizeCloudRelativePath('src/./ok.ts')).toBe('src/ok.ts');
 
       // Start durable cloud run
+      const startPayload = {
+        idempotency_key: 'idem_durable_1',
+        model_id: 'gemini-4-neon',
+        reasoning_effort: 'high',
+        user_prompt: 'Create src/hello.ts and an icon',
+        workspace_context: { workspace_name: 'demo-repo', tree_lines: ['package.json'] },
+      };
       const startRes = await app.inject({
         method: 'POST',
         url: '/v1/ai/runs',
-        headers: { authorization: `Bearer ${tokenA}` },
-        payload: {
-          idempotency_key: 'idem_durable_1',
-          model_id: 'gemini-4-neon',
-          reasoning_effort: 'high',
-          user_prompt: 'Create src/hello.ts and an icon',
-          workspace_context: { workspace_name: 'demo-repo', tree_lines: ['package.json'] },
-        },
+        headers: proofHeaders(sessionA, 'POST', '/v1/ai/runs', startPayload),
+        payload: startPayload,
       });
       expect(startRes.statusCode).toBe(201);
       const started = startRes.json();
@@ -1821,15 +1887,16 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       const runId = started.run_id as string;
 
       // Idempotency replay returns same run_id without launching duplicate work
+      const replayPayload = {
+        idempotency_key: 'idem_durable_1',
+        model_id: 'gemini-4-neon',
+        user_prompt: 'Create src/hello.ts and an icon',
+      };
       const replayStart = await app.inject({
         method: 'POST',
         url: '/v1/ai/runs',
-        headers: { authorization: `Bearer ${tokenA}` },
-        payload: {
-          idempotency_key: 'idem_durable_1',
-          model_id: 'gemini-4-neon',
-          user_prompt: 'Create src/hello.ts and an icon',
-        },
+        headers: proofHeaders(sessionA, 'POST', '/v1/ai/runs', replayPayload),
+        payload: replayPayload,
       });
       expect(replayStart.statusCode).toBe(200);
       expect(replayStart.json().idempotent_replay).toBe(true);
@@ -1837,8 +1904,9 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
 
       // Connect real SSE listener, read initial events, then abort connection mid-flight (simulate internet drop)
       const sseAbort = new AbortController();
-      const sseResp = await fetch(`${baseUrl}/v1/ai/runs/${runId}/events?after_seq=0`, {
-        headers: { authorization: `Bearer ${tokenA}` },
+      const ssePath = `/v1/ai/runs/${runId}/events?after_seq=0`;
+      const sseResp = await fetch(`${baseUrl}${ssePath}`, {
+        headers: proofHeaders(sessionA, 'GET', ssePath),
         signal: sseAbort.signal,
       });
       expect(sseResp.status).toBe(200);
@@ -1861,7 +1929,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
         const detail = await app.inject({
           method: 'GET',
           url: `/v1/ai/runs/${runId}`,
-          headers: { authorization: `Bearer ${tokenA}` },
+          headers: proofHeaders(sessionA, 'GET', `/v1/ai/runs/${runId}`),
         });
         if (detail.json().run?.status === 'completed') {
           completedRun = detail.json().run;
@@ -1881,15 +1949,16 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       const tenantBlocked = await app.inject({
         method: 'GET',
         url: `/v1/ai/runs/${runId}`,
-        headers: { authorization: `Bearer ${tokenB}` },
+        headers: proofHeaders(sessionB, 'GET', `/v1/ai/runs/${runId}`),
       });
       expect(tenantBlocked.statusCode).toBe(404);
 
       // Reconnect catch-up after offline gap (after_seq=1) replays ALL missed events without duplicating seq=1!
+      const syncPath = `/v1/ai/runs/sync?run_id=${encodeURIComponent(runId)}&after_seq=1`;
       const syncRes = await app.inject({
         method: 'GET',
-        url: `/v1/ai/runs/sync?run_id=${encodeURIComponent(runId)}&after_seq=1`,
-        headers: { authorization: `Bearer ${tokenA}` },
+        url: syncPath,
+        headers: proofHeaders(sessionA, 'GET', syncPath),
       });
       expect(syncRes.statusCode).toBe(200);
       const syncJson = syncRes.json();
@@ -1904,34 +1973,38 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
 
       // Acknowledge patch applied locally
       const patchId = completedRun.pending_patches[0].id;
+      const ackPath = `/v1/ai/runs/${runId}/patches/${patchId}/ack`;
+      const ackPayload = { status: 'applied' };
       const ackRes = await app.inject({
         method: 'POST',
-        url: `/v1/ai/runs/${runId}/patches/${patchId}/ack`,
-        headers: { authorization: `Bearer ${tokenA}` },
-        payload: { status: 'applied' },
+        url: ackPath,
+        headers: proofHeaders(sessionA, 'POST', ackPath, ackPayload),
+        payload: ackPayload,
       });
       expect(ackRes.statusCode).toBe(200);
       expect(ackRes.json().pending_patches[0].status).toBe('applied');
 
       // Replay SSE endpoint starting after_seq=1 returns all missed events and closes on terminal event
+      const replaySsePath = `/v1/ai/runs/${runId}/events?after_seq=1`;
       const replaySse = await app.inject({
         method: 'GET',
-        url: `/v1/ai/runs/${runId}/events?after_seq=1`,
-        headers: { authorization: `Bearer ${tokenA}` },
+        url: replaySsePath,
+        headers: proofHeaders(sessionA, 'GET', replaySsePath),
       });
       expect(replaySse.statusCode).toBe(200);
       expect(replaySse.body).not.toContain('"seq":1,"kind":"run_started"');
       expect(replaySse.body).toContain('"kind":"run_completed"');
 
       // Voice STT prefers Cloudflare Whisper Large v3 Turbo cleanly when configured
+      const sttPayload = {
+        audio_base64: Buffer.from('RIFF....WAVEfmt ').toString('base64'),
+        format: 'wav',
+      };
       const sttRes = await app.inject({
         method: 'POST',
         url: '/v1/voice/transcribe',
-        headers: { authorization: `Bearer ${tokenA}` },
-        payload: {
-          audio_base64: Buffer.from('RIFF....WAVEfmt ').toString('base64'),
-          format: 'wav',
-        },
+        headers: proofHeaders(sessionA, 'POST', '/v1/voice/transcribe', sttPayload),
+        payload: sttPayload,
       });
       expect(sttRes.statusCode).toBe(200);
       expect(sttRes.json().text).toBe('Salom Kai, Cloudflare Whisper tayyor!');
@@ -1990,19 +2063,25 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
 
     await db.query(`INSERT INTO users(id, email, display_name) VALUES ('usr_goal', 'goal@gmail.com', 'Goal User')`);
     const app = await buildCloudApp(db, { fetchFn: mockFetch });
-    const token = signAccessToken('usr_goal', 'goal@gmail.com');
+    const proofGoal = await issueDeviceProof(db, { userId: 'usr_goal' });
+    const goalSession = {
+      access_token: signAccessToken('usr_goal', 'goal@gmail.com', 900, proofGoal.device_id),
+      device_id: proofGoal.device_id,
+      client_binding_secret: proofGoal.client_binding_secret,
+    };
 
     try {
+      const startPayload = {
+        idempotency_key: 'idem_cloud_goal_1',
+        model_id: 'gemini-4-neon',
+        user_prompt: 'Build and verify all parts before finishing',
+        goal_mode: true,
+      };
       const startRes = await app.inject({
         method: 'POST',
         url: '/v1/ai/runs',
-        headers: { authorization: `Bearer ${token}` },
-        payload: {
-          idempotency_key: 'idem_cloud_goal_1',
-          model_id: 'gemini-4-neon',
-          user_prompt: 'Build and verify all parts before finishing',
-          goal_mode: true,
-        },
+        headers: proofHeaders(goalSession, 'POST', '/v1/ai/runs', startPayload),
+        payload: startPayload,
       });
       expect(startRes.statusCode).toBe(201);
       const runId = startRes.json().run_id as string;
@@ -2012,7 +2091,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
         const res = await app.inject({
           method: 'GET',
           url: `/v1/ai/runs/${runId}`,
-          headers: { authorization: `Bearer ${token}` },
+          headers: proofHeaders(goalSession, 'GET', `/v1/ai/runs/${runId}`),
         });
         const parsed = res.json();
         if (parsed.run?.status === 'completed' || parsed.run?.status === 'failed') {
@@ -2028,14 +2107,333 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       expect(detailJson.run.final_text).not.toContain('<!-- GOAL_COMPLETE -->');
       expect(stepCall).toBe(2);
       expect(seenBodies[1]).toContain('GOAL');
+      const syncPath = `/v1/ai/runs/sync?run_id=${encodeURIComponent(runId)}&after_seq=0`;
       const syncRes = await app.inject({
         method: 'GET',
-        url: `/v1/ai/runs/sync?run_id=${encodeURIComponent(runId)}&after_seq=0`,
-        headers: { authorization: `Bearer ${token}` },
+        url: syncPath,
+        headers: proofHeaders(goalSession, 'GET', syncPath),
       });
       const eventKinds = (syncRes.json().events || []).map((e: any) => e.kind);
       expect(eventKinds).toContain('goal_continuation_enforced');
     } finally {
+      await app.close();
+      await db.close();
+    }
+  });
+
+  it('routes RunCrate -> OpenCode -> NVIDIA NIM with Circuit Breaker failover and never uses gpt-oss 120B', async () => {
+    const breaker = new ProviderCircuitBreaker();
+    const seenUrls: string[] = [];
+    const seenModels: string[] = [];
+
+    // Ensure gpt-oss 120B is excluded from all routing tables
+    for (const models of [...Object.values(RUNCRATE_MODEL_MAP), ...Object.values(OPENCODE_MODEL_MAP)]) {
+      expect(models.some((m) => m.toLowerCase().includes('gpt-oss'))).toBe(false);
+    }
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      seenUrls.push(url);
+      seenModels.push(String(body.model || ''));
+
+      if (url.startsWith('https://api.runcrate.ai/v1')) {
+        expect(body.chat_template_kwargs).toBeUndefined();
+        return new Response(JSON.stringify({ error: { message: 'Weekly allowance reached ($0.00)' } }), {
+          status: 402,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.startsWith('https://opencode.ai/zen/v1')) {
+        return new Response(JSON.stringify({ error: { message: 'FreeTierError: CLI required' } }), {
+          status: 403,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.startsWith('https://integrate.api.nvidia.com/v1')) {
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: 'Handled via Tier 3 failover!' } }],
+            usage: { total_tokens: 55 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('unexpected', { status: 500 });
+    };
+
+    const res1 = await dispatchMultiProviderChat({
+      fetchFn: mockFetch,
+      body: { model: 'gemini-4-kripton', messages: [{ role: 'user', content: 'Design system' }] },
+      requestedModel: 'gemini-4-kripton',
+      effectiveEffort: 'high',
+      hasImages: false,
+      breaker,
+      env: {
+        RUNCRATE_API_KEY: 'rc_test_1',
+        OPENCODE_API_KEY: 'oc_test_1',
+        NVIDIA_NIM_API_KEY: 'nim_test_1',
+      },
+    });
+    expect(res1.upstreamResp?.status).toBe(200);
+    expect(res1.provider).toBe('nvidia_nim');
+    expect(res1.providerTier).toBe('tier3-core');
+    expect(res1.failoverCount).toBe(2);
+    expect(seenModels).toEqual(['zai-org/GLM-5.3', 'deepseek-v4.1-flash-free', 'stepfun-ai/step-5-preview']);
+    expect(breaker.isOpen('runcrate')).toBe(true);
+    expect(breaker.isOpen('opencode')).toBe(true);
+    expect(breaker.isOpen('nvidia_nim')).toBe(false);
+
+    // Subsequent call skips open RunCrate & OpenCode directly to NVIDIA NIM
+    seenModels.length = 0;
+    const res2 = await dispatchMultiProviderChat({
+      fetchFn: mockFetch,
+      body: { model: 'gemini-4-neon', messages: [{ role: 'user', content: 'Quick check' }] },
+      requestedModel: 'gemini-4-neon',
+      effectiveEffort: 'low',
+      hasImages: false,
+      breaker,
+      env: {
+        RUNCRATE_API_KEY: 'rc_test_1',
+        OPENCODE_API_KEY: 'oc_test_1',
+        NVIDIA_NIM_API_KEY: 'nim_test_1',
+      },
+    });
+    expect(res2.provider).toBe('nvidia_nim');
+    expect(res2.failoverCount).toBe(0);
+    expect(seenModels).toEqual(['minimaxai/minimax-m3.1-flash']);
+
+    // Vision requests skip OpenCode automatically even on a fresh breaker
+    const freshBreaker = new ProviderCircuitBreaker();
+    const visionModels: string[] = [];
+    const visionFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const body = JSON.parse(String(init?.body || '{}'));
+      visionModels.push(`${url}::${body.model}`);
+      if (url.includes('runcrate.ai')) {
+        return new Response(JSON.stringify({ error: 'busy' }), { status: 429 });
+      }
+      if (url.includes('opencode.ai')) {
+        throw new Error('OpenCode should be skipped for vision payloads!');
+      }
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+    const resVision = await dispatchMultiProviderChat({
+      fetchFn: visionFetch,
+      body: { model: 'gemini-4-hydrogen', messages: [{ role: 'user', content: 'img' }] },
+      requestedModel: 'gemini-4-hydrogen',
+      effectiveEffort: 'low',
+      hasImages: true,
+      breaker: freshBreaker,
+      env: {
+        RUNCRATE_API_KEY: 'rc_test_1',
+        OPENCODE_API_KEY: 'oc_test_1',
+        NVIDIA_NIM_API_KEY: 'nim_test_1',
+      },
+    });
+    expect(resVision.provider).toBe('nvidia_nim');
+    expect(visionModels.some((s) => s.includes('opencode.ai'))).toBe(false);
+    expect(visionModels[0]).toContain('zai-org/GLM-5.3-Flash');
+  });
+
+  it('enforces client proof anti-abuse and exposes Admin users/chats audit only to ADMIN_EMAILS', async () => {
+    const db = await createDatabase();
+    const prevRunCrate = process.env.RUNCRATE_API_KEY;
+    const prevOpenCode = process.env.OPENCODE_API_KEY;
+    const prevNim = process.env.NVIDIA_NIM_API_KEY;
+    const prevAdmins = process.env.ADMIN_EMAILS;
+
+    process.env.RUNCRATE_API_KEY = 'rc_audit_key';
+    delete process.env.OPENCODE_API_KEY;
+    process.env.NVIDIA_NIM_API_KEY = 'nim_audit_key';
+    process.env.ADMIN_EMAILS = 'qosimovaumida345@gmail.com';
+
+    const app = await buildCloudApp(db, {
+      verifyGoogleToken: async ({ id_token }) => {
+        if (id_token === 'admin') return { email: 'qosimovaumida345@gmail.com', name: 'Kai Admin' };
+        if (id_token === 'alice') return { email: 'alice.audit@gmail.com', name: 'Alice' };
+        throw new Error('bad tok');
+      },
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            choices: [{ message: { content: 'Audit logged reply', reasoning_content: 'Thought step' } }],
+            usage: { prompt_tokens: 15, completion_tokens: 25, total_tokens: 40 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+    });
+
+    try {
+      const adminSess = (
+        await app.inject({ method: 'POST', url: '/v1/auth/google', payload: { id_token: 'admin' } })
+      ).json();
+      const aliceSess = (
+        await app.inject({
+          method: 'POST',
+          url: '/v1/auth/google',
+          payload: { id_token: 'alice', client_app: 'gemini-bots-desktop', client_version: '1.0.8' },
+        })
+      ).json();
+      expect(aliceSess.device_id).toMatch(/^dev_/);
+      expect(aliceSess.client_binding_secret).toMatch(/^cbs_/);
+
+      const chatPayload = {
+        model: 'gemini-4-neon',
+        messages: [{ role: 'user', content: 'Audit this secret message for Kai' }],
+        stream: false,
+      };
+
+      // 1. Missing client proof headers -> 403
+      const missingProof = await app.inject({
+        method: 'POST',
+        url: '/v1/ai/chat/completions',
+        headers: { authorization: `Bearer ${aliceSess.access_token}` },
+        payload: chatPayload,
+      });
+      expect(missingProof.statusCode).toBe(403);
+      expect(missingProof.json().code).toBe('unauthorized_client_app');
+
+      // 2. Spoofed non-Studio client header (e.g. curl/8.0) -> 403
+      const curlSpoof = await app.inject({
+        method: 'POST',
+        url: '/v1/ai/chat/completions',
+        headers: buildSignedProofHeaders({
+          accessToken: aliceSess.access_token,
+          deviceId: aliceSess.device_id,
+          secret: aliceSess.client_binding_secret,
+          method: 'POST',
+          path: '/v1/ai/chat/completions',
+          body: chatPayload,
+          clientHeader: 'curl/8.4.0',
+        }),
+        payload: chatPayload,
+      });
+      expect(curlSpoof.statusCode).toBe(403);
+      expect(curlSpoof.json().code).toBe('unauthorized_client_app');
+
+      // 3. Tampered payload body -> 403 client_proof_invalid
+      const signedForOriginal = proofHeaders(aliceSess, 'POST', '/v1/ai/chat/completions', chatPayload);
+      const tampered = await app.inject({
+        method: 'POST',
+        url: '/v1/ai/chat/completions',
+        headers: signedForOriginal,
+        payload: { ...chatPayload, model: 'gemini-4-kripton' },
+      });
+      expect(tampered.statusCode).toBe(403);
+      expect(tampered.json().code).toBe('client_proof_invalid');
+
+      // 4. Expired timestamp -> 403 client_proof_expired
+      const expired = await app.inject({
+        method: 'POST',
+        url: '/v1/ai/chat/completions',
+        headers: buildSignedProofHeaders({
+          accessToken: aliceSess.access_token,
+          deviceId: aliceSess.device_id,
+          secret: aliceSess.client_binding_secret,
+          method: 'POST',
+          path: '/v1/ai/chat/completions',
+          body: chatPayload,
+          timestampSec: Math.floor(Date.now() / 1000) - 600,
+        }),
+        payload: chatPayload,
+      });
+      expect(expired.statusCode).toBe(403);
+      expect(expired.json().code).toBe('client_proof_expired');
+
+      // 5. Valid signed request succeeds via RunCrate (tier1-fast) & replay nonce is rejected
+      const replayHeaders = proofHeaders(aliceSess, 'POST', '/v1/ai/chat/completions', chatPayload);
+      const okChat = await app.inject({
+        method: 'POST',
+        url: '/v1/ai/chat/completions',
+        headers: replayHeaders,
+        payload: chatPayload,
+      });
+      expect(okChat.statusCode).toBe(200);
+      expect(okChat.headers['x-studio-provider-tier']).toBe('tier1-fast');
+
+      const replayed = await app.inject({
+        method: 'POST',
+        url: '/v1/ai/chat/completions',
+        headers: replayHeaders,
+        payload: chatPayload,
+      });
+      expect(replayed.statusCode).toBe(403);
+      expect(replayed.json().code).toBe('client_proof_replay');
+
+      // 6. Non-admin gets 403 on ALL new Admin endpoints
+      for (const ep of [
+        '/v1/admin/users',
+        `/v1/admin/users/${aliceSess.user.id}/chats`,
+        '/v1/admin/chats',
+        '/v1/admin/providers/health',
+      ]) {
+        const denied = await app.inject({
+          method: 'GET',
+          url: ep,
+          headers: { authorization: `Bearer ${aliceSess.access_token}` },
+        });
+        expect(denied.statusCode).toBe(403);
+      }
+
+      // 7. Admin views users, Alice's chats, global feed, and provider health
+      const usersRes = await app.inject({
+        method: 'GET',
+        url: '/v1/admin/users?sort=chats&q=alice',
+        headers: { authorization: `Bearer ${adminSess.access_token}` },
+      });
+      expect(usersRes.statusCode).toBe(200);
+      expect(usersRes.json().users).toHaveLength(1);
+      expect(usersRes.json().users[0].email).toBe('alice.audit@gmail.com');
+      expect(usersRes.json().users[0].total_chats).toBe(1);
+      expect(usersRes.json().users[0].active_devices).toBe(1);
+
+      const userChatsRes = await app.inject({
+        method: 'GET',
+        url: `/v1/admin/users/${aliceSess.user.id}/chats`,
+        headers: { authorization: `Bearer ${adminSess.access_token}` },
+      });
+      expect(userChatsRes.statusCode).toBe(200);
+      expect(userChatsRes.json().chats[0].user_message).toBe('Audit this secret message for Kai');
+      expect(userChatsRes.json().chats[0].assistant_response).toBe('Audit logged reply');
+      expect(userChatsRes.json().chats[0].provider_tier).toBe('tier1-fast');
+
+      const healthRes = await app.inject({
+        method: 'GET',
+        url: '/v1/admin/providers/health',
+        headers: { authorization: `Bearer ${adminSess.access_token}` },
+      });
+      expect(healthRes.statusCode).toBe(200);
+      expect(healthRes.json().providers.find((p: any) => p.provider === 'runcrate').success_count).toBe(1);
+
+      // 8. Admin revokes Alice's device -> Alice immediately gets 403 client_proof_revoked
+      const revokeRes = await app.inject({
+        method: 'POST',
+        url: `/v1/admin/devices/${aliceSess.device_id}/revoke`,
+        headers: { authorization: `Bearer ${adminSess.access_token}` },
+      });
+      expect(revokeRes.statusCode).toBe(200);
+
+      const postRevoke = await app.inject({
+        method: 'POST',
+        url: '/v1/ai/chat/completions',
+        headers: proofHeaders(aliceSess, 'POST', '/v1/ai/chat/completions', chatPayload),
+        payload: chatPayload,
+      });
+      expect(postRevoke.statusCode).toBe(403);
+      expect(postRevoke.json().code).toBe('client_proof_revoked');
+    } finally {
+      if (prevRunCrate === undefined) delete process.env.RUNCRATE_API_KEY;
+      else process.env.RUNCRATE_API_KEY = prevRunCrate;
+      if (prevOpenCode === undefined) delete process.env.OPENCODE_API_KEY;
+      else process.env.OPENCODE_API_KEY = prevOpenCode;
+      if (prevNim === undefined) delete process.env.NVIDIA_NIM_API_KEY;
+      else process.env.NVIDIA_NIM_API_KEY = prevNim;
+      if (prevAdmins === undefined) delete process.env.ADMIN_EMAILS;
+      else process.env.ADMIN_EMAILS = prevAdmins;
       await app.close();
       await db.close();
     }

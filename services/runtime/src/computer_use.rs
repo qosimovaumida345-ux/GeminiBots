@@ -3344,7 +3344,7 @@ mod win32_desktop {
     }
 
     #[derive(Clone)]
-    struct WinInfo {
+    pub(super) struct WinInfo {
         hwnd: HWND,
         pid: u32,
         process_name: String,
@@ -5163,12 +5163,14 @@ mod win32_desktop {
         let rect_sig = (tw.rect.left, tw.rect.top, tw.rect.right, tw.rect.bottom);
         let needle = UiaCoordCache::normalize_selector(selector);
 
+        let mut had_cached = false;
         if let Some(cache_arc) = uia_cache {
             let cached_opt = cache_arc
                 .lock()
                 .ok()
                 .and_then(|mut c| c.lookup(hwnd_key, &tw.title, rect_sig, &needle));
             if let Some(cached) = cached_opt {
+                had_cached = true;
                 if let Ok(pt_el) = unsafe {
                     automation.ElementFromPoint(WinRsPoint {
                         x: cached.cx,
@@ -5195,24 +5197,27 @@ mod win32_desktop {
                         if name_matches || no_named_mismatch {
                             return Some((pt_el, cached.cx, cached.cy, cached.matched_name, true));
                         }
-                        if let Ok(mut c) = cache_arc.lock() {
-                            c.invalidate_hwnd(hwnd_key);
-                        }
-                    } else if let Some((el, _, _, _, _)) =
-                        try_uia_find_by_selector(automation, tw.hwnd, selector)
-                    {
-                        // Window is obscured behind another window, but bounds/title still match cache.
-                        return Some((el, cached.cx, cached.cy, cached.matched_name, true));
                     }
-                } else if let Some((el, _, _, _, _)) =
-                    try_uia_find_by_selector(automation, tw.hwnd, selector)
-                {
-                    return Some((el, cached.cx, cached.cy, cached.matched_name, true));
                 }
             }
         }
 
-        let (el, cx, cy, matched, brect) = try_uia_find_by_selector(automation, tw.hwnd, selector)?;
+        if had_cached {
+            if let Some(cache_arc) = uia_cache {
+                if let Ok(mut c) = cache_arc.lock() {
+                    c.invalidate_hwnd(hwnd_key);
+                }
+            }
+        }
+
+        let (el, cx, cy, matched, brect) =
+            match try_uia_find_by_selector(automation, tw.hwnd, selector) {
+                Some(found) => found,
+                None => {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    try_uia_find_by_selector(automation, tw.hwnd, selector)?
+                }
+            };
         if let Some(cache_arc) = uia_cache {
             if let Ok(mut c) = cache_arc.lock() {
                 c.insert(
@@ -6587,11 +6592,12 @@ mod win32_desktop {
                                     }
                                 }
                                 uia_selected_el = Some(sel_el);
-                                log_summary = if cache_hit {
-                                    format!("Targeted cached UIA selector '{matched}' for {action}")
-                                } else {
-                                    format!("Targeted UIA selector '{matched}' for {action}")
-                                };
+                                tracing::debug!(
+                                    cache_hit,
+                                    selector = %matched,
+                                    action = %action,
+                                    "Targeted UIA selector"
+                                );
                             } else {
                                 return Err(anyhow!(
                                     "Could not find UIA control matching selector '{sel}' in '{}'",

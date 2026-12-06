@@ -152,12 +152,24 @@ pub fn build_router(state: AppState) -> Router {
             "/api/cloud/admin/codes",
             get(api_cloud_admin_list_codes).post(api_cloud_admin_create_code),
         )
+        .route("/api/cloud/admin/users", get(api_cloud_admin_users))
+        .route("/api/cloud/admin/users/:user_id/chats", get(api_cloud_admin_user_chats))
+        .route("/api/cloud/admin/chats", get(api_cloud_admin_chats))
+        .route(
+            "/api/cloud/admin/devices/:device_id/revoke",
+            post(api_cloud_admin_revoke_device),
+        )
+        .route(
+            "/api/cloud/admin/providers/health",
+            get(api_cloud_admin_providers_health),
+        )
         .route("/api/workspaces", get(list_workspaces).post(select_workspace))
         .route("/api/workspaces/remove", post(remove_workspace))
         .route("/api/workspaces/:id", delete(delete_workspace))
         .route("/api/workspaces/tree", post(workspace_tree))
         .route("/api/workspaces/tasks", post(workspace_tasks))
         .route("/api/workspaces/rules", get(api_get_workspace_rules).put(api_put_workspace_rules))
+        .route("/api/workspace/bootstrap-agents-md", post(api_bootstrap_agents_md))
         .route("/api/workspaces/prompts", get(api_get_workspace_prompts))
         .route("/api/workspaces/errors", get(api_get_workspace_errors))
         .route("/api/workspaces/git", get(api_get_workspace_git))
@@ -4515,11 +4527,26 @@ async fn proxy_cloud_json(
         .map_err(|e| err_resp(e.into()))?;
 
     let url = format!("{}{}", cloud_base_url(), path);
+    let body_bytes = match body {
+        Some(ref b) => serde_json::to_vec(b).unwrap_or_default(),
+        None => Vec::new(),
+    };
     let mut refreshed = false;
     loop {
-        let mut req = client.request(method.clone(), &url).bearer_auth(&jwt);
-        if let Some(ref b) = body {
-            req = req.json(b);
+        let proof_headers = crate::google_auth::build_cloud_proof_headers(
+            db,
+            method.as_str(),
+            path,
+            &body_bytes,
+        );
+        let mut req = client
+            .request(method.clone(), &url)
+            .headers(proof_headers)
+            .bearer_auth(&jwt);
+        if body.is_some() {
+            req = req
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body_bytes.clone());
         }
         let resp = req.send().await.map_err(|e| {
             (
@@ -4782,6 +4809,68 @@ async fn api_cloud_admin_list_codes(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
     proxy_cloud_json(&state.db, reqwest::Method::GET, "/v1/admin/codes", None).await
+}
+
+async fn api_cloud_admin_users(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let path = match raw_query {
+        Some(q) if !q.is_empty() => format!("/v1/admin/users?{q}"),
+        _ => "/v1/admin/users".to_string(),
+    };
+    proxy_cloud_json(&state.db, reqwest::Method::GET, &path, None).await
+}
+
+async fn api_cloud_admin_user_chats(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(user_id): AxPath<String>,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let encoded_uid: String =
+        url::form_urlencoded::byte_serialize(user_id.as_bytes()).collect();
+    let path = match raw_query {
+        Some(q) if !q.is_empty() => format!("/v1/admin/users/{encoded_uid}/chats?{q}"),
+        _ => format!("/v1/admin/users/{encoded_uid}/chats"),
+    };
+    proxy_cloud_json(&state.db, reqwest::Method::GET, &path, None).await
+}
+
+async fn api_cloud_admin_chats(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let path = match raw_query {
+        Some(q) if !q.is_empty() => format!("/v1/admin/chats?{q}"),
+        _ => "/v1/admin/chats".to_string(),
+    };
+    proxy_cloud_json(&state.db, reqwest::Method::GET, &path, None).await
+}
+
+async fn api_cloud_admin_revoke_device(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(device_id): AxPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let encoded_did: String =
+        url::form_urlencoded::byte_serialize(device_id.as_bytes()).collect();
+    let path = format!("/v1/admin/devices/{encoded_did}/revoke");
+    proxy_cloud_json(&state.db, reqwest::Method::POST, &path, Some(json!({}))).await
+}
+
+async fn api_cloud_admin_providers_health(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    proxy_cloud_json(&state.db, reqwest::Method::GET, "/v1/admin/providers/health", None).await
 }
 
 #[derive(Deserialize)]
@@ -6235,6 +6324,40 @@ async fn api_put_workspace_rules(
         "path": ".geminibots/rules.md",
         "bytes": b.content.len(),
     })))
+}
+
+#[derive(Deserialize)]
+struct BootstrapAgentsBody {
+    workspace_root: String,
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
+    overwrite: bool,
+}
+
+async fn api_bootstrap_agents_md(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<BootstrapAgentsBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let ws = dunce_canonicalize(Path::new(&b.workspace_root)).map_err(|e| err_resp(e.into()))?;
+    let mut info = crate::harness::detect_workspace_commands(&ws);
+    let target = ws.join("AGENTS.md");
+    let already_exists = target.is_file();
+    let md = info["markdown"].as_str().unwrap_or("").to_string();
+    let mut written = false;
+    if !b.dry_run && (!already_exists || b.overwrite) {
+        std::fs::write(&target, md.as_bytes()).map_err(|e| err_resp(e.into()))?;
+        written = true;
+    }
+    if let Some(obj) = info.as_object_mut() {
+        obj.insert("dry_run".to_string(), json!(b.dry_run));
+        obj.insert("already_exists".to_string(), json!(already_exists));
+        obj.insert("written".to_string(), json!(written));
+        obj.insert("path".to_string(), json!("AGENTS.md"));
+    }
+    Ok(Json(info))
 }
 
 #[derive(Deserialize)]

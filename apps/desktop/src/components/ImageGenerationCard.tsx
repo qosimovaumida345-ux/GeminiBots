@@ -268,6 +268,8 @@ export const ImageGenerationCard: React.FC<Props> = ({
 
   if (isGenerating && job) {
     const labelCount = job.n > 1 ? `Creating ${job.n} images` : t('image.generating');
+    const stageLabel =
+      percent < 30 ? 'Composing prompt' : percent < 72 ? 'Rendering details' : 'Polishing output';
     return (
       <div className="image-gen-card" data-testid="image-gen-card" role="status" aria-live="polite">
         <div className="image-gen-header">
@@ -291,9 +293,15 @@ export const ImageGenerationCard: React.FC<Props> = ({
             data-testid="image-gen-canvas"
             aria-label={labelCount}
           />
+          <span className="image-gen-stage-label" data-testid="image-gen-stage-label">
+            {stageLabel}
+          </span>
           <div className="image-gen-pill" data-testid="image-gen-percent">
             <span className="image-gen-pill-dot" aria-hidden="true" />
             <span>{percent}%</span>
+          </div>
+          <div className="image-gen-progress-track" aria-hidden="true">
+            <div className="image-gen-progress-fill" style={{ width: `${percent}%` }} />
           </div>
         </div>
       </div>
@@ -465,17 +473,40 @@ export const ImageGenerationCard: React.FC<Props> = ({
         >
           <div className="image-gen-lightbox-inner" onClick={(e) => e.stopPropagation()}>
             <div className="image-gen-lightbox-bar">
-              <span className="image-gen-caption" style={{ color: '#e5e7eb' }}>
+              <span className="image-gen-caption" style={{ color: '#e5e7eb', flex: 1, minWidth: 0 }}>
                 {effectiveImages[lightboxIdx].prompt}
               </span>
-              <button
-                type="button"
-                className="icon-btn"
-                aria-label="Close image preview"
-                onClick={() => setLightboxIdx(null)}
-              >
-                <X size={16} />
-              </button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="pill-btn"
+                  data-testid="image-gen-lightbox-download"
+                  onClick={() => void handleDownload(effectiveImages[lightboxIdx])}
+                >
+                  <Download size={13} /> Download
+                </button>
+                <button
+                  type="button"
+                  className="pill-btn"
+                  data-testid="image-gen-lightbox-copy"
+                  onClick={() => void handleCopy(effectiveImages[lightboxIdx])}
+                >
+                  {copiedId === effectiveImages[lightboxIdx].id ? (
+                    <Check size={13} />
+                  ) : (
+                    <Copy size={13} />
+                  )}
+                  {copiedId === effectiveImages[lightboxIdx].id ? 'Copied' : 'Copy'}
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label="Close image preview"
+                  onClick={() => setLightboxIdx(null)}
+                >
+                  <X size={16} />
+                </button>
+              </div>
             </div>
             <img
               src={resolveUrl(effectiveImages[lightboxIdx].url)}

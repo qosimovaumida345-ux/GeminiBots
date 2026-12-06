@@ -658,6 +658,9 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
   const visorSheenId = `botVisorSheen_${uid}`;
   const visorScanId = `botVisorScan_${uid}`;
   const shadowFilterId = `botShadow_${uid}`;
+  const santaRedId = `santaRed_${uid}`;
+  const santaTrimId = `santaTrim_${uid}`;
+  const santaPomId = `santaPom_${uid}`;
 
   const svgRef = useRef<SVGSVGElement | null>(null);
   const bodyGroupRef = useRef<SVGGElement | null>(null);
@@ -737,6 +740,14 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
   const eyeBaseY = shape === 'teardrop' ? 61 : 55;
   const leftEyeX = 48;
   const rightEyeX = 72;
+  const santaTransform =
+    shape === 'bunny'
+      ? 'translate(6, -2) rotate(-6 60 22) scale(0.88)'
+      : shape === 'star' || shape === 'capsule' || shape === 'crystal' || shape === 'gem' || shape === 'teardrop'
+        ? 'translate(0, -3.5) rotate(-5 60 22)'
+        : shape === 'pebble' || shape === 'robot' || shape === 'shield' || shape === 'cat' || shape === 'owl' || shape === 'fox' || shape === 'crown'
+          ? 'translate(0, 1) rotate(-4 60 22)'
+          : 'translate(0, -1) rotate(-5 60 22)';
 
   useEffect(() => {
     const syncMotion = () => {
@@ -1433,6 +1444,21 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
           <stop offset="50%" stopColor="rgba(147, 197, 253, 0.36)" />
           <stop offset="100%" stopColor="rgba(96, 165, 250, 0)" />
         </linearGradient>
+        <linearGradient id={santaRedId} x1="12%" y1="8%" x2="88%" y2="92%">
+          <stop offset="0%" stopColor="#F87171" />
+          <stop offset="46%" stopColor="#DC2626" />
+          <stop offset="100%" stopColor="#991B1B" />
+        </linearGradient>
+        <linearGradient id={santaTrimId} x1="0%" y1="0%" x2="0%" y2="100%">
+          <stop offset="0%" stopColor="#FFFFFF" />
+          <stop offset="65%" stopColor="#E2E8F0" />
+          <stop offset="100%" stopColor="#CBD5E1" />
+        </linearGradient>
+        <radialGradient id={santaPomId} cx="38%" cy="35%" r="65%">
+          <stop offset="0%" stopColor="#FFFFFF" />
+          <stop offset="68%" stopColor="#E0F2FE" />
+          <stop offset="100%" stopColor="#CBD5E1" />
+        </radialGradient>
         <clipPath id={clipId}>
           <path d={shapePath} />
         </clipPath>
@@ -1613,6 +1639,51 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
 
         {renderEyes()}
         {renderMouth()}
+
+        {/* Qorbobo Festive Red Santa Hat */}
+        <g
+          className="bot-santa-hat"
+          data-testid="bot-santa-hat"
+          pointerEvents="none"
+          transform={santaTransform}
+        >
+          {/* Soft brim shadow on head */}
+          <ellipse cx="60" cy="24.5" rx="22" ry="4.2" fill="rgba(2, 6, 23, 0.34)" />
+          {/* Curved red velvet cone drooping gracefully right */}
+          <path
+            d="M 39 20 C 42 5 57 -4 74 -1 C 83 1 89 8 88 15 C 83 11 77 10 73 14 C 75 16 77 18 79 20 Z"
+            fill={`url(#${santaRedId})`}
+            stroke="rgba(127, 29, 29, 0.72)"
+            strokeWidth="1.2"
+            strokeLinejoin="round"
+          />
+          {/* Plush highlight along upper fold */}
+          <path
+            d="M 46 16 C 50 5 62 -1 74 2"
+            fill="none"
+            stroke="rgba(254, 202, 202, 0.55)"
+            strokeWidth="2.1"
+            strokeLinecap="round"
+          />
+          {/* Fluffy scalloped white fur brim */}
+          <path
+            d="M 36 20 C 35 16 40 13 45 15 C 49 12 56 12 60 15 C 65 12 72 12 76 15 C 81 13 85 16 84 20 C 85 24 80 26 75 24.5 C 70 26 64 26 60 24.5 C 55 26 49 26 45 24.5 C 40 26 35 24 36 20 Z"
+            fill={`url(#${santaTrimId})`}
+            stroke="rgba(186, 230, 253, 0.7)"
+            strokeWidth="1.05"
+            strokeLinejoin="round"
+          />
+          {/* Fluffy pom-pom ball */}
+          <circle
+            cx="89.5"
+            cy="14.5"
+            r="5.6"
+            fill={`url(#${santaPomId})`}
+            stroke="rgba(186, 230, 253, 0.78)"
+            strokeWidth="0.95"
+          />
+          <circle cx="87.8" cy="12.6" r="1.6" fill="rgba(255, 255, 255, 0.9)" />
+        </g>
       </g>
     </svg>
   );

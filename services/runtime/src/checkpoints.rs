@@ -138,8 +138,9 @@ fn is_ignored_dir_entry(entry: &DirEntry, root: &Path) -> bool {
         return false;
     }
     let name = entry.file_name().to_string_lossy();
+    let lower = name.to_ascii_lowercase();
     if matches!(
-        name.as_ref(),
+        lower.as_str(),
         ".git"
             | "node_modules"
             | "target"
@@ -149,6 +150,20 @@ fn is_ignored_dir_entry(entry: &DirEntry, root: &Path) -> bool {
             | ".turbo"
             | ".venv"
             | "__pycache__"
+            | ".geminibots"
+            | ".gemini-bots"
+            | ".vite"
+            | ".cache"
+            | ".parcel-cache"
+            | ".pytest_cache"
+            | ".mypy_cache"
+            | ".ruff_cache"
+            | ".svelte-kit"
+            | ".nuxt"
+            | ".output"
+            | "coverage"
+            | "playwright-report"
+            | "test-results"
     ) {
         return true;
     }
@@ -163,6 +178,26 @@ fn is_ignored_dir_entry(entry: &DirEntry, root: &Path) -> bool {
         }
     }
     false
+}
+
+fn is_ignored_file_entry(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if matches!(lower.as_str(), ".ds_store" | "thumbs.db" | "desktop.ini") {
+        return true;
+    }
+    lower.ends_with(".tmp")
+        || lower.ends_with(".temp")
+        || lower.ends_with(".swp")
+        || lower.ends_with(".swo")
+        || lower.ends_with('~')
+        || lower.ends_with(".bak")
+        || lower.ends_with(".log")
+        || lower.ends_with(".tsbuildinfo")
+        || lower.ends_with(".db-wal")
+        || lower.ends_with(".db-shm")
+        || lower.ends_with(".db-journal")
+        || lower.ends_with(".sqlite-wal")
+        || lower.ends_with(".sqlite-shm")
 }
 
 fn modified_ms(meta: &std::fs::Metadata) -> i64 {
@@ -186,6 +221,10 @@ fn collect_workspace_files(workspace_root: &Path, max_bytes: u64) -> Result<Vec<
 
     for entry in walker.flatten() {
         if !entry.file_type().is_file() {
+            continue;
+        }
+        let fname = entry.file_name().to_string_lossy();
+        if is_ignored_file_entry(&fname) {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
@@ -1005,6 +1044,38 @@ mod tests {
         // Ack clears pending edits and advances baseline
         let acked = ack_external_edits(&ws, None).unwrap();
         assert_eq!(acked, 1);
+        assert!(scan_external_edits(&ws).unwrap().is_empty());
+    }
+
+    #[test]
+    fn external_edit_watcher_ignores_runtime_scratchpad_and_transient_files() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("ws_ignore_test");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/main.ts"), "export const v = 1;\n").unwrap();
+
+        ensure_baseline(&ws);
+        assert!(scan_external_edits(&ws).unwrap().is_empty());
+
+        // Agent scratchpad, bundler cache, logs, SQLite WAL, and tsbuildinfo must NEVER trigger external edits
+        std::fs::create_dir_all(ws.join(".geminibots")).unwrap();
+        std::fs::create_dir_all(ws.join(".vite")).unwrap();
+        std::fs::write(ws.join(".geminibots/scratchpad.md"), "# Notes\n").unwrap();
+        std::fs::write(ws.join(".vite/deps.js"), "// bundled\n").unwrap();
+        std::fs::write(ws.join("dev.log"), "running\n").unwrap();
+        std::fs::write(ws.join("app.db-wal"), "wal-bytes").unwrap();
+        std::fs::write(ws.join("tsconfig.tsbuildinfo"), "{}").unwrap();
+        assert!(
+            scan_external_edits(&ws).unwrap().is_empty(),
+            "Transient/runtime/cache files must not spam external edits"
+        );
+
+        // Genuine external source modification still surfaces cleanly
+        std::fs::write(ws.join("src/main.ts"), "export const v = 2;\n").unwrap();
+        let edits = scan_external_edits(&ws).unwrap();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].path, "src/main.ts");
+        assert_eq!(ack_external_edits(&ws, None).unwrap(), 1);
         assert!(scan_external_edits(&ws).unwrap().is_empty());
     }
 }

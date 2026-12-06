@@ -350,8 +350,11 @@ impl AgentTeamCoordinator {
                 } else {
                     format!("\nOWNED FILE SCOPE (do NOT modify files outside): {}", owned_paths.join(", "))
                 };
+                let scratch_note = crate::harness::read_workspace_scratchpad(&ctx.workspace_root)
+                    .map(|s| format!("\n\n<shared_scratchpad>\n{s}\n</shared_scratchpad>"))
+                    .unwrap_or_default();
                 let sys_prompt = format!(
-                    "{persona_base}\n\nYou are team member '{display_name}' ({role}), spawned by Coordinator '{}'.\n{mode_rules}{owned_note}{rules_block}",
+                    "{persona_base}\n\nYou are team member '{display_name}' ({role}), spawned by Coordinator '{}'.\n{mode_rules}{owned_note}{rules_block}{scratch_note}",
                     ctx.caller_bot_name
                 );
 
@@ -530,6 +533,7 @@ impl AgentTeamCoordinator {
                         model_id,
                         display_name: display_name.clone(),
                         bot_id: bot_id.clone(),
+                        task_id: Some(mid_c.clone()),
                         allow_write,
                         owned_paths,
                         max_steps: ctx.max_worker_steps.clamp(4, 16),
@@ -876,6 +880,201 @@ fn member_summary_json(m: &TeamMemberState) -> Value {
     })
 }
 
+pub fn summarize_tool_call(tool_name: &str, args: &Value) -> (String, String, Option<String>) {
+    let pick_path = || {
+        args.get("path")
+            .or_else(|| args.get("file_path"))
+            .or_else(|| args.get("target_path"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
+    match tool_name {
+        "terminal_exec" => {
+            let exe = args.get("executable").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let args_vec: Vec<&str> = args
+                .get("args")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect())
+                .unwrap_or_default();
+            let raw_cmd = args
+                .get("command")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|| format!("{} {}", exe, args_vec.join(" ")).trim().to_string());
+            let cmd = if raw_cmd.is_empty() { "terminal command".to_string() } else { raw_cmd };
+            let cwd = args.get("cwd").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+            let detail = match cwd {
+                Some(dir) => format!("$ {cmd} (in {dir})"),
+                None => format!("$ {cmd}"),
+            };
+            ("terminal".to_string(), detail, Some(cmd))
+        }
+        "bg_shell_start" => {
+            let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("background shell").trim();
+            ("terminal".to_string(), format!("bg $ {cmd}"), Some(cmd.to_string()))
+        }
+        "bg_shell_read" => {
+            let id = args.get("session_id").or_else(|| args.get("id")).and_then(|v| v.as_str()).unwrap_or("shell");
+            ("terminal".to_string(), format!("Read bg shell `{id}`"), Some(id.to_string()))
+        }
+        "bg_shell_stop" => {
+            let id = args.get("session_id").or_else(|| args.get("id")).and_then(|v| v.as_str()).unwrap_or("shell");
+            ("terminal".to_string(), format!("Stop bg shell `{id}`"), Some(id.to_string()))
+        }
+        "read_file_range" | "read_file" => {
+            let p = pick_path().unwrap_or_else(|| "file".to_string());
+            let s = args.get("start_line").and_then(|v| v.as_u64());
+            let e = args.get("end_line").and_then(|v| v.as_u64());
+            let range = match (s, e) {
+                (Some(a), Some(b)) => format!(" (L{a}-L{b})"),
+                (Some(a), None) => format!(" (from L{a})"),
+                _ => String::new(),
+            };
+            ("read".to_string(), format!("Read {p}{range}"), Some(p))
+        }
+        "grep_text" => {
+            let q = args
+                .get("query")
+                .or_else(|| args.get("pattern"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let sub = args.get("path_prefix").or_else(|| args.get("path")).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+            let detail = match sub {
+                Some(dir) => format!("Grep \"{q}\" in {dir}"),
+                None => format!("Grep \"{q}\""),
+            };
+            ("search".to_string(), detail, Some(q.to_string()))
+        }
+        "symbol_search" => {
+            let sym = args.get("query").or_else(|| args.get("symbol")).and_then(|v| v.as_str()).unwrap_or("").trim();
+            ("search".to_string(), format!("Symbol search `{sym}`"), Some(sym.to_string()))
+        }
+        "folder_tree" => {
+            let depth = args.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(4);
+            ("analyze".to_string(), format!("Scan folder tree (depth {depth})"), pick_path())
+        }
+        "glob_files" => {
+            let pat = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("**/*");
+            ("analyze".to_string(), format!("List files matching `{pat}`"), Some(pat.to_string()))
+        }
+        "repo_map" => ("analyze".to_string(), "Map repository symbols & layout".to_string(), pick_path()),
+        "code_outline" => {
+            let p = pick_path().unwrap_or_else(|| "file".to_string());
+            ("analyze".to_string(), format!("Analyze code outline: {p}"), Some(p))
+        }
+        "git_inspect" => {
+            let mode = args.get("mode").or_else(|| args.get("action")).and_then(|v| v.as_str()).unwrap_or("status");
+            ("analyze".to_string(), format!("Git inspect ({mode})"), Some(mode.to_string()))
+        }
+        "workspace_diagnostics" => {
+            let target = pick_path();
+            let detail = match &target {
+                Some(p) => format!("Run diagnostics on {p}"),
+                None => "Run workspace diagnostics".to_string(),
+            };
+            ("analyze".to_string(), detail, target)
+        }
+        "audit_packages" => ("analyze".to_string(), "Audit workspace dependencies".to_string(), None),
+        "edit_file_block" | "edit_file_lines" | "apply_patch" | "write_file" => {
+            let p = pick_path().unwrap_or_else(|| "file".to_string());
+            let verb = if tool_name == "write_file" { "Write" } else { "Edit" };
+            ("edit".to_string(), format!("{verb} {p}"), Some(p))
+        }
+        "delete_file" | "revert_patch" => {
+            let p = pick_path().unwrap_or_else(|| "file".to_string());
+            let verb = if tool_name == "delete_file" { "Delete" } else { "Revert" };
+            ("edit".to_string(), format!("{verb} {p}"), Some(p))
+        }
+        "web_search" => {
+            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("").trim();
+            ("web".to_string(), format!("Web search: {q}"), Some(q.to_string()))
+        }
+        "browser_run" | "verify_ui" => {
+            let act = args.get("action").or_else(|| args.get("url")).and_then(|v| v.as_str()).unwrap_or(tool_name);
+            ("web".to_string(), format!("{tool_name}: {act}"), Some(act.to_string()))
+        }
+        "computer_use" => {
+            let act = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .unwrap_or_else(|| {
+                    let count = args.get("actions").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(1);
+                    format!("{count} action(s)")
+                });
+            ("computer".to_string(), format!("Computer control: {act}"), Some(act))
+        }
+        "agent_team_spawn" => {
+            let names: Vec<String> = args
+                .get("members")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|m| m.get("name").and_then(|n| n.as_str()).map(|s| format!("@{s}")))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let detail = if names.is_empty() {
+                "Spawn agent teammates".to_string()
+            } else {
+                format!("Spawn team: {}", names.join(", "))
+            };
+            ("team".to_string(), detail, None)
+        }
+        "agent_team_wait" => ("team".to_string(), "Await teammate updates".to_string(), None),
+        "agent_team_send" => {
+            let member = args.get("member").and_then(|v| v.as_str()).unwrap_or("teammate");
+            ("team".to_string(), format!("Review & message @{member}"), Some(member.to_string()))
+        }
+        "agent_team_status" => ("team".to_string(), "Check team progress".to_string(), None),
+        "delegate_subagents" => ("team".to_string(), "Delegate parallel specialist subtasks".to_string(), None),
+        _ => ("tool".to_string(), tool_name.to_string(), pick_path()),
+    }
+}
+
+pub fn summarize_tool_result(tool_name: &str, raw_out: &str) -> (bool, Option<i32>, String) {
+    let trimmed = raw_out.trim();
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        if tool_name == "terminal_exec" || val.get("exit_code").is_some() {
+            let code_i64 = val.get("exit_code").and_then(|v| v.as_i64());
+            let code = code_i64.map(|c| c as i32);
+            let timed_out = val.get("timed_out").and_then(|v| v.as_bool()).unwrap_or(false);
+            let canceled = val.get("canceled").and_then(|v| v.as_bool()).unwrap_or(false);
+            let ok = code == Some(0) && !timed_out && !canceled;
+            let raw_text = val
+                .get("full_log")
+                .or_else(|| val.get("stderr"))
+                .or_else(|| val.get("stdout"))
+                .or_else(|| val.get("stderr_preview"))
+                .or_else(|| val.get("stdout_preview"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let preview_lines: Vec<&str> = raw_text.lines().rev().take(6).collect();
+            let ordered: String = preview_lines.into_iter().rev().collect::<Vec<_>>().join("\n");
+            let preview: String = ordered.chars().take(320).collect();
+            return (ok, code, preview);
+        }
+        let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or_else(|| {
+            val.get("error").is_none()
+        });
+        let preview = val
+            .get("error")
+            .or_else(|| val.get("summary"))
+            .or_else(|| val.get("message"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.chars().take(320).collect())
+            .unwrap_or_else(|| trimmed.chars().take(240).collect());
+        return (ok, None, preview);
+    }
+    let is_err = trimmed.starts_with("Error:") || trimmed.starts_with("Failed:");
+    (!is_err, None, trimmed.chars().take(280).collect())
+}
+
 pub struct WorkerExecInput {
     pub db: Arc<Database>,
     pub event_bus: Option<(String, broadcast::Sender<RunEvent>)>,
@@ -884,6 +1083,7 @@ pub struct WorkerExecInput {
     pub model_id: String,
     pub display_name: String,
     pub bot_id: Option<String>,
+    pub task_id: Option<String>,
     pub allow_write: bool,
     pub owned_paths: Vec<String>,
     pub max_steps: usize,
@@ -1104,11 +1304,46 @@ pub async fn execute_scoped_worker_loop(
     let mut was_canceled = *cancel_rx.borrow();
     let eff_steps = input.max_steps.clamp(2, 16);
 
+    let emit_progress = |phase: &str,
+                         detail: &str,
+                         extra: Option<Value>| {
+        if let Some((ref rid, ref bus)) = input.event_bus {
+            let mut payload = json!({
+                "task_id": input.task_id,
+                "bot_id": input.bot_id,
+                "bot_name": input.display_name,
+                "phase": phase,
+                "detail": detail,
+            });
+            if let (Some(obj), Some(Value::Object(ext))) = (payload.as_object_mut(), extra) {
+                for (k, v) in ext {
+                    obj.insert(k, v);
+                }
+            }
+            let _ = emit_run_event_raw(
+                &input.db,
+                bus,
+                rid,
+                "subagent_progress",
+                Some(&input.display_name),
+                None,
+                &format!("@{}: {}", input.display_name, detail),
+                None,
+                payload,
+            );
+        }
+    };
+
     for _wstep in 0..eff_steps {
         if *cancel_rx.borrow() {
             was_canceled = true;
             break;
         }
+        emit_progress(
+            "thinking",
+            &format!("Step {} — analyzing & planning...", _wstep + 1),
+            Some(json!({ "step": _wstep + 1 })),
+        );
         let mut cw = cancel_rx.clone();
         let resp = tokio::select! {
             _ = async {
@@ -1162,6 +1397,19 @@ pub async fn execute_scoped_worker_loop(
 
                 for tc in comp.tool_calls {
                     let a: Value = serde_json::from_str(&tc.arguments_json).unwrap_or(json!({}));
+                    let (cat, detail, target) = summarize_tool_call(&tc.name, &a);
+                    emit_progress(
+                        "tool_started",
+                        &detail,
+                        Some(json!({
+                            "step": _wstep + 1,
+                            "tool": tc.name,
+                            "tool_call_id": tc.id,
+                            "category": cat,
+                            "target": target,
+                            "command": if tc.name == "terminal_exec" { target.clone() } else { None::<String> },
+                        })),
+                    );
                     let raw_out = execute_worker_tool_call(
                         &input,
                         &tc.id,
@@ -1173,6 +1421,23 @@ pub async fn execute_scoped_worker_loop(
                         &mut changed_files,
                     )
                     .await;
+                    let (ok, exit_code, preview) = summarize_tool_result(&tc.name, &raw_out);
+                    emit_progress(
+                        "tool_completed",
+                        &detail,
+                        Some(json!({
+                            "step": _wstep + 1,
+                            "tool": tc.name,
+                            "tool_call_id": tc.id,
+                            "category": cat,
+                            "target": target,
+                            "command": if tc.name == "terminal_exec" { target.clone() } else { None::<String> },
+                            "ok": ok,
+                            "exit_code": exit_code,
+                            "output_preview": preview,
+                            "changed_files": changed_files.clone(),
+                        })),
+                    );
                     let bounded_out = if let Some((ref rid, _)) = input.event_bus {
                         format_dual_form_tool_output(&input.db, rid, &tc.id, &tc.name, &raw_out).prompt_text
                     } else {
@@ -1918,5 +2183,32 @@ mod tests {
             .unwrap();
         assert_eq!(waited2["running_count"], 0);
         assert!(std::fs::read_to_string(ws.join("frontend").join("Button.tsx")).unwrap().contains("label: string"));
+    }
+
+    #[test]
+    fn summarize_tool_call_and_result_extract_exact_commands_and_files() {
+        let (cat, detail, target) = summarize_tool_call(
+            "terminal_exec",
+            &json!({ "executable": "cargo", "args": ["test", "--lib"], "cwd": "services/runtime" }),
+        );
+        assert_eq!(cat, "terminal");
+        assert_eq!(detail, "$ cargo test --lib (in services/runtime)");
+        assert_eq!(target.as_deref(), Some("cargo test --lib"));
+
+        let (cat_r, detail_r, target_r) = summarize_tool_call(
+            "read_file_range",
+            &json!({ "path": "src/App.tsx", "start_line": 10, "end_line": 50 }),
+        );
+        assert_eq!(cat_r, "read");
+        assert_eq!(detail_r, "Read src/App.tsx (L10-L50)");
+        assert_eq!(target_r.as_deref(), Some("src/App.tsx"));
+
+        let (ok, code, preview) = summarize_tool_result(
+            "terminal_exec",
+            r#"{"exit_code":101,"full_log":"compiling...\nerror[E0425]: cannot find value x","timed_out":false,"canceled":false}"#,
+        );
+        assert!(!ok);
+        assert_eq!(code, Some(101));
+        assert!(preview.contains("E0425"));
     }
 }

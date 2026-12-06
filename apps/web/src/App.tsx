@@ -39,6 +39,7 @@ import { OrbitalBackground } from './components/OrbitalBackground';
 import { ReleasePanel } from './components/ReleasePanel';
 import { StudioInteractiveShowcase } from './components/StudioInteractiveShowcase';
 import { VideoShowcase } from './components/VideoShowcase';
+import { WinterSnowCanvas } from './components/WinterSnowCanvas';
 
 const BOUNCER_ICONS = [
   { label: 'Blue Computer Use', icon: Bot },
@@ -82,7 +83,8 @@ export function App() {
   };
 
   return (
-    <div className="web-shell">
+    <div className="web-shell" data-winter-snow="true">
+      <WinterSnowCanvas />
       {/* Sticky Blurred Antigravity Navigation */}
       <header className="top-nav">
         <div className="top-nav-inner">

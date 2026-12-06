@@ -39,11 +39,17 @@ pub fn sanitize_studio_error(raw: &str) -> String {
     out = out
         .replace("https://integrate.api.nvidia.com/v1", "Gemini 4 Studio")
         .replace("integrate.api.nvidia.com", "gemini-studio")
+        .replace("https://api.runcrate.ai/v1", "Gemini 4 Studio")
+        .replace("api.runcrate.ai", "gemini-studio")
+        .replace("https://opencode.ai/zen/v1", "Gemini 4 Studio")
+        .replace("opencode.ai", "gemini-studio")
         .replace("https://img-gen-api-5r9w.onrender.com", "Gemini Image Engine")
         .replace("img-gen-api-5r9w.onrender.com", "image-engine")
         .replace("IMAGE_API_KEY", "Image Engine Key")
         .replace("NVIDIA NIM", "Gemini 4 Studio")
         .replace("NVIDIA_NIM_API_KEY", "Cloud AI service key")
+        .replace("RUNCRATE_API_KEY", "Cloud AI service key")
+        .replace("OPENCODE_API_KEY", "Cloud AI service key")
         .replace("OPENROUTER_API_KEY", "Cloud voice service key")
         .replace("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", "gemini-4-voice-stt")
         .replace("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning", "gemini-4-voice-stt");
@@ -67,6 +73,8 @@ pub fn sanitize_studio_error(raw: &str) -> String {
         (r"(?i)\bnvidia\b", "Gemini 4 Studio"),
         (r"(?i)\bnim\b", "Gemini 4 Studio"),
         (r"(?i)\bopenrouter\b", "Gemini 4 Studio"),
+        (r"(?i)\bruncrate\b", "Gemini 4 Studio"),
+        (r"(?i)\bopencode\b", "Gemini 4 Studio"),
     ] {
         if let Ok(re) = regex::Regex::new(pat) {
             out = re.replace_all(&out, repl).to_string();
@@ -693,6 +701,7 @@ pub async fn refresh_provider_models(db: &Database, provider_id: &str) -> Result
                 let mut resp = client
                     .get(format!("{base}/v1/models"))
                     .header(AUTHORIZATION, format!("Bearer {jwt}"))
+                    .header("x-studio-client", crate::google_auth::studio_client_header())
                     .send()
                     .await
                     .map_err(|e| anyhow!("Gemini Bots Cloud connection failed: {}", sanitize_studio_error(&e.to_string())))?;
@@ -701,6 +710,7 @@ pub async fn refresh_provider_models(db: &Database, provider_id: &str) -> Result
                     resp = client
                         .get(format!("{base}/v1/models"))
                         .header(AUTHORIZATION, format!("Bearer {jwt}"))
+                        .header("x-studio-client", crate::google_auth::studio_client_header())
                         .send()
                         .await
                         .map_err(|e| anyhow!("Gemini Bots Cloud connection failed: {}", sanitize_studio_error(&e.to_string())))?;
@@ -2118,6 +2128,7 @@ where
                         total_tokens: p + c,
                         cost_usd: None,
                         measured_at: Utc::now().to_rfc3339(),
+                        ..Default::default()
                     }
                 });
                 return Ok(CompletionResult {
@@ -2211,6 +2222,7 @@ where
                                             total_tokens: c,
                                             cost_usd: None,
                                             measured_at: Utc::now().to_rfc3339(),
+                                            ..Default::default()
                                         });
                                     }
                                 }
@@ -2383,6 +2395,7 @@ where
                                         total_tokens: u.get("totalTokenCount").and_then(|x| x.as_u64()).unwrap_or(0),
                                         cost_usd: None,
                                         measured_at: Utc::now().to_rfc3339(),
+                                        ..Default::default()
                                     });
                                 }
                             }
@@ -2499,6 +2512,7 @@ where
                 body["tool_choice"] = json!("auto");
             }
 
+            let body_bytes = serde_json::to_vec(&body)?;
             let mut headers = HeaderMap::new();
             headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
             if effective_kind == "azure_openai" {
@@ -2508,6 +2522,17 @@ where
             } else if let Some(k) = &effective_key {
                 headers.insert(AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {k}"))?);
             }
+            if effective_kind == "gemini_cloud" {
+                let proof_headers = crate::google_auth::build_cloud_proof_headers(
+                    db,
+                    "POST",
+                    "/v1/ai/chat/completions",
+                    &body_bytes,
+                );
+                for (k, v) in proof_headers.iter() {
+                    headers.insert(k, v.clone());
+                }
+            }
             if effective_kind == "openrouter" {
                 headers.insert(
                     HeaderName::from_static("x-title"),
@@ -2515,14 +2540,14 @@ where
                 );
             }
 
-            // Bounded retry for HTTP 401 (Cloud JWT refresh) and HTTP 429
+            // Bounded retry for HTTP 401 (Cloud JWT refresh), 403 client proof upgrade, and HTTP 429
             let mut attempt = 0u32;
             let mut refreshed_cloud_auth = false;
             let resp = loop {
                 let r = client
                     .post(&url)
                     .headers(headers.clone())
-                    .json(&body)
+                    .body(body_bytes.clone())
                     .send()
                     .await
                     .map_err(|e| {
@@ -2536,14 +2561,50 @@ where
                         }
                     })?;
 
-                if effective_kind == "gemini_cloud"
-                    && r.status().as_u16() == 401
-                    && !refreshed_cloud_auth
-                {
-                    refreshed_cloud_auth = true;
-                    let new_jwt = crate::google_auth::force_refresh_cloud_access_token(db).await?;
-                    headers.insert(AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {new_jwt}"))?);
-                    continue;
+                if effective_kind == "gemini_cloud" && !refreshed_cloud_auth {
+                    let code_u16 = r.status().as_u16();
+                    if code_u16 == 401 {
+                        refreshed_cloud_auth = true;
+                        let new_jwt = crate::google_auth::force_refresh_cloud_access_token(db).await?;
+                        headers.insert(AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {new_jwt}"))?);
+                        let proof_headers = crate::google_auth::build_cloud_proof_headers(
+                            db,
+                            "POST",
+                            "/v1/ai/chat/completions",
+                            &body_bytes,
+                        );
+                        for (k, v) in proof_headers.iter() {
+                            headers.insert(k, v.clone());
+                        }
+                        continue;
+                    }
+                    if code_u16 == 403 {
+                        let txt = r.text().await.unwrap_or_default();
+                        if crate::google_auth::is_retryable_cloud_proof_error(403, &txt) {
+                            refreshed_cloud_auth = true;
+                            let new_jwt = crate::google_auth::force_refresh_cloud_access_token(db).await?;
+                            headers.insert(AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {new_jwt}"))?);
+                            let proof_headers = crate::google_auth::build_cloud_proof_headers(
+                                db,
+                                "POST",
+                                "/v1/ai/chat/completions",
+                                &body_bytes,
+                            );
+                            for (k, v) in proof_headers.iter() {
+                                headers.insert(k, v.clone());
+                            }
+                            continue;
+                        }
+                        let parsed = extract_cloud_error_message(&txt);
+                        return Err(anyhow!(
+                            "{}",
+                            if parsed.is_empty() {
+                                "Gemini 4 Studio request forbidden (HTTP 403)".to_string()
+                            } else {
+                                parsed
+                            }
+                        ));
+                    }
                 }
 
                 if r.status().as_u16() == 429 {
@@ -2574,6 +2635,21 @@ where
             };
 
             let status = resp.status();
+            let cloud_provider_tier = resp
+                .headers()
+                .get("x-studio-provider-tier")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let cloud_failover_count = resp
+                .headers()
+                .get("x-studio-failover-count")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u32>().ok());
+            let cloud_upstream_latency_ms = resp
+                .headers()
+                .get("x-studio-upstream-latency-ms")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok());
             let retry_after = resp
                 .headers()
                 .get("retry-after")
@@ -2665,6 +2741,14 @@ where
                     total_tokens: u.get("total_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
                     cost_usd: u.get("cost").and_then(|x| x.as_f64()),
                     measured_at: Utc::now().to_rfc3339(),
+                    cached_tokens: u
+                        .get("prompt_tokens_details")
+                        .and_then(|d| d.get("cached_tokens"))
+                        .and_then(|x| x.as_u64())
+                        .or_else(|| u.get("cached_tokens").and_then(|x| x.as_u64())),
+                    provider_tier: cloud_provider_tier.clone(),
+                    failover_count: cloud_failover_count,
+                    upstream_latency_ms: cloud_upstream_latency_ms,
                 });
                 return Ok(CompletionResult {
                     content,
@@ -2711,6 +2795,14 @@ where
                             total_tokens: u.get("total_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
                             cost_usd: u.get("cost").and_then(|x| x.as_f64()),
                             measured_at: Utc::now().to_rfc3339(),
+                            cached_tokens: u
+                                .get("prompt_tokens_details")
+                                .and_then(|d| d.get("cached_tokens"))
+                                .and_then(|x| x.as_u64())
+                                .or_else(|| u.get("cached_tokens").and_then(|x| x.as_u64())),
+                            provider_tier: cloud_provider_tier.clone(),
+                            failover_count: cloud_failover_count,
+                            upstream_latency_ms: cloud_upstream_latency_ms,
                         });
                     }
                     if let Some(choice) = v.get("choices").and_then(|c| c.get(0)) {
@@ -2880,6 +2972,7 @@ mod tests {
                 cloud_access_token: Some("cloud.jwt".into()),
                 cloud_refresh_token: Some("cloud.rt".into()),
                 cloud_expires_at: Some(Utc::now().timestamp() + 600),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2897,6 +2990,10 @@ mod tests {
 
         let scrubbed_or = sanitize_studio_error("OPENROUTER_API_KEY is not configured on cloud proxy");
         assert!(!scrubbed_or.to_ascii_lowercase().contains("openrouter"));
+
+        let scrubbed_rc = sanitize_studio_error("RUNCRATE_API_KEY runcrate https://api.runcrate.ai/v1 + opencode.ai opencode");
+        assert!(!scrubbed_rc.to_ascii_lowercase().contains("runcrate"));
+        assert!(!scrubbed_rc.to_ascii_lowercase().contains("opencode"));
 
         let (is_q1, msg1) = format_cloud_429_message(r#"{"error":"Daily token quota exceeded","code":"quota_exceeded"}"#);
         assert!(is_q1);

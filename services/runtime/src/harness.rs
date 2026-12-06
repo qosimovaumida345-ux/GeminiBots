@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command as TokioCommand;
 use tokio::sync::watch;
@@ -33,6 +34,7 @@ pub const CORE_TOOL_NAMES: &[&str] = &[
     "read_file_range",
     "read_file",
     "edit_file_block",
+    "edit_file_hashed",
     "edit_file_lines",
     "write_file",
     "apply_patch",
@@ -41,6 +43,7 @@ pub const CORE_TOOL_NAMES: &[&str] = &[
     "ask_user_choice",
     "tool_search",
     "progress_ledger",
+    "scratchpad",
     "repo_map",
     "workspace_diagnostics",
     "self_reflect",
@@ -1180,7 +1183,28 @@ impl BackgroundShellManager {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| anyhow!("command is required to start a background shell"))?;
-                let (exe, args_vec) = shell_escape_or_direct_command(command);
+                let interactive = args
+                    .get("interactive")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let (exe, mut args_vec) = shell_escape_or_direct_command(command);
+                #[cfg(windows)]
+                {
+                    if !interactive
+                        && exe.to_ascii_lowercase().contains("powershell")
+                        && !args_vec
+                            .iter()
+                            .any(|a| a.eq_ignore_ascii_case("-InputFormat"))
+                    {
+                        if let Some(cmd_pos) = args_vec
+                            .iter()
+                            .position(|a| a.eq_ignore_ascii_case("-Command"))
+                        {
+                            args_vec.insert(cmd_pos, "None".to_string());
+                            args_vec.insert(cmd_pos, "-InputFormat".to_string());
+                        }
+                    }
+                }
                 check_pre_tool_hooks_in_workspace(
                     "terminal_exec",
                     &json!({ "executable": exe, "args": args_vec }),
@@ -1194,7 +1218,11 @@ impl BackgroundShellManager {
                 let mut cmd = TokioCommand::new(&exe);
                 cmd.current_dir(workspace_root)
                     .args(&args_vec)
-                    .stdin(Stdio::piped())
+                    .stdin(if interactive {
+                        Stdio::piped()
+                    } else {
+                        Stdio::null()
+                    })
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped());
                 let env_map = scrub_child_env(&BTreeMap::new());
@@ -3476,6 +3504,304 @@ pub fn harness_tool_definitions(has_workspace: bool) -> Vec<ToolDefinition> {
     defs
 }
 
+/// H3.4 Post-Edit Speculative Diagnostics Sensor (bounded <= 4s, zero heavy builds).
+pub async fn run_fast_post_edit_check(
+    workspace_root: &Path,
+    edited_rel_or_abs: &Path,
+) -> Option<String> {
+    let abs = if edited_rel_or_abs.is_absolute() {
+        edited_rel_or_abs.to_path_buf()
+    } else {
+        workspace_root.join(edited_rel_or_abs)
+    };
+    if !abs.is_file() {
+        return None;
+    }
+    let ext = abs
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())?;
+
+    if ext == "json" {
+        let raw = tokio::fs::read_to_string(&abs).await.ok()?;
+        return match serde_json::from_str::<Value>(&raw) {
+            Ok(_) => Some("Post-edit sensor: JSON syntax OK".to_string()),
+            Err(e) => Some(format!("Post-edit sensor WARNING (JSON syntax): {e}")),
+        };
+    }
+
+    if matches!(ext.as_str(), "js" | "mjs" | "cjs") {
+        let abs_str = abs.to_string_lossy().to_string();
+        let fut = TokioCommand::new("node")
+            .args(["--check", &abs_str])
+            .current_dir(workspace_root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output();
+        if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(4), fut).await {
+            if out.status.success() {
+                return Some("Post-edit sensor: Node syntax check OK".to_string());
+            }
+            let err_txt = String::from_utf8_lossy(&out.stderr);
+            let compact: String = err_txt.lines().take(4).collect::<Vec<_>>().join(" | ");
+            return Some(format!("Post-edit sensor WARNING (Node syntax): {compact}"));
+        }
+        return None;
+    }
+
+    if ext == "py" {
+        let abs_str = abs.to_string_lossy().to_string();
+        let fut = TokioCommand::new("python")
+            .args(["-m", "py_compile", &abs_str])
+            .current_dir(workspace_root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output();
+        if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(4), fut).await {
+            if out.status.success() {
+                return Some("Post-edit sensor: Python py_compile OK".to_string());
+            }
+            let err_txt = String::from_utf8_lossy(&out.stderr);
+            let compact: String = err_txt.lines().take(4).collect::<Vec<_>>().join(" | ");
+            return Some(format!("Post-edit sensor WARNING (py_compile): {compact}"));
+        }
+        return None;
+    }
+
+    None
+}
+
+/// H3.5 Shared Shadow Scratchpad stored inside `<workspace>/.geminibots/scratchpad.md` (git-excluded).
+pub fn ensure_git_info_excludes_geminibots(workspace_root: &Path) {
+    let git_info_dir = workspace_root.join(".git").join("info");
+    if !git_info_dir.is_dir() {
+        return;
+    }
+    let exclude_path = git_info_dir.join("exclude");
+    let existing = std::fs::read_to_string(&exclude_path).unwrap_or_default();
+    if existing.lines().any(|l| {
+        let t = l.trim();
+        t == ".geminibots/" || t == ".geminibots"
+    }) {
+        return;
+    }
+    let sep = if existing.is_empty() || existing.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    let updated = format!("{existing}{sep}.geminibots/\n");
+    let _ = std::fs::write(&exclude_path, updated);
+}
+
+pub fn read_workspace_scratchpad(workspace_root: &Path) -> Option<String> {
+    let path = workspace_root.join(".geminibots").join("scratchpad.md");
+    let txt = std::fs::read_to_string(&path).ok()?;
+    let trimmed = txt.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(6000).collect())
+    }
+}
+
+pub fn handle_scratchpad_tool(workspace_root: &Path, args: &Value) -> Result<Value> {
+    ensure_git_info_excludes_geminibots(workspace_root);
+    let action = args
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("read")
+        .trim()
+        .to_ascii_lowercase();
+    let dir = workspace_root.join(".geminibots");
+    let path = dir.join("scratchpad.md");
+
+    match action.as_str() {
+        "read" => {
+            let content = std::fs::read_to_string(&path).unwrap_or_default();
+            Ok(json!({
+                "ok": true,
+                "path": ".geminibots/scratchpad.md",
+                "content": content,
+                "chars": content.len(),
+            }))
+        }
+        "write" => {
+            let content = args
+                .get("content")
+                .or_else(|| args.get("text"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            std::fs::create_dir_all(&dir)?;
+            let capped: String = content.chars().take(24_000).collect();
+            std::fs::write(&path, &capped)?;
+            Ok(json!({
+                "ok": true,
+                "action": "write",
+                "path": ".geminibots/scratchpad.md",
+                "chars": capped.len(),
+            }))
+        }
+        "append" => {
+            let note = args
+                .get("content")
+                .or_else(|| args.get("text"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if note.is_empty() {
+                return Err(anyhow!("content is required for scratchpad append"));
+            }
+            std::fs::create_dir_all(&dir)?;
+            let mut existing = std::fs::read_to_string(&path).unwrap_or_default();
+            if !existing.is_empty() && !existing.ends_with('\n') {
+                existing.push('\n');
+            }
+            existing.push_str(note);
+            existing.push('\n');
+            if existing.len() > 24_000 {
+                let tail_start = existing.len().saturating_sub(24_000);
+                existing = existing[tail_start..].to_string();
+            }
+            std::fs::write(&path, &existing)?;
+            Ok(json!({
+                "ok": true,
+                "action": "append",
+                "path": ".geminibots/scratchpad.md",
+                "chars": existing.len(),
+            }))
+        }
+        "clear" => {
+            if path.exists() {
+                std::fs::remove_file(&path)?;
+            }
+            Ok(json!({ "ok": true, "action": "clear" }))
+        }
+        other => Err(anyhow!("Unsupported scratchpad action: {other}")),
+    }
+}
+
+/// H3.8 Auto-detect stack & build/test/lint commands + generate concise AGENTS.md
+pub fn detect_workspace_commands(workspace_root: &Path) -> Value {
+    let mut stacks: Vec<&'static str> = Vec::new();
+    let mut install_cmd: Option<String> = None;
+    let mut build_cmd: Option<String> = None;
+    let mut test_cmd: Option<String> = None;
+    let mut lint_cmd: Option<String> = None;
+    let mut typecheck_cmd: Option<String> = None;
+
+    let pkg_path = workspace_root.join("package.json");
+    let pkg_mgr = if workspace_root.join("pnpm-lock.yaml").is_file() {
+        "pnpm"
+    } else if workspace_root.join("yarn.lock").is_file() {
+        "yarn"
+    } else if workspace_root.join("bun.lockb").is_file() || workspace_root.join("bun.lock").is_file() {
+        "bun"
+    } else {
+        "npm"
+    };
+
+    if pkg_path.is_file() {
+        stacks.push("Node.js / TypeScript");
+        install_cmd = Some(format!("{pkg_mgr} install"));
+        if let Ok(raw) = std::fs::read_to_string(&pkg_path) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if let Some(scripts) = v.get("scripts").and_then(|s| s.as_object()) {
+                    let run_prefix = if pkg_mgr == "npm" { "npm run" } else { pkg_mgr };
+                    if scripts.contains_key("build") {
+                        build_cmd = Some(format!("{run_prefix} build"));
+                    }
+                    if scripts.contains_key("test") {
+                        test_cmd = Some(format!("{run_prefix} test"));
+                    }
+                    if scripts.contains_key("lint") {
+                        lint_cmd = Some(format!("{run_prefix} lint"));
+                    }
+                    if scripts.contains_key("typecheck") {
+                        typecheck_cmd = Some(format!("{run_prefix} typecheck"));
+                    }
+                }
+            }
+        }
+    }
+
+    if workspace_root.join("Cargo.toml").is_file()
+        || workspace_root.join("services/runtime/Cargo.toml").is_file()
+    {
+        stacks.push("Rust / Cargo");
+        if build_cmd.is_none() {
+            build_cmd = Some("cargo build".to_string());
+        }
+        if test_cmd.is_none() {
+            test_cmd = Some("cargo test".to_string());
+        } else {
+            test_cmd = Some(format!("{} && cargo test", test_cmd.unwrap()));
+        }
+    }
+
+    if workspace_root.join("pyproject.toml").is_file()
+        || workspace_root.join("requirements.txt").is_file()
+    {
+        stacks.push("Python");
+        if test_cmd.is_none() {
+            test_cmd = Some("pytest".to_string());
+        }
+    }
+
+    if workspace_root.join("go.mod").is_file() {
+        stacks.push("Go");
+        if test_cmd.is_none() {
+            test_cmd = Some("go test ./...".to_string());
+        }
+    }
+
+    let name = workspace_root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Workspace");
+    let stack_label = if stacks.is_empty() {
+        "General".to_string()
+    } else {
+        stacks.join(" + ")
+    };
+
+    let mut md = format!("# {name} — Agent Instructions\n\n- **Detected Stack:** {stack_label}\n");
+    if let Some(ref c) = install_cmd {
+        md.push_str(&format!("- **Install:** `{c}`\n"));
+    }
+    if let Some(ref c) = build_cmd {
+        md.push_str(&format!("- **Build:** `{c}`\n"));
+    }
+    if let Some(ref c) = test_cmd {
+        md.push_str(&format!("- **Test:** `{c}`\n"));
+    }
+    if let Some(ref c) = typecheck_cmd {
+        md.push_str(&format!("- **Typecheck:** `{c}`\n"));
+    }
+    if let Some(ref c) = lint_cmd {
+        md.push_str(&format!("- **Lint:** `{c}`\n"));
+    }
+    md.push_str(
+        "\n## Working Rules\n- Read relevant files (`read_file_range`) before editing.\n- Run the workspace test/typecheck commands after edits and report exact observed outputs.\n- Keep secrets and `.env` files untracked.\n",
+    );
+
+    json!({
+        "ok": true,
+        "stack": stack_label,
+        "package_manager": pkg_mgr,
+        "commands": {
+            "install": install_cmd,
+            "build": build_cmd,
+            "test": test_cmd,
+            "lint": lint_cmd,
+            "typecheck": typecheck_cmd,
+        },
+        "markdown": md,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3745,5 +4071,39 @@ fn handles_valid_input() {
 
         let applied = apply_bot_evolution_proposal(&db, "b1", proposed).unwrap();
         assert_eq!(applied["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn h3_scratchpad_git_exclude_post_edit_sensor_and_bootstrap_work() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path();
+        std::fs::create_dir_all(ws.join(".git/info")).unwrap();
+        std::fs::write(
+            ws.join("package.json"),
+            r#"{"name":"demo-app","scripts":{"build":"vite build","test":"vitest run"}}"#,
+        )
+        .unwrap();
+        std::fs::write(ws.join("bad.json"), "{ invalid json").unwrap();
+
+        // H3.4 Fast post-edit sensor catches broken JSON immediately
+        let sensor_warn = run_fast_post_edit_check(ws, Path::new("bad.json")).await.unwrap();
+        assert!(sensor_warn.contains("JSON syntax"));
+        let sensor_ok = run_fast_post_edit_check(ws, Path::new("package.json")).await.unwrap();
+        assert!(sensor_ok.contains("JSON syntax OK"));
+
+        // H3.5 Scratchpad + git exclude
+        handle_scratchpad_tool(ws, &json!({ "action": "write", "content": "Decision A: keep API backwards compatible." })).unwrap();
+        handle_scratchpad_tool(ws, &json!({ "action": "append", "content": "Decision B: use Vitest." })).unwrap();
+        let txt = read_workspace_scratchpad(ws).unwrap();
+        assert!(txt.contains("Decision A"));
+        assert!(txt.contains("Decision B"));
+        let exclude = std::fs::read_to_string(ws.join(".git/info/exclude")).unwrap();
+        assert!(exclude.contains(".geminibots/"));
+
+        // H3.8 Bootstrap project command detection
+        let info = detect_workspace_commands(ws);
+        assert_eq!(info["commands"]["build"], "npm run build");
+        assert_eq!(info["commands"]["test"], "npm run test");
+        assert!(info["markdown"].as_str().unwrap().contains("Node.js / TypeScript"));
     }
 }

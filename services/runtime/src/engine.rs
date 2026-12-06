@@ -7,8 +7,8 @@ use crate::browser_cdp;
 use crate::computer_use::BotDesktopManager;
 use crate::connectors;
 use crate::context::{
-    compact_conversation_for_run, compute_context_breakdown_with_rules, store_text_artifact,
-    CompactableTurn,
+    compact_conversation_for_run, compute_context_breakdown_with_rules, prune_aged_tool_outputs,
+    store_text_artifact, CompactableTurn,
 };
 use crate::db::Database;
 use crate::extensions::{
@@ -24,16 +24,16 @@ use crate::orchestrator::{list_all_bots, resolve_bot_for_target, TaskScheduler, 
 use crate::providers::{
     chat_completion_stream, chat_completion_stream_with_reasoning,
     explain_images_with_vision_model, model_supports_vision, resolve_studio_model_route,
-    ChatMessagePayload, StreamDelta, ToolDefinition,
+    ChatMessagePayload, StreamDelta, ToolCallSpec, ToolDefinition,
 };
 use crate::search::search_and_verify;
 use crate::security::{dunce_canonicalize, resolve_within_workspace, sha256_bytes, sha256_file};
 use crate::tools::{
     apply_patch, build_folder_tree, check_pre_tool_hooks_in_workspace, delete_workspace_file,
-    git_inspect, glob_files, grep_text, is_git_push_command, prepare_block_edit,
-    prepare_line_range_edit, prepare_patch, read_file_range,
-    revert_patch_preserving_user_edits, run_terminal_command, verify_response_file_references,
-    TerminalRunSpec,
+    extract_related_exports_hints, git_inspect, glob_files, grep_text, is_git_push_command,
+    prepare_block_edit, prepare_hashed_edit, prepare_line_range_edit, prepare_patch,
+    read_file_range, read_file_range_with_options, revert_patch_preserving_user_edits,
+    run_terminal_command, verify_response_file_references, TerminalRunSpec,
 };
 use anyhow::{anyhow, Result};
 use chrono::Utc;
@@ -1813,7 +1813,11 @@ impl RunManager {
         for (tc_id, run_id, tool_name, args_json, post_hashes_json, _state, ws_opt) in rows {
             if matches!(
                 tool_name.as_str(),
-                "apply_patch" | "write_file" | "edit_file_block" | "edit_file_lines"
+                "apply_patch"
+                    | "write_file"
+                    | "edit_file_block"
+                    | "edit_file_hashed"
+                    | "edit_file_lines"
             ) {
                 let mut reconciled = false;
                 if let (Some(ws), Some(post_str)) = (ws_opt.as_deref(), post_hashes_json.as_deref()) {
@@ -2521,13 +2525,14 @@ impl RunManager {
                 },
                 ToolDefinition {
                     name: "read_file_range".into(),
-                    description: "Read a 1-indexed line range from a workspace file".into(),
+                    description: "Read a 1-indexed line range from a workspace file (pass hashed=true to include L<line>#<hash> anchors for edit_file_hashed)".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
                             "path": { "type": "string" },
                             "start_line": { "type": "integer", "default": 1 },
-                            "end_line": { "type": "integer", "default": 200 }
+                            "end_line": { "type": "integer", "default": 200 },
+                            "hashed": { "type": "boolean", "default": false }
                         },
                         "required": ["path"]
                     }),
@@ -2543,6 +2548,20 @@ impl RunManager {
                             "replacement": { "type": "string" }
                         },
                         "required": ["path", "target", "replacement"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "edit_file_hashed".into(),
+                    description: "Replace an anchor-verified range (start_anchor='L42#ab', optional end_anchor='L48#cd' from read_file_range hashed=true); rejects stale edits on drift".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "start_anchor": { "type": "string" },
+                            "end_anchor": { "type": "string" },
+                            "replacement": { "type": "string" }
+                        },
+                        "required": ["path", "start_anchor", "replacement"]
                     }),
                 },
                 ToolDefinition {
@@ -2687,6 +2706,20 @@ impl RunManager {
         }
 
         tools.extend(crate::harness::harness_tool_definitions(has_workspace));
+        if has_workspace {
+            tools.push(ToolDefinition {
+                name: "scratchpad".into(),
+                description: "Read, write, append, or clear the shared project shadow scratchpad (.geminibots/scratchpad.md) visible to spawned teammates and across compactions".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["read", "write", "append", "clear"], "default": "read" },
+                        "content": { "type": "string" }
+                    },
+                    "required": ["action"]
+                }),
+            });
+        }
         tools.extend(crate::team::team_tool_definitions());
         tools
     }
@@ -3070,7 +3103,7 @@ impl RunManager {
             | "github_workspace_status" | "connector_read"
             | "workspace_diagnostics" | "code_outline" | "env_audit" | "ask_user_choice"
             | "show_screen_guide" | "chrome_extension_inspect"
-            | "tool_search" | "progress_ledger" | "self_reflect" | "repo_map" | "symbol_search"
+            | "tool_search" | "progress_ledger" | "scratchpad" | "self_reflect" | "repo_map" | "symbol_search"
             | "agent_team_spawn" | "agent_team_wait" | "agent_team_send" | "agent_team_status" => {
                 ToolActionClass::WorkspaceRead
             }
@@ -3098,7 +3131,13 @@ impl RunManager {
             "computer_use" if is_read_only_computer => ToolActionClass::WorkspaceRead,
             "verify_ui" if force_plain_http_confirm => ToolActionClass::ExternalPaidOrRelease,
             "verify_ui" => ToolActionClass::BrowserLocalTest,
-            "apply_patch" | "write_file" | "edit_file_block" | "edit_file_lines" | "revert_patch" | "delete_file"
+            "apply_patch"
+            | "write_file"
+            | "edit_file_block"
+            | "edit_file_hashed"
+            | "edit_file_lines"
+            | "revert_patch"
+            | "delete_file"
             | "github_commit" => {
                 ToolActionClass::WorkspacePatch
             }
@@ -3438,6 +3477,20 @@ impl RunManager {
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow!("replacement is required"))?;
             let prop = prepare_block_edit(workspace_root, path, target, repl)?;
+            diff_preview = Some(prop.unified_diff.clone());
+            expected_base_sha = prop.base_sha256;
+            if let Some(obj) = normalized_args.as_object_mut() {
+                obj.insert("new_content".into(), json!(prop.proposed_content));
+            }
+        } else if tool_name == "edit_file_hashed" {
+            let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("path is required"))?;
+            let start_anchor = args
+                .get("start_anchor")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("start_anchor is required"))?;
+            let end_anchor = args.get("end_anchor").and_then(|v| v.as_str());
+            let repl = args.get("replacement").and_then(|v| v.as_str()).unwrap_or("");
+            let prop = prepare_hashed_edit(workspace_root, path, start_anchor, end_anchor, repl)?;
             diff_preview = Some(prop.unified_diff.clone());
             expected_base_sha = prop.base_sha256;
             if let Some(obj) = normalized_args.as_object_mut() {
@@ -3833,6 +3886,7 @@ impl RunManager {
                         model_id: worker_model,
                         display_name: display_name.clone(),
                         bot_id: bot_id_opt.clone(),
+                        task_id: Some(spec.id.clone()),
                         allow_write: allow_write && !is_review,
                         owned_paths: spec.target_files.clone(),
                         max_steps: if allow_write { 10 } else { 8 },
@@ -4309,7 +4363,9 @@ impl RunManager {
                     let s = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
                     let default_end = if tool_name == "read_file" { 1000 } else { 200 };
                     let e = args.get("end_line").and_then(|v| v.as_u64()).unwrap_or(default_end) as usize;
-                    let (chunk, total, has_more) = read_file_range(workspace_root, path, s, e)?;
+                    let hashed = args.get("hashed").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let (chunk, total, has_more) =
+                        read_file_range_with_options(workspace_root, path, s, e, hashed)?;
                     let end_clamped = e.min(total.max(s)).max(s);
                     let _ = self.emit_event(
                         run_id,
@@ -4338,9 +4394,14 @@ impl RunManager {
                         None,
                         json!({ "path": path, "start_line": s, "end_line": e, "total_lines": total }),
                     );
-                    (format!("Total lines: {total}, has_more: {has_more}\n{chunk}"), None, None)
+                    let mut text_out = format!("Total lines: {total}, has_more: {has_more}\n{chunk}");
+                    if let Some(rel_hints) = extract_related_exports_hints(workspace_root, path, 3) {
+                        text_out.push('\n');
+                        text_out.push_str(&rel_hints);
+                    }
+                    (text_out, None, None)
                 }
-                "apply_patch" | "write_file" | "edit_file_block" | "edit_file_lines" => {
+                "apply_patch" | "write_file" | "edit_file_block" | "edit_file_hashed" | "edit_file_lines" => {
                     let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("path is required"))?;
                     let new_c = if let Some(nc) = args
                         .get("new_content")
@@ -4348,6 +4409,15 @@ impl RunManager {
                         .and_then(|v| v.as_str())
                     {
                         nc.to_string()
+                    } else if tool_name == "edit_file_hashed" {
+                        let start_anchor = args
+                            .get("start_anchor")
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| anyhow!("start_anchor is required"))?;
+                        let end_anchor = args.get("end_anchor").and_then(|v| v.as_str());
+                        let repl = args.get("replacement").and_then(|v| v.as_str()).unwrap_or("");
+                        prepare_hashed_edit(workspace_root, path, start_anchor, end_anchor, repl)?
+                            .proposed_content
                     } else if tool_name == "edit_file_lines" {
                         let s = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
                         let e = args.get("end_line").and_then(|v| v.as_u64()).unwrap_or(s as u64) as usize;
@@ -4488,7 +4558,17 @@ impl RunManager {
                             "end_line": cur_end,
                         }),
                     );
-                    (format!("Patch applied ({path}, sha256={new_sha})"), snap_id, Some(post_map))
+                    let sensor_note = crate::harness::run_fast_post_edit_check(
+                        workspace_root,
+                        Path::new(&prop.relative_path),
+                    )
+                    .await;
+                    let mut patch_msg = format!("Patch applied ({path}, sha256={new_sha})");
+                    if let Some(note) = sensor_note {
+                        patch_msg.push('\n');
+                        patch_msg.push_str(&note);
+                    }
+                    (patch_msg, snap_id, Some(post_map))
                 }
                 "revert_patch" => {
                     let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("path is required"))?;
@@ -4732,7 +4812,13 @@ impl RunManager {
                         timeout_ms: args.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(30_000),
                         env: BTreeMap::new(),
                     };
+                    let had_pending_external = crate::checkpoints::scan_external_edits(workspace_root)
+                        .map(|v| !v.is_empty())
+                        .unwrap_or(false);
                     let res = run_terminal_command(workspace_root, spec, cancel_rx).await?;
+                    if !had_pending_external {
+                        let _ = crate::checkpoints::ack_external_edits(workspace_root, None);
+                    }
                     let ws_str = workspace_root.to_string_lossy().to_string();
                     let looks_like_test = args_vec.iter().any(|a| {
                         let l = a.to_ascii_lowercase();
@@ -4759,7 +4845,19 @@ impl RunManager {
                         self.record_workspace_error(Some(&ws_str), "terminal", &cmd_preview, &tail);
                     }
                     let aid = store_text_artifact(&self.db, Some(run_id), "terminal_log", "Terminal Output", &res.full_log)?;
-                    (serde_json::to_string(&res)?, Some(aid), None)
+                    let mut out_val = serde_json::to_value(&res)?;
+                    if !term_ok {
+                        if let Some(obj) = out_val.as_object_mut() {
+                            obj.insert(
+                                "agent_guidance".to_string(),
+                                Value::String(
+                                    "Command exited with an error. Diagnose the failure directly from stderr/stdout and either fix it immediately (in Execute mode) or explain the exact cause and fix in your reply — do not ask the user to click a Fix button or re-paste logs."
+                                        .to_string(),
+                                ),
+                            );
+                        }
+                    }
+                    (serde_json::to_string(&out_val)?, Some(aid), None)
                 }
                 "web_search" => {
                     let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
@@ -6771,6 +6869,10 @@ impl RunManager {
                     };
                     (serde_json::to_string_pretty(&out)?, None, None)
                 }
+                "scratchpad" => {
+                    let out = crate::harness::handle_scratchpad_tool(workspace_root, args)?;
+                    (serde_json::to_string_pretty(&out)?, None, None)
+                }
                 "self_reflect" => {
                     let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("record");
                     let ws_opt = if workspace_root.exists() && !workspace_root.to_string_lossy().contains("geminibots-scratch") {
@@ -6977,19 +7079,37 @@ impl RunManager {
             )?;
         }
 
+        let (cat, detail, target) = crate::team::summarize_tool_call(tool_name, args);
+        let (tool_ok, exit_code, output_preview) =
+            crate::team::summarize_tool_result(tool_name, &summary_text);
         let output_for_event: String = if summary_text.len() > 65536 {
             summary_text.chars().take(65536).collect()
         } else {
             summary_text.clone()
+        };
+        let completed_summary = match exit_code {
+            Some(code) => format!("{bot_name}: {detail} (exit {code})"),
+            None => format!("{bot_name}: {detail}"),
         };
         let _ = self.emit_event(
             run_id,
             "tool_completed",
             Some(bot_name),
             Some(tc_id),
-            &format!("{bot_name}: {tool_name} completed"),
+            &completed_summary,
             artifact_id.as_deref(),
-            json!({ "tool": tool_name, "output": output_for_event }),
+            json!({
+                "tool": tool_name,
+                "tool_call_id": tc_id,
+                "category": cat,
+                "detail": detail,
+                "target": target,
+                "command": if tool_name == "terminal_exec" { target.clone() } else { None::<String> },
+                "ok": tool_ok,
+                "exit_code": exit_code,
+                "output_preview": output_preview,
+                "output": output_for_event,
+            }),
         );
         Ok(summary_text)
     }
@@ -7158,6 +7278,9 @@ impl RunManager {
                 }),
             );
             let db_c = self.db.clone();
+            let bus_c = self.event_bus.clone();
+            let run_id_c = run_id.to_string();
+            let tid_r1 = tid.clone();
             let (prov_c, mod_c) = resolve_member_route(
                 m.preferred_provider_id.as_deref(),
                 m.preferred_model_id.as_deref(),
@@ -7191,7 +7314,36 @@ impl RunManager {
                         tool_calls: None,
                     },
                 ];
-                let res = chat_completion_stream(&db_c, &prov_c, &mod_c, &payload, &[], 2048, Some(0.4), |_| {}).await;
+                let mut stream_acc = String::new();
+                let mut last_emit = std::time::Instant::now() - std::time::Duration::from_secs(2);
+                let res = chat_completion_stream(&db_c, &prov_c, &mod_c, &payload, &[], 2048, Some(0.4), |delta| {
+                    if let crate::providers::StreamDelta::Content(tok) = delta {
+                        stream_acc.push_str(&tok);
+                        if last_emit.elapsed() >= std::time::Duration::from_millis(450) {
+                            last_emit = std::time::Instant::now();
+                            let tail: String = stream_acc.chars().rev().take(180).collect::<String>().chars().rev().collect();
+                            let _ = emit_run_event_raw(
+                                &db_c,
+                                &bus_c,
+                                &run_id_c,
+                                "subagent_progress",
+                                Some(&m_clone.name),
+                                None,
+                                &format!("@{}: Round 1 drafting live...", m_clone.name),
+                                None,
+                                json!({
+                                    "task_id": tid_r1,
+                                    "bot_id": m_clone.id,
+                                    "bot_name": m_clone.name,
+                                    "phase": "drafting",
+                                    "detail": "Round 1 — drafting live position...",
+                                    "live_preview": tail,
+                                }),
+                            );
+                        }
+                    }
+                })
+                .await;
                 (m_clone, res)
             });
         }
@@ -7399,6 +7551,9 @@ impl RunManager {
                     member_opt.and_then(|m| m.preferred_model_id.as_deref()),
                 );
                 let db_c = self.db.clone();
+                let bus_c = self.event_bus.clone();
+                let run_id_c = run_id.to_string();
+                let tid_r2 = tid.clone();
                 let goal_c = clean_goal.to_string();
                 let rules_r2 = load_workspace_rules_markdown(workspace_root)
                     .map(|(p, r)| format!("\n\nWorkspace Project Rules ({p}):\n{r}"))
@@ -7429,7 +7584,36 @@ impl RunManager {
                             tool_calls: None,
                         },
                     ];
-                    let res = chat_completion_stream(&db_c, &prov_c, &mod_c, &payload, &[], 1400, Some(0.3), |_| {}).await;
+                    let mut stream_acc = String::new();
+                    let mut last_emit = std::time::Instant::now() - std::time::Duration::from_secs(2);
+                    let res = chat_completion_stream(&db_c, &prov_c, &mod_c, &payload, &[], 1400, Some(0.3), |delta| {
+                        if let crate::providers::StreamDelta::Content(tok) = delta {
+                            stream_acc.push_str(&tok);
+                            if last_emit.elapsed() >= std::time::Duration::from_millis(450) {
+                                last_emit = std::time::Instant::now();
+                                let tail: String = stream_acc.chars().rev().take(180).collect::<String>().chars().rev().collect();
+                                let _ = emit_run_event_raw(
+                                    &db_c,
+                                    &bus_c,
+                                    &run_id_c,
+                                    "subagent_progress",
+                                    Some(&m_name),
+                                    None,
+                                    &format!("@{m_name}: Round 2 critique live..."),
+                                    None,
+                                    json!({
+                                        "task_id": tid_r2,
+                                        "bot_id": m_id,
+                                        "bot_name": format!("{m_name} · Critique"),
+                                        "phase": "drafting",
+                                        "detail": "Round 2 — writing peer critique...",
+                                        "live_preview": tail,
+                                    }),
+                                );
+                            }
+                        }
+                    })
+                    .await;
                     (m_idx, m_id, m_slug, m_name, res)
                 });
             }
@@ -8622,6 +8806,7 @@ impl RunManager {
         let mut total_thinking_ms: u64 = 0;
         let mut first_ttft_ms: Option<u64> = None;
         let mut last_step_effort: String = effective_reasoning_effort.clone();
+        let mut budget_warned = false;
         let mut inspected_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
         let prompt_file_refs: Vec<String> = effective_user_prompt
             .split_whitespace()
@@ -8758,6 +8943,21 @@ impl RunManager {
                                 }
                             }
                         }
+                        if let Some(scratch) = req
+                            .workspace_root
+                            .as_deref()
+                            .map(Path::new)
+                            .and_then(crate::harness::read_workspace_scratchpad)
+                        {
+                            msgs.push(ChatMessagePayload {
+                                role: "user".into(),
+                                content: format!("<shared_scratchpad>\n{scratch}\n</shared_scratchpad>"),
+                                reasoning_content: None,
+                                content_parts: None,
+                                tool_call_id: None,
+                                tool_calls: None,
+                            });
+                        }
                     }
                 }
             }
@@ -8822,7 +9022,11 @@ impl RunManager {
                 if tools.is_empty() || (executed_tool_count == 0 && prompt_looks_direct_qa) {
                     "medium".to_string()
                 } else if executed_tool_count > 0 && !has_uninspected_prompt_files {
-                    "medium".to_string()
+                    if step >= 2 && executed_action_or_write {
+                        "high".to_string()
+                    } else {
+                        "medium".to_string()
+                    }
                 } else {
                     "low".to_string()
                 }
@@ -8830,6 +9034,30 @@ impl RunManager {
                 requested_reasoning_effort.clone()
             };
             last_step_effort = step_reasoning_effort.clone();
+
+            // H3.10 Step Budget Governor: once >=80% step budget reached, append one concise wrap-up reminder without mutating msgs[0]
+            if !budget_warned
+                && max_steps >= 5
+                && (step + 1) * 5 >= max_steps * 4
+                && !msgs.last().is_some_and(|m| m.role == "user")
+            {
+                budget_warned = true;
+                msgs.push(ChatMessagePayload {
+                    role: "user".into(),
+                    content: format!(
+                        "STEP BUDGET GOVERNOR ({}/{} steps used): Prioritize finishing core changes, run concise verification, and deliver your verified answer cleanly.",
+                        step + 1,
+                        max_steps
+                    ),
+                    reasoning_content: None,
+                    content_parts: None,
+                    tool_call_id: None,
+                    tool_calls: None,
+                });
+            }
+
+            // H3.3 Age-based deterministic tool output pruner keeping msgs[0] KV-cache prefix static
+            let _pruned_tool_outputs = prune_aged_tool_outputs(&mut msgs, model_ctx_limit, 6, 0.45);
 
             let step_max_tokens = req.max_tokens.map(|m| m as u64).unwrap_or_else(|| {
                 resolve_studio_model_route(&step_model_id)
@@ -8925,7 +9153,11 @@ impl RunManager {
                         StreamDelta::ToolCallProgress { name, arguments_so_far, .. } => {
                             if matches!(
                                 name.as_str(),
-                                "write_file" | "apply_patch" | "edit_file_block" | "edit_file_lines"
+                                "write_file"
+                                    | "apply_patch"
+                                    | "edit_file_block"
+                                    | "edit_file_hashed"
+                                    | "edit_file_lines"
                             ) {
                                 if let Some(raw_path) =
                                     extract_partial_json_string_field(&arguments_so_far, &["path", "file_path"])
@@ -9555,6 +9787,9 @@ impl RunManager {
                         "llm_ms": step_llm_ms,
                         "tool_ms": 0,
                         "total_ms": step_llm_ms,
+                        "provider_tier": res.usage.as_ref().and_then(|u| u.provider_tier.clone()),
+                        "failover_count": res.usage.as_ref().and_then(|u| u.failover_count),
+                        "cached_tokens": res.usage.as_ref().and_then(|u| u.cached_tokens),
                         "usage": res.usage,
                     }),
                 );
@@ -9580,250 +9815,418 @@ impl RunManager {
             };
             let mut canceled_mid_turn = false;
             let step_tool_start = std::time::Instant::now();
-            for tc in res.tool_calls {
-                executed_tool_count += 1;
-                if matches!(
-                    tc.name.as_str(),
-                    "read_file_range"
-                        | "read_file"
-                        | "code_outline"
-                        | "apply_patch"
-                        | "write_file"
-                        | "edit_file_block"
-                        | "edit_file_lines"
-                        | "workspace_diagnostics"
-                ) {
-                    if let Ok(av) = serde_json::from_str::<Value>(&tc.arguments_json) {
-                        if let Some(p) = av
-                            .get("path")
-                            .or_else(|| av.get("file_path"))
-                            .and_then(|v| v.as_str())
-                        {
-                            let norm = p
-                                .trim()
-                                .replace('\\', "/")
-                                .trim_start_matches("./")
-                                .to_ascii_lowercase();
-                            if !norm.is_empty() {
-                                inspected_paths.insert(norm);
+            let waves = partition_tool_call_waves(&res.tool_calls);
+            for (is_parallel_wave, wave_indices) in waves {
+                if canceled_mid_turn {
+                    break;
+                }
+                if is_parallel_wave && wave_indices.len() > 1 {
+                    let mut prepared = Vec::with_capacity(wave_indices.len());
+                    for idx in wave_indices {
+                        let tc = &res.tool_calls[idx];
+                        executed_tool_count += 1;
+                        let args_val: Value =
+                            serde_json::from_str(&tc.arguments_json).unwrap_or(json!({}));
+                        if matches!(
+                            tc.name.as_str(),
+                            "read_file_range" | "read_file" | "code_outline" | "workspace_diagnostics"
+                        ) {
+                            if let Some(p) = args_val
+                                .get("path")
+                                .or_else(|| args_val.get("file_path"))
+                                .and_then(|v| v.as_str())
+                            {
+                                let norm = p
+                                    .trim()
+                                    .replace('\\', "/")
+                                    .trim_start_matches("./")
+                                    .to_ascii_lowercase();
+                                if !norm.is_empty() {
+                                    inspected_paths.insert(norm);
+                                }
                             }
                         }
+                        self.harness.unlock_tool_for_run(&run_id, &tc.name);
+                        let (cat, detail, target) = crate::team::summarize_tool_call(&tc.name, &args_val);
+                        let _ = self.emit_event(
+                            &run_id,
+                            "tool_started",
+                            Some(&bot_name),
+                            Some(&tc.id),
+                            &format!("{bot_name}: {detail}"),
+                            None,
+                            json!({
+                                "tool": tc.name,
+                                "tool_call_id": tc.id,
+                                "category": cat,
+                                "detail": detail,
+                                "target": target,
+                                "command": if tc.name == "terminal_exec" { target.clone() } else { None::<String> },
+                                "parallel_wave": true,
+                            }),
+                        );
+                        let (live_mode, live_perm) = self.get_live_policy(
+                            &run_id,
+                            &effective_exec_mode,
+                            &effective_perm_profile,
+                        );
+                        prepared.push((tc, args_val, live_mode, live_perm));
                     }
-                }
-                if tc.name == "update_plan" {
-                    called_update_plan = true;
-                } else if !matches!(
-                    tc.name.as_str(),
-                    "folder_tree"
-                        | "glob_files"
-                        | "grep_text"
-                        | "read_file_range"
-                        | "read_file"
-                        | "git_inspect"
-                        | "search_skills"
-                        | "load_skill"
-                        | "memory_read"
-                        | "mcp_list_tools"
-                ) {
-                    executed_action_or_write = true;
-                }
-                if tc.name == "computer_use" {
-                    computer_plan_transitioned = true;
-                }
-                self.harness.unlock_tool_for_run(&run_id, &tc.name);
 
-                let _ = self.emit_event(
-                    &run_id,
-                    "tool_started",
-                    Some(&bot_name),
-                    None,
-                    &format!("{bot_name}: running {}...", tc.name),
-                    None,
-                    json!({ "tool": tc.name }),
-                );
+                    let wave_futs = prepared.iter().map(|(tc, args_val, live_mode, live_perm)| {
+                        self.execute_tool_call_gated(
+                            &run_id,
+                            &bot_name,
+                            &req.user_prompt,
+                            &ws_path,
+                            live_mode,
+                            live_perm,
+                            &req.scope_nonce,
+                            &tc.name,
+                            args_val,
+                            cancel_rx.clone(),
+                        )
+                    });
+                    let wave_results = futures::future::join_all(wave_futs).await;
 
-                let (live_mode, live_perm) = self.get_live_policy(
-                    &run_id,
-                    &effective_exec_mode,
-                    &effective_perm_profile,
-                );
-                let args_val: Value = serde_json::from_str(&tc.arguments_json).unwrap_or(json!({}));
-                match self
-                    .execute_tool_call_gated(
-                        &run_id,
-                        &bot_name,
-                        &req.user_prompt,
-                        &ws_path,
-                        &live_mode,
-                        &live_perm,
-                        &req.scope_nonce,
-                        &tc.name,
-                        &args_val,
-                        cancel_rx.clone(),
-                    )
-                    .await
-                {
-                    Ok((_out, Some(appr))) => {
-                        let (w_tx, w_rx) = oneshot::channel::<bool>();
-                        {
-                            self.approval_waiters.lock().unwrap().insert(
-                                appr.id.clone(),
-                                ApprovalWaiter {
-                                    run_id: run_id.clone(),
-                                    tool_call_id: appr.tool_call_id.clone(),
-                                    tx: w_tx,
-                                },
-                            );
-                        }
-                        let mut rx_cancel = cancel_rx.clone();
-                        let approved_opt = tokio::select! {
-                            res_w = w_rx => res_w.ok(),
-                            _ = async {
-                                while !*rx_cancel.borrow() {
-                                    if rx_cancel.changed().await.is_err() {
-                                        std::future::pending::<()>().await;
-                                    }
+                    for ((tc, args_val, _, _), result) in prepared.into_iter().zip(wave_results.into_iter()) {
+                        match result {
+                            Ok((out, None)) => {
+                                if !failed_tool_names.is_empty() && !recovered_tool_names.contains(&tc.name) {
+                                    recovered_tool_names.push(tc.name.clone());
                                 }
-                            } => None,
-                        };
-                        self.approval_waiters.lock().unwrap().remove(&appr.id);
-
-                        match approved_opt {
-                            Some(true) => {
-                                {
-                                    let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
-                                    conn.execute("UPDATE runs SET status = 'running' WHERE id = ?1", params![run_id])?;
-                                }
-                                let (exec_tc_id, exec_args_json): (String, String) = {
-                                    let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
-                                    conn.query_row(
-                                        "SELECT id, args_json FROM tool_calls WHERE id = ?1",
-                                        params![appr.tool_call_id],
-                                        |r| Ok((r.get(0)?, r.get(1)?)),
-                                    )?
-                                };
-                                let parsed_exec_args: Value = serde_json::from_str(&exec_args_json).unwrap_or(json!({}));
-                                match self
-                                    .run_approved_tool_call_inner(
-                                        &run_id,
-                                        &exec_tc_id,
-                                        &bot_name,
-                                        &ws_path,
-                                        &tc.name,
-                                        &parsed_exec_args,
-                                        None,
-                                        cancel_rx.clone(),
-                                    )
-                                    .await
-                                {
-                                    Ok(tool_out) => {
-                                        msgs.push(ChatMessagePayload {
-                                            role: "tool".into(),
-                                            content: tool_out,
-                                            reasoning_content: None,
-                                            content_parts: None,
-                                            tool_call_id: Some(tc.id),
-                                            tool_calls: None,
-                                        });
-                                    }
-                                    Err(err) => {
-                                        msgs.push(ChatMessagePayload {
-                                            role: "tool".into(),
-                                            content: format!("Approved execution error: {err}"),
-                                            reasoning_content: None,
-                                            content_parts: None,
-                                            tool_call_id: Some(tc.id),
-                                            tool_calls: None,
-                                        });
-                                    }
-                                }
-                            }
-                            Some(false) => {
-                                {
-                                    let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
-                                    conn.execute("UPDATE runs SET status = 'running' WHERE id = ?1", params![run_id])?;
-                                }
+                                let loop_hit = loop_detector.record_call(&tc.name, &args_val, None);
                                 msgs.push(ChatMessagePayload {
                                     role: "tool".into(),
-                                    content: "User rejected this action. Do not retry without explicit approval.".into(),
+                                    content: out,
                                     reasoning_content: None,
                                     content_parts: None,
-                                    tool_call_id: Some(tc.id),
+                                    tool_call_id: Some(tc.id.clone()),
+                                    tool_calls: None,
+                                });
+                                if let Some(intervention) = loop_hit {
+                                    let _ = self.emit_event(
+                                        &run_id,
+                                        "loop_breaker_triggered",
+                                        Some(&bot_name),
+                                        None,
+                                        &intervention.message,
+                                        None,
+                                        json!({ "kind": intervention.kind, "count": intervention.count, "tool": tc.name }),
+                                    );
+                                    msgs.push(ChatMessagePayload {
+                                        role: "user".into(),
+                                        content: intervention.message,
+                                        reasoning_content: None,
+                                        content_parts: None,
+                                        tool_call_id: None,
+                                        tool_calls: None,
+                                    });
+                                }
+                            }
+                            Ok((out, Some(_appr))) => {
+                                msgs.push(ChatMessagePayload {
+                                    role: "tool".into(),
+                                    content: out,
+                                    reasoning_content: None,
+                                    content_parts: None,
+                                    tool_call_id: Some(tc.id.clone()),
                                     tool_calls: None,
                                 });
                             }
-                            None => {
-                                pending_approval = Some(appr);
-                                canceled_mid_turn = true;
-                                break;
+                            Err(err) => {
+                                let err_str = err.to_string();
+                                if !failed_tool_names.contains(&tc.name) {
+                                    failed_tool_names.push(tc.name.clone());
+                                }
+                                let loop_hit = loop_detector.record_call(&tc.name, &args_val, Some(&err_str));
+                                msgs.push(ChatMessagePayload {
+                                    role: "tool".into(),
+                                    content: format!("Error: {err_str}"),
+                                    reasoning_content: None,
+                                    content_parts: None,
+                                    tool_call_id: Some(tc.id.clone()),
+                                    tool_calls: None,
+                                });
+                                if let Some(intervention) = loop_hit {
+                                    let _ = self.emit_event(
+                                        &run_id,
+                                        "loop_breaker_triggered",
+                                        Some(&bot_name),
+                                        None,
+                                        &intervention.message,
+                                        None,
+                                        json!({ "kind": intervention.kind, "count": intervention.count, "tool": tc.name }),
+                                    );
+                                    msgs.push(ChatMessagePayload {
+                                        role: "user".into(),
+                                        content: intervention.message,
+                                        reasoning_content: None,
+                                        content_parts: None,
+                                        tool_call_id: None,
+                                        tool_calls: None,
+                                    });
+                                }
                             }
                         }
                     }
-                    Ok((out, None)) => {
-                        if !failed_tool_names.is_empty() && !recovered_tool_names.contains(&tc.name) {
-                            recovered_tool_names.push(tc.name.clone());
-                        }
-                        let loop_hit = loop_detector.record_call(&tc.name, &args_val, None);
-                        msgs.push(ChatMessagePayload {
-                            role: "tool".into(),
-                            content: out,
-                            reasoning_content: None,
-                            content_parts: None,
-                            tool_call_id: Some(tc.id),
-                            tool_calls: None,
-                        });
-                        if let Some(intervention) = loop_hit {
-                            let _ = self.emit_event(
-                                &run_id,
-                                "loop_breaker_triggered",
-                                Some(&bot_name),
-                                None,
-                                &intervention.message,
-                                None,
-                                json!({ "kind": intervention.kind, "count": intervention.count, "tool": tc.name }),
-                            );
-                            msgs.push(ChatMessagePayload {
-                                role: "user".into(),
-                                content: intervention.message,
-                                reasoning_content: None,
-                                content_parts: None,
-                                tool_call_id: None,
-                                tool_calls: None,
-                            });
+                    continue;
+                }
+
+                for idx in wave_indices {
+                    let tc = res.tool_calls[idx].clone();
+                    executed_tool_count += 1;
+                    if matches!(
+                        tc.name.as_str(),
+                        "read_file_range"
+                            | "read_file"
+                            | "code_outline"
+                            | "apply_patch"
+                            | "write_file"
+                            | "edit_file_block"
+                            | "edit_file_hashed"
+                            | "edit_file_lines"
+                            | "workspace_diagnostics"
+                    ) {
+                        if let Ok(av) = serde_json::from_str::<Value>(&tc.arguments_json) {
+                            if let Some(p) = av
+                                .get("path")
+                                .or_else(|| av.get("file_path"))
+                                .and_then(|v| v.as_str())
+                            {
+                                let norm = p
+                                    .trim()
+                                    .replace('\\', "/")
+                                    .trim_start_matches("./")
+                                    .to_ascii_lowercase();
+                                if !norm.is_empty() {
+                                    inspected_paths.insert(norm);
+                                }
+                            }
                         }
                     }
-                    Err(err) => {
-                        let err_str = err.to_string();
-                        if !failed_tool_names.contains(&tc.name) {
-                            failed_tool_names.push(tc.name.clone());
+                    if tc.name == "update_plan" {
+                        called_update_plan = true;
+                    } else if !matches!(
+                        tc.name.as_str(),
+                        "folder_tree"
+                            | "glob_files"
+                            | "grep_text"
+                            | "read_file_range"
+                            | "read_file"
+                            | "git_inspect"
+                            | "search_skills"
+                            | "load_skill"
+                            | "memory_read"
+                            | "mcp_list_tools"
+                    ) {
+                        executed_action_or_write = true;
+                    }
+                    if tc.name == "computer_use" {
+                        computer_plan_transitioned = true;
+                    }
+                    self.harness.unlock_tool_for_run(&run_id, &tc.name);
+                    let args_val: Value = serde_json::from_str(&tc.arguments_json).unwrap_or(json!({}));
+                    let (cat, detail, target) = crate::team::summarize_tool_call(&tc.name, &args_val);
+                    let _ = self.emit_event(
+                        &run_id,
+                        "tool_started",
+                        Some(&bot_name),
+                        Some(&tc.id),
+                        &format!("{bot_name}: {detail}"),
+                        None,
+                        json!({
+                            "tool": tc.name,
+                            "tool_call_id": tc.id,
+                            "category": cat,
+                            "detail": detail,
+                            "target": target,
+                            "command": if tc.name == "terminal_exec" { target.clone() } else { None::<String> },
+                        }),
+                    );
+
+                    let (live_mode, live_perm) = self.get_live_policy(
+                        &run_id,
+                        &effective_exec_mode,
+                        &effective_perm_profile,
+                    );
+                    match self
+                        .execute_tool_call_gated(
+                            &run_id,
+                            &bot_name,
+                            &req.user_prompt,
+                            &ws_path,
+                            &live_mode,
+                            &live_perm,
+                            &req.scope_nonce,
+                            &tc.name,
+                            &args_val,
+                            cancel_rx.clone(),
+                        )
+                        .await
+                    {
+                        Ok((_out, Some(appr))) => {
+                            let (w_tx, w_rx) = oneshot::channel::<bool>();
+                            {
+                                self.approval_waiters.lock().unwrap().insert(
+                                    appr.id.clone(),
+                                    ApprovalWaiter {
+                                        run_id: run_id.clone(),
+                                        tool_call_id: appr.tool_call_id.clone(),
+                                        tx: w_tx,
+                                    },
+                                );
+                            }
+                            let mut rx_cancel = cancel_rx.clone();
+                            let approved_opt = tokio::select! {
+                                res_w = w_rx => res_w.ok(),
+                                _ = async {
+                                    while !*rx_cancel.borrow() {
+                                        if rx_cancel.changed().await.is_err() {
+                                            std::future::pending::<()>().await;
+                                        }
+                                    }
+                                } => None,
+                            };
+                            self.approval_waiters.lock().unwrap().remove(&appr.id);
+
+                            match approved_opt {
+                                Some(true) => {
+                                    {
+                                        let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+                                        conn.execute("UPDATE runs SET status = 'running' WHERE id = ?1", params![run_id])?;
+                                    }
+                                    let (exec_tc_id, exec_args_json): (String, String) = {
+                                        let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+                                        conn.query_row(
+                                            "SELECT id, args_json FROM tool_calls WHERE id = ?1",
+                                            params![appr.tool_call_id],
+                                            |r| Ok((r.get(0)?, r.get(1)?)),
+                                        )?
+                                    };
+                                    let parsed_exec_args: Value = serde_json::from_str(&exec_args_json).unwrap_or(json!({}));
+                                    match self
+                                        .run_approved_tool_call_inner(
+                                            &run_id,
+                                            &exec_tc_id,
+                                            &bot_name,
+                                            &ws_path,
+                                            &tc.name,
+                                            &parsed_exec_args,
+                                            None,
+                                            cancel_rx.clone(),
+                                        )
+                                        .await
+                                    {
+                                        Ok(tool_out) => {
+                                            msgs.push(ChatMessagePayload {
+                                                role: "tool".into(),
+                                                content: tool_out,
+                                                reasoning_content: None,
+                                                content_parts: None,
+                                                tool_call_id: Some(tc.id),
+                                                tool_calls: None,
+                                            });
+                                        }
+                                        Err(err) => {
+                                            msgs.push(ChatMessagePayload {
+                                                role: "tool".into(),
+                                                content: format!("Approved execution error: {err}"),
+                                                reasoning_content: None,
+                                                content_parts: None,
+                                                tool_call_id: Some(tc.id),
+                                                tool_calls: None,
+                                            });
+                                        }
+                                    }
+                                }
+                                Some(false) => {
+                                    {
+                                        let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+                                        conn.execute("UPDATE runs SET status = 'running' WHERE id = ?1", params![run_id])?;
+                                    }
+                                    msgs.push(ChatMessagePayload {
+                                        role: "tool".into(),
+                                        content: "User rejected this action. Do not retry without explicit approval.".into(),
+                                        reasoning_content: None,
+                                        content_parts: None,
+                                        tool_call_id: Some(tc.id),
+                                        tool_calls: None,
+                                    });
+                                }
+                                None => {
+                                    pending_approval = Some(appr);
+                                    canceled_mid_turn = true;
+                                    break;
+                                }
+                            }
                         }
-                        let loop_hit = loop_detector.record_call(&tc.name, &args_val, Some(&err_str));
-                        msgs.push(ChatMessagePayload {
-                            role: "tool".into(),
-                            content: format!("Error: {err_str}"),
-                            reasoning_content: None,
-                            content_parts: None,
-                            tool_call_id: Some(tc.id),
-                            tool_calls: None,
-                        });
-                        if let Some(intervention) = loop_hit {
-                            let _ = self.emit_event(
-                                &run_id,
-                                "loop_breaker_triggered",
-                                Some(&bot_name),
-                                None,
-                                &intervention.message,
-                                None,
-                                json!({ "kind": intervention.kind, "count": intervention.count, "tool": tc.name }),
-                            );
+                        Ok((out, None)) => {
+                            if !failed_tool_names.is_empty() && !recovered_tool_names.contains(&tc.name) {
+                                recovered_tool_names.push(tc.name.clone());
+                            }
+                            let loop_hit = loop_detector.record_call(&tc.name, &args_val, None);
                             msgs.push(ChatMessagePayload {
-                                role: "user".into(),
-                                content: intervention.message,
+                                role: "tool".into(),
+                                content: out,
                                 reasoning_content: None,
                                 content_parts: None,
-                                tool_call_id: None,
+                                tool_call_id: Some(tc.id),
                                 tool_calls: None,
                             });
+                            if let Some(intervention) = loop_hit {
+                                let _ = self.emit_event(
+                                    &run_id,
+                                    "loop_breaker_triggered",
+                                    Some(&bot_name),
+                                    None,
+                                    &intervention.message,
+                                    None,
+                                    json!({ "kind": intervention.kind, "count": intervention.count, "tool": tc.name }),
+                                );
+                                msgs.push(ChatMessagePayload {
+                                    role: "user".into(),
+                                    content: intervention.message,
+                                    reasoning_content: None,
+                                    content_parts: None,
+                                    tool_call_id: None,
+                                    tool_calls: None,
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            let err_str = err.to_string();
+                            if !failed_tool_names.contains(&tc.name) {
+                                failed_tool_names.push(tc.name.clone());
+                            }
+                            let loop_hit = loop_detector.record_call(&tc.name, &args_val, Some(&err_str));
+                            msgs.push(ChatMessagePayload {
+                                role: "tool".into(),
+                                content: format!("Error: {err_str}"),
+                                reasoning_content: None,
+                                content_parts: None,
+                                tool_call_id: Some(tc.id),
+                                tool_calls: None,
+                            });
+                            if let Some(intervention) = loop_hit {
+                                let _ = self.emit_event(
+                                    &run_id,
+                                    "loop_breaker_triggered",
+                                    Some(&bot_name),
+                                    None,
+                                    &intervention.message,
+                                    None,
+                                    json!({ "kind": intervention.kind, "count": intervention.count, "tool": tc.name }),
+                                );
+                                msgs.push(ChatMessagePayload {
+                                    role: "user".into(),
+                                    content: intervention.message,
+                                    reasoning_content: None,
+                                    content_parts: None,
+                                    tool_call_id: None,
+                                    tool_calls: None,
+                                });
+                            }
                         }
                     }
                 }
@@ -9849,6 +10252,9 @@ impl RunManager {
                     "llm_ms": step_llm_ms,
                     "tool_ms": step_tool_ms,
                     "total_ms": step_llm_ms.saturating_add(step_tool_ms),
+                    "provider_tier": res.usage.as_ref().and_then(|u| u.provider_tier.clone()),
+                    "failover_count": res.usage.as_ref().and_then(|u| u.failover_count),
+                    "cached_tokens": res.usage.as_ref().and_then(|u| u.cached_tokens),
                     "usage": res.usage,
                 }),
             );
@@ -11036,6 +11442,14 @@ async fn run_compare_candidate_isolated(
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("");
                             crate::tools::prepare_block_edit(&iso_dir, path, tgt, repl)
+                                .and_then(|p| crate::tools::apply_patch(&iso_dir, path, p.base_sha256.as_deref(), &p.proposed_content))
+                        }
+                        "edit_file_hashed" => {
+                            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                            let start_a = args.get("start_anchor").and_then(|v| v.as_str()).unwrap_or("");
+                            let end_a = args.get("end_anchor").and_then(|v| v.as_str());
+                            let repl = args.get("replacement").and_then(|v| v.as_str()).unwrap_or("");
+                            crate::tools::prepare_hashed_edit(&iso_dir, path, start_a, end_a, repl)
                                 .and_then(|p| crate::tools::apply_patch(&iso_dir, path, p.base_sha256.as_deref(), &p.proposed_content))
                         }
                         "edit_file_lines" => {
@@ -12757,6 +13171,75 @@ process.stdout.write(JSON.stringify({{
             Some("abc")
         );
     }
+
+    #[test]
+    fn h3_partitions_parallel_read_waves_and_preserves_serial_barriers() {
+        let calls = vec![
+            ToolCallSpec { id: "c1".into(), name: "read_file".into(), arguments_json: r#"{"path":"a.ts"}"#.into() },
+            ToolCallSpec { id: "c2".into(), name: "grep_text".into(), arguments_json: r#"{"query":"foo"}"#.into() },
+            ToolCallSpec { id: "c3".into(), name: "scratchpad".into(), arguments_json: r#"{"action":"read"}"#.into() },
+            ToolCallSpec { id: "c4".into(), name: "edit_file_block".into(), arguments_json: r#"{"path":"a.ts"}"#.into() },
+            ToolCallSpec { id: "c5".into(), name: "read_file_range".into(), arguments_json: r#"{"path":"b.ts"}"#.into() },
+            ToolCallSpec { id: "c6".into(), name: "glob_files".into(), arguments_json: r#"{"pattern":"*.ts"}"#.into() },
+            ToolCallSpec { id: "c7".into(), name: "scratchpad".into(), arguments_json: r#"{"action":"write","content":"x"}"#.into() },
+        ];
+        let waves = partition_tool_call_waves(&calls);
+        assert_eq!(waves.len(), 4);
+        assert_eq!(waves[0], (true, vec![0, 1, 2]));
+        assert_eq!(waves[1], (false, vec![3]));
+        assert_eq!(waves[2], (true, vec![4, 5]));
+        assert_eq!(waves[3], (false, vec![6]));
+    }
+}
+
+pub fn is_parallel_safe_read_tool(tool_name: &str, args: &Value) -> bool {
+    match tool_name {
+        "folder_tree"
+        | "glob_files"
+        | "grep_text"
+        | "read_file_range"
+        | "read_file"
+        | "git_inspect"
+        | "workspace_diagnostics"
+        | "code_outline"
+        | "env_audit"
+        | "repo_map"
+        | "symbol_search"
+        | "tool_search"
+        | "chrome_extension_inspect" => true,
+        "scratchpad" => args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("read")
+            .trim()
+            .eq_ignore_ascii_case("read"),
+        "lsp_query" => {
+            let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            matches!(act, "diagnostics" | "definition" | "references")
+        }
+        _ => false,
+    }
+}
+
+pub fn partition_tool_call_waves(calls: &[ToolCallSpec]) -> Vec<(bool, Vec<usize>)> {
+    const MAX_PARALLEL_READS: usize = 6;
+    let mut waves: Vec<(bool, Vec<usize>)> = Vec::new();
+    for (idx, tc) in calls.iter().enumerate() {
+        let args = serde_json::from_str::<Value>(&tc.arguments_json).unwrap_or(json!({}));
+        let safe_read = is_parallel_safe_read_tool(&tc.name, &args);
+        if safe_read {
+            if let Some((true, indices)) = waves.last_mut() {
+                if indices.len() < MAX_PARALLEL_READS {
+                    indices.push(idx);
+                    continue;
+                }
+            }
+            waves.push((true, vec![idx]));
+        } else {
+            waves.push((false, vec![idx]));
+        }
+    }
+    waves
 }
 
 pub fn rebuild_compacted_messages(msgs: &[ChatMessagePayload], cp_json: &str) -> Vec<ChatMessagePayload> {

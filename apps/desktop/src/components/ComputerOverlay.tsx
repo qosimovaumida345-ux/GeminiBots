@@ -520,6 +520,9 @@ export const ComputerOverlay: React.FC<{ initialState?: ComputerOverlayState }> 
         {overlay.verification_ok === true && (
           <span className="overlay-verify-ok">Verified Readback</span>
         )}
+        {overlay.verification_ok === false && (
+          <span className="overlay-verify-fail">Verification Retry</span>
+        )}
       </div>
 
       {showCursor && (

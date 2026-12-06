@@ -1,6 +1,7 @@
 use crate::db::Database;
 use crate::google_auth::{
-    ensure_cloud_access_token, force_refresh_cloud_access_token, has_cloud_or_google_auth,
+    build_cloud_proof_headers, ensure_cloud_access_token, force_refresh_cloud_access_token,
+    has_cloud_or_google_auth,
 };
 use crate::providers::{
     cloud_base_url, extract_cloud_error_message, format_cloud_429_message, load_provider_key,
@@ -223,20 +224,33 @@ pub async fn synthesize_speech(
                         }
                     }
 
+                    let payload_bytes = serde_json::to_vec(&payload).unwrap_or_default();
+                    let proof_headers =
+                        build_cloud_proof_headers(db, "POST", "/v1/voice/tts", &payload_bytes);
                     let mut resp_res = client
                         .post(&cloud_tts_url)
+                        .headers(proof_headers)
                         .header(AUTHORIZATION, format!("Bearer {jwt}"))
-                        .json(&payload)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(payload_bytes.clone())
                         .send()
                         .await;
                     if let Ok(ref r) = resp_res {
-                        if r.status().as_u16() == 401 {
+                        if matches!(r.status().as_u16(), 401 | 403) {
                             if let Ok(new_jwt) = force_refresh_cloud_access_token(db).await {
                                 jwt = new_jwt;
+                                let proof_headers_retry = build_cloud_proof_headers(
+                                    db,
+                                    "POST",
+                                    "/v1/voice/tts",
+                                    &payload_bytes,
+                                );
                                 resp_res = client
                                     .post(&cloud_tts_url)
+                                    .headers(proof_headers_retry)
                                     .header(AUTHORIZATION, format!("Bearer {jwt}"))
-                                    .json(&payload)
+                                    .header(CONTENT_TYPE, "application/json")
+                                    .body(payload_bytes.clone())
                                     .send()
                                     .await;
                             }
@@ -478,20 +492,33 @@ pub async fn transcribe_audio(
                     "mime_format": fmt,
                     "hint_lang": hint_lang,
                 });
+                let body_bytes = serde_json::to_vec(&body).unwrap_or_default();
+                let proof_headers =
+                    build_cloud_proof_headers(db, "POST", "/v1/voice/transcribe", &body_bytes);
                 let mut resp_res = client
                     .post(&cloud_stt_url)
+                    .headers(proof_headers)
                     .header(AUTHORIZATION, format!("Bearer {jwt}"))
-                    .json(&body)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(body_bytes.clone())
                     .send()
                     .await;
                 if let Ok(ref r) = resp_res {
-                    if r.status().as_u16() == 401 {
+                    if matches!(r.status().as_u16(), 401 | 403) {
                         if let Ok(new_jwt) = force_refresh_cloud_access_token(db).await {
                             jwt = new_jwt;
+                            let proof_headers_retry = build_cloud_proof_headers(
+                                db,
+                                "POST",
+                                "/v1/voice/transcribe",
+                                &body_bytes,
+                            );
                             resp_res = client
                                 .post(&cloud_stt_url)
+                                .headers(proof_headers_retry)
                                 .header(AUTHORIZATION, format!("Bearer {jwt}"))
-                                .json(&body)
+                                .header(CONTENT_TYPE, "application/json")
+                                .body(body_bytes.clone())
                                 .send()
                                 .await;
                         }
