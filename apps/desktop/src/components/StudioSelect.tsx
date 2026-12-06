@@ -54,6 +54,7 @@ export const StudioSelect: React.FC<Props> = ({
         type="button"
         className={`studio-select-trigger ${compact ? 'compact' : ''} ${open ? 'open' : ''}`}
         aria-label={ariaLabel}
+        title={selected?.label ?? value}
         aria-haspopup="listbox"
         aria-expanded={open}
         data-testid={testId}

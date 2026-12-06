@@ -647,7 +647,7 @@ export interface CloudAdminUserChatsResponse {
 }
 
 export interface CloudAdminProviderHealthItem {
-  provider: 'runcrate' | 'opencode' | 'nvidia_nim' | string;
+  provider: 'nvidia_nim' | 'opencode' | string;
   tier: string;
   configured: boolean;
   state: 'open' | 'closed' | string;
@@ -659,7 +659,7 @@ export interface CloudAdminProviderHealthItem {
   last_latency_ms: number | null;
 }
 
-export type UpstreamProviderId = 'runcrate' | 'opencode' | 'nvidia_nim';
+export type UpstreamProviderId = 'nvidia_nim' | 'opencode';
 
 export interface CloudAdminRoutingConfig {
   mode: 'auto' | 'pinned';

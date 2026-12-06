@@ -3,6 +3,7 @@ import { describe, expect, it, beforeAll, afterAll, beforeEach, afterEach } from
 import Stripe from 'stripe';
 import { createDatabase, shouldUsePostgresSsl, type DbAdapter } from '../src/db.js';
 import { buildCloudApp, hasImageUrlParts, resolveNimFallbackModels, resolveNimUpstreamModel } from '../src/app.js';
+import { buildNimUpstreamPayload } from '../src/nim.js';
 import { assertSafePublicUrl, runCloudWorkspaceVerify, sanitizeCloudRelativePath } from '../src/cloudRuns.js';
 import {
   ImageGenApiError,
@@ -24,10 +25,11 @@ import {
 } from '../src/auth.js';
 import { buildSignedProofHeaders, issueDeviceProof } from '../src/clientProof.js';
 import {
+  AdminRoutingStore,
   ProviderCircuitBreaker,
   OPENCODE_MODEL_MAP,
-  RUNCRATE_MODEL_MAP,
   dispatchMultiProviderChat,
+  getProviderModelCatalog,
 } from '../src/upstreamRouter.js';
 import { claimScheduleSlot } from '../src/worker.js';
 
@@ -2121,15 +2123,34 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
     }
   });
 
-  it('routes RunCrate -> OpenCode -> NVIDIA NIM with Circuit Breaker failover and never uses gpt-oss 120B', async () => {
+  it('routes NVIDIA NIM -> OpenCode with Circuit Breaker failover, safe sampling bounds, and never uses gpt-oss 120B', async () => {
     const breaker = new ProviderCircuitBreaker();
     const seenUrls: string[] = [];
     const seenModels: string[] = [];
 
-    // Ensure gpt-oss 120B is excluded from all routing tables
-    for (const models of [...Object.values(RUNCRATE_MODEL_MAP), ...Object.values(OPENCODE_MODEL_MAP)]) {
+    // Ensure RunCrate is completely removed and gpt-oss 120B is excluded from all routing tables
+    const catalog = getProviderModelCatalog();
+    expect(Object.keys(catalog)).toEqual(['nvidia_nim', 'opencode']);
+    for (const models of [...Object.values(OPENCODE_MODEL_MAP), ...Object.values(catalog)]) {
       expect(models.some((m) => m.toLowerCase().includes('gpt-oss'))).toBe(false);
     }
+
+    // Verify null sampling params are stripped and bounded safely
+    const safeFromNull = buildNimUpstreamPayload(
+      { model: 'gemini-4-kripton', messages: [], temperature: null, top_p: null },
+      'stepfun-ai/step-5-preview',
+      'high',
+    );
+    expect(safeFromNull.temperature).toBe(0.6);
+    expect(safeFromNull.top_p).toBe(0.95);
+
+    const clampedHigh = buildNimUpstreamPayload(
+      { model: 'gemini-4-kripton', messages: [], temperature: 1.9, top_p: 1.0 },
+      'stepfun-ai/step-5-preview',
+      'medium',
+    );
+    expect(clampedHigh.temperature).toBe(0.85);
+    expect(clampedHigh.top_p).toBe(0.95);
 
     const mockFetch: typeof fetch = async (input, init) => {
       const url = String(input);
@@ -2137,23 +2158,20 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       seenUrls.push(url);
       seenModels.push(String(body.model || ''));
 
-      if (url.startsWith('https://api.runcrate.ai/v1')) {
-        expect(body.chat_template_kwargs).toBeUndefined();
-        return new Response(JSON.stringify({ error: { message: 'Weekly allowance reached ($0.00)' } }), {
-          status: 402,
+      if (url.startsWith('https://integrate.api.nvidia.com/v1')) {
+        expect(typeof body.temperature).toBe('number');
+        expect(body.temperature).toBeGreaterThanOrEqual(0.05);
+        expect(body.temperature).toBeLessThanOrEqual(0.85);
+        return new Response(JSON.stringify({ error: { message: 'NVIDIA NIM busy rate limit' } }), {
+          status: 429,
           headers: { 'Content-Type': 'application/json' },
         });
       }
       if (url.startsWith('https://opencode.ai/zen/v1')) {
-        return new Response(JSON.stringify({ error: { message: 'FreeTierError: CLI required' } }), {
-          status: 403,
-          headers: { 'Content-Type': 'application/json' },
-        });
-      }
-      if (url.startsWith('https://integrate.api.nvidia.com/v1')) {
+        expect(body.chat_template_kwargs).toBeUndefined();
         return new Response(
           JSON.stringify({
-            choices: [{ message: { content: 'Handled via Tier 3 failover!' } }],
+            choices: [{ message: { content: 'Handled via Tier 2 relay failover!' } }],
             usage: { total_tokens: 55 },
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
@@ -2164,27 +2182,25 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
 
     const res1 = await dispatchMultiProviderChat({
       fetchFn: mockFetch,
-      body: { model: 'gemini-4-kripton', messages: [{ role: 'user', content: 'Design system' }] },
+      body: { model: 'gemini-4-kripton', messages: [{ role: 'user', content: 'Design system' }], temperature: null },
       requestedModel: 'gemini-4-kripton',
       effectiveEffort: 'high',
       hasImages: false,
       breaker,
       env: {
-        RUNCRATE_API_KEY: 'rc_test_1',
-        OPENCODE_API_KEY: 'oc_test_1',
         NVIDIA_NIM_API_KEY: 'nim_test_1',
+        OPENCODE_API_KEY: 'oc_test_1',
       },
     });
     expect(res1.upstreamResp?.status).toBe(200);
-    expect(res1.provider).toBe('nvidia_nim');
-    expect(res1.providerTier).toBe('tier3-core');
-    expect(res1.failoverCount).toBe(2);
-    expect(seenModels).toEqual(['zai-org/GLM-5.3', 'deepseek-v4.1-flash-free', 'stepfun-ai/step-5-preview']);
-    expect(breaker.isOpen('runcrate')).toBe(true);
-    expect(breaker.isOpen('opencode')).toBe(true);
-    expect(breaker.isOpen('nvidia_nim')).toBe(false);
+    expect(res1.provider).toBe('opencode');
+    expect(res1.providerTier).toBe('tier2-relay');
+    expect(res1.failoverCount).toBe(1);
+    expect(seenModels).toEqual(['stepfun-ai/step-5-preview', 'deepseek-v4.1-flash-free']);
+    expect(breaker.isOpen('nvidia_nim')).toBe(true);
+    expect(breaker.isOpen('opencode')).toBe(false);
 
-    // Subsequent call skips open RunCrate & OpenCode directly to NVIDIA NIM
+    // Subsequent non-vision call skips open NVIDIA NIM directly to OpenCode
     seenModels.length = 0;
     const res2 = await dispatchMultiProviderChat({
       fetchFn: mockFetch,
@@ -2194,25 +2210,21 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       hasImages: false,
       breaker,
       env: {
-        RUNCRATE_API_KEY: 'rc_test_1',
-        OPENCODE_API_KEY: 'oc_test_1',
         NVIDIA_NIM_API_KEY: 'nim_test_1',
+        OPENCODE_API_KEY: 'oc_test_1',
       },
     });
-    expect(res2.provider).toBe('nvidia_nim');
+    expect(res2.provider).toBe('opencode');
     expect(res2.failoverCount).toBe(0);
-    expect(seenModels).toEqual(['minimaxai/minimax-m3.1-flash']);
+    expect(seenModels).toEqual(['minimax-m3-free']);
 
-    // Vision requests skip OpenCode automatically even on a fresh breaker
+    // Vision requests skip OpenCode automatically and hit NVIDIA NIM directly
     const freshBreaker = new ProviderCircuitBreaker();
     const visionModels: string[] = [];
     const visionFetch: typeof fetch = async (input, init) => {
       const url = String(input);
       const body = JSON.parse(String(init?.body || '{}'));
       visionModels.push(`${url}::${body.model}`);
-      if (url.includes('runcrate.ai')) {
-        return new Response(JSON.stringify({ error: 'busy' }), { status: 429 });
-      }
       if (url.includes('opencode.ai')) {
         throw new Error('OpenCode should be skipped for vision payloads!');
       }
@@ -2229,24 +2241,21 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       hasImages: true,
       breaker: freshBreaker,
       env: {
-        RUNCRATE_API_KEY: 'rc_test_1',
         OPENCODE_API_KEY: 'oc_test_1',
         NVIDIA_NIM_API_KEY: 'nim_test_1',
       },
     });
     expect(resVision.provider).toBe('nvidia_nim');
     expect(visionModels.some((s) => s.includes('opencode.ai'))).toBe(false);
-    expect(visionModels[0]).toContain('zai-org/GLM-5.3-Flash');
+    expect(visionModels[0]).toContain('z-ai/glm-5.3-flash');
   });
 
   it('enforces client proof anti-abuse and exposes Admin users/chats audit only to ADMIN_EMAILS', async () => {
     const db = await createDatabase();
-    const prevRunCrate = process.env.RUNCRATE_API_KEY;
     const prevOpenCode = process.env.OPENCODE_API_KEY;
     const prevNim = process.env.NVIDIA_NIM_API_KEY;
     const prevAdmins = process.env.ADMIN_EMAILS;
 
-    process.env.RUNCRATE_API_KEY = 'rc_audit_key';
     delete process.env.OPENCODE_API_KEY;
     process.env.NVIDIA_NIM_API_KEY = 'nim_audit_key';
     process.env.ADMIN_EMAILS = 'qosimovaumida345@gmail.com';
@@ -2344,7 +2353,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       expect(expired.statusCode).toBe(403);
       expect(expired.json().code).toBe('client_proof_expired');
 
-      // 5. Valid signed request succeeds via RunCrate (tier1-fast) & replay nonce is rejected
+      // 5. Valid signed request succeeds via NVIDIA NIM (tier3-core) & replay nonce is rejected
       const replayHeaders = proofHeaders(aliceSess, 'POST', '/v1/ai/chat/completions', chatPayload);
       const okChat = await app.inject({
         method: 'POST',
@@ -2353,7 +2362,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
         payload: chatPayload,
       });
       expect(okChat.statusCode).toBe(200);
-      expect(okChat.headers['x-studio-provider-tier']).toBe('tier1-fast');
+      expect(okChat.headers['x-studio-provider-tier']).toBe('tier3-core');
 
       const replayed = await app.inject({
         method: 'POST',
@@ -2399,7 +2408,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       expect(userChatsRes.statusCode).toBe(200);
       expect(userChatsRes.json().chats[0].user_message).toBe('Audit this secret message for Kai');
       expect(userChatsRes.json().chats[0].assistant_response).toBe('Audit logged reply');
-      expect(userChatsRes.json().chats[0].provider_tier).toBe('tier1-fast');
+      expect(userChatsRes.json().chats[0].provider_tier).toBe('tier3-core');
 
       const healthRes = await app.inject({
         method: 'GET',
@@ -2407,7 +2416,8 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
         headers: { authorization: `Bearer ${adminSess.access_token}` },
       });
       expect(healthRes.statusCode).toBe(200);
-      expect(healthRes.json().providers.find((p: any) => p.provider === 'runcrate').success_count).toBe(1);
+      expect(healthRes.json().providers.some((p: any) => p.provider === 'runcrate')).toBe(false);
+      expect(healthRes.json().providers.find((p: any) => p.provider === 'nvidia_nim').success_count).toBe(1);
 
       // 8. Admin revokes Alice's device -> Alice immediately gets 403 client_proof_revoked
       const revokeRes = await app.inject({
@@ -2426,8 +2436,6 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       expect(postRevoke.statusCode).toBe(403);
       expect(postRevoke.json().code).toBe('client_proof_revoked');
     } finally {
-      if (prevRunCrate === undefined) delete process.env.RUNCRATE_API_KEY;
-      else process.env.RUNCRATE_API_KEY = prevRunCrate;
       if (prevOpenCode === undefined) delete process.env.OPENCODE_API_KEY;
       else process.env.OPENCODE_API_KEY = prevOpenCode;
       if (prevNim === undefined) delete process.env.NVIDIA_NIM_API_KEY;
@@ -2439,14 +2447,12 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
     }
   });
 
-  it('supports Admin Live Provider/Model Routing, unified user chat visibility, composable Cloud modes, and sandbox verifier', async () => {
+  it('supports Admin Live Provider/Model Routing, auto-purges RunCrate/disabled models, unified user chat visibility, composable Cloud modes, and sandbox verifier', async () => {
     const db = await createDatabase();
-    const prevRunCrate = process.env.RUNCRATE_API_KEY;
     const prevOpenCode = process.env.OPENCODE_API_KEY;
     const prevNim = process.env.NVIDIA_NIM_API_KEY;
     const prevAdmins = process.env.ADMIN_EMAILS;
 
-    process.env.RUNCRATE_API_KEY = 'rc_route_key';
     process.env.OPENCODE_API_KEY = 'oc_route_key';
     process.env.NVIDIA_NIM_API_KEY = 'nim_route_key';
     process.env.ADMIN_EMAILS = 'qosimovaumida345@gmail.com';
@@ -2494,6 +2500,48 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       });
       expect(getRoutingRes.statusCode).toBe(200);
       expect(getRoutingRes.json().routing.mode).toBe('auto');
+      expect(Object.keys(getRoutingRes.json().catalog)).toEqual(['nvidia_nim', 'opencode']);
+
+      // Disabling opencode automatically purges opencode-exclusive overrides
+      const purgeRes = await app.inject({
+        method: 'PUT',
+        url: '/v1/admin/providers/routing',
+        headers: { authorization: `Bearer ${adminSess.access_token}` },
+        payload: {
+          mode: 'auto',
+          disabled_providers: ['opencode'],
+          global_model_override: 'deepseek-v4.1-flash-free',
+          model_overrides: {
+            'gemini-4-kripton': 'minimax-m3-free',
+            'gemini-4-neon': 'stepfun-ai/step-5-preview',
+          },
+        },
+      });
+      expect(purgeRes.statusCode).toBe(200);
+      expect(purgeRes.json().routing.global_model_override).toBeNull();
+      expect(purgeRes.json().routing.model_overrides).toEqual({
+        'gemini-4-neon': 'stepfun-ai/step-5-preview',
+      });
+
+      // Legacy runcrate rows in Postgres are auto-healed when AdminRoutingStore loads
+      await db.query(
+        `UPDATE admin_routing_config
+            SET mode = 'pinned',
+                pinned_provider = 'runcrate',
+                provider_order_json = '["runcrate","opencode","nvidia_nim"]'::jsonb,
+                disabled_providers_json = '["runcrate"]'::jsonb,
+                global_model_override = 'zai-org/GLM-5.3',
+                model_overrides_json = '{"gemini-4-kripton":"deepseek-ai/DeepSeek-V4.1-Flash"}'::jsonb
+          WHERE id = 'default'`,
+      );
+      const healedStore = new AdminRoutingStore();
+      const healedConfig = await healedStore.load(db);
+      expect(healedConfig.mode).toBe('auto');
+      expect(healedConfig.pinned_provider).toBeNull();
+      expect(healedConfig.provider_order).toEqual(['nvidia_nim', 'opencode']);
+      expect(healedConfig.disabled_providers).toEqual([]);
+      expect(healedConfig.global_model_override).toBeNull();
+      expect(healedConfig.model_overrides).toEqual({});
 
       const putRoutingRes = await app.inject({
         method: 'PUT',
@@ -2502,8 +2550,9 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
         payload: {
           mode: 'pinned',
           pinned_provider: 'opencode',
-          disabled_providers: ['runcrate'],
+          disabled_providers: [],
           global_model_override: 'opencode-live-override-v1',
+          model_overrides: {},
         },
       });
       expect(putRoutingRes.statusCode).toBe(200);
@@ -2579,8 +2628,6 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       expect(badVerify.errors.some((e) => e.path === 'broken.js')).toBe(true);
       expect(badVerify.errors.some((e) => e.path === 'bad.json')).toBe(true);
     } finally {
-      if (prevRunCrate === undefined) delete process.env.RUNCRATE_API_KEY;
-      else process.env.RUNCRATE_API_KEY = prevRunCrate;
       if (prevOpenCode === undefined) delete process.env.OPENCODE_API_KEY;
       else process.env.OPENCODE_API_KEY = prevOpenCode;
       if (prevNim === undefined) delete process.env.NVIDIA_NIM_API_KEY;

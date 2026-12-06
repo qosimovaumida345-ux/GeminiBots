@@ -500,6 +500,9 @@ describe('Winter Theme UI, Santa Hats on Bots, Upgraded Drawers, Admin Console &
     expect(settingsSrc).toContain('Other Users');
     const routingSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/AdminLiveRoutingPanel.tsx'), 'utf8');
     expect(routingSrc).toContain('global_model_override');
+    expect(routingSrc).not.toContain('runcrate');
+    expect(routingSrc).toContain('sanitizeOverridesForDisabledProviders');
+    expect(routingSrc).toContain('formatProviderError');
 
     const adminProvidersHtml = renderToStaticMarkup(
       React.createElement(
@@ -534,9 +537,10 @@ describe('Winter Theme UI, Santa Hats on Bots, Upgraded Drawers, Admin Console &
     expect(adminProvidersHtml).toContain('admin-routing-provider-select');
     expect(adminProvidersHtml).toContain('admin-routing-model-select');
     expect(adminProvidersHtml).toContain('data-testid="admin-per-model-grid"');
-    expect(adminProvidersHtml).toContain('admin-provider-card-runcrate');
+    expect(adminProvidersHtml).not.toContain('admin-provider-card-runcrate');
     expect(adminProvidersHtml).toContain('admin-provider-card-opencode');
     expect(adminProvidersHtml).toContain('admin-provider-card-nvidia_nim');
+    expect(adminProvidersHtml.toLowerCase()).not.toContain('runcrate');
     expect(adminProvidersHtml.toLowerCase()).not.toContain('<select');
 
     const modelsAdminHtml = renderToStaticMarkup(
@@ -628,6 +632,8 @@ describe('Winter Theme UI, Santa Hats on Bots, Upgraded Drawers, Admin Console &
     const studioCss = fs.readFileSync(path.resolve(process.cwd(), 'src/styles/studio.css'), 'utf8');
     expect(studioCss).not.toContain('[data-winter-theme=\'true\'] .messages-viewport-wrap');
     expect(studioCss).not.toContain('[data-winter-theme=\'true\'] .chat-stage.empty-stage');
+    expect(studioCss).toContain('.admin-provider-error');
+    expect(studioCss).toContain('min-width: 0;');
 
     const calls: Array<{ url: string; method: string; body?: string }> = [];
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {

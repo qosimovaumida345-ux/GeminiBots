@@ -1,5 +1,6 @@
 import type { DbAdapter } from './db.js';
 import {
+  applySafeSamplingDefaults,
   buildNimUpstreamPayload,
   GEMINI_4_NIM_MODEL_MAP,
   NIM_FAILOVER_CHAIN,
@@ -9,10 +10,17 @@ import {
   type StudioReasoningEffort,
 } from './nim.js';
 
-export type UpstreamProviderId = 'runcrate' | 'opencode' | 'nvidia_nim';
-export type PublicProviderTier = 'tier1-fast' | 'tier2-relay' | 'tier3-core';
+export type UpstreamProviderId = 'nvidia_nim' | 'opencode';
+export type PublicProviderTier = 'tier2-relay' | 'tier3-core';
 
-export const ALL_UPSTREAM_PROVIDERS: UpstreamProviderId[] = ['runcrate', 'opencode', 'nvidia_nim'];
+export const ALL_UPSTREAM_PROVIDERS: UpstreamProviderId[] = ['nvidia_nim', 'opencode'];
+
+export const REMOVED_PROVIDER_MODELS = new Set<string>([
+  'zai-org/GLM-5.3',
+  'deepseek-ai/DeepSeek-V4.1-Flash',
+  'Qwen/Qwen3.8-Flash',
+  'zai-org/GLM-5.3-Flash',
+]);
 
 export interface AdminRoutingConfig {
   mode: 'auto' | 'pinned';
@@ -48,25 +56,11 @@ export interface ProviderHealthEntry {
 }
 
 const PROVIDER_PUBLIC_TIER: Record<UpstreamProviderId, PublicProviderTier> = {
-  runcrate: 'tier1-fast',
-  opencode: 'tier2-relay',
   nvidia_nim: 'tier3-core',
+  opencode: 'tier2-relay',
 };
 
 // Note: Intentionally excludes lower-tier gpt-oss 120B across all tiers.
-export const RUNCRATE_MODEL_MAP: Record<string, string[]> = {
-  'gemini-4-kripton': ['zai-org/GLM-5.3', 'deepseek-ai/DeepSeek-V4.1-Flash'],
-  'gemini-4-ultra': ['zai-org/GLM-5.3', 'deepseek-ai/DeepSeek-V4.1-Flash'],
-  'claude-opus-5-5': ['zai-org/GLM-5.3', 'deepseek-ai/DeepSeek-V4.1-Flash'],
-  'gemini-4-apex': ['zai-org/GLM-5.3', 'deepseek-ai/DeepSeek-V4.1-Flash'],
-  'gemini-4-carbon': ['deepseek-ai/DeepSeek-V4.1-Flash', 'zai-org/GLM-5.3'],
-  'gemini-4-neon': ['Qwen/Qwen3.8-Flash', 'deepseek-ai/DeepSeek-V4.1-Flash'],
-  'gemini-4-argon': ['deepseek-ai/DeepSeek-V4.1-Flash', 'Qwen/Qwen3.8-Flash'],
-  'gemini-4-hydrogen': ['zai-org/GLM-5.3-Flash', 'deepseek-ai/DeepSeek-V4.1-Flash'],
-  'claude-fable-5-2': ['zai-org/GLM-5.3-Flash', 'deepseek-ai/DeepSeek-V4.1-Flash'],
-  'gemini-4-vision': ['zai-org/GLM-5.3-Flash', 'deepseek-ai/DeepSeek-V4.1-Flash'],
-};
-
 export const OPENCODE_MODEL_MAP: Record<string, string[]> = {
   'gemini-4-kripton': ['deepseek-v4.1-flash-free', 'minimax-m3-free'],
   'gemini-4-ultra': ['deepseek-v4.1-flash-free', 'minimax-m3-free'],
@@ -87,11 +81,6 @@ function stripBrandPrefix(model: string): string {
   return lower;
 }
 
-export function resolveRunCrateModels(requestedModel: string): string[] {
-  const key = stripBrandPrefix(requestedModel);
-  return RUNCRATE_MODEL_MAP[key] || ['deepseek-ai/DeepSeek-V4.1-Flash', 'zai-org/GLM-5.3'];
-}
-
 export function resolveOpenCodeModels(requestedModel: string): string[] {
   const key = stripBrandPrefix(requestedModel);
   return OPENCODE_MODEL_MAP[key] || ['deepseek-v4.1-flash-free', 'minimax-m3-free'];
@@ -100,18 +89,48 @@ export function resolveOpenCodeModels(requestedModel: string): string[] {
 export function getProviderModelCatalog(): Record<UpstreamProviderId, string[]> {
   const unique = (items: string[]) => Array.from(new Set(items.map((s) => s.trim()).filter(Boolean)));
   return {
-    runcrate: unique(Object.values(RUNCRATE_MODEL_MAP).flat()),
-    opencode: unique(Object.values(OPENCODE_MODEL_MAP).flat()),
     nvidia_nim: unique([
       ...Object.values(GEMINI_4_NIM_MODEL_MAP),
       ...NIM_FAILOVER_CHAIN,
       NIM_VISION_FALLBACK_MODEL,
     ]),
+    opencode: unique(Object.values(OPENCODE_MODEL_MAP).flat()),
   };
 }
 
 function isUpstreamProviderId(val: unknown): val is UpstreamProviderId {
-  return val === 'runcrate' || val === 'opencode' || val === 'nvidia_nim';
+  return val === 'nvidia_nim' || val === 'opencode';
+}
+
+function sanitizeOverrideModelsForEnabledProviders(
+  globalModel: string | null,
+  modelOverrides: Record<string, string>,
+  disabledProviders: UpstreamProviderId[],
+): { global_model_override: string | null; model_overrides: Record<string, string> } {
+  const catalog = getProviderModelCatalog();
+  const enabledProviders = ALL_UPSTREAM_PROVIDERS.filter((p) => !disabledProviders.includes(p));
+  const enabledModels = new Set<string>(enabledProviders.flatMap((p) => catalog[p]));
+  const disabledExclusiveModels = new Set<string>(
+    disabledProviders.flatMap((p) => catalog[p]).filter((m) => !enabledModels.has(m)),
+  );
+  const isModelAllowed = (modelId: string | null | undefined): boolean => {
+    const trimmed = (modelId ?? '').trim();
+    if (!trimmed) return false;
+    if (REMOVED_PROVIDER_MODELS.has(trimmed)) return false;
+    if (disabledExclusiveModels.has(trimmed)) return false;
+    return true;
+  };
+  const cleanGlobal = isModelAllowed(globalModel) ? (globalModel as string).trim() : null;
+  const cleanOverrides: Record<string, string> = {};
+  for (const [k, v] of Object.entries(modelOverrides)) {
+    if (isModelAllowed(v)) {
+      cleanOverrides[k] = v.trim();
+    }
+  }
+  return {
+    global_model_override: cleanGlobal,
+    model_overrides: cleanOverrides,
+  };
 }
 
 function parseJsonField<T>(raw: unknown, fallback: T): T {
@@ -196,13 +215,24 @@ export class AdminRoutingStore {
           typeof row.global_model_override === 'string' && row.global_model_override.trim()
             ? row.global_model_override.trim()
             : null;
+        const hadLegacyRunCrateOrder =
+          Array.isArray(orderRaw) &&
+          orderRaw.some((item) => String(item).toLowerCase() === 'runcrate');
+        const disabledList = Array.from(new Set(disabledRaw.filter(isUpstreamProviderId)));
+        const sanitizedModels = sanitizeOverrideModelsForEnabledProviders(
+          globalOverride,
+          normalizeModelOverrides(overridesRaw),
+          disabledList,
+        );
         this.current = {
           mode,
           pinned_provider: pinned,
-          provider_order: normalizeProviderOrder(orderRaw, ALL_UPSTREAM_PROVIDERS),
-          disabled_providers: Array.from(new Set(disabledRaw.filter(isUpstreamProviderId))),
-          global_model_override: globalOverride,
-          model_overrides: normalizeModelOverrides(overridesRaw),
+          provider_order: hadLegacyRunCrateOrder
+            ? [...ALL_UPSTREAM_PROVIDERS]
+            : normalizeProviderOrder(orderRaw, ALL_UPSTREAM_PROVIDERS),
+          disabled_providers: disabledList,
+          global_model_override: sanitizedModels.global_model_override,
+          model_overrides: sanitizedModels.model_overrides,
           updated_by: row.updated_by || null,
           updated_at: row.updated_at ? new Date(row.updated_at).toISOString() : null,
         };
@@ -238,16 +268,23 @@ export class AdminRoutingStore {
             (p) => !(nextMode === 'pinned' && p === nextPinned),
           )
         : prev.disabled_providers.filter((p) => !(nextMode === 'pinned' && p === nextPinned));
-    const nextGlobalModel =
+    const rawGlobalModel =
       patch.global_model_override !== undefined
         ? typeof patch.global_model_override === 'string' && patch.global_model_override.trim()
           ? patch.global_model_override.trim()
           : null
         : prev.global_model_override;
-    const nextModelOverrides =
+    const rawModelOverrides =
       patch.model_overrides !== undefined
         ? normalizeModelOverrides(patch.model_overrides)
         : prev.model_overrides;
+    const sanitized = sanitizeOverrideModelsForEnabledProviders(
+      rawGlobalModel,
+      rawModelOverrides,
+      nextDisabled,
+    );
+    const nextGlobalModel = sanitized.global_model_override;
+    const nextModelOverrides = sanitized.model_overrides;
 
     const nowIso = new Date().toISOString();
     await db.query(
@@ -371,7 +408,7 @@ export class ProviderCircuitBreaker {
   }
 
   getHealthReport(env: NodeJS.ProcessEnv = process.env, nowMs = Date.now()): ProviderHealthEntry[] {
-    const providers: UpstreamProviderId[] = ['runcrate', 'opencode', 'nvidia_nim'];
+    const providers: UpstreamProviderId[] = [...ALL_UPSTREAM_PROVIDERS];
     return providers.map((provider) => {
       const rec = this.getOrCreate(provider);
       const configured = Boolean(getProviderApiKey(provider, env));
@@ -396,12 +433,7 @@ export function getProviderApiKey(
   provider: UpstreamProviderId,
   env: NodeJS.ProcessEnv = process.env,
 ): string | null {
-  const val =
-    provider === 'runcrate'
-      ? env.RUNCRATE_API_KEY
-      : provider === 'opencode'
-        ? env.OPENCODE_API_KEY
-        : env.NVIDIA_NIM_API_KEY;
+  const val = provider === 'opencode' ? env.OPENCODE_API_KEY : env.NVIDIA_NIM_API_KEY;
   const trimmed = val?.trim();
   return trimmed && trimmed.length > 0 ? trimmed : null;
 }
@@ -411,11 +443,9 @@ export function getProviderBaseUrl(
   env: NodeJS.ProcessEnv = process.env,
 ): string {
   const raw =
-    provider === 'runcrate'
-      ? env.RUNCRATE_BASE_URL || 'https://api.runcrate.ai/v1'
-      : provider === 'opencode'
-        ? env.OPENCODE_BASE_URL || 'https://opencode.ai/zen/v1'
-        : env.NVIDIA_NIM_BASE_URL || 'https://integrate.api.nvidia.com/v1';
+    provider === 'opencode'
+      ? env.OPENCODE_BASE_URL || 'https://opencode.ai/zen/v1'
+      : env.NVIDIA_NIM_BASE_URL || 'https://integrate.api.nvidia.com/v1';
   return raw.trim().replace(/\/+$/, '');
 }
 
@@ -437,6 +467,12 @@ function buildOpenAiCompatiblePayload(
   delete payload.chat_template_kwargs;
   delete payload.enable_thinking;
   payload.model = upstreamModel;
+  applySafeSamplingDefaults(payload);
+  if (typeof payload.max_tokens === 'number' && Number.isFinite(payload.max_tokens) && payload.max_tokens > 0) {
+    payload.max_tokens = Math.max(1, Math.floor(payload.max_tokens));
+  } else {
+    delete payload.max_tokens;
+  }
   if (effectiveEffort !== 'off') {
     payload.reasoning_effort = effectiveEffort === 'xhigh' || effectiveEffort === 'max' || effectiveEffort === 'adaptive' ? 'high' : effectiveEffort;
   } else {
@@ -444,6 +480,11 @@ function buildOpenAiCompatiblePayload(
   }
   if (payload.stream === true) {
     payload.stream_options = { include_usage: true };
+  } else {
+    delete payload.stream_options;
+    if (payload.stream === null) {
+      delete payload.stream;
+    }
   }
   return payload;
 }
@@ -534,11 +575,14 @@ export async function dispatchMultiProviderChat(params: {
   }
 
   const canonicalKey = stripBrandPrefix(params.requestedModel);
-  const overrideModel = (
+  const rawOverrideModel = (
     routing?.model_overrides?.[canonicalKey] ||
     routing?.global_model_override ||
     ''
   ).trim();
+  const overrideModel =
+    rawOverrideModel && !REMOVED_PROVIDER_MODELS.has(rawOverrideModel) ? rawOverrideModel : '';
+  const catalog = getProviderModelCatalog();
 
   let lastResp: Response | null = null;
   let lastProvider: UpstreamProviderId | null = null;
@@ -553,15 +597,21 @@ export async function dispatchMultiProviderChat(params: {
     if (!apiKey) continue;
     const baseUrl = getProviderBaseUrl(provider, env);
     const defaultModels =
-      provider === 'runcrate'
-        ? resolveRunCrateModels(params.requestedModel)
-        : provider === 'opencode'
-          ? resolveOpenCodeModels(params.requestedModel)
-          : resolveNimFallbackModels(resolveNimUpstreamModel(params.requestedModel), params.hasImages);
-    const models = overrideModel
+      provider === 'opencode'
+        ? resolveOpenCodeModels(params.requestedModel)
+        : resolveNimFallbackModels(resolveNimUpstreamModel(params.requestedModel), params.hasImages);
+    const ownCatalog = new Set(catalog[provider]);
+    const otherCatalog = new Set(
+      ALL_UPSTREAM_PROVIDERS.filter((p) => p !== provider).flatMap((p) => catalog[p]),
+    );
+    const usableOverride =
+      overrideModel && (!otherCatalog.has(overrideModel) || ownCatalog.has(overrideModel))
+        ? overrideModel
+        : '';
+    const models = usableOverride
       ? isPinned
-        ? [overrideModel]
-        : [overrideModel, ...defaultModels.filter((m) => m !== overrideModel)]
+        ? [usableOverride]
+        : [usableOverride, ...defaultModels.filter((m) => m !== usableOverride)]
       : defaultModels;
 
     let providerErroredStatus = 0;

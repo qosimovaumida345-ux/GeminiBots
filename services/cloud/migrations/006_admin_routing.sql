@@ -4,7 +4,7 @@ CREATE TABLE IF NOT EXISTS admin_routing_config (
   id TEXT PRIMARY KEY,
   mode TEXT NOT NULL DEFAULT 'auto',
   pinned_provider TEXT,
-  provider_order_json JSONB NOT NULL DEFAULT '["runcrate","opencode","nvidia_nim"]'::jsonb,
+  provider_order_json JSONB NOT NULL DEFAULT '["nvidia_nim","opencode"]'::jsonb,
   disabled_providers_json JSONB NOT NULL DEFAULT '[]'::jsonb,
   global_model_override TEXT,
   model_overrides_json JSONB NOT NULL DEFAULT '{}'::jsonb,

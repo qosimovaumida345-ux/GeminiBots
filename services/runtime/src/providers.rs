@@ -1740,6 +1740,99 @@ fn apply_studio_reasoning_params(
     }
 }
 
+fn char_script_bit(ch: char) -> u32 {
+    let cp = ch as u32;
+    if (0x0400..=0x052F).contains(&cp) {
+        1 << 0
+    } else if (0x4E00..=0x9FFF).contains(&cp) || (0x3400..=0x4DBF).contains(&cp) {
+        1 << 1
+    } else if (0xAC00..=0xD7AF).contains(&cp)
+        || (0x1100..=0x11FF).contains(&cp)
+        || (0x3130..=0x318F).contains(&cp)
+    {
+        1 << 2
+    } else if (0x3040..=0x30FF).contains(&cp) {
+        1 << 3
+    } else if (0x0600..=0x06FF).contains(&cp)
+        || (0x0750..=0x077F).contains(&cp)
+        || (0x08A0..=0x08FF).contains(&cp)
+    {
+        1 << 4
+    } else if (0x0590..=0x05FF).contains(&cp) {
+        1 << 5
+    } else if (0x0900..=0x097F).contains(&cp) {
+        1 << 6
+    } else if (0x0980..=0x09FF).contains(&cp) {
+        1 << 7
+    } else if (0x0E00..=0x0E7F).contains(&cp) {
+        1 << 8
+    } else if (0x0370..=0x03FF).contains(&cp) {
+        1 << 9
+    } else if (0x1200..=0x137F).contains(&cp) {
+        1 << 10
+    } else if (0x10A0..=0x10FF).contains(&cp) {
+        1 << 11
+    } else if (0x0530..=0x058F).contains(&cp) {
+        1 << 12
+    } else if (0x0B80..=0x0BFF).contains(&cp) {
+        1 << 13
+    } else {
+        0
+    }
+}
+
+pub fn script_mask_for_text(text: &str) -> u32 {
+    let mut mask = 0u32;
+    for ch in text.chars() {
+        mask |= char_script_bit(ch);
+    }
+    mask
+}
+
+/// Detects severe multilingual subword token collapse in rolling tail windows (>= 300 chars)
+/// where >= 4 distinct unexpected non-Latin Unicode scripts erupt within the last 600 chars.
+pub fn detect_multilingual_gibberish(text: &str, allowed_scripts_mask: u32) -> bool {
+    let mut total_tail_chars = 0usize;
+    let mut unexpected_mask = 0u32;
+    let mut unexpected_chars = 0usize;
+    for ch in text.chars().rev().take(600) {
+        total_tail_chars += 1;
+        let bit = char_script_bit(ch);
+        if bit != 0 && (bit & allowed_scripts_mask) == 0 {
+            unexpected_mask |= bit;
+            unexpected_chars += 1;
+        }
+    }
+    if total_tail_chars < 300 {
+        return false;
+    }
+    unexpected_mask.count_ones() >= 4 && unexpected_chars >= 6
+}
+
+fn apply_safe_studio_sampling(body: &mut Value, effective_kind: &str, temperature: Option<f64>) {
+    let is_studio_cloud = matches!(effective_kind, "gemini_cloud" | "nvidia_nim");
+    if let Some(temp) = temperature.filter(|t| t.is_finite()) {
+        let clamped = if is_studio_cloud {
+            temp.clamp(0.05, 0.85)
+        } else {
+            temp.clamp(0.0, 1.5)
+        };
+        let rounded = (clamped * 1000.0).round() / 1000.0;
+        body["temperature"] = json!(rounded);
+    } else if is_studio_cloud {
+        body["temperature"] = json!(0.6);
+    }
+    if is_studio_cloud {
+        let clamped_top_p = body
+            .get("top_p")
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite())
+            .map(|v| (v.clamp(0.1, 0.95) * 1000.0).round() / 1000.0)
+            .unwrap_or(0.95);
+        body["top_p"] = json!(clamped_top_p);
+    }
+}
+
 pub async fn chat_completion(
     db: &Database,
     provider_id: &str,
@@ -2456,6 +2549,11 @@ where
                 format!("{}/chat/completions", effective_base_url.trim_end_matches('/'))
             };
 
+            let allowed_prompt_scripts = messages
+                .iter()
+                .map(|m| script_mask_for_text(&m.content))
+                .fold(0u32, |a, b| a | b);
+
             let oai_msgs: Vec<Value> = messages
                 .iter()
                 .map(|m| {
@@ -2494,9 +2592,7 @@ where
                 "stream": true,
             });
             apply_studio_reasoning_params(&mut body, &effective_kind, &effective_model_id, &opts);
-            if let Some(temp) = temperature {
-                body["temperature"] = json!(temp);
-            }
+            apply_safe_studio_sampling(&mut body, &effective_kind, temperature.map(f64::from));
             if !tools.is_empty() {
                 body["tools"] = json!(tools
                     .iter()
@@ -2750,6 +2846,16 @@ where
                     failover_count: cloud_failover_count,
                     upstream_latency_ms: cloud_upstream_latency_ms,
                 });
+                if detect_multilingual_gibberish(&content, allowed_prompt_scripts)
+                    || reasoning
+                        .as_deref()
+                        .map(|r| detect_multilingual_gibberish(r, allowed_prompt_scripts))
+                        .unwrap_or(false)
+                {
+                    return Err(anyhow!(
+                        "Aborted degenerate multilingual model output collapse — retrying cleanly"
+                    ));
+                }
                 return Ok(CompletionResult {
                     content,
                     reasoning_summary: reasoning,
@@ -2771,12 +2877,13 @@ where
             let mut sse_error: Option<String> = None;
             let mut byte_stream = resp.bytes_stream();
 
-            let mut process_sse_line = |line_bytes: &[u8]| {
+            let mut process_sse_line = |line_bytes: &[u8]| -> bool {
+                let mut collapsed = false;
                 let line = String::from_utf8_lossy(line_bytes).trim().to_string();
-                let Some(data) = line.strip_prefix("data:") else { return };
+                let Some(data) = line.strip_prefix("data:") else { return false };
                 let data = data.trim();
                 if data == "[DONE]" || data.is_empty() {
-                    return;
+                    return false;
                 }
                 if let Ok(v) = serde_json::from_str::<Value>(data) {
                     if let Some(err_obj) = v.get("error").filter(|e| !e.is_null()) {
@@ -2814,11 +2921,19 @@ where
                                 if !rc.is_empty() {
                                     reasoning.push_str(&rc);
                                     on_delta(StreamDelta::Reasoning(rc));
+                                    if detect_multilingual_gibberish(&reasoning, allowed_prompt_scripts) {
+                                        collapsed = true;
+                                    }
                                 }
                             }
                             if let Some(c) = delta.get("content").and_then(|x| x.as_str()) {
                                 if !c.is_empty() {
                                     think_splitter.push(c, &mut content, &mut reasoning, &mut on_delta);
+                                    if detect_multilingual_gibberish(&content, allowed_prompt_scripts)
+                                        || detect_multilingual_gibberish(&reasoning, allowed_prompt_scripts)
+                                    {
+                                        collapsed = true;
+                                    }
                                 }
                             }
                             if let Some(tcs) = delta.get("tool_calls").and_then(|x| x.as_array()) {
@@ -2851,6 +2966,7 @@ where
                         }
                     }
                 }
+                collapsed
             };
 
             while let Some(chunk) = byte_stream.next().await {
@@ -2858,11 +2974,17 @@ where
                 raw_buf.extend_from_slice(&bytes);
                 while let Some(nl) = raw_buf.iter().position(|&b| b == b'\n') {
                     let line_bytes: Vec<u8> = raw_buf.drain(..=nl).collect();
-                    process_sse_line(&line_bytes);
+                    if process_sse_line(&line_bytes) {
+                        return Err(anyhow!(
+                            "Aborted degenerate multilingual model output collapse — retrying cleanly"
+                        ));
+                    }
                 }
             }
-            if !raw_buf.is_empty() {
-                process_sse_line(&raw_buf);
+            if !raw_buf.is_empty() && process_sse_line(&raw_buf) {
+                return Err(anyhow!(
+                    "Aborted degenerate multilingual model output collapse — retrying cleanly"
+                ));
             }
             think_splitter.flush(&mut content, &mut reasoning, &mut on_delta);
             let mut out_tools: Vec<ToolCallSpec> = tool_acc
@@ -3080,5 +3202,31 @@ mod tests {
         // Legit prose JSON without arguments/parameters should NOT be stripped
         let safe_prose = "Example config:\n```json\n{\"name\": \"Kai\", \"role\": \"operator\"}\n```";
         assert_eq!(sanitize_visible_assistant_text(safe_prose), safe_prose);
+    }
+
+    #[test]
+    fn prevents_multilingual_token_collapse_and_clamps_sampling() {
+        let mut cloud_body = json!({ "model": "gemini-4-kripton" });
+        apply_safe_studio_sampling(&mut cloud_body, "gemini_cloud", None);
+        assert_eq!(cloud_body["temperature"], json!(0.6));
+        assert_eq!(cloud_body["top_p"], json!(0.95));
+
+        let mut high_body = json!({ "model": "gemini-4-kripton", "top_p": 1.0 });
+        apply_safe_studio_sampling(&mut high_body, "nvidia_nim", Some(1.4));
+        assert_eq!(high_body["temperature"], json!(0.85));
+        assert_eq!(high_body["top_p"], json!(0.95));
+
+        let normal_uzbek = "Salom Kai! Bu loyiha TypeScript, Rust va React asosida ishlaydi. ".repeat(10);
+        assert!(!detect_multilingual_gibberish(&normal_uzbek, 0));
+
+        let russian_prompt_mask = script_mask_for_text("Привет, помоги мне с кодом");
+        let normal_russian = "Вот подробное объяснение алгоритма и структуры проекта на Rust и TypeScript. ".repeat(10);
+        assert!(!detect_multilingual_gibberish(&normal_russian, russian_prompt_mask));
+
+        let gibberish = format!(
+            "{} output롤 몆 مصر отесть ブロ 的主张 র্তหญิง Чერ mal \u{05DE}\u{05DC}",
+            "x ".repeat(160)
+        );
+        assert!(detect_multilingual_gibberish(&gibberish, 0));
     }
 }

@@ -227,6 +227,46 @@ export function resolveNimFallbackModels(primaryModel: string, hasImages: boolea
   return candidates.slice(0, 3);
 }
 
+const NULLABLE_SAMPLING_KEYS = [
+  'temperature',
+  'top_p',
+  'frequency_penalty',
+  'presence_penalty',
+  'top_k',
+  'min_p',
+  'repetition_penalty',
+] as const;
+
+/**
+ * Strips literal `null`/non-finite sampling values (e.g. `temperature: null`)
+ * and enforces bounded sampling defaults so upstream checkpoints do not suffer
+ * unconstrained logit / multilingual token collapse.
+ */
+export function applySafeSamplingDefaults(payload: Record<string, unknown>): void {
+  for (const key of NULLABLE_SAMPLING_KEYS) {
+    const val = payload[key];
+    if (typeof val !== 'number' || !Number.isFinite(val)) {
+      delete payload[key];
+    }
+  }
+
+  payload.temperature =
+    typeof payload.temperature === 'number'
+      ? Math.min(0.85, Math.max(0.05, payload.temperature))
+      : 0.6;
+  payload.top_p =
+    typeof payload.top_p === 'number'
+      ? Math.min(0.95, Math.max(0.1, payload.top_p))
+      : 0.95;
+
+  if (typeof payload.frequency_penalty === 'number') {
+    payload.frequency_penalty = Math.min(1.5, Math.max(-0.5, payload.frequency_penalty));
+  }
+  if (typeof payload.presence_penalty === 'number') {
+    payload.presence_penalty = Math.min(1.5, Math.max(-0.5, payload.presence_penalty));
+  }
+}
+
 export function buildNimUpstreamPayload(
   body: Record<string, unknown>,
   upstreamModel: string,
@@ -236,8 +276,15 @@ export function buildNimUpstreamPayload(
     ...body,
     model: upstreamModel,
   };
-  if (upstreamPayload.max_tokens === undefined || upstreamPayload.max_tokens === null) {
+  applySafeSamplingDefaults(upstreamPayload);
+  if (
+    typeof upstreamPayload.max_tokens !== 'number' ||
+    !Number.isFinite(upstreamPayload.max_tokens) ||
+    upstreamPayload.max_tokens <= 0
+  ) {
     upstreamPayload.max_tokens = resolveModelDefaultMaxOutput(String(body.model || ''));
+  } else {
+    upstreamPayload.max_tokens = Math.max(1, Math.floor(upstreamPayload.max_tokens));
   }
   const upstreamNimEffort: 'low' | 'medium' | 'high' =
     effectiveEffort === 'off'

@@ -18,19 +18,21 @@ import {
 } from '../lib/runtime';
 import { StudioSelect } from './StudioSelect';
 
+const ALL_PROVIDERS: UpstreamProviderId[] = ['nvidia_nim', 'opencode'];
+
+const PROVIDER_LABELS: Record<UpstreamProviderId, string> = {
+  nvidia_nim: 'NVIDIA NIM (Core)',
+  opencode: 'OpenCode (Relay)',
+};
+
+const REMOVED_PROVIDER_MODELS = new Set<string>([
+  'zai-org/GLM-5.3',
+  'deepseek-ai/DeepSeek-V4.1-Flash',
+  'Qwen/Qwen3.8-Flash',
+  'zai-org/GLM-5.3-Flash',
+]);
+
 const FALLBACK_CATALOG: Record<UpstreamProviderId, string[]> = {
-  runcrate: [
-    'zai-org/GLM-5.3',
-    'deepseek-ai/DeepSeek-V4.1-Flash',
-    'Qwen/Qwen3.8-Flash',
-    'zai-org/GLM-5.3-Flash',
-  ],
-  opencode: [
-    'deepseek-v4.1-flash-free',
-    'minimax-m3-free',
-    'flint-40b-free',
-    'nemotron-3.5-lightning-free',
-  ],
   nvidia_nim: [
     'stepfun-ai/step-5-preview',
     'nvidia/nemotron-3-ultra-550b-a55b',
@@ -40,12 +42,18 @@ const FALLBACK_CATALOG: Record<UpstreamProviderId, string[]> = {
     'moonshotai/kimi-k3.1-pro',
     'nvidia/nemotron-3.5-super-vl-120b-a12b',
   ],
+  opencode: [
+    'deepseek-v4.1-flash-free',
+    'minimax-m3-free',
+    'flint-40b-free',
+    'nemotron-3.5-lightning-free',
+  ],
 };
 
 const FALLBACK_PROVIDERS: CloudAdminProviderHealthItem[] = [
   {
-    provider: 'runcrate',
-    tier: 'tier1-fast',
+    provider: 'nvidia_nim',
+    tier: 'tier3-core',
     configured: true,
     state: 'closed',
     opened_until: null,
@@ -67,18 +75,6 @@ const FALLBACK_PROVIDERS: CloudAdminProviderHealthItem[] = [
     success_count: 0,
     last_latency_ms: null,
   },
-  {
-    provider: 'nvidia_nim',
-    tier: 'tier3-core',
-    configured: true,
-    state: 'closed',
-    opened_until: null,
-    last_status: null,
-    last_error: null,
-    fail_count: 0,
-    success_count: 0,
-    last_latency_ms: null,
-  },
 ];
 
 const FALLBACK_STUDIO_MODELS: Array<{ id: string; name: string }> = [
@@ -90,6 +86,56 @@ const FALLBACK_STUDIO_MODELS: Array<{ id: string; name: string }> = [
   { id: 'claude-opus-5-5', name: 'Claude Opus 5.5' },
   { id: 'claude-fable-5-2', name: 'Claude Fable 5.2' },
 ];
+
+function isSupportedProvider(provider: string): provider is UpstreamProviderId {
+  return provider === 'nvidia_nim' || provider === 'opencode';
+}
+
+function formatProviderError(raw: string): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as any;
+      const msg =
+        parsed?.error?.message ??
+        parsed?.message ??
+        (typeof parsed?.error === 'string' ? parsed.error : '');
+      if (typeof msg === 'string' && msg.trim()) {
+        return msg.replace(/\s+/g, ' ').trim();
+      }
+    } catch {
+      // Fallback to raw text below
+    }
+  }
+  return trimmed.replace(/\s+/g, ' ');
+}
+
+function sanitizeOverridesForDisabledProviders(
+  disabledList: UpstreamProviderId[],
+  catalog: Record<UpstreamProviderId, string[]>,
+  rawGlobal: string | null | undefined,
+  rawPerModel: Record<string, string>,
+): { globalModel: string | null; perModel: Record<string, string> } {
+  const enabledList = ALL_PROVIDERS.filter((p) => !disabledList.includes(p));
+  const enabledModels = new Set(enabledList.flatMap((p) => catalog[p] || []));
+  const disabledExclusive = new Set(
+    disabledList.flatMap((p) => catalog[p] || []).filter((m) => !enabledModels.has(m)),
+  );
+  const isAllowed = (m: string) =>
+    Boolean(m) && !REMOVED_PROVIDER_MODELS.has(m) && !disabledExclusive.has(m);
+
+  const trimmedGlobal = (rawGlobal || '').trim();
+  const nextGlobal = isAllowed(trimmedGlobal) ? trimmedGlobal : null;
+  const nextPerModel: Record<string, string> = {};
+  for (const [k, v] of Object.entries(rawPerModel)) {
+    const trimmedVal = String(v || '').trim();
+    if (k && isAllowed(trimmedVal)) {
+      nextPerModel[k] = trimmedVal;
+    }
+  }
+  return { globalModel: nextGlobal, perModel: nextPerModel };
+}
 
 export interface AdminLiveRoutingPanelProps {
   client: RuntimeApiClient;
@@ -107,28 +153,24 @@ export const AdminLiveRoutingPanel: React.FC<AdminLiveRoutingPanelProps> = ({
   const [errorMsg, setErrorMsg] = useState('');
 
   const [routingMode, setRoutingMode] = useState<'auto' | 'pinned'>('auto');
-  const [pinnedProvider, setPinnedProvider] = useState<UpstreamProviderId>('runcrate');
+  const [pinnedProvider, setPinnedProvider] = useState<UpstreamProviderId>('nvidia_nim');
   const [disabledProviders, setDisabledProviders] = useState<UpstreamProviderId[]>([]);
   const [globalModelOverride, setGlobalModelOverride] = useState<string>('');
   const [customModelOverride, setCustomModelOverride] = useState<string>('');
   const [modelOverrides, setModelOverrides] = useState<Record<string, string>>({});
   const [showPerModelOverrides, setShowPerModelOverrides] = useState(!compact);
 
-  const catalogMap = useMemo(() => {
+  const catalogMap = useMemo<Record<UpstreamProviderId, string[]>>(() => {
     const serverCatalog = health?.catalog || {};
     return {
-      runcrate:
-        Array.isArray(serverCatalog.runcrate) && serverCatalog.runcrate.length > 0
-          ? serverCatalog.runcrate
-          : FALLBACK_CATALOG.runcrate,
-      opencode:
-        Array.isArray(serverCatalog.opencode) && serverCatalog.opencode.length > 0
-          ? serverCatalog.opencode
-          : FALLBACK_CATALOG.opencode,
       nvidia_nim:
         Array.isArray(serverCatalog.nvidia_nim) && serverCatalog.nvidia_nim.length > 0
           ? serverCatalog.nvidia_nim
           : FALLBACK_CATALOG.nvidia_nim,
+      opencode:
+        Array.isArray(serverCatalog.opencode) && serverCatalog.opencode.length > 0
+          ? serverCatalog.opencode
+          : FALLBACK_CATALOG.opencode,
     };
   }, [health?.catalog]);
 
@@ -137,19 +179,50 @@ export const AdminLiveRoutingPanel: React.FC<AdminLiveRoutingPanelProps> = ({
     cat?: Record<string, string[]>,
   ) => {
     if (!routing) return;
-    setRoutingMode(routing.mode === 'pinned' && routing.pinned_provider ? 'pinned' : 'auto');
-    setPinnedProvider((routing.pinned_provider || 'runcrate') as UpstreamProviderId);
-    setDisabledProviders((routing.disabled_providers || []) as UpstreamProviderId[]);
-    setModelOverrides({ ...(routing.model_overrides || {}) });
-
-    const knownCatalogModels = new Set(
-      Object.values(cat || FALLBACK_CATALOG).flat(),
+    const effectiveCatalog: Record<UpstreamProviderId, string[]> = {
+      nvidia_nim:
+        Array.isArray(cat?.nvidia_nim) && cat.nvidia_nim.length > 0
+          ? cat.nvidia_nim
+          : FALLBACK_CATALOG.nvidia_nim,
+      opencode:
+        Array.isArray(cat?.opencode) && cat.opencode.length > 0
+          ? cat.opencode
+          : FALLBACK_CATALOG.opencode,
+    };
+    const nextDisabled = (routing.disabled_providers || []).filter((p): p is UpstreamProviderId =>
+      isSupportedProvider(String(p)),
     );
-    const rawGlobal = (routing.global_model_override || '').trim();
+    const nextEnabled = ALL_PROVIDERS.filter((p) => !nextDisabled.includes(p));
+    const serverPinned = routing.pinned_provider;
+    const validPinned =
+      serverPinned && isSupportedProvider(String(serverPinned)) && !nextDisabled.includes(serverPinned)
+        ? (serverPinned as UpstreamProviderId)
+        : nextEnabled[0] || 'nvidia_nim';
+
+    setRoutingMode(
+      routing.mode === 'pinned' && serverPinned && isSupportedProvider(String(serverPinned))
+        ? 'pinned'
+        : 'auto',
+    );
+    setPinnedProvider(validPinned);
+    setDisabledProviders(nextDisabled);
+
+    const sanitized = sanitizeOverridesForDisabledProviders(
+      nextDisabled,
+      effectiveCatalog,
+      routing.global_model_override,
+      routing.model_overrides || {},
+    );
+    setModelOverrides(sanitized.perModel);
+
+    const knownEnabledCatalogModels = new Set(
+      nextEnabled.flatMap((p) => effectiveCatalog[p] || []),
+    );
+    const rawGlobal = sanitized.globalModel || '';
     if (!rawGlobal) {
       setGlobalModelOverride('');
       setCustomModelOverride('');
-    } else if (knownCatalogModels.has(rawGlobal)) {
+    } else if (knownEnabledCatalogModels.has(rawGlobal)) {
       setGlobalModelOverride(rawGlobal);
       setCustomModelOverride('');
     } else {
@@ -188,27 +261,28 @@ export const AdminLiveRoutingPanel: React.FC<AdminLiveRoutingPanelProps> = ({
           : effectiveMode === 'pinned'
             ? pinnedProvider
             : null;
-      const effectiveDisabled = patch?.disabled_providers ?? disabledProviders;
-      const effectiveGlobalModel =
+      const effectiveDisabled = (patch?.disabled_providers ?? disabledProviders).filter(
+        (p): p is UpstreamProviderId => isSupportedProvider(String(p)),
+      );
+      const rawGlobalModel =
         patch?.global_model_override !== undefined
           ? patch.global_model_override
           : globalModelOverride === '__custom__'
             ? customModelOverride.trim() || null
             : globalModelOverride.trim() || null;
-
-      const cleanedPerModel: Record<string, string> = {};
-      const sourcePerModel = patch?.model_overrides ?? modelOverrides;
-      for (const [k, v] of Object.entries(sourcePerModel)) {
-        const cleanVal = String(v || '').trim();
-        if (k && cleanVal) cleanedPerModel[k] = cleanVal;
-      }
+      const sanitized = sanitizeOverridesForDisabledProviders(
+        effectiveDisabled,
+        catalogMap,
+        rawGlobalModel,
+        patch?.model_overrides ?? modelOverrides,
+      );
 
       const updated = await client.adminUpdateProviderRouting({
         mode: effectiveMode,
         pinned_provider: effectivePinned,
         disabled_providers: effectiveDisabled,
-        global_model_override: effectiveGlobalModel,
-        model_overrides: cleanedPerModel,
+        global_model_override: sanitized.globalModel,
+        model_overrides: sanitized.perModel,
         reset_breakers: patch?.reset_breakers ?? true,
       });
       setHealth((prev) => ({
@@ -232,25 +306,43 @@ export const AdminLiveRoutingPanel: React.FC<AdminLiveRoutingPanelProps> = ({
     }
   };
 
-  const providersList =
-    health?.providers && health.providers.length > 0 ? health.providers : FALLBACK_PROVIDERS;
+  const providersList = useMemo(() => {
+    const raw =
+      health?.providers && health.providers.length > 0 ? health.providers : FALLBACK_PROVIDERS;
+    const filtered = raw.filter((p) => isSupportedProvider(p.provider));
+    return filtered.length > 0 ? filtered : FALLBACK_PROVIDERS;
+  }, [health?.providers]);
+
   const studioModels =
     health?.studio_models && health.studio_models.length > 0
       ? health.studio_models
       : FALLBACK_STUDIO_MODELS;
 
+  const enabledProviders = useMemo(
+    () => ALL_PROVIDERS.filter((p) => !disabledProviders.includes(p)),
+    [disabledProviders],
+  );
+
+  const providerSelectOptions = useMemo(() => {
+    const active = enabledProviders.map((p) => ({
+      value: p,
+      label: PROVIDER_LABELS[p],
+    }));
+    return active.length > 0
+      ? active
+      : ALL_PROVIDERS.map((p) => ({
+          value: p,
+          label: `${PROVIDER_LABELS[p]} (Disabled)`,
+        }));
+  }, [enabledProviders]);
+
   const activeCatalogModels = useMemo(() => {
     if (routingMode === 'pinned') {
+      if (disabledProviders.includes(pinnedProvider)) return [];
       return catalogMap[pinnedProvider] || [];
     }
-    return Array.from(
-      new Set([
-        ...catalogMap.runcrate,
-        ...catalogMap.opencode,
-        ...catalogMap.nvidia_nim,
-      ]),
-    );
-  }, [catalogMap, routingMode, pinnedProvider]);
+    return Array.from(new Set(enabledProviders.flatMap((p) => catalogMap[p] || [])));
+  }, [catalogMap, routingMode, pinnedProvider, disabledProviders, enabledProviders]);
 
   const globalModelOptions = [
     { value: '', label: 'Auto — Match Studio Model' },
@@ -322,7 +414,7 @@ export const AdminLiveRoutingPanel: React.FC<AdminLiveRoutingPanelProps> = ({
       )}
 
       <div className="admin-routing-grid">
-        <div style={{ display: 'grid', gap: 4 }}>
+        <div style={{ display: 'grid', gap: 4, minWidth: 0 }}>
           <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Routing Mode</span>
           <StudioSelect
             compact
@@ -337,7 +429,7 @@ export const AdminLiveRoutingPanel: React.FC<AdminLiveRoutingPanelProps> = ({
           />
         </div>
 
-        <div style={{ display: 'grid', gap: 4 }}>
+        <div style={{ display: 'grid', gap: 4, minWidth: 0 }}>
           <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Live Upstream Provider</span>
           <StudioSelect
             compact
@@ -345,9 +437,9 @@ export const AdminLiveRoutingPanel: React.FC<AdminLiveRoutingPanelProps> = ({
             testId="admin-routing-provider-select"
             value={pinnedProvider}
             onChange={(val) => {
-              const nextProv = val as UpstreamProviderId;
-              setPinnedProvider(nextProv);
-              const nextCatalog = catalogMap[nextProv] || [];
+              if (!isSupportedProvider(val)) return;
+              setPinnedProvider(val);
+              const nextCatalog = catalogMap[val] || [];
               if (
                 globalModelOverride &&
                 globalModelOverride !== '__custom__' &&
@@ -356,15 +448,11 @@ export const AdminLiveRoutingPanel: React.FC<AdminLiveRoutingPanelProps> = ({
                 setGlobalModelOverride('');
               }
             }}
-            options={[
-              { value: 'runcrate', label: 'RunCrate (Tier 1 Fast)' },
-              { value: 'opencode', label: 'OpenCode (Tier 2 Relay)' },
-              { value: 'nvidia_nim', label: 'NVIDIA NIM (Tier 3 Core)' },
-            ]}
+            options={providerSelectOptions}
           />
         </div>
 
-        <div style={{ display: 'grid', gap: 4 }}>
+        <div style={{ display: 'grid', gap: 4, minWidth: 0 }}>
           <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
             Global Live Model Override
           </span>
@@ -384,13 +472,13 @@ export const AdminLiveRoutingPanel: React.FC<AdminLiveRoutingPanelProps> = ({
           type="text"
           className="studio-input"
           data-testid="admin-routing-custom-model-input"
-          placeholder="Enter exact upstream model ID (e.g. zai-org/GLM-5.3 or deepseek-v4.1-flash-free)"
+          placeholder="Enter exact upstream model ID (e.g. stepfun-ai/step-5-preview or deepseek-v4.1-flash-free)"
           value={customModelOverride}
           onChange={(e) => setCustomModelOverride(e.target.value)}
         />
       )}
 
-      <div style={{ display: 'grid', gap: 8 }}>
+      <div style={{ display: 'grid', gap: 8, minWidth: 0 }}>
         <button
           type="button"
           className="pill-btn"
@@ -406,15 +494,52 @@ export const AdminLiveRoutingPanel: React.FC<AdminLiveRoutingPanelProps> = ({
           <div className="admin-per-model-grid" data-testid="admin-per-model-grid">
             {studioModels.map((sm) => (
               <div key={sm.id} className="admin-per-model-row">
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-                  <span style={{ fontSize: 12, fontWeight: 600 }}>{sm.name}</span>
-                  <code style={{ fontSize: 10.5, color: 'var(--text-subtle)' }}>{sm.id}</code>
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 6,
+                    minWidth: 0,
+                  }}
+                >
+                  <span
+                    style={{
+                      fontSize: 12,
+                      fontWeight: 600,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                      minWidth: 0,
+                    }}
+                    title={sm.name}
+                  >
+                    {sm.name}
+                  </span>
+                  <code
+                    style={{
+                      fontSize: 10.5,
+                      color: 'var(--text-subtle)',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                      flexShrink: 0,
+                      maxWidth: '48%',
+                    }}
+                    title={sm.id}
+                  >
+                    {sm.id}
+                  </code>
                 </div>
                 <StudioSelect
                   compact
                   ariaLabel={`Upstream model override for ${sm.name}`}
                   testId={`admin-per-model-select-${sm.id}`}
-                  value={modelOverrides[sm.id] || ''}
+                  value={
+                    activeCatalogModels.includes(modelOverrides[sm.id] || '')
+                      ? modelOverrides[sm.id]
+                      : ''
+                  }
                   onChange={(val) =>
                     setModelOverrides((prev) => {
                       const next = { ...prev };
@@ -436,15 +561,16 @@ export const AdminLiveRoutingPanel: React.FC<AdminLiveRoutingPanelProps> = ({
           const provId = p.provider as UpstreamProviderId;
           const isPinnedLive = routingMode === 'pinned' && pinnedProvider === provId;
           const isDisabled = disabledProviders.includes(provId);
+          const cleanError = p.last_error ? formatProviderError(p.last_error) : '';
           return (
             <div
               key={p.provider}
               className="admin-provider-card"
               data-testid={`admin-provider-card-${p.provider}`}
             >
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
                 <strong style={{ fontSize: 12.5 }}>{p.provider}</strong>
-                <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+                <div style={{ display: 'flex', gap: 4, alignItems: 'center', flexWrap: 'wrap' }}>
                   {isPinnedLive && <span className="badge ok">LIVE PIN</span>}
                   {isDisabled && <span className="badge warn">DISABLED</span>}
                   <span className={`badge ${p.state === 'closed' && p.configured ? 'ok' : 'warn'}`}>
@@ -463,8 +589,10 @@ export const AdminLiveRoutingPanel: React.FC<AdminLiveRoutingPanelProps> = ({
                   <span className="num-tabular">{p.last_latency_ms}ms</span>
                 )}
               </div>
-              {p.last_error && (
-                <div style={{ fontSize: 11, color: 'var(--warn)' }}>{p.last_error}</div>
+              {cleanError && (
+                <div className="admin-provider-error" title={cleanError}>
+                  {cleanError}
+                </div>
               )}
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 2 }}>
                 <button
@@ -494,9 +622,35 @@ export const AdminLiveRoutingPanel: React.FC<AdminLiveRoutingPanelProps> = ({
                     const nextDisabled = isDisabled
                       ? disabledProviders.filter((d) => d !== provId)
                       : [...disabledProviders, provId];
+                    const nextEnabled = ALL_PROVIDERS.filter((item) => !nextDisabled.includes(item));
+                    if (!isDisabled && pinnedProvider === provId && nextEnabled.length > 0) {
+                      setPinnedProvider(nextEnabled[0]);
+                    }
+                    const cleaned = sanitizeOverridesForDisabledProviders(
+                      nextDisabled,
+                      catalogMap,
+                      globalModelOverride === '__custom__'
+                        ? customModelOverride
+                        : globalModelOverride,
+                      modelOverrides,
+                    );
+                    setDisabledProviders(nextDisabled);
+                    setModelOverrides(cleaned.perModel);
+                    if (!cleaned.globalModel) {
+                      setGlobalModelOverride('');
+                      setCustomModelOverride('');
+                    }
                     void applyRouting({
                       mode: isPinnedLive && !isDisabled ? 'auto' : routingMode,
+                      pinned_provider:
+                        routingMode === 'pinned'
+                          ? !isDisabled && pinnedProvider === provId
+                            ? null
+                            : pinnedProvider
+                          : null,
                       disabled_providers: nextDisabled,
+                      global_model_override: cleaned.globalModel,
+                      model_overrides: cleaned.perModel,
                     });
                   }}
                 >

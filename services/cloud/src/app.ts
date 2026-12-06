@@ -468,7 +468,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     return reply.send({ object: 'list', data: STUDIO_MODEL_SPECS });
   });
 
-  // Cloud AI Chat Completions Proxy (Multi-provider RunCrate -> OpenCode -> NIM + Device Proof + Quota + Audit)
+  // Cloud AI Chat Completions Proxy (Multi-provider NVIDIA NIM -> OpenCode + Device Proof + Quota + Audit)
   app.post('/v1/ai/chat/completions', async (req, reply) => {
     const { userId, email, deviceId, clientApp } = await requireVerifiedStudioClient(req);
     const body = z
@@ -1762,7 +1762,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
 
   app.put('/v1/admin/providers/routing', async (req, reply) => {
     const admin = await requireAdmin(req);
-    const providerIdSchema = z.enum(['runcrate', 'opencode', 'nvidia_nim']);
+    const providerIdSchema = z.enum(['nvidia_nim', 'opencode']);
     const body = z
       .object({
         mode: z.enum(['auto', 'pinned']).optional(),
