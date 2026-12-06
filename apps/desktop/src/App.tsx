@@ -13,6 +13,7 @@ import {
   Code2,
   Cpu,
   Crop,
+  Crown,
   Download,
   ExternalLink,
   FileDown,
@@ -599,25 +600,29 @@ export function resolveBackgroundRunStatus(opts: {
 }
 
 const FROST_CORNER_SVG = (
-  <svg viewBox="0 0 180 180" fill="none" aria-hidden="true">
-    <defs>
-      <linearGradient id="chatFrostGrad" x1="0" y1="0" x2="180" y2="180" gradientUnits="userSpaceOnUse">
-        <stop offset="0%" stopColor="#f0f9ff" stopOpacity="0.95" />
-        <stop offset="50%" stopColor="#bae6fd" stopOpacity="0.58" />
-        <stop offset="100%" stopColor="#7dd3fc" stopOpacity="0" />
-      </linearGradient>
-    </defs>
+  <svg viewBox="0 0 96 96" fill="none" aria-hidden="true">
+    {/* Layered translucent crystalline ice prism bevels — zero web lines */}
     <path
-      d="M0 0 L156 0 C118 14 96 28 74 52 C52 76 28 112 0 156 Z"
-      fill="url(#chatFrostGrad)"
-      opacity="0.22"
+      d="M0 0 L66 0 C48 11 35 20 26 32 C17 44 10 56 0 66 Z"
+      fill="rgba(224, 242, 254, 0.24)"
     />
-    <g stroke="url(#chatFrostGrad)" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M4 4 L142 18 M28 7 L56 26 M52 9 L86 38 M84 12 L118 42" strokeWidth="1.35" opacity="0.82" />
-      <path d="M4 4 L18 142 M7 28 L26 56 M9 52 L38 86 M12 84 L42 118" strokeWidth="1.35" opacity="0.82" />
-      <path d="M4 4 L96 96 M30 30 L56 20 M30 30 L20 56 M54 54 L84 44 M54 54 L44 84" strokeWidth="1.45" opacity="0.9" />
-      <path d="M72 72 L94 64 M72 72 L64 94 M16 14 L34 6 M14 16 L6 34" strokeWidth="1.1" opacity="0.72" />
-    </g>
+    <path
+      d="M0 0 L42 0 C31 9 22 18 16 26 C10 34 5 40 0 44 Z"
+      fill="rgba(248, 252, 255, 0.32)"
+    />
+    <polygon points="0,0 24,0 14,14 0,24" fill="rgba(255, 255, 255, 0.42)" />
+    <polygon points="24,0 44,0 26,12 14,14" fill="rgba(186, 230, 253, 0.3)" />
+    <polygon points="0,24 14,14 12,26 0,44" fill="rgba(186, 230, 253, 0.28)" />
+    {/* Crisp scalloped glaze edge highlight + crystal diamond glints */}
+    <path
+      d="M1 42 C11 32 16 22 24 15 C32 8 42 5 54 1"
+      stroke="rgba(240, 249, 255, 0.66)"
+      strokeWidth="1.15"
+      strokeLinecap="round"
+    />
+    <polygon points="10,10 12,7 14,10 12,13" fill="rgba(255, 255, 255, 0.9)" />
+    <polygon points="26,5 27.5,3 29,5 27.5,7" fill="rgba(240, 249, 255, 0.8)" />
+    <polygon points="5,26 6.5,24 8,26 6.5,28" fill="rgba(240, 249, 255, 0.8)" />
   </svg>
 );
 
@@ -638,6 +643,8 @@ export function App() {
   const { t, locale, setLocale } = useI18n();
   const [client, setClient] = useState<RuntimeApiClient | null>(null);
   const [view, setView] = useState<ActiveView>('chat');
+  const [requestedAdminTab, setRequestedAdminTab] = useState<'plan' | 'users' | 'providers'>('providers');
+  const [adminFocusNonce, setAdminFocusNonce] = useState(0);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [rightToolsOpen, setRightToolsOpen] = useState(false);
   const [fontMode, setFontMode] = useState<'sans' | 'serif' | 'mono'>('sans');
@@ -6118,6 +6125,28 @@ export function App() {
           <BarChart3 size={16} />
           {sidebarOpen && <span>{t('nav.analytics')}</span>}
         </button>
+        {cloudAccount?.is_admin === true && (
+          <button
+            type="button"
+            className={`nav-btn ${view === 'settings' && requestedAdminTab === 'providers' && adminFocusNonce > 0 ? 'active' : ''}`}
+            data-testid="nav-admin-btn"
+            onClick={() => {
+              setRequestedAdminTab('providers');
+              setAdminFocusNonce((n) => n + 1);
+              setView('settings');
+            }}
+          >
+            <Crown size={16} color="var(--warn)" />
+            {sidebarOpen && (
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flex: 1 }}>
+                <span>Admin Console</span>
+                <span className="badge warn" style={{ fontSize: 9.5, padding: '1px 5px' }}>
+                  Live
+                </span>
+              </span>
+            )}
+          </button>
+        )}
 
         {sidebarOpen && conversations.length > 0 && (
           <div style={{ flex: 1, minHeight: 60, overflowY: 'auto', marginTop: 4, borderTop: '1px solid var(--border)', paddingTop: 6 }}>
@@ -6685,7 +6714,6 @@ export function App() {
                   </div>
                 )}
                 <div className={`chat-stage ${isHomeEmpty ? 'empty-stage' : ''}`}>
-                  <ChatFreezeOverlay />
                   <div className="reading-column">
                     {isHomeEmpty ? (
                       <div className="hero-bot-stage">
@@ -6724,7 +6752,6 @@ export function App() {
                       </div>
                     ) : (
                       <div className="messages-viewport-wrap">
-                        <ChatFreezeOverlay />
                         <div
                           className="messages-scroll"
                           ref={messagesScrollRef}
@@ -7154,6 +7181,7 @@ export function App() {
                         }
                       }}
                     >
+                      <ChatFreezeOverlay />
                       {queuedRuns.length > 0 && (
                         <div className="chat-queue-bar" data-testid="chat-queue-bar">
                           <span className="badge" style={{ flexShrink: 0 }}>
@@ -7859,6 +7887,7 @@ export function App() {
             selectedProviderId={selectedProviderId}
             selectedModelId={selectedModelId}
             modelPrefs={modelPrefs}
+            cloudAccount={cloudAccount}
             onSaveModelPref={handleSaveModelPref}
             onSelectModel={(pid, mid) => {
               setSelectedProviderId(pid);
@@ -7935,6 +7964,8 @@ export function App() {
             reducedMotion={reducedMotion}
             googleAuthStatus={googleAuthStatus}
             cloudAccount={cloudAccount}
+            initialAdminTab={requestedAdminTab}
+            adminFocusNonce={adminFocusNonce}
             voiceModel={voiceModel}
             voiceName={voiceName}
             petVisible={petVisible}

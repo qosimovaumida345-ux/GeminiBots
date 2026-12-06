@@ -6,12 +6,14 @@ import {
   getDefaultMaxOutputForModel,
   getDefaultReasoningEffortForModel,
   getSupportedReasoningEfforts,
+  type CloudAccountInfo,
   type ImageGenHealthInfo,
   type ModelMetadata,
   type ProviderConfig,
   type ReasoningEffortLevel,
   type RuntimeApiClient,
 } from '../lib/runtime';
+import { AdminLiveRoutingPanel } from './AdminLiveRoutingPanel';
 import { ModelBrandLogo, inferModelBrand } from './ModelBrandLogo';
 import { StudioSelect } from './StudioSelect';
 import { useI18n } from '../lib/i18n';
@@ -32,6 +34,7 @@ interface Props {
   selectedProviderId: string;
   selectedModelId: string;
   modelPrefs: Record<string, ModelPreference>;
+  cloudAccount?: CloudAccountInfo | null;
   onSaveModelPref: (modelId: string, pref: ModelPreference) => Promise<void>;
   onSelectModel: (providerId: string, modelId: string) => void;
   onReload: () => Promise<void>;
@@ -73,6 +76,7 @@ export const ModelsStudioView: React.FC<Props> = ({
   selectedProviderId,
   selectedModelId,
   modelPrefs,
+  cloudAccount = null,
   onSaveModelPref,
   onSelectModel,
   onReload,
@@ -204,6 +208,10 @@ export const ModelsStudioView: React.FC<Props> = ({
           <div className="panel-card" data-testid="provider-status-msg" style={{ fontSize: 13 }}>
             {statusMsg}
           </div>
+        )}
+
+        {cloudAccount?.is_admin === true && (
+          <AdminLiveRoutingPanel client={client} />
         )}
 
         {customizingModel && (

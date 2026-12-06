@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.1] - 2026-12-06
+### Composer-Only Glacial Frost Redesign & Prominent Admin Live Provider/Model Controls
+- **Composer-Only Crystalline Glacial Frost (`App.tsx`, `studio.css`, `SnowfallOverlay.tsx`)**: Removed `<ChatFreezeOverlay />`, frozen borders, radial spiderweb corner lines, and top viewport icicles from `.chat-stage` and `.messages-viewport-wrap` so chat reading remains completely clear. Moved `<ChatFreezeOverlay />` strictly inside `.composer-shell` with faceted crystalline ice corners (`68x68` layered translucent prism polygons, zero spiderwebs) and chilled frosted glass border glow, keeping all dropdowns/popovers unclipped (`z-index: 2+`). Tuned background snowfall particles to `58` (`22` subtle).
+- **Reusable `AdminLiveRoutingPanel` & 3 Prominent Admin Entrypoints (`AdminLiveRoutingPanel.tsx`, `ModelsStudioView.tsx`, `SettingsView.tsx`, `App.tsx`, `studio.css`)**:
+  - Built standalone `AdminLiveRoutingPanel` using `StudioSelect` with built-in provider/model fallback catalogs + live Cloud hydration, Routing Mode (`Auto Failover` / `Pin Live Provider`), Live Upstream Provider (`RunCrate`, `OpenCode`, `NVIDIA NIM`), Global Live Model Override + Custom Model ID input, Per-Studio-Model Live Upstream Mapping (`model_overrides`), 1-click `Pin Live` / `Disable` / `Enable` cards, and inline notice/error alerts.
+  - Exposed directly for `is_admin === true` accounts via: (1) top-level Left Sidebar **`Admin Console`** button (`data-testid="nav-admin-btn"`), (2) top of **`Models`** page (`ModelsStudioView`), and (3) **`Settings -> Admin Console -> Providers & Security`**.
+
 ## [1.1.0] - 2026-12-06
 ### Agent Harness 4.0, Composable Cloud Run Modes, Full Workspace Sync & Sandbox Verifier, Live Admin Provider Routing, Unified All-User Chats, & Glacial Winter Chat UI
 - **Composable Composer Mode Switches & Cloud Run Synergy (`App.tsx`, `cloud_sync.rs`, `cloudRuns.ts`, `app.ts`)**: Added persistent composer mode switches (`Goal`, `Boost`, `Teamwork`, `Swarm`, `Council`) that stay enabled and composable alongside `Cloud Run`, transmitting `boost_mode`, `teamwork_mode`, `swarm_mode`, and `council_mode` into Cloud Runs with elevated effort and step budgets.

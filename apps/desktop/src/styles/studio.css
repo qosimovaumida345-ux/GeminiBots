@@ -5831,76 +5831,78 @@ html[data-reduced-motion='true'] .screen-guide-spotlight-box {
   gap: 10px;
 }
 
+.admin-per-model-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 8px;
+}
+
+.admin-per-model-row {
+  display: grid;
+  gap: 5px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.admin-routing-error {
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(248, 113, 113, 0.35);
+  background: rgba(248, 113, 113, 0.08);
+  color: var(--danger);
+  font-size: 12px;
+}
+
 @media (max-width: 780px) {
   .admin-routing-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 }
 
-/* Winter / New Year Frosted Theme & Full Glacial Freeze Effects (Always Active) */
+/* Winter / New Year Subtle Atmosphere & Composer-Only Glacial Freeze */
 .winter-frost-vignette {
   position: fixed;
   inset: 0;
   pointer-events: none;
   z-index: 44;
   background:
-    radial-gradient(ellipse 42% 30% at 0% 0%, rgba(186, 230, 253, 0.22), transparent 72%),
-    radial-gradient(ellipse 42% 30% at 100% 0%, rgba(253, 230, 138, 0.08), rgba(186, 230, 253, 0.2) 48%, transparent 74%),
-    radial-gradient(ellipse 42% 32% at 0% 100%, rgba(125, 211, 252, 0.18), transparent 72%),
-    radial-gradient(ellipse 42% 32% at 100% 100%, rgba(125, 211, 252, 0.18), transparent 72%),
-    linear-gradient(180deg, rgba(224, 242, 254, 0.075) 0%, transparent 110px);
-  box-shadow:
-    inset 0 1px 0 rgba(240, 249, 255, 0.24),
-    inset 0 0 64px rgba(56, 189, 248, 0.085);
+    radial-gradient(ellipse 36% 24% at 0% 0%, rgba(186, 230, 253, 0.08), transparent 72%),
+    radial-gradient(ellipse 36% 24% at 100% 0%, rgba(253, 230, 138, 0.045), rgba(186, 230, 253, 0.07) 48%, transparent 74%),
+    radial-gradient(ellipse 36% 24% at 0% 100%, rgba(125, 211, 252, 0.06), transparent 72%),
+    radial-gradient(ellipse 36% 24% at 100% 100%, rgba(125, 211, 252, 0.06), transparent 72%);
 }
 
 [data-winter-theme='true'] .studio-root {
   background-image:
-    radial-gradient(ellipse 82% 48% at 50% -10%, rgba(125, 211, 252, 0.14), transparent 72%),
-    radial-gradient(circle at 88% 12%, rgba(253, 230, 138, 0.055), rgba(96, 165, 250, 0.09) 38%, transparent 60%);
+    radial-gradient(ellipse 82% 48% at 50% -10%, rgba(125, 211, 252, 0.11), transparent 72%),
+    radial-gradient(circle at 88% 12%, rgba(253, 230, 138, 0.045), rgba(96, 165, 250, 0.07) 38%, transparent 60%);
 }
 
 [data-winter-theme='true'] .sidebar {
   background: linear-gradient(180deg, #131926 0%, #0e131c 100%);
-  border-right-color: rgba(186, 230, 253, 0.22);
-  box-shadow: inset -1px 0 0 rgba(224, 242, 254, 0.06);
+  border-right-color: rgba(186, 230, 253, 0.18);
+  box-shadow: inset -1px 0 0 rgba(224, 242, 254, 0.05);
 }
 
 [data-winter-theme='true'] .global-workspace-bar {
-  border-bottom-color: rgba(186, 230, 253, 0.2);
-  background: linear-gradient(180deg, rgba(22, 30, 44, 0.78) 0%, rgba(16, 21, 30, 0.48) 100%);
+  border-bottom-color: rgba(186, 230, 253, 0.16);
+  background: linear-gradient(180deg, rgba(22, 30, 44, 0.72) 0%, rgba(16, 21, 30, 0.44) 100%);
 }
 
-[data-winter-theme='true'] .chat-stage.empty-stage {
-  border-radius: 16px;
-  border: 1px solid rgba(186, 230, 253, 0.26);
-  background:
-    linear-gradient(135deg, rgba(224, 242, 254, 0.055) 0%, rgba(15, 23, 42, 0.14) 50%, rgba(186, 230, 253, 0.045) 100%);
-  box-shadow:
-    inset 0 0 44px rgba(186, 230, 253, 0.12),
-    inset 0 1px 0 rgba(240, 249, 255, 0.32);
-}
-
-[data-winter-theme='true'] .messages-viewport-wrap {
-  border-radius: 16px;
-  border: 1px solid rgba(186, 230, 253, 0.34);
-  background:
-    linear-gradient(142deg, rgba(224, 242, 254, 0.06) 0%, rgba(14, 22, 36, 0.24) 48%, rgba(186, 230, 253, 0.05) 100%);
-  box-shadow:
-    inset 0 0 46px rgba(186, 230, 253, 0.15),
-    inset 0 1px 0 rgba(240, 249, 255, 0.42),
-    inset 0 -1px 0 rgba(125, 211, 252, 0.26),
-    0 0 32px rgba(56, 189, 248, 0.1);
-}
-
+/* Frost overlay lives strictly inside .composer-shell */
 .chat-freeze-overlay {
   position: absolute;
   inset: 0;
   pointer-events: none;
-  z-index: 6;
+  z-index: 1;
   overflow: hidden;
   border-radius: inherit;
-  box-shadow: inset 0 0 28px rgba(186, 230, 253, 0.14);
+  box-shadow:
+    inset 0 0 24px rgba(186, 230, 253, 0.18),
+    inset 0 1px 0 rgba(248, 252, 255, 0.48),
+    inset 0 -1px 0 rgba(125, 211, 252, 0.34);
 }
 
 .chat-freeze-edge-top {
@@ -5908,14 +5910,13 @@ html[data-reduced-motion='true'] .screen-guide-spotlight-box {
   top: 0;
   left: 0;
   right: 0;
-  height: 20px;
+  height: 15px;
   background: linear-gradient(
     180deg,
-    rgba(224, 242, 254, 0.22) 0%,
-    rgba(186, 230, 253, 0.06) 55%,
+    rgba(240, 249, 255, 0.24) 0%,
+    rgba(186, 230, 253, 0.08) 58%,
     transparent 100%
   );
-  border-top: 1px solid rgba(240, 249, 255, 0.38);
 }
 
 .chat-freeze-edge-bottom {
@@ -5923,22 +5924,21 @@ html[data-reduced-motion='true'] .screen-guide-spotlight-box {
   bottom: 0;
   left: 0;
   right: 0;
-  height: 18px;
+  height: 14px;
   background: linear-gradient(
     0deg,
-    rgba(186, 230, 253, 0.18) 0%,
-    rgba(125, 211, 252, 0.04) 60%,
+    rgba(186, 230, 253, 0.2) 0%,
+    rgba(125, 211, 252, 0.05) 60%,
     transparent 100%
   );
-  border-bottom: 1px solid rgba(186, 230, 253, 0.26);
 }
 
 .chat-freeze-corner {
   position: absolute;
-  width: 138px;
-  height: 138px;
-  opacity: 0.78;
-  filter: drop-shadow(0 0 8px rgba(125, 211, 252, 0.36));
+  width: 68px;
+  height: 68px;
+  opacity: 0.72;
+  filter: drop-shadow(0 0 6px rgba(186, 230, 253, 0.42));
 }
 
 .chat-freeze-corner svg {
@@ -5972,19 +5972,32 @@ html[data-reduced-motion='true'] .screen-guide-spotlight-box {
 
 [data-winter-theme='true'] .composer-shell {
   position: relative;
-  border-color: rgba(186, 230, 253, 0.28);
-  background: linear-gradient(180deg, rgba(28, 36, 52, 0.94) 0%, rgba(21, 26, 36, 0.96) 100%);
+  border: 1px solid rgba(186, 230, 253, 0.44);
+  background: linear-gradient(180deg, rgba(25, 37, 56, 0.91) 0%, rgba(17, 25, 38, 0.95) 100%);
+  backdrop-filter: blur(14px);
   box-shadow:
-    inset 0 1px 0 rgba(240, 249, 255, 0.18),
-    inset 0 0 28px rgba(186, 230, 253, 0.08),
+    inset 0 1px 0 rgba(248, 252, 255, 0.52),
+    inset 0 -1px 0 rgba(125, 211, 252, 0.3),
+    inset 0 0 28px rgba(186, 230, 253, 0.13),
+    0 0 24px rgba(125, 211, 252, 0.12),
     0 12px 32px rgba(0, 0, 0, 0.45);
 }
 
+.composer-shell > *:not(.chat-freeze-overlay) {
+  position: relative;
+  z-index: 2;
+}
+
+.composer-shell > .slash-menu {
+  z-index: 30;
+}
+
 [data-winter-theme='true'] .composer-shell:focus-within {
-  border-color: rgba(125, 211, 252, 0.48);
+  border-color: rgba(125, 211, 252, 0.68);
   box-shadow:
-    inset 0 1px 0 rgba(240, 249, 255, 0.22),
-    0 0 28px rgba(56, 189, 248, 0.16),
+    inset 0 1px 0 rgba(248, 252, 255, 0.62),
+    inset 0 0 32px rgba(186, 230, 253, 0.18),
+    0 0 30px rgba(56, 189, 248, 0.2),
     0 12px 32px rgba(0, 0, 0, 0.48);
 }
 

@@ -8,6 +8,8 @@ import { SnowfallOverlay } from '../src/components/SnowfallOverlay';
 import { ThinkingDrawer } from '../src/components/ThinkingDrawer';
 import { ImageGenerationCard } from '../src/components/ImageGenerationCard';
 import { SettingsView } from '../src/components/SettingsView';
+import { AdminLiveRoutingPanel } from '../src/components/AdminLiveRoutingPanel';
+import { ModelsStudioView } from '../src/components/ModelsStudioView';
 import { ActivityVisualizer, extractLiveToolTrace } from '../src/components/ActivityVisualizer';
 import { LivePlanAndSubagents } from '../src/components/LivePlanAndSubagents';
 import {
@@ -494,9 +496,94 @@ describe('Winter Theme UI, Santa Hats on Bots, Upgraded Drawers, Admin Console &
     expect(adminHtml).toContain('data-testid="admin-tab-providers"');
     expect(adminHtml.toLowerCase()).not.toContain('<select');
     const settingsSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/SettingsView.tsx'), 'utf8');
-    expect(settingsSrc).toContain('data-testid="admin-live-routing-card"');
+    expect(settingsSrc).toContain('AdminLiveRoutingPanel');
     expect(settingsSrc).toContain('Other Users');
-    expect(settingsSrc).toContain('global_model_override');
+    const routingSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/AdminLiveRoutingPanel.tsx'), 'utf8');
+    expect(routingSrc).toContain('global_model_override');
+
+    const adminProvidersHtml = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        null,
+        React.createElement(SettingsView, {
+          client,
+          workspaceRoot: 'C:/repo',
+          globalSystemPrompt: '',
+          workspaceSystemPrompt: '',
+          fontMode: 'sans',
+          fontSize: '14px',
+          reducedMotion: false,
+          googleAuthStatus: { signed_in: true, user: { name: 'Kai', email: 'kai@example.com' } },
+          initialAdminTab: 'providers',
+          onOpenGoogleAuth: () => {},
+          onRefreshCloudAccount: async () => {},
+          onCloudAccountUpdated: () => {},
+          onSavePrompt: async () => {},
+          onChangeAppearance: async () => {},
+          cloudAccount: {
+            authenticated: true,
+            is_admin: true,
+            plan_code: 'ultra',
+            plan_name: 'Ultra',
+          } as any,
+        }),
+      ),
+    );
+    expect(adminProvidersHtml).toContain('data-testid="admin-live-routing-card"');
+    expect(adminProvidersHtml).toContain('admin-routing-mode-select');
+    expect(adminProvidersHtml).toContain('admin-routing-provider-select');
+    expect(adminProvidersHtml).toContain('admin-routing-model-select');
+    expect(adminProvidersHtml).toContain('data-testid="admin-per-model-grid"');
+    expect(adminProvidersHtml).toContain('admin-provider-card-runcrate');
+    expect(adminProvidersHtml).toContain('admin-provider-card-opencode');
+    expect(adminProvidersHtml).toContain('admin-provider-card-nvidia_nim');
+    expect(adminProvidersHtml.toLowerCase()).not.toContain('<select');
+
+    const modelsAdminHtml = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        null,
+        React.createElement(ModelsStudioView, {
+          client,
+          providers: [{ id: 'gemini_studio', name: 'Gemini Studio', configured: true, is_enabled: true } as any],
+          models: [],
+          selectedProviderId: 'gemini_studio',
+          selectedModelId: 'gemini-4-kripton',
+          modelPrefs: {},
+          cloudAccount: { authenticated: true, is_admin: true, plan_code: 'ultra', plan_name: 'Ultra' } as any,
+          onSaveModelPref: async () => {},
+          onSelectModel: () => {},
+          onReload: async () => {},
+        }),
+      ),
+    );
+    expect(modelsAdminHtml).toContain('data-testid="admin-live-routing-card"');
+
+    const modelsRegularHtml = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        null,
+        React.createElement(ModelsStudioView, {
+          client,
+          providers: [{ id: 'gemini_studio', name: 'Gemini Studio', configured: true, is_enabled: true } as any],
+          models: [],
+          selectedProviderId: 'gemini_studio',
+          selectedModelId: 'gemini-4-kripton',
+          modelPrefs: {},
+          cloudAccount: { authenticated: true, is_admin: false, plan_code: 'basic', plan_name: 'Basic' } as any,
+          onSaveModelPref: async () => {},
+          onSelectModel: () => {},
+          onReload: async () => {},
+        }),
+      ),
+    );
+    expect(modelsRegularHtml).not.toContain('data-testid="admin-live-routing-card"');
+
+    const standalonePanelHtml = renderToStaticMarkup(
+      React.createElement(AdminLiveRoutingPanel, { client }),
+    );
+    expect(standalonePanelHtml).toContain('data-testid="admin-live-routing-card"');
+    expect(standalonePanelHtml.toLowerCase()).not.toContain('<select');
 
     const traced = extractLiveToolTrace([
       {
@@ -535,7 +622,12 @@ describe('Winter Theme UI, Santa Hats on Bots, Upgraded Drawers, Admin Console &
     const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
     expect(appSrc).toContain('data-testid="composer-mode-switches"');
     expect(appSrc).toContain('data-testid="steer-run-btn"');
-    expect(appSrc).toContain('chat-freeze-overlay');
+    expect(appSrc).toContain('data-testid="nav-admin-btn"');
+    const freezeUsages = appSrc.match(/<ChatFreezeOverlay\s*\/>/g) || [];
+    expect(freezeUsages).toHaveLength(1);
+    const studioCss = fs.readFileSync(path.resolve(process.cwd(), 'src/styles/studio.css'), 'utf8');
+    expect(studioCss).not.toContain('[data-winter-theme=\'true\'] .messages-viewport-wrap');
+    expect(studioCss).not.toContain('[data-winter-theme=\'true\'] .chat-stage.empty-stage');
 
     const calls: Array<{ url: string; method: string; body?: string }> = [];
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {

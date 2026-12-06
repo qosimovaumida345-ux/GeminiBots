@@ -218,7 +218,7 @@ function createSnowflakeSprites(): HTMLCanvasElement[] {
 }
 
 function createFlakes(width: number, height: number, subtle: boolean): SnowflakeParticle[] {
-  const count = subtle ? 44 : 92;
+  const count = subtle ? 22 : 58;
   const flakes: SnowflakeParticle[] = [];
   for (let i = 0; i < count; i++) {
     const depth = (i % 3) as 0 | 1 | 2;
@@ -447,40 +447,6 @@ function drawComposerSnowDrift(
   }
 }
 
-function drawChatViewportFrostRim(
-  ctx: CanvasRenderingContext2D,
-  rect: DOMRect,
-  tSec: number,
-) {
-  if (rect.width < 180 || rect.height < 80) return;
-  const x0 = rect.left + 12;
-  const w = Math.max(80, rect.width - 24);
-  const topY = rect.top + 1;
-
-  // Delicate frost glaze along the top chat border
-  ctx.save();
-  const topRim = ctx.createLinearGradient(0, topY, 0, topY + 14);
-  topRim.addColorStop(0, 'rgba(224, 242, 254, 0.26)');
-  topRim.addColorStop(1, 'rgba(186, 230, 253, 0)');
-  ctx.fillStyle = topRim;
-  ctx.fillRect(x0, topY, w, 14);
-
-  // Subtle corner hanging crystal icicles framing the chat pane without blocking content
-  const spacing = 38;
-  const count = Math.floor(w / spacing);
-  for (let i = 0; i <= count; i++) {
-    const norm = i / Math.max(1, count);
-    const edgeWeight = Math.max(1 - norm * 3.1, (norm - 0.68) * 3.1);
-    if (edgeWeight <= 0) continue;
-    const ix = x0 + (i * spacing) % w;
-    const len = 5 + ((i * 7) % 6) * edgeWeight + Math.min(4, edgeWeight * 4);
-    const halfW = 1.2 + ((i % 3) * 0.35);
-    const glint = 0.35 + 0.65 * Math.max(0, Math.sin(tSec * 1.6 + i * 1.1));
-    drawIcicle(ctx, ix, topY, len, halfW, glint);
-  }
-  ctx.restore();
-}
-
 export const SnowfallOverlay: React.FC<SnowfallOverlayProps> = ({
   enabled = true,
   subtle = false,
@@ -517,12 +483,11 @@ export const SnowfallOverlay: React.FC<SnowfallOverlayProps> = ({
     const drift = createInitialDrift();
     const sparkles: FrostSparkle[] = [];
     let cachedComposerRect: DOMRect | null = null;
-    let cachedChatRect: DOMRect | null = null;
     let lastRectQueryMs = 0;
 
-    const refreshOverlayRects = (nowMs: number) => {
+    const refreshComposerRect = (nowMs: number) => {
       if (nowMs - lastRectQueryMs < 240) {
-        return { compRect: cachedComposerRect, chatRect: cachedChatRect };
+        return cachedComposerRect;
       }
       lastRectQueryMs = nowMs;
       const el = document.querySelector('.composer-shell');
@@ -533,15 +498,7 @@ export const SnowfallOverlay: React.FC<SnowfallOverlayProps> = ({
         cachedComposerRect =
           r.width > 80 && r.bottom > 0 && r.top < height ? r : null;
       }
-      const chatEl = document.querySelector('.messages-viewport-wrap');
-      if (!chatEl) {
-        cachedChatRect = null;
-      } else {
-        const cr = chatEl.getBoundingClientRect();
-        cachedChatRect =
-          cr.width > 120 && cr.bottom > 0 && cr.top < height ? cr : null;
-      }
-      return { compRect: cachedComposerRect, chatRect: cachedChatRect };
+      return cachedComposerRect;
     };
 
     const drawParticle = (
@@ -568,10 +525,7 @@ export const SnowfallOverlay: React.FC<SnowfallOverlayProps> = ({
     const renderStatic = () => {
       if (!ctx) return;
       ctx.clearRect(0, 0, width, height);
-      const { compRect, chatRect } = refreshOverlayRects(performance.now());
-      if (chatRect && !subtle) {
-        drawChatViewportFrostRim(ctx, chatRect, 0);
-      }
+      const compRect = refreshComposerRect(performance.now());
       if (compRect && !subtle) {
         drawComposerSnowDrift(ctx, compRect, drift, 0);
       }
@@ -596,9 +550,7 @@ export const SnowfallOverlay: React.FC<SnowfallOverlayProps> = ({
       const dt = Math.min(0.05, Math.max(0.004, (nowMs - prevMs) / 1000));
       prevMs = nowMs;
       const tSec = nowMs / 1000;
-      const { compRect, chatRect } = !subtle
-        ? refreshOverlayRects(nowMs)
-        : { compRect: null, chatRect: null };
+      const compRect = !subtle ? refreshComposerRect(nowMs) : null;
       const windGust = Math.sin(tSec * 0.32) * 14 + Math.cos(tSec * 0.71) * 6;
 
       // Gentle equilibrium settle/sublimate preserving asymmetrical multi-mound silhouette
@@ -609,24 +561,6 @@ export const SnowfallOverlay: React.FC<SnowfallOverlayProps> = ({
 
       if (ctx) {
         ctx.clearRect(0, 0, width, height);
-
-        if (chatRect) {
-          drawChatViewportFrostRim(ctx, chatRect, tSec);
-          if (sparkles.length < 28 && Math.random() < dt * 9) {
-            const onLeft = Math.random() < 0.5;
-            const sx = onLeft
-              ? chatRect.left + 8 + Math.random() * 64
-              : chatRect.right - 8 - Math.random() * 64;
-            const sy = chatRect.top + 10 + Math.random() * Math.max(40, chatRect.height - 20);
-            sparkles.push({
-              x: sx,
-              y: sy,
-              life: 0,
-              maxLife: 0.75,
-              size: 1.9,
-            });
-          }
-        }
 
         if (compRect) {
           drawComposerSnowDrift(ctx, compRect, drift, tSec);
