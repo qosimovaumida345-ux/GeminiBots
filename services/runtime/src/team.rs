@@ -227,6 +227,34 @@ impl AgentTeamCoordinator {
         })
     }
 
+    pub fn all_tasks_snapshot(&self) -> Vec<Value> {
+        let mut out = Vec::new();
+        let Ok(sessions) = self.sessions.lock() else {
+            return out;
+        };
+        for (run_id, session) in sessions.iter() {
+            if let Ok(g) = session.lock() {
+                for m in g.members.values() {
+                    let sum = if !m.report.trim().is_empty() {
+                        m.report.chars().take(240).collect::<String>()
+                    } else {
+                        m.goal.chars().take(240).collect::<String>()
+                    };
+                    out.push(json!({
+                        "id": m.id,
+                        "run_id": run_id,
+                        "bot_name": m.name,
+                        "role": m.role,
+                        "status": m.status,
+                        "summary": sum,
+                        "created_at": m.updated_at,
+                    }));
+                }
+            }
+        }
+        out
+    }
+
     pub fn spawn_members(
         &self,
         db: Arc<Database>,

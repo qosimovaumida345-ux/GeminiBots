@@ -36,7 +36,13 @@ pub struct CloudPendingPatch {
     pub action: String,
     pub content: Option<String>,
     #[serde(default)]
+    pub before_content: Option<String>,
+    #[serde(default)]
     pub unified_diff: String,
+    #[serde(default)]
+    pub added_lines: Option<i64>,
+    #[serde(default)]
+    pub removed_lines: Option<i64>,
     #[serde(default)]
     pub summary: String,
     #[serde(default = "default_pending")]
@@ -53,6 +59,10 @@ fn default_pending() -> String {
     "pending".to_string()
 }
 
+fn default_ask_before_write() -> String {
+    "ask_before_write".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CloudRunLinkRecord {
     pub local_run_id: String,
@@ -64,6 +74,8 @@ pub struct CloudRunLinkRecord {
     pub bot_name: Option<String>,
     pub last_synced_seq: i64,
     pub status: String,
+    #[serde(default = "default_ask_before_write")]
+    pub permission_profile: String,
     pub pending_patches: Vec<CloudPendingPatch>,
     pub error_message: Option<String>,
     pub created_at: String,
@@ -83,6 +95,13 @@ fn build_cloud_http_client(timeout_secs: u64) -> Result<reqwest::Client> {
         .timeout(std::time::Duration::from_secs(timeout_secs))
         .build()
         .map_err(|e| anyhow!("HTTP client init failed: {e}"))
+}
+
+fn build_cloud_sse_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|e| anyhow!("SSE HTTP client init failed: {e}"))
 }
 
 fn is_skipped_dir_or_secret_file(name: &str) -> bool {
@@ -523,14 +542,14 @@ pub fn materialize_cloud_images(app_data_dir: &Path, raw_images: &[Value]) -> Ve
 
 pub fn load_cloud_run_links(db: &Database, conversation_id: Option<&str>) -> Result<Vec<CloudRunLinkRecord>> {
     let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
-    let mut sql = "SELECT local_run_id, cloud_run_id, conversation_id, cloud_conversation_id, workspace_root, bot_id, bot_name, last_synced_seq, status, pending_patches_json, error_message, created_at, updated_at FROM cloud_run_links".to_string();
+    let mut sql = "SELECT local_run_id, cloud_run_id, conversation_id, cloud_conversation_id, workspace_root, bot_id, bot_name, last_synced_seq, status, permission_profile, pending_patches_json, error_message, created_at, updated_at FROM cloud_run_links".to_string();
     if conversation_id.is_some() {
         sql.push_str(" WHERE conversation_id = ?1");
     }
     sql.push_str(" ORDER BY created_at DESC LIMIT 50");
 
     let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<CloudRunLinkRecord> {
-        let patches_raw: String = r.get(9)?;
+        let patches_raw: String = r.get(10)?;
         let pending_patches: Vec<CloudPendingPatch> =
             serde_json::from_str(&patches_raw).unwrap_or_default();
         Ok(CloudRunLinkRecord {
@@ -543,10 +562,11 @@ pub fn load_cloud_run_links(db: &Database, conversation_id: Option<&str>) -> Res
             bot_name: r.get(6)?,
             last_synced_seq: r.get(7)?,
             status: r.get(8)?,
+            permission_profile: r.get::<_, Option<String>>(9)?.unwrap_or_else(default_ask_before_write),
             pending_patches,
-            error_message: r.get(10)?,
-            created_at: r.get(11)?,
-            updated_at: r.get(12)?,
+            error_message: r.get(11)?,
+            created_at: r.get(12)?,
+            updated_at: r.get(13)?,
         })
     };
 
@@ -667,6 +687,7 @@ pub fn start_cloud_run_from_local(
             "model_id": args.model_id,
             "bot_id": args.bot_id,
             "execution_mode": args.execution_mode,
+            "permission_profile": args.permission_profile,
             "reasoning_effort": args.reasoning_effort.unwrap_or_else(|| "medium".to_string()),
             "user_prompt": args.user_prompt,
             "image_mode": args.image_mode,
@@ -767,8 +788,8 @@ pub fn start_cloud_run_from_local(
                 "INSERT OR REPLACE INTO cloud_run_links(
                     local_run_id, cloud_run_id, conversation_id, cloud_conversation_id,
                     workspace_root, bot_id, bot_name, last_synced_seq, status,
-                    pending_patches_json, created_at, updated_at
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,0,'running','[]',?8,?8)",
+                    permission_profile, pending_patches_json, created_at, updated_at
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,0,'running',?8,'[]',?9,?9)",
                 params![
                     local_run_id,
                     cloud_run_id,
@@ -777,6 +798,7 @@ pub fn start_cloud_run_from_local(
                     args.workspace_root,
                     args.bot_id,
                     bot_name,
+                    args.permission_profile,
                     now
                 ],
             );
@@ -826,6 +848,7 @@ pub struct StartCloudRunArgs {
     pub bot_id: Option<String>,
     pub bot_name: String,
     pub execution_mode: String,
+    pub permission_profile: String,
     pub model_id: String,
     pub reasoning_effort: Option<String>,
     pub user_prompt: String,
@@ -891,7 +914,7 @@ async fn bridge_cloud_sse_until_disconnect(
     }
     let _guard = Guard(cloud_run_id.to_string());
 
-    let client = build_cloud_http_client(300)?;
+    let client = build_cloud_sse_client()?;
     let sse_path = format!(
         "/v1/ai/runs/{}/events?after_seq={}",
         url::form_urlencoded::byte_serialize(cloud_run_id.as_bytes()).collect::<String>(),
@@ -923,8 +946,28 @@ async fn bridge_cloud_sse_until_disconnect(
     let mut high_seq = after_seq;
     let mut saw_terminal = false;
 
-    while let Some(chunk_res) = byte_stream.next().await {
-        match chunk_res {
+    loop {
+        let next_chunk = match tokio::time::timeout(
+            std::time::Duration::from_secs(90),
+            byte_stream.next(),
+        )
+        .await
+        {
+            Ok(Some(c)) => c,
+            Ok(None) => break,
+            Err(_) => {
+                mark_link_reconnecting(
+                    db,
+                    runs,
+                    local_run_id,
+                    cloud_run_id,
+                    bot_name,
+                    "Cloud stream idle timeout (90s) — task continues in Cloud & auto-syncs",
+                );
+                return Ok(false);
+            }
+        };
+        match next_chunk {
             Ok(bytes) => {
                 line_buf.push_str(&String::from_utf8_lossy(&bytes));
                 while let Some(nl_pos) = line_buf.find('\n') {
@@ -1011,6 +1054,274 @@ fn parse_cloud_sse_data_line(raw: &str) -> Option<Value> {
     serde_json::from_str::<Value>(data).ok()
 }
 
+fn upsert_coalesced_patch(patches: &mut Vec<CloudPendingPatch>, incoming: CloudPendingPatch) {
+    if let Some(pos) = patches.iter().position(|p| p.id == incoming.id) {
+        patches[pos] = incoming;
+        return;
+    }
+    if let Some(pos) = patches
+        .iter()
+        .position(|p| p.path == incoming.path && p.status == "pending")
+    {
+        patches[pos] = incoming;
+        return;
+    }
+    patches.push(incoming);
+}
+
+fn compute_line_delta_counts(before_opt: Option<&str>, after: &str) -> (i64, i64) {
+    let before_lines: Vec<&str> = before_opt.map(|s| s.lines().collect()).unwrap_or_default();
+    let after_lines: Vec<&str> = after.lines().collect();
+    let mut prefix = 0usize;
+    while prefix < before_lines.len()
+        && prefix < after_lines.len()
+        && before_lines[prefix] == after_lines[prefix]
+    {
+        prefix += 1;
+    }
+    let mut b_suf = before_lines.len();
+    let mut a_suf = after_lines.len();
+    while b_suf > prefix && a_suf > prefix && before_lines[b_suf - 1] == after_lines[a_suf - 1] {
+        b_suf -= 1;
+        a_suf -= 1;
+    }
+    ((a_suf - prefix) as i64, (b_suf - prefix) as i64)
+}
+
+fn try_auto_apply_cloud_patch(
+    db: &Database,
+    runs_opt: Option<&RunManager>,
+    local_run_id: &str,
+    cloud_run_id: &str,
+    bot_name: &str,
+    patch: &mut CloudPendingPatch,
+) -> Option<String> {
+    if patch.status != "pending" {
+        return None;
+    }
+    let link_meta: Option<(Option<String>, String)> = {
+        let Ok(conn) = db.conn.lock() else {
+            return None;
+        };
+        conn.query_row(
+            "SELECT workspace_root, permission_profile FROM cloud_run_links WHERE cloud_run_id = ?1 LIMIT 1",
+            params![cloud_run_id],
+            |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_else(default_ask_before_write))),
+        )
+        .ok()
+    };
+    let Some((Some(ws_root_str), perm_profile)) = link_meta else {
+        return None;
+    };
+    if !matches!(perm_profile.as_str(), "full_access" | "auto_approve") {
+        return None;
+    }
+    let ws_root = Path::new(ws_root_str.trim());
+    if ws_root_str.trim().is_empty() || !ws_root.is_dir() {
+        return None;
+    }
+    let Ok(dest) = sanitize_workspace_rel_path(ws_root, &patch.path) else {
+        return None;
+    };
+
+    let before_disk = std::fs::read_to_string(&dest).ok();
+    let before_payload = patch.before_content.clone().or_else(|| before_disk.clone());
+
+    if patch.action == "delete" {
+        if dest.exists() {
+            if std::fs::remove_file(&dest).is_err() {
+                return None;
+            }
+        }
+        if let Some(runs) = runs_opt {
+            let _ = runs.emit_event(
+                local_run_id,
+                "file_deleted",
+                Some(bot_name),
+                None,
+                &format!("Auto-applied Cloud delete: {}", patch.path),
+                None,
+                json!({
+                    "path": patch.path,
+                    "before_content": before_payload,
+                    "cloud_patch_id": patch.id,
+                    "auto_applied": true,
+                }),
+            );
+        }
+    } else {
+        if let Some(parent) = dest.parent() {
+            if std::fs::create_dir_all(parent).is_err() {
+                return None;
+            }
+        }
+        let next_content = patch.content.as_deref().unwrap_or("");
+        if std::fs::write(&dest, next_content).is_err() {
+            return None;
+        }
+        let (calc_added, calc_removed) =
+            compute_line_delta_counts(before_payload.as_deref(), next_content);
+        let added = patch.added_lines.unwrap_or(calc_added);
+        let removed = patch.removed_lines.unwrap_or(calc_removed);
+        if let Some(runs) = runs_opt {
+            let _ = runs.emit_event(
+                local_run_id,
+                "file_changed",
+                Some(bot_name),
+                None,
+                &format!("Auto-applied Cloud edit: {}", patch.path),
+                None,
+                json!({
+                    "path": patch.path,
+                    "unified_diff": patch.unified_diff,
+                    "content": next_content,
+                    "before_content": before_payload,
+                    "added_lines": added,
+                    "removed_lines": removed,
+                    "cloud_patch_id": patch.id,
+                    "auto_applied": true,
+                }),
+            );
+        }
+    }
+
+    patch.status = "applied".to_string();
+    Some(patch.id.clone())
+}
+
+fn spawn_ack_cloud_patch_best_effort(
+    db: &Database,
+    cloud_run_id: &str,
+    patch_id: &str,
+    status: &str,
+) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let db_clone = Database {
+        path: db.path.clone(),
+        conn: db.conn.clone(),
+        degraded_readonly: db.degraded_readonly,
+        backup_path: db.backup_path.clone(),
+        migration_error: db.migration_error.clone(),
+    };
+    let crid = cloud_run_id.to_string();
+    let pid = patch_id.to_string();
+    let status_owned = status.to_string();
+    handle.spawn(async move {
+        let Ok(token) = ensure_cloud_access_token(&db_clone).await else {
+            return;
+        };
+        let Ok(client) = build_cloud_http_client(8) else {
+            return;
+        };
+        let ack_path = format!("/v1/ai/runs/{}/patches/{}/ack", crid, pid);
+        let url = format!("{}{}", cloud_base_url().trim_end_matches('/'), ack_path);
+        let ack_bytes =
+            serde_json::to_vec(&json!({ "status": status_owned })).unwrap_or_default();
+        let proof_headers = build_cloud_proof_headers(&db_clone, "POST", &ack_path, &ack_bytes);
+        let _ = client
+            .post(&url)
+            .headers(proof_headers)
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .header(CONTENT_TYPE, "application/json")
+            .body(ack_bytes)
+            .send()
+            .await;
+    });
+}
+
+pub async fn steer_cloud_run_with_base(
+    db: &Database,
+    runs_opt: Option<&RunManager>,
+    cloud_base: &str,
+    explicit_token: Option<&str>,
+    local_run_id: &str,
+    message: &str,
+) -> Result<bool> {
+    let link: Option<(String, String, String)> = {
+        let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+        conn.query_row(
+            "SELECT cloud_run_id, COALESCE(bot_name, 'Gemini'), status FROM cloud_run_links WHERE local_run_id = ?1 LIMIT 1",
+            params![local_run_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok()
+    };
+    let Some((cloud_run_id, bot_name, status)) = link else {
+        return Ok(false);
+    };
+    if !matches!(status.as_str(), "running" | "reconnecting") {
+        return Ok(false);
+    }
+
+    let mut active_token = match explicit_token {
+        Some(t) => t.to_string(),
+        None => ensure_cloud_access_token(db).await?,
+    };
+    let client = build_cloud_http_client(15)?;
+    let steer_path = format!(
+        "/v1/ai/runs/{}/steer",
+        url::form_urlencoded::byte_serialize(cloud_run_id.as_bytes()).collect::<String>()
+    );
+    let url = format!("{}{}", cloud_base.trim_end_matches('/'), steer_path);
+    let body_bytes = serde_json::to_vec(&json!({ "message": message })).unwrap_or_default();
+
+    let mut resp_opt = None;
+    for attempt in 0..2 {
+        let proof_headers = build_cloud_proof_headers(db, "POST", &steer_path, &body_bytes);
+        let res = client
+            .post(&url)
+            .headers(proof_headers)
+            .header(AUTHORIZATION, format!("Bearer {active_token}"))
+            .header(CONTENT_TYPE, "application/json")
+            .body(body_bytes.clone())
+            .send()
+            .await?;
+        if matches!(res.status().as_u16(), 401 | 403)
+            && attempt == 0
+            && explicit_token.is_none()
+        {
+            if let Ok(refreshed) = force_refresh_cloud_access_token(db).await {
+                active_token = refreshed;
+                continue;
+            }
+        }
+        resp_opt = Some(res);
+        break;
+    }
+
+    let resp = resp_opt.ok_or_else(|| anyhow!("Cloud steer failed"))?;
+    if !resp.status().is_success() {
+        let st = resp.status();
+        let err_txt = resp.text().await.unwrap_or_default();
+        return Err(anyhow!("HTTP {st}: {err_txt}"));
+    }
+
+    if let Some(runs) = runs_opt {
+        let _ = runs.emit_event(
+            local_run_id,
+            "run_steered",
+            Some(&bot_name),
+            None,
+            &format!("Cloud steering queued: {}", message.trim()),
+            None,
+            json!({ "message": message.trim(), "cloud_run": true, "cloud_run_id": cloud_run_id }),
+        );
+    }
+    Ok(true)
+}
+
+pub async fn steer_cloud_run(
+    db: &Database,
+    runs_opt: Option<&RunManager>,
+    local_run_id: &str,
+    message: &str,
+) -> Result<bool> {
+    let base = cloud_base_url();
+    steer_cloud_run_with_base(db, runs_opt, &base, None, local_run_id, message).await
+}
+
 pub fn process_cloud_event(
     db: &Database,
     runs_opt: Option<&RunManager>,
@@ -1050,23 +1361,34 @@ pub fn process_cloud_event(
         }
         "file_patch" => {
             if let Some(patch_val) = payload.get("patch").cloned() {
-                if let Ok(patch) = serde_json::from_value::<CloudPendingPatch>(patch_val) {
-                    let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
-                    let cur_json: String = conn
-                        .query_row(
-                            "SELECT pending_patches_json FROM cloud_run_links WHERE cloud_run_id = ?1",
-                            params![cloud_run_id],
-                            |r| r.get(0),
-                        )
-                        .unwrap_or_else(|_| "[]".to_string());
-                    let mut patches: Vec<CloudPendingPatch> =
-                        serde_json::from_str(&cur_json).unwrap_or_default();
-                    if !patches.iter().any(|p| p.id == patch.id) {
-                        patches.push(patch);
+                if let Ok(mut patch) = serde_json::from_value::<CloudPendingPatch>(patch_val) {
+                    let ack_pid = try_auto_apply_cloud_patch(
+                        db,
+                        runs_opt,
+                        local_run_id,
+                        cloud_run_id,
+                        bot_name,
+                        &mut patch,
+                    );
+                    {
+                        let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+                        let cur_json: String = conn
+                            .query_row(
+                                "SELECT pending_patches_json FROM cloud_run_links WHERE cloud_run_id = ?1",
+                                params![cloud_run_id],
+                                |r| r.get(0),
+                            )
+                            .unwrap_or_else(|_| "[]".to_string());
+                        let mut patches: Vec<CloudPendingPatch> =
+                            serde_json::from_str(&cur_json).unwrap_or_default();
+                        upsert_coalesced_patch(&mut patches, patch.clone());
                         let _ = conn.execute(
                             "UPDATE cloud_run_links SET pending_patches_json = ?2, updated_at = ?3 WHERE cloud_run_id = ?1",
                             params![cloud_run_id, serde_json::to_string(&patches)?, now],
                         );
+                    }
+                    if let Some(pid) = ack_pid {
+                        spawn_ack_cloud_patch_best_effort(db, cloud_run_id, &pid, "applied");
                     }
                 }
             }
@@ -1115,7 +1437,8 @@ pub fn process_cloud_event(
                 obj.insert("message_id".to_string(), json!(msg_id));
             }
 
-            {
+            let mut ack_pids: Vec<String> = Vec::new();
+            let merged_patches: Option<Vec<CloudPendingPatch>> = {
                 let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
                 conn.execute(
                     "UPDATE runs SET status = 'completed', partial_response = ?2, ended_at = ?3 WHERE id = ?1",
@@ -1139,37 +1462,50 @@ pub fn process_cloud_event(
                         now
                     ],
                 )?;
+                let cur_raw: String = conn
+                    .query_row(
+                        "SELECT pending_patches_json FROM cloud_run_links WHERE cloud_run_id = ?1",
+                        params![cloud_run_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or_else(|_| "[]".to_string());
+                let mut existing: Vec<CloudPendingPatch> =
+                    serde_json::from_str(&cur_raw).unwrap_or_default();
                 if let Some(patches_arr) = payload.get("pending_patches") {
                     if let Ok(patches) = serde_json::from_value::<Vec<CloudPendingPatch>>(patches_arr.clone()) {
-                        let cur_raw: String = conn
-                            .query_row(
-                                "SELECT pending_patches_json FROM cloud_run_links WHERE cloud_run_id = ?1",
-                                params![cloud_run_id],
-                                |r| r.get(0),
-                            )
-                            .unwrap_or_else(|_| "[]".to_string());
-                        let mut existing: Vec<CloudPendingPatch> =
-                            serde_json::from_str(&cur_raw).unwrap_or_default();
                         for p in patches {
-                            if !existing.iter().any(|e| e.id == p.id) {
-                                existing.push(p);
-                            }
+                            upsert_coalesced_patch(&mut existing, p);
                         }
-                        let _ = conn.execute(
-                            "UPDATE cloud_run_links SET status = 'completed', pending_patches_json = ?2, updated_at = ?3 WHERE cloud_run_id = ?1",
-                            params![cloud_run_id, serde_json::to_string(&existing)?, now],
-                        );
                     }
-                } else {
-                    conn.execute(
-                        "UPDATE cloud_run_links SET status = 'completed', updated_at = ?2 WHERE cloud_run_id = ?1",
-                        params![cloud_run_id, now],
-                    )?;
                 }
+                Some(existing)
+            };
+
+            if let Some(mut patches) = merged_patches {
+                for p in &mut patches {
+                    if let Some(pid) = try_auto_apply_cloud_patch(
+                        db,
+                        runs_opt,
+                        local_run_id,
+                        cloud_run_id,
+                        bot_name,
+                        p,
+                    ) {
+                        ack_pids.push(pid);
+                    }
+                }
+                let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+                let _ = conn.execute(
+                    "UPDATE cloud_run_links SET status = 'completed', pending_patches_json = ?2, updated_at = ?3 WHERE cloud_run_id = ?1",
+                    params![cloud_run_id, serde_json::to_string(&patches)?, now],
+                );
                 let _ = conn.execute(
                     "UPDATE conversations SET updated_at = ?2 WHERE id = ?1",
                     params![conv_id, now],
                 );
+            }
+            for pid in ack_pids {
+                spawn_ack_cloud_patch_best_effort(db, cloud_run_id, &pid, "applied");
             }
         }
         "run_failed" | "run_canceled" => {
@@ -1858,5 +2194,124 @@ mod tests {
         assert!(!paths.iter().any(|p| p.contains(".git")));
         assert!(!paths.contains(&"package-lock.json".to_string()));
         assert!(!paths.contains(&".env".to_string()));
+    }
+
+    #[tokio::test]
+    async fn auto_applies_full_access_cloud_patches_keeps_ask_before_write_pending_and_steers_cloud_run() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_with_migrations(&dir.path().join("studio.db")).unwrap();
+        let ws_dir = dir.path().join("workspace");
+        std::fs::create_dir_all(ws_dir.join("src")).unwrap();
+        std::fs::write(ws_dir.join("src/app.ts"), "export const v = 1;\n").unwrap();
+
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT OR IGNORE INTO bots(id, slug, name, role, system_prompt, model_policy, preferred_model_id, created_at, updated_at) VALUES ('bot_fa','fa-bot','Gemini','Coder','','{}','gemini-4-neon',?1,?1)",
+                params![now],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO conversations(id, title, bot_id, workspace_root, created_at, updated_at) VALUES ('conv_fa','Full Access Cloud','bot_fa',?2,?1,?1)",
+                params![now, ws_dir.to_string_lossy().to_string()],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO runs(id, conversation_id, workspace_root, bot_id, bot_version, execution_mode, permission_profile, provider_id, model_id, goal, success_criteria, max_steps, status, started_at)
+                 VALUES ('run_fa','conv_fa',?2,'bot_fa',1,'execute','full_access','gemini_studio','gemini-4-neon','Edit app.ts','Done',24,'running',?1),
+                        ('run_ask','conv_fa',?2,'bot_fa',1,'execute','ask_before_write','gemini_studio','gemini-4-neon','Review edit','Done',24,'running',?1)",
+                params![now, ws_dir.to_string_lossy().to_string()],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO cloud_run_links(local_run_id, cloud_run_id, conversation_id, workspace_root, bot_id, bot_name, last_synced_seq, status, permission_profile, created_at, updated_at)
+                 VALUES ('run_fa','crun_fa_1','conv_fa',?2,'bot_fa','Gemini',0,'running','full_access',?1,?1),
+                        ('run_ask','crun_ask_1','conv_fa',?2,'bot_fa','Gemini',0,'running','ask_before_write',?1,?1)",
+                params![now, ws_dir.to_string_lossy().to_string()],
+            ).unwrap();
+        }
+
+        // 1. full_access immediately writes file_patch to disk & marks patch status = 'applied'
+        let fa_event = json!({
+            "seq": 2,
+            "kind": "file_patch",
+            "summary": "Proposed cloud patch: src/app.ts",
+            "payload": {
+                "patch": {
+                    "id": "cpatch_fa_1",
+                    "path": "src/app.ts",
+                    "action": "upsert",
+                    "content": "export const v = 2;\n",
+                    "before_content": "export const v = 1;\n",
+                    "unified_diff": "--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1,1 +1,1 @@\n-export const v = 1;\n+export const v = 2;",
+                    "added_lines": 1,
+                    "removed_lines": 1,
+                    "summary": "Bump v to 2",
+                    "status": "pending",
+                    "created_at": "2026-12-07T12:00:00Z"
+                }
+            }
+        });
+        process_cloud_event(&db, None, "run_fa", "crun_fa_1", "conv_fa", Some("bot_fa"), "Gemini", &fa_event).unwrap();
+        assert_eq!(std::fs::read_to_string(ws_dir.join("src/app.ts")).unwrap(), "export const v = 2;\n");
+
+        let fa_links = load_cloud_run_links(&db, Some("conv_fa")).unwrap();
+        let fa_link = fa_links.iter().find(|l| l.cloud_run_id == "crun_fa_1").unwrap();
+        assert_eq!(fa_link.pending_patches.len(), 1);
+        assert_eq!(fa_link.pending_patches[0].status, "applied");
+
+        // 2. ask_before_write keeps patch pending without touching disk
+        let ask_event = json!({
+            "seq": 2,
+            "kind": "file_patch",
+            "summary": "Proposed cloud patch: src/review_only.ts",
+            "payload": {
+                "patch": {
+                    "id": "cpatch_ask_1",
+                    "path": "src/review_only.ts",
+                    "action": "upsert",
+                    "content": "export const review = true;\n",
+                    "unified_diff": "+export const review = true;",
+                    "summary": "Create review_only.ts",
+                    "status": "pending",
+                    "created_at": "2026-12-07T12:00:00Z"
+                }
+            }
+        });
+        process_cloud_event(&db, None, "run_ask", "crun_ask_1", "conv_fa", Some("bot_fa"), "Gemini", &ask_event).unwrap();
+        assert!(!ws_dir.join("src/review_only.ts").exists());
+        let ask_links = load_cloud_run_links(&db, Some("conv_fa")).unwrap();
+        let ask_link = ask_links.iter().find(|l| l.cloud_run_id == "crun_ask_1").unwrap();
+        assert_eq!(ask_link.pending_patches[0].status, "pending");
+
+        // 3. steer_cloud_run_with_base posts steering payload to active Cloud Run
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let captured_clone = captured.clone();
+        let mock_app = Router::new().route(
+            "/v1/ai/runs/crun_fa_1/steer",
+            post(move |Json(body): Json<Value>| {
+                let cap = captured_clone.clone();
+                async move {
+                    *cap.lock().unwrap() = body["message"].as_str().unwrap_or("").to_string();
+                    Json(json!({ "ok": true, "run_id": "crun_fa_1", "queued": true }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let steered = steer_cloud_run_with_base(
+            &db,
+            None,
+            &format!("http://{addr}"),
+            Some("test-jwt"),
+            "run_fa",
+            "Focus on src/app.ts only",
+        )
+        .await
+        .unwrap();
+        assert!(steered);
+        assert_eq!(*captured.lock().unwrap(), "Focus on src/app.ts only");
     }
 }

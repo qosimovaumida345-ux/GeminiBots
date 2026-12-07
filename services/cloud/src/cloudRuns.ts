@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import dns from 'node:dns/promises';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs/promises';
@@ -42,7 +42,10 @@ export interface CloudPendingPatch {
   path: string;
   action: 'upsert' | 'delete';
   content?: string;
+  before_content?: string;
   unified_diff: string;
+  added_lines?: number;
+  removed_lines?: number;
   summary: string;
   status: 'pending' | 'applied' | 'rejected';
   created_at: string;
@@ -61,6 +64,11 @@ export interface CloudCitationRecord {
   title: string;
   canonical_url: string;
   snippet?: string;
+}
+
+export interface CloudPlanStep {
+  title: string;
+  status: 'pending' | 'in_progress' | 'done' | 'skipped' | 'failed';
 }
 
 export interface WorkspaceContextFileInput {
@@ -89,6 +97,7 @@ export interface StartCloudRunInput {
   modelId: string;
   botId?: string;
   executionMode?: 'execute' | 'plan_only';
+  permissionProfile?: string;
   reasoningEffort?: string;
   userPrompt: string;
   systemPrompt?: string;
@@ -109,12 +118,72 @@ export interface StartCloudRunResult {
   user_message_id: string | null;
 }
 
+export interface CloudRunManagerOptions {
+  connectTimeoutMs?: number;
+  chunkStallTimeoutMs?: number;
+  turnTimeoutMs?: number;
+  heartbeatIntervalMs?: number;
+  retryBaseMs?: number;
+  maxContextChars?: number;
+  sandboxUrl?: string;
+  sandboxAuthToken?: string;
+}
+
+interface CloudToolCallSpec {
+  id: string;
+  type: 'function';
+  function: { name: string; arguments: string };
+}
+
+interface CloudCheckpointPayload {
+  version: number;
+  step: number;
+  convId: string;
+  effort: string;
+  executionMode: string;
+  permissionProfile: string;
+  messages: Array<Record<string, any>>;
+  workspaceTreeLines: string[];
+  originalFiles: Record<string, string>;
+  modifiedFiles: Record<string, string | null>;
+  pendingPatches: CloudPendingPatch[];
+  generatedImages: CloudGeneratedImageRecord[];
+  citations: CloudCitationRecord[];
+  planSteps: CloudPlanStep[];
+  fullText: string;
+  reasoningText: string;
+  goalNudges: number;
+  lengthContinues: number;
+  verifyNudges: number;
+  stubNudges: number;
+  dirtySinceLastVerify: boolean;
+  lastProviderTier: string;
+  totalRunTokens: number;
+  startedAtMs: number;
+  inputMeta: {
+    userId: string;
+    userEmail?: string;
+    deviceId?: string;
+    clientApp?: string;
+    modelId: string;
+    userPrompt: string;
+    goalMode?: boolean;
+    boostMode?: boolean;
+    teamworkMode?: boolean;
+    swarmMode?: boolean;
+    councilMode?: boolean;
+  };
+}
+
 interface ActiveRunControl {
   abortController: AbortController;
   emitter: EventEmitter;
   nextSeq: number;
   writeChain: Promise<void>;
   terminal: boolean;
+  steeringQueue: string[];
+  lastProviderTier?: string;
+  totalRunTokens?: number;
 }
 
 function parseJsonColumn<T>(raw: unknown, fallback: T): T {
@@ -152,14 +221,362 @@ export function sanitizeCloudRelativePath(rawPath: string): string | null {
   return parts.join('/');
 }
 
-function buildCompactDiff(relPath: string, nextContent: string, action: 'upsert' | 'delete'): string {
+export function buildRealUnifiedDiff(
+  relPath: string,
+  beforeContent: string | undefined,
+  afterContent: string,
+  action: 'upsert' | 'delete',
+): { unifiedDiff: string; addedLines: number; removedLines: number } {
   if (action === 'delete') {
-    return `--- a/${relPath}\n+++ /dev/null\n@@ -1 +0,0 @@\n-(file deleted)`;
+    const oldLines = (beforeContent || '').split(/\r?\n/);
+    const removed = beforeContent ? oldLines.length : 1;
+    const preview = beforeContent
+      ? oldLines.slice(0, 60).map((l) => `-${l}`).join('\n')
+      : '-(file deleted)';
+    return {
+      unifiedDiff: `--- a/${relPath}\n+++ /dev/null\n@@ -1,${removed} +0,0 @@\n${preview}`,
+      addedLines: 0,
+      removedLines: removed,
+    };
   }
-  const lines = nextContent.split('\n');
-  const preview = lines.slice(0, 60).map((l) => `+${l}`);
-  const suffix = lines.length > 60 ? `\n+... (${lines.length - 60} more lines)` : '';
-  return `--- a/${relPath}\n+++ b/${relPath}\n@@ -0,0 +1,${lines.length} @@\n${preview.join('\n')}${suffix}`;
+
+  if (beforeContent === undefined) {
+    const lines = afterContent.split(/\r?\n/);
+    const preview = lines.slice(0, 80).map((l) => `+${l}`);
+    const suffix = lines.length > 80 ? `\n+... (${lines.length - 80} more lines)` : '';
+    return {
+      unifiedDiff: `--- /dev/null\n+++ b/${relPath}\n@@ -0,0 +1,${lines.length} @@\n${preview.join('\n')}${suffix}`,
+      addedLines: lines.length,
+      removedLines: 0,
+    };
+  }
+
+  const oldLines = beforeContent.split(/\r?\n/);
+  const newLines = afterContent.split(/\r?\n/);
+  let prefix = 0;
+  while (prefix < oldLines.length && prefix < newLines.length && oldLines[prefix] === newLines[prefix]) {
+    prefix++;
+  }
+  let oldSuffix = oldLines.length;
+  let newSuffix = newLines.length;
+  while (
+    oldSuffix > prefix &&
+    newSuffix > prefix &&
+    oldLines[oldSuffix - 1] === newLines[newSuffix - 1]
+  ) {
+    oldSuffix--;
+    newSuffix--;
+  }
+
+  const addedLines = Math.max(0, newSuffix - prefix);
+  const removedLines = Math.max(0, oldSuffix - prefix);
+
+  if (addedLines === 0 && removedLines === 0) {
+    return {
+      unifiedDiff: `--- a/${relPath}\n+++ b/${relPath}\n`,
+      addedLines: 0,
+      removedLines: 0,
+    };
+  }
+
+  const ctxBefore = Math.max(0, prefix - 3);
+  const ctxOldAfter = Math.min(oldLines.length, oldSuffix + 3);
+  const ctxNewAfter = Math.min(newLines.length, newSuffix + 3);
+
+  const hunkBody: string[] = [];
+  for (let i = ctxBefore; i < prefix; i++) {
+    hunkBody.push(` ${oldLines[i]}`);
+  }
+  for (let i = prefix; i < oldSuffix; i++) {
+    hunkBody.push(`-${oldLines[i]}`);
+  }
+  for (let i = prefix; i < newSuffix; i++) {
+    hunkBody.push(`+${newLines[i]}`);
+  }
+  for (let i = oldSuffix; i < ctxOldAfter; i++) {
+    hunkBody.push(` ${oldLines[i]}`);
+  }
+
+  const cappedBody =
+    hunkBody.length > 140
+      ? [...hunkBody.slice(0, 140), ` ... (${hunkBody.length - 140} more diff lines)`]
+      : hunkBody;
+  const oldCount = ctxOldAfter - ctxBefore;
+  const newCount = ctxNewAfter - ctxBefore;
+  return {
+    unifiedDiff: `--- a/${relPath}\n+++ b/${relPath}\n@@ -${ctxBefore + 1},${oldCount} +${ctxBefore + 1},${newCount} @@\n${cappedBody.join('\n')}`,
+    addedLines,
+    removedLines,
+  };
+}
+
+function charScriptBit(cp: number): number {
+  if (cp >= 0x0400 && cp <= 0x052f) return 1 << 0; // Cyrillic
+  if ((cp >= 0x4e00 && cp <= 0x9fff) || (cp >= 0x3400 && cp <= 0x4dbf)) return 1 << 1; // CJK
+  if ((cp >= 0xac00 && cp <= 0xd7af) || (cp >= 0x1100 && cp <= 0x11ff) || (cp >= 0x3130 && cp <= 0x318f)) {
+    return 1 << 2; // Hangul
+  }
+  if (cp >= 0x3040 && cp <= 0x30ff) return 1 << 3; // Kana
+  if ((cp >= 0x0600 && cp <= 0x06ff) || (cp >= 0x0750 && cp <= 0x077f) || (cp >= 0x08a0 && cp <= 0x08ff)) {
+    return 1 << 4; // Arabic
+  }
+  if (cp >= 0x0590 && cp <= 0x05ff) return 1 << 5; // Hebrew
+  if (cp >= 0x0900 && cp <= 0x097f) return 1 << 6; // Devanagari
+  if (cp >= 0x0980 && cp <= 0x09ff) return 1 << 7; // Bengali
+  if (cp >= 0x0e00 && cp <= 0x0e7f) return 1 << 8; // Thai
+  if (cp >= 0x0370 && cp <= 0x03ff) return 1 << 9; // Greek
+  if (cp >= 0x1200 && cp <= 0x137f) return 1 << 10; // Ethiopic
+  if (cp >= 0x10a0 && cp <= 0x10ff) return 1 << 11; // Georgian
+  if (cp >= 0x0530 && cp <= 0x058f) return 1 << 12; // Armenian
+  if (cp >= 0x0b80 && cp <= 0x0bff) return 1 << 13; // Tamil
+  return 0;
+}
+
+export function scriptMaskForText(text: string): number {
+  let mask = 0;
+  for (const ch of text || '') {
+    const cp = ch.codePointAt(0);
+    if (cp !== undefined) {
+      mask |= charScriptBit(cp);
+    }
+  }
+  return mask;
+}
+
+export function detectMultilingualGibberish(text: string, allowedScriptsMask = 0): boolean {
+  const chars = Array.from(text || '');
+  if (chars.length < 300) return false;
+  const tail = chars.slice(-600);
+  let unexpectedMask = 0;
+  let unexpectedChars = 0;
+  for (const ch of tail) {
+    const cp = ch.codePointAt(0);
+    if (cp === undefined) continue;
+    const bit = charScriptBit(cp);
+    if (bit !== 0 && (bit & allowedScriptsMask) === 0) {
+      unexpectedMask |= bit;
+      unexpectedChars += 1;
+    }
+  }
+  let distinctCount = 0;
+  let m = unexpectedMask;
+  while (m > 0) {
+    distinctCount += m & 1;
+    m >>>= 1;
+  }
+  return distinctCount >= 4 && unexpectedChars >= 6;
+}
+
+export function stripToolCallMarkup(raw: string): string {
+  return String(raw || '')
+    .replace(
+      /<(?:tool_call|minimax:tool_call|function_calls|function_call|tool_calls)\b[^>]*>[\s\S]*?<\/(?:tool_call|minimax:tool_call|function_calls|function_call|tool_calls)>/gi,
+      '',
+    )
+    .replace(/<invoke\b[^>]*>[\s\S]*?<\/invoke>/gi, '')
+    .replace(/<function=[^>]+>[\s\S]*?<\/function>/gi, '')
+    .replace(/<function\s+name=["'][^"']+["'][^>]*>[\s\S]*?<\/function>/gi, '')
+    .replace(/\[TOOL_CALLS?\][\s\S]*?\[\/TOOL_CALLS?\]/gi, '')
+    .replace(/<｜tool▁calls?▁begin｜>[\s\S]*?<｜tool▁calls?▁end｜>/g, '')
+    .replace(/<｜tool▁call▁begin｜>[\s\S]*?<｜tool▁call▁end｜>/g, '');
+}
+
+function parseJsonToolObject(rawInner: string): { name: string; arguments: Record<string, any> } | null {
+  const trimmed = rawInner.trim();
+  if (!trimmed) return null;
+  const firstBrace = trimmed.indexOf('{');
+  const lastBrace = trimmed.lastIndexOf('}');
+  if (firstBrace === -1 || lastBrace <= firstBrace) return null;
+  const jsonSlice = trimmed.slice(firstBrace, lastBrace + 1);
+  try {
+    const obj = JSON.parse(jsonSlice);
+    if (!obj || typeof obj !== 'object') return null;
+    const fnName = String(obj.name || obj.tool || obj.function?.name || '').trim();
+    if (!fnName) return null;
+    const rawArgs = obj.arguments ?? obj.params ?? obj.parameters ?? obj.function?.arguments ?? {};
+    const parsedArgs =
+      typeof rawArgs === 'string'
+        ? (() => {
+            try {
+              return JSON.parse(rawArgs);
+            } catch {
+              return {};
+            }
+          })()
+        : rawArgs;
+    return {
+      name: fnName,
+      arguments: parsedArgs && typeof parsedArgs === 'object' ? parsedArgs : {},
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function extractTextualToolCallsAndSanitize(raw: string): {
+  cleanText: string;
+  extractedToolCalls: CloudToolCallSpec[];
+} {
+  const src = String(raw || '');
+  const extracted: CloudToolCallSpec[] = [];
+  const pushCall = (name: string, argsObj: Record<string, any>) => {
+    if (!name.trim()) return;
+    extracted.push({
+      id: `tc_txt_${extracted.length + 1}_${crypto.randomUUID().slice(0, 6)}`,
+      type: 'function',
+      function: {
+        name: name.trim(),
+        arguments: JSON.stringify(argsObj || {}),
+      },
+    });
+  };
+
+  // 1. <tool_call>{...}</tool_call> and <minimax:tool_call>...</minimax:tool_call>
+  const tagJsonRe =
+    /<(?:tool_call|minimax:tool_call|function_call)\b[^>]*>([\s\S]*?)<\/(?:tool_call|minimax:tool_call|function_call)>/gi;
+  for (const match of src.matchAll(tagJsonRe)) {
+    const inner = match[1] || '';
+    const jsonCall = parseJsonToolObject(inner);
+    if (jsonCall) {
+      pushCall(jsonCall.name, jsonCall.arguments);
+    }
+  }
+
+  // 2. <invoke name="..."><parameter name="k">v</parameter></invoke>
+  const invokeRe = /<invoke\b[^>]*name=["']([^"']+)["'][^>]*>([\s\S]*?)<\/invoke>/gi;
+  for (const match of src.matchAll(invokeRe)) {
+    const fnName = match[1] || '';
+    const inner = match[2] || '';
+    const paramRe = /<parameter\b[^>]*name=["']([^"']+)["'][^>]*>([\s\S]*?)<\/parameter>/gi;
+    const argsObj: Record<string, any> = {};
+    for (const pm of inner.matchAll(paramRe)) {
+      const k = pm[1];
+      const rawVal = (pm[2] || '').trim();
+      if (rawVal === 'true') argsObj[k] = true;
+      else if (rawVal === 'false') argsObj[k] = false;
+      else if (/^-?\d+$/.test(rawVal) && rawVal.length < 15) argsObj[k] = Number(rawVal);
+      else if (
+        (rawVal.startsWith('{') && rawVal.endsWith('}')) ||
+        (rawVal.startsWith('[') && rawVal.endsWith(']'))
+      ) {
+        try {
+          argsObj[k] = JSON.parse(rawVal);
+        } catch {
+          argsObj[k] = rawVal;
+        }
+      } else {
+        argsObj[k] = rawVal;
+      }
+    }
+    pushCall(fnName, argsObj);
+  }
+
+  // 3. <function=name>{...}</function> or <function name="...">{...}</function>
+  const fnRe = /<function(?:=|[^>]*name=["'])([^"'>\s]+)["']?[^>]*>([\s\S]*?)<\/function>/gi;
+  for (const match of src.matchAll(fnRe)) {
+    const fnName = match[1] || '';
+    const inner = (match[2] || '').trim();
+    if (inner.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(inner);
+        pushCall(fnName, parsed && typeof parsed === 'object' ? parsed : {});
+        continue;
+      } catch {
+        // Fall through
+      }
+    }
+    const jsonCall = parseJsonToolObject(inner);
+    if (jsonCall) {
+      pushCall(fnName || jsonCall.name, jsonCall.arguments);
+    }
+  }
+
+  // 4. [TOOL_CALL]...[/TOOL_CALL] or DeepSeek <｜tool▁call▁begin｜>...<｜tool▁call▁end｜>
+  const bracketRe =
+    /(?:\[TOOL_CALLS?\]|<｜tool▁calls?▁begin｜>|<｜tool▁call▁begin｜>)([\s\S]*?)(?:\[\/TOOL_CALLS?\]|<｜tool▁calls?▁end｜>|<｜tool▁call▁end｜>)/gi;
+  for (const match of src.matchAll(bracketRe)) {
+    const inner = match[1] || '';
+    const jsonCall = parseJsonToolObject(inner);
+    if (jsonCall) {
+      pushCall(jsonCall.name, jsonCall.arguments);
+    }
+  }
+
+  const cleanText = stripToolCallMarkup(src).replace(/\n{3,}/g, '\n\n').trim();
+  return { cleanText, extractedToolCalls: extracted };
+}
+
+export function compactCloudMessages(
+  messages: Array<Record<string, any>>,
+  opts: {
+    maxContextChars?: number;
+    modifiedPaths?: string[];
+    planSteps?: CloudPlanStep[];
+  } = {},
+): Array<Record<string, any>> {
+  const limit = Math.max(4_000, opts.maxContextChars ?? 140_000);
+  const measureAll = (msgs: Array<Record<string, any>>) =>
+    msgs.reduce((sum, m) => sum + JSON.stringify(m).length, 0);
+
+  if (measureAll(messages) <= limit) {
+    return messages;
+  }
+
+  // Pass 1: Trim large older tool outputs while leaving trailing messages intact
+  const keepIntactCount = messages.length <= 6 ? 1 : 4;
+  const recentCutoff = Math.max(2, messages.length - keepIntactCount);
+  const firstPass = messages.map((m, idx) => {
+    if (idx < recentCutoff && m.role === 'tool' && typeof m.content === 'string' && m.content.length > 1800) {
+      return {
+        ...m,
+        content: `${m.content.slice(0, 900)}\n... [truncated older tool output (${m.content.length} chars) for context budget] ...\n${m.content.slice(-450)}`,
+      };
+    }
+    return m;
+  });
+
+  if (measureAll(firstPass) <= limit) {
+    return firstPass;
+  }
+
+  // Pass 2: Preserve system[0], first user message, compact summary, and clean trailing tail
+  const headSystem = firstPass[0] ? [firstPass[0]] : [];
+  const firstUser = firstPass.find((m, idx) => idx > 0 && m.role === 'user');
+  const summaryLines = ['[CLOUD CONTEXT COMPACTION SUMMARY]'];
+  if (opts.modifiedPaths && opts.modifiedPaths.length > 0) {
+    summaryLines.push(`Modified files so far: ${opts.modifiedPaths.join(', ')}`);
+  }
+  if (opts.planSteps && opts.planSteps.length > 0) {
+    summaryLines.push(
+      'Latest plan:\n' + opts.planSteps.map((s) => `- [${s.status}] ${s.title}`).join('\n'),
+    );
+  }
+  const compactionMsg: Record<string, any> = {
+    role: 'user',
+    content: summaryLines.join('\n\n'),
+  };
+
+  let tailStart = Math.max(2, firstPass.length - (firstPass.length <= 6 ? 2 : 8));
+  while (tailStart > 2 && firstPass[tailStart]?.role === 'tool') {
+    tailStart--;
+  }
+  if (firstPass[tailStart]?.role === 'assistant' && Array.isArray(firstPass[tailStart]?.tool_calls)) {
+    // Valid boundary starting with assistant tool_calls
+  } else {
+    while (tailStart < firstPass.length && firstPass[tailStart]?.role === 'tool') {
+      tailStart++;
+    }
+  }
+
+  const preservedFirstUser =
+    firstUser && firstPass.indexOf(firstUser) < tailStart ? [firstUser] : [];
+
+  return [
+    ...headSystem,
+    ...preservedFirstUser,
+    compactionMsg,
+    ...firstPass.slice(tailStart),
+  ];
 }
 
 export function isBlockedIpAddress(ip: string): boolean {
@@ -183,7 +600,12 @@ export function isBlockedIpAddress(ip: string): boolean {
       return isBlockedIpAddress(normalized.slice('::ffff:'.length));
     }
     if (normalized.startsWith('fc') || normalized.startsWith('fd')) return true; // ULA
-    if (normalized.startsWith('fe8') || normalized.startsWith('fe9') || normalized.startsWith('fea') || normalized.startsWith('feb')) {
+    if (
+      normalized.startsWith('fe8') ||
+      normalized.startsWith('fe9') ||
+      normalized.startsWith('fea') ||
+      normalized.startsWith('feb')
+    ) {
       return true; // link-local
     }
     return false;
@@ -253,7 +675,7 @@ const CLOUD_AGENT_TOOLS = [
     function: {
       name: 'read_workspace_file',
       description:
-        'Read line-numbered source code from any uploaded file in the workspace. Always read relevant files before proposing edits.',
+        'Read line-numbered source code from any uploaded file in the workspace. Always read relevant files before editing.',
       parameters: {
         type: 'object',
         properties: {
@@ -278,6 +700,94 @@ const CLOUD_AGENT_TOOLS = [
           is_regex: { type: 'boolean', description: 'Treat query as regular expression when true' },
           path_prefix: { type: 'string', description: 'Optional folder/file prefix filter' },
           max_matches: { type: 'integer', minimum: 1, maximum: 120, description: 'Max matches (default 40)' },
+        },
+        required: ['query'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'edit_workspace_file',
+      description:
+        'Surgically edit an existing workspace file using exact target/replacement blocks OR 1-based start_line/end_line replacement without rewriting the whole file.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Relative workspace file path' },
+          edits: {
+            type: 'array',
+            description: 'One or more exact { target, replacement } pairs to apply sequentially',
+            items: {
+              type: 'object',
+              properties: {
+                target: { type: 'string' },
+                replacement: { type: 'string' },
+              },
+              required: ['target', 'replacement'],
+            },
+          },
+          start_line: { type: 'integer', minimum: 1, description: 'Optional 1-based start line for line-range edit' },
+          end_line: { type: 'integer', minimum: 1, description: 'Optional 1-based inclusive end line' },
+          replacement: { type: 'string', description: 'Replacement text when using start_line/end_line' },
+          summary: { type: 'string', description: 'Short explanation of the surgical edit' },
+        },
+        required: ['path', 'summary'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'propose_file_patch',
+      description:
+        'Create a new workspace file, replace a file cleanly, or delete a file in the Cloud workspace overlay and queue the patch for Desktop.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Relative workspace path (no leading slash or ..)' },
+          action: { type: 'string', enum: ['upsert', 'delete'], description: 'upsert or delete' },
+          content: { type: 'string', description: 'Full new file content when action is upsert' },
+          summary: { type: 'string', description: 'Short explanation of the change' },
+        },
+        required: ['path', 'summary'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'update_cloud_plan',
+      description: 'Update the live ordered progress checklist displayed in the operator chat.',
+      parameters: {
+        type: 'object',
+        properties: {
+          steps: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                title: { type: 'string' },
+                status: { type: 'string', enum: ['pending', 'in_progress', 'done', 'skipped', 'failed'] },
+              },
+              required: ['title', 'status'],
+            },
+          },
+        },
+        required: ['steps'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'web_search',
+      description: 'Search public web documentation and articles via DuckDuckGo and return titles, URLs, and snippets.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Search query string' },
+          limit: { type: 'integer', minimum: 1, maximum: 10, description: 'Maximum results (default 6)' },
         },
         required: ['query'],
       },
@@ -315,24 +825,6 @@ const CLOUD_AGENT_TOOLS = [
   {
     type: 'function',
     function: {
-      name: 'propose_file_patch',
-      description:
-        'Propose a workspace file edit or creation for the desktop app to apply automatically or after review on reconnect.',
-      parameters: {
-        type: 'object',
-        properties: {
-          path: { type: 'string', description: 'Relative workspace path (no leading slash or ..)' },
-          action: { type: 'string', enum: ['upsert', 'delete'], description: 'upsert or delete' },
-          content: { type: 'string', description: 'Full new file content when action is upsert' },
-          summary: { type: 'string', description: 'Short explanation of the change' },
-        },
-        required: ['path', 'summary'],
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
       name: 'verify_cloud_workspace',
       description:
         'Run fast non-network sandbox verification (syntax check via node --check / JSON.parse / py_compile / structural bracket & conflict-marker audit) against workspace files and proposed patches inside an ephemeral temp directory.',
@@ -353,7 +845,137 @@ const CLOUD_AGENT_TOOLS = [
       },
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'update_focus',
+      description: 'Update the concise 3-8 word live focus status pill displayed to the operator while running Cloud work.',
+      parameters: {
+        type: 'object',
+        properties: {
+          focus: { type: 'string', description: 'Concise present-participle phrase describing current focus' },
+        },
+        required: ['focus'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'run_cloud_sandbox',
+      description:
+        'Execute allowlisted developer test/build/lint commands (node, npm, npx, pnpm, yarn, vitest, tsc, python, python3, pytest, cargo, rustc, go, git) against the Cloud workspace overlay inside an isolated sandbox.',
+      parameters: {
+        type: 'object',
+        properties: {
+          executable: { type: 'string', description: 'Developer CLI executable name (e.g. "node", "npm", "tsc", "pytest")' },
+          args: { type: 'array', items: { type: 'string' }, description: 'Arguments passed to the executable' },
+          timeout_ms: { type: 'integer', minimum: 500, maximum: 60000, description: 'Execution timeout in ms (default 20000)' },
+        },
+        required: ['executable'],
+      },
+    },
+  },
 ];
+
+const CLOUD_SANDBOX_EXECUTABLES = new Set([
+  'node',
+  'npm',
+  'npx',
+  'pnpm',
+  'yarn',
+  'vitest',
+  'tsc',
+  'python',
+  'python3',
+  'pytest',
+  'cargo',
+  'rustc',
+  'go',
+  'git',
+]);
+
+async function runIsolatedLocalCloudSandbox(
+  workspaceFiles: Map<string, string>,
+  executable: string,
+  cmdArgs: string[],
+  timeoutMs: number,
+): Promise<{ ok: boolean; exit_code: number | null; stdout: string; stderr: string; timed_out: boolean; mode: string }> {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gb-cloud-sbx-'));
+  const resolvedRoot = path.resolve(tmpDir);
+  try {
+    let writtenBytes = 0;
+    for (const [rel, body] of workspaceFiles.entries()) {
+      const safeRel = sanitizeCloudRelativePath(rel);
+      if (!safeRel) continue;
+      if (writtenBytes + body.length > 8 * 1024 * 1024) break;
+      writtenBytes += body.length;
+      const absTarget = path.resolve(resolvedRoot, safeRel);
+      if (!absTarget.startsWith(resolvedRoot + path.sep)) continue;
+      await fs.mkdir(path.dirname(absTarget), { recursive: true });
+      await fs.writeFile(absTarget, body, 'utf8');
+    }
+
+    return await new Promise((resolve) => {
+      let settled = false;
+      let stdout = '';
+      let stderr = '';
+      let timedOut = false;
+      const finish = (code: number | null) => {
+        if (settled) return;
+        settled = true;
+        resolve({
+          ok: code === 0 && !timedOut,
+          exit_code: code,
+          stdout,
+          stderr,
+          timed_out: timedOut,
+          mode: 'ephemeral_isolated',
+        });
+      };
+
+      let child: ReturnType<typeof spawn>;
+      try {
+        child = spawn(executable, cmdArgs, {
+          cwd: resolvedRoot,
+          env: { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, TEMP: resolvedRoot, TMP: resolvedRoot },
+          windowsHide: true,
+        });
+      } catch (e: any) {
+        stderr = String(e?.message || e || 'Sandbox spawn error');
+        finish(-1);
+        return;
+      }
+
+      const timer = setTimeout(() => {
+        timedOut = true;
+        try {
+          child.kill('SIGKILL');
+        } catch {}
+      }, timeoutMs);
+      if (typeof timer.unref === 'function') timer.unref();
+
+      const maxOut = 256 * 1024;
+      child.stdout?.on('data', (d) => {
+        if (stdout.length < maxOut) stdout += Buffer.isBuffer(d) ? d.toString('utf8') : String(d);
+      });
+      child.stderr?.on('data', (d) => {
+        if (stderr.length < maxOut) stderr += Buffer.isBuffer(d) ? d.toString('utf8') : String(d);
+      });
+      child.on('error', (err: any) => {
+        clearTimeout(timer);
+        stderr = (stderr ? `${stderr}\n` : '') + String(err?.message || err || 'Spawn failed');
+        finish(-1);
+      });
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        finish(code);
+      });
+    });
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
 
 const execFileAsync = promisify(execFile);
 
@@ -434,6 +1056,68 @@ function checkDelimiterBalance(content: string, ext: string): string | null {
   return null;
 }
 
+function checkJsSyntaxWithNode(
+  body: string,
+  inputType: 'module' | 'commonjs',
+  cwd: string,
+): Promise<string | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let stderr = '';
+    const finish = (err: string | null) => {
+      if (settled) return;
+      settled = true;
+      resolve(err);
+    };
+
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(process.execPath, [`--input-type=${inputType}`, '--check'], {
+        cwd,
+        stdio: ['pipe', 'ignore', 'pipe'],
+      });
+    } catch (e: any) {
+      finish(String(e?.message || e || 'node --check failed').slice(0, 600));
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Ignore kill error on already exited child
+      }
+      finish('node --check timed out');
+    }, 5000);
+    if (typeof timer.unref === 'function') timer.unref();
+
+    child.stderr?.on('data', (chunk) => {
+      if (stderr.length < 2048) {
+        stderr += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+      }
+    });
+
+    child.on('error', (err: any) => {
+      clearTimeout(timer);
+      finish(String(err?.message || err || 'node --check failed').slice(0, 600));
+    });
+
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code === 0) {
+        finish(null);
+      } else {
+        finish((stderr.trim() || 'node --check failed').slice(0, 600));
+      }
+    });
+
+    child.stdin?.on('error', () => {
+      // Ignore EPIPE if node exits early on syntax error
+    });
+    child.stdin?.end(body, 'utf8');
+  });
+}
+
 export async function runCloudWorkspaceVerify(
   workspaceFiles: Map<string, string>,
   opts?: { paths?: string[]; checks?: string[] },
@@ -488,6 +1172,15 @@ export async function runCloudWorkspaceVerify(
   const errors: Array<{ path: string; check: string; message: string }> = [];
   const warnings: string[] = [];
   const checked_files: string[] = [];
+  let pkgIsEsm = false;
+  const pkgRaw = workspaceFiles.get('package.json');
+  if (typeof pkgRaw === 'string') {
+    try {
+      pkgIsEsm = JSON.parse(pkgRaw)?.type === 'module';
+    } catch {
+      // Ignore invalid root package.json here; checked below if selected
+    }
+  }
 
   try {
     if (candidates.length === 0) {
@@ -522,17 +1215,21 @@ export async function runCloudWorkspaceVerify(
           });
         }
       } else if (ext === '.js' || ext === '.mjs' || ext === '.cjs') {
-        try {
-          await execFileAsync(process.execPath, ['--check', absTarget], {
-            cwd: resolvedRoot,
-            timeout: 5000,
-            maxBuffer: 256 * 1024,
-          });
-        } catch (e: any) {
-          const msg = String(e?.stderr || e?.message || 'node --check failed')
-            .trim()
-            .slice(0, 600);
-          errors.push({ path: safeRel, check: 'node --check', message: msg });
+        const isEsm =
+          ext === '.mjs' ||
+          (ext === '.js' &&
+            (pkgIsEsm ||
+              /(?:^|\n)\s*(?:export\s+(?:default|const|let|var|function|async\s+function|class|\{|\*)|import\s+(?:[\w*{]|\s*['"]))/m.test(
+                body,
+              )));
+        const jsErr = await checkJsSyntaxWithNode(body, isEsm ? 'module' : 'commonjs', resolvedRoot);
+        if (jsErr) {
+          errors.push({ path: safeRel, check: 'node --check', message: jsErr });
+        } else {
+          const balanceErr = checkDelimiterBalance(body, ext);
+          if (balanceErr) {
+            errors.push({ path: safeRel, check: 'structure', message: balanceErr });
+          }
         }
       } else if (ext === '.py') {
         let ranPy = false;
@@ -576,7 +1273,14 @@ export async function runCloudWorkspaceVerify(
   }
 }
 
-function detectCloudModeFlags(input: StartCloudRunInput) {
+function detectCloudModeFlags(input: {
+  userPrompt: string;
+  goalMode?: boolean;
+  boostMode?: boolean;
+  teamworkMode?: boolean;
+  swarmMode?: boolean;
+  councilMode?: boolean;
+}) {
   const prompt = input.userPrompt || '';
   return {
     goalActive: Boolean(input.goalMode) || /(?:^|\s)\/goal(?:\s|$)/i.test(prompt),
@@ -587,10 +1291,17 @@ function detectCloudModeFlags(input: StartCloudRunInput) {
   };
 }
 
+function isRetryableCloudError(msg: string): boolean {
+  return /(?:429|502|503|504|timeout|timed out|stalled|stall|network|econnreset|socket|terminated|gibberish|collapse)/i.test(
+    msg,
+  );
+}
+
 export class CloudRunManager {
   private activeRuns = new Map<string, ActiveRunControl>();
   private completedEmitters = new Map<string, EventEmitter>();
   private readonly customFetchUsed: boolean;
+  private shutDown = false;
 
   constructor(
     private readonly db: DbAdapter,
@@ -598,8 +1309,40 @@ export class CloudRunManager {
     customFetchUsed = false,
     private readonly circuitBreaker: ProviderCircuitBreaker = new ProviderCircuitBreaker(),
     private readonly routingStore?: AdminRoutingStore,
+    private readonly options: CloudRunManagerOptions = {},
   ) {
     this.customFetchUsed = customFetchUsed;
+  }
+
+  private getConnectTimeoutMs(): number {
+    return this.options.connectTimeoutMs ?? 45_000;
+  }
+
+  private getChunkStallTimeoutMs(): number {
+    return this.options.chunkStallTimeoutMs ?? 60_000;
+  }
+
+  private getTurnTimeoutMs(): number {
+    return this.options.turnTimeoutMs ?? 180_000;
+  }
+
+  private getHeartbeatIntervalMs(): number {
+    return this.options.heartbeatIntervalMs ?? 15_000;
+  }
+
+  private getRetryBaseMs(): number {
+    return this.options.retryBaseMs ?? 1500;
+  }
+
+  async shutdownAll(): Promise<void> {
+    this.shutDown = true;
+    for (const [, ctrl] of this.activeRuns.entries()) {
+      ctrl.terminal = true;
+      ctrl.abortController.abort();
+      ctrl.emitter.emit('close');
+    }
+    this.activeRuns.clear();
+    this.completedEmitters.clear();
   }
 
   private getOrCreateEmitter(runId: string): EventEmitter {
@@ -616,16 +1359,57 @@ export class CloudRunManager {
   }
 
   async recoverStaleRunsOnBoot(): Promise<number> {
-    const stale = await this.db.query<{ id: string; last_seq: number }>(
-      `SELECT id, last_seq FROM runs WHERE status = 'running' AND ended_at IS NULL`,
+    const stale = await this.db.query<any>(
+      `SELECT * FROM runs WHERE status = 'running' AND ended_at IS NULL`,
     );
-    let count = 0;
+    let handledCount = 0;
     for (const row of stale.rows) {
+      const checkpoint = parseJsonColumn<CloudCheckpointPayload | null>(row.checkpoint_json, null);
+      const prevResumes = Number(row.resume_count || 0);
+      if (
+        checkpoint &&
+        checkpoint.version === 1 &&
+        Array.isArray(checkpoint.messages) &&
+        checkpoint.messages.length > 0 &&
+        prevResumes < 3 &&
+        row.execution_mode !== 'plan_only'
+      ) {
+        const nextResume = prevResumes + 1;
+        await this.db.query(
+          `UPDATE runs
+              SET resume_count = $2,
+                  last_heartbeat_at = NOW(),
+                  updated_at = NOW()
+            WHERE id = $1 AND status = 'running'`,
+          [row.id, nextResume],
+        );
+        const ev = await this.appendEventDirect(
+          row.id,
+          'run_resumed',
+          `Auto-resumed Cloud Run from durable checkpoint (attempt ${nextResume}/3)`,
+          { resume_count: nextResume, step: checkpoint.step + 1, cloud_run: true },
+        );
+        const emitter = new EventEmitter();
+        emitter.setMaxListeners(50);
+        const ctrl: ActiveRunControl = {
+          abortController: new AbortController(),
+          emitter,
+          nextSeq: ev.seq,
+          writeChain: Promise.resolve(),
+          terminal: false,
+          steeringQueue: [],
+        };
+        this.activeRuns.set(row.id, ctrl);
+        void this.resumeRunFromCheckpoint(row.id, checkpoint, ctrl);
+        handledCount++;
+        continue;
+      }
+
       const nextSeq = Number(row.last_seq || 0) + 1;
       await this.db.withTransaction(async (tx) => {
         await tx.query(
           `INSERT INTO run_events(run_id, seq, kind, summary, payload_json)
-           VALUES ($1, $2, 'run_failed', 'Cloud server restarted while run was active', $3)`,
+           VALUES ($1, $2, 'run_failed', 'Cloud server restarted before checkpoint could resume', $3)`,
           [row.id, nextSeq, JSON.stringify({ error: 'Cloud server restarted before run completed' })],
         );
         await tx.query(
@@ -639,9 +1423,9 @@ export class CloudRunManager {
           [row.id, nextSeq],
         );
       });
-      count++;
+      handledCount++;
     }
-    return count;
+    return handledCount;
   }
 
   async appendEvent(
@@ -650,6 +1434,16 @@ export class CloudRunManager {
     summary: string,
     payload: Record<string, any> = {},
   ): Promise<CloudRunEventRecord> {
+    if (this.shutDown) {
+      return {
+        run_id: runId,
+        seq: 0,
+        kind,
+        summary,
+        payload_json: payload,
+        created_at: new Date().toISOString(),
+      };
+    }
     const ctrl = this.activeRuns.get(runId);
     if (!ctrl) {
       return this.appendEventDirect(runId, kind, summary, payload);
@@ -666,7 +1460,7 @@ export class CloudRunManager {
         [runId, seq, kind, summary, JSON.stringify(payload)],
       );
       await this.db.query(
-        `UPDATE runs SET last_seq = $2, updated_at = NOW() WHERE id = $1`,
+        `UPDATE runs SET last_seq = $2, last_heartbeat_at = NOW(), updated_at = NOW() WHERE id = $1`,
         [runId, seq],
       );
       result = {
@@ -718,6 +1512,81 @@ export class CloudRunManager {
     return inserted;
   }
 
+  async steerRun(
+    userId: string,
+    runId: string,
+    message: string,
+  ): Promise<{ ok: boolean; run_id: string; queued: boolean } | null> {
+    const cleanMsg = String(message || '').trim();
+    if (!cleanMsg) {
+      throw Object.assign(new Error('Steering message cannot be empty'), { statusCode: 400 });
+    }
+    const existing = await this.db.query<{ id: string; status: string; steering_queue_json: any }>(
+      `SELECT id, status, steering_queue_json FROM runs WHERE id = $1 AND user_id = $2 LIMIT 1`,
+      [runId, userId],
+    );
+    if (existing.rows.length === 0) return null;
+    const row = existing.rows[0];
+    if (row.status !== 'running') {
+      throw Object.assign(new Error('Cloud run is not active for live steering'), { statusCode: 409 });
+    }
+
+    const activeCtrl = this.activeRuns.get(runId);
+    if (activeCtrl) {
+      activeCtrl.steeringQueue.push(cleanMsg);
+    }
+
+    await this.db.withTransaction(async (tx) => {
+      const r = await tx.query<{ steering_queue_json: any }>(
+        `SELECT steering_queue_json FROM runs WHERE id = $1`,
+        [runId],
+      );
+      const queue = parseJsonColumn<string[]>(r.rows[0]?.steering_queue_json, []);
+      queue.push(cleanMsg);
+      await tx.query(
+        `UPDATE runs SET steering_queue_json = $2, updated_at = NOW() WHERE id = $1`,
+        [runId, JSON.stringify(queue)],
+      );
+    });
+
+    await this.appendEvent(runId, 'run_steered', `Operator steering queued: ${cleanMsg.slice(0, 120)}`, {
+      message: cleanMsg,
+      cloud_run: true,
+    });
+    return { ok: true, run_id: runId, queued: true };
+  }
+
+  private async drainSteeringMessages(runId: string, ctrl: ActiveRunControl): Promise<string[]> {
+    const out: string[] = [];
+    if (ctrl.steeringQueue.length > 0) {
+      out.push(...ctrl.steeringQueue.splice(0, ctrl.steeringQueue.length));
+    }
+    try {
+      const dbNotes = await this.db.withTransaction(async (tx) => {
+        const r = await tx.query<{ steering_queue_json: any }>(
+          `SELECT steering_queue_json FROM runs WHERE id = $1`,
+          [runId],
+        );
+        const queue = parseJsonColumn<string[]>(r.rows[0]?.steering_queue_json, []);
+        if (queue.length > 0) {
+          await tx.query(
+            `UPDATE runs SET steering_queue_json = '[]'::jsonb, updated_at = NOW() WHERE id = $1`,
+            [runId],
+          );
+        }
+        return queue;
+      });
+      for (const note of dbNotes) {
+        if (note && !out.includes(note)) {
+          out.push(note);
+        }
+      }
+    } catch {
+      // Ignore transient DB read issues for optional steering queue
+    }
+    return out;
+  }
+
   async startRun(input: StartCloudRunInput): Promise<StartCloudRunResult> {
     const existing = await this.db.query<any>(
       `SELECT * FROM runs WHERE user_id = $1 AND idempotency_key = $2 LIMIT 1`,
@@ -761,9 +1630,12 @@ export class CloudRunManager {
     const convId = input.conversationId?.trim() || `cconv_${crypto.randomUUID()}`;
     const runId = `crun_${crypto.randomUUID()}`;
     const userMsgId = `cmsg_${crypto.randomUUID()}`;
-    const title = (input.title || input.userPrompt || 'Cloud Run').replace(/\s+/g, ' ').trim().slice(0, 60) || 'Cloud Run';
+    const title =
+      (input.title || input.userPrompt || 'Cloud Run').replace(/\s+/g, ' ').trim().slice(0, 60) ||
+      'Cloud Run';
     const effort = normalizeCloudReasoningEffort(input.reasoningEffort);
     const executionMode = input.executionMode === 'plan_only' ? 'plan_only' : 'execute';
+    const permissionProfile = (input.permissionProfile || 'auto_approve').trim() || 'auto_approve';
 
     const created = await this.db.withTransaction(async (tx) => {
       const existingConv = await tx.query<{ id: string }>(
@@ -771,7 +1643,6 @@ export class CloudRunManager {
         [convId, input.userId],
       );
       if (existingConv.rows.length === 0) {
-        // Guard against another tenant owning the same supplied ID
         const ownerCollision = await tx.query<{ id: string }>(
           `SELECT id FROM conversations WHERE id = $1 LIMIT 1`,
           [convId],
@@ -789,6 +1660,7 @@ export class CloudRunManager {
           input,
           effort,
           executionMode,
+          permissionProfile,
         });
       }
 
@@ -803,6 +1675,7 @@ export class CloudRunManager {
         input,
         effort,
         executionMode,
+        permissionProfile,
       });
     });
 
@@ -814,11 +1687,20 @@ export class CloudRunManager {
       nextSeq: 1,
       writeChain: Promise.resolve(),
       terminal: false,
+      steeringQueue: [],
     };
     this.activeRuns.set(runId, ctrl);
 
     // Execute strictly in the background, detached from the HTTP connection lifecycle.
-    void this.executeRunBackground(runId, created.conversation_id, input, effort, executionMode, ctrl);
+    void this.executeRunBackground(
+      runId,
+      created.conversation_id,
+      input,
+      effort,
+      executionMode,
+      permissionProfile,
+      ctrl,
+    );
 
     return {
       idempotent_replay: false,
@@ -837,6 +1719,7 @@ export class CloudRunManager {
       input: StartCloudRunInput;
       effort: string;
       executionMode: string;
+      permissionProfile: string;
     },
   ): Promise<Record<string, any>> {
     await tx.query(
@@ -852,27 +1735,29 @@ export class CloudRunManager {
       modes.swarmActive ? 'swarm' : null,
       modes.councilActive ? 'council' : null,
     ].filter(Boolean) as string[];
+
     const wsCtx = args.input.workspaceContext || null;
     const rawWsJson = JSON.stringify(wsCtx);
     const storedWsJson =
-      rawWsJson.length > 262_144 && wsCtx
+      rawWsJson.length > 4 * 1024 * 1024 && wsCtx
         ? JSON.stringify({
             workspace_name: wsCtx.workspace_name,
             total_files_scanned: wsCtx.total_files_scanned,
             total_files_loaded: wsCtx.total_files_loaded ?? wsCtx.files?.length ?? 0,
             total_bytes_loaded: wsCtx.total_bytes_loaded,
             truncated: wsCtx.truncated,
-            tree_lines: (wsCtx.tree_lines || []).slice(0, 400),
+            tree_lines: (wsCtx.tree_lines || []).slice(0, 600),
           })
         : rawWsJson;
 
     await tx.query(
       `INSERT INTO runs(
          id, user_id, conversation_id, idempotency_key, model_id, status,
-         reserved_credits_cents, last_seq, bot_id, execution_mode, reasoning_effort,
-         user_prompt, system_prompt, image_mode, workspace_context_json
+         reserved_credits_cents, last_seq, bot_id, execution_mode, permission_profile,
+         reasoning_effort, user_prompt, system_prompt, image_mode, workspace_context_json,
+         last_heartbeat_at
        )
-       VALUES ($1,$2,$3,$4,$5,'running',0,1,$6,$7,$8,$9,$10,$11,$12)`,
+       VALUES ($1,$2,$3,$4,$5,'running',0,1,$6,$7,$8,$9,$10,$11,$12,$13,NOW())`,
       [
         args.runId,
         args.input.userId,
@@ -881,6 +1766,7 @@ export class CloudRunManager {
         args.input.modelId,
         args.input.botId || null,
         args.executionMode,
+        args.permissionProfile,
         args.effort,
         args.input.userPrompt,
         args.input.systemPrompt || null,
@@ -897,6 +1783,7 @@ export class CloudRunManager {
           model_id: args.input.modelId,
           reasoning_effort: args.effort,
           execution_mode: args.executionMode,
+          permission_profile: args.permissionProfile,
           conversation_id: args.convId,
           cloud_run: true,
           active_modes: activeModes,
@@ -908,24 +1795,125 @@ export class CloudRunManager {
     return res.rows[0];
   }
 
+  private async saveCheckpoint(
+    runId: string,
+    checkpoint: CloudCheckpointPayload,
+  ): Promise<void> {
+    if (this.shutDown) return;
+    const raw = JSON.stringify(checkpoint);
+    // Keep checkpoint under 4 MB by trimming unedited original files if huge
+    let payloadToSave = raw;
+    if (raw.length > 4 * 1024 * 1024) {
+      const compactOriginal: Record<string, string> = {};
+      for (const rel of Object.keys(checkpoint.modifiedFiles)) {
+        if (checkpoint.originalFiles[rel] !== undefined) {
+          compactOriginal[rel] = checkpoint.originalFiles[rel];
+        }
+      }
+      payloadToSave = JSON.stringify({
+        ...checkpoint,
+        originalFiles: compactOriginal,
+      });
+    }
+    await this.db
+      .query(
+        `UPDATE runs
+            SET checkpoint_json = $2,
+                pending_patches_json = $3,
+                last_heartbeat_at = NOW(),
+                updated_at = NOW()
+          WHERE id = $1`,
+        [runId, payloadToSave, JSON.stringify(checkpoint.pendingPatches)],
+      )
+      .catch(() => {});
+  }
+
+  private async resumeRunFromCheckpoint(
+    runId: string,
+    cp: CloudCheckpointPayload,
+    ctrl: ActiveRunControl,
+  ): Promise<void> {
+    const wsRes = await this.db
+      .query<{ workspace_context_json: any }>(`SELECT workspace_context_json FROM runs WHERE id = $1 LIMIT 1`, [
+        runId,
+      ])
+      .catch(() => ({ rows: [] as Array<{ workspace_context_json: any }> }));
+    const wsCtx = parseJsonColumn<WorkspaceContextInput | null>(wsRes.rows[0]?.workspace_context_json, null);
+    const originalWorkspaceFiles = new Map<string, string>();
+    const workspaceFiles = new Map<string, string>();
+    if (Array.isArray(wsCtx?.files)) {
+      for (const f of wsCtx!.files!) {
+        const safe = sanitizeCloudRelativePath(f.path);
+        if (safe && typeof f.content === 'string') {
+          originalWorkspaceFiles.set(safe, f.content);
+          workspaceFiles.set(safe, f.content);
+        }
+      }
+    }
+    for (const [k, v] of Object.entries(cp.originalFiles || {})) {
+      const safe = sanitizeCloudRelativePath(k);
+      if (safe && !originalWorkspaceFiles.has(safe)) {
+        originalWorkspaceFiles.set(safe, v);
+        workspaceFiles.set(safe, v);
+      }
+    }
+    for (const [k, v] of Object.entries(cp.modifiedFiles || {})) {
+      const safe = sanitizeCloudRelativePath(k);
+      if (!safe) continue;
+      if (v === null) workspaceFiles.delete(safe);
+      else workspaceFiles.set(safe, v);
+    }
+
+    await this.runLoop({
+      runId,
+      convId: cp.convId,
+      ctrl,
+      inputMeta: cp.inputMeta,
+      effort: cp.effort,
+      executionMode: cp.executionMode,
+      permissionProfile: cp.permissionProfile,
+      startStep: cp.step + 1,
+      messages: cp.messages,
+      originalWorkspaceFiles,
+      workspaceFiles,
+      workspaceTreeLines: cp.workspaceTreeLines || Array.from(workspaceFiles.keys()),
+      modifiedFiles: { ...(cp.modifiedFiles || {}) },
+      pendingPatches: [...(cp.pendingPatches || [])],
+      generatedImages: [...(cp.generatedImages || [])],
+      citations: [...(cp.citations || [])],
+      planSteps: [...(cp.planSteps || [])],
+      fullText: cp.fullText || '',
+      reasoningText: cp.reasoningText || '',
+      goalNudges: cp.goalNudges || 0,
+      lengthContinues: cp.lengthContinues || 0,
+      verifyNudges: cp.verifyNudges || 0,
+      stubNudges: cp.stubNudges || 0,
+      dirtySinceLastVerify: Boolean(cp.dirtySinceLastVerify),
+      lastProviderTier: cp.lastProviderTier || 'tier3-core',
+      totalRunTokens: cp.totalRunTokens || 0,
+      startedAtMs: cp.startedAtMs || Date.now(),
+    });
+  }
+
   private async executeRunBackground(
     runId: string,
     convId: string,
     input: StartCloudRunInput,
     effort: string,
     executionMode: string,
+    permissionProfile: string,
     ctrl: ActiveRunControl,
   ): Promise<void> {
     const startedAtMs = Date.now();
     const pendingPatches: CloudPendingPatch[] = [];
     const generatedImages: CloudGeneratedImageRecord[] = [];
     const citations: CloudCitationRecord[] = [];
+    const planSteps: CloudPlanStep[] = [];
     let fullText = '';
-    let reasoningText = '';
-    let totalUsage: Record<string, any> | null = null;
+    const reasoningText = '';
 
-    try {
-      if (input.imageMode) {
+    if (input.imageMode) {
+      try {
         const imgs = await this.runCloudImageGeneration({
           runId,
           userId: input.userId,
@@ -937,62 +1925,232 @@ export class CloudRunManager {
         });
         fullText = `Generated ${imgs.length} image(s) for: ${input.userPrompt}`;
         await this.appendEvent(runId, 'token_delta', 'Image summary', { delta: fullText });
-      } else {
-        const workspaceFiles = new Map<string, string>();
-        if (Array.isArray(input.workspaceContext?.files)) {
-          for (const f of input.workspaceContext.files) {
-            const safe = sanitizeCloudRelativePath(f.path);
-            if (safe && typeof f.content === 'string') {
-              workspaceFiles.set(safe, f.content);
-            }
-          }
+
+        await this.finalizeCompletedRun({
+          runId,
+          convId,
+          userId: input.userId,
+          userEmail: input.userEmail,
+          deviceId: input.deviceId,
+          clientApp: input.clientApp,
+          modelId: input.modelId,
+          userPrompt: input.userPrompt,
+          effort,
+          startedAtMs,
+          fullText,
+          reasoningText,
+          pendingPatches,
+          generatedImages,
+          citations,
+          providerTier: 'tier3-core',
+          totalRunTokens: 0,
+          ctrl,
+        });
+      } catch (err: any) {
+        await this.finalizeFailedRun(runId, err, {
+          fullText,
+          reasoningText,
+          pendingPatches,
+          generatedImages,
+          citations,
+          ctrl,
+        });
+      } finally {
+        await this.cleanupControl(runId, ctrl);
+      }
+      return;
+    }
+
+    const originalWorkspaceFiles = new Map<string, string>();
+    const workspaceFiles = new Map<string, string>();
+    if (Array.isArray(input.workspaceContext?.files)) {
+      for (const f of input.workspaceContext.files) {
+        const safe = sanitizeCloudRelativePath(f.path);
+        if (safe && typeof f.content === 'string') {
+          originalWorkspaceFiles.set(safe, f.content);
+          workspaceFiles.set(safe, f.content);
         }
-        const workspaceTreeLines = Array.isArray(input.workspaceContext?.tree_lines)
-          ? input.workspaceContext.tree_lines
-          : Array.from(workspaceFiles.keys());
+      }
+    }
+    const workspaceTreeLines = Array.isArray(input.workspaceContext?.tree_lines)
+      ? input.workspaceContext.tree_lines
+      : Array.from(workspaceFiles.keys());
 
-        const modes = detectCloudModeFlags(input);
-        const goalActive = modes.goalActive;
-        const effectiveCloudEffort = normalizeCloudReasoningEffort(
-          modes.boostActive && (effort === 'off' || effort === 'low' || effort === 'medium')
-            ? 'high'
-            : effort,
-        );
-        const messages = this.buildCloudConversationMessages(
-          input,
-          executionMode,
-          modes,
-          workspaceFiles.size,
-        );
-        const maxSteps =
-          executionMode === 'plan_only'
-            ? 1
-            : goalActive
-              ? 20
-              : modes.boostActive || modes.teamworkActive || modes.swarmActive || modes.councilActive
-                ? 16
-                : 12;
-        let goalNudges = 0;
-        let lengthContinues = 0;
-        let transientRetries = 0;
-        let lastProviderTier = 'tier3-core';
-        let totalRunTokens = 0;
+    const modes = detectCloudModeFlags(input);
+    const messages = this.buildCloudConversationMessages(
+      input,
+      executionMode,
+      modes,
+      workspaceFiles.size,
+    );
 
-        for (let step = 0; step < maxSteps; step++) {
-          if (ctrl.abortController.signal.aborted) {
+    const inputMeta = {
+      userId: input.userId,
+      userEmail: input.userEmail,
+      deviceId: input.deviceId,
+      clientApp: input.clientApp,
+      modelId: input.modelId,
+      userPrompt: input.userPrompt,
+      goalMode: input.goalMode,
+      boostMode: input.boostMode,
+      teamworkMode: input.teamworkMode,
+      swarmMode: input.swarmMode,
+      councilMode: input.councilMode,
+    };
+
+    const initCheckpoint: CloudCheckpointPayload = {
+      version: 1,
+      step: -1,
+      convId,
+      effort,
+      executionMode,
+      permissionProfile,
+      messages,
+      workspaceTreeLines,
+      originalFiles: Object.fromEntries(originalWorkspaceFiles.entries()),
+      modifiedFiles: {},
+      pendingPatches: [],
+      generatedImages: [],
+      citations: [],
+      planSteps: [],
+      fullText: '',
+      reasoningText: '',
+      goalNudges: 0,
+      lengthContinues: 0,
+      verifyNudges: 0,
+      stubNudges: 0,
+      dirtySinceLastVerify: false,
+      lastProviderTier: 'tier3-core',
+      totalRunTokens: 0,
+      startedAtMs,
+      inputMeta,
+    };
+    await this.saveCheckpoint(runId, initCheckpoint);
+
+    await this.runLoop({
+      runId,
+      convId,
+      ctrl,
+      inputMeta,
+      effort,
+      executionMode,
+      permissionProfile,
+      startStep: 0,
+      messages,
+      originalWorkspaceFiles,
+      workspaceFiles,
+      workspaceTreeLines,
+      modifiedFiles: {},
+      pendingPatches,
+      generatedImages,
+      citations,
+      planSteps,
+      fullText: '',
+      reasoningText: '',
+      goalNudges: 0,
+      lengthContinues: 0,
+      verifyNudges: 0,
+      stubNudges: 0,
+      dirtySinceLastVerify: false,
+      lastProviderTier: 'tier3-core',
+      totalRunTokens: 0,
+      startedAtMs,
+    });
+  }
+
+  private async runLoop(state: {
+    runId: string;
+    convId: string;
+    ctrl: ActiveRunControl;
+    inputMeta: CloudCheckpointPayload['inputMeta'];
+    effort: string;
+    executionMode: string;
+    permissionProfile: string;
+    startStep: number;
+    messages: Array<Record<string, any>>;
+    originalWorkspaceFiles: Map<string, string>;
+    workspaceFiles: Map<string, string>;
+    workspaceTreeLines: string[];
+    modifiedFiles: Record<string, string | null>;
+    pendingPatches: CloudPendingPatch[];
+    generatedImages: CloudGeneratedImageRecord[];
+    citations: CloudCitationRecord[];
+    planSteps: CloudPlanStep[];
+    fullText: string;
+    reasoningText: string;
+    goalNudges: number;
+    lengthContinues: number;
+    verifyNudges: number;
+    stubNudges: number;
+    dirtySinceLastVerify: boolean;
+    lastProviderTier: string;
+    totalRunTokens: number;
+    startedAtMs: number;
+  }): Promise<void> {
+    const { runId, convId, ctrl, inputMeta, executionMode } = state;
+    const modes = detectCloudModeFlags(inputMeta);
+    const goalActive = modes.goalActive;
+    const effectiveCloudEffort = normalizeCloudReasoningEffort(
+      modes.boostActive && (state.effort === 'off' || state.effort === 'low' || state.effort === 'medium')
+        ? 'high'
+        : state.effort,
+    );
+    const maxSteps =
+      executionMode === 'plan_only'
+        ? 1
+        : goalActive
+          ? 48
+          : modes.boostActive || modes.teamworkActive || modes.swarmActive || modes.councilActive
+            ? 36
+            : 24;
+    const allowedScriptsMask =
+      scriptMaskForText(inputMeta.userPrompt) |
+      state.messages.slice(-4).reduce((acc, m) => acc | scriptMaskForText(String(m.content || '')), 0);
+
+    try {
+      for (let step = state.startStep; step < maxSteps; step++) {
+        if (ctrl.abortController.signal.aborted || this.shutDown) {
+          throw Object.assign(new Error('Cloud run canceled by operator'), { isCanceled: true });
+        }
+
+        const steeredBefore = await this.drainSteeringMessages(runId, ctrl);
+        for (const note of steeredBefore) {
+          state.messages.push({
+            role: 'user',
+            content: `[LIVE OPERATOR STEERING]: ${note}`,
+          });
+        }
+
+        state.messages = compactCloudMessages(state.messages, {
+          maxContextChars: this.options.maxContextChars,
+          modifiedPaths: Object.keys(state.modifiedFiles),
+          planSteps: state.planSteps,
+        });
+
+        await this.appendEvent(
+          runId,
+          'step_started',
+          step === 0 ? 'Thinking & executing on Cloud...' : `Running Cloud step ${step + 1}/${maxSteps}...`,
+          { step: step + 1, max_steps: maxSteps },
+        );
+
+        let turnResult: {
+          content: string;
+          reasoning: string;
+          toolCalls: CloudToolCallSpec[];
+          usage: Record<string, any> | null;
+          finishReason: string;
+        } | null = null;
+
+        let lastTurnErr: any = null;
+        for (let attempt = 0; attempt <= 3; attempt++) {
+          if (ctrl.abortController.signal.aborted || this.shutDown) {
             throw Object.assign(new Error('Cloud run canceled by operator'), { isCanceled: true });
           }
 
-          await this.appendEvent(
-            runId,
-            'step_started',
-            step === 0 ? 'Thinking & executing on Cloud...' : `Running Cloud step ${step + 1}...`,
-            { step: step + 1 },
-          );
-
           const bodyPayload: Record<string, unknown> = {
-            model: input.modelId,
-            messages,
+            model: inputMeta.modelId,
+            messages: state.messages,
             reasoning_effort: effectiveCloudEffort,
             stream: true,
           };
@@ -1001,26 +2159,50 @@ export class CloudRunManager {
             bodyPayload.tool_choice = 'auto';
           }
 
-          let turnResult: {
-            content: string;
-            reasoning: string;
-            toolCalls: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }>;
-            usage: Record<string, any> | null;
-            finishReason: string;
-          };
+          const turnAbort = new AbortController();
+          const onParentAbort = () => turnAbort.abort();
+          ctrl.abortController.signal.addEventListener('abort', onParentAbort, { once: true });
+
+          let turnTimer: ReturnType<typeof setTimeout> | null = null;
+          let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+          const turnStartedAt = Date.now();
+
           try {
-            const dispatch = await dispatchMultiProviderChat({
+            turnTimer = setTimeout(() => {
+              turnAbort.abort(new Error(`Cloud model turn timeout (${this.getTurnTimeoutMs()}ms)`));
+            }, this.getTurnTimeoutMs());
+            if (typeof turnTimer.unref === 'function') turnTimer.unref();
+
+            heartbeatTimer = setInterval(() => {
+              if (!ctrl.abortController.signal.aborted && !turnAbort.signal.aborted && !this.shutDown) {
+                const elapsedSec = Math.max(1, Math.round((Date.now() - turnStartedAt) / 1000));
+                void this.appendEvent(runId, 'step_heartbeat', `Working in Cloud (${elapsedSec}s on step ${step + 1})...`, {
+                  step: step + 1,
+                  elapsed_s: elapsedSec,
+                });
+              }
+            }, this.getHeartbeatIntervalMs());
+            if (typeof heartbeatTimer.unref === 'function') heartbeatTimer.unref();
+
+            const dispatchPromise = dispatchMultiProviderChat({
               fetchFn: this.fetchFn,
               body: bodyPayload,
-              requestedModel: input.modelId,
+              requestedModel: inputMeta.modelId,
               effectiveEffort: effectiveCloudEffort,
               hasImages: false,
               breaker: this.circuitBreaker,
               routingConfig: this.routingStore?.get(),
-              signal: ctrl.abortController.signal,
+              signal: turnAbort.signal,
             });
+            const dispatch = await this.raceTimeout(
+              dispatchPromise,
+              this.getConnectTimeoutMs(),
+              () => turnAbort.abort(new Error('Upstream connect timeout')),
+              'Upstream connect timeout',
+            );
+
             if (dispatch.providerTier !== 'none') {
-              lastProviderTier = dispatch.providerTier;
+              state.lastProviderTier = dispatch.providerTier;
             }
             if (dispatch.noProvidersConfigured) {
               throw new Error('No Cloud AI upstream providers are configured on cloud backend');
@@ -1037,253 +2219,490 @@ export class CloudRunManager {
               );
             }
 
-            turnResult = await this.consumeModelTurn(runId, dispatch.upstreamResp, ctrl);
-          } catch (stepErr: any) {
-            const msg = String(stepErr?.message || stepErr || '');
-            const isTransient = /(?:429|502|503|504|timeout|timed out|network|econnreset|socket|terminated)/i.test(msg);
-            if (isTransient && transientRetries < 2 && step + 1 < maxSteps && !ctrl.abortController.signal.aborted) {
-              transientRetries += 1;
-              await this.appendEvent(runId, 'step_started', `Transient Cloud error, retrying (${transientRetries}/2)...`, { step: step + 1 });
-              await new Promise((r) => setTimeout(r, transientRetries * 1500));
-              continue;
-            }
-            throw stepErr;
-          }
-          if (turnResult.reasoning) {
-            reasoningText = reasoningText ? `${reasoningText}\n${turnResult.reasoning}` : turnResult.reasoning;
-          }
-          if (turnResult.usage) {
-            totalUsage = turnResult.usage;
-          }
-
-          const explicitTokens = Number(
-            turnResult.usage?.total_tokens ??
-              (Number(turnResult.usage?.prompt_tokens ?? 0) + Number(turnResult.usage?.completion_tokens ?? 0)),
-          );
-          const estTokens =
-            explicitTokens > 0
-              ? explicitTokens
-              : Math.max(
-                  1,
-                  Math.ceil(
-                    (measureInputChars(messages) +
-                      turnResult.content.length +
-                      turnResult.reasoning.length +
-                      JSON.stringify(turnResult.toolCalls).length) /
-                      4,
-                  ),
-                );
-          totalRunTokens += estTokens;
-          await recordDailyTokens(this.db, input.userId, estTokens);
-
-          if (turnResult.toolCalls.length === 0 || executionMode === 'plan_only') {
-            fullText += turnResult.content;
-            if (
-              executionMode !== 'plan_only' &&
-              turnResult.finishReason === 'length' &&
-              lengthContinues < 2 &&
-              step + 1 < maxSteps
-            ) {
-              lengthContinues += 1;
-              messages.push({ role: 'assistant', content: turnResult.content || '' });
-              messages.push({
-                role: 'user',
-                content: 'Your output reached max tokens (`length`). Continue cleanly from the exact point you stopped.',
-              });
-              continue;
-            }
-            if (
-              goalActive &&
-              executionMode !== 'plan_only' &&
-              goalNudges < 3 &&
-              step + 1 < maxSteps &&
-              !turnResult.content.includes('<!-- GOAL_COMPLETE -->') &&
-              !turnResult.content.includes('<!-- GOAL_CANCELLED -->')
-            ) {
-              goalNudges += 1;
-              await this.appendEvent(runId, 'goal_continuation_enforced', 'Goal Mode: continuing unfinished work on Cloud...', { step: step + 1, nudge: goalNudges });
-              messages.push({ role: 'assistant', content: turnResult.content || '' });
-              messages.push({
-                role: 'user',
-                content: 'GOAL MODE CONTINUATION: Do NOT stop halfway. Finish all remaining steps, verify everything, and end your final complete summary with <!-- GOAL_COMPLETE -->.',
-              });
-              continue;
-            }
+            turnResult = await this.consumeModelTurn(
+              runId,
+              dispatch.upstreamResp,
+              ctrl,
+              turnAbort,
+              allowedScriptsMask,
+            );
+            lastTurnErr = null;
             break;
-          }
-
-          messages.push({
-            role: 'assistant',
-            content: turnResult.content || null,
-            tool_calls: turnResult.toolCalls,
-          });
-
-          for (const tc of turnResult.toolCalls) {
-            if (ctrl.abortController.signal.aborted) {
+          } catch (err: any) {
+            if (ctrl.abortController.signal.aborted || this.shutDown) {
               throw Object.assign(new Error('Cloud run canceled by operator'), { isCanceled: true });
             }
-            const toolOutput = await this.executeCloudToolCall({
-              runId,
-              userId: input.userId,
-              toolCall: tc,
-              workspaceFiles,
-              workspaceTreeLines,
-              pendingPatches,
-              generatedImages,
-              citations,
-              signal: ctrl.abortController.signal,
-            });
-            messages.push({
-              role: 'tool',
-              tool_call_id: tc.id,
-              content: toolOutput,
-            });
+            lastTurnErr = err;
+            const msg = String(err?.message || err || '');
+            if (attempt < 3 && isRetryableCloudError(msg)) {
+              const retryNum = attempt + 1;
+              await this.appendEvent(
+                runId,
+                'step_started',
+                `Cloud stream interrupted (${msg.slice(0, 120)}), retrying (${retryNum}/3)...`,
+                { step: step + 1, retry: retryNum },
+              );
+              const waitMs = Math.min(5000, retryNum * this.getRetryBaseMs());
+              await new Promise((r) => setTimeout(r, waitMs));
+              continue;
+            }
+            throw err;
+          } finally {
+            ctrl.abortController.signal.removeEventListener('abort', onParentAbort);
+            if (turnTimer) clearTimeout(turnTimer);
+            if (heartbeatTimer) clearInterval(heartbeatTimer);
           }
         }
-        (ctrl as any).lastProviderTier = lastProviderTier;
-        (ctrl as any).totalRunTokens = totalRunTokens;
+
+        if (!turnResult) {
+          throw lastTurnErr || new Error('Cloud turn produced no output');
+        }
+
+        if (turnResult.reasoning) {
+          state.reasoningText = state.reasoningText
+            ? `${state.reasoningText}\n${turnResult.reasoning}`
+            : turnResult.reasoning;
+        }
+        const totalUsage = turnResult.usage;
+        const explicitTokens = Number(
+          totalUsage?.total_tokens ??
+            (Number(totalUsage?.prompt_tokens ?? 0) + Number(totalUsage?.completion_tokens ?? 0)),
+        );
+        const estTokens =
+          explicitTokens > 0
+            ? explicitTokens
+            : Math.max(
+                1,
+                Math.ceil(
+                  (measureInputChars(state.messages) +
+                    turnResult.content.length +
+                    turnResult.reasoning.length +
+                    JSON.stringify(turnResult.toolCalls).length) /
+                    4,
+                ),
+              );
+        state.totalRunTokens += estTokens;
+        await recordDailyTokens(this.db, inputMeta.userId, estTokens);
+
+        if (turnResult.toolCalls.length === 0 || executionMode === 'plan_only') {
+          state.fullText += turnResult.content;
+
+          // Check live steering injected while this turn was streaming
+          const steeredAfter = await this.drainSteeringMessages(runId, ctrl);
+          if (executionMode !== 'plan_only' && steeredAfter.length > 0 && step + 1 < maxSteps) {
+            state.messages.push({ role: 'assistant', content: turnResult.content || '' });
+            for (const note of steeredAfter) {
+              state.messages.push({ role: 'user', content: `[LIVE OPERATOR STEERING]: ${note}` });
+            }
+            continue;
+          }
+
+          if (
+            executionMode !== 'plan_only' &&
+            turnResult.finishReason === 'length' &&
+            state.lengthContinues < 3 &&
+            step + 1 < maxSteps
+          ) {
+            state.lengthContinues += 1;
+            state.messages.push({ role: 'assistant', content: turnResult.content || '' });
+            state.messages.push({
+              role: 'user',
+              content:
+                'Your output reached max tokens (`length`). Continue cleanly from the exact point you stopped.',
+            });
+            continue;
+          }
+
+          // Anti-single-HTML-stub gate when an actual multi-file workspace was uploaded
+          const activePaths = Array.from(new Set(state.pendingPatches.map((p) => p.path)));
+          const editedExistingProjectFile = activePaths.some((p) =>
+            state.originalWorkspaceFiles.has(p),
+          );
+          const onlyCreatedHtml =
+            activePaths.length > 0 &&
+            activePaths.every((p) => /\.(?:html?|htm)$/i.test(p)) &&
+            !editedExistingProjectFile;
+          if (
+            executionMode !== 'plan_only' &&
+            state.originalWorkspaceFiles.size >= 3 &&
+            onlyCreatedHtml &&
+            state.stubNudges < 1 &&
+            step + 1 < maxSteps &&
+            !/\b(?:only\s+(?:a|one)\s+html|single\s+html)\b/i.test(inputMeta.userPrompt)
+          ) {
+            state.stubNudges += 1;
+            state.messages.push({ role: 'assistant', content: turnResult.content || '' });
+            state.messages.push({
+              role: 'user',
+              content:
+                'AUTONOMOUS SELF-CHECK: You have the full workspace source files loaded, yet so far you only wrote standalone HTML instead of modifying the actual project source files. Use `list_workspace_files`, `read_workspace_file`, and `edit_workspace_file` to apply the requested changes directly inside the real codebase before finishing.',
+            });
+            continue;
+          }
+
+          // Mandatory verification stop-gate whenever patches are dirty
+          if (
+            executionMode !== 'plan_only' &&
+            state.pendingPatches.length > 0 &&
+            state.dirtySinceLastVerify &&
+            state.verifyNudges < 2 &&
+            step + 1 < maxSteps
+          ) {
+            state.verifyNudges += 1;
+            const verifyRes = await runCloudWorkspaceVerify(state.workspaceFiles);
+            state.dirtySinceLastVerify = false;
+            await this.appendEvent(
+              runId,
+              'cloud_workspace_verified',
+              `Auto-verified ${verifyRes.checked_files.length} file(s): ${verifyRes.ok ? 'passed' : `${verifyRes.errors.length} error(s)`}`,
+              verifyRes,
+            );
+            if (!verifyRes.ok) {
+              state.messages.push({ role: 'assistant', content: turnResult.content || '' });
+              state.messages.push({
+                role: 'user',
+                content: `CLOUD VERIFICATION GATE FAILED:\n${JSON.stringify(verifyRes.errors, null, 2)}\n\nFix every reported syntax/structure/conflict error using edit_workspace_file or propose_file_patch, then re-verify with verify_cloud_workspace before finishing.`,
+              });
+              continue;
+            }
+          }
+
+          if (
+            goalActive &&
+            executionMode !== 'plan_only' &&
+            state.goalNudges < 6 &&
+            step + 1 < maxSteps &&
+            !turnResult.content.includes('<!-- GOAL_COMPLETE -->') &&
+            !turnResult.content.includes('<!-- GOAL_CANCELLED -->')
+          ) {
+            state.goalNudges += 1;
+            await this.appendEvent(
+              runId,
+              'goal_continuation_enforced',
+              `Goal Mode: continuing unfinished work (${state.goalNudges}/6)...`,
+              { step: step + 1, nudge: state.goalNudges },
+            );
+            state.messages.push({ role: 'assistant', content: turnResult.content || '' });
+            state.messages.push({
+              role: 'user',
+              content:
+                'GOAL MODE CONTINUATION: Do NOT stop halfway. Ensure all requested files are completely edited, run verify_cloud_workspace on changed files, and end your final verified summary with <!-- GOAL_COMPLETE -->.',
+            });
+            continue;
+          }
+          break;
+        }
+
+        state.messages.push({
+          role: 'assistant',
+          content: turnResult.content || null,
+          tool_calls: turnResult.toolCalls,
+        });
+
+        for (const tc of turnResult.toolCalls) {
+          if (ctrl.abortController.signal.aborted || this.shutDown) {
+            throw Object.assign(new Error('Cloud run canceled by operator'), { isCanceled: true });
+          }
+          const execRes = await this.executeCloudToolCall({
+            runId,
+            userId: inputMeta.userId,
+            toolCall: tc,
+            originalWorkspaceFiles: state.originalWorkspaceFiles,
+            workspaceFiles: state.workspaceFiles,
+            workspaceTreeLines: state.workspaceTreeLines,
+            modifiedFiles: state.modifiedFiles,
+            pendingPatches: state.pendingPatches,
+            generatedImages: state.generatedImages,
+            citations: state.citations,
+            planSteps: state.planSteps,
+            signal: ctrl.abortController.signal,
+          });
+          if (execRes.mutatedFiles) {
+            state.dirtySinceLastVerify = true;
+          }
+          if (execRes.verifiedOk) {
+            state.dirtySinceLastVerify = false;
+          }
+          state.messages.push({
+            role: 'tool',
+            tool_call_id: tc.id,
+            content: execRes.output,
+          });
+        }
+
+        // Persist durable checkpoint after every tool turn so restarts resume cleanly
+        await this.saveCheckpoint(runId, {
+          version: 1,
+          step,
+          convId,
+          effort: state.effort,
+          executionMode: state.executionMode,
+          permissionProfile: state.permissionProfile,
+          messages: compactCloudMessages(state.messages, {
+            maxContextChars: this.options.maxContextChars,
+            modifiedPaths: Object.keys(state.modifiedFiles),
+            planSteps: state.planSteps,
+          }),
+          workspaceTreeLines: state.workspaceTreeLines,
+          originalFiles: Object.fromEntries(state.originalWorkspaceFiles.entries()),
+          modifiedFiles: { ...state.modifiedFiles },
+          pendingPatches: [...state.pendingPatches],
+          generatedImages: [...state.generatedImages],
+          citations: [...state.citations],
+          planSteps: [...state.planSteps],
+          fullText: state.fullText,
+          reasoningText: state.reasoningText,
+          goalNudges: state.goalNudges,
+          lengthContinues: state.lengthContinues,
+          verifyNudges: state.verifyNudges,
+          stubNudges: state.stubNudges,
+          dirtySinceLastVerify: state.dirtySinceLastVerify,
+          lastProviderTier: state.lastProviderTier,
+          totalRunTokens: state.totalRunTokens,
+          startedAtMs: state.startedAtMs,
+          inputMeta,
+        });
       }
 
-      if (ctrl.abortController.signal.aborted) {
+      if (ctrl.abortController.signal.aborted || this.shutDown) {
         throw Object.assign(new Error('Cloud run canceled by operator'), { isCanceled: true });
       }
-      fullText = fullText.replace(/<!--\s*GOAL_COMPLETE\s*-->/g, '').trim();
 
-      const assistantMsgId = `cmsg_${crypto.randomUUID()}`;
-      const finalPayload = {
-        message_id: assistantMsgId,
-        content: fullText,
-        reasoning_summary: reasoningText || null,
-        citations,
-        generated_images: generatedImages,
-        pending_patches: pendingPatches,
-        model_id: input.modelId,
-        reasoning_effort: effort,
-        total_ms: Date.now() - startedAtMs,
-        usage: totalUsage,
-        cloud_run: true,
-      };
+      await this.finalizeCompletedRun({
+        runId,
+        convId,
+        userId: inputMeta.userId,
+        userEmail: inputMeta.userEmail,
+        deviceId: inputMeta.deviceId,
+        clientApp: inputMeta.clientApp,
+        modelId: inputMeta.modelId,
+        userPrompt: inputMeta.userPrompt,
+        effort: state.effort,
+        startedAtMs: state.startedAtMs,
+        fullText: state.fullText,
+        reasoningText: state.reasoningText,
+        pendingPatches: state.pendingPatches,
+        generatedImages: state.generatedImages,
+        citations: state.citations,
+        providerTier: state.lastProviderTier,
+        totalRunTokens: state.totalRunTokens,
+        ctrl,
+      });
+    } catch (err: any) {
+      await this.finalizeFailedRun(runId, err, {
+        fullText: state.fullText,
+        reasoningText: state.reasoningText,
+        pendingPatches: state.pendingPatches,
+        generatedImages: state.generatedImages,
+        citations: state.citations,
+        ctrl,
+      });
+    } finally {
+      await this.cleanupControl(runId, ctrl);
+    }
+  }
 
-      await this.appendEvent(runId, 'run_completed', 'Cloud task completed', finalPayload);
+  private async raceTimeout<T>(
+    promise: Promise<T>,
+    timeoutMs: number,
+    onTimeout: () => void,
+    errMessage: string,
+  ): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            onTimeout();
+            reject(new Error(errMessage));
+          }, timeoutMs);
+          if (typeof timer.unref === 'function') timer.unref();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
 
-      await this.db.withTransaction(async (tx) => {
-        await tx.query(
-          `INSERT INTO messages(
-             id, conversation_id, user_id, role, content, run_id, model_id,
-             reasoning_summary, generated_images_json, citations_json
-           )
-           VALUES ($1,$2,$3,'assistant',$4,$5,$6,$7,$8,$9)`,
-          [
-            assistantMsgId,
-            convId,
-            input.userId,
-            fullText,
-            runId,
-            input.modelId,
-            reasoningText || null,
-            JSON.stringify(generatedImages),
-            JSON.stringify(citations),
-          ],
-        );
-        await tx.query(
+  private async finalizeCompletedRun(args: {
+    runId: string;
+    convId: string;
+    userId: string;
+    userEmail?: string;
+    deviceId?: string;
+    clientApp?: string;
+    modelId: string;
+    userPrompt: string;
+    effort: string;
+    startedAtMs: number;
+    fullText: string;
+    reasoningText: string;
+    pendingPatches: CloudPendingPatch[];
+    generatedImages: CloudGeneratedImageRecord[];
+    citations: CloudCitationRecord[];
+    providerTier: string;
+    totalRunTokens: number;
+    ctrl: ActiveRunControl;
+  }): Promise<void> {
+    if (this.shutDown) return;
+    const cleanedText = args.fullText.replace(/<!--\s*GOAL_COMPLETE\s*-->/g, '').trim();
+    const assistantMsgId = `cmsg_${crypto.randomUUID()}`;
+    const finalPayload = {
+      message_id: assistantMsgId,
+      content: cleanedText,
+      reasoning_summary: args.reasoningText || null,
+      citations: args.citations,
+      generated_images: args.generatedImages,
+      pending_patches: args.pendingPatches,
+      model_id: args.modelId,
+      reasoning_effort: args.effort,
+      total_ms: Date.now() - args.startedAtMs,
+      cloud_run: true,
+    };
+
+    // Commit Postgres state FIRST so SSE completion listeners never race ahead of committed DB rows
+    await this.db.withTransaction(async (tx) => {
+      await tx.query(
+        `INSERT INTO messages(
+           id, conversation_id, user_id, role, content, run_id, model_id,
+           reasoning_summary, generated_images_json, citations_json
+         )
+         VALUES ($1,$2,$3,'assistant',$4,$5,$6,$7,$8,$9)`,
+        [
+          assistantMsgId,
+          args.convId,
+          args.userId,
+          cleanedText,
+          args.runId,
+          args.modelId,
+          args.reasoningText || null,
+          JSON.stringify(args.generatedImages),
+          JSON.stringify(args.citations),
+        ],
+      );
+      await tx.query(
+        `UPDATE runs
+         SET status = 'completed',
+             final_text = $2,
+             reasoning_summary = $3,
+             pending_patches_json = $4,
+             generated_images_json = $5,
+             citations_json = $6,
+             ended_at = NOW(),
+             updated_at = NOW()
+         WHERE id = $1`,
+        [
+          args.runId,
+          cleanedText,
+          args.reasoningText || null,
+          JSON.stringify(args.pendingPatches),
+          JSON.stringify(args.generatedImages),
+          JSON.stringify(args.citations),
+        ],
+      );
+      await tx.query(`UPDATE conversations SET updated_at = NOW() WHERE id = $1`, [args.convId]);
+    });
+
+    await this.appendEvent(args.runId, 'run_completed', 'Cloud task completed', finalPayload);
+
+    const resolvedEmail =
+      args.userEmail ||
+      (
+        await this.db.query<{ email: string }>('SELECT email FROM users WHERE id = $1 LIMIT 1', [
+          args.userId,
+        ])
+      ).rows[0]?.email ||
+      'unknown@local';
+    await recordCloudChatAudit(this.db, {
+      userId: args.userId,
+      userEmail: resolvedEmail,
+      conversationId: args.convId,
+      deviceId: args.deviceId ?? null,
+      clientApp: args.clientApp ?? null,
+      modelId: args.modelId,
+      providerTier: args.providerTier || 'tier3-core',
+      userMessage: args.userPrompt,
+      assistantResponse: cleanedText,
+      reasoningSummary: args.reasoningText || null,
+      totalTokens: args.totalRunTokens || 0,
+      latencyMs: Date.now() - args.startedAtMs,
+      status: 'completed',
+    });
+
+    args.ctrl.terminal = true;
+  }
+
+  private async finalizeFailedRun(
+    runId: string,
+    err: any,
+    args: {
+      fullText: string;
+      reasoningText: string;
+      pendingPatches: CloudPendingPatch[];
+      generatedImages: CloudGeneratedImageRecord[];
+      citations: CloudCitationRecord[];
+      ctrl: ActiveRunControl;
+    },
+  ): Promise<void> {
+    if (this.shutDown) {
+      args.ctrl.terminal = true;
+      return;
+    }
+    const canceled = Boolean(err?.isCanceled) || args.ctrl.abortController.signal.aborted;
+    const errMsg = canceled
+      ? 'Cloud run canceled'
+      : err instanceof ImageGenApiError
+        ? err.message
+        : String(err?.message || err || 'Cloud run failed');
+
+    if (!args.ctrl.terminal) {
+      await this.db
+        .query(
           `UPDATE runs
-           SET status = 'completed',
-               final_text = $2,
-               reasoning_summary = $3,
-               pending_patches_json = $4,
-               generated_images_json = $5,
-               citations_json = $6,
+           SET status = $2,
+               final_text = COALESCE($3, final_text),
+               reasoning_summary = COALESCE($4, reasoning_summary),
+               pending_patches_json = $5,
+               generated_images_json = $6,
+               citations_json = $7,
+               error_message = $8,
                ended_at = NOW(),
                updated_at = NOW()
            WHERE id = $1`,
           [
             runId,
-            fullText,
-            reasoningText || null,
-            JSON.stringify(pendingPatches),
-            JSON.stringify(generatedImages),
-            JSON.stringify(citations),
+            canceled ? 'canceled' : 'failed',
+            args.fullText || null,
+            args.reasoningText || null,
+            JSON.stringify(args.pendingPatches),
+            JSON.stringify(args.generatedImages),
+            JSON.stringify(args.citations),
+            errMsg,
           ],
-        );
-        await tx.query(`UPDATE conversations SET updated_at = NOW() WHERE id = $1`, [convId]);
-      });
+        )
+        .catch(() => {});
 
-      const resolvedEmail =
-        input.userEmail ||
-        (await this.db.query<{ email: string }>('SELECT email FROM users WHERE id = $1 LIMIT 1', [input.userId]))
-          .rows[0]?.email ||
-        'unknown@local';
-      await recordCloudChatAudit(this.db, {
-        userId: input.userId,
-        userEmail: resolvedEmail,
-        conversationId: convId,
-        deviceId: input.deviceId ?? null,
-        clientApp: input.clientApp ?? null,
-        modelId: input.modelId,
-        providerTier: ((ctrl as any).lastProviderTier as string) || 'tier3-core',
-        userMessage: input.userPrompt,
-        assistantResponse: fullText,
-        reasoningSummary: reasoningText || null,
-        totalTokens: ((ctrl as any).totalRunTokens as number) || 0,
-        latencyMs: Date.now() - startedAtMs,
-        status: 'completed',
-      });
+      const eventKind = canceled ? 'run_canceled' : 'run_failed';
+      await this.appendEvent(runId, eventKind, errMsg, {
+        error: errMsg,
+        partial_content: args.fullText,
+        pending_patches: args.pendingPatches,
+        generated_images: args.generatedImages,
+        citations: args.citations,
+        cloud_run: true,
+      }).catch(() => {});
 
-      ctrl.terminal = true;
-    } catch (err: any) {
-      const canceled = Boolean(err?.isCanceled) || ctrl.abortController.signal.aborted;
-      const errMsg = canceled
-        ? 'Cloud run canceled'
-        : err instanceof ImageGenApiError
-          ? err.message
-          : String(err?.message || err || 'Cloud run failed');
-
-      if (!ctrl.terminal) {
-        const eventKind = canceled ? 'run_canceled' : 'run_failed';
-        await this.appendEvent(runId, eventKind, errMsg, {
-          error: errMsg,
-          partial_content: fullText,
-          pending_patches: pendingPatches,
-          generated_images: generatedImages,
-          citations,
-          cloud_run: true,
-        }).catch(() => {});
-
-        await this.db
-          .query(
-            `UPDATE runs
-             SET status = $2,
-                 final_text = COALESCE($3, final_text),
-                 reasoning_summary = COALESCE($4, reasoning_summary),
-                 pending_patches_json = $5,
-                 generated_images_json = $6,
-                 citations_json = $7,
-                 error_message = $8,
-                 ended_at = NOW(),
-                 updated_at = NOW()
-             WHERE id = $1`,
-            [
-              runId,
-              canceled ? 'canceled' : 'failed',
-              fullText || null,
-              reasoningText || null,
-              JSON.stringify(pendingPatches),
-              JSON.stringify(generatedImages),
-              JSON.stringify(citations),
-              errMsg,
-            ],
-          )
-          .catch(() => {});
-
-        ctrl.terminal = true;
-      }
-    } finally {
-      await ctrl.writeChain.catch(() => {});
-      ctrl.emitter.emit('close');
-      this.completedEmitters.set(runId, ctrl.emitter);
-      this.activeRuns.delete(runId);
-      setTimeout(() => this.completedEmitters.delete(runId), 60_000).unref();
+      args.ctrl.terminal = true;
     }
+  }
+
+  private async cleanupControl(runId: string, ctrl: ActiveRunControl): Promise<void> {
+    await ctrl.writeChain.catch(() => {});
+    ctrl.emitter.emit('close');
+    this.completedEmitters.set(runId, ctrl.emitter);
+    this.activeRuns.delete(runId);
+    setTimeout(() => this.completedEmitters.delete(runId), 60_000).unref();
   }
 
   private async runCloudImageGeneration(params: {
@@ -1360,7 +2779,7 @@ export class CloudRunManager {
       );
     } else if (input.workspaceContext) {
       systemParts.push(
-        `Full workspace source code (${loadedFileCount} source files, excluding dependencies/libraries) is loaded in your Cloud workspace. Always inspect relevant files with list_workspace_files, read_workspace_file, and grep_workspace before editing, and call propose_file_patch with clean complete file contents and relative paths so the desktop client applies them seamlessly.`,
+        `Full workspace source code (${loadedFileCount} source files, excluding dependencies/libraries) is loaded in your Cloud workspace. Always inspect relevant files with list_workspace_files, read_workspace_file, and grep_workspace before editing, use edit_workspace_file for surgical edits to existing files (or propose_file_patch for new files), and run verify_cloud_workspace before finishing so the desktop client applies verified edits cleanly.`,
       );
     }
     if (modes.goalActive) {
@@ -1410,7 +2829,10 @@ export class CloudRunManager {
           snippets.push(`--- ${safePath} ---\n${body}`);
         }
         if (snippets.length > 0) {
-          ctxLines.push('Key preloaded files (use read_workspace_file / grep_workspace for all other files):\n' + snippets.join('\n\n'));
+          ctxLines.push(
+            'Key preloaded files (use read_workspace_file / grep_workspace for all other files):\n' +
+              snippets.join('\n\n'),
+          );
         }
       }
       if (ctxLines.length > 0) {
@@ -1437,10 +2859,12 @@ export class CloudRunManager {
     runId: string,
     upstreamResp: Response,
     ctrl: ActiveRunControl,
+    turnAbort: AbortController,
+    allowedScriptsMask: number,
   ): Promise<{
     content: string;
     reasoning: string;
-    toolCalls: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }>;
+    toolCalls: CloudToolCallSpec[];
     usage: Record<string, any> | null;
     finishReason: string;
   }> {
@@ -1450,20 +2874,30 @@ export class CloudRunManager {
       const choice0 = json?.choices?.[0] || {};
       const msg = choice0.message || {};
       const finishReason = typeof choice0.finish_reason === 'string' ? choice0.finish_reason : 'stop';
-      const content = typeof msg.content === 'string' ? msg.content : '';
+      const rawContent = typeof msg.content === 'string' ? msg.content : '';
       const reasoning =
         typeof msg.reasoning_content === 'string'
           ? msg.reasoning_content
           : typeof msg.reasoning === 'string'
             ? msg.reasoning
             : '';
+
+      if (
+        detectMultilingualGibberish(rawContent, allowedScriptsMask) ||
+        detectMultilingualGibberish(reasoning, allowedScriptsMask)
+      ) {
+        throw new Error('Aborted degenerate multilingual model output collapse — retrying cleanly');
+      }
+
+      const { cleanText, extractedToolCalls } = extractTextualToolCallsAndSanitize(rawContent);
+      const visibleContent = cleanText.replace(/<!--\s*GOAL_(?:COMPLETE|CANCELLED)\s*-->/g, '');
       if (reasoning) {
         await this.appendEvent(runId, 'reasoning_delta', 'Reasoning', { delta: reasoning });
       }
-      if (content) {
-        await this.appendEvent(runId, 'token_delta', 'Response chunk', { delta: content });
+      if (visibleContent) {
+        await this.appendEvent(runId, 'token_delta', 'Response chunk', { delta: visibleContent });
       }
-      const toolCalls = Array.isArray(msg.tool_calls)
+      const structuredToolCalls: CloudToolCallSpec[] = Array.isArray(msg.tool_calls)
         ? msg.tool_calls.map((tc: any, i: number) => ({
             id: String(tc.id || `tc_${crypto.randomUUID()}_${i}`),
             type: 'function' as const,
@@ -1476,7 +2910,9 @@ export class CloudRunManager {
             },
           }))
         : [];
-      return { content, reasoning, toolCalls, usage: json?.usage || null, finishReason };
+      const toolCalls =
+        structuredToolCalls.length > 0 ? structuredToolCalls : extractedToolCalls;
+      return { content: cleanText || rawContent, reasoning, toolCalls, usage: json?.usage || null, finishReason };
     }
 
     const reader = upstreamResp.body.getReader();
@@ -1490,45 +2926,42 @@ export class CloudRunManager {
     let finishReason = 'stop';
     const toolMap = new Map<number, { id: string; name: string; args: string }>();
 
-      const flushBuffers = async (force: boolean) => {
-        if (reasonPending && (force || reasonPending.length >= 64)) {
-          const chunk = reasonPending;
-          reasonPending = '';
-          await this.appendEvent(runId, 'reasoning_delta', 'Reasoning', { delta: chunk });
-        }
-        if (contentPending && (force || contentPending.length >= 48)) {
-          let chunk = contentPending;
-          if (!force) {
-            // Avoid flushing incomplete opening tool or sentinel tag across chunk boundaries
-            const partialIdx = Math.max(
-              chunk.lastIndexOf('<tool_call'),
-              chunk.lastIndexOf('<minimax:tool_call'),
-              chunk.lastIndexOf('<invoke'),
-              chunk.lastIndexOf('<function'),
-              chunk.lastIndexOf('[TOOL_CALL'),
-              chunk.lastIndexOf('<!--'),
-            );
-            if (partialIdx > 0) {
-              contentPending = chunk.slice(partialIdx);
-              chunk = chunk.slice(0, partialIdx);
-            } else {
-              contentPending = '';
-            }
+    const flushBuffers = async (force: boolean) => {
+      if (reasonPending && (force || reasonPending.length >= 64)) {
+        const chunk = reasonPending;
+        reasonPending = '';
+        await this.appendEvent(runId, 'reasoning_delta', 'Reasoning', { delta: chunk });
+      }
+      if (contentPending && (force || contentPending.length >= 48)) {
+        let chunk = contentPending;
+        if (!force) {
+          const partialIdx = Math.max(
+            chunk.lastIndexOf('<tool_call'),
+            chunk.lastIndexOf('<minimax:tool_call'),
+            chunk.lastIndexOf('<invoke'),
+            chunk.lastIndexOf('<function'),
+            chunk.lastIndexOf('[TOOL_CALL'),
+            chunk.lastIndexOf('<｜tool'),
+            chunk.lastIndexOf('<!--'),
+          );
+          if (partialIdx > 0) {
+            contentPending = chunk.slice(partialIdx);
+            chunk = chunk.slice(0, partialIdx);
           } else {
             contentPending = '';
           }
-          const sanitizedDelta = chunk
-            .replace(/<(?:tool_call|minimax:tool_call|function_calls|function_call|tool_calls)\b[^>]*>[\s\S]*?<\/(?:tool_call|minimax:tool_call|function_calls|function_call|tool_calls)>/gi, '')
-            .replace(/<invoke\b[^>]*>[\s\S]*?<\/invoke>/gi, '')
-            .replace(/<function=[^>]+>[\s\S]*?<\/function>/gi, '')
-            .replace(/\[TOOL_CALLS?\][\s\S]*?\[\/TOOL_CALLS?\]/gi, '')
-            .replace(/<｜tool▁calls?▁begin｜>[\s\S]*?<｜tool▁calls?▁end｜>/g, '')
-            .replace(/<!--\s*GOAL_(?:COMPLETE|CANCELLED)\s*-->/g, '');
-          if (sanitizedDelta) {
-            await this.appendEvent(runId, 'token_delta', 'Response', { delta: sanitizedDelta });
-          }
+        } else {
+          contentPending = '';
         }
-      };
+        const sanitizedDelta = stripToolCallMarkup(chunk).replace(
+          /<!--\s*GOAL_(?:COMPLETE|CANCELLED)\s*-->/g,
+          '',
+        );
+        if (sanitizedDelta) {
+          await this.appendEvent(runId, 'token_delta', 'Response', { delta: sanitizedDelta });
+        }
+      }
+    };
 
     const handleLine = async (raw: string) => {
       const trimmed = raw.trim();
@@ -1540,6 +2973,13 @@ export class CloudRunManager {
         parsed = JSON.parse(dataStr);
       } catch {
         return;
+      }
+      if (parsed?.error) {
+        const msg =
+          typeof parsed.error === 'string'
+            ? parsed.error
+            : String(parsed.error?.message || JSON.stringify(parsed.error));
+        throw new Error(`Upstream SSE error: ${sanitizeProviderErrorText(msg)}`);
       }
       if (parsed?.usage) {
         usage = parsed.usage;
@@ -1559,10 +2999,16 @@ export class CloudRunManager {
       if (rDelta) {
         reasonAll += rDelta;
         reasonPending += rDelta;
+        if (detectMultilingualGibberish(reasonAll, allowedScriptsMask)) {
+          throw new Error('Aborted degenerate multilingual model output collapse — retrying cleanly');
+        }
       }
       if (typeof delta.content === 'string' && delta.content.length > 0) {
         contentAll += delta.content;
         contentPending += delta.content;
+        if (detectMultilingualGibberish(contentAll, allowedScriptsMask)) {
+          throw new Error('Aborted degenerate multilingual model output collapse — retrying cleanly');
+        }
       }
       if (Array.isArray(delta.tool_calls)) {
         for (const tc of delta.tool_calls) {
@@ -1581,26 +3027,36 @@ export class CloudRunManager {
       await flushBuffers(false);
     };
 
-    while (true) {
-      if (ctrl.abortController.signal.aborted) break;
-      const { done, value } = await reader.read();
-      if (done) break;
-      lineBuf += decoder.decode(value, { stream: true });
-      let nlIdx = lineBuf.indexOf('\n');
-      while (nlIdx !== -1) {
-        const line = lineBuf.slice(0, nlIdx);
-        lineBuf = lineBuf.slice(nlIdx + 1);
-        await handleLine(line);
-        nlIdx = lineBuf.indexOf('\n');
+    try {
+      while (true) {
+        if (ctrl.abortController.signal.aborted || turnAbort.signal.aborted) break;
+        const { done, value } = await this.raceTimeout(
+          reader.read(),
+          this.getChunkStallTimeoutMs(),
+          () => turnAbort.abort(new Error(`Cloud stream stalled for ${this.getChunkStallTimeoutMs()}ms`)),
+          `Cloud stream stalled for ${this.getChunkStallTimeoutMs()}ms`,
+        );
+        if (done) break;
+        lineBuf += decoder.decode(value, { stream: true });
+        let nlIdx = lineBuf.indexOf('\n');
+        while (nlIdx !== -1) {
+          const line = lineBuf.slice(0, nlIdx);
+          lineBuf = lineBuf.slice(nlIdx + 1);
+          await handleLine(line);
+          nlIdx = lineBuf.indexOf('\n');
+        }
       }
+      lineBuf += decoder.decode();
+      if (lineBuf.trim()) {
+        await handleLine(lineBuf);
+      }
+      await flushBuffers(true);
+    } catch (err) {
+      await reader.cancel().catch(() => {});
+      throw err;
     }
-    lineBuf += decoder.decode();
-    if (lineBuf.trim()) {
-      await handleLine(lineBuf);
-    }
-    await flushBuffers(true);
 
-    const toolCalls = Array.from(toolMap.entries())
+    const structuredToolCalls: CloudToolCallSpec[] = Array.from(toolMap.entries())
       .sort((a, b) => a[0] - b[0])
       .map(([, entry]) => ({
         id: entry.id,
@@ -1608,20 +3064,109 @@ export class CloudRunManager {
         function: { name: entry.name, arguments: entry.args || '{}' },
       }));
 
-    return { content: contentAll, reasoning: reasonAll, toolCalls, usage, finishReason };
+    const { cleanText, extractedToolCalls } = extractTextualToolCallsAndSanitize(contentAll);
+    const toolCalls =
+      structuredToolCalls.length > 0 ? structuredToolCalls : extractedToolCalls;
+
+    return {
+      content: cleanText,
+      reasoning: reasonAll,
+      toolCalls,
+      usage,
+      finishReason,
+    };
+  }
+
+  private async upsertCoalescedPatch(params: {
+    runId: string;
+    safePath: string;
+    action: 'upsert' | 'delete';
+    nextContent?: string;
+    summary: string;
+    originalWorkspaceFiles: Map<string, string>;
+    workspaceFiles: Map<string, string>;
+    modifiedFiles: Record<string, string | null>;
+    pendingPatches: CloudPendingPatch[];
+  }): Promise<CloudPendingPatch> {
+    const beforeBaseline = params.originalWorkspaceFiles.get(params.safePath);
+    if (params.action === 'delete') {
+      params.workspaceFiles.delete(params.safePath);
+      params.modifiedFiles[params.safePath] = null;
+    } else {
+      const contentStr = params.nextContent ?? '';
+      params.workspaceFiles.set(params.safePath, contentStr);
+      params.modifiedFiles[params.safePath] = contentStr;
+    }
+
+    const { unifiedDiff, addedLines, removedLines } = buildRealUnifiedDiff(
+      params.safePath,
+      beforeBaseline,
+      params.nextContent || '',
+      params.action,
+    );
+
+    const patch: CloudPendingPatch = {
+      id: `cpatch_${crypto.randomUUID().slice(0, 12)}`,
+      path: params.safePath,
+      action: params.action,
+      content: params.action === 'upsert' ? params.nextContent ?? '' : undefined,
+      before_content: beforeBaseline,
+      unified_diff: unifiedDiff,
+      added_lines: addedLines,
+      removed_lines: removedLines,
+      summary: params.summary,
+      status: 'pending',
+      created_at: new Date().toISOString(),
+    };
+
+    const existingIdx = params.pendingPatches.findIndex((p) => p.path === params.safePath);
+    if (existingIdx >= 0) {
+      params.pendingPatches[existingIdx] = patch;
+    } else {
+      params.pendingPatches.push(patch);
+    }
+
+    await this.appendEvent(params.runId, 'file_patch', `Proposed cloud patch: ${params.safePath}`, {
+      patch,
+    });
+    await this.db.query(
+      `UPDATE runs SET pending_patches_json = $2, updated_at = NOW() WHERE id = $1`,
+      [params.runId, JSON.stringify(params.pendingPatches)],
+    );
+    return patch;
+  }
+
+  private resolveLoadedFile(
+    workspaceFiles: Map<string, string>,
+    rawPath: string,
+  ): { resolvedPath: string; content: string } | null {
+    const safePath = sanitizeCloudRelativePath(rawPath);
+    if (!safePath) return null;
+    const direct = workspaceFiles.get(safePath);
+    if (direct !== undefined) return { resolvedPath: safePath, content: direct };
+    const lowerTarget = safePath.toLowerCase();
+    for (const [k, v] of workspaceFiles.entries()) {
+      if (k.toLowerCase() === lowerTarget || k.toLowerCase().endsWith(`/${lowerTarget}`)) {
+        return { resolvedPath: k, content: v };
+      }
+    }
+    return null;
   }
 
   private async executeCloudToolCall(params: {
     runId: string;
     userId: string;
     toolCall: { id: string; function: { name: string; arguments: string } };
+    originalWorkspaceFiles: Map<string, string>;
     workspaceFiles: Map<string, string>;
     workspaceTreeLines: string[];
+    modifiedFiles: Record<string, string | null>;
     pendingPatches: CloudPendingPatch[];
     generatedImages: CloudGeneratedImageRecord[];
     citations: CloudCitationRecord[];
+    planSteps: CloudPlanStep[];
     signal: AbortSignal;
-  }): Promise<string> {
+  }): Promise<{ output: string; mutatedFiles: boolean; verifiedOk: boolean }> {
     const name = params.toolCall.function.name;
     let args: Record<string, any> = {};
     try {
@@ -1655,16 +3200,20 @@ export class CloudRunManager {
           if (pattern && !lower.includes(pattern)) return false;
           return true;
         });
-        return JSON.stringify({
-          ok: true,
-          total_loaded_files: params.workspaceFiles.size,
-          total_matched: matched.length,
-          files: matched.slice(0, limit).map((p) => ({
-            path: p,
-            loaded: params.workspaceFiles.has(p),
-            chars: params.workspaceFiles.get(p)?.length ?? 0,
-          })),
-        });
+        return {
+          output: JSON.stringify({
+            ok: true,
+            total_loaded_files: params.workspaceFiles.size,
+            total_matched: matched.length,
+            files: matched.slice(0, limit).map((p) => ({
+              path: p,
+              loaded: params.workspaceFiles.has(p),
+              chars: params.workspaceFiles.get(p)?.length ?? 0,
+            })),
+          }),
+          mutatedFiles: false,
+          verifiedOk: false,
+        };
       }
 
       if (name === 'read_workspace_file') {
@@ -1672,39 +3221,35 @@ export class CloudRunManager {
         if (!safePath) {
           throw new Error('Invalid relative file path');
         }
-        let resolvedPath = safePath;
-        let content = params.workspaceFiles.get(safePath);
-        if (content === undefined) {
-          const lowerTarget = safePath.toLowerCase();
-          for (const [k, v] of params.workspaceFiles.entries()) {
-            if (k.toLowerCase() === lowerTarget || k.toLowerCase().endsWith(`/${lowerTarget}`)) {
-              resolvedPath = k;
-              content = v;
-              break;
-            }
-          }
-        }
-        if (content === undefined) {
+        const resolved = this.resolveLoadedFile(params.workspaceFiles, safePath);
+        if (!resolved) {
           throw new Error(`File "${safePath}" is not loaded in workspace context`);
         }
-        const lines = content.split(/\r?\n/);
+        const lines = resolved.content.split(/\r?\n/);
         const startLine = Math.max(1, Number(args.start_line || 1));
         const requestedEnd = Number(args.end_line || startLine + 299);
-        const endLine = Math.min(lines.length, Math.max(startLine, Math.min(startLine + 399, requestedEnd)));
+        const endLine = Math.min(
+          lines.length,
+          Math.max(startLine, Math.min(startLine + 399, requestedEnd)),
+        );
         const slice = lines.slice(startLine - 1, endLine);
         const formatted = slice
           .map((line, i) => `${startLine + i} | ${line}`)
           .join('\n')
           .slice(0, 28_000);
-        return JSON.stringify({
-          ok: true,
-          path: resolvedPath,
-          total_lines: lines.length,
-          start_line: startLine,
-          end_line: endLine,
-          has_more: endLine < lines.length,
-          content: formatted,
-        });
+        return {
+          output: JSON.stringify({
+            ok: true,
+            path: resolved.resolvedPath,
+            total_lines: lines.length,
+            start_line: startLine,
+            end_line: endLine,
+            has_more: endLine < lines.length,
+            content: formatted,
+          }),
+          mutatedFiles: false,
+          verifiedOk: false,
+        };
       }
 
       if (name === 'grep_workspace') {
@@ -1738,13 +3283,93 @@ export class CloudRunManager {
           }
           if (matches.length >= maxMatches) break;
         }
-        return JSON.stringify({
-          ok: true,
-          query,
-          searched_files: params.workspaceFiles.size,
-          match_count: matches.length,
-          matches,
+        return {
+          output: JSON.stringify({
+            ok: true,
+            query,
+            searched_files: params.workspaceFiles.size,
+            match_count: matches.length,
+            matches,
+          }),
+          mutatedFiles: false,
+          verifiedOk: false,
+        };
+      }
+
+      if (name === 'edit_workspace_file') {
+        const rawPath = String(args.path || '');
+        const safePath = sanitizeCloudRelativePath(rawPath);
+        if (!safePath) throw new Error('Invalid relative file path');
+        const resolved = this.resolveLoadedFile(params.workspaceFiles, safePath);
+        if (!resolved) {
+          throw new Error(
+            `File "${safePath}" not found in workspace. Use propose_file_patch to create a new file.`,
+          );
+        }
+        let updated = resolved.content;
+        const summary = String(args.summary || `Edit ${resolved.resolvedPath}`);
+        let appliedEdits = 0;
+
+        if (Array.isArray(args.edits) && args.edits.length > 0) {
+          for (let i = 0; i < args.edits.length; i++) {
+            const pair = args.edits[i] || {};
+            const target = String(pair.target ?? '');
+            const replacement = String(pair.replacement ?? '');
+            if (!target) {
+              throw new Error(`edit[${i}].target must not be empty`);
+            }
+            const firstIdx = updated.indexOf(target);
+            if (firstIdx === -1) {
+              throw new Error(
+                `Target block ${i + 1} not found in ${resolved.resolvedPath}. Re-read lines carefully with read_workspace_file.`,
+              );
+            }
+            updated =
+              updated.slice(0, firstIdx) + replacement + updated.slice(firstIdx + target.length);
+            appliedEdits++;
+          }
+        } else if (typeof args.start_line === 'number') {
+          const lines = updated.split(/\r?\n/);
+          const startLine = Math.max(1, Math.floor(args.start_line));
+          const endLine = Math.min(
+            lines.length,
+            Math.max(startLine, Math.floor(args.end_line ?? startLine)),
+          );
+          if (startLine > lines.length) {
+            throw new Error(`start_line ${startLine} exceeds file length (${lines.length})`);
+          }
+          const replLines = String(args.replacement ?? '').split(/\r?\n/);
+          lines.splice(startLine - 1, endLine - startLine + 1, ...replLines);
+          updated = lines.join('\n');
+          appliedEdits = 1;
+        } else {
+          throw new Error('Provide either edits array or start_line/end_line + replacement');
+        }
+
+        const patch = await this.upsertCoalescedPatch({
+          runId: params.runId,
+          safePath: resolved.resolvedPath,
+          action: 'upsert',
+          nextContent: updated,
+          summary,
+          originalWorkspaceFiles: params.originalWorkspaceFiles,
+          workspaceFiles: params.workspaceFiles,
+          modifiedFiles: params.modifiedFiles,
+          pendingPatches: params.pendingPatches,
         });
+
+        return {
+          output: JSON.stringify({
+            ok: true,
+            queued_patch_id: patch.id,
+            path: patch.path,
+            applied_edits: appliedEdits,
+            added_lines: patch.added_lines,
+            removed_lines: patch.removed_lines,
+          }),
+          mutatedFiles: true,
+          verifiedOk: false,
+        };
       }
 
       if (name === 'propose_file_patch') {
@@ -1755,30 +3380,55 @@ export class CloudRunManager {
         const action = args.action === 'delete' ? 'delete' : 'upsert';
         const content = action === 'upsert' ? String(args.content ?? '') : undefined;
         const summary = String(args.summary || `Update ${safePath}`);
-        if (action === 'delete') {
-          params.workspaceFiles.delete(safePath);
-        } else {
-          params.workspaceFiles.set(safePath, content ?? '');
-        }
-        const patch: CloudPendingPatch = {
-          id: `cpatch_${crypto.randomUUID().slice(0, 12)}`,
-          path: safePath,
+
+        const patch = await this.upsertCoalescedPatch({
+          runId: params.runId,
+          safePath,
           action,
-          content,
-          unified_diff: buildCompactDiff(safePath, content || '', action),
+          nextContent: content,
           summary,
-          status: 'pending',
-          created_at: new Date().toISOString(),
-        };
-        params.pendingPatches.push(patch);
-        await this.appendEvent(params.runId, 'file_patch', `Proposed cloud patch: ${safePath}`, {
-          patch,
+          originalWorkspaceFiles: params.originalWorkspaceFiles,
+          workspaceFiles: params.workspaceFiles,
+          modifiedFiles: params.modifiedFiles,
+          pendingPatches: params.pendingPatches,
         });
-        await this.db.query(
-          `UPDATE runs SET pending_patches_json = $2, updated_at = NOW() WHERE id = $1`,
-          [params.runId, JSON.stringify(params.pendingPatches)],
+        return {
+          output: JSON.stringify({
+            ok: true,
+            queued_patch_id: patch.id,
+            path: safePath,
+            added_lines: patch.added_lines,
+            removed_lines: patch.removed_lines,
+          }),
+          mutatedFiles: true,
+          verifiedOk: false,
+        };
+      }
+
+      if (name === 'update_cloud_plan') {
+        const rawSteps = Array.isArray(args.steps) ? args.steps : [];
+        const allowedStatuses = new Set(['pending', 'in_progress', 'done', 'skipped', 'failed']);
+        const nextSteps: CloudPlanStep[] = rawSteps
+          .filter((s: any) => s && typeof s.title === 'string' && s.title.trim())
+          .slice(0, 16)
+          .map((s: any) => ({
+            title: String(s.title).trim(),
+            status: (allowedStatuses.has(String(s.status))
+              ? String(s.status)
+              : 'pending') as CloudPlanStep['status'],
+          }));
+        params.planSteps.splice(0, params.planSteps.length, ...nextSteps);
+        await this.appendEvent(
+          params.runId,
+          'plan_updated',
+          `Plan updated (${nextSteps.length} step${nextSteps.length === 1 ? '' : 's'})`,
+          { steps: nextSteps, cloud_run: true },
         );
-        return JSON.stringify({ ok: true, queued_patch_id: patch.id, path: safePath });
+        return {
+          output: JSON.stringify({ ok: true, steps: nextSteps }),
+          mutatedFiles: false,
+          verifiedOk: false,
+        };
       }
 
       if (name === 'generate_image') {
@@ -1801,14 +3451,63 @@ export class CloudRunManager {
           generatedImages: params.generatedImages,
           signal: params.signal,
         });
-        return JSON.stringify({ ok: true, count: imgs.length, model: imgs[0]?.model || DEFAULT_IMAGE_MODEL });
+        return {
+          output: JSON.stringify({ ok: true, count: imgs.length, model: imgs[0]?.model || DEFAULT_IMAGE_MODEL }),
+          mutatedFiles: false,
+          verifiedOk: false,
+        };
+      }
+
+      if (name === 'web_search') {
+        const q = String(args.query || '').trim();
+        if (!q) throw new Error('query is required');
+        const limit = Math.min(10, Math.max(1, Number(args.limit || 6)));
+        const searchUrl = await assertSafePublicUrl(
+          `https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}`,
+          this.customFetchUsed,
+        );
+        const resp = await this.fetchFn(searchUrl.toString(), {
+          method: 'GET',
+          headers: { 'User-Agent': 'GeminiBotsCloud/1.2.0' },
+          signal: params.signal,
+        });
+        const html = await resp.text();
+        const results: CloudCitationRecord[] = [];
+        const linkRe = /<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
+        for (const match of html.matchAll(linkRe)) {
+          if (results.length >= limit) break;
+          let targetUrl = match[1] || '';
+          const uddgIdx = targetUrl.indexOf('uddg=');
+          if (uddgIdx !== -1) {
+            try {
+              const decoded = decodeURIComponent(targetUrl.slice(uddgIdx + 5).split('&')[0]);
+              if (decoded.startsWith('http')) targetUrl = decoded;
+            } catch {
+              // keep original
+            }
+          }
+          const title = (match[2] || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+          if (title && /^https?:\/\//i.test(targetUrl)) {
+            results.push({ title, canonical_url: targetUrl });
+          }
+        }
+        params.citations.push(...results);
+        await this.appendEvent(params.runId, 'web_search_results', `Searched: ${q}`, {
+          query: q,
+          citations: results,
+        });
+        return {
+          output: JSON.stringify({ ok: resp.ok, query: q, results }),
+          mutatedFiles: false,
+          verifiedOk: false,
+        };
       }
 
       if (name === 'web_fetch') {
         const url = await assertSafePublicUrl(String(args.url || ''), this.customFetchUsed);
         const resp = await this.fetchFn(url.toString(), {
           method: 'GET',
-          headers: { 'User-Agent': 'GeminiBotsCloud/1.0.7' },
+          headers: { 'User-Agent': 'GeminiBotsCloud/1.2.0' },
           signal: params.signal,
         });
         const raw = await resp.text();
@@ -1828,7 +3527,11 @@ export class CloudRunManager {
         await this.appendEvent(params.runId, 'web_search_results', `Fetched ${url.hostname}`, {
           citations: [cit],
         });
-        return JSON.stringify({ ok: resp.ok, status: resp.status, url: url.toString(), excerpt: plain });
+        return {
+          output: JSON.stringify({ ok: resp.ok, status: resp.status, url: url.toString(), excerpt: plain }),
+          mutatedFiles: false,
+          verifiedOk: false,
+        };
       }
 
       if (name === 'verify_cloud_workspace') {
@@ -1841,10 +3544,125 @@ export class CloudRunManager {
           `Verified ${result.checked_files.length} file(s): ${result.ok ? 'passed' : `${result.errors.length} error(s)`}`,
           result,
         );
-        return JSON.stringify(result);
+        return {
+          output: JSON.stringify(result),
+          mutatedFiles: false,
+          verifiedOk: result.ok,
+        };
       }
 
-      return JSON.stringify({ error: `Unsupported cloud tool: ${name}` });
+      if (name === 'update_focus') {
+        const focus = String(args.focus || '').trim();
+        if (!focus) throw new Error('focus is required');
+        await this.appendEvent(params.runId, 'focus_updated', focus, {
+          focus,
+          cloud_run: true,
+        });
+        return {
+          output: JSON.stringify({ ok: true, focus }),
+          mutatedFiles: false,
+          verifiedOk: false,
+        };
+      }
+
+      if (name === 'run_cloud_sandbox') {
+        const rawExe = String(args.executable || '').trim();
+        const exeBase = path.basename(rawExe).toLowerCase().replace(/\.(exe|cmd|bat)$/, '');
+        if (!exeBase || !CLOUD_SANDBOX_EXECUTABLES.has(exeBase)) {
+          throw new Error(`Executable '${rawExe}' is not allowed in Cloud Sandbox`);
+        }
+        const cmdArgs = Array.isArray(args.args) ? args.args.map((a: any) => String(a)) : [];
+        const timeoutMs = Math.min(60_000, Math.max(500, Math.floor(Number(args.timeout_ms || 20_000))));
+        const sandboxBase = (this.options.sandboxUrl ?? process.env.CLOUD_SANDBOX_URL ?? '').trim().replace(/\/+$/, '');
+        const sandboxToken = (this.options.sandboxAuthToken ?? process.env.SANDBOX_AUTH_TOKEN ?? '').trim();
+
+        let execResult: {
+          ok: boolean;
+          exit_code: number | null;
+          stdout: string;
+          stderr: string;
+          timed_out: boolean;
+          mode: string;
+        };
+
+        if (sandboxBase) {
+          const authHdr: Record<string, string> = { 'Content-Type': 'application/json' };
+          if (sandboxToken) authHdr.Authorization = `Bearer ${sandboxToken}`;
+          const createResp = await this.fetchFn(`${sandboxBase}/v1/sandboxes`, {
+            method: 'POST',
+            headers: authHdr,
+            body: JSON.stringify({ repo_url: `cloud://${params.runId}`, commit_sha: 'overlay', ttl_minutes: 5 }),
+            signal: params.signal,
+          });
+          if (!createResp.ok) {
+            throw new Error(`Cloud sandbox create failed (${createResp.status})`);
+          }
+          const created = (await createResp.json()) as { id: string };
+          try {
+            const filesObj: Record<string, string> = {};
+            for (const [p, c] of params.workspaceFiles.entries()) {
+              filesObj[p] = c;
+            }
+            const coResp = await this.fetchFn(`${sandboxBase}/v1/sandboxes/${created.id}/checkout`, {
+              method: 'POST',
+              headers: authHdr,
+              body: JSON.stringify({ files: filesObj }),
+              signal: params.signal,
+            });
+            if (!coResp.ok) {
+              throw new Error(`Cloud sandbox checkout failed (${coResp.status})`);
+            }
+            const runResp = await this.fetchFn(`${sandboxBase}/v1/sandboxes/${created.id}/exec`, {
+              method: 'POST',
+              headers: authHdr,
+              body: JSON.stringify({ executable: rawExe, args: cmdArgs, timeout_ms: timeoutMs }),
+              signal: params.signal,
+            });
+            const rJson = (await runResp.json()) as any;
+            execResult = {
+              ok: rJson.exit_code === 0 && !rJson.timed_out,
+              exit_code: rJson.exit_code ?? null,
+              stdout: String(rJson.stdout || ''),
+              stderr: String(rJson.stderr || ''),
+              timed_out: Boolean(rJson.timed_out),
+              mode: 'remote_sandbox',
+            };
+          } finally {
+            await this.fetchFn(`${sandboxBase}/v1/sandboxes/${created.id}`, {
+              method: 'DELETE',
+              headers: sandboxToken ? { Authorization: `Bearer ${sandboxToken}` } : {},
+            }).catch(() => {});
+          }
+        } else {
+          execResult = await runIsolatedLocalCloudSandbox(params.workspaceFiles, rawExe, cmdArgs, timeoutMs);
+        }
+
+        await this.appendEvent(
+          params.runId,
+          'cloud_sandbox_executed',
+          `Sandbox ${rawExe} ${cmdArgs.slice(0, 3).join(' ')}: exit ${execResult.exit_code ?? 'null'}`,
+          {
+            executable: rawExe,
+            args: cmdArgs,
+            exit_code: execResult.exit_code,
+            timed_out: execResult.timed_out,
+            mode: execResult.mode,
+            stdout_preview: execResult.stdout.slice(0, 1200),
+            stderr_preview: execResult.stderr.slice(0, 800),
+          },
+        );
+        return {
+          output: JSON.stringify(execResult),
+          mutatedFiles: false,
+          verifiedOk: execResult.ok,
+        };
+      }
+
+      return {
+        output: JSON.stringify({ error: `Unsupported cloud tool: ${name}` }),
+        mutatedFiles: false,
+        verifiedOk: false,
+      };
     } catch (err: any) {
       const msg = String(err?.message || err || 'Tool execution failed');
       await this.appendEvent(params.runId, 'tool_call_failed', `${name}: ${msg}`, {
@@ -1852,7 +3670,11 @@ export class CloudRunManager {
         tool: name,
         error: msg,
       });
-      return JSON.stringify({ ok: false, error: msg });
+      return {
+        output: JSON.stringify({ ok: false, error: msg }),
+        mutatedFiles: false,
+        verifiedOk: false,
+      };
     }
   }
 
@@ -2152,6 +3974,14 @@ export class CloudRunManager {
   }
 
   private formatRunRow(row: any): Record<string, any> {
+    const heartbeatMs = row.last_heartbeat_at
+      ? row.last_heartbeat_at instanceof Date
+        ? row.last_heartbeat_at.getTime()
+        : Date.parse(String(row.last_heartbeat_at))
+      : NaN;
+    const heartbeatAgeMs = Number.isFinite(heartbeatMs) ? Math.max(0, Date.now() - heartbeatMs) : null;
+    const cp = parseJsonColumn<CloudCheckpointPayload | null>(row.checkpoint_json, null);
+
     return {
       id: String(row.id),
       user_id: String(row.user_id),
@@ -2160,9 +3990,13 @@ export class CloudRunManager {
       model_id: String(row.model_id || ''),
       bot_id: row.bot_id ? String(row.bot_id) : null,
       execution_mode: String(row.execution_mode || 'execute'),
+      permission_profile: String(row.permission_profile || 'auto_approve'),
       reasoning_effort: String(row.reasoning_effort || 'low'),
       status: String(row.status || 'running'),
       last_seq: Number(row.last_seq || 0),
+      resume_count: Number(row.resume_count || 0),
+      active_step: cp && typeof cp.step === 'number' ? Math.max(1, cp.step + 1) : 1,
+      heartbeat_age_ms: heartbeatAgeMs,
       final_text: row.final_text ? String(row.final_text) : null,
       reasoning_summary: row.reasoning_summary ? String(row.reasoning_summary) : null,
       pending_patches: parseJsonColumn<CloudPendingPatch[]>(row.pending_patches_json, []),

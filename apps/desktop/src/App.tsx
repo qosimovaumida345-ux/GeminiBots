@@ -41,6 +41,7 @@ import {
   PenTool,
   Plus,
   Puzzle,
+  Radar,
   RefreshCw,
   RotateCw,
   Scale,
@@ -109,6 +110,7 @@ import {
   type UpdateCheckInfo,
   type UserChoiceRequestPayload,
   type WorkerReportItem,
+  type WorkspaceArtifactRecord,
   type WorkspacePromptCommand,
   type WorktreeInfo,
 } from './lib/runtime';
@@ -159,6 +161,10 @@ import { SettingsView } from './components/SettingsView';
 import { StudioSelect } from './components/StudioSelect';
 import { ProjectFolderModal } from './components/ProjectFolderModal';
 import { WindowTitleBar } from './components/WindowTitleBar';
+import { ArtifactReviewPanel } from './components/ArtifactReviewPanel';
+import { MissionControlView } from './components/MissionControlView';
+
+const EMPTY_WS_ARTIFACTS: WorkspaceArtifactRecord[] = [];
 
 type ActiveView =
   | 'chat'
@@ -167,6 +173,7 @@ type ActiveView =
   | 'extensions'
   | 'schedules'
   | 'analytics'
+  | 'mission'
   | 'compare'
   | 'settings';
 
@@ -715,6 +722,11 @@ export function App() {
   const [runStatusByConv, setRunStatusByConv] = useState<Record<string, ConvRunStatusEntry>>({});
   const [eventsByConv, setEventsByConv] = useState<Record<string, RunEvent[]>>({});
   const [plansByConv, setPlansByConv] = useState<Record<string, PlanStepItem[]>>({});
+  const [liveFocusByConv, setLiveFocusByConv] = useState<Record<string, string | null>>({});
+  const [workspaceArtifactsByConv, setWorkspaceArtifactsByConv] = useState<
+    Record<string, WorkspaceArtifactRecord[]>
+  >({});
+  const [artifactBusy, setArtifactBusy] = useState(false);
   const [subagentsByConv, setSubagentsByConv] = useState<Record<string, SubagentLaneItem[]>>({});
   const [teamMailboxByConv, setTeamMailboxByConv] = useState<Record<string, TeamMailboxFeedItem[]>>({});
   const [pendingApprovalByConv, setPendingApprovalByConv] = useState<
@@ -763,6 +775,19 @@ export function App() {
   const [browserOffline, setBrowserOffline] = useState<boolean>(
     () => typeof navigator !== 'undefined' && navigator.onLine === false,
   );
+  const [festiveHatEnabled, setFestiveHatEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('gemini_bots_festive_hat') !== 'false';
+    } catch {
+      return true;
+    }
+  });
+  useEffect(() => {
+    document.documentElement.setAttribute('data-festive-hat', festiveHatEnabled ? 'true' : 'false');
+    try {
+      localStorage.setItem('gemini_bots_festive_hat', festiveHatEnabled ? 'true' : 'false');
+    } catch {}
+  }, [festiveHatEnabled]);
   const [activeImageGenByConv, setActiveImageGenByConv] = useState<
     Record<string, Record<string, ActiveImageGenerationJob>>
   >({});
@@ -963,6 +988,11 @@ export function App() {
   const livePlanSteps = useMemo(
     () => plansByConv[activeConvId] ?? EMPTY_PLANS,
     [plansByConv, activeConvId],
+  );
+  const liveFocus = liveFocusByConv[activeConvId] ?? null;
+  const activeWorkspaceArtifacts = useMemo(
+    () => workspaceArtifactsByConv[activeConvId] ?? EMPTY_WS_ARTIFACTS,
+    [workspaceArtifactsByConv, activeConvId],
   );
   const liveSubagents = useMemo(
     () => subagentsByConv[activeConvId] ?? EMPTY_SUBAGENTS,
@@ -1649,6 +1679,40 @@ export function App() {
     }, 9000);
     return () => window.clearInterval(timer);
   }, [client, cloudRunsList]);
+
+  useEffect(() => {
+    if (!client || !activeConvId) return;
+    const activeCloudLink = cloudRunsList.find(
+      (r) =>
+        r.conversation_id === activeConvId &&
+        (r.status === 'running' || r.status === 'reconnecting'),
+    );
+    if (!activeCloudLink) return;
+    if (!activeRunIdByConvRef.current[activeConvId]) {
+      setActiveRunIdForConv(activeConvId, activeCloudLink.local_run_id);
+      setRunStatusForConv(activeConvId, {
+        state: 'running',
+        text:
+          activeCloudLink.status === 'reconnecting'
+            ? 'Reconnecting to Cloud task — auto-syncing...'
+            : 'Running persistently in Cloud — safe to disconnect',
+      });
+    }
+    if (sseRunIdByConvRef.current.get(activeConvId) !== activeCloudLink.local_run_id) {
+      const streamMsgId =
+        streamMsgIdByRunRef.current.get(activeCloudLink.local_run_id) ||
+        `stream_${activeCloudLink.local_run_id}`;
+      attachRunStream(
+        client,
+        activeCloudLink.local_run_id,
+        activeConvId,
+        streamMsgId,
+        Math.max(0, Number(activeCloudLink.last_synced_seq || 0)),
+        workspaceRootRef.current,
+        0,
+      );
+    }
+  }, [client, activeConvId, cloudRunsList]);
 
   useEffect(() => {
     setSidebarAvatarFailed(false);
@@ -2812,6 +2876,24 @@ export function App() {
           text: String(ev.summary || 'Running persistently in Cloud — safe to disconnect'),
         }));
         void refreshCloudRuns(apiClient);
+      } else if (ev.kind === 'step_heartbeat') {
+        setRunStatusForConv(targetConvId, (cur) => ({
+          ...cur,
+          state: 'running',
+          text: String(ev.summary || cur.text || 'Working in Cloud...'),
+        }));
+      } else if (ev.kind === 'run_resumed') {
+        setRunStatusForConv(targetConvId, (cur) => ({
+          ...cur,
+          state: 'running',
+          text: String(ev.summary || 'Auto-resumed Cloud Run from durable checkpoint'),
+        }));
+        void refreshCloudRuns(apiClient);
+      } else if (ev.kind === 'cloud_workspace_verified') {
+        setRunStatusForConv(targetConvId, (cur) => ({
+          ...cur,
+          text: String(ev.summary || cur.text),
+        }));
       } else if (ev.kind === 'cloud_reconnecting') {
         setRunStatusForConv(targetConvId, (cur) => ({
           ...cur,
@@ -2856,6 +2938,20 @@ export function App() {
         }
       } else if (ev.kind === 'plan_updated' && Array.isArray(ev.payload?.steps)) {
         setPlansForConv(targetConvId, ev.payload.steps as PlanStepItem[]);
+      } else if (ev.kind === 'focus_updated') {
+        const nextFocus = String(ev.payload?.focus || ev.summary || '').trim();
+        if (nextFocus) {
+          setLiveFocusByConv((prev) => ({ ...prev, [targetConvId]: nextFocus }));
+        }
+      } else if (ev.kind === 'artifact_updated' || ev.kind === 'artifact_reviewed') {
+        const art = ev.payload as unknown as WorkspaceArtifactRecord;
+        if (art && art.id) {
+          setWorkspaceArtifactsByConv((prev) => {
+            const list = prev[targetConvId] ?? [];
+            const without = list.filter((a) => a.id !== art.id);
+            return { ...prev, [targetConvId]: [art, ...without].slice(0, 12) };
+          });
+        }
       } else if (ev.kind === 'council_round') {
         const roundNum = typeof ev.payload?.round === 'number' ? ev.payload.round : undefined;
         const phaseStr = ev.payload?.phase ? String(ev.payload.phase) : '';
@@ -3720,6 +3816,7 @@ export function App() {
             })
             .catch(() => {});
         }
+        setLiveFocusByConv((prev) => ({ ...prev, [targetConvId]: null }));
         handleTerminalRunOutcome(
           apiClient,
           runId,
@@ -3757,6 +3854,7 @@ export function App() {
                 ),
             ),
         );
+        setLiveFocusByConv((prev) => ({ ...prev, [targetConvId]: null }));
         handleTerminalRunOutcome(
           apiClient,
           runId,
@@ -4056,6 +4154,7 @@ export function App() {
       });
       setEventsForConv(sendingConvId, []);
       setPlansForConv(sendingConvId, []);
+      setLiveFocusByConv((prev) => ({ ...prev, [sendingConvId]: null }));
       setSubagentsForConv(sendingConvId, []);
       setTeamMailboxForConv(sendingConvId, []);
       setVerdictsForConv(sendingConvId, null);
@@ -4416,6 +4515,34 @@ export function App() {
       setRunStatusForConv(convId, { state: 'error', text: err.message });
     } finally {
       setChoiceBusy(false);
+    }
+  };
+
+  const handleReviewWorkspaceArtifact = async (
+    artifactId: string,
+    decision: 'approve' | 'request_changes',
+    note?: string,
+  ) => {
+    const convId = activeConvIdRef.current;
+    if (!client) return;
+    setArtifactBusy(true);
+    try {
+      const res = await client.reviewWorkspaceArtifact(artifactId, decision, note);
+      setWorkspaceArtifactsByConv((prev) => {
+        const list = prev[convId] ?? [];
+        return {
+          ...prev,
+          [convId]: list.map((a) => (a.id === res.artifact.id ? res.artifact : a)),
+        };
+      });
+      setRunStatusForConv(convId, {
+        state: 'running',
+        text: decision === 'approve' ? 'Artifact approved — continuing...' : 'Requested changes on artifact...',
+      });
+    } catch (err: any) {
+      setRunStatusForConv(convId, { state: 'error', text: err?.message || 'Artifact review failed' });
+    } finally {
+      setArtifactBusy(false);
     }
   };
 
@@ -6125,6 +6252,15 @@ export function App() {
           <BarChart3 size={16} />
           {sidebarOpen && <span>{t('nav.analytics')}</span>}
         </button>
+        <button
+          type="button"
+          className={`nav-btn ${view === 'mission' ? 'active' : ''}`}
+          data-testid="nav-mission-control-btn"
+          onClick={() => setView('mission')}
+        >
+          <Radar size={16} />
+          {sidebarOpen && <span>Mission Control</span>}
+        </button>
         {cloudAccount?.is_admin === true && (
           <button
             type="button"
@@ -7127,6 +7263,15 @@ export function App() {
                             councilVerdict={councilVerdict}
                           />
 
+                          {activeWorkspaceArtifacts.map((art) => (
+                            <ArtifactReviewPanel
+                              key={art.id}
+                              artifact={art}
+                              busy={artifactBusy}
+                              onReview={(id, dec, note) => void handleReviewWorkspaceArtifact(id, dec, note)}
+                            />
+                          ))}
+
                           {pendingApproval && (
                             <ApprovalCard approval={pendingApproval} onDecide={handleApprovalDecision} />
                           )}
@@ -7148,7 +7293,13 @@ export function App() {
                               />
                             )}
                             <div style={{ flex: 1, minWidth: 0 }}>
-                              <ActivityVisualizer state={visualizerStatusState} statusText={runStatusText} recentEvents={runEvents} />
+                              <ActivityVisualizer
+                                state={visualizerStatusState}
+                                statusText={runStatusText}
+                                recentEvents={runEvents}
+                                focusText={liveFocus}
+                                planSteps={livePlanSteps}
+                              />
                             </div>
                           </div>
                           <div ref={messagesEndRef} />
@@ -7222,9 +7373,20 @@ export function App() {
                         const patchRun = convCloudRuns.find((r) =>
                           r.pending_patches.some((p) => p.status === 'pending'),
                         );
+                        const latestRunWithEdits = convCloudRuns.find(
+                          (r) => r.pending_patches && r.pending_patches.length > 0,
+                        );
                         const pendingPatchCount = patchRun
                           ? patchRun.pending_patches.filter((p) => p.status === 'pending').length
                           : 0;
+                        const appliedPatchList = latestRunWithEdits
+                          ? latestRunWithEdits.pending_patches.filter((p) => p.status === 'applied')
+                          : [];
+                        const activePatchFiles = patchRun
+                          ? patchRun.pending_patches
+                              .filter((p) => p.status === 'pending')
+                              .map((p) => p.path)
+                          : appliedPatchList.map((p) => p.path);
                         const shouldShow = Boolean(
                           browserOffline ||
                             reconnectingRun ||
@@ -7236,20 +7398,37 @@ export function App() {
                         const bannerText = cloudSyncNotice
                           ? cloudSyncNotice
                           : pendingPatchCount > 0 && patchRun
-                            ? `${pendingPatchCount} Cloud code edit(s) synced and ready to apply`
+                            ? `${pendingPatchCount} Cloud code edit(s) ready to apply`
                             : browserOffline || reconnectingRun
                               ? 'Offline — Cloud task continues on server and auto-syncs on reconnect'
-                              : 'Running persistently in Cloud — safe to disconnect';
+                              : appliedPatchList.length > 0
+                                ? `Running in Cloud (${appliedPatchList.length} edit(s) auto-applied)`
+                                : 'Running persistently in Cloud — safe to disconnect';
                         return (
                           <div
                             className={`cloud-sync-banner ${browserOffline || reconnectingRun ? 'offline' : ''}`}
                             data-testid="cloud-sync-banner"
                           >
-                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, minWidth: 0, flexWrap: 'wrap' }}>
                               <Cloud size={14} style={{ flexShrink: 0 }} />
                               <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                                 {bannerText}
                               </span>
+                              {activePatchFiles.slice(0, 3).map((fp) => (
+                                <button
+                                  key={fp}
+                                  type="button"
+                                  className="pill-btn"
+                                  style={{ minHeight: 20, fontSize: 10.5, padding: '0 6px' }}
+                                  title={fp}
+                                  onClick={() => {
+                                    setActiveCodeFile(fp);
+                                    setCodePanelOpen(true);
+                                  }}
+                                >
+                                  {fp.split('/').pop() || fp}
+                                </button>
+                              ))}
                             </span>
                             <div className="cloud-sync-banner-actions">
                               {client && (
@@ -7905,6 +8084,8 @@ export function App() {
             bots={bots}
             selectedBotId={selectedBotId}
             avatarMap={avatarMap}
+            festiveHatEnabled={festiveHatEnabled}
+            onToggleFestiveHat={() => setFestiveHatEnabled((v) => !v)}
             onAvatarChange={handleAvatarChange}
             onSelectForChat={(botId) => {
               handleSelectBot(botId);
@@ -7922,6 +8103,18 @@ export function App() {
             activeBotId={activeBot?.id ?? null}
             onBotUpdated={() => {
               void loadInitialData(client, true);
+            }}
+          />
+        )}
+
+        {view === 'mission' && client && (
+          <MissionControlView
+            client={client}
+            workspaceRoot={workspaceRoot}
+            onJumpToConversation={(cid) => {
+              const target = conversations.find((c) => c.id === cid);
+              if (target) void handleSelectConversation(target);
+              setView('chat');
             }}
           />
         )}

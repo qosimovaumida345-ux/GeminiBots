@@ -54,7 +54,7 @@ import {
   buildNimUpstreamPayload,
   measureInputChars,
 } from './nim.js';
-import { CloudRunManager } from './cloudRuns.js';
+import { CloudRunManager, type CloudRunManagerOptions } from './cloudRuns.js';
 import {
   NonceReplayGuard,
   isClientProofRequired,
@@ -93,6 +93,7 @@ export {
 export interface CloudAppDeps {
   verifyGoogleToken?: (input: GoogleTokenInput) => Promise<VerifiedGoogleIdentity>;
   fetchFn?: typeof fetch;
+  cloudRunOptions?: CloudRunManagerOptions;
 }
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -137,8 +138,12 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     Boolean(deps.fetchFn),
     circuitBreaker,
     routingStore,
+    deps.cloudRunOptions,
   );
   await cloudRuns.recoverStaleRunsOnBoot();
+  app.addHook('onClose', async () => {
+    await cloudRuns.shutdownAll();
+  });
 
   // Capture raw body for Stripe webhook HMAC verification.
   app.addContentTypeParser(
@@ -1251,6 +1256,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
         model_id: z.string().trim().min(1).default('gemini-4-neon'),
         bot_id: z.string().optional(),
         execution_mode: z.enum(['execute', 'plan_only']).default('execute'),
+        permission_profile: z.string().optional(),
         reasoning_effort: z.string().optional(),
         user_prompt: z.string().trim().min(1),
         system_prompt: z.string().optional(),
@@ -1297,6 +1303,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       modelId: body.model_id,
       botId: body.bot_id,
       executionMode: body.execution_mode,
+      permissionProfile: body.permission_profile,
       reasoningEffort: body.reasoning_effort,
       userPrompt: body.user_prompt,
       systemPrompt: body.system_prompt,
@@ -1419,6 +1426,17 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       return reply.code(404).send({ error: 'Cloud run not found' });
     }
     return reply.send(canceled);
+  });
+
+  app.post('/v1/ai/runs/:id/steer', async (req, reply) => {
+    const { userId } = await requireVerifiedStudioClient(req);
+    const { id } = req.params as { id: string };
+    const body = z.object({ message: z.string().trim().min(1) }).parse(req.body);
+    const steered = await cloudRuns.steerRun(userId, id, body.message);
+    if (!steered) {
+      return reply.code(404).send({ error: 'Cloud run not found' });
+    }
+    return reply.send(steered);
   });
 
   app.post('/v1/ai/runs/:id/patches/:patchId/ack', async (req, reply) => {

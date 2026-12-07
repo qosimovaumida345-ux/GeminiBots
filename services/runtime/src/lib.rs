@@ -1,5 +1,6 @@
 #![recursion_limit = "256"]
 
+pub mod agent_ide;
 pub mod analytics;
 pub mod api_tester;
 pub mod approvals;

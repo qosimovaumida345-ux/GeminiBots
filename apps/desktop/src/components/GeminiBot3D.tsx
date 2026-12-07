@@ -364,65 +364,67 @@ export const BOT_FINISHES: FinishPalette[] = [
   {
     id: 'titanium_slate',
     label: 'Titanium',
-    swatch: 'linear-gradient(135deg, #525969, #303542)',
-    top: '#535B6B',
-    bottom: '#2E3340',
-    rim: 'rgba(255, 255, 255, 0.24)',
-    visorFill: 'rgba(13, 15, 20, 0.42)',
-    visorStroke: 'rgba(255, 255, 255, 0.1)',
-    eyeColor: '#F5F5F7',
-    catchlight: 'rgba(255, 255, 255, 0.48)',
+    swatch: 'linear-gradient(135deg, #64748B, #334155)',
+    top: '#64748B',
+    mid: '#475569',
+    bottom: '#1E293B',
+    rim: 'rgba(226, 232, 240, 0.36)',
+    visorFill: 'rgba(9, 13, 24, 0.5)',
+    visorStroke: 'rgba(148, 163, 184, 0.25)',
+    eyeColor: '#F8FAFC',
+    catchlight: 'rgba(186, 230, 253, 0.72)',
   },
   {
     id: 'ceramic_pearl',
     label: 'Porcelain',
-    swatch: 'linear-gradient(135deg, #F2F4F8, #D1D6E0)',
-    top: '#F3F5F9',
-    bottom: '#CFD5E0',
-    rim: 'rgba(255, 255, 255, 0.72)',
-    visorFill: 'rgba(22, 24, 30, 0.10)',
-    visorStroke: 'rgba(22, 24, 30, 0.12)',
-    eyeColor: '#15161A',
-    catchlight: 'rgba(255, 255, 255, 0.65)',
+    swatch: 'linear-gradient(135deg, #F8FAFC, #CBD5E1)',
+    top: '#F8FAFC',
+    bottom: '#CBD5E1',
+    rim: 'rgba(255, 255, 255, 0.78)',
+    visorFill: 'rgba(15, 23, 42, 0.12)',
+    visorStroke: 'rgba(15, 23, 42, 0.14)',
+    eyeColor: '#0F172A',
+    catchlight: 'rgba(255, 255, 255, 0.75)',
   },
   {
     id: 'studio_obsidian',
     label: 'Graphite',
-    swatch: 'linear-gradient(135deg, #2B2E38, #16181F)',
-    top: '#2D303B',
-    bottom: '#171920',
-    rim: 'rgba(255, 255, 255, 0.18)',
-    visorFill: 'rgba(8, 9, 13, 0.48)',
-    visorStroke: 'rgba(255, 255, 255, 0.08)',
-    eyeColor: '#F5F5F7',
-    catchlight: 'rgba(255, 255, 255, 0.45)',
+    swatch: 'linear-gradient(135deg, #334155, #111827)',
+    top: '#3B4254',
+    mid: '#1F2433',
+    bottom: '#0F121A',
+    rim: 'rgba(148, 163, 184, 0.34)',
+    visorFill: 'rgba(6, 8, 15, 0.56)',
+    visorStroke: 'rgba(148, 163, 184, 0.22)',
+    eyeColor: '#E0F2FE',
+    catchlight: 'rgba(125, 211, 252, 0.78)',
   },
 ];
 
 export function normalizeBotFinish(raw?: string): BotFinish {
   if (!raw) return 'gemini_rainbow';
   if (BOT_FINISHES.some((f) => f.id === raw)) return raw as BotFinish;
-  return 'studio_obsidian';
+  return 'obsidian_prism';
 }
 
 export function getDefaultAvatarForBot(botId: string, role?: string): BotAvatarConfig {
   if (botId === 'bot_koordinator' || role === 'coordinator') {
-    return { shape: 'squircle', finish: 'studio_obsidian' };
+    return { shape: 'squircle', finish: 'obsidian_prism' };
   }
   if (botId === 'bot_builder' || role === 'builder') {
-    return { shape: 'gem', finish: 'titanium_slate' };
+    return { shape: 'gem', finish: 'cyber_neon' };
   }
   if (botId === 'bot_reviewer' || role === 'reviewer') {
     return { shape: 'shield', finish: 'cobalt_glass' };
   }
   if (botId === 'bot_researcher' || role === 'researcher') {
-    return { shape: 'crystal', finish: 'indigo_glass' };
+    return { shape: 'crystal', finish: 'violet_nebula' };
   }
   if (botId === 'bot_tester' || role === 'tester') {
-    return { shape: 'capsule', finish: 'emerald_crystal' };
+    return { shape: 'capsule', finish: 'aurora_borealis' };
   }
   if (botId === 'bot_release' || role === 'release') {
-    return { shape: 'star', finish: 'ceramic_pearl' };
+    return { shape: 'star', finish: 'gold_aurelia' };
   }
   const safeId = String(botId || 'bot');
   let hash = 0;
@@ -629,6 +631,7 @@ export interface GeminiBot3DProps {
   interactive?: boolean;
   turntable?: boolean;
   celebrating?: boolean;
+  showFestiveHat?: boolean;
   className?: string;
   label?: string;
   onClick?: () => void;
@@ -636,11 +639,12 @@ export interface GeminiBot3DProps {
 
 export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
   shape = 'squircle',
-  finish = 'studio_obsidian',
+  finish = 'obsidian_prism',
   mood = 'idle',
   size = 128,
   interactive = false,
   celebrating = false,
+  showFestiveHat = true,
   className = '',
   label,
   onClick,
@@ -664,13 +668,17 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
 
   const svgRef = useRef<SVGSVGElement | null>(null);
   const bodyGroupRef = useRef<SVGGElement | null>(null);
+  const accentGroupRef = useRef<SVGGElement | null>(null);
+  const specularGroupRef = useRef<SVGGElement | null>(null);
   const auraRingRef = useRef<SVGCircleElement | null>(null);
+  const auraRingInnerRef = useRef<SVGCircleElement | null>(null);
   const sparklesGroupRef = useRef<SVGGElement | null>(null);
   const shadowRef = useRef<SVGEllipseElement | null>(null);
   const visorGroupRef = useRef<SVGGElement | null>(null);
   const visorScanRef = useRef<SVGRectElement | null>(null);
   const leftEyeGroupRef = useRef<SVGGElement | null>(null);
   const rightEyeGroupRef = useRef<SVGGElement | null>(null);
+  const santaPomGroupRef = useRef<SVGGElement | null>(null);
   const thinkingDotRefs = useRef<Array<SVGCircleElement | null>>([]);
   const gradStop1Ref = useRef<SVGStopElement | null>(null);
   const gradStop2Ref = useRef<SVGStopElement | null>(null);
@@ -692,7 +700,11 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
     targetY: 0,
     gazeX: 0,
     gazeY: 0,
+    curiosityX: 0,
+    curiosityY: 0,
+    curiosityTimer: 2.6,
     tiltDeg: 0,
+    pomAngle: 0,
     hovering: false,
     hoverScale: 1,
     squashY: 1,
@@ -742,12 +754,16 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
   const rightEyeX = 72;
   const santaTransform =
     shape === 'bunny'
-      ? 'translate(6, -2) rotate(-6 60 22) scale(0.88)'
-      : shape === 'star' || shape === 'capsule' || shape === 'crystal' || shape === 'gem' || shape === 'teardrop'
-        ? 'translate(0, -3.5) rotate(-5 60 22)'
-        : shape === 'pebble' || shape === 'robot' || shape === 'shield' || shape === 'cat' || shape === 'owl' || shape === 'fox' || shape === 'crown'
-          ? 'translate(0, 1) rotate(-4 60 22)'
-          : 'translate(0, -1) rotate(-5 60 22)';
+      ? 'translate(0, 5.5) rotate(-3 60 22) scale(0.84)'
+      : shape === 'star' || shape === 'capsule' || shape === 'crystal' || shape === 'gem'
+        ? 'translate(0, -1.5) rotate(-4 60 22) scale(0.95)'
+        : shape === 'teardrop'
+          ? 'translate(0, 0.5) rotate(-4 60 22) scale(0.92)'
+          : shape === 'cat' || shape === 'fox' || shape === 'owl' || shape === 'crown'
+            ? 'translate(0, 3.5) rotate(-3 60 22) scale(0.90)'
+            : shape === 'pebble' || shape === 'robot' || shape === 'shield'
+              ? 'translate(0, 2.5) rotate(-3 60 22) scale(0.94)'
+              : 'translate(0, 0.5) rotate(-4 60 22) scale(0.96)';
 
   useEffect(() => {
     const syncMotion = () => {
@@ -838,13 +854,17 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
 
       if (st.reducedMotion) {
         bodyGroupRef.current?.setAttribute('transform', 'translate(0, 0)');
+        accentGroupRef.current?.setAttribute('transform', 'translate(0, 0)');
+        specularGroupRef.current?.setAttribute('transform', 'translate(0, 0)');
         visorGroupRef.current?.setAttribute('transform', 'translate(0, 0)');
         visorScanRef.current?.setAttribute('opacity', '0');
         shadowRef.current?.setAttribute('rx', '27');
         leftEyeGroupRef.current?.setAttribute('transform', `translate(${leftEyeX}, ${eyeBaseY})`);
         rightEyeGroupRef.current?.setAttribute('transform', `translate(${rightEyeX}, ${eyeBaseY})`);
+        santaPomGroupRef.current?.setAttribute('transform', 'rotate(0 78 12)');
         sparklesGroupRef.current?.setAttribute('opacity', '0');
         auraRingRef.current?.setAttribute('opacity', '0');
+        auraRingInnerRef.current?.setAttribute('opacity', '0');
         for (let i = 0; i < 3; i++) {
           const dot = thinkingDotRefs.current[i];
           if (dot) {
@@ -888,8 +908,20 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
         }
       }
 
-      let desiredX = st.targetX;
-      let desiredY = st.targetY;
+      st.curiosityTimer -= dt;
+      if (st.curiosityTimer <= 0) {
+        st.curiosityTimer = 2.6 + Math.random() * 3.2;
+        if (Math.random() < 0.35) {
+          st.curiosityX = 0;
+          st.curiosityY = 0;
+        } else {
+          st.curiosityX = (Math.random() - 0.5) * 4.4;
+          st.curiosityY = (Math.random() - 0.5) * 2.2;
+        }
+      }
+
+      let desiredX = Math.abs(st.targetX) > 0.25 ? st.targetX : st.curiosityX;
+      let desiredY = Math.abs(st.targetY) > 0.25 ? st.targetY : st.curiosityY;
       if (m === 'sleeping') {
         desiredX = 0;
         desiredY = 1.4;
@@ -902,6 +934,9 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
       } else if (m === 'waiting') {
         desiredX = 2.2;
         desiredY = -0.6;
+      } else if (isCelebrating || m === 'happy') {
+        desiredX = Math.sin(t * 3.2) * 1.4;
+        desiredY = -1.2;
       }
 
       const lerp = 1 - Math.exp(-dt * 12);
@@ -910,15 +945,17 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
 
       const desiredTilt =
         m === 'error'
-          ? Math.sin(t * 18) * 3.2
+          ? Math.sin(t * 18) * 3.4
           : m === 'sleeping'
             ? -3.5 + Math.sin(t * 0.9) * 1.8
             : m === 'waiting'
               ? -5.5
-              : st.gazeX * 1.35;
+              : m === 'working'
+                ? Math.sin(t * 2.2) * 2.4 + st.gazeX * 0.85
+                : st.gazeX * 1.45;
       st.tiltDeg += (desiredTilt - st.tiltDeg) * lerp;
 
-      const desiredHover = st.hovering ? 1.04 : 1.0;
+      const desiredHover = st.hovering ? 1.05 : 1.0;
       st.hoverScale += (desiredHover - st.hoverScale) * lerp;
 
       // Critically-damped spring for interactive squash-and-bounce
@@ -933,6 +970,13 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
       const jAccel = (0 - st.jumpY) * kJump - st.jumpVel * dJump;
       st.jumpVel += jAccel * dt;
       st.jumpY += st.jumpVel * dt;
+
+      const pomTargetAngle = Math.max(
+        -18,
+        Math.min(18, -st.tiltDeg * 1.45 - st.jumpVel * 0.35 + Math.sin(t * 2.6) * 2.8),
+      );
+      st.pomAngle += (pomTargetAngle - st.pomAngle) * (1 - Math.exp(-dt * 10));
+      santaPomGroupRef.current?.setAttribute('transform', `rotate(${st.pomAngle.toFixed(2)} 76 11)`);
 
       // Natural single + occasional double blink
       st.blinkTimer -= dt;
@@ -955,12 +999,12 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
 
       const bobAmp =
         m === 'sleeping'
-          ? 1.35
+          ? 1.45
           : isCelebrating || m === 'happy'
-            ? 3.4
+            ? 3.8
             : m === 'working'
-              ? 2.2
-              : 2.1;
+              ? 2.4
+              : 2.3;
       const bobSpeed =
         m === 'sleeping'
           ? 1.15
@@ -971,12 +1015,21 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
               : 2.05;
       const bobY = Math.sin(t * bobSpeed) * bobAmp + st.jumpY;
 
-      const sy = st.squashY * st.hoverScale;
-      const sx = (2 - st.squashY) * st.hoverScale;
+      const breathe = 1 + Math.sin(t * bobSpeed + 0.6) * (m === 'sleeping' ? 0.022 : 0.015);
+      const sy = st.squashY * st.hoverScale * breathe;
+      const sx = (2 - st.squashY) * st.hoverScale * (2 - breathe);
 
       bodyGroupRef.current?.setAttribute(
         'transform',
         `translate(60, ${(57 + bobY).toFixed(2)}) rotate(${st.tiltDeg.toFixed(2)}) scale(${sx.toFixed(4)}, ${sy.toFixed(4)}) translate(-60, -57)`,
+      );
+      accentGroupRef.current?.setAttribute(
+        'transform',
+        `translate(0, ${(Math.sin(t * 2.8) * 0.7).toFixed(2)}) rotate(${(-st.tiltDeg * 0.35).toFixed(2)} 60 32)`,
+      );
+      specularGroupRef.current?.setAttribute(
+        'transform',
+        `translate(${(st.gazeX * 0.7).toFixed(2)}, ${(st.gazeY * 0.4).toFixed(2)})`,
       );
       visorGroupRef.current?.setAttribute(
         'transform',
@@ -985,10 +1038,10 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
 
       if (visorScanRef.current) {
         if (m === 'working' || m === 'thinking') {
-          const cycle = (t * (m === 'working' ? 1.15 : 0.7)) % 1;
+          const cycle = (t * (m === 'working' ? 1.25 : 0.75)) % 1;
           const scanX = 16 + cycle * 70;
           visorScanRef.current.setAttribute('x', scanX.toFixed(2));
-          visorScanRef.current.setAttribute('opacity', m === 'working' ? '0.88' : '0.62');
+          visorScanRef.current.setAttribute('opacity', m === 'working' ? '0.92' : '0.68');
         } else {
           visorScanRef.current.setAttribute('opacity', '0');
         }
@@ -998,32 +1051,44 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
         if (isCelebrating) {
           auraRingRef.current.setAttribute(
             'transform',
-            `rotate(${((t * 96) % 360).toFixed(1)}, 60, 56)`,
+            `rotate(${((t * 104) % 360).toFixed(1)}, 60, 56)`,
           );
-          auraRingRef.current.setAttribute('opacity', '0.88');
+          auraRingRef.current.setAttribute('opacity', '0.92');
         } else if (m === 'thinking') {
           auraRingRef.current.setAttribute(
             'transform',
             `rotate(${((t * 88) % 360).toFixed(1)}, 60, 56)`,
           );
-          auraRingRef.current.setAttribute('opacity', '0.72');
+          auraRingRef.current.setAttribute('opacity', '0.78');
         } else if (m === 'working' || m === 'listening') {
           auraRingRef.current.setAttribute(
             'transform',
-            `rotate(${((t * 48) % 360).toFixed(1)}, 60, 56)`,
+            `rotate(${((t * 54) % 360).toFixed(1)}, 60, 56)`,
           );
-          const pulseOp = (0.42 + 0.34 * Math.sin(t * 5.2)).toFixed(2);
+          const pulseOp = (0.48 + 0.34 * Math.sin(t * 5.2)).toFixed(2);
           auraRingRef.current.setAttribute('opacity', pulseOp);
         } else if (m === 'sleeping') {
-          auraRingRef.current.setAttribute('opacity', '0.12');
-        } else if (curPalette.animated) {
+          auraRingRef.current.setAttribute('opacity', '0.16');
+        } else if (curPalette.animated || st.hovering) {
           auraRingRef.current.setAttribute(
             'transform',
-            `rotate(${((t * 18) % 360).toFixed(1)}, 60, 56)`,
+            `rotate(${((t * 22) % 360).toFixed(1)}, 60, 56)`,
           );
-          auraRingRef.current.setAttribute('opacity', '0.28');
+          auraRingRef.current.setAttribute('opacity', st.hovering ? '0.58' : '0.32');
         } else {
           auraRingRef.current.setAttribute('opacity', '0');
+        }
+      }
+
+      if (auraRingInnerRef.current) {
+        if (isCelebrating || m === 'thinking' || m === 'working') {
+          auraRingInnerRef.current.setAttribute(
+            'transform',
+            `rotate(${((-t * 68) % 360).toFixed(1)}, 60, 56)`,
+          );
+          auraRingInnerRef.current.setAttribute('opacity', isCelebrating ? '0.72' : '0.48');
+        } else {
+          auraRingInnerRef.current.setAttribute('opacity', '0');
         }
       }
 
@@ -1033,19 +1098,22 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
           m === 'happy' ||
           m === 'working' ||
           m === 'thinking' ||
-          (curPalette.animated && m !== 'sleeping');
-        if (showSparkles) {
+          curPalette.animated ||
+          st.hovering;
+        if (showSparkles && m !== 'sleeping') {
           sparklesGroupRef.current.setAttribute(
             'transform',
-            `translate(0, ${(Math.sin(t * 3.1) * 2.2).toFixed(2)})`,
+            `translate(0, ${(Math.sin(t * 3.1) * 2.4).toFixed(2)})`,
           );
           sparklesGroupRef.current.setAttribute(
             'opacity',
             isCelebrating || m === 'happy'
               ? '0.98'
               : m === 'working' || m === 'thinking'
-                ? '0.82'
-                : '0.45',
+                ? '0.86'
+                : st.hovering
+                  ? '0.72'
+                  : '0.46',
           );
         } else {
           sparklesGroupRef.current.setAttribute('opacity', '0');
@@ -1381,7 +1449,7 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
       shapeRendering="geometricPrecision"
       width={size}
       height={size}
-      viewBox="0 0 120 120"
+      viewBox="-6 -14 132 136"
       className={className}
       role={onClick ? undefined : 'img'}
       aria-label={onClick ? undefined : label || `Gemini bot (${shapeEntry.label})`}
@@ -1444,19 +1512,20 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
           <stop offset="50%" stopColor="rgba(147, 197, 253, 0.36)" />
           <stop offset="100%" stopColor="rgba(96, 165, 250, 0)" />
         </linearGradient>
-        <linearGradient id={santaRedId} x1="12%" y1="8%" x2="88%" y2="92%">
-          <stop offset="0%" stopColor="#F87171" />
-          <stop offset="46%" stopColor="#DC2626" />
-          <stop offset="100%" stopColor="#991B1B" />
+        <linearGradient id={santaRedId} x1="18%" y1="6%" x2="86%" y2="94%">
+          <stop offset="0%" stopColor="#FB7185" />
+          <stop offset="38%" stopColor="#DC2626" />
+          <stop offset="78%" stopColor="#991B1B" />
+          <stop offset="100%" stopColor="#7F1D1D" />
         </linearGradient>
         <linearGradient id={santaTrimId} x1="0%" y1="0%" x2="0%" y2="100%">
           <stop offset="0%" stopColor="#FFFFFF" />
-          <stop offset="65%" stopColor="#E2E8F0" />
+          <stop offset="58%" stopColor="#F1F5F9" />
           <stop offset="100%" stopColor="#CBD5E1" />
         </linearGradient>
-        <radialGradient id={santaPomId} cx="38%" cy="35%" r="65%">
+        <radialGradient id={santaPomId} cx="35%" cy="32%" r="65%">
           <stop offset="0%" stopColor="#FFFFFF" />
-          <stop offset="68%" stopColor="#E0F2FE" />
+          <stop offset="65%" stopColor="#F0F9FF" />
           <stop offset="100%" stopColor="#CBD5E1" />
         </radialGradient>
         <clipPath id={clipId}>
@@ -1489,8 +1558,20 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
         r={47}
         fill="none"
         stroke={palette.animated ? `url(#${glowGradId})` : 'rgba(242, 242, 244, 0.55)'}
-        strokeWidth="1.6"
+        strokeWidth="1.65"
         strokeDasharray={effectiveMood === 'thinking' ? '8 6' : '12 5'}
+        opacity="0"
+        pointerEvents="none"
+      />
+      <circle
+        ref={auraRingInnerRef}
+        cx="60"
+        cy="56"
+        r={44}
+        fill="none"
+        stroke={palette.cycleHues?.[0] || '#38BDF8'}
+        strokeWidth="0.95"
+        strokeDasharray="3 6"
         opacity="0"
         pointerEvents="none"
       />
@@ -1547,19 +1628,21 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
           {/* Layer 1: Radial core subsurface glow */}
           <path d={shapePath} fill={`url(#${subsurfaceId})`} />
 
-          {/* Layer 2: Curved top-left specular crescent */}
-          <path
-            d="M 18 52 C 18 22 44 12 82 18 C 56 20 32 32 25 58 Z"
-            fill={`url(#${specId})`}
-          />
-          <ellipse
-            cx="42"
-            cy="26"
-            rx="14"
-            ry="4.6"
-            transform="rotate(-18 42 26)"
-            fill="rgba(255, 255, 255, 0.20)"
-          />
+          {/* Layer 2: Dynamic curved top-left specular crescent */}
+          <g ref={specularGroupRef}>
+            <path
+              d="M 18 52 C 18 22 44 12 82 18 C 56 20 32 32 25 58 Z"
+              fill={`url(#${specId})`}
+            />
+            <ellipse
+              cx="42"
+              cy="26"
+              rx="14"
+              ry="4.6"
+              transform="rotate(-18 42 26)"
+              fill="rgba(255, 255, 255, 0.22)"
+            />
+          </g>
 
           {/* Layer 3: Bottom-right ambient occlusion + rim bounce light */}
           <path d={shapePath} fill={`url(#${aoId})`} />
@@ -1584,7 +1667,11 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
           strokeLinejoin="round"
         />
 
-        {size >= 48 && renderShapeAccents(shape, palette, effectiveMood, clipId)}
+        {size >= 48 && (
+          <g ref={accentGroupRef} pointerEvents="none">
+            {renderShapeAccents(shape, palette, effectiveMood, clipId)}
+          </g>
+        )}
 
         {showVisor && (
           <g ref={visorGroupRef} pointerEvents="none">
@@ -1640,50 +1727,85 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
         {renderEyes()}
         {renderMouth()}
 
-        {/* Qorbobo Festive Red Santa Hat */}
-        <g
-          className="bot-santa-hat"
-          data-testid="bot-santa-hat"
-          pointerEvents="none"
-          transform={santaTransform}
-        >
-          {/* Soft brim shadow on head */}
-          <ellipse cx="60" cy="24.5" rx="22" ry="4.2" fill="rgba(2, 6, 23, 0.34)" />
-          {/* Curved red velvet cone drooping gracefully right */}
-          <path
-            d="M 39 20 C 42 5 57 -4 74 -1 C 83 1 89 8 88 15 C 83 11 77 10 73 14 C 75 16 77 18 79 20 Z"
-            fill={`url(#${santaRedId})`}
-            stroke="rgba(127, 29, 29, 0.72)"
-            strokeWidth="1.2"
-            strokeLinejoin="round"
-          />
-          {/* Plush highlight along upper fold */}
-          <path
-            d="M 46 16 C 50 5 62 -1 74 2"
-            fill="none"
-            stroke="rgba(254, 202, 202, 0.55)"
-            strokeWidth="2.1"
-            strokeLinecap="round"
-          />
-          {/* Fluffy scalloped white fur brim */}
-          <path
-            d="M 36 20 C 35 16 40 13 45 15 C 49 12 56 12 60 15 C 65 12 72 12 76 15 C 81 13 85 16 84 20 C 85 24 80 26 75 24.5 C 70 26 64 26 60 24.5 C 55 26 49 26 45 24.5 C 40 26 35 24 36 20 Z"
-            fill={`url(#${santaTrimId})`}
-            stroke="rgba(186, 230, 253, 0.7)"
-            strokeWidth="1.05"
-            strokeLinejoin="round"
-          />
-          {/* Fluffy pom-pom ball */}
-          <circle
-            cx="89.5"
-            cy="14.5"
-            r="5.6"
-            fill={`url(#${santaPomId})`}
-            stroke="rgba(186, 230, 253, 0.78)"
-            strokeWidth="0.95"
-          />
-          <circle cx="87.8" cy="12.6" r="1.6" fill="rgba(255, 255, 255, 0.9)" />
-        </g>
+        {/* Tailored Curved Plush Velvet Santa Hat */}
+        {showFestiveHat !== false && (
+          <g
+            className="bot-santa-hat"
+            data-testid="bot-santa-hat"
+            pointerEvents="none"
+            transform={santaTransform}
+          >
+            {size < 40 ? (
+              <>
+                <path
+                  d="M 42 20 C 44 8 56 1 68 3 C 75 4 81 9 82 15 C 77 12 72 12 69 16 C 72 17.5 75 19 78 20 Z"
+                  fill={`url(#${santaRedId})`}
+                />
+                <path
+                  d="M 40 20 Q 60 15.5 80 20 C 82 20.5 82 24.5 79 25 Q 60 21 41 25 C 38 24.5 38 20.5 40 20 Z"
+                  fill={`url(#${santaTrimId})`}
+                />
+                <circle cx="82" cy="14.5" r="4.6" fill={`url(#${santaPomId})`} />
+              </>
+            ) : (
+              <>
+                <path
+                  d="M 40 24 Q 60 19.5 80 24"
+                  fill="none"
+                  stroke="rgba(2, 6, 23, 0.34)"
+                  strokeWidth="3.8"
+                  strokeLinecap="round"
+                />
+                <path
+                  d="M 41 20 C 42 5 55 -4 70 -1 C 78 1 84 8 83 14.5 C 77 10.5 71 10.5 68 15 C 72 16.5 76 18 79 20 Z"
+                  fill={`url(#${santaRedId})`}
+                  stroke="rgba(127, 29, 29, 0.56)"
+                  strokeWidth="1.05"
+                  strokeLinejoin="round"
+                />
+                <path
+                  d="M 65 9 C 69 7 74 9 77 13"
+                  fill="none"
+                  stroke="rgba(69, 10, 10, 0.42)"
+                  strokeWidth="2.1"
+                  strokeLinecap="round"
+                />
+                <path
+                  d="M 46 15 C 49 5 59 -1 70 2"
+                  fill="none"
+                  stroke="rgba(254, 205, 211, 0.62)"
+                  strokeWidth="1.8"
+                  strokeLinecap="round"
+                />
+                <path
+                  d="M 40 20 Q 60 14.8 80 20 C 83.2 20.8 83 25.4 79.2 25.8 Q 60 21 40.8 25.8 C 37 25.4 36.8 20.8 40 20 Z"
+                  fill={`url(#${santaTrimId})`}
+                  stroke="rgba(226, 232, 240, 0.78)"
+                  strokeWidth="0.9"
+                  strokeLinejoin="round"
+                />
+                <path
+                  d="M 44 19.2 Q 60 16.4 76 19.2"
+                  fill="none"
+                  stroke="rgba(255, 255, 255, 0.94)"
+                  strokeWidth="1.35"
+                  strokeLinecap="round"
+                />
+                <g ref={santaPomGroupRef}>
+                  <circle
+                    cx="82.5"
+                    cy="14.5"
+                    r="5.1"
+                    fill={`url(#${santaPomId})`}
+                    stroke="rgba(226, 232, 240, 0.85)"
+                    strokeWidth="0.85"
+                  />
+                  <circle cx="80.9" cy="12.7" r="1.65" fill="rgba(255, 255, 255, 0.94)" />
+                </g>
+              </>
+            )}
+          </g>
+        )}
       </g>
     </svg>
   );

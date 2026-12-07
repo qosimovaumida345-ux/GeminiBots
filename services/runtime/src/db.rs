@@ -467,6 +467,7 @@ CREATE TABLE IF NOT EXISTS cloud_run_links (
     bot_name TEXT,
     last_synced_seq INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'running',
+    permission_profile TEXT NOT NULL DEFAULT 'ask_before_write',
     pending_patches_json TEXT NOT NULL DEFAULT '[]',
     error_message TEXT,
     created_at TEXT NOT NULL,
@@ -561,6 +562,72 @@ CREATE TABLE IF NOT EXISTS harness_replay_traces (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_harness_replay_scope ON harness_replay_traces(workspace_scope, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS workspace_artifacts (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT,
+    run_id TEXT,
+    workspace_scope TEXT NOT NULL DEFAULT 'global',
+    artifact_type TEXT NOT NULL,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    content_md TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'draft',
+    request_feedback INTEGER NOT NULL DEFAULT 0,
+    feedback_note TEXT,
+    version INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ws_artifacts_scope ON workspace_artifacts(workspace_scope, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ws_artifacts_conv ON workspace_artifacts(conversation_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS workspace_knowledge (
+    id TEXT PRIMARY KEY,
+    workspace_scope TEXT NOT NULL DEFAULT 'global',
+    category TEXT NOT NULL DEFAULT 'convention',
+    title TEXT NOT NULL,
+    content TEXT NOT NULL,
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    source_run_id TEXT,
+    confidence REAL NOT NULL DEFAULT 0.85,
+    usage_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(workspace_scope, title)
+);
+CREATE INDEX IF NOT EXISTS idx_ws_knowledge_scope ON workspace_knowledge(workspace_scope, confidence DESC, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS workflow_runs (
+    id TEXT PRIMARY KEY,
+    run_id TEXT,
+    workspace_scope TEXT NOT NULL DEFAULT 'global',
+    name TEXT NOT NULL,
+    language TEXT NOT NULL DEFAULT 'stages',
+    status TEXT NOT NULL DEFAULT 'running',
+    steps_json TEXT NOT NULL DEFAULT '[]',
+    result_json TEXT NOT NULL DEFAULT '{}',
+    stdout TEXT NOT NULL DEFAULT '',
+    stderr TEXT NOT NULL DEFAULT '',
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_workflow_runs_scope ON workflow_runs(workspace_scope, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS ci_watch_sessions (
+    id TEXT PRIMARY KEY,
+    workspace_scope TEXT NOT NULL DEFAULT 'global',
+    repo TEXT NOT NULL DEFAULT '',
+    branch TEXT NOT NULL DEFAULT '',
+    gh_run_id INTEGER,
+    status TEXT NOT NULL DEFAULT 'pending',
+    diagnosis_json TEXT NOT NULL DEFAULT '{}',
+    fix_plan_md TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ci_watch_scope ON ci_watch_sessions(workspace_scope, updated_at DESC);
 "#;
 
 impl Database {
@@ -731,6 +798,16 @@ impl Database {
         };
         if !wt_cols.is_empty() && !wt_cols.iter().any(|c| c == "run_id") {
             let _ = conn.execute_batch("ALTER TABLE workspace_worktrees ADD COLUMN run_id TEXT;");
+        }
+        let crl_cols: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(cloud_run_links)")?;
+            let mapped = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            mapped.filter_map(|x| x.ok()).collect()
+        };
+        if !crl_cols.is_empty() && !crl_cols.iter().any(|c| c == "permission_profile") {
+            let _ = conn.execute_batch(
+                "ALTER TABLE cloud_run_links ADD COLUMN permission_profile TEXT NOT NULL DEFAULT 'ask_before_write';",
+            );
         }
 
         let current: i64 = conn

@@ -627,6 +627,8 @@ describe('Winter Theme UI, Santa Hats on Bots, Upgraded Drawers, Admin Console &
     expect(appSrc).toContain('data-testid="composer-mode-switches"');
     expect(appSrc).toContain('data-testid="steer-run-btn"');
     expect(appSrc).toContain('data-testid="nav-admin-btn"');
+    expect(appSrc).toContain('run_resumed');
+    expect(appSrc).toContain('step_heartbeat');
     const freezeUsages = appSrc.match(/<ChatFreezeOverlay\s*\/>/g) || [];
     expect(freezeUsages).toHaveLength(1);
     const studioCss = fs.readFileSync(path.resolve(process.cwd(), 'src/styles/studio.css'), 'utf8');
@@ -634,6 +636,19 @@ describe('Winter Theme UI, Santa Hats on Bots, Upgraded Drawers, Admin Console &
     expect(studioCss).not.toContain('[data-winter-theme=\'true\'] .chat-stage.empty-stage');
     expect(studioCss).toContain('.admin-provider-error');
     expect(studioCss).toContain('min-width: 0;');
+    expect(studioCss).toContain('[data-festive-hat=\'false\'] .bot-santa-hat');
+
+    const botNoHatHtml = renderToStaticMarkup(
+      React.createElement(GeminiBot3D, {
+        shape: 'squircle',
+        finish: 'obsidian_prism',
+        mood: 'idle',
+        size: 136,
+        showFestiveHat: false,
+      }),
+    );
+    expect(botNoHatHtml).toContain('viewBox="-6 -14 132 136"');
+    expect(botNoHatHtml).not.toContain('data-testid="bot-santa-hat"');
 
     const calls: Array<{ url: string; method: string; body?: string }> = [];
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {

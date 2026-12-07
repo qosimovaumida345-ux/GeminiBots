@@ -471,6 +471,12 @@ select:focus-visible {
   flex-shrink: 0;
   overflow-x: auto;
   overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.topbar::-webkit-scrollbar,
+.global-workspace-bar::-webkit-scrollbar {
+  display: none;
 }
 
 .topbar-group {
@@ -1838,6 +1844,19 @@ select {
   }
 }
 
+@media (max-width: 980px) {
+  .topbar,
+  .global-workspace-bar {
+    padding: 0 10px;
+    gap: 6px;
+  }
+  .topbar .pill-btn,
+  .global-workspace-bar .pill-btn {
+    padding: 4px 8px;
+    font-size: 12px;
+  }
+}
+
 @media (max-width: 680px) {
   .topbar,
   .global-workspace-bar {
@@ -2902,6 +2921,7 @@ select {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 10px;
   padding: 10px 12px;
   border-radius: 10px;
@@ -3388,6 +3408,19 @@ html.pet-window-mode #root {
   transform-box: view-box;
   transform-origin: 60px 56px;
   animation: bot-celebrate-pop 1.1s cubic-bezier(0.16, 1, 0.3, 1) 2 forwards;
+}
+
+.bot-santa-hat {
+  transition: opacity 180ms ease, transform 200ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+[data-festive-hat='false'] .bot-santa-hat {
+  display: none;
+}
+
+.turntable-stage {
+  position: relative;
+  background: radial-gradient(circle at 50% 42%, rgba(96, 165, 250, 0.14), rgba(168, 85, 247, 0.06) 46%, transparent 72%);
 }
 
 @keyframes bot-celebrate-pop {
@@ -6069,4 +6102,239 @@ html[data-reduced-motion='true'] .thinking-shimmer-rail::after,
 html[data-reduced-motion='true'] .thinking-step-dot.is-live,
 html[data-reduced-motion='true'] .thinking-drawer-content {
   animation: none !important;
+}
+
+/* ============================================================================
+ * Phase 2 Agentic IDE: Live Focus Pill, Structured Artifacts, Batch Clarifier & Mission Control
+ * ============================================================================ */
+
+.live-focus-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--accent, #38bdf8);
+  background: rgba(56, 189, 248, 0.1);
+  border: 1px solid rgba(56, 189, 248, 0.25);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.live-focus-counter {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.16);
+}
+
+.batch-choice-question {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid var(--border);
+}
+
+.artifact-review-card {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface-1, rgba(14, 17, 23, 0.85));
+  padding: 12px 14px;
+  display: grid;
+  gap: 8px;
+}
+
+.artifact-review-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.artifact-review-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  background: transparent;
+  border: none;
+  color: var(--text);
+  font-weight: 600;
+  font-size: 13px;
+  cursor: pointer;
+  padding: 0;
+  text-align: left;
+}
+
+.artifact-review-title {
+  overflow-wrap: anywhere;
+}
+
+.artifact-review-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.artifact-review-summary {
+  font-size: 12px;
+  color: var(--text-subtle);
+}
+
+.artifact-review-feedback-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.25);
+  color: var(--text);
+}
+
+.artifact-review-body {
+  max-height: 360px;
+  overflow-y: auto;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(9, 10, 15, 0.55);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+}
+
+.artifact-review-actions {
+  display: grid;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.mission-control-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.mission-control-icon-box {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.25);
+}
+
+.mission-notice-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  background: rgba(16, 185, 129, 0.1);
+  border: 1px solid rgba(16, 185, 129, 0.3);
+  color: var(--text);
+}
+
+.mission-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 10px;
+}
+
+.mission-kpi-card {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-1, rgba(14, 17, 23, 0.72));
+  display: grid;
+  gap: 4px;
+}
+
+.mission-kpi-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-subtle);
+}
+
+.mission-kpi-val {
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.mission-kpi-sub {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-subtle);
+}
+
+.mission-tabs {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mission-tabs .pill-btn {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(148, 163, 184, 0.24);
+  color: var(--text-muted);
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.mission-tabs .pill-btn:hover:not(:disabled) {
+  background: rgba(56, 189, 248, 0.12);
+  border-color: rgba(56, 189, 248, 0.4);
+  color: var(--text);
+}
+
+.mission-tabs .pill-btn.primary {
+  background: rgba(56, 189, 248, 0.18);
+  border-color: rgba(56, 189, 248, 0.55);
+  color: #f8fafc;
+  font-weight: 600;
+}
+
+.mission-tabs .pill-btn.primary:hover:not(:disabled) {
+  background: rgba(56, 189, 248, 0.26);
+  border-color: rgba(125, 211, 252, 0.72);
+  color: #ffffff;
+}
+
+.mission-sec-title {
+  margin: 0 0 10px 0;
+  font-size: 13.5px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.mission-row-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.mission-empty {
+  font-size: 12.5px;
+  color: var(--text-subtle);
+  padding: 8px 2px;
 }

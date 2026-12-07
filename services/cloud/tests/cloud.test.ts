@@ -4,7 +4,16 @@ import Stripe from 'stripe';
 import { createDatabase, shouldUsePostgresSsl, type DbAdapter } from '../src/db.js';
 import { buildCloudApp, hasImageUrlParts, resolveNimFallbackModels, resolveNimUpstreamModel } from '../src/app.js';
 import { buildNimUpstreamPayload } from '../src/nim.js';
-import { assertSafePublicUrl, runCloudWorkspaceVerify, sanitizeCloudRelativePath } from '../src/cloudRuns.js';
+import {
+  CloudRunManager,
+  assertSafePublicUrl,
+  buildRealUnifiedDiff,
+  compactCloudMessages,
+  detectMultilingualGibberish,
+  extractTextualToolCallsAndSanitize,
+  runCloudWorkspaceVerify,
+  sanitizeCloudRelativePath,
+} from '../src/cloudRuns.js';
 import {
   ImageGenApiError,
   generateImagesViaApi,
@@ -2634,6 +2643,468 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       else process.env.NVIDIA_NIM_API_KEY = prevNim;
       if (prevAdmins === undefined) delete process.env.ADMIN_EMAILS;
       else process.env.ADMIN_EMAILS = prevAdmins;
+      await app.close();
+      await db.close();
+    }
+  });
+
+  it('executes surgical edit_workspace_file, textual <tool_call>/<invoke>, real diffs, compaction, stall watchdog retry, steering & checkpoint boot resume', async () => {
+    // 1. Unit checks for real unified diff, textual tool parsing, gibberish guard, and compaction
+    const realDiff = buildRealUnifiedDiff(
+      'src/app.ts',
+      'const a = 1;\nconst b = 2;\nconst c = 3;\n',
+      'const a = 1;\nconst b = 99;\nconst c = 3;\n',
+      'upsert',
+    );
+    expect(realDiff.addedLines).toBe(1);
+    expect(realDiff.removedLines).toBe(1);
+    expect(realDiff.unifiedDiff).toContain('-const b = 2;');
+    expect(realDiff.unifiedDiff).toContain('+const b = 99;');
+
+    const txtParsed = extractTextualToolCallsAndSanitize(
+      'Checking...\n<tool_call>{"name":"edit_workspace_file","arguments":{"path":"src/index.js","edits":[{"target":"v = 1","replacement":"v = 2"}],"summary":"bump"}}</tool_call>\n<invoke name="update_cloud_plan"><parameter name="steps">[{"title":"Edit","status":"done"}]</parameter></invoke>',
+    );
+    expect(txtParsed.cleanText).toBe('Checking...');
+    expect(txtParsed.extractedToolCalls.map((t) => t.function.name)).toEqual([
+      'edit_workspace_file',
+      'update_cloud_plan',
+    ]);
+
+    const collapsedText = `${'abc '.repeat(90)}롤 몆 مصر отесть ブロ 的主张 র্তหญิง`;
+    expect(detectMultilingualGibberish(collapsedText, 0)).toBe(true);
+
+    const compacted = compactCloudMessages(
+      [
+        { role: 'system', content: 'sys' },
+        { role: 'user', content: 'fix repo' },
+        { role: 'assistant', content: 'step 1', tool_calls: [{ id: '1', type: 'function', function: { name: 'read_workspace_file', arguments: '{}' } }] },
+        { role: 'tool', tool_call_id: '1', content: 'X'.repeat(5000) },
+        { role: 'user', content: 'recent note' },
+      ],
+      { maxContextChars: 4200, modifiedPaths: ['src/index.js'] },
+    );
+    expect(JSON.stringify(compacted).length).toBeLessThanOrEqual(4200);
+
+    // 2. End-to-end Cloud Run with stall watchdog retry, XML tool call, surgical edit, verification stop-gate & live steering
+    const db = await createDatabase();
+    const prevNim = process.env.NVIDIA_NIM_API_KEY;
+    const prevOc = process.env.OPENCODE_API_KEY;
+    process.env.NVIDIA_NIM_API_KEY = 'nim_watchdog_key';
+    delete process.env.OPENCODE_API_KEY;
+
+    let turnAttempt = 0;
+    const seenUserMessages: string[] = [];
+    const encoder = new TextEncoder();
+
+    const app = await buildCloudApp(db, {
+      verifyGoogleToken: async () => ({ email: 'kai.cloud@gmail.com', name: 'Kai' }),
+      cloudRunOptions: {
+        connectTimeoutMs: 500,
+        chunkStallTimeoutMs: 120,
+        turnTimeoutMs: 3000,
+        heartbeatIntervalMs: 80,
+        retryBaseMs: 20,
+      },
+      fetchFn: async (_url, init) => {
+        turnAttempt += 1;
+        const reqBody = init?.body ? JSON.parse(String(init.body)) : {};
+        seenUserMessages.push(JSON.stringify(reqBody.messages || []));
+
+        // Turn 1: Stall indefinitely after initial header so chunkStallTimeoutMs triggers & retries!
+        if (turnAttempt === 1) {
+          const hangingStream = new ReadableStream({
+            start() {
+              // Intentionally emit zero chunks and never close -> stall watchdog must abort and retry
+            },
+          });
+          return new Response(hangingStream, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' },
+          });
+        }
+
+        // Turn 2 (retry): Model emits textual <tool_call> edit with intentional syntax error first to test verify stop-gate
+        if (turnAttempt === 2) {
+          const sse = [
+            `data: ${JSON.stringify({
+              choices: [
+                {
+                  delta: {
+                    content:
+                      '<tool_call>{"name":"edit_workspace_file","arguments":{"path":"src/calc.js","edits":[{"target":"return a + b;","replacement":"return a + b; ("}],"summary":"Broken edit first"}}</tool_call>',
+                  },
+                  finish_reason: 'stop',
+                },
+              ],
+            })}\n\n`,
+            'data: [DONE]\n\n',
+          ].join('');
+          return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+        }
+
+        // Turn 3: Model tries to finish immediately, triggering auto-verification failure loop
+        if (turnAttempt === 3) {
+          return new Response(
+            JSON.stringify({
+              choices: [{ message: { content: 'Done early' }, finish_reason: 'stop' }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        // Turn 4: Fixes syntax error via surgical edit_workspace_file AND coalesces patch on same file
+        if (turnAttempt === 4) {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: '',
+                    tool_calls: [
+                      {
+                        id: 'tc_fix_calc',
+                        type: 'function',
+                        function: {
+                          name: 'edit_workspace_file',
+                          arguments: JSON.stringify({
+                            path: 'src/calc.js',
+                            edits: [{ target: 'return a + b; (', replacement: 'return a * b;' }],
+                            summary: 'Fix syntax & multiply cleanly',
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                  finish_reason: 'tool_calls',
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        // Turn 5: Final verified response
+        const finalStream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                `data: ${JSON.stringify({
+                  choices: [{ delta: { content: 'All fixed cleanly!' }, finish_reason: 'stop' }],
+                })}\n\n`,
+              ),
+            );
+            controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+            controller.close();
+          },
+        });
+        return new Response(finalStream, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      },
+    });
+
+    try {
+      const auth = (
+        await app.inject({
+          method: 'POST',
+          url: '/v1/auth/google',
+          payload: { id_token: 'kai', client_app: 'gemini-bots-desktop', client_version: '1.1.2' },
+        })
+      ).json();
+
+      const startPayload = {
+        idempotency_key: 'idem_cloud_overhaul_1',
+        model_id: 'gemini-4-neon',
+        permission_profile: 'full_access',
+        user_prompt: 'Fix src/calc.js multiply logic cleanly',
+        workspace_context: {
+          workspace_name: 'demo-repo',
+          files: [
+            { path: 'src/calc.js', content: 'export function mul(a, b) {\n  return a + b;\n}\n' },
+            { path: 'src/other.js', content: 'export const x = 1;\n' },
+            { path: 'package.json', content: '{"name":"demo-repo"}\n' },
+          ],
+        },
+      };
+      const startRes = await app.inject({
+        method: 'POST',
+        url: '/v1/ai/runs',
+        headers: proofHeaders(auth, 'POST', '/v1/ai/runs', startPayload),
+        payload: startPayload,
+      });
+      expect(startRes.statusCode).toBe(201);
+      const runId = startRes.json().run_id as string;
+
+      // Test live Cloud steering endpoint while run is active
+      const steerPayload = { message: 'Keep mul pure without logs' };
+      const steerRes = await app.inject({
+        method: 'POST',
+        url: `/v1/ai/runs/${runId}/steer`,
+        headers: proofHeaders(auth, 'POST', `/v1/ai/runs/${runId}/steer`, steerPayload),
+        payload: steerPayload,
+      });
+      expect(steerRes.statusCode).toBe(200);
+      expect(steerRes.json().queued).toBe(true);
+
+      let detail: any = null;
+      for (let i = 0; i < 80; i++) {
+        const res = await app.inject({
+          method: 'GET',
+          url: `/v1/ai/runs/${runId}`,
+          headers: proofHeaders(auth, 'GET', `/v1/ai/runs/${runId}`),
+        });
+        const j = res.json();
+        if (j.run?.status === 'completed' || j.run?.status === 'failed') {
+          detail = j.run;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 30));
+      }
+
+      expect(detail).not.toBeNull();
+      expect(detail.status).toBe('completed');
+      expect(detail.permission_profile).toBe('full_access');
+      // Patch was coalesced to 1 clean latest patch for src/calc.js with real diff!
+      expect(detail.pending_patches).toHaveLength(1);
+      expect(detail.pending_patches[0].path).toBe('src/calc.js');
+      expect(detail.pending_patches[0].content).toContain('return a * b;');
+      expect(detail.pending_patches[0].unified_diff).toContain('-  return a + b;');
+      expect(detail.pending_patches[0].unified_diff).toContain('+  return a * b;');
+
+      // Steering note reached the model prompts
+      expect(seenUserMessages.some((m) => m.includes('Keep mul pure without logs'))).toBe(true);
+
+      // 3. Simulate server restart on an in-flight checkpoint -> recoverStaleRunsOnBoot() auto-resumes!
+      const bootMgr = new CloudRunManager(
+        db,
+        async () =>
+          new Response(
+            JSON.stringify({
+              choices: [{ message: { content: 'Resumed cleanly after restart!' }, finish_reason: 'stop' }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        true,
+        new ProviderCircuitBreaker(),
+        undefined,
+        { retryBaseMs: 10 },
+      );
+      const checkpointRunId = 'crun_resume_test_1';
+      await db.query(
+        `INSERT INTO runs(
+           id, user_id, conversation_id, idempotency_key, model_id, status,
+           execution_mode, permission_profile, user_prompt, checkpoint_json, resume_count, last_seq
+         ) VALUES ($1,$2,$3,'idem_resume_1','gemini-4-neon','running','execute','full_access','Continue',$4,0,2)`,
+        [
+          checkpointRunId,
+          auth.user.id,
+          detail.conversation_id,
+          JSON.stringify({
+            version: 1,
+            step: 0,
+            convId: detail.conversation_id,
+            effort: 'medium',
+            executionMode: 'execute',
+            permissionProfile: 'full_access',
+            messages: [
+              { role: 'system', content: 'sys' },
+              { role: 'user', content: 'Continue task' },
+            ],
+            workspaceTreeLines: ['src/calc.js'],
+            originalFiles: { 'src/calc.js': 'export const a = 1;\n' },
+            modifiedFiles: {},
+            pendingPatches: [],
+            generatedImages: [],
+            citations: [],
+            planSteps: [],
+            fullText: '',
+            reasoningText: '',
+            goalNudges: 0,
+            lengthContinues: 0,
+            verifyNudges: 0,
+            stubNudges: 0,
+            dirtySinceLastVerify: false,
+            lastProviderTier: 'tier3-core',
+            totalRunTokens: 0,
+            startedAtMs: Date.now(),
+            inputMeta: {
+              userId: auth.user.id,
+              userEmail: 'kai.cloud@gmail.com',
+              modelId: 'gemini-4-neon',
+              userPrompt: 'Continue task',
+            },
+          }),
+        ],
+      );
+      const handled = await bootMgr.recoverStaleRunsOnBoot();
+      expect(handled).toBe(1);
+
+      let resumedRow: any = null;
+      for (let i = 0; i < 40; i++) {
+        const r = await bootMgr.getRunDetail(auth.user.id, checkpointRunId);
+        if (r?.status === 'completed') {
+          resumedRow = r;
+          break;
+        }
+        await new Promise((res) => setTimeout(res, 25));
+      }
+      expect(resumedRow).not.toBeNull();
+      expect(resumedRow.status).toBe('completed');
+      expect(resumedRow.resume_count).toBe(1);
+      expect(resumedRow.final_text).toBe('Resumed cleanly after restart!');
+      await bootMgr.shutdownAll();
+    } finally {
+      if (prevNim === undefined) delete process.env.NVIDIA_NIM_API_KEY;
+      else process.env.NVIDIA_NIM_API_KEY = prevNim;
+      if (prevOc === undefined) delete process.env.OPENCODE_API_KEY;
+      else process.env.OPENCODE_API_KEY = prevOc;
+      await app.close();
+      await db.close();
+    }
+  });
+
+  it('executes update_focus and real Cloud Sandbox runs both isolated and via remote sandboxUrl', async () => {
+    const db = await createDatabase();
+    const prevNim = process.env.NVIDIA_NIM_API_KEY;
+    const prevOc = process.env.OPENCODE_API_KEY;
+    process.env.NVIDIA_NIM_API_KEY = 'nim_sbx_key';
+    delete process.env.OPENCODE_API_KEY;
+
+    let turn = 0;
+    const sandboxCalls: Array<{ url: string; method: string }> = [];
+
+    const app = await buildCloudApp(db, {
+      verifyGoogleToken: async () => ({ email: 'kai.sbx@gmail.com', name: 'Kai' }),
+      cloudRunOptions: {
+        sandboxUrl: 'https://sandbox.mock.local',
+        sandboxAuthToken: 'sbx_tok',
+        retryBaseMs: 10,
+      },
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        const method = String(init?.method || 'GET').toUpperCase();
+        if (url.startsWith('https://sandbox.mock.local')) {
+          sandboxCalls.push({ url, method });
+          if (url.endsWith('/v1/sandboxes') && method === 'POST') {
+            return new Response(JSON.stringify({ id: 'sbx_cloud_1' }), { status: 201 });
+          }
+          if (url.includes('/checkout')) {
+            return new Response(JSON.stringify({ checked_out_files: ['app.js'] }), { status: 200 });
+          }
+          if (url.includes('/exec')) {
+            return new Response(
+              JSON.stringify({ exit_code: 0, stdout: 'SANDBOX_PASS=1', stderr: '', timed_out: false }),
+              { status: 200 },
+            );
+          }
+          return new Response(JSON.stringify({ destroyed: true }), { status: 200 });
+        }
+
+        turn += 1;
+        if (turn === 1) {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: '',
+                    tool_calls: [
+                      {
+                        id: 'tc_focus_1',
+                        type: 'function',
+                        function: {
+                          name: 'update_focus',
+                          arguments: JSON.stringify({ focus: 'Running Cloud sandbox tests' }),
+                        },
+                      },
+                      {
+                        id: 'tc_sbx_1',
+                        type: 'function',
+                        function: {
+                          name: 'run_cloud_sandbox',
+                          arguments: JSON.stringify({ executable: 'node', args: ['-v'] }),
+                        },
+                      },
+                    ],
+                  },
+                  finish_reason: 'tool_calls',
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: 'Sandbox verified!' }, finish_reason: 'stop' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      },
+    });
+
+    try {
+      const auth = (
+        await app.inject({
+          method: 'POST',
+          url: '/v1/auth/google',
+          payload: { id_token: 'kai', client_app: 'gemini-bots-desktop', client_version: '1.1.2' },
+        })
+      ).json();
+
+      const startPayload = {
+        idempotency_key: 'idem_sbx_cloud_1',
+        model_id: 'gemini-4-neon',
+        user_prompt: 'Verify app.js in cloud sandbox',
+        workspace_context: {
+          workspace_name: 'sbx-demo',
+          files: [{ path: 'app.js', content: 'console.log("ok");\n' }],
+        },
+      };
+      const startRes = await app.inject({
+        method: 'POST',
+        url: '/v1/ai/runs',
+        headers: proofHeaders(auth, 'POST', '/v1/ai/runs', startPayload),
+        payload: startPayload,
+      });
+      expect(startRes.statusCode).toBe(201);
+      const runId = startRes.json().run_id as string;
+
+      let detail: any = null;
+      for (let i = 0; i < 60; i++) {
+        const res = await app.inject({
+          method: 'GET',
+          url: `/v1/ai/runs/${runId}`,
+          headers: proofHeaders(auth, 'GET', `/v1/ai/runs/${runId}`),
+        });
+        const j = res.json();
+        if (j.run?.status === 'completed' || j.run?.status === 'failed') {
+          detail = j.run;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+
+      const syncPath = `/v1/ai/runs/sync?run_id=${encodeURIComponent(runId)}&after_seq=0`;
+      const syncRes = await app.inject({
+        method: 'GET',
+        url: syncPath,
+        headers: proofHeaders(auth, 'GET', syncPath),
+      });
+      const events: any[] = syncRes.json().events || [];
+
+      expect(detail?.status).toBe('completed');
+      expect(events.some((e) => e.kind === 'focus_updated')).toBe(true);
+      expect(events.some((e) => e.kind === 'cloud_sandbox_executed')).toBe(true);
+      expect(sandboxCalls.some((c) => c.url.endsWith('/v1/sandboxes/sbx_cloud_1/exec'))).toBe(true);
+      expect(sandboxCalls.some((c) => c.method === 'DELETE')).toBe(true);
+    } finally {
+      if (prevNim === undefined) delete process.env.NVIDIA_NIM_API_KEY;
+      else process.env.NVIDIA_NIM_API_KEY = prevNim;
+      if (prevOc === undefined) delete process.env.OPENCODE_API_KEY;
+      else process.env.OPENCODE_API_KEY = prevOc;
       await app.close();
       await db.close();
     }

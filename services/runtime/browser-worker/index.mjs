@@ -58,6 +58,77 @@ function redactAuditString(raw) {
     .replace(/("value"\s*:\s*)"(sk-|nvapi-|whsec_|sk_live_|4[0-9]{12,18}|5[1-5][0-9]{14})[^"]*"/gi, '$1"[REDACTED_SECRET]"');
 }
 
+function normalizeRefAttr(raw) {
+  return String(raw || '').trim().replace(/^@/, '');
+}
+
+async function captureSnapshotRefs(page) {
+  return await page
+    .evaluate(() => {
+      const selector = [
+        'a[href]',
+        'button',
+        'input',
+        'textarea',
+        'select',
+        '[role="button"]',
+        '[role="link"]',
+        '[role="tab"]',
+        '[role="textbox"]',
+        '[role="checkbox"]',
+        '[role="combobox"]',
+        '[data-testid]',
+        'h1',
+        'h2',
+        'h3',
+      ].join(',');
+      const seen = new Set();
+      const out = [];
+      let idx = 1;
+      for (const el of document.querySelectorAll(selector)) {
+        if (seen.has(el)) continue;
+        seen.add(el);
+        const style = window.getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) {
+          continue;
+        }
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) continue;
+        const idStr = `e${idx}`;
+        idx += 1;
+        el.setAttribute('data-gb-ref', idStr);
+        const tag = el.tagName.toLowerCase();
+        const role = el.getAttribute('role') || (tag === 'a' ? 'link' : tag === 'button' ? 'button' : '');
+        const ariaLabel = el.getAttribute('aria-label') || '';
+        const testId = el.getAttribute('data-testid') || '';
+        const text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 90);
+        const placeholder = el.getAttribute('placeholder') || '';
+        const href = el.getAttribute('href') || '';
+        const name = (ariaLabel || text || placeholder || testId).slice(0, 80);
+        out.push({
+          ref: `@${idStr}`,
+          tag,
+          role,
+          name,
+          text,
+          test_id: testId || undefined,
+          placeholder: placeholder || undefined,
+          href: href ? href.slice(0, 140) : undefined,
+          disabled: Boolean(el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true'),
+          rect: {
+            x: Math.round(rect.x),
+            y: Math.round(rect.y),
+            w: Math.round(rect.width),
+            h: Math.round(rect.height),
+          },
+        });
+        if (out.length >= 120) break;
+      }
+      return out;
+    })
+    .catch(() => []);
+}
+
 async function run() {
   const inputRaw = await readStdin();
   const req = JSON.parse(inputRaw);
@@ -173,6 +244,7 @@ async function run() {
   let accessibilitySnapshot = null;
   let extractedText = null;
   let extractedLinks = [];
+  let latestRefs = [];
 
   try {
     for (let i = 0; i < req.steps.length; i++) {
@@ -276,6 +348,58 @@ async function run() {
             throw new Error(`Unexpected URL: expected="${s.value}", actual="${current}"`);
           }
           stepLogs.push(`Verified URL: ${current}`);
+        } else if (s.action === 'snapshot_refs') {
+          latestRefs = await captureSnapshotRefs(page);
+          stepLogs.push(`Captured ${latestRefs.length} element refs`);
+        } else if (s.action === 'click_ref') {
+          const rid = normalizeRefAttr(s.ref_id || s.selector || s.value);
+          if (!rid) throw new Error('click_ref requires ref_id (e.g. "@e1")');
+          await page.locator(`[data-gb-ref="${rid}"]`).first().click({ timeout: 5000 });
+          if (s.settle_ms) await page.waitForTimeout(Math.min(10000, Number(s.settle_ms)));
+          latestRefs = await captureSnapshotRefs(page);
+          stepLogs.push(`Clicked @${rid}`);
+        } else if (s.action === 'type_ref') {
+          const rid = normalizeRefAttr(s.ref_id || s.selector);
+          if (!rid) throw new Error('type_ref requires ref_id (e.g. "@e2")');
+          const loc = page.locator(`[data-gb-ref="${rid}"]`).first();
+          await loc.fill(s.value || '', { timeout: 5000 });
+          if (s.role === 'submit') {
+            await loc.press('Enter');
+          }
+          if (s.settle_ms) await page.waitForTimeout(Math.min(10000, Number(s.settle_ms)));
+          latestRefs = await captureSnapshotRefs(page);
+          stepLogs.push(`Typed into @${rid}`);
+        } else if (s.action === 'reload_and_verify') {
+          const errStart = consoleErrors.filter((e) => e.level === 'error' || e.level === 'pageerror').length;
+          const netStart = networkFailures.length;
+          try {
+            await page.reload({ waitUntil: 'networkidle', timeout: 15000 });
+          } catch {
+            await page.reload({ waitUntil: 'load', timeout: 15000 });
+          }
+          await page.waitForTimeout(Math.min(8000, Math.max(100, Number(s.settle_ms || 400))));
+          latestRefs = await captureSnapshotRefs(page);
+          if (s.value && String(s.value).trim()) {
+            const bodyTxt = await page.locator('body').innerText({ timeout: 4000 }).catch(() => '');
+            if (!bodyTxt.includes(String(s.value))) {
+              throw new Error(`Expected text after reload not found: "${s.value}"`);
+            }
+          }
+          if (s.role === 'screenshot') {
+            screenshotPath = path.join(req.artifact_dir, `${req.context_id}_reload_${i}.png`);
+            await page.screenshot({ path: screenshotPath, fullPage: true });
+            screenshotPaths.push(screenshotPath);
+          }
+          const newErrs = consoleErrors
+            .slice(errStart)
+            .filter((e) => e.level === 'error' || e.level === 'pageerror');
+          const newNet = networkFailures.slice(netStart);
+          if (newErrs.length > 0 || newNet.length > 0) {
+            throw new Error(
+              `Post-reload QA detected ${newErrs.length} console/page error(s) and ${newNet.length} network failure(s)`,
+            );
+          }
+          stepLogs.push(`Reloaded & verified cleanly (${latestRefs.length} refs, 0 console/network errors)`);
         } else if (s.action === 'screenshot') {
           screenshotPath = path.join(req.artifact_dir, `${req.context_id}_shot_${i}.png`);
           await page.screenshot({ path: screenshotPath, fullPage: true });
@@ -341,6 +465,7 @@ async function run() {
         accessibility_snapshot: accessibilitySnapshot,
         extracted_text: extractedText,
         extracted_links: extractedLinks,
+        refs: latestRefs,
         console_errors: consoleErrors,
         network_failures: networkFailures,
         cookies_redacted: true,

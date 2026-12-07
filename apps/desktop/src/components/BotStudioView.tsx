@@ -30,6 +30,7 @@ const MOOD_LIST: { id: BotMood; label: string }[] = [
   { id: 'happy', label: 'Success' },
   { id: 'waiting', label: 'Waiting' },
   { id: 'error', label: 'Error' },
+  { id: 'sleeping', label: 'Sleeping' },
 ];
 
 const SQUAD_PRESETS: {
@@ -63,6 +64,8 @@ interface Props {
   bots: BotProfile[];
   selectedBotId: string;
   avatarMap: Record<string, BotAvatarConfig>;
+  festiveHatEnabled?: boolean;
+  onToggleFestiveHat?: () => void;
   onAvatarChange: (botId: string, next: BotAvatarConfig) => Promise<void>;
   onSelectForChat: (botId: string) => void;
   onReload: () => Promise<void>;
@@ -73,6 +76,8 @@ export const BotStudioView: React.FC<Props> = ({
   bots,
   selectedBotId,
   avatarMap,
+  festiveHatEnabled = true,
+  onToggleFestiveHat,
   onAvatarChange,
   onSelectForChat,
   onReload,
@@ -80,6 +85,7 @@ export const BotStudioView: React.FC<Props> = ({
   const [focusedId, setFocusedId] = useState<string>(selectedBotId || bots[0]?.id || 'bot_koordinator');
   const [creating, setCreating] = useState(false);
   const [previewMood, setPreviewMood] = useState<BotMood>('idle');
+  const [previewCelebrate, setPreviewCelebrate] = useState(false);
   const [saving, setSaving] = useState(false);
   const [squadBusyId, setSquadBusyId] = useState<SquadPresetId | null>(null);
   const [squadNotice, setSquadNotice] = useState('');
@@ -359,13 +365,15 @@ export const BotStudioView: React.FC<Props> = ({
               <GeminiBot3D
                 shape={shapeInput}
                 finish={finishInput}
-                mood={previewMood}
+                mood={previewCelebrate ? 'happy' : previewMood}
                 size={136}
                 interactive
+                celebrating={previewCelebrate}
+                showFestiveHat={festiveHatEnabled}
                 label="Bot appearance preview"
               />
               <div style={{ fontSize: 11.5, color: 'var(--text-subtle)' }}>
-                Click bot to test spring bounce and expressions
+                Click bot to test spring bounce, gaze &amp; expressions
               </div>
 
               <div className="mood-strip" role="group" aria-label="Bot mood preview">
@@ -373,12 +381,38 @@ export const BotStudioView: React.FC<Props> = ({
                   <button
                     key={m.id}
                     type="button"
-                    className={`mood-pill ${previewMood === m.id ? 'active' : ''}`}
-                    onClick={() => setPreviewMood(m.id)}
+                    data-testid={`mood-pill-${m.id}`}
+                    className={`mood-pill ${!previewCelebrate && previewMood === m.id ? 'active' : ''}`}
+                    onClick={() => {
+                      setPreviewCelebrate(false);
+                      setPreviewMood(m.id);
+                    }}
                   >
                     {m.label}
                   </button>
                 ))}
+                <button
+                  type="button"
+                  data-testid="bot-celebrate-preview-btn"
+                  className={`mood-pill ${previewCelebrate ? 'active' : ''}`}
+                  onClick={() => {
+                    setPreviewCelebrate(true);
+                    window.setTimeout(() => setPreviewCelebrate(false), 2200);
+                  }}
+                >
+                  Celebrate
+                </button>
+                {onToggleFestiveHat && (
+                  <button
+                    type="button"
+                    data-testid="bot-festive-hat-toggle-btn"
+                    className={`mood-pill ${festiveHatEnabled ? 'active' : ''}`}
+                    aria-pressed={festiveHatEnabled}
+                    onClick={onToggleFestiveHat}
+                  >
+                    Festive Hat: {festiveHatEnabled ? 'On' : 'Off'}
+                  </button>
+                )}
               </div>
             </div>
 

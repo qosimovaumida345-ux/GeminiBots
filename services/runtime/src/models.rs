@@ -57,6 +57,26 @@ pub struct UserChoiceOption {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchQuestionItem {
+    pub id: String,
+    pub question: String,
+    pub options: Vec<UserChoiceOption>,
+    #[serde(default)]
+    pub allow_multiple: bool,
+    #[serde(default)]
+    pub allow_custom: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchQuestionAnswer {
+    pub question_id: String,
+    #[serde(default)]
+    pub selected_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_text: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserChoiceRequestPayload {
     pub choice_id: String,
     pub run_id: String,
@@ -66,6 +86,8 @@ pub struct UserChoiceRequestPayload {
     pub options: Vec<UserChoiceOption>,
     pub allow_multiple: bool,
     pub allow_custom: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<BatchQuestionItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

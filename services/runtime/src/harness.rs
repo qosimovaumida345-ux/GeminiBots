@@ -40,7 +40,13 @@ pub const CORE_TOOL_NAMES: &[&str] = &[
     "apply_patch",
     "terminal_exec",
     "update_plan",
+    "update_focus",
+    "update_steps",
+    "create_artifact",
+    "update_artifact",
     "ask_user_choice",
+    "ask_questions_batch",
+    "knowledge_ops",
     "tool_search",
     "progress_ledger",
     "scratchpad",
@@ -255,15 +261,19 @@ impl ToolSearchRegistry {
         let hint_rules: &[(&[&str], &[&str])] = &[
             (
                 &["browser", "website", "url", "localhost:", "click", "dom", "playwright", "page", "sayt", "brauzer"],
-                &["browser_run", "browser_step", "verify_ui", "local_http_probe", "dev_server_manage"],
+                &["browser_run", "browser_step", "browser_snapshot_refs", "verify_ui", "local_http_probe", "dev_server_manage"],
             ),
             (
                 &["screen", "screenshot", "desktop", "window", "hotkey", "ekran", "skrinshot", "alt+x"],
-                &["computer_use", "show_screen_guide"],
+                &["computer_use", "show_screen_guide", "inspect_media"],
             ),
             (
-                &["image", "logo", "banner", "draw", "rasm", "illustr", "png", "icon"],
-                &["generate_image"],
+                &["image", "logo", "banner", "draw", "rasm", "illustr", "png", "icon", "video", "mp4", "pdf", "media"],
+                &["generate_image", "inspect_media"],
+            ),
+            (
+                &["workflow", "pipeline", "fanout", "fan-out", "orchestrate", "ci", "github actions"],
+                &["run_workflow", "ci_watch_and_fix"],
             ),
             (
                 &["git ", "github", "commit", "pull request", "pr ", "branch", "worktree"],

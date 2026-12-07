@@ -15,6 +15,10 @@ pub struct BrowserStepAction {
     pub url: Option<String>,
     pub screenshot_version: Option<String>,
     pub coords: Option<(f64, f64)>,
+    #[serde(default)]
+    pub ref_id: Option<String>,
+    #[serde(default)]
+    pub settle_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,6 +58,8 @@ pub struct BrowserRunReport {
     pub extracted_text: Option<String>,
     #[serde(default)]
     pub extracted_links: Vec<Value>,
+    #[serde(default)]
+    pub refs: Vec<Value>,
     #[serde(default)]
     pub console_errors: Vec<Value>,
     #[serde(default)]

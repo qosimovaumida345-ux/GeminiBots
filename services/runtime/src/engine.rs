@@ -17,8 +17,9 @@ use crate::extensions::{
 };
 use crate::free_apis::{call_public_api, search_free_apis};
 use crate::models::{
-    ApprovalRequestPayload, BotProfile, BrowserProfileSummary, ExecutionMode, PermissionProfile,
-    RunEvent, RunStatus, UserChoiceOption, UserChoiceRequestPayload,
+    ApprovalRequestPayload, BatchQuestionAnswer, BatchQuestionItem, BotProfile,
+    BrowserProfileSummary, ExecutionMode, PermissionProfile, RunEvent, RunStatus,
+    UserChoiceOption, UserChoiceRequestPayload,
 };
 use crate::orchestrator::{list_all_bots, resolve_bot_for_target, TaskScheduler, WorkerTaskSpec};
 use crate::providers::{
@@ -777,6 +778,19 @@ pub struct ApprovalWaiter {
 pub struct UserChoiceResolution {
     pub selected_ids: Vec<String>,
     pub custom_text: Option<String>,
+    pub answers: Vec<BatchQuestionAnswer>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ArtifactReviewDecision {
+    pub decision: String,
+    pub note: Option<String>,
+}
+
+pub struct ArtifactReviewWaiter {
+    pub run_id: String,
+    pub artifact_id: String,
+    pub tx: oneshot::Sender<Option<ArtifactReviewDecision>>,
 }
 
 pub struct ChoiceWaiter {
@@ -1087,6 +1101,7 @@ pub struct RunManager {
     pub approval_waiters: Arc<Mutex<HashMap<String, ApprovalWaiter>>>,
     pub handover_waiters: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
     pub choice_waiters: Arc<Mutex<HashMap<String, ChoiceWaiter>>>,
+    pub artifact_review_waiters: Arc<Mutex<HashMap<String, ArtifactReviewWaiter>>>,
     pub live_policies: Arc<Mutex<HashMap<String, (ExecutionMode, PermissionProfile)>>>,
     pub run_telemetry: Arc<Mutex<HashMap<String, RunTelemetry>>>,
     pub run_semaphore: Arc<Semaphore>,
@@ -1128,6 +1143,7 @@ impl RunManager {
             approval_waiters: Arc::new(Mutex::new(HashMap::new())),
             handover_waiters: Arc::new(Mutex::new(HashMap::new())),
             choice_waiters: Arc::new(Mutex::new(HashMap::new())),
+            artifact_review_waiters: Arc::new(Mutex::new(HashMap::new())),
             live_policies: Arc::new(Mutex::new(HashMap::new())),
             run_telemetry: Arc::new(Mutex::new(HashMap::new())),
             run_semaphore: Arc::new(Semaphore::new(4)),
@@ -1801,6 +1817,18 @@ impl RunManager {
                 .collect();
             for key in matching_keys {
                 if let Some(w) = cw.remove(&key) {
+                    let _ = w.tx.send(None);
+                }
+            }
+        }
+        if let Ok(mut aw) = self.artifact_review_waiters.lock() {
+            let matching_keys: Vec<String> = aw
+                .iter()
+                .filter(|(_, w)| canceled_ids.contains(&w.run_id))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in matching_keys {
+                if let Some(w) = aw.remove(&key) {
                     let _ = w.tx.send(None);
                 }
             }
@@ -2765,6 +2793,203 @@ impl RunManager {
                 }),
             });
         }
+        tools.extend(vec![
+            ToolDefinition {
+                name: "update_focus".into(),
+                description: "Update the short live focus status pill displayed to the operator while running multi-step work (3-8 words).".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "focus": { "type": "string", "description": "Concise present-participle phrase describing current goal" }
+                    },
+                    "required": ["focus"]
+                }),
+            },
+            ToolDefinition {
+                name: "update_steps".into(),
+                description: "Update the live ordered step checklist displayed to the operator (pending, in_progress, done, skipped, failed).".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "steps": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "title": { "type": "string" },
+                                    "status": { "type": "string", "enum": ["pending", "in_progress", "done", "skipped", "failed"] }
+                                },
+                                "required": ["title", "status"]
+                            }
+                        }
+                    },
+                    "required": ["steps"]
+                }),
+            },
+            ToolDefinition {
+                name: "create_artifact".into(),
+                description: "Create a structured Markdown artifact (plan, walkthrough, task, spec, report) displayed in the interactive Artifact panel, optionally pausing for operator approval.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "artifact_type": { "type": "string", "enum": ["plan", "walkthrough", "task", "spec", "report"], "default": "plan" },
+                        "title": { "type": "string" },
+                        "summary": { "type": "string" },
+                        "content_md": { "type": "string" },
+                        "request_feedback": { "type": "boolean", "default": false },
+                        "wait_for_approval": { "type": "boolean", "default": false },
+                        "mirror_to_workspace": { "type": "boolean", "default": true }
+                    },
+                    "required": ["title", "content_md"]
+                }),
+            },
+            ToolDefinition {
+                name: "update_artifact".into(),
+                description: "Update an existing structured Markdown artifact by artifact_id (increments version and optionally requests feedback/approval again).".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "artifact_id": { "type": "string" },
+                        "title": { "type": "string" },
+                        "summary": { "type": "string" },
+                        "content_md": { "type": "string" },
+                        "request_feedback": { "type": "boolean" },
+                        "wait_for_approval": { "type": "boolean", "default": false },
+                        "mirror_to_workspace": { "type": "boolean", "default": true }
+                    },
+                    "required": ["artifact_id", "content_md"]
+                }),
+            },
+            ToolDefinition {
+                name: "ask_questions_batch".into(),
+                description: "Pause execution and present 1-8 structured multiple-choice / custom-input clarification questions to the operator in one form.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "title": { "type": "string" },
+                        "questions": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "id": { "type": "string" },
+                                    "question": { "type": "string" },
+                                    "allow_multiple": { "type": "boolean", "default": false },
+                                    "allow_custom": { "type": "boolean", "default": true },
+                                    "options": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "id": { "type": "string" },
+                                                "label": { "type": "string" },
+                                                "description": { "type": "string" }
+                                            },
+                                            "required": ["label"]
+                                        }
+                                    }
+                                },
+                                "required": ["question", "options"]
+                            }
+                        }
+                    },
+                    "required": ["questions"]
+                }),
+            },
+            ToolDefinition {
+                name: "browser_snapshot_refs".into(),
+                description: "AI-first Playwright QA loop: snapshot interactive DOM elements into short @e1/@e2 refs, click/type by @ref, or reload_and_verify asserting zero console/page/network errors.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "mode": { "type": "string", "enum": ["snapshot", "act_ref", "reload_verify"], "default": "snapshot" },
+                        "url": { "type": "string" },
+                        "ref_id": { "type": "string", "description": "Short element ref such as @e1 from a prior snapshot" },
+                        "action": { "type": "string", "enum": ["click_ref", "type_ref"], "description": "When mode=act_ref" },
+                        "value": { "type": "string" },
+                        "expect_text": { "type": "string" },
+                        "take_screenshot": { "type": "boolean", "default": false },
+                        "headless": { "type": "boolean" },
+                        "profile_id": { "type": "string" },
+                        "confirmed": { "type": "boolean" }
+                    }
+                }),
+            },
+            ToolDefinition {
+                name: "run_workflow".into(),
+                description: "Run a multi-stage parallel/sequential command workflow or dynamic Node/Python codebase verification script with durable logging.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string" },
+                        "language": { "type": "string", "enum": ["stages", "node", "python"], "default": "stages" },
+                        "script": { "type": "string" },
+                        "inputs": { "type": "object" },
+                        "timeout_ms": { "type": "integer" },
+                        "stages": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "name": { "type": "string" },
+                                    "command": { "type": "string" },
+                                    "args": { "type": "array", "items": { "type": "string" } },
+                                    "parallel": { "type": "boolean", "default": false },
+                                    "timeout_ms": { "type": "integer" }
+                                },
+                                "required": ["name", "command"]
+                            }
+                        }
+                    }
+                }),
+            },
+            ToolDefinition {
+                name: "knowledge_ops".into(),
+                description: "Save, search, list, delete, or distill persistent workspace architectural knowledge & conventions into AGENTS.md.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["save", "search", "list", "delete", "distill_agents_md"], "default": "list" },
+                        "id": { "type": "string" },
+                        "category": { "type": "string", "enum": ["architecture", "convention", "pitfall", "command", "decision"] },
+                        "title": { "type": "string" },
+                        "content": { "type": "string" },
+                        "tags": { "type": "array", "items": { "type": "string" } },
+                        "query": { "type": "string" },
+                        "confidence": { "type": "number" },
+                        "limit": { "type": "integer" }
+                    },
+                    "required": ["action"]
+                }),
+            },
+            ToolDefinition {
+                name: "inspect_media".into(),
+                description: "Inspect workspace image (PNG/JPEG/GIF/WebP/SVG), PDF, or video (MP4/WebM) dimensions, hashes, text, duration, or extract key frames.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "mode": { "type": "string", "enum": ["metadata", "extract_frames"], "default": "metadata" },
+                        "max_frames": { "type": "integer", "minimum": 1, "maximum": 8, "default": 4 },
+                        "include_preview": { "type": "boolean", "default": false }
+                    },
+                    "required": ["path"]
+                }),
+            },
+            ToolDefinition {
+                name: "ci_watch_and_fix".into(),
+                description: "Inspect GitHub Actions runs (or analyze raw CI logs), map failing files/lines in the workspace, and generate an actionable verification & fix plan.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["watch", "status", "diagnose_and_plan_fix"], "default": "watch" },
+                        "branch": { "type": "string", "default": "main" },
+                        "gh_run_id": { "type": "integer" },
+                        "raw_log": { "type": "string" }
+                    }
+                }),
+            },
+        ]);
         tools.extend(crate::team::team_tool_definitions());
         tools
     }
@@ -2857,7 +3082,7 @@ impl RunManager {
         let mut force_plain_http_confirm = false;
         if matches!(
             tool_name,
-            "browser_run" | "browser_step" | "verify_ui" | "computer_use"
+            "browser_run" | "browser_step" | "browser_snapshot_refs" | "verify_ui" | "computer_use"
         ) {
             for u in &candidate_urls {
                 match browser_cdp::validate_browser_url(u, explicit_confirmed) {
@@ -2876,7 +3101,7 @@ impl RunManager {
 
         let safety = if matches!(
             tool_name,
-            "browser_run" | "browser_step" | "verify_ui" | "computer_use"
+            "browser_run" | "browser_step" | "browser_snapshot_refs" | "verify_ui" | "computer_use"
         ) {
             let mut joined_action = String::new();
             let mut joined_selector = String::new();
@@ -3148,9 +3373,21 @@ impl RunManager {
                 "list" | "read" | "notifications"
             );
 
+        let is_read_only_knowledge = tool_name == "knowledge_ops"
+            && args.get("action").and_then(|v| v.as_str()).unwrap_or("list") != "distill_agents_md";
+        let is_read_only_browser_refs = tool_name == "browser_snapshot_refs"
+            && !force_plain_http_confirm
+            && !safety.as_ref().is_some_and(|s| s.is_dangerous_external)
+            && matches!(
+                args.get("mode").and_then(|v| v.as_str()).unwrap_or("snapshot"),
+                "snapshot" | "reload_verify"
+            );
+
         let class = match tool_name {
             "folder_tree" | "glob_files" | "grep_text" | "read_file_range" | "read_file" | "git_inspect"
             | "web_search" | "free_api_search" | "search_skills" | "load_skill" | "update_plan"
+            | "update_focus" | "update_steps" | "create_artifact" | "update_artifact"
+            | "ask_questions_batch" | "inspect_media" | "ci_watch_and_fix"
             | "memory_read" | "memory_save" | "delegate_subagents" | "mcp_list_tools"
             | "github_workspace_status" | "connector_read"
             | "workspace_diagnostics" | "code_outline" | "env_audit" | "ask_user_choice"
@@ -3159,6 +3396,17 @@ impl RunManager {
             | "semantic_code_search" | "affected_tests" | "agent_team_verify"
             | "agent_team_spawn" | "agent_team_wait" | "agent_team_send" | "agent_team_status" => {
                 ToolActionClass::WorkspaceRead
+            }
+            "knowledge_ops" if is_read_only_knowledge => ToolActionClass::WorkspaceRead,
+            "knowledge_ops" => ToolActionClass::WorkspacePatch,
+            "run_workflow" => ToolActionClass::TerminalTestOrBuild,
+            "browser_snapshot_refs" if is_read_only_browser_refs => ToolActionClass::WorkspaceRead,
+            "browser_snapshot_refs" => {
+                if force_plain_http_confirm || safety.as_ref().is_some_and(|s| s.is_dangerous_external) {
+                    ToolActionClass::ExternalPaidOrRelease
+                } else {
+                    ToolActionClass::BrowserLocalTest
+                }
             }
             "lsp_query" if is_readonly_lsp => ToolActionClass::WorkspaceRead,
             "lsp_query" => ToolActionClass::WorkspacePatch,
@@ -4089,12 +4337,119 @@ impl RunManager {
             .map(|w| w.payload.clone())
     }
 
+    pub fn resolve_artifact_review(
+        &self,
+        artifact_id: &str,
+        decision: &str,
+        note: Option<&str>,
+    ) -> Result<crate::agent_ide::WorkspaceArtifactRecord> {
+        let updated = crate::agent_ide::review_workspace_artifact(
+            &self.db,
+            artifact_id,
+            decision,
+            note,
+        )?;
+        let waiter = self
+            .artifact_review_waiters
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(artifact_id));
+        if let Some(w) = waiter {
+            if let Ok(conn) = self.db.conn.lock() {
+                let _ = conn.execute(
+                    "UPDATE runs SET status = 'running' WHERE id = ?1 AND status = 'waiting_approval'",
+                    params![w.run_id],
+                );
+            }
+            let _ = self.emit_event(
+                &w.run_id,
+                "artifact_reviewed",
+                Some("Operator"),
+                None,
+                &format!("Artifact '{}': {}", updated.title, updated.status),
+                Some(&updated.id),
+                serde_json::to_value(&updated).unwrap_or_else(|_| json!({})),
+            );
+            let _ = w.tx.send(Some(ArtifactReviewDecision {
+                decision: updated.status.clone(),
+                note: updated.feedback_note.clone(),
+            }));
+        }
+        Ok(updated)
+    }
+
+    pub async fn await_artifact_review_if_requested(
+        &self,
+        run_id: &str,
+        tc_id: &str,
+        bot_name: &str,
+        art: &crate::agent_ide::WorkspaceArtifactRecord,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Result<Option<ArtifactReviewDecision>> {
+        if *cancel_rx.borrow() {
+            return Err(anyhow!("Run canceled while waiting for artifact review"));
+        }
+        {
+            let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+            let _ = conn.execute(
+                "UPDATE runs SET status = 'waiting_approval' WHERE id = ?1 AND status = 'running'",
+                params![run_id],
+            );
+        }
+        let (tx, rx) = oneshot::channel::<Option<ArtifactReviewDecision>>();
+        {
+            let mut aw = self
+                .artifact_review_waiters
+                .lock()
+                .map_err(|_| anyhow!("Artifact waiter lock"))?;
+            aw.insert(
+                art.id.clone(),
+                ArtifactReviewWaiter {
+                    run_id: run_id.to_string(),
+                    artifact_id: art.id.clone(),
+                    tx,
+                },
+            );
+        }
+        let mut rx_cancel = cancel_rx;
+        let resolution = tokio::select! {
+            res = rx => res.ok().flatten(),
+            _ = async {
+                while !*rx_cancel.borrow() {
+                    if rx_cancel.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            } => None,
+        };
+        if let Ok(mut aw) = self.artifact_review_waiters.lock() {
+            aw.remove(&art.id);
+        }
+        let Some(dec) = resolution else {
+            return Err(anyhow!("Run canceled while waiting for artifact review"));
+        };
+        let _ = bot_name;
+        let _ = tc_id;
+        Ok(Some(dec))
+    }
+
     pub fn resolve_user_choice(
         &self,
         run_id: &str,
         choice_id: &str,
         selected_ids: Vec<String>,
         custom_text: Option<String>,
+    ) -> Result<bool> {
+        self.resolve_user_choice_with_answers(run_id, choice_id, selected_ids, custom_text, Vec::new())
+    }
+
+    pub fn resolve_user_choice_with_answers(
+        &self,
+        run_id: &str,
+        choice_id: &str,
+        selected_ids: Vec<String>,
+        custom_text: Option<String>,
+        answers: Vec<BatchQuestionAnswer>,
     ) -> Result<bool> {
         let mut clean_ids: Vec<String> = Vec::new();
         for raw in selected_ids {
@@ -4107,7 +4462,7 @@ impl RunManager {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        let waiter = {
+        let (waiter, clean_answers) = {
             let mut cw = self
                 .choice_waiters
                 .lock()
@@ -4118,21 +4473,65 @@ impl RunManager {
             if existing.run_id != run_id {
                 return Err(anyhow!("Choice ID does not belong to run '{run_id}'"));
             }
-            for sid in &clean_ids {
-                if !existing.payload.options.iter().any(|o| o.id == *sid) {
-                    return Err(anyhow!("Unknown choice option id '{sid}'"));
+
+            let mut validated_answers: Vec<BatchQuestionAnswer> = Vec::new();
+            if !existing.payload.questions.is_empty() {
+                if answers.is_empty() {
+                    return Err(anyhow!("At least one question answer is required"));
+                }
+                for ans in answers {
+                    let q = existing
+                        .payload
+                        .questions
+                        .iter()
+                        .find(|qq| qq.id == ans.question_id)
+                        .ok_or_else(|| anyhow!("Unknown batch question_id '{}'", ans.question_id))?;
+                    let mut q_ids: Vec<String> = Vec::new();
+                    for raw_sid in ans.selected_ids {
+                        let s = raw_sid.trim().to_string();
+                        if !s.is_empty() && !q_ids.contains(&s) {
+                            if !q.options.iter().any(|o| o.id == s) {
+                                return Err(anyhow!("Unknown option id '{s}' for '{}'", q.id));
+                            }
+                            q_ids.push(s);
+                        }
+                    }
+                    let q_custom = ans
+                        .custom_text
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    if q_custom.is_some() && !q.allow_custom {
+                        return Err(anyhow!("Custom text is not enabled for '{}'", q.id));
+                    }
+                    if !q.allow_multiple && q_ids.len() > 1 {
+                        return Err(anyhow!("Multiple selections are not allowed for '{}'", q.id));
+                    }
+                    if q_ids.is_empty() && q_custom.is_none() {
+                        return Err(anyhow!("Question '{}' requires a selection or custom answer", q.id));
+                    }
+                    validated_answers.push(BatchQuestionAnswer {
+                        question_id: q.id.clone(),
+                        selected_ids: q_ids,
+                        custom_text: q_custom,
+                    });
+                }
+            } else {
+                for sid in &clean_ids {
+                    if !existing.payload.options.iter().any(|o| o.id == *sid) {
+                        return Err(anyhow!("Unknown choice option id '{sid}'"));
+                    }
+                }
+                if clean_custom.is_some() && !existing.payload.allow_custom {
+                    return Err(anyhow!("Custom text is not enabled for this choice"));
+                }
+                if !existing.payload.allow_multiple && clean_ids.len() > 1 {
+                    return Err(anyhow!("Multiple selections are not allowed for this choice"));
+                }
+                if clean_ids.is_empty() && clean_custom.is_none() {
+                    return Err(anyhow!("At least one option or custom text is required"));
                 }
             }
-            if clean_custom.is_some() && !existing.payload.allow_custom {
-                return Err(anyhow!("Custom text is not enabled for this choice"));
-            }
-            if !existing.payload.allow_multiple && clean_ids.len() > 1 {
-                return Err(anyhow!("Multiple selections are not allowed for this choice"));
-            }
-            if clean_ids.is_empty() && clean_custom.is_none() {
-                return Err(anyhow!("At least one option or custom text is required"));
-            }
-            cw.remove(choice_id).unwrap()
+            (cw.remove(choice_id).unwrap(), validated_answers)
         };
 
         if let Ok(conn) = self.db.conn.lock() {
@@ -4144,6 +4543,7 @@ impl RunManager {
         let _ = waiter.tx.send(Some(UserChoiceResolution {
             selected_ids: clean_ids,
             custom_text: clean_custom,
+            answers: clean_answers,
         }));
         Ok(true)
     }
@@ -4244,6 +4644,7 @@ impl RunManager {
             options: options.clone(),
             allow_multiple,
             allow_custom,
+            questions: Vec::new(),
         };
 
         if *cancel_rx.borrow() {
@@ -4357,6 +4758,215 @@ impl RunManager {
             Some(bot_name),
             Some(tc_id),
             &format!("User selected choice for: {title}"),
+            None,
+            resolved_json.clone(),
+        );
+        Ok((serde_json::to_string_pretty(&resolved_json)?, None, None))
+    }
+
+    pub async fn await_batch_questions(
+        &self,
+        run_id: &str,
+        tc_id: &str,
+        bot_name: &str,
+        args: &Value,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Result<(String, Option<String>, Option<BTreeMap<String, Option<String>>>)> {
+        let title = args
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Clarification Questions")
+            .to_string();
+        let raw_questions = args
+            .get("questions")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if raw_questions.is_empty() {
+            return Err(anyhow!("ask_questions_batch requires a non-empty 'questions' array"));
+        }
+
+        let mut questions: Vec<BatchQuestionItem> = Vec::new();
+        for (q_idx, q_item) in raw_questions.into_iter().take(8).enumerate() {
+            let q_text = q_item
+                .get("question")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("Question {} requires non-empty 'question' text", q_idx + 1))?
+                .to_string();
+            let q_id = q_item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| format!("q_{}", q_idx + 1));
+            let allow_multiple = q_item
+                .get("allow_multiple")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let allow_custom = q_item
+                .get("allow_custom")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let raw_opts = q_item
+                .get("options")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let mut opts: Vec<UserChoiceOption> = Vec::new();
+            let mut seen_ids = HashSet::new();
+            for (o_idx, opt) in raw_opts.into_iter().enumerate() {
+                let Some(label) = opt
+                    .get("label")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                else {
+                    continue;
+                };
+                let mut oid = opt
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("opt_{}", o_idx + 1));
+                while !seen_ids.insert(oid.clone()) {
+                    oid.push_str("_x");
+                }
+                let description = opt
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                opts.push(UserChoiceOption { id: oid, label, description });
+            }
+            if opts.is_empty() && !allow_custom {
+                return Err(anyhow!("Question '{}' needs at least one option", q_id));
+            }
+            questions.push(BatchQuestionItem {
+                id: q_id,
+                question: q_text,
+                options: opts,
+                allow_multiple,
+                allow_custom,
+            });
+        }
+
+        let choice_id = format!("choice_{}", uuid::Uuid::new_v4().simple());
+        let first_q = questions.first().cloned().unwrap();
+        let payload = UserChoiceRequestPayload {
+            choice_id: choice_id.clone(),
+            run_id: run_id.to_string(),
+            tool_call_id: tc_id.to_string(),
+            title: title.clone(),
+            question: first_q.question.clone(),
+            options: first_q.options.clone(),
+            allow_multiple: first_q.allow_multiple,
+            allow_custom: first_q.allow_custom,
+            questions: questions.clone(),
+        };
+
+        if *cancel_rx.borrow() {
+            return Err(anyhow!("Run canceled while waiting for batch questions"));
+        }
+        {
+            let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+            let _ = conn.execute(
+                "UPDATE runs SET status = 'waiting_choice' WHERE id = ?1 AND status = 'running'",
+                params![run_id],
+            );
+        }
+
+        let (tx, rx) = oneshot::channel::<Option<UserChoiceResolution>>();
+        {
+            let mut cw = self
+                .choice_waiters
+                .lock()
+                .map_err(|_| anyhow!("Choice waiter lock"))?;
+            cw.insert(
+                choice_id.clone(),
+                ChoiceWaiter {
+                    run_id: run_id.to_string(),
+                    tool_call_id: tc_id.to_string(),
+                    payload: payload.clone(),
+                    tx,
+                },
+            );
+        }
+        let _ = self.emit_event(
+            run_id,
+            "user_choice_requested",
+            Some(bot_name),
+            Some(tc_id),
+            &format!("Waiting for operator clarification: {title}"),
+            None,
+            serde_json::to_value(&payload)?,
+        );
+
+        let mut rx_cancel = cancel_rx;
+        let resolution = tokio::select! {
+            res = rx => res.ok().flatten(),
+            _ = async {
+                while !*rx_cancel.borrow() {
+                    if rx_cancel.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            } => None,
+        };
+        if let Ok(mut cw) = self.choice_waiters.lock() {
+            cw.remove(&choice_id);
+        }
+        let Some(res) = resolution else {
+            return Err(anyhow!("Run canceled while waiting for batch questions"));
+        };
+        if let Ok(conn) = self.db.conn.lock() {
+            let _ = conn.execute(
+                "UPDATE runs SET status = 'running' WHERE id = ?1 AND status = 'waiting_choice'",
+                params![run_id],
+            );
+        }
+
+        let enriched_answers: Vec<Value> = res
+            .answers
+            .iter()
+            .map(|a| {
+                let labels: Vec<String> = questions
+                    .iter()
+                    .find(|q| q.id == a.question_id)
+                    .map(|q| {
+                        a.selected_ids
+                            .iter()
+                            .filter_map(|sid| q.options.iter().find(|o| o.id == *sid).map(|o| o.label.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                json!({
+                    "question_id": a.question_id,
+                    "selected_ids": a.selected_ids,
+                    "selected_labels": labels,
+                    "custom_text": a.custom_text,
+                })
+            })
+            .collect();
+
+        let resolved_json = json!({
+            "choice_id": choice_id,
+            "answers": enriched_answers,
+        });
+        let _ = self.emit_event(
+            run_id,
+            "user_choice_resolved",
+            Some(bot_name),
+            Some(tc_id),
+            &format!("Operator answered {} question(s): {title}", enriched_answers.len()),
             None,
             resolved_json.clone(),
         );
@@ -7321,6 +7931,358 @@ impl RunManager {
                     .await?;
                     (serde_json::to_string_pretty(&res)?, None, None)
                 }
+                "update_focus" => {
+                    let focus = args
+                        .get("focus")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| anyhow!("update_focus requires non-empty 'focus'"))?;
+                    let _ = self.emit_event(
+                        run_id,
+                        "focus_updated",
+                        Some(bot_name),
+                        Some(tc_id),
+                        focus,
+                        None,
+                        json!({ "focus": focus }),
+                    );
+                    (json!({ "ok": true, "focus": focus }).to_string(), None, None)
+                }
+                "update_steps" => {
+                    let steps = args.get("steps").cloned().unwrap_or(json!([]));
+                    {
+                        let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+                        conn.execute(
+                            "INSERT INTO run_plans(run_id, steps_json, updated_at) VALUES (?1,?2,?3)
+                             ON CONFLICT(run_id) DO UPDATE SET steps_json=excluded.steps_json, updated_at=excluded.updated_at",
+                            params![run_id, steps.to_string(), Utc::now().to_rfc3339()],
+                        )?;
+                    }
+                    let _ = self.emit_event(
+                        run_id,
+                        "plan_updated",
+                        Some(bot_name),
+                        Some(tc_id),
+                        "Execution steps updated",
+                        None,
+                        json!({ "steps": steps, "source": "update_steps" }),
+                    );
+                    (json!({ "ok": true, "steps": steps }).to_string(), None, None)
+                }
+                "create_artifact" => {
+                    let conv_id: Option<String> = self
+                        .db
+                        .conn
+                        .lock()
+                        .ok()
+                        .and_then(|c| {
+                            c.query_row(
+                                "SELECT conversation_id FROM runs WHERE id = ?1 LIMIT 1",
+                                params![run_id],
+                                |r| r.get(0),
+                            )
+                            .ok()
+                        });
+                    let art_type = args.get("artifact_type").and_then(|v| v.as_str()).unwrap_or("plan");
+                    let title = args.get("title").and_then(|v| v.as_str()).unwrap_or("Artifact");
+                    let summary = args.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+                    let content_md = args.get("content_md").and_then(|v| v.as_str()).unwrap_or("");
+                    let request_feedback = args.get("request_feedback").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let wait_for_approval = args.get("wait_for_approval").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let mirror = args.get("mirror_to_workspace").and_then(|v| v.as_bool()).unwrap_or(true);
+                    let mut art = crate::agent_ide::create_workspace_artifact(
+                        &self.db,
+                        Some(workspace_root),
+                        conv_id.as_deref(),
+                        Some(run_id),
+                        art_type,
+                        title,
+                        summary,
+                        content_md,
+                        request_feedback,
+                        mirror,
+                    )?;
+                    let _ = self.emit_event(
+                        run_id,
+                        "artifact_updated",
+                        Some(bot_name),
+                        Some(tc_id),
+                        &format!("Artifact created: {}", art.title),
+                        Some(&art.id),
+                        serde_json::to_value(&art)?,
+                    );
+                    if art.request_feedback && wait_for_approval {
+                        if let Some(dec) = self
+                            .await_artifact_review_if_requested(run_id, tc_id, bot_name, &art, cancel_rx.clone())
+                            .await?
+                        {
+                            art.status = dec.decision;
+                            art.feedback_note = dec.note;
+                        }
+                    }
+                    (serde_json::to_string_pretty(&art)?, None, None)
+                }
+                "update_artifact" => {
+                    let aid = args
+                        .get("artifact_id")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| anyhow!("artifact_id is required"))?;
+                    let title = args.get("title").and_then(|v| v.as_str());
+                    let summary = args.get("summary").and_then(|v| v.as_str());
+                    let content_md = args.get("content_md").and_then(|v| v.as_str()).unwrap_or("");
+                    let request_feedback = args.get("request_feedback").and_then(|v| v.as_bool());
+                    let wait_for_approval = args.get("wait_for_approval").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let mirror = args.get("mirror_to_workspace").and_then(|v| v.as_bool()).unwrap_or(true);
+                    let mut art = crate::agent_ide::update_workspace_artifact(
+                        &self.db,
+                        Some(workspace_root),
+                        aid,
+                        title,
+                        summary,
+                        content_md,
+                        request_feedback,
+                        mirror,
+                    )?;
+                    let _ = self.emit_event(
+                        run_id,
+                        "artifact_updated",
+                        Some(bot_name),
+                        Some(tc_id),
+                        &format!("Artifact updated (v{}): {}", art.version, art.title),
+                        Some(&art.id),
+                        serde_json::to_value(&art)?,
+                    );
+                    if art.request_feedback && wait_for_approval {
+                        if let Some(dec) = self
+                            .await_artifact_review_if_requested(run_id, tc_id, bot_name, &art, cancel_rx.clone())
+                            .await?
+                        {
+                            art.status = dec.decision;
+                            art.feedback_note = dec.note;
+                        }
+                    }
+                    (serde_json::to_string_pretty(&art)?, None, None)
+                }
+                "ask_questions_batch" => {
+                    self.await_batch_questions(run_id, tc_id, bot_name, args, cancel_rx)
+                        .await?
+                }
+                "browser_snapshot_refs" => {
+                    let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("snapshot");
+                    let url_opt = args.get("url").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+                    let take_shot = args.get("take_screenshot").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let mut steps: Vec<BrowserStepAction> = Vec::new();
+                    if let Some(u) = url_opt {
+                        steps.push(BrowserStepAction {
+                            action: "open".into(),
+                            role: None,
+                            label: None,
+                            selector: None,
+                            value: None,
+                            url: Some(u.to_string()),
+                            screenshot_version: None,
+                            coords: None,
+                            ref_id: None,
+                            settle_ms: None,
+                        });
+                    }
+                    match mode {
+                        "act_ref" => {
+                            let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("click_ref");
+                            steps.push(BrowserStepAction {
+                                action: if act == "type_ref" { "type_ref".into() } else { "click_ref".into() },
+                                role: None,
+                                label: None,
+                                selector: None,
+                                value: args.get("value").and_then(|v| v.as_str()).map(String::from),
+                                url: None,
+                                screenshot_version: None,
+                                coords: None,
+                                ref_id: args.get("ref_id").and_then(|v| v.as_str()).map(String::from),
+                                settle_ms: Some(250),
+                            });
+                        }
+                        "reload_verify" => {
+                            steps.push(BrowserStepAction {
+                                action: "reload_and_verify".into(),
+                                role: if take_shot { Some("screenshot".into()) } else { None },
+                                label: None,
+                                selector: None,
+                                value: args.get("expect_text").and_then(|v| v.as_str()).map(String::from),
+                                url: None,
+                                screenshot_version: None,
+                                coords: None,
+                                ref_id: None,
+                                settle_ms: Some(450),
+                            });
+                        }
+                        _ => {
+                            steps.push(BrowserStepAction {
+                                action: "snapshot_refs".into(),
+                                role: None,
+                                label: None,
+                                selector: None,
+                                value: None,
+                                url: None,
+                                screenshot_version: None,
+                                coords: None,
+                                ref_id: None,
+                                settle_ms: None,
+                            });
+                        }
+                    }
+                    if take_shot && mode != "reload_verify" {
+                        steps.push(BrowserStepAction {
+                            action: "screenshot".into(),
+                            role: None,
+                            label: None,
+                            selector: None,
+                            value: None,
+                            url: None,
+                            screenshot_version: None,
+                            coords: None,
+                            ref_id: None,
+                            settle_ms: None,
+                        });
+                    }
+                    let confirmed = args.get("confirmed").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let explicit_headless = args.get("headless").and_then(|v| v.as_bool()).or(Some(true));
+                    let requested_pid = args
+                        .get("profile_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    let resolved_profile = browser_cdp::resolve_browser_run_profile_target(
+                        &self.db,
+                        &self.browser_cdp,
+                        requested_pid.as_deref(),
+                        None,
+                    )
+                    .await;
+                    let worker_path = crate::browser::default_worker_script(&self.runtime_dir);
+                    let art_dir = std::env::temp_dir()
+                        .join("geminibots-browser")
+                        .join(run_id)
+                        .to_string_lossy()
+                        .to_string();
+                    let report = run_isolated_browser_session(
+                        &worker_path,
+                        BrowserRunRequest {
+                            context_id: format!("refs_{tc_id}"),
+                            allowed_origins: Vec::new(),
+                            steps,
+                            artifact_dir: art_dir,
+                            headless: explicit_headless,
+                            profile_dir: if resolved_profile.cdp_url.is_some() { None } else { resolved_profile.profile_dir },
+                            profile_id: resolved_profile.profile_id,
+                            cdp_url: resolved_profile.cdp_url,
+                            viewport: None,
+                            confirmed,
+                        },
+                    )
+                    .await?;
+                    if report.ok {
+                        if let Ok(mut tm) = self.run_telemetry.lock() {
+                            let t = tm.entry(run_id.to_string()).or_default();
+                            t.saw_post_edit_verify = true;
+                        }
+                    }
+                    (serde_json::to_string_pretty(&report)?, None, None)
+                }
+                "run_workflow" => {
+                    let wf_name = args.get("name").and_then(|v| v.as_str()).unwrap_or("Workflow Run");
+                    let _ = self.emit_event(
+                        run_id,
+                        "workflow_started",
+                        Some(bot_name),
+                        Some(tc_id),
+                        &format!("Running workflow: {wf_name}"),
+                        None,
+                        json!({ "name": wf_name }),
+                    );
+                    let rec = crate::agent_ide::execute_codebase_workflow(
+                        &self.db,
+                        workspace_root,
+                        Some(run_id),
+                        args,
+                    )
+                    .await?;
+                    let _ = self.emit_event(
+                        run_id,
+                        "workflow_completed",
+                        Some(bot_name),
+                        Some(tc_id),
+                        &format!("Workflow '{}' {}", rec.name, rec.status),
+                        None,
+                        serde_json::to_value(&rec)?,
+                    );
+                    (serde_json::to_string_pretty(&rec)?, None, None)
+                }
+                "knowledge_ops" => {
+                    let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
+                    let ws_str = workspace_root.to_string_lossy().to_string();
+                    let res = match action {
+                        "save" => {
+                            let cat = args.get("category").and_then(|v| v.as_str()).unwrap_or("convention");
+                            let title = args.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                            let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                            let tags: Vec<String> = args
+                                .get("tags")
+                                .and_then(|v| v.as_array())
+                                .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                                .unwrap_or_default();
+                            let conf = args.get("confidence").and_then(|v| v.as_f64());
+                            let rec = crate::agent_ide::save_knowledge(
+                                &self.db,
+                                Some(&ws_str),
+                                cat,
+                                title,
+                                content,
+                                &tags,
+                                Some(run_id),
+                                conf,
+                            )?;
+                            serde_json::to_value(&rec)?
+                        }
+                        "search" => {
+                            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+                            let hits = crate::agent_ide::search_knowledge(&self.db, Some(&ws_str), q, limit)?;
+                            json!({ "ok": true, "items": hits })
+                        }
+                        "delete" => {
+                            let kid = args.get("id").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("id required"))?;
+                            let deleted = crate::agent_ide::delete_knowledge(&self.db, kid)?;
+                            json!({ "ok": true, "deleted": deleted })
+                        }
+                        "distill_agents_md" => crate::agent_ide::distill_agents_md(&self.db, workspace_root)?,
+                        _ => {
+                            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(30) as usize;
+                            let items = crate::agent_ide::list_knowledge(&self.db, Some(&ws_str), limit)?;
+                            json!({ "ok": true, "items": items })
+                        }
+                    };
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "inspect_media" => {
+                    let res = crate::agent_ide::inspect_media_file(workspace_root, args).await?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "ci_watch_and_fix" => {
+                    let rec = crate::agent_ide::run_ci_watch_and_fix(&self.db, workspace_root, args).await?;
+                    let _ = self.emit_event(
+                        run_id,
+                        "ci_watch_updated",
+                        Some(bot_name),
+                        Some(tc_id),
+                        &format!("CI watch ({}): {}", rec.repo, rec.status),
+                        None,
+                        serde_json::to_value(&rec)?,
+                    );
+                    (serde_json::to_string_pretty(&rec)?, None, None)
+                }
                 other => return Err(anyhow!("Closed tool registry: unknown tool '{other}'")),
             };
 
@@ -8525,6 +9487,11 @@ impl RunManager {
         }
         for mem_section in load_memory_brain_sections(&self.db, req.workspace_root.as_deref()) {
             harness_context_parts.push(mem_section);
+        }
+        let knowledge_section =
+            crate::agent_ide::format_knowledge_prompt_section(&self.db, req.workspace_root.as_deref());
+        if !knowledge_section.is_empty() {
+            harness_context_parts.push(knowledge_section);
         }
         let (instincts_block, applied_instinct_ids) = crate::harness::select_relevant_instincts_prompt(
             &self.db,

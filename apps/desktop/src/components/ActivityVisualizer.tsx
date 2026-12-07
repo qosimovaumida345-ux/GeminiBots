@@ -12,9 +12,11 @@ import {
   Loader2,
   ChevronDown,
   ChevronRight,
+  Crosshair,
   Wrench,
 } from 'lucide-react';
 import type { RunEvent } from '../lib/runtime';
+import type { PlanStepItem } from './LivePlanAndSubagents';
 
 export const StudioStatusIcon: React.FC<{ active?: boolean; size?: number }> = ({
   active = false,
@@ -285,11 +287,17 @@ export const ActivityVisualizer: React.FC<{
   state: 'idle' | 'running' | 'waiting' | 'error';
   statusText: string;
   recentEvents: RunEvent[];
-}> = ({ state, statusText, recentEvents }) => {
+  focusText?: string | null;
+  planSteps?: PlanStepItem[];
+}> = ({ state, statusText, recentEvents, focusText = null, planSteps = [] }) => {
   const [traceExpanded, setTraceExpanded] = useState(false);
   const [openOutputs, setOpenOutputs] = useState<Record<string, boolean>>({});
 
   const traceSteps = useMemo(() => extractLiveToolTrace(recentEvents), [recentEvents]);
+  const doneSteps = planSteps.filter((s) => s.status === 'done').length;
+  const activeStep = planSteps.find((s) => s.status === 'in_progress');
+  const resolvedFocus = (focusText && focusText.trim()) || (activeStep?.title ?? '');
+  const hasFocusPill = Boolean(resolvedFocus || planSteps.length > 0);
   const harnessNotices = useMemo(() => {
     const out: Array<{ key: string; label: string; tone: string }> = [];
     for (const ev of recentEvents.slice(-12)) {
@@ -304,7 +312,7 @@ export const ActivityVisualizer: React.FC<{
     return out.slice(-3);
   }, [recentEvents]);
 
-  if (!statusText && state === 'idle' && traceSteps.length === 0 && harnessNotices.length === 0) return null;
+  if (!statusText && state === 'idle' && traceSteps.length === 0 && harnessNotices.length === 0 && !hasFocusPill) return null;
 
   const latestToolEvent = [...recentEvents]
     .reverse()
@@ -360,6 +368,17 @@ export const ActivityVisualizer: React.FC<{
               {n.label}
             </span>
           ))}
+          {hasFocusPill && (
+            <span className="live-focus-pill" data-testid="live-focus-pill">
+              <Crosshair size={11} />
+              <span>{resolvedFocus || 'Executing steps'}</span>
+              {planSteps.length > 0 && (
+                <span className="live-focus-counter">
+                  {doneSteps}/{planSteps.length}
+                </span>
+              )}
+            </span>
+          )}
         </div>
         {traceSteps.length > 5 && (
           <button

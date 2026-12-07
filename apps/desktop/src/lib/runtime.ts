@@ -470,6 +470,20 @@ export interface UserChoiceOption {
   description?: string | null;
 }
 
+export interface BatchQuestionItem {
+  id: string;
+  question: string;
+  options: UserChoiceOption[];
+  allow_multiple?: boolean;
+  allow_custom?: boolean;
+}
+
+export interface BatchQuestionAnswer {
+  question_id: string;
+  selected_ids: string[];
+  custom_text?: string;
+}
+
 export interface UserChoiceRequestPayload {
   choice_id: string;
   run_id: string;
@@ -479,12 +493,14 @@ export interface UserChoiceRequestPayload {
   options: UserChoiceOption[];
   allow_multiple?: boolean;
   allow_custom?: boolean;
+  questions?: BatchQuestionItem[];
 }
 
 export interface SubmitUserChoicePayload {
   choice_id: string;
   selected_ids: string[];
   custom_text?: string;
+  answers?: BatchQuestionAnswer[];
 }
 
 export interface PreviewStatus {
@@ -2903,6 +2919,158 @@ export class RuntimeApiClient {
       body: JSON.stringify({ proposed_prompt: proposedPrompt }),
     });
   }
+
+  async listWorkspaceArtifacts(opts?: {
+    workspaceRoot?: string | null;
+    conversationId?: string | null;
+    limit?: number;
+  }): Promise<{ ok: boolean; artifacts: WorkspaceArtifactRecord[] }> {
+    const qs = new URLSearchParams();
+    if (opts?.workspaceRoot?.trim()) qs.set('workspace_root', opts.workspaceRoot.trim());
+    if (opts?.conversationId?.trim()) qs.set('conversation_id', opts.conversationId.trim());
+    if (opts?.limit) qs.set('limit', String(opts.limit));
+    const q = qs.toString();
+    return this.req(`/api/workspace-artifacts${q ? `?${q}` : ''}`);
+  }
+
+  async createWorkspaceArtifact(payload: {
+    workspace_root?: string | null;
+    conversation_id?: string | null;
+    run_id?: string | null;
+    artifact_type?: string;
+    title: string;
+    summary?: string;
+    content_md: string;
+    request_feedback?: boolean;
+    mirror_to_workspace?: boolean;
+  }): Promise<{ ok: boolean; artifact: WorkspaceArtifactRecord }> {
+    return this.req('/api/workspace-artifacts', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async getWorkspaceArtifact(id: string): Promise<{ ok: boolean; artifact: WorkspaceArtifactRecord }> {
+    return this.req(`/api/workspace-artifacts/${encodeURIComponent(id)}`);
+  }
+
+  async reviewWorkspaceArtifact(
+    id: string,
+    decision: 'approve' | 'request_changes',
+    note?: string,
+  ): Promise<{ ok: boolean; artifact: WorkspaceArtifactRecord }> {
+    return this.req(`/api/workspace-artifacts/${encodeURIComponent(id)}/review`, {
+      method: 'POST',
+      body: JSON.stringify({ decision, ...(note?.trim() ? { note: note.trim() } : {}) }),
+    });
+  }
+
+  async getMissionControl(workspaceRoot?: string | null): Promise<MissionControlSnapshot> {
+    const qs =
+      workspaceRoot && workspaceRoot.trim()
+        ? `?workspace_root=${encodeURIComponent(workspaceRoot.trim())}`
+        : '';
+    return this.req(`/api/mission-control${qs}`);
+  }
+
+  async stopMissionBgShell(shellId: string): Promise<{ ok: boolean; shell_id: string; status: string }> {
+    return this.req('/api/mission-control/bg-shell/stop', {
+      method: 'POST',
+      body: JSON.stringify({ shell_id: shellId }),
+    });
+  }
+
+  async listKnowledge(
+    workspaceRoot?: string | null,
+    query?: string,
+  ): Promise<{ ok: boolean; items: WorkspaceKnowledgeRecord[] }> {
+    const qs = new URLSearchParams();
+    if (workspaceRoot?.trim()) qs.set('workspace_root', workspaceRoot.trim());
+    if (query?.trim()) qs.set('query', query.trim());
+    const q = qs.toString();
+    return this.req(`/api/knowledge${q ? `?${q}` : ''}`);
+  }
+
+  async saveKnowledge(payload: {
+    workspace_root?: string | null;
+    category?: string;
+    title: string;
+    content: string;
+    tags?: string[];
+    confidence?: number;
+  }): Promise<{ ok: boolean; item: WorkspaceKnowledgeRecord }> {
+    return this.req('/api/knowledge', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async deleteKnowledge(id: string): Promise<{ ok: boolean; deleted: boolean }> {
+    return this.req(`/api/knowledge/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  }
+
+  async distillAgentsMd(workspaceRoot: string): Promise<{ ok: boolean; path: string; entries_written: number; bytes: number }> {
+    return this.req('/api/knowledge/distill', {
+      method: 'POST',
+      body: JSON.stringify({ workspace_root: workspaceRoot }),
+    });
+  }
+
+  async listWorkflows(workspaceRoot?: string | null): Promise<{ ok: boolean; workflows: WorkflowRunRecord[] }> {
+    const qs =
+      workspaceRoot && workspaceRoot.trim()
+        ? `?workspace_root=${encodeURIComponent(workspaceRoot.trim())}`
+        : '';
+    return this.req(`/api/workflows${qs}`);
+  }
+
+  async runWorkflow(payload: {
+    workspace_root: string;
+    name?: string;
+    language?: string;
+    script?: string;
+    inputs?: Record<string, unknown>;
+    stages?: Array<{ name: string; command: string; args?: string[]; parallel?: boolean }>;
+  }): Promise<{ ok: boolean; workflow: WorkflowRunRecord }> {
+    return this.req('/api/workflows/run', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async inspectMedia(payload: {
+    workspace_root: string;
+    path: string;
+    mode?: 'metadata' | 'extract_frames';
+    max_frames?: number;
+    include_preview?: boolean;
+  }): Promise<MediaInspectResult> {
+    return this.req('/api/media/inspect', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async listCiWatches(workspaceRoot?: string | null): Promise<{ ok: boolean; sessions: CiWatchSessionRecord[] }> {
+    const qs =
+      workspaceRoot && workspaceRoot.trim()
+        ? `?workspace_root=${encodeURIComponent(workspaceRoot.trim())}`
+        : '';
+    return this.req(`/api/ci/watch${qs}`);
+  }
+
+  async triggerCiWatch(payload: {
+    workspace_root: string;
+    action?: string;
+    branch?: string;
+    gh_run_id?: number;
+    raw_log?: string;
+  }): Promise<{ ok: boolean; session: CiWatchSessionRecord }> {
+    return this.req('/api/ci/watch', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
 }
 
 export interface SkillInstallPayload {
@@ -3975,7 +4143,10 @@ export interface CloudPendingPatch {
   path: string;
   action: 'upsert' | 'delete' | string;
   content?: string;
+  before_content?: string;
   unified_diff: string;
+  added_lines?: number;
+  removed_lines?: number;
   summary: string;
   status: 'pending' | 'applied' | 'rejected' | string;
   created_at: string;
@@ -3991,6 +4162,7 @@ export interface CloudRunLink {
   bot_name?: string | null;
   last_synced_seq: number;
   status: 'running' | 'reconnecting' | 'completed' | 'failed' | 'canceled' | string;
+  permission_profile?: string;
   pending_patches: CloudPendingPatch[];
   error_message?: string | null;
   created_at: string;
@@ -4088,4 +4260,146 @@ export interface MessageFeedbackRecord {
   vote: 'up' | 'down';
   note?: string | null;
   updated_at: string;
+}
+
+export interface WorkspaceArtifactRecord {
+  id: string;
+  conversation_id?: string | null;
+  run_id?: string | null;
+  workspace_scope: string;
+  artifact_type: 'plan' | 'walkthrough' | 'task' | 'spec' | 'report' | string;
+  title: string;
+  summary: string;
+  content_md: string;
+  status: 'draft' | 'pending_review' | 'approved' | 'changes_requested' | string;
+  request_feedback: boolean;
+  feedback_note?: string | null;
+  version: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkspaceKnowledgeRecord {
+  id: string;
+  workspace_scope: string;
+  category: string;
+  title: string;
+  content: string;
+  tags: string[];
+  source_run_id?: string | null;
+  confidence: number;
+  usage_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkflowRunRecord {
+  id: string;
+  run_id?: string | null;
+  workspace_scope: string;
+  name: string;
+  language: string;
+  status: string;
+  steps_json: Array<Record<string, any>>;
+  result_json: Record<string, any>;
+  stdout: string;
+  stderr: string;
+  duration_ms: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CiWatchSessionRecord {
+  id: string;
+  workspace_scope: string;
+  repo: string;
+  branch: string;
+  gh_run_id?: number | null;
+  status: string;
+  diagnosis_json: Record<string, any>;
+  fix_plan_md: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MediaInspectResult {
+  ok: boolean;
+  kind: 'image' | 'pdf' | 'video' | 'binary' | string;
+  path: string;
+  format?: string;
+  size_bytes: number;
+  sha256: string;
+  width?: number | null;
+  height?: number | null;
+  aspect_ratio?: number | null;
+  pages?: number;
+  text_excerpt?: string;
+  duration_sec?: number | null;
+  codec?: string | null;
+  frames?: Array<{ path: string; timestamp_sec: number }>;
+  note?: string | null;
+  preview_data_url?: string | null;
+}
+
+export interface MissionControlSnapshot {
+  generated_at: string;
+  workspace_root?: string | null;
+  counts: {
+    local_runs: number;
+    active_local_runs: number;
+    cloud_runs: number;
+    active_cloud_runs: number;
+    swarm_tasks: number;
+    bg_shells: number;
+    ports: number;
+    pending_approvals: number;
+    pending_cloud_diffs: number;
+    artifacts: number;
+    pending_artifacts: number;
+    workflows: number;
+    knowledge: number;
+    ci_watches: number;
+  };
+  local_runs: Array<{
+    id: string;
+    conversation_id: string;
+    bot_id: string;
+    bot_name: string;
+    model_id: string;
+    status: string;
+    execution_mode: string;
+    started_at: string;
+    ended_at?: string | null;
+    conversation_title?: string | null;
+  }>;
+  cloud_runs: CloudRunLink[];
+  swarm_tasks: Array<{
+    id: string;
+    run_id: string;
+    bot_name: string;
+    role: string;
+    status: string;
+    summary?: string | null;
+    created_at: string;
+  }>;
+  pending_approvals: Array<{
+    id: string;
+    run_id: string;
+    tool_name: string;
+    title: string;
+    summary: string;
+    created_at: string;
+  }>;
+  pending_cloud_diffs: Array<{
+    cloud_run_id: string;
+    conversation_id: string;
+    count: number;
+    patches: CloudPendingPatch[];
+  }>;
+  bg_shells: BackgroundShellSummary[];
+  ports: ListeningPortInfo[];
+  artifacts: WorkspaceArtifactRecord[];
+  workflows: WorkflowRunRecord[];
+  knowledge: WorkspaceKnowledgeRecord[];
+  ci_watches: CiWatchSessionRecord[];
 }

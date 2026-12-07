@@ -413,6 +413,18 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/schedules/:id/pause", post(api_pause_schedule))
         .route("/api/artifacts/:id", get(api_get_artifact))
         .route("/api/artifacts/:id/raw", get(api_get_artifact_raw))
+        .route("/api/workspace-artifacts", get(api_list_workspace_artifacts).post(api_create_workspace_artifact))
+        .route("/api/workspace-artifacts/:id", get(api_get_workspace_artifact))
+        .route("/api/workspace-artifacts/:id/review", post(api_review_workspace_artifact))
+        .route("/api/mission-control", get(api_get_mission_control))
+        .route("/api/mission-control/bg-shell/stop", post(api_stop_mission_bg_shell))
+        .route("/api/knowledge", get(api_list_knowledge).post(api_save_knowledge))
+        .route("/api/knowledge/:id", delete(api_delete_knowledge))
+        .route("/api/knowledge/distill", post(api_distill_knowledge_agents))
+        .route("/api/workflows", get(api_list_workflows))
+        .route("/api/workflows/run", post(api_run_workflow))
+        .route("/api/media/inspect", post(api_inspect_media))
+        .route("/api/ci/watch", get(api_list_ci_watch).post(api_run_ci_watch))
         .layer(cors)
         .with_state(state)
 }
@@ -1932,6 +1944,10 @@ async fn start_run(
             .unwrap_or_else(|_| "\"execute\"".to_string())
             .trim_matches('"')
             .to_string();
+        let perm_profile_str = serde_json::to_string(&req.permission_profile)
+            .unwrap_or_else(|_| "\"auto_approve\"".to_string())
+            .trim_matches('"')
+            .to_string();
         let _ = crate::cloud_sync::start_cloud_run_from_local(
             state.db.clone(),
             state.runs.clone(),
@@ -1942,6 +1958,7 @@ async fn start_run(
                 bot_id: Some(resolved_bot_id),
                 bot_name: resolved_bot_name,
                 execution_mode: exec_mode_str,
+                permission_profile: perm_profile_str,
                 model_id: req.model_id.clone(),
                 reasoning_effort: req.reasoning_effort.clone(),
                 user_prompt: req.user_prompt.clone(),
@@ -2092,6 +2109,8 @@ struct SubmitRunChoiceBody {
     selected_ids: Vec<String>,
     #[serde(default)]
     custom_text: Option<String>,
+    #[serde(default)]
+    answers: Option<Vec<crate::models::BatchQuestionAnswer>>,
 }
 
 async fn api_submit_run_choice(
@@ -2103,11 +2122,12 @@ async fn api_submit_run_choice(
     check_auth(&state, &headers)?;
     let resolved = state
         .runs
-        .resolve_user_choice(
+        .resolve_user_choice_with_answers(
             &id,
             body.choice_id.trim(),
             body.selected_ids,
             body.custom_text,
+            body.answers.unwrap_or_default(),
         )
         .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))))?;
     if !resolved {
@@ -2275,11 +2295,36 @@ async fn api_steer_run(
             Json(json!({ "error": "Steering message cannot be empty" })),
         ));
     }
-    if !state.runs.push_steering_note(&run_id, msg) {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(json!({ "error": "Run is not active for live steering" })),
-        ));
+    if !state.runs.push_steering_note(&run_id, msg.clone()) {
+        match crate::cloud_sync::steer_cloud_run(
+            &state.db,
+            Some(&state.runs),
+            &run_id,
+            &msg,
+        )
+        .await
+        {
+            Ok(true) => {
+                return Ok(Json(json!({
+                    "ok": true,
+                    "run_id": run_id,
+                    "queued": true,
+                    "cloud_run": true
+                })));
+            }
+            Ok(false) => {
+                return Err((
+                    StatusCode::CONFLICT,
+                    Json(json!({ "error": "Run is not active for live steering" })),
+                ));
+            }
+            Err(err) => {
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "error": format!("Cloud steering failed: {err}") })),
+                ));
+            }
+        }
     }
     Ok(Json(json!({ "ok": true, "run_id": run_id, "queued": true })))
 }
@@ -10596,6 +10641,349 @@ async fn api_chrome_ext_result(
     Ok(Json(json!({ "ok": true, "accepted": accepted })))
 }
 
+#[derive(Deserialize)]
+struct WorkspaceScopeQuery {
+    workspace_root: Option<String>,
+    conversation_id: Option<String>,
+    query: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct CreateWorkspaceArtifactBody {
+    workspace_root: Option<String>,
+    conversation_id: Option<String>,
+    run_id: Option<String>,
+    artifact_type: Option<String>,
+    title: String,
+    summary: Option<String>,
+    content_md: String,
+    #[serde(default)]
+    request_feedback: bool,
+    #[serde(default = "default_mirror_true_flag")]
+    mirror_to_workspace: bool,
+}
+
+fn default_mirror_true_flag() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct ReviewWorkspaceArtifactBody {
+    decision: String,
+    note: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SaveKnowledgeBody {
+    workspace_root: Option<String>,
+    category: Option<String>,
+    title: String,
+    content: String,
+    #[serde(default)]
+    tags: Vec<String>,
+    source_run_id: Option<String>,
+    confidence: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct DistillKnowledgeBody {
+    workspace_root: String,
+}
+
+#[derive(Deserialize)]
+struct StopBgShellBody {
+    shell_id: String,
+}
+
+#[derive(Deserialize)]
+struct RunWorkflowBody {
+    workspace_root: String,
+    name: Option<String>,
+    language: Option<String>,
+    script: Option<String>,
+    inputs: Option<Value>,
+    stages: Option<Value>,
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct InspectMediaBody {
+    workspace_root: String,
+    path: String,
+    mode: Option<String>,
+    max_frames: Option<u64>,
+    include_preview: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct CiWatchBody {
+    workspace_root: String,
+    action: Option<String>,
+    branch: Option<String>,
+    gh_run_id: Option<i64>,
+    raw_log: Option<String>,
+}
+
+async fn api_list_workspace_artifacts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<WorkspaceScopeQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let list = crate::agent_ide::list_workspace_artifacts(
+        &state.db,
+        q.workspace_root.as_deref(),
+        q.conversation_id.as_deref(),
+        q.limit.unwrap_or(40),
+    )
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "artifacts": list })))
+}
+
+async fn api_create_workspace_artifact(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<CreateWorkspaceArtifactBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let ws_path = b.workspace_root.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from);
+    let art = crate::agent_ide::create_workspace_artifact(
+        &state.db,
+        ws_path.as_deref(),
+        b.conversation_id.as_deref(),
+        b.run_id.as_deref(),
+        b.artifact_type.as_deref().unwrap_or("plan"),
+        &b.title,
+        b.summary.as_deref().unwrap_or(""),
+        &b.content_md,
+        b.request_feedback,
+        b.mirror_to_workspace,
+    )
+    .map_err(err_resp)?;
+    if let Some(ref rid) = art.run_id {
+        let _ = state.runs.emit_event(
+            rid,
+            "artifact_updated",
+            Some("Studio"),
+            None,
+            &format!("Artifact created: {}", art.title),
+            Some(&art.id),
+            serde_json::to_value(&art).unwrap_or_else(|_| json!({})),
+        );
+    }
+    Ok(Json(json!({ "ok": true, "artifact": art })))
+}
+
+async fn api_get_workspace_artifact(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let art = crate::agent_ide::get_workspace_artifact(&state.db, &id)
+        .map_err(err_resp)?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({ "error": "Artifact not found" }))))?;
+    Ok(Json(json!({ "ok": true, "artifact": art })))
+}
+
+async fn api_review_workspace_artifact(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+    Json(b): Json<ReviewWorkspaceArtifactBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let updated = state
+        .runs
+        .resolve_artifact_review(&id, &b.decision, b.note.as_deref())
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))))?;
+    Ok(Json(json!({ "ok": true, "artifact": updated })))
+}
+
+async fn api_get_mission_control(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<WorkspaceScopeQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let snap = crate::agent_ide::build_mission_control_snapshot(
+        &state.db,
+        &state.runs,
+        q.workspace_root.as_deref(),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(snap))
+}
+
+async fn api_stop_mission_bg_shell(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<StopBgShellBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    state
+        .runs
+        .harness
+        .bg_shells
+        .stop_shell(b.shell_id.trim())
+        .map_err(|e| (StatusCode::NOT_FOUND, Json(json!({ "error": e.to_string() }))))?;
+    Ok(Json(json!({ "ok": true, "shell_id": b.shell_id.trim(), "status": "stopped" })))
+}
+
+async fn api_list_knowledge(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<WorkspaceScopeQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let items = if let Some(ref qry) = q.query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        crate::agent_ide::search_knowledge(&state.db, q.workspace_root.as_deref(), qry, q.limit.unwrap_or(20))
+    } else {
+        crate::agent_ide::list_knowledge(&state.db, q.workspace_root.as_deref(), q.limit.unwrap_or(50))
+    }
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "items": items })))
+}
+
+async fn api_save_knowledge(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<SaveKnowledgeBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let rec = crate::agent_ide::save_knowledge(
+        &state.db,
+        b.workspace_root.as_deref(),
+        b.category.as_deref().unwrap_or("convention"),
+        &b.title,
+        &b.content,
+        &b.tags,
+        b.source_run_id.as_deref(),
+        b.confidence,
+    )
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "item": rec })))
+}
+
+async fn api_delete_knowledge(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(id): AxPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let deleted = crate::agent_ide::delete_knowledge(&state.db, &id).map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "deleted": deleted })))
+}
+
+async fn api_distill_knowledge_agents(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<DistillKnowledgeBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let res = crate::agent_ide::distill_agents_md(&state.db, Path::new(b.workspace_root.trim()))
+        .map_err(err_resp)?;
+    Ok(Json(res))
+}
+
+async fn api_list_workflows(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<WorkspaceScopeQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let items = crate::agent_ide::list_workflow_runs(
+        &state.db,
+        q.workspace_root.as_deref(),
+        q.limit.unwrap_or(20),
+    )
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "workflows": items })))
+}
+
+async fn api_run_workflow(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<RunWorkflowBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let args = json!({
+        "name": b.name,
+        "language": b.language,
+        "script": b.script,
+        "inputs": b.inputs,
+        "stages": b.stages,
+        "timeout_ms": b.timeout_ms,
+    });
+    let rec = crate::agent_ide::execute_codebase_workflow(
+        &state.db,
+        Path::new(b.workspace_root.trim()),
+        None,
+        &args,
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "workflow": rec })))
+}
+
+async fn api_inspect_media(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<InspectMediaBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let res = crate::agent_ide::inspect_media_file(
+        Path::new(b.workspace_root.trim()),
+        &json!({
+            "path": b.path,
+            "mode": b.mode.unwrap_or_else(|| "metadata".into()),
+            "max_frames": b.max_frames.unwrap_or(4),
+            "include_preview": b.include_preview.unwrap_or(false),
+        }),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(res))
+}
+
+async fn api_list_ci_watch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<WorkspaceScopeQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let sessions = crate::agent_ide::list_ci_watch_sessions(
+        &state.db,
+        q.workspace_root.as_deref(),
+        q.limit.unwrap_or(15),
+    )
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "sessions": sessions })))
+}
+
+async fn api_run_ci_watch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<CiWatchBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let rec = crate::agent_ide::run_ci_watch_and_fix(
+        &state.db,
+        Path::new(b.workspace_root.trim()),
+        &json!({
+            "action": b.action.unwrap_or_else(|| "watch".into()),
+            "branch": b.branch.unwrap_or_else(|| "main".into()),
+            "gh_run_id": b.gh_run_id,
+            "raw_log": b.raw_log,
+        }),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "session": rec })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -12773,5 +13161,84 @@ rl.on('line', (line) => {
         assert_eq!(gget_res["guide"]["title"], "Test Guide");
         let (st_gdel, _) = authed("DELETE", "/api/screen/guide", None).await;
         assert_eq!(st_gdel, StatusCode::OK);
+
+        // 4. Phase 2 Agent IDE routes: Workspace Artifacts, Knowledge + AGENTS.md Distill, Workflow, Media Inspect, CI Watch, Mission Control
+        let (st_art_c, art_c) = authed(
+            "POST",
+            "/api/workspace-artifacts",
+            Some(json!({
+                "workspace_root": ws_folder.to_string_lossy().to_string(),
+                "conversation_id": "conv_p2",
+                "artifact_type": "plan",
+                "title": "Phase 2 Plan",
+                "summary": "Verify all endpoints",
+                "content_md": "# Plan\n- Step 1",
+                "request_feedback": true
+            })),
+        )
+        .await;
+        assert_eq!(st_art_c, StatusCode::OK);
+        let art_id = art_c["artifact"]["id"].as_str().unwrap().to_string();
+
+        let (st_art_r, art_r) = authed(
+            "POST",
+            &format!("/api/workspace-artifacts/{art_id}/review"),
+            Some(json!({ "decision": "approve", "note": "Looks great" })),
+        )
+        .await;
+        assert_eq!(st_art_r, StatusCode::OK);
+        assert_eq!(art_r["artifact"]["status"], "approved");
+
+        let (st_kn_s, kn_s) = authed(
+            "POST",
+            "/api/knowledge",
+            Some(json!({
+                "workspace_root": ws_folder.to_string_lossy().to_string(),
+                "category": "convention",
+                "title": "Use Strict Types",
+                "content": "Always keep TypeScript strict mode enabled.",
+                "tags": ["ts"]
+            })),
+        )
+        .await;
+        assert_eq!(st_kn_s, StatusCode::OK);
+        assert!(kn_s["item"]["id"].as_str().is_some());
+
+        let (st_dist, dist_res) = authed(
+            "POST",
+            "/api/knowledge/distill",
+            Some(json!({ "workspace_root": ws_folder.to_string_lossy().to_string() })),
+        )
+        .await;
+        assert_eq!(st_dist, StatusCode::OK);
+        assert_eq!(dist_res["entries_written"], 1);
+        assert!(ws_folder.join("AGENTS.md").exists());
+
+        let (st_ciw, ciw_res) = authed(
+            "POST",
+            "/api/ci/watch",
+            Some(json!({
+                "workspace_root": ws_folder.to_string_lossy().to_string(),
+                "action": "diagnose_and_plan_fix",
+                "raw_log": "error: build failed\nREADME.md:1"
+            })),
+        )
+        .await;
+        assert_eq!(st_ciw, StatusCode::OK);
+        assert_eq!(ciw_res["session"]["status"], "needs_fix");
+
+        let (st_mc, mc_res) = authed(
+            "GET",
+            &format!(
+                "/api/mission-control?workspace_root={}",
+                ws_folder.to_string_lossy().to_string().replace('\\', "/")
+            ),
+            None,
+        )
+        .await;
+        assert_eq!(st_mc, StatusCode::OK);
+        assert!(mc_res["counts"]["artifacts"].as_u64().unwrap() >= 1);
+        assert!(mc_res["counts"]["knowledge"].as_u64().unwrap() >= 1);
+        assert!(mc_res["counts"]["ci_watches"].as_u64().unwrap() >= 1);
     }
 }

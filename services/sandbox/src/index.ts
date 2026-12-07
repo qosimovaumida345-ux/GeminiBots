@@ -27,6 +27,31 @@ export interface SandboxRecord {
   active_pid?: number;
 }
 
+const ALLOWED_SANDBOX_EXECUTABLES = new Set([
+  'node',
+  'npm',
+  'npx',
+  'pnpm',
+  'yarn',
+  'vitest',
+  'tsc',
+  'python',
+  'python3',
+  'pytest',
+  'cargo',
+  'rustc',
+  'go',
+  'git',
+]);
+
+export function assertAllowedSandboxExecutable(raw: string): string {
+  const base = path.basename(String(raw || '').trim()).toLowerCase().replace(/\.(exe|cmd|bat)$/, '');
+  if (!base || !ALLOWED_SANDBOX_EXECUTABLES.has(base)) {
+    throw new Error(`Sandbox executable '${raw}' is not in the safe developer tool allowlist`);
+  }
+  return base === 'python3' ? 'python3' : String(raw || '').trim();
+}
+
 export class SandboxManager {
   private boxes = new Map<string, SandboxRecord>();
 
@@ -93,25 +118,70 @@ export class SandboxManager {
     timeoutMs = 15_000,
   ): Promise<{ exit_code: number | null; stdout: string; stderr: string; timed_out: boolean }> {
     const box = this.mustGet(id);
+    const safeExe = assertAllowedSandboxExecutable(executable);
+    const clampedTimeout = Math.min(60_000, Math.max(500, Math.floor(timeoutMs || 15_000)));
+    const maxOutputBytes = 512 * 1024;
     box.status = 'running';
     return new Promise((resolve) => {
-      const child = spawn(executable, args, {
-        cwd: box.workdir,
-        env: { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, TEMP: box.workdir },
-        windowsHide: true,
-      });
+      let settled = false;
+      const finish = (res: { exit_code: number | null; stdout: string; stderr: string; timed_out: boolean }) => {
+        if (settled) return;
+        settled = true;
+        resolve(res);
+      };
+
+      let child: ReturnType<typeof spawn>;
+      try {
+        child = spawn(safeExe, args, {
+          cwd: box.workdir,
+          env: { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, TEMP: box.workdir },
+          windowsHide: true,
+        });
+      } catch (err: any) {
+        if (box.status === 'running') box.status = 'connected';
+        finish({
+          exit_code: -1,
+          stdout: '',
+          stderr: String(err?.message || err || 'Failed to spawn sandbox process'),
+          timed_out: false,
+        });
+        return;
+      }
+
       box.active_pid = child.pid;
       let stdout = '';
       let stderr = '';
       let timedOut = false;
 
-      child.stdout?.on('data', (d) => (stdout += d.toString('utf8')));
-      child.stderr?.on('data', (d) => (stderr += d.toString('utf8')));
+      child.stdout?.on('data', (d) => {
+        if (stdout.length < maxOutputBytes) {
+          stdout += d.toString('utf8').slice(0, maxOutputBytes - stdout.length);
+        }
+      });
+      child.stderr?.on('data', (d) => {
+        if (stderr.length < maxOutputBytes) {
+          stderr += d.toString('utf8').slice(0, maxOutputBytes - stderr.length);
+        }
+      });
 
       const timer = setTimeout(() => {
         timedOut = true;
-        child.kill('SIGKILL');
-      }, timeoutMs);
+        try {
+          child.kill('SIGKILL');
+        } catch {}
+      }, clampedTimeout);
+
+      child.on('error', (err: any) => {
+        clearTimeout(timer);
+        box.active_pid = undefined;
+        if (box.status === 'running') box.status = 'connected';
+        finish({
+          exit_code: -1,
+          stdout,
+          stderr: (stderr ? `${stderr}\n` : '') + String(err?.message || err || 'Spawn error'),
+          timed_out: timedOut,
+        });
+      });
 
       child.on('close', (code) => {
         clearTimeout(timer);
@@ -119,7 +189,7 @@ export class SandboxManager {
         if (box.status === 'running') box.status = 'connected';
         const sha = crypto.createHash('sha256').update(stdout + stderr).digest('hex');
         box.artifacts.push({ name: `exec_${Date.now()}.log`, content: stdout + stderr, sha256: sha });
-        resolve({ exit_code: code, stdout, stderr, timed_out: timedOut });
+        finish({ exit_code: code, stdout, stderr, timed_out: timedOut });
       });
     });
   }
@@ -166,8 +236,20 @@ export class SandboxManager {
   }
 }
 
-export function buildSandboxApp(manager = new SandboxManager()) {
+export function buildSandboxApp(manager = new SandboxManager(), authToken = process.env.SANDBOX_AUTH_TOKEN || '') {
   const app = Fastify({ logger: false });
+
+  app.addHook('onRequest', async (req, reply) => {
+    const urlPath = (req.url || '').split('?')[0];
+    if (urlPath === '/healthz' || urlPath === '/readyz') return;
+    if (authToken && authToken.trim().length > 0) {
+      const expected = `Bearer ${authToken.trim()}`;
+      const provided = String(req.headers.authorization || '');
+      if (provided !== expected) {
+        return reply.code(401).send({ error: 'Unauthorized sandbox access' });
+      }
+    }
+  });
 
   app.get('/healthz', async () => ({ ok: true, service: 'gemini-bots-sandbox', version: '0.1.0' }));
   app.get('/readyz', async () => ({ ready: true, adapter: 'local_isolated' }));

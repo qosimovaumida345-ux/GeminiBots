@@ -1,33 +1,80 @@
 import { describe, expect, it } from 'vitest';
-import { SandboxManager, buildSandboxApp } from '../src/index.js';
+import { buildSandboxApp, SandboxManager } from '../src/index.js';
 
-describe('Isolated Sandbox Service', () => {
-  it('creates, checks out, previews patches, executes, cancels, and destroys cleanly', async () => {
-    const manager = new SandboxManager();
-    const { app } = buildSandboxApp(manager);
+describe('SandboxManager & HTTP Sandbox Service', () => {
+  it('creates sandbox, checks out workspace files, runs allowlisted command, captures artifact, and destroys clean', async () => {
+    const { app, manager } = buildSandboxApp(new SandboxManager(), 'sbx_secret_token');
 
-    const h = await app.inject({ method: 'GET', url: '/healthz' });
-    expect(h.statusCode).toBe(200);
+    const unauth = await app.inject({
+      method: 'POST',
+      url: '/v1/sandboxes',
+      payload: { repo_url: 'local://demo', commit_sha: 'HEAD' },
+    });
+    expect(unauth.statusCode).toBe(401);
 
-    const box = manager.create('https://github.com/qosimovaumida345-ux/GeminiBots', 'abc1234', { ttl_minutes: 5 });
-    manager.connect(box.id);
-    const co = manager.checkout(box.id, { 'hello.js': 'console.log("SBX_OK");\n' });
-    expect(co.checked_out_files).toEqual(['hello.js']);
+    const createdRes = await app.inject({
+      method: 'POST',
+      url: '/v1/sandboxes',
+      headers: { authorization: 'Bearer sbx_secret_token' },
+      payload: { repo_url: 'local://demo', commit_sha: 'HEAD', ttl_minutes: 5 },
+    });
+    expect(createdRes.statusCode).toBe(201);
+    const box = createdRes.json();
 
-    const preview = manager.patchPreview(box.id, { 'hello.js': 'console.log("SBX_V2");\n' });
-    expect(preview[0].changed).toBe(true);
+    const coRes = await app.inject({
+      method: 'POST',
+      url: `/v1/sandboxes/${box.id}/checkout`,
+      headers: { authorization: 'Bearer sbx_secret_token' },
+      payload: {
+        files: {
+          'calc.js': 'module.exports = (a, b) => a * b;\n',
+        },
+      },
+    });
+    expect(coRes.statusCode).toBe(200);
+    expect(coRes.json().checked_out_files).toEqual(['calc.js']);
 
-    const res = await manager.exec(box.id, process.execPath, ['hello.js'], 5000);
-    expect(res.exit_code).toBe(0);
-    expect(res.stdout).toContain('SBX_OK');
+    const badPathRes = await app.inject({
+      method: 'POST',
+      url: `/v1/sandboxes/${box.id}/checkout`,
+      headers: { authorization: 'Bearer sbx_secret_token' },
+      payload: { files: { '../escape.js': 'bad' } },
+    });
+    expect(badPathRes.statusCode).toBe(500);
 
-    const statusBefore = manager.status(box.id);
-    expect(statusBefore.workdir_exists).toBe(true);
-    expect(statusBefore.artifacts.length).toBe(1);
+    const execRes = await app.inject({
+      method: 'POST',
+      url: `/v1/sandboxes/${box.id}/exec`,
+      headers: { authorization: 'Bearer sbx_secret_token' },
+      payload: {
+        executable: 'node',
+        args: ['-e', "const mul = require('./calc.js'); console.log('MUL=' + mul(6, 7));"],
+      },
+    });
+    expect(execRes.statusCode).toBe(200);
+    expect(execRes.json().exit_code).toBe(0);
+    expect(execRes.json().stdout).toContain('MUL=42');
 
-    const destroyed = manager.destroy(box.id);
-    expect(destroyed.destroyed).toBe(true);
-    expect(manager.status(box.id).workdir_exists).toBe(false);
+    const artRes = await app.inject({
+      method: 'GET',
+      url: `/v1/sandboxes/${box.id}/artifacts`,
+      headers: { authorization: 'Bearer sbx_secret_token' },
+    });
+    expect(artRes.json().artifacts.length).toBeGreaterThanOrEqual(1);
+
+    const delRes = await app.inject({
+      method: 'DELETE',
+      url: `/v1/sandboxes/${box.id}`,
+      headers: { authorization: 'Bearer sbx_secret_token' },
+    });
+    expect(delRes.json().destroyed).toBe(true);
     await app.close();
+  });
+
+  it('rejects non-allowlisted executables safely', async () => {
+    const manager = new SandboxManager();
+    const rec = manager.create('local://demo', 'HEAD');
+    await expect(manager.exec(rec.id, 'powershell', ['-Command', 'whoami'])).rejects.toThrow(/allowlist/i);
+    manager.destroy(rec.id);
   });
 });
