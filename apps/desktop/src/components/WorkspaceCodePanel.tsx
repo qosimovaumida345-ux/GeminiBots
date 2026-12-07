@@ -562,6 +562,7 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
     setInlineError('');
     setPendingRiskConfirm(null);
     if (!workspaceRoot || !activeFilePath) {
+      setLoading(false);
       setContent('');
       setDraft('');
       return;
@@ -1519,6 +1520,7 @@ export const WorkspaceCodePanel: React.FC<Props> = ({
             client={client}
             workspaceRoot={workspaceRoot}
             open={true}
+            embedded={true}
             activeTab={toolsTab}
             onTabChange={setToolsTab}
             onClose={() => setViewMode('code')}

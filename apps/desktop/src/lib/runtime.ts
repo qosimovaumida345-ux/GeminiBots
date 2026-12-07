@@ -917,6 +917,11 @@ export class RuntimeApiError extends Error {
 export class RuntimeApiClient {
   constructor(private conn: RuntimeConnection) {}
 
+  get baseUrl(): string {
+    const raw = typeof this.conn === 'string' ? this.conn : this.conn?.baseUrl || '';
+    return raw.replace(/\/+$/, '');
+  }
+
   async req<T>(path: string, init: RequestInit = {}): Promise<T> {
     const isFormData = typeof FormData !== 'undefined' && init.body instanceof FormData;
     const headers: Record<string, string> = {
@@ -926,7 +931,7 @@ export class RuntimeApiClient {
     if (this.conn.token) {
       headers['Authorization'] = `Bearer ${this.conn.token}`;
     }
-    const resp = await fetch(`${this.conn.baseUrl}${path}`, { ...init, headers });
+    const resp = await fetch(`${this.baseUrl}${path}`, { ...init, headers });
     const text = await resp.text();
     let data: any = {};
     if (text) {
@@ -945,7 +950,7 @@ export class RuntimeApiClient {
   subscribeRunEvents(runId: string, lastSeq: number, onEvent: (ev: RunEvent) => void): () => void {
     const seenSeqs = new Set<number>();
     const tokParam = this.conn.token ? `&token=${encodeURIComponent(this.conn.token)}` : '';
-    const url = `${this.conn.baseUrl}/api/runs/${encodeURIComponent(runId)}/events?last_seq=${lastSeq}${tokParam}`;
+    const url = `${this.baseUrl}/api/runs/${encodeURIComponent(runId)}/events?last_seq=${lastSeq}${tokParam}`;
     const es = new EventSource(url);
     es.onmessage = (e) => {
       try {
@@ -1569,14 +1574,42 @@ export class RuntimeApiClient {
   }
 
   async discoverBrowserProfiles(): Promise<{ ok: boolean; profiles: BrowserProfileRecord[] }> {
-    return this.req('/api/browser/profiles/discover', { method: 'POST', body: '{}' });
+    try {
+      return await this.req('/api/browser/profiles/discover', { method: 'POST', body: '{}' });
+    } catch (err) {
+      if (err instanceof RuntimeApiError && (err.status === 404 || err.status === 405)) {
+        return this.req('/api/browser/profiles/detect', { method: 'POST', body: '{}' });
+      }
+      throw err;
+    }
+  }
+
+  async detectChromeProfiles(): Promise<{ ok: boolean; profiles: BrowserProfileRecord[] }> {
+    try {
+      return await this.req('/api/browser/profiles/detect', { method: 'POST', body: '{}' });
+    } catch (err) {
+      if (err instanceof RuntimeApiError && (err.status === 404 || err.status === 405)) {
+        return this.req('/api/browser/profiles/discover', { method: 'POST', body: '{}' });
+      }
+      throw err;
+    }
   }
 
   async cloneBrowserProfile(id: string): Promise<{ ok: boolean; profile: BrowserProfileRecord }> {
-    return this.req(`/api/browser/profiles/${encodeURIComponent(id)}/clone`, {
-      method: 'POST',
-      body: '{}',
-    });
+    try {
+      return await this.req(`/api/browser/profiles/${encodeURIComponent(id)}/clone`, {
+        method: 'POST',
+        body: '{}',
+      });
+    } catch (err) {
+      if (err instanceof RuntimeApiError && (err.status === 404 || err.status === 405)) {
+        return this.req('/api/browser/profiles/clone', {
+          method: 'POST',
+          body: JSON.stringify({ id, profile_id: id }),
+        });
+      }
+      throw err;
+    }
   }
 
   async listAllBrowserPermissions(): Promise<{ permissions: BotBrowserPermissionRecord[] }> {
@@ -1959,11 +1992,17 @@ export class RuntimeApiClient {
     return this.req('/api/browser/inspect/clear', { method: 'POST' });
   }
 
-  async startElementPicker(_payload?: {
+  async startElementPicker(payload?: {
     target?: string;
     url?: string;
   }): Promise<{ ok: boolean; active: boolean }> {
-    return this.req('/api/browser/picker/start', { method: 'POST' });
+    const body: Record<string, string> = {};
+    if (payload?.url) body.url = payload.url;
+    if (payload?.target) body.target = payload.target;
+    return this.req('/api/browser/picker/start', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
   }
 
   async getElementPickerResult(
@@ -1979,6 +2018,41 @@ export class RuntimeApiClient {
     return this.req('/api/browser/picker/stop', { method: 'POST' });
   }
 
+  async listBrowserTabs(): Promise<{ ok: boolean; tabs: BrowserTabInfo[] }> {
+    return this.req('/api/browser/tabs');
+  }
+
+  async switchBrowserTab(targetId: string): Promise<{ ok: boolean; active_tab?: BrowserTabInfo }> {
+    return this.req('/api/browser/tabs/switch', {
+      method: 'POST',
+      body: JSON.stringify({ target_id: targetId }),
+    });
+  }
+
+  async newBrowserTab(url?: string): Promise<{ ok: boolean; tab?: BrowserTabInfo }> {
+    return this.req('/api/browser/tabs/new', {
+      method: 'POST',
+      body: JSON.stringify(url ? { url } : {}),
+    });
+  }
+
+  async closeBrowserTab(targetId: string): Promise<{ ok: boolean }> {
+    return this.req('/api/browser/tabs/close', {
+      method: 'POST',
+      body: JSON.stringify({ target_id: targetId }),
+    });
+  }
+
+  async browserSnapshotRefs(payload?: {
+    profile_id?: string;
+    url?: string;
+  }): Promise<BrowserSnapshotRefsResponse> {
+    return this.req('/api/browser/snapshot-refs', {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
   async verifyBrowserUi(payload?: {
     url?: string;
     profile_id?: string;
@@ -1986,14 +2060,27 @@ export class RuntimeApiClient {
     workspace_root?: string;
     viewports?: unknown;
   }): Promise<{ verify: UiVerifyReport }> {
-    return this.req('/api/browser/verify', {
-      method: 'POST',
-      body: JSON.stringify({
-        url: payload?.url,
-        profile_id: payload?.profile_id,
-        confirmed: payload?.confirmed,
-      }),
+    const body = JSON.stringify({
+      url: payload?.url,
+      profile_id: payload?.profile_id,
+      confirmed: payload?.confirmed,
+      workspace_root: payload?.workspace_root,
+      viewports: payload?.viewports,
     });
+    try {
+      return await this.req('/api/browser/verify-ui', {
+        method: 'POST',
+        body,
+      });
+    } catch (err) {
+      if (err instanceof RuntimeApiError && (err.status === 404 || err.status === 405)) {
+        return this.req('/api/browser/verify', {
+          method: 'POST',
+          body,
+        });
+      }
+      throw err;
+    }
   }
 
   async getRunFilmstrip(
@@ -3501,16 +3588,72 @@ export interface GitHubWorkspaceStatus {
   clean: boolean;
 }
 
+export interface BrowserTabInfo {
+  id: string;
+  title?: string;
+  url?: string;
+  active?: boolean;
+}
+
+export interface BrowserSnapshotRef {
+  ref_id: string;
+  role?: string;
+  tag?: string;
+  name?: string;
+  value?: string;
+  href?: string;
+  rect?: { x?: number; y?: number; width?: number; height?: number };
+}
+
+export interface BrowserSnapshotRefsResponse {
+  ok: boolean;
+  url?: string;
+  title?: string;
+  refs: BrowserSnapshotRef[];
+  screenshot_base64?: string | null;
+}
+
+export function mergeBrowserProfilesById(
+  existing: BrowserProfileRecord[],
+  incoming: BrowserProfileRecord[],
+): BrowserProfileRecord[] {
+  const byId = new Map<string, BrowserProfileRecord>();
+  const order: string[] = [];
+  for (const prof of existing) {
+    if (!prof?.id) continue;
+    byId.set(prof.id, prof);
+    order.push(prof.id);
+  }
+  for (const prof of incoming) {
+    if (!prof?.id) continue;
+    const prev = byId.get(prof.id);
+    if (prev) {
+      byId.set(prof.id, { ...prev, ...prof });
+    } else {
+      byId.set(prof.id, prof);
+      order.push(prof.id);
+    }
+  }
+  return order.map((id) => byId.get(id)!).filter(Boolean);
+}
+
 export interface BrowserCdpSession {
+  id?: string;
   profile_id: string;
-  profile_name: string;
-  user_data_dir: string;
-  port: number;
-  pid: number;
-  url: string;
-  title: string;
-  side_by_side: boolean;
-  hwnd: number | null;
+  profile_name?: string;
+  user_data_dir?: string;
+  port?: number;
+  cdp_port?: number;
+  cdp_ws_url?: string;
+  pid?: number;
+  url?: string;
+  current_url?: string;
+  title?: string;
+  status?: string;
+  mode?: string;
+  tabs?: BrowserTabInfo[];
+  side_by_side?: boolean;
+  hwnd?: number | null;
 }
 
 export interface BrowserConsoleError {

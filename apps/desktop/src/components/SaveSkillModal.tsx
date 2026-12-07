@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { CalendarClock, Loader2, Save, X } from 'lucide-react';
 import type { SaveSkillPayload } from '../lib/runtime';
+import { useI18n } from '../lib/i18n';
 
 export interface SaveSkillModalProps {
   open: boolean;
@@ -23,6 +24,7 @@ export const SaveSkillModal: React.FC<SaveSkillModalProps> = ({
   onClose,
   onSave,
 }) => {
+  const { t } = useI18n();
   const [name, setName] = useState('');
   const [description, setDescription] = useState(defaultDescription);
   const [scope, setScope] = useState<'workspace' | 'global'>(workspaceRoot ? 'workspace' : 'global');
@@ -44,6 +46,17 @@ export const SaveSkillModal: React.FC<SaveSkillModalProps> = ({
     setCronExpr('0 9 * * 1-5');
     setTimezone('UTC');
   }, [open, defaultInstructions, defaultDescription, workspaceRoot]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !saving) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, saving, onClose]);
 
   if (!open) return null;
 
@@ -98,14 +111,14 @@ export const SaveSkillModal: React.FC<SaveSkillModalProps> = ({
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <Save size={16} color="var(--accent-blue)" />
-            <h3 style={{ margin: 0, fontSize: 16 }}>Save Workflow as Skill</h3>
+            <h3 style={{ margin: 0, fontSize: 16 }}>{t('skillModal.title')}</h3>
           </div>
           <button
             type="button"
             className="pill-btn"
             style={{ minHeight: 28, padding: '0 8px' }}
             onClick={onClose}
-            aria-label="Close modal"
+            aria-label={t('modal.close')}
           >
             <X size={14} />
           </button>
@@ -113,7 +126,7 @@ export const SaveSkillModal: React.FC<SaveSkillModalProps> = ({
 
         <form onSubmit={handleSubmit} style={{ display: 'grid', gap: 12, marginTop: 10 }}>
           <label htmlFor="save-skill-name" style={{ display: 'grid', gap: 4 }}>
-            <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>Skill Name</span>
+            <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>{t('skillModal.nameLabel')}</span>
             <input
               id="save-skill-name"
               type="text"
@@ -239,7 +252,7 @@ export const SaveSkillModal: React.FC<SaveSkillModalProps> = ({
 
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
             <button type="button" className="pill-btn" onClick={onClose} disabled={saving}>
-              Cancel
+              {t('skillModal.cancel')}
             </button>
             <button
               type="submit"
@@ -248,7 +261,7 @@ export const SaveSkillModal: React.FC<SaveSkillModalProps> = ({
               disabled={saving || !name.trim()}
             >
               {saving ? <Loader2 size={14} className="studio-spin" /> : <Save size={14} />}
-              {saving ? 'Saving...' : 'Save Skill'}
+              {saving ? t('common.saving') : t('skillModal.save')}
             </button>
           </div>
         </form>

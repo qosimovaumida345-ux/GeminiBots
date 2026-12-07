@@ -1,0 +1,14 @@
+gradio
+requests
+pandas
+openpyxl
+beautifulsoup4
+pypdf
+python-docx
+python-pptx
+Pillow
+youtube-transcript-api
+yt-dlp
+opencv-python-headless
+faster-whisper
+duckduckgo-search

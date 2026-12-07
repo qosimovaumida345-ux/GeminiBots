@@ -1433,7 +1433,7 @@ async fn cloud_proxy_auth_retry_quota_voice_account_admin_and_zero_keys() {
         .unwrap();
     assert_eq!(acct_out["signed_in"], false);
     assert_eq!(acct_out["plan_code"], "basic");
-    assert_eq!(acct_out["price_label"], "Tekin");
+    assert_eq!(acct_out["price_label"], "Free");
     assert_eq!(acct_out["daily_token_limit"], 5_000_000);
     assert_eq!(acct_out["plans"].as_array().unwrap().len(), 4);
     assert_eq!(acct_out["cloud_url"], cloud_url);

@@ -2,10 +2,12 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   AlertTriangle,
+  Camera,
   CheckCircle2,
   Copy,
   Crosshair,
   Globe,
+  Layers,
   Lock,
   PanelRight,
   Play,
@@ -18,14 +20,19 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type {
-  BrowserCdpSession,
-  BrowserInspectSnapshot,
-  BrowserProfileRecord,
-  PickedElementInfo,
-  RuntimeApiClient,
-  UiVerifyReport,
+import {
+  mergeBrowserProfilesById,
+  type BrowserCdpSession,
+  type BrowserInspectSnapshot,
+  type BrowserProfileRecord,
+  type BrowserSnapshotRef,
+  type BrowserTabInfo,
+  type PickedElementInfo,
+  type RuntimeApiClient,
+  type UiVerifyReport,
 } from '../lib/runtime';
+import { StudioSelect } from './StudioSelect';
+import { useI18n } from '../lib/i18n';
 
 export interface PendingBrowserHandover {
   run_id?: string | null;
@@ -89,6 +96,7 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
   defaultUrl = '',
   compact = false,
 }) => {
+  const { t } = useI18n();
   const [profiles, setProfiles] = useState<BrowserProfileRecord[]>(FALLBACK_PROFILES);
   const [internalProfileId, setInternalProfileId] = useState<string>('prof_work');
   const activeProfileId = selectedProfileId || internalProfileId;
@@ -101,6 +109,11 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
   const userEditedUrlRef = useRef(false);
   const [sideBySide, setSideBySide] = useState<boolean>(true);
   const [session, setSession] = useState<BrowserCdpSession | null>(null);
+  const [openTabs, setOpenTabs] = useState<BrowserTabInfo[]>([]);
+  const [tabsBusy, setTabsBusy] = useState(false);
+  const [snapshotRefs, setSnapshotRefs] = useState<BrowserSnapshotRef[]>([]);
+  const [snapshotMeta, setSnapshotMeta] = useState<{ url?: string; title?: string } | null>(null);
+  const [snapshotBusy, setSnapshotBusy] = useState(false);
   const [inspect, setInspect] = useState<BrowserInspectSnapshot | null>(null);
   const [inspectOpen, setInspectOpen] = useState(false);
 
@@ -148,6 +161,18 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
       }
     } catch {
       // Keep fallback profiles when offline or initializing
+    }
+  }, [client]);
+
+  const refreshTabs = useCallback(async () => {
+    if (typeof (client as any).listBrowserTabs !== 'function') return;
+    try {
+      const res = await client.listBrowserTabs();
+      if (Array.isArray(res?.tabs)) {
+        setOpenTabs(res.tabs);
+      }
+    } catch {
+      // Optional tabs endpoint when browser is disconnected
     }
   }, [client]);
 
@@ -226,8 +251,14 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
         confirmed,
       });
       setSession(res.session);
-      if (res.session?.url) {
-        setUrlInput(res.session.url);
+      const nextUrl = res.session?.url || res.session?.current_url;
+      if (nextUrl) {
+        setUrlInput(nextUrl);
+      }
+      if (Array.isArray(res.session?.tabs)) {
+        setOpenTabs(res.session.tabs);
+      } else {
+        await refreshTabs();
       }
       await refreshInspect();
       await refreshProfiles();
@@ -248,6 +279,9 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
     try {
       await client.closeBrowserSession();
       setSession(null);
+      setOpenTabs([]);
+      setSnapshotRefs([]);
+      setSnapshotMeta(null);
       setPickerActive(false);
       await refreshInspect();
     } catch (err: any) {
@@ -303,7 +337,7 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
     try {
       const res = await client.discoverBrowserProfiles();
       if (Array.isArray(res.profiles) && res.profiles.length > 0) {
-        setProfiles(res.profiles);
+        setProfiles((prev) => mergeBrowserProfilesById(prev, res.profiles));
       } else {
         await refreshProfiles();
       }
@@ -311,6 +345,67 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
       setErrorMsg(err?.message || 'Failed to scan local browser profiles');
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleSwitchTab = async (tab: BrowserTabInfo) => {
+    setTabsBusy(true);
+    setErrorMsg('');
+    try {
+      const res = await client.switchBrowserTab(tab.id);
+      if (res?.active_tab?.url || tab.url) {
+        setUrlInput(res?.active_tab?.url || tab.url || urlInput);
+      }
+      await refreshTabs();
+      await refreshInspect();
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to switch browser tab');
+    } finally {
+      setTabsBusy(false);
+    }
+  };
+
+  const handleNewTab = async () => {
+    setTabsBusy(true);
+    setErrorMsg('');
+    try {
+      await client.newBrowserTab(urlInput.trim() || undefined);
+      await refreshTabs();
+      await refreshInspect();
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to open new tab');
+    } finally {
+      setTabsBusy(false);
+    }
+  };
+
+  const handleCloseTab = async (targetId: string) => {
+    setTabsBusy(true);
+    setErrorMsg('');
+    try {
+      await client.closeBrowserTab(targetId);
+      await refreshTabs();
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to close browser tab');
+    } finally {
+      setTabsBusy(false);
+    }
+  };
+
+  const handleSnapshotRefs = async () => {
+    setSnapshotBusy(true);
+    setErrorMsg('');
+    try {
+      const res = await client.browserSnapshotRefs({
+        profile_id: activeProfileId,
+        url: urlInput.trim() || undefined,
+      });
+      setSnapshotRefs(Array.isArray(res?.refs) ? res.refs : []);
+      setSnapshotMeta({ url: res?.url, title: res?.title });
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to capture snapshot refs');
+    } finally {
+      setSnapshotBusy(false);
     }
   };
 
@@ -479,9 +574,22 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
           flexWrap: 'wrap',
         }}
       >
-        {/* Profile Switcher (no native select controls) */}
+        {/* Profile Switcher (<StudioSelect> + Constrained Scrollable Quick Strip) */}
+        <div style={{ minWidth: 185, maxWidth: 260, flex: '0 1 220px' }}>
+          <StudioSelect
+            compact
+            testId="browser-profile-select"
+            ariaLabel={t('browser.selectProfile')}
+            value={activeProfileId}
+            onChange={selectProfile}
+            options={profiles.map((p) => ({
+              value: p.id,
+              label: `${p.name}${p.browser_family ? ` (${p.browser_family})` : ''}${p.account_email ? ` · ${p.account_email}` : ''}${p.kind === 'user_chrome_clone' ? ' [Clone]' : ''}`,
+            }))}
+          />
+        </div>
         <div
-          className="tab-bar"
+          className="tab-bar browser-profile-strip"
           role="tablist"
           aria-label="Browser Profiles"
           data-testid="browser-profile-switcher"
@@ -493,7 +601,7 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
               <div
                 key={p.id}
                 role="presentation"
-                style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}
+                style={{ display: 'inline-flex', alignItems: 'center', gap: 2, flexShrink: 0 }}
               >
                 <button
                   type="button"
@@ -567,7 +675,7 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
           onClick={() => void handleDiscoverChrome()}
           title="Scan local Chrome, Edge, and Brave user profiles"
         >
-          <Search size={12} /> Detect Chrome
+          <Search size={12} /> {t('browser.detectProfiles')}
         </button>
 
         <button
@@ -591,7 +699,7 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
             userEditedUrlRef.current = true;
             setUrlInput(e.target.value);
           }}
-          placeholder="http://127.0.0.1:5173"
+          placeholder={t('browser.urlPlaceholder')}
         />
 
         {!sessionActive ? (
@@ -603,7 +711,7 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
             disabled={busy}
             onClick={() => void handleOpenBrowser(false)}
           >
-            <Globe size={12} /> {busy ? 'Opening...' : 'Open Visible Browser'}
+            <Globe size={12} /> {busy ? t('common.loading') : t('browser.openSession')}
           </button>
         ) : (
           <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
@@ -626,7 +734,7 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
               disabled={busy}
               onClick={() => void handleCloseBrowser()}
             >
-              <Square size={11} /> Close
+              <Square size={11} /> {t('browser.closeSession')}
             </button>
           </div>
         )}
@@ -640,7 +748,7 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
           onClick={() => setSideBySide((v) => !v)}
           title="Tile visible browser window side-by-side"
         >
-          <PanelRight size={12} /> Side-by-Side
+          <PanelRight size={12} /> {t('browser.sideBySide')}
         </button>
 
         <button
@@ -651,7 +759,19 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
           data-testid="browser-pick-element-btn"
           onClick={() => void handleTogglePicker()}
         >
-          <Crosshair size={12} /> {pickerActive ? 'Picking...' : 'Pick Element'}
+          <Crosshair size={12} /> {pickerActive ? t('browser.stopPicker') : t('browser.elementPicker')}
+        </button>
+
+        <button
+          type="button"
+          className="pill-btn"
+          style={{ minHeight: 28, padding: '0 9px', fontSize: 11.5 }}
+          data-testid="browser-snapshot-refs-btn"
+          disabled={snapshotBusy}
+          onClick={() => void handleSnapshotRefs()}
+          title="Capture interactive DOM element refs"
+        >
+          <Camera size={12} /> {snapshotBusy ? t('common.loading') : t('browser.snapshotRefs')}
         </button>
 
         <button
@@ -666,7 +786,7 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
           }}
         >
           <Activity size={12} />
-          <span>Inspect Console/Net</span>
+          <span>{t('browser.inspect')}</span>
           <span
             data-testid="browser-inspect-error-badge"
             className={`badge num-tabular ${totalErrors > 0 ? 'danger' : 'ok'}`}
@@ -700,6 +820,140 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
           <ShieldCheck size={12} /> Auto-Verify
         </button>
       </div>
+
+      {/* Session Attach / Managed Status & Live Open Tabs Switcher */}
+      <div
+        data-testid="browser-session-status-banner"
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 8,
+          flexWrap: 'wrap',
+          padding: '4px 8px',
+          borderRadius: 8,
+          background: 'rgba(255, 255, 255, 0.025)',
+          border: '1px solid var(--border)',
+          fontSize: 11.5,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          <span className={`badge ${sessionActive ? 'ok' : ''}`}>
+            {sessionActive
+              ? session?.mode === 'attach' || session?.cdp_ws_url
+                ? t('browser.attachStatus')
+                : t('browser.managedStatus')
+              : t('browser.disconnected')}
+          </span>
+          {(session?.cdp_port || session?.port || inspect?.port) && (
+            <span className="badge num-tabular">
+              CDP:{session?.cdp_port || session?.port || inspect?.port}
+            </span>
+          )}
+          {(session?.current_url || session?.url || inspect?.url) && (
+            <span
+              className="privacy-sensitive"
+              style={{ color: 'var(--text-muted)', maxWidth: 320, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+            >
+              {session?.current_url || session?.url || inspect?.url}
+            </span>
+          )}
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+          <button
+            type="button"
+            className="pill-btn"
+            style={{ minHeight: 22, padding: '0 7px', fontSize: 11 }}
+            data-testid="browser-refresh-tabs-btn"
+            disabled={tabsBusy}
+            onClick={() => void refreshTabs()}
+          >
+            <RefreshCw size={10} /> {t('browser.openTabs')}
+          </button>
+          <button
+            type="button"
+            className="pill-btn"
+            style={{ minHeight: 22, padding: '0 7px', fontSize: 11 }}
+            data-testid="browser-new-tab-btn"
+            disabled={tabsBusy}
+            onClick={() => void handleNewTab()}
+          >
+            <Plus size={10} /> {t('browser.newTab')}
+          </button>
+        </div>
+      </div>
+
+      {openTabs.length > 0 && (
+        <div className="browser-tabs-strip" data-testid="browser-open-tabs-strip">
+          <span style={{ fontSize: 11, color: 'var(--text-muted)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+            <Layers size={11} /> {t('browser.openTabs')}:
+          </span>
+          {openTabs.map((tab) => (
+            <div key={tab.id} className={`browser-tab-pill ${tab.active ? 'active' : ''}`}>
+              <button
+                type="button"
+                data-testid={`browser-tab-switch-${tab.id}`}
+                onClick={() => void handleSwitchTab(tab)}
+                style={{
+                  border: 'none',
+                  background: 'transparent',
+                  color: 'inherit',
+                  cursor: 'pointer',
+                  padding: 0,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                  fontSize: 11.5,
+                }}
+                title={tab.url || tab.title || tab.id}
+              >
+                {tab.title || tab.url || tab.id}
+              </button>
+              <button
+                type="button"
+                aria-label={`${t('browser.closeTab')}: ${tab.title || tab.id}`}
+                data-testid={`browser-tab-close-${tab.id}`}
+                onClick={() => void handleCloseTab(tab.id)}
+                style={{
+                  border: 'none',
+                  background: 'transparent',
+                  color: 'var(--text-subtle)',
+                  cursor: 'pointer',
+                  padding: 0,
+                  display: 'inline-flex',
+                }}
+              >
+                <X size={11} />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {snapshotRefs.length > 0 && (
+        <div className="browser-snapshot-refs-bar" data-testid="browser-snapshot-refs-bar">
+          <span style={{ fontSize: 11, color: 'var(--text-muted)', width: '100%' }}>
+            {t('browser.snapshotRefs')} ({snapshotRefs.length})
+            {snapshotMeta?.title ? ` — ${snapshotMeta.title}` : ''}:
+          </span>
+          {snapshotRefs.slice(0, 24).map((r) => (
+            <button
+              key={r.ref_id}
+              type="button"
+              className="badge"
+              style={{ cursor: 'pointer', border: '1px solid var(--border)' }}
+              onClick={() =>
+                onSendPrompt?.(
+                  `Inspect element ref ${r.ref_id} (${r.role || r.tag || 'node'}${r.name ? `: "${r.name}"` : ''}) on ${snapshotMeta?.url || urlInput}`,
+                )
+              }
+            >
+              {r.ref_id}: {r.role || r.tag || 'el'}
+              {r.name ? ` "${r.name.slice(0, 28)}"` : ''}
+            </button>
+          ))}
+        </div>
+      )}
 
       {/* Add Profile Inline Form */}
       {showAddProfile && (

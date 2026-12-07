@@ -5,20 +5,35 @@ use std::path::Path;
 use std::process::Stdio;
 use tokio::process::Command;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BrowserStepAction {
-    pub action: String, // open | search | accessibility_tree | extract_links | extract_text | click | tap | type | select | upload | press_key | scroll | assert_text | assert_url | screenshot | trace
+    pub action: String, // open | navigate | search | accessibility_tree | extract_links | extract_text | read_markdown | snapshot_refs | click_ref | type_ref | select_ref | hover_ref | click | tap | type | select | upload | press_key | scroll | wait_for | eval_js | reload_and_verify | list_tabs | new_tab | switch_tab | close_tab | go_back | go_forward | assert_text | assert_url | screenshot | trace
+    #[serde(default)]
     pub role: Option<String>,
+    #[serde(default)]
     pub label: Option<String>,
+    #[serde(default)]
     pub selector: Option<String>,
+    #[serde(default)]
     pub value: Option<String>,
+    #[serde(default)]
     pub url: Option<String>,
+    #[serde(default)]
     pub screenshot_version: Option<String>,
+    #[serde(default)]
     pub coords: Option<(f64, f64)>,
     #[serde(default)]
     pub ref_id: Option<String>,
     #[serde(default)]
     pub settle_ms: Option<u64>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub full_page: Option<bool>,
+    #[serde(default)]
+    pub target_id: Option<String>,
+    #[serde(default)]
+    pub delta_y: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,6 +48,10 @@ pub struct BrowserRunRequest {
     pub profile_dir: Option<String>,
     #[serde(default)]
     pub profile_id: Option<String>,
+    #[serde(default)]
+    pub profile_directory: Option<String>,
+    #[serde(default)]
+    pub executable_path: Option<String>,
     #[serde(default)]
     pub cdp_url: Option<String>,
     #[serde(default)]
@@ -143,6 +162,18 @@ pub async fn run_isolated_browser_session(
 }
 
 const EMBEDDED_BROWSER_WORKER_INDEX: &str = include_str!("../browser-worker/index.mjs");
+
+pub fn custom_worker_override(base_dir: &Path) -> Option<std::path::PathBuf> {
+    let direct = base_dir.join("browser-worker").join("index.mjs");
+    if direct.is_file() {
+        if let Ok(content) = std::fs::read_to_string(&direct) {
+            if content != EMBEDDED_BROWSER_WORKER_INDEX {
+                return Some(direct);
+            }
+        }
+    }
+    None
+}
 
 pub fn default_worker_script(base_dir: &Path) -> std::path::PathBuf {
     let direct = base_dir.join("browser-worker").join("index.mjs");

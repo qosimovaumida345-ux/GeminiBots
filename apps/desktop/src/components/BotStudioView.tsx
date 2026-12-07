@@ -1,15 +1,17 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, Save, RotateCcw, MessageSquare, Users, Globe, Search } from 'lucide-react';
-import type {
-  BotBrowserPermissionRecord,
-  BotBrowserPermissionValue,
-  BotProfile,
-  BrowserProfileRecord,
-  ReasoningEffortLevel,
-  RuntimeApiClient,
-  SquadPresetId,
+import {
+  mergeBrowserProfilesById,
+  type BotBrowserPermissionRecord,
+  type BotBrowserPermissionValue,
+  type BotProfile,
+  type BrowserProfileRecord,
+  type ReasoningEffortLevel,
+  type RuntimeApiClient,
+  type SquadPresetId,
 } from '../lib/runtime';
 import { StudioSelect } from './StudioSelect';
+import { useI18n } from '../lib/i18n';
 import {
   BOT_FINISHES,
   BOT_SHAPES,
@@ -82,6 +84,7 @@ export const BotStudioView: React.FC<Props> = ({
   onSelectForChat,
   onReload,
 }) => {
+  const { t } = useI18n();
   const [focusedId, setFocusedId] = useState<string>(selectedBotId || bots[0]?.id || 'bot_koordinator');
   const [creating, setCreating] = useState(false);
   const [previewMood, setPreviewMood] = useState<BotMood>('idle');
@@ -144,8 +147,9 @@ export const BotStudioView: React.FC<Props> = ({
     setDetectingProfiles(true);
     try {
       const res = await client.discoverBrowserProfiles();
-      setBrowserProfiles(res.profiles || []);
-      setNotice(`Detected ${res.profiles?.length ?? 0} browser profile(s).`);
+      const detected = res.profiles || [];
+      setBrowserProfiles((prev) => mergeBrowserProfilesById(prev, detected));
+      setNotice(`Detected ${detected.length} browser profile(s).`);
     } catch (err: any) {
       setNotice(`Error detecting profiles: ${err?.message || 'Failed'}`);
     } finally {
@@ -264,9 +268,9 @@ export const BotStudioView: React.FC<Props> = ({
           }}
         >
           <div>
-            <h2 style={{ margin: 0, textWrap: 'balance' }}>Bot Studio</h2>
+            <h2 style={{ margin: 0, textWrap: 'balance' }}>{t('bots.title')}</h2>
             <p style={{ margin: '4px 0 0', color: 'var(--text-muted)' }}>
-              Customize silhouette, surface palette, mood animations, instructions, and browser profile access.
+              {t('bots.subtitle')}
             </p>
           </div>
           <button
@@ -275,7 +279,7 @@ export const BotStudioView: React.FC<Props> = ({
             data-testid="create-bot-btn"
             onClick={startNewBot}
           >
-            <Plus size={14} /> New Bot
+            <Plus size={14} /> {t('bots.newBot')}
           </button>
         </div>
 
@@ -598,7 +602,7 @@ export const BotStudioView: React.FC<Props> = ({
                     disabled={detectingProfiles}
                     onClick={() => void handleDetectProfilesInBotStudio()}
                   >
-                    <Search size={12} /> {detectingProfiles ? 'Scanning...' : 'Detect Local Chrome'}
+                    <Search size={12} /> {detectingProfiles ? t('common.loading') : t('bots.detectProfiles')}
                   </button>
                 </div>
                 <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>

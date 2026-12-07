@@ -44,6 +44,13 @@ async fn main() -> anyhow::Result<()> {
         runtime_dir.clone(),
         global_skills_dir.clone(),
     ));
+    if let Err(e) = gemini_bots_runtime::chrome_ext::extract_extension_to_dir(
+        &data_dir,
+        port,
+        &runs.chrome_bridge.extension_token,
+    ) {
+        tracing::warn!("Failed to extract Chrome Inspector extension on startup: {e}");
+    }
     let recovered = runs.reconcile_interrupted_runs().unwrap_or_default();
     if !recovered.is_empty() {
         tracing::info!("Crash recovery reconciled {} in-flight tool calls", recovered.len());

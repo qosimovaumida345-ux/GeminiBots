@@ -1,6 +1,6 @@
 {
   "name": "gemini-bots-monorepo",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "private": true,
   "description": "Gemini Bots — Agentic coding studio for Windows",
   "workspaces": [
@@ -21,7 +21,7 @@
     "dev:cloud": "npm --prefix services/cloud run dev",
     "dev:worker": "npm --prefix services/cloud run worker",
     "dev:sandbox": "npm --prefix services/sandbox run dev",
-    "test:runtime": "cargo test --manifest-path services/runtime/Cargo.toml",
+    "test:runtime": "cargo test --manifest-path services/runtime/Cargo.toml -- --test-threads=4",
     "test:desktop": "npm --prefix apps/desktop run typecheck && npm --prefix apps/desktop run test && npm --prefix apps/desktop run build",
     "test:web": "npm --prefix apps/web run typecheck && npm --prefix apps/web run test && npm --prefix apps/web run build",
     "test:cloud": "npm --prefix services/cloud run typecheck && npm --prefix services/cloud run test",

@@ -6,10 +6,11 @@ use futures::{SinkExt, StreamExt};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
@@ -127,21 +128,758 @@ pub struct ActiveCdpBrowserSession {
     pub side_by_side: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CdpKeySpec {
+    pub key: String,
+    pub code: String,
+    pub vk: i64,
+    pub text: Option<String>,
+    pub modifiers: i64,
+}
+
+fn single_char_key_spec(ch: char) -> Option<(String, String, i64, bool)> {
+    match ch {
+        'a'..='z' => {
+            let up = ch.to_ascii_uppercase();
+            Some((ch.to_string(), format!("Key{up}"), up as i64, false))
+        }
+        'A'..='Z' => Some((ch.to_string(), format!("Key{ch}"), ch as i64, true)),
+        '0'..='9' => Some((ch.to_string(), format!("Digit{ch}"), ch as i64, false)),
+        ' ' => Some((" ".into(), "Space".into(), 32, false)),
+        '-' => Some(("-".into(), "Minus".into(), 189, false)),
+        '_' => Some(("_".into(), "Minus".into(), 189, true)),
+        '=' => Some(("=".into(), "Equal".into(), 187, false)),
+        '+' => Some(("+".into(), "Equal".into(), 187, true)),
+        '[' => Some(("[".into(), "BracketLeft".into(), 219, false)),
+        '{' => Some(("{".into(), "BracketLeft".into(), 219, true)),
+        ']' => Some(("]".into(), "BracketRight".into(), 221, false)),
+        '}' => Some(("}".into(), "BracketRight".into(), 221, true)),
+        '\\' => Some(("\\".into(), "Backslash".into(), 220, false)),
+        '|' => Some(("|".into(), "Backslash".into(), 220, true)),
+        ';' => Some((";".into(), "Semicolon".into(), 186, false)),
+        ':' => Some((":".into(), "Semicolon".into(), 186, true)),
+        '\'' => Some(("'".into(), "Quote".into(), 222, false)),
+        '"' => Some(("\"".into(), "Quote".into(), 222, true)),
+        ',' => Some((",".into(), "Comma".into(), 188, false)),
+        '<' => Some(("<".into(), "Comma".into(), 188, true)),
+        '.' => Some((".".into(), "Period".into(), 190, false)),
+        '>' => Some((">".into(), "Period".into(), 190, true)),
+        '/' => Some(("/".into(), "Slash".into(), 191, false)),
+        '?' => Some(("?".into(), "Slash".into(), 191, true)),
+        '`' => Some(("`".into(), "Backquote".into(), 192, false)),
+        '~' => Some(("~".into(), "Backquote".into(), 192, true)),
+        '!' => Some(("!".into(), "Digit1".into(), 49, true)),
+        '@' => Some(("@".into(), "Digit2".into(), 50, true)),
+        '#' => Some(("#".into(), "Digit3".into(), 51, true)),
+        '$' => Some(("$".into(), "Digit4".into(), 52, true)),
+        '%' => Some(("%".into(), "Digit5".into(), 53, true)),
+        '^' => Some(("^".into(), "Digit6".into(), 54, true)),
+        '&' => Some(("&".into(), "Digit7".into(), 55, true)),
+        '*' => Some(("*".into(), "Digit8".into(), 56, true)),
+        '(' => Some(("(".into(), "Digit9".into(), 57, true)),
+        ')' => Some((")".into(), "Digit0".into(), 48, true)),
+        _ => None,
+    }
+}
+
+pub fn cdp_key_spec(key_input: &str) -> Result<CdpKeySpec> {
+    if key_input == " " {
+        return Ok(CdpKeySpec {
+            key: " ".into(),
+            code: "Space".into(),
+            vk: 32,
+            text: Some(" ".into()),
+            modifiers: 0,
+        });
+    }
+    let trimmed = key_input.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("press_key requires a non-empty key name"));
+    }
+
+    let parts: Vec<&str> = if trimmed.contains('+') && trimmed.len() > 1 {
+        trimmed.split('+').map(str::trim).filter(|s| !s.is_empty()).collect()
+    } else {
+        vec![trimmed]
+    };
+    if parts.is_empty() {
+        return Err(anyhow!("press_key requires a non-empty key name"));
+    }
+
+    let mut modifiers: i64 = 0;
+    let main_part = if parts.len() > 1 {
+        for &m in &parts[..parts.len() - 1] {
+            match m.to_ascii_lowercase().as_str() {
+                "alt" | "option" => modifiers |= 1,
+                "ctrl" | "control" => modifiers |= 2,
+                "meta" | "win" | "cmd" | "command" | "super" => modifiers |= 4,
+                "shift" => modifiers |= 8,
+                other => return Err(anyhow!("Unknown key modifier '{other}' in '{key_input}'")),
+            }
+        }
+        parts[parts.len() - 1]
+    } else {
+        parts[0]
+    };
+
+    let lower = main_part.to_ascii_lowercase();
+    let has_non_shift_mod = (modifiers & (1 | 2 | 4)) != 0;
+
+    let (key, code, vk, printable_text, implied_shift): (String, String, i64, Option<String>, bool) =
+        match lower.as_str() {
+            "enter" | "return" => ("Enter".into(), "Enter".into(), 13, Some("\r".into()), false),
+            "tab" => ("Tab".into(), "Tab".into(), 9, None, false),
+            "escape" | "esc" => ("Escape".into(), "Escape".into(), 27, None, false),
+            "backspace" => ("Backspace".into(), "Backspace".into(), 8, None, false),
+            "space" | "spacebar" => (" ".into(), "Space".into(), 32, Some(" ".into()), false),
+            "delete" | "del" => ("Delete".into(), "Delete".into(), 46, None, false),
+            "insert" | "ins" => ("Insert".into(), "Insert".into(), 45, None, false),
+            "home" => ("Home".into(), "Home".into(), 36, None, false),
+            "end" => ("End".into(), "End".into(), 35, None, false),
+            "pageup" | "page_up" | "pgup" => ("PageUp".into(), "PageUp".into(), 33, None, false),
+            "pagedown" | "page_down" | "pgdn" => ("PageDown".into(), "PageDown".into(), 34, None, false),
+            "arrowup" | "up" => ("ArrowUp".into(), "ArrowUp".into(), 38, None, false),
+            "arrowdown" | "down" => ("ArrowDown".into(), "ArrowDown".into(), 40, None, false),
+            "arrowleft" | "left" => ("ArrowLeft".into(), "ArrowLeft".into(), 37, None, false),
+            "arrowright" | "right" => ("ArrowRight".into(), "ArrowRight".into(), 39, None, false),
+            "capslock" => ("CapsLock".into(), "CapsLock".into(), 20, None, false),
+            "numlock" => ("NumLock".into(), "NumLock".into(), 144, None, false),
+            "scrolllock" => ("ScrollLock".into(), "ScrollLock".into(), 145, None, false),
+            "pause" => ("Pause".into(), "Pause".into(), 19, None, false),
+            "printscreen" | "prtsc" => ("PrintScreen".into(), "PrintScreen".into(), 44, None, false),
+            "contextmenu" | "apps" => ("ContextMenu".into(), "ContextMenu".into(), 93, None, false),
+            "shift" | "shiftleft" => ("Shift".into(), "ShiftLeft".into(), 16, None, false),
+            "shiftright" => ("Shift".into(), "ShiftRight".into(), 16, None, false),
+            "control" | "ctrl" | "controlleft" => ("Control".into(), "ControlLeft".into(), 17, None, false),
+            "controlright" => ("Control".into(), "ControlRight".into(), 17, None, false),
+            "alt" | "altleft" => ("Alt".into(), "AltLeft".into(), 18, None, false),
+            "altright" => ("Alt".into(), "AltRight".into(), 18, None, false),
+            "meta" | "win" | "cmd" | "command" | "super" | "metaleft" => ("Meta".into(), "MetaLeft".into(), 91, None, false),
+            "plus" => ("+".into(), "Equal".into(), 187, Some("+".into()), true),
+            "minus" => ("-".into(), "Minus".into(), 189, Some("-".into()), false),
+            _ if lower.starts_with('f') && lower.len() <= 3 && lower[1..].chars().all(|c| c.is_ascii_digit()) => {
+                let n: i64 = lower[1..].parse().map_err(|_| anyhow!("Unknown key '{key_input}'"))?;
+                if (1..=24).contains(&n) {
+                    let fname = format!("F{n}");
+                    (fname.clone(), fname, 111 + n, None, false)
+                } else {
+                    return Err(anyhow!("Unknown function key '{key_input}'"));
+                }
+            }
+            _ => {
+                let mut chars = main_part.chars();
+                if let (Some(ch), None) = (chars.next(), chars.next()) {
+                    if let Some((k, c, vk, shifted)) = single_char_key_spec(ch) {
+                        (k.clone(), c, vk, Some(k), shifted)
+                    } else if !ch.is_control() {
+                        let s = ch.to_string();
+                        (s.clone(), String::new(), 0, Some(s), false)
+                    } else {
+                        return Err(anyhow!("Unsupported control character key '{key_input}'"));
+                    }
+                } else {
+                    return Err(anyhow!("Unknown key '{key_input}'"));
+                }
+            }
+        };
+
+    if implied_shift {
+        modifiers |= 8;
+    }
+    let text = if has_non_shift_mod {
+        None
+    } else {
+        printable_text
+    };
+
+    Ok(CdpKeySpec {
+        key,
+        code,
+        vk,
+        text,
+        modifiers,
+    })
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CachedDomRef {
+    pub ref_id: String,
+    pub role: String,
+    pub tag: String,
+    pub name: String,
+    pub value: String,
+    pub href: Option<String>,
+    pub selector: String,
+    pub rect: Value,
+    #[serde(default)]
+    pub frame_index: Option<usize>,
+    #[serde(default)]
+    pub backend_node_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CdpTargetMeta {
+    pub target_id: String,
+    pub target_type: String,
+    pub url: String,
+    pub title: String,
+    pub attached: bool,
+    pub opener_id: Option<String>,
+    pub last_active_seq: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ViewportSpec {
+    pub name: Option<String>,
+    pub width: i64,
+    pub height: i64,
+    #[serde(default)]
+    pub device_scale_factor: Option<f64>,
+    #[serde(default)]
+    pub mobile: Option<bool>,
+}
+
+pub fn parse_viewport_specs(raw: &[Value]) -> Vec<ViewportSpec> {
+    let mut out = Vec::new();
+    for item in raw {
+        if let Some(label) = item.as_str() {
+            let spec = match label.trim().to_ascii_lowercase().as_str() {
+                "mobile" | "phone" => ViewportSpec {
+                    name: Some("mobile".into()),
+                    width: 390,
+                    height: 844,
+                    device_scale_factor: Some(2.0),
+                    mobile: Some(true),
+                },
+                "tablet" => ViewportSpec {
+                    name: Some("tablet".into()),
+                    width: 768,
+                    height: 1024,
+                    device_scale_factor: Some(1.0),
+                    mobile: Some(false),
+                },
+                _ => ViewportSpec {
+                    name: Some("desktop".into()),
+                    width: 1280,
+                    height: 800,
+                    device_scale_factor: Some(1.0),
+                    mobile: Some(false),
+                },
+            };
+            out.push(spec);
+        } else if let Ok(spec) = serde_json::from_value::<ViewportSpec>(item.clone()) {
+            if spec.width > 0 && spec.height > 0 {
+                out.push(spec);
+            }
+        }
+    }
+    out
+}
+
 #[derive(Default)]
 pub struct CdpTelemetryBuffers {
     pub connected: bool,
     pub active_url: String,
     pub current_title: String,
+    pub active_target_id: Option<String>,
     pub console_errors: VecDeque<ConsoleErrorEntry>,
     pub network_failures: VecDeque<NetworkFailureEntry>,
     pub handover_required: bool,
     pub handover_challenge: Option<HandoverChallenge>,
     pub picker_active: bool,
     pub last_picked_element: Option<PickedElementInfo>,
+    pub cached_refs: Vec<CachedDomRef>,
+    pub last_dialog: Option<Value>,
+}
+
+pub struct PersistentCdpConn {
+    pub base_ws_url: String,
+    next_id: AtomicU64,
+    out_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    pending: Arc<tokio::sync::Mutex<HashMap<u64, tokio::sync::oneshot::Sender<Value>>>>,
+    attached_sessions: Arc<tokio::sync::Mutex<HashMap<String, String>>>,
+    target_meta: Arc<tokio::sync::Mutex<HashMap<String, CdpTargetMeta>>>,
+    buffers: Arc<Mutex<CdpTelemetryBuffers>>,
+    event_seq: Arc<AtomicU64>,
+    dead: Arc<AtomicBool>,
+    reader_task: Mutex<Option<JoinHandle<()>>>,
+    writer_task: Mutex<Option<JoinHandle<()>>>,
+}
+
+static GLOBAL_CDP_POOL: OnceLock<tokio::sync::Mutex<HashMap<String, Arc<PersistentCdpConn>>>> =
+    OnceLock::new();
+
+fn global_cdp_pool() -> &'static tokio::sync::Mutex<HashMap<String, Arc<PersistentCdpConn>>> {
+    GLOBAL_CDP_POOL.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
+}
+
+impl PersistentCdpConn {
+    pub fn is_dead(&self) -> bool {
+        self.dead.load(Ordering::SeqCst)
+    }
+
+    pub async fn shutdown(&self) {
+        self.dead.store(true, Ordering::SeqCst);
+        if let Ok(mut g) = self.reader_task.lock() {
+            if let Some(h) = g.take() {
+                h.abort();
+            }
+        }
+        if let Ok(mut g) = self.writer_task.lock() {
+            if let Some(h) = g.take() {
+                h.abort();
+            }
+        }
+        let mut p = self.pending.lock().await;
+        p.clear();
+    }
+
+    pub async fn connect(
+        base_ws_url: &str,
+        buffers: Arc<Mutex<CdpTelemetryBuffers>>,
+    ) -> Result<Arc<Self>> {
+        let (ws, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(21),
+            connect_async(base_ws_url),
+        )
+        .await
+        .map_err(|_| anyhow!("CDP WebSocket connect timeout (if Chrome consent modal appeared, click Allow and retry)"))??;
+
+        let (mut ws_sink, mut ws_stream) = ws.split();
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let pending: Arc<tokio::sync::Mutex<HashMap<u64, tokio::sync::oneshot::Sender<Value>>>> =
+            Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let attached_sessions = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let target_meta = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let event_seq = Arc::new(AtomicU64::new(1));
+        let dead = Arc::new(AtomicBool::new(false));
+
+        let writer_dead = dead.clone();
+        let writer_task = tokio::spawn(async move {
+            while let Some(txt) = out_rx.recv().await {
+                if ws_sink.send(Message::Text(txt)).await.is_err() {
+                    writer_dead.store(true, Ordering::SeqCst);
+                    break;
+                }
+            }
+            let _ = ws_sink.close().await;
+            writer_dead.store(true, Ordering::SeqCst);
+        });
+
+        let r_pending = pending.clone();
+        let r_attached = attached_sessions.clone();
+        let r_targets = target_meta.clone();
+        let r_buffers = buffers.clone();
+        let r_seq = event_seq.clone();
+        let r_dead = dead.clone();
+        let r_tx = out_tx.clone();
+        let is_browser_ws = !base_ws_url.contains("/devtools/page/");
+
+        let reader_task = tokio::spawn(async move {
+            let mut req_meta: HashMap<String, (String, String)> = HashMap::new();
+            while let Some(msg_res) = ws_stream.next().await {
+                let txt = match msg_res {
+                    Ok(Message::Text(t)) => t,
+                    Ok(Message::Close(_)) | Err(_) => break,
+                    _ => continue,
+                };
+                let Ok(ev) = serde_json::from_str::<Value>(&txt) else {
+                    continue;
+                };
+                if let Some(id) = ev.get("id").and_then(|v| v.as_u64()) {
+                    if let Some(tx) = r_pending.lock().await.remove(&id) {
+                        let _ = tx.send(ev);
+                    }
+                    continue;
+                }
+                let Some(method) = ev.get("method").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let ev_sid = ev
+                    .get("sessionId")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                let params = ev.get("params").cloned().unwrap_or(json!({}));
+
+                match method {
+                    "Target.attachedToTarget" => {
+                        if let (Some(sid), Some(ti)) = (
+                            params.get("sessionId").and_then(|v| v.as_str()),
+                            params.get("targetInfo"),
+                        ) {
+                            let tid = ti
+                                .get("targetId")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let ttype = ti
+                                .get("type")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let turl = ti
+                                .get("url")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let ttitle = ti
+                                .get("title")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            if !tid.is_empty() {
+                                r_attached.lock().await.insert(tid.clone(), sid.to_string());
+                                let seq = r_seq.fetch_add(1, Ordering::SeqCst);
+                                r_targets.lock().await.insert(
+                                    tid.clone(),
+                                    CdpTargetMeta {
+                                        target_id: tid.clone(),
+                                        target_type: ttype.clone(),
+                                        url: turl.clone(),
+                                        title: ttitle.clone(),
+                                        attached: true,
+                                        opener_id: ti
+                                            .get("openerId")
+                                            .and_then(|v| v.as_str())
+                                            .map(String::from),
+                                        last_active_seq: seq,
+                                    },
+                                );
+                                if ttype == "page" && !turl.starts_with("devtools://") {
+                                    // Enable per-target observability domains automatically over the same multiplexed WS
+                                    for (offset, dom) in [
+                                        (900_000u64, "Runtime.enable"),
+                                        (900_001, "Network.enable"),
+                                        (900_002, "Log.enable"),
+                                        (900_003, "Page.enable"),
+                                    ] {
+                                        let id = offset.saturating_add(seq.saturating_mul(10));
+                                        let _ = r_tx.send(
+                                            json!({
+                                                "id": id,
+                                                "sessionId": sid,
+                                                "method": dom,
+                                                "params": {}
+                                            })
+                                            .to_string(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "Target.detachedFromTarget" => {
+                        if let Some(tid) = params.get("targetId").and_then(|v| v.as_str()) {
+                            r_attached.lock().await.remove(tid);
+                            if let Some(m) = r_targets.lock().await.get_mut(tid) {
+                                m.attached = false;
+                            }
+                        }
+                    }
+                    "Target.targetCreated" | "Target.targetInfoChanged" => {
+                        if let Some(ti) = params.get("targetInfo") {
+                            let tid = ti
+                                .get("targetId")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            if !tid.is_empty() {
+                                let ttype = ti
+                                    .get("type")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let turl = ti
+                                    .get("url")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let ttitle = ti
+                                    .get("title")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let attached = ti
+                                    .get("attached")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                                let seq = r_seq.fetch_add(1, Ordering::SeqCst);
+                                let mut map = r_targets.lock().await;
+                                let entry = map.entry(tid.clone()).or_insert_with(|| CdpTargetMeta {
+                                    target_id: tid.clone(),
+                                    ..Default::default()
+                                });
+                                let url_changed = entry.url != turl && !turl.is_empty();
+                                entry.target_type = ttype.clone();
+                                entry.url = turl.clone();
+                                entry.title = ttitle.clone();
+                                entry.attached = entry.attached || attached;
+                                entry.opener_id = ti
+                                    .get("openerId")
+                                    .and_then(|v| v.as_str())
+                                    .map(String::from);
+                                if url_changed || method == "Target.targetCreated" {
+                                    entry.last_active_seq = seq;
+                                }
+                                drop(map);
+                                if ttype == "page" && !turl.starts_with("devtools://") {
+                                    if let Ok(mut b) = r_buffers.lock() {
+                                        if b.active_target_id.as_deref() == Some(tid.as_str())
+                                            || (b.active_target_id.is_none() && url_changed)
+                                        {
+                                            if !turl.is_empty() {
+                                                b.active_url = turl;
+                                            }
+                                            if !ttitle.is_empty() {
+                                                b.current_title = ttitle;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "Target.targetDestroyed" => {
+                        if let Some(tid) = params.get("targetId").and_then(|v| v.as_str()) {
+                            r_attached.lock().await.remove(tid);
+                            r_targets.lock().await.remove(tid);
+                            if let Ok(mut b) = r_buffers.lock() {
+                                if b.active_target_id.as_deref() == Some(tid) {
+                                    b.active_target_id = None;
+                                }
+                            }
+                        }
+                    }
+                    "Page.javascriptDialogOpening" => {
+                        let dlg_type = params
+                            .get("type")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("alert")
+                            .to_string();
+                        let message = params
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if let Ok(mut b) = r_buffers.lock() {
+                            b.last_dialog = Some(json!({
+                                "type": dlg_type,
+                                "message": message,
+                                "url": params.get("url").and_then(|v| v.as_str()).unwrap_or(""),
+                                "timestamp": Utc::now().to_rfc3339(),
+                            }));
+                        }
+                        if dlg_type == "alert" || dlg_type == "beforeunload" {
+                            let seq = r_seq.fetch_add(1, Ordering::SeqCst);
+                            let mut cmd = json!({
+                                "id": 950_000u64.saturating_add(seq),
+                                "method": "Page.handleJavaScriptDialog",
+                                "params": { "accept": true }
+                            });
+                            if let Some(ref sid) = ev_sid {
+                                cmd["sessionId"] = json!(sid);
+                            }
+                            let _ = r_tx.send(cmd.to_string());
+                        }
+                    }
+                    "Page.navigatedWithinDocument" => {
+                        if let Some(u) = params.get("url").and_then(|v| v.as_str()) {
+                            let matches_active = if let Some(ref sid) = ev_sid {
+                                let active_tid = r_buffers
+                                    .lock()
+                                    .ok()
+                                    .and_then(|b| b.active_target_id.clone());
+                                if let Some(tid) = active_tid {
+                                    r_attached.lock().await.get(&tid).map(|s| s.as_str())
+                                        == Some(sid.as_str())
+                                } else {
+                                    true
+                                }
+                            } else {
+                                true
+                            };
+                            if matches_active {
+                                if let Ok(mut b) = r_buffers.lock() {
+                                    b.active_url = u.to_string();
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+
+                // Filter top-level Page.frameNavigated / console / network events into buffers
+                process_cdp_event(method, &params, &r_buffers, &mut req_meta);
+            }
+            r_dead.store(true, Ordering::SeqCst);
+            let mut p = r_pending.lock().await;
+            p.clear();
+        });
+
+        let conn = Arc::new(Self {
+            base_ws_url: base_ws_url.to_string(),
+            next_id: AtomicU64::new(10),
+            out_tx,
+            pending,
+            attached_sessions,
+            target_meta,
+            buffers,
+            event_seq,
+            dead,
+            reader_task: Mutex::new(Some(reader_task)),
+            writer_task: Mutex::new(Some(writer_task)),
+        });
+
+        if is_browser_ws {
+            // Enable browser-wide target discovery & flatten auto-attach; gracefully ignore if unsupported
+            let _ = conn
+                .call_raw_timeout(
+                    None,
+                    "Target.setDiscoverTargets",
+                    json!({ "discover": true }),
+                    std::time::Duration::from_millis(1200),
+                )
+                .await;
+            let _ = conn
+                .call_raw_timeout(
+                    None,
+                    "Target.setAutoAttach",
+                    json!({
+                        "autoAttach": true,
+                        "waitForDebuggerOnStart": false,
+                        "flatten": true
+                    }),
+                    std::time::Duration::from_millis(1200),
+                )
+                .await;
+        }
+
+        Ok(conn)
+    }
+
+    pub async fn call_raw_timeout(
+        &self,
+        session_id: Option<&str>,
+        method: &str,
+        params: Value,
+        timeout: std::time::Duration,
+    ) -> Result<Value> {
+        if self.is_dead() {
+            return Err(anyhow!("Persistent CDP WebSocket connection is closed"));
+        }
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.pending.lock().await.insert(id, tx);
+
+        let mut cmd = json!({
+            "id": id,
+            "method": method,
+            "params": params
+        });
+        if let Some(sid) = session_id {
+            cmd["sessionId"] = json!(sid);
+        }
+        if self.out_tx.send(cmd.to_string()).is_err() {
+            self.pending.lock().await.remove(&id);
+            self.dead.store(true, Ordering::SeqCst);
+            return Err(anyhow!("CDP WebSocket writer channel closed"));
+        }
+
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(_)) => Err(anyhow!("CDP response channel dropped ({method})")),
+            Err(_) => {
+                self.pending.lock().await.remove(&id);
+                Err(anyhow!("Timed out waiting for CDP response ({method})"))
+            }
+        }
+    }
+
+    pub async fn call(
+        &self,
+        session_id: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value> {
+        let v = self
+            .call_raw_timeout(
+                session_id,
+                method,
+                params,
+                std::time::Duration::from_secs(8),
+            )
+            .await?;
+        if let Some(err) = v.get("error") {
+            return Err(anyhow!("CDP error: {err}"));
+        }
+        Ok(v.get("result").cloned().unwrap_or(json!({})))
+    }
+
+    pub async fn ensure_attached_session(&self, target_id: &str) -> Result<String> {
+        if let Some(sid) = self.attached_sessions.lock().await.get(target_id).cloned() {
+            return Ok(sid);
+        }
+        let res = self
+            .call(
+                None,
+                "Target.attachToTarget",
+                json!({ "targetId": target_id, "flatten": true }),
+            )
+            .await?;
+        let sid = res
+            .get("sessionId")
+            .and_then(|s| s.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .ok_or_else(|| anyhow!("CDP Target.attachToTarget did not return sessionId"))?;
+        self.attached_sessions
+            .lock()
+            .await
+            .insert(target_id.to_string(), sid.clone());
+        let acked = self.enable_target_domains(&sid).await;
+        tracing::debug!("CDP target {target_id} session {sid} acked {acked}/4 domains");
+        Ok(sid)
+    }
+
+    /// Enables Runtime, Network, Log, and Page domains on a target session,
+    /// verifying CDP response payloads contain NO `error` before incrementing acked count.
+    pub async fn enable_target_domains(&self, session_id: &str) -> u8 {
+        let mut acked = 0u8;
+        for method in [
+            "Runtime.enable",
+            "Network.enable",
+            "Log.enable",
+            "Page.enable",
+        ] {
+            if let Ok(resp) = self
+                .call_raw_timeout(
+                    Some(session_id),
+                    method,
+                    json!({}),
+                    std::time::Duration::from_millis(1800),
+                )
+                .await
+            {
+                if resp.get("error").is_none() && resp.get("result").is_some() {
+                    acked = acked.saturating_add(1);
+                }
+            }
+        }
+        acked
+    }
+
+    pub async fn bump_target_activity(&self, target_id: &str) {
+        let seq = self.event_seq.fetch_add(1, Ordering::SeqCst);
+        let mut map = self.target_meta.lock().await;
+        if let Some(m) = map.get_mut(target_id) {
+            m.last_active_seq = seq;
+        }
+    }
 }
 
 pub struct BrowserCdpManager {
     pub session: tokio::sync::Mutex<Option<ActiveCdpBrowserSession>>,
+    pub cdp_conn: tokio::sync::Mutex<Option<Arc<PersistentCdpConn>>>,
     pub buffers: Arc<Mutex<CdpTelemetryBuffers>>,
     pub listener_task: Mutex<Option<JoinHandle<()>>>,
     #[cfg(windows)]
@@ -158,11 +896,94 @@ impl BrowserCdpManager {
     pub fn new() -> Self {
         Self {
             session: tokio::sync::Mutex::new(None),
+            cdp_conn: tokio::sync::Mutex::new(None),
             buffers: Arc::new(Mutex::new(CdpTelemetryBuffers::default())),
             listener_task: Mutex::new(None),
             #[cfg(windows)]
             job_guard: Mutex::new(None),
         }
+    }
+
+    pub async fn ensure_conn(&self, base_ws_url: &str) -> Result<Arc<PersistentCdpConn>> {
+        let mut guard = self.cdp_conn.lock().await;
+        if let Some(existing) = guard.as_ref() {
+            if existing.base_ws_url == base_ws_url && !existing.is_dead() {
+                return Ok(existing.clone());
+            }
+            existing.shutdown().await;
+            *guard = None;
+        }
+        // Check global pool in case cdp_call already holds the single live WS to this Chrome instance
+        {
+            let mut pool = global_cdp_pool().lock().await;
+            if let Some(existing) = pool.get(base_ws_url).cloned() {
+                if !existing.is_dead() {
+                    *guard = Some(existing.clone());
+                    return Ok(existing);
+                }
+                pool.remove(base_ws_url);
+            }
+        }
+        let conn = PersistentCdpConn::connect(base_ws_url, self.buffers.clone()).await?;
+        global_cdp_pool()
+            .lock()
+            .await
+            .insert(base_ws_url.to_string(), conn.clone());
+        *guard = Some(conn.clone());
+        Ok(conn)
+    }
+
+    pub async fn active_conn_and_target(&self) -> Result<(Arc<PersistentCdpConn>, Option<String>)> {
+        let sess = self
+            .session
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| anyhow!("No active browser CDP session. Open a browser session first."))?;
+        let (base_ws, sess_tid) = split_cdp_ws_target(&sess.ws_url);
+        let conn = self.ensure_conn(base_ws).await?;
+        let target_hint = {
+            let b_tid = self
+                .buffers
+                .lock()
+                .ok()
+                .and_then(|b| b.active_target_id.clone());
+            b_tid.or_else(|| sess_tid.map(String::from))
+        };
+        let sid = if base_ws.contains("/devtools/page/") {
+            None
+        } else if let Some(tid) = target_hint {
+            match conn.ensure_attached_session(&tid).await {
+                Ok(s) => Some(s),
+                Err(_) => {
+                    // Fallback to selecting best live page target if old target closed
+                    if let Ok((new_tid, new_sid, _, _)) = pick_and_attach_best_target(&conn).await {
+                        if let Ok(mut b) = self.buffers.lock() {
+                            b.active_target_id = Some(new_tid);
+                        }
+                        Some(new_sid)
+                    } else {
+                        None
+                    }
+                }
+            }
+        } else {
+            None
+        };
+        Ok((conn, sid))
+    }
+
+    pub async fn cdp_call(&self, ws_url: &str, method: &str, params: Value) -> Result<Value> {
+        let (base_ws, target_id_opt) = split_cdp_ws_target(ws_url);
+        let conn = self.ensure_conn(base_ws).await?;
+        let sid = if base_ws.contains("/devtools/page/") {
+            None
+        } else if let Some(tid) = target_id_opt {
+            Some(conn.ensure_attached_session(tid).await?)
+        } else {
+            None
+        };
+        conn.call(sid.as_deref(), method, params).await
     }
 
     pub fn push_console_error(&self, entry: ConsoleErrorEntry) {
@@ -214,16 +1035,26 @@ impl BrowserCdpManager {
                 (Vec::new(), Vec::new(), false, None, false, String::new(), String::new())
             };
 
-        let active_url = sess
+        let sess_url = sess
             .as_ref()
             .map(|s| s.current_url.clone())
-            .filter(|u| !u.is_empty())
-            .unwrap_or(buf_url);
-        let active_title = sess
+            .unwrap_or_default();
+        let active_url = if !buf_url.trim().is_empty() && (buf_url != "about:blank" || sess_url.trim().is_empty()) {
+            buf_url
+        } else if !sess_url.trim().is_empty() {
+            sess_url
+        } else {
+            buf_url
+        };
+        let sess_title = sess
             .as_ref()
             .map(|s| s.current_title.clone())
-            .filter(|t| !t.is_empty())
-            .unwrap_or(buf_title);
+            .unwrap_or_default();
+        let active_title = if !buf_title.trim().is_empty() {
+            buf_title
+        } else {
+            sess_title
+        };
 
         json!({
             "connected": sess.is_some(),
@@ -251,17 +1082,30 @@ impl BrowserCdpManager {
             let mut guard = self.session.lock().await;
             guard.take()
         };
+        if let Some(ref sess) = old {
+            if sess.spawned_by_us {
+                let _ = self.cdp_call(&sess.ws_url, "Browser.close", json!({})).await;
+            }
+            let (base_ws, _) = split_cdp_ws_target(&sess.ws_url);
+            global_cdp_pool().lock().await.remove(base_ws);
+        }
+        if let Some(conn) = self.cdp_conn.lock().await.take() {
+            global_cdp_pool().lock().await.remove(&conn.base_ws_url);
+            conn.shutdown().await;
+        }
         if let Ok(mut b) = self.buffers.lock() {
             b.connected = false;
             b.active_url.clear();
             b.current_title.clear();
+            b.active_target_id = None;
             b.picker_active = false;
             b.handover_required = false;
             b.handover_challenge = None;
+            b.cached_refs.clear();
+            b.last_dialog = None;
         }
         if let Some(sess) = old {
             if sess.spawned_by_us {
-                let _ = cdp_call(&sess.ws_url, "Browser.close", json!({})).await;
                 #[cfg(windows)]
                 if sess.pid != 0 {
                     crate::computer_use::terminate_process_pid(sess.pid);
@@ -295,10 +1139,33 @@ pub fn resolve_browser_profiles_dir(db: &Database) -> PathBuf {
         })
 }
 
+pub fn check_tcp_port_alive_sync(port: u16) -> bool {
+    if port == 0 {
+        return false;
+    }
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(150)).is_ok()
+}
+
+pub async fn check_tcp_port_alive_async(port: u16) -> bool {
+    if port == 0 {
+        return false;
+    }
+    tokio::time::timeout(
+        std::time::Duration::from_millis(150),
+        tokio::net::TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await
+    .is_ok_and(|res| res.is_ok())
+}
+
 fn quick_lock_status_sync(user_data_dir: &Path) -> String {
-    if read_devtools_active_port(user_data_dir).is_some() {
-        "cdp_attachable".into()
-    } else if is_chromium_profile_locked(user_data_dir) {
+    if let Some((port, _)) = read_devtools_active_port(user_data_dir) {
+        if check_tcp_port_alive_sync(port) {
+            return "cdp_attachable".into();
+        }
+    }
+    if is_chromium_profile_locked(user_data_dir) {
         "locked_without_cdp".into()
     } else {
         "available".into()
@@ -709,14 +1576,16 @@ pub fn resolve_preferred_default_profile(db: &Database) -> Option<BrowserProfile
     }
     // 1. Live DevToolsActivePort (Chrome 144 native Remote Debugging or running CDP browser)
     if let Some(live) = profiles.iter().find(|p| {
-        p.is_detected && read_devtools_active_port(Path::new(&p.user_data_dir)).is_some()
+        p.is_detected
+            && read_devtools_active_port(Path::new(&p.user_data_dir))
+                .is_some_and(|(port, _)| check_tcp_port_alive_sync(port))
     }) {
         return Some(live.clone());
     }
-    if let Some(live) = profiles
-        .iter()
-        .find(|p| read_devtools_active_port(Path::new(&p.user_data_dir)).is_some())
-    {
+    if let Some(live) = profiles.iter().find(|p| {
+        read_devtools_active_port(Path::new(&p.user_data_dir))
+            .is_some_and(|(port, _)| check_tcp_port_alive_sync(port))
+    }) {
         return Some(live.clone());
     }
     // 2. Cloned Studio copies or user custom profiles
@@ -1063,7 +1932,7 @@ pub fn clone_browser_profile_to_safe_copy(db: &Database, profile_id: &str) -> Re
     let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
     conn.execute(
         "INSERT INTO browser_profiles(id, name, kind, user_data_dir, last_url, browser_family, profile_directory, executable_path, account_email, avatar_url, is_detected, last_detected_at, created_at, updated_at)
-         VALUES (?1, ?2, 'custom', ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, NULL, ?10, ?10)",
+         VALUES (?1, ?2, 'user_chrome_clone', ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, NULL, ?10, ?10)",
         params![
             new_id,
             new_name,
@@ -1081,7 +1950,7 @@ pub fn clone_browser_profile_to_safe_copy(db: &Database, profile_id: &str) -> Re
     Ok(BrowserProfileRecord {
         id: new_id,
         name: new_name,
-        kind: "custom".into(),
+        kind: "user_chrome_clone".into(),
         user_data_dir: dst_str,
         last_url: source.last_url,
         browser_family: source.browser_family,
@@ -1471,12 +2340,29 @@ fn paths_match(a: &Path, b: &Path) -> bool {
     normalize_path_cmp(a) == normalize_path_cmp(b)
 }
 
+fn format_browser_ws_url(port: u16, ws_path: Option<&str>) -> String {
+    let raw_path = ws_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/devtools/browser");
+    let clean_path = if raw_path.starts_with('/') {
+        raw_path.to_string()
+    } else {
+        format!("/{raw_path}")
+    };
+    format!("ws://127.0.0.1:{port}{clean_path}")
+}
+
 pub async fn check_cdp_port_alive(port: u16) -> bool {
+    check_tcp_port_alive_async(port).await
+}
+
+async fn check_cdp_http_alive(port: u16) -> bool {
     if port == 0 {
         return false;
     }
     let Ok(client) = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_millis(450))
+        .timeout(std::time::Duration::from_millis(350))
         .build()
     else {
         return false;
@@ -1495,23 +2381,11 @@ pub async fn check_cdp_port_alive(port: u16) -> bool {
     false
 }
 
-pub async fn probe_cdp_endpoint(port: u16, ws_path: Option<&str>) -> bool {
-    if check_cdp_port_alive(port).await {
-        return true;
-    }
-    let raw_path = ws_path
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("/devtools/browser");
-    let clean_path = if raw_path.starts_with('/') {
-        raw_path.to_string()
-    } else {
-        format!("/{raw_path}")
-    };
-    let ws_url = format!("ws://127.0.0.1:{port}{clean_path}");
+async fn probe_cdp_ws_url(ws_url: &str) -> bool {
+    let (base_ws, _) = split_cdp_ws_target(ws_url);
     let Ok(Ok((mut ws, _))) = tokio::time::timeout(
         std::time::Duration::from_millis(900),
-        connect_async(&ws_url),
+        connect_async(base_ws),
     )
     .await
     else {
@@ -1543,6 +2417,17 @@ pub async fn probe_cdp_endpoint(port: u16, ws_path: Option<&str>) -> bool {
     }
     let _ = ws.close(None).await;
     false
+}
+
+pub async fn probe_cdp_endpoint(port: u16, ws_path: Option<&str>) -> bool {
+    if !check_tcp_port_alive_async(port).await {
+        return false;
+    }
+    let ws_url = format_browser_ws_url(port, ws_path);
+    if probe_cdp_ws_url(&ws_url).await {
+        return true;
+    }
+    check_cdp_http_alive(port).await
 }
 
 pub fn split_cdp_ws_target(ws_url: &str) -> (&str, Option<&str>) {
@@ -1672,25 +2557,41 @@ pub async fn resolve_browser_run_profile_target(
             .is_some_and(|d| paths_match(Path::new(d), &sess.profile_dir));
 
         if matches_pid || matches_dir {
-            if check_cdp_port_alive(sess.port).await {
-                return BrowserRunProfileResolution {
-                    profile_id: target_pid,
-                    profile_dir: None,
-                    profile_directory: None,
-                    executable_path: target_executable_path,
-                    cdp_url: Some(format!("http://127.0.0.1:{}", sess.port)),
-                    lock_collision_avoided: true,
-                    strategy: "cdp_attach".into(),
-                };
-            }
             if let Some((dt_port, ws_path)) = read_devtools_active_port(&sess.profile_dir) {
-                if probe_cdp_endpoint(dt_port, Some(&ws_path)).await {
+                if check_tcp_port_alive_async(dt_port).await
+                    && probe_cdp_endpoint(dt_port, Some(&ws_path)).await
+                {
                     return BrowserRunProfileResolution {
                         profile_id: target_pid,
                         profile_dir: None,
                         profile_directory: None,
                         executable_path: target_executable_path,
-                        cdp_url: Some(format!("http://127.0.0.1:{dt_port}")),
+                        cdp_url: Some(format_browser_ws_url(dt_port, Some(&ws_path))),
+                        lock_collision_avoided: true,
+                        strategy: "cdp_attach".into(),
+                    };
+                }
+            }
+            if check_tcp_port_alive_async(sess.port).await {
+                let (base_ws, _) = split_cdp_ws_target(&sess.ws_url);
+                if probe_cdp_ws_url(base_ws).await {
+                    return BrowserRunProfileResolution {
+                        profile_id: target_pid,
+                        profile_dir: None,
+                        profile_directory: None,
+                        executable_path: target_executable_path,
+                        cdp_url: Some(base_ws.to_string()),
+                        lock_collision_avoided: true,
+                        strategy: "cdp_attach".into(),
+                    };
+                }
+                if check_cdp_http_alive(sess.port).await {
+                    return BrowserRunProfileResolution {
+                        profile_id: target_pid,
+                        profile_dir: None,
+                        profile_directory: None,
+                        executable_path: target_executable_path,
+                        cdp_url: Some(format!("http://127.0.0.1:{}", sess.port)),
                         lock_collision_avoided: true,
                         strategy: "cdp_attach".into(),
                     };
@@ -1713,13 +2614,15 @@ pub async fn resolve_browser_run_profile_target(
     if let Some(ref td) = target_dir {
         let td_path = Path::new(td);
         if let Some((dt_port, ws_path)) = read_devtools_active_port(td_path) {
-            if probe_cdp_endpoint(dt_port, Some(&ws_path)).await {
+            if check_tcp_port_alive_async(dt_port).await
+                && probe_cdp_endpoint(dt_port, Some(&ws_path)).await
+            {
                 return BrowserRunProfileResolution {
                     profile_id: target_pid,
                     profile_dir: None,
                     profile_directory: None,
                     executable_path: target_executable_path,
-                    cdp_url: Some(format!("http://127.0.0.1:{dt_port}")),
+                    cdp_url: Some(format_browser_ws_url(dt_port, Some(&ws_path))),
                     lock_collision_avoided: true,
                     strategy: "cdp_attach".into(),
                 };
@@ -1749,115 +2652,133 @@ pub async fn resolve_browser_run_profile_target(
     }
 }
 
+fn pick_best_target_from_infos<'a>(
+    target_infos: &'a [Value],
+    activity_map: Option<&HashMap<String, CdpTargetMeta>>,
+    preferred_target_id: Option<&str>,
+) -> Option<&'a Value> {
+    if let Some(pref) = preferred_target_id {
+        if let Some(exact) = target_infos.iter().find(|t| {
+            t.get("targetId").and_then(|v| v.as_str()) == Some(pref)
+                && t.get("type").and_then(|v| v.as_str()) == Some("page")
+        }) {
+            return Some(exact);
+        }
+    }
+    let pages: Vec<&Value> = target_infos
+        .iter()
+        .filter(|t| t.get("type").and_then(|v| v.as_str()) == Some("page"))
+        .collect();
+    if pages.is_empty() {
+        return None;
+    }
+    let score = |t: &Value| -> (u8, u64) {
+        let tid = t.get("targetId").and_then(|v| v.as_str()).unwrap_or("");
+        let url = t.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        let attached = t.get("attached").and_then(|v| v.as_bool()).unwrap_or(false);
+        let tier = if url.starts_with("devtools://") || url.starts_with("chrome-extension://") {
+            0
+        } else if (url.starts_with("http://") || url.starts_with("https://")) && attached {
+            4
+        } else if url.starts_with("http://") || url.starts_with("https://") {
+            3
+        } else if attached {
+            2
+        } else {
+            1
+        };
+        let seq = activity_map
+            .and_then(|m| m.get(tid))
+            .map(|m| m.last_active_seq)
+            .unwrap_or(0);
+        (tier, seq)
+    };
+    pages.into_iter().max_by_key(|t| score(t))
+}
+
+async fn pick_and_attach_best_target(
+    conn: &Arc<PersistentCdpConn>,
+) -> Result<(String, String, String, String)> {
+    let preferred = conn
+        .buffers
+        .lock()
+        .ok()
+        .and_then(|b| b.active_target_id.clone());
+    let targets_res = conn.call(None, "Target.getTargets", json!({})).await?;
+    let target_infos = targets_res
+        .get("targetInfos")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let meta_snap = conn.target_meta.lock().await.clone();
+    if let Some(item) = pick_best_target_from_infos(&target_infos, Some(&meta_snap), preferred.as_deref()) {
+        if let Some(tid) = item.get("targetId").and_then(|v| v.as_str()) {
+            let sid = conn.ensure_attached_session(tid).await?;
+            let url = item.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            return Ok((tid.to_string(), sid, url, title));
+        }
+    }
+    let created = conn
+        .call(None, "Target.createTarget", json!({ "url": "about:blank" }))
+        .await?;
+    let tid = created
+        .get("targetId")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("No CDP page target available"))?
+        .to_string();
+    let sid = conn.ensure_attached_session(&tid).await?;
+    Ok((tid, sid, "about:blank".to_string(), String::new()))
+}
+
+async fn ensure_global_cdp_conn(base_ws: &str) -> Result<Arc<PersistentCdpConn>> {
+    {
+        let mut pool = global_cdp_pool().lock().await;
+        if let Some(existing) = pool.get(base_ws).cloned() {
+            if !existing.is_dead() {
+                return Ok(existing);
+            }
+            pool.remove(base_ws);
+        }
+    }
+    let conn = PersistentCdpConn::connect(base_ws, Arc::new(Mutex::new(CdpTelemetryBuffers::default()))).await?;
+    global_cdp_pool()
+        .lock()
+        .await
+        .insert(base_ws.to_string(), conn.clone());
+    Ok(conn)
+}
+
 pub async fn fetch_cdp_target_ws_with_fallback(
     port: u16,
     browser_ws_path: Option<&str>,
 ) -> Result<(String, String, String)> {
-    if let Ok(http_ok) = fetch_cdp_page_ws(port).await {
-        return Ok(http_ok);
+    if !check_tcp_port_alive_async(port).await {
+        return Err(anyhow!("CDP port {port} is not reachable"));
     }
-    let raw_path = browser_ws_path
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("/devtools/browser");
-    let clean_path = if raw_path.starts_with('/') {
-        raw_path.to_string()
-    } else {
-        format!("/{raw_path}")
-    };
-    let browser_ws = format!("ws://127.0.0.1:{port}{clean_path}");
-    let (mut ws, _) = tokio::time::timeout(
-        std::time::Duration::from_millis(1800),
-        connect_async(&browser_ws),
-    )
-    .await
-    .map_err(|_| anyhow!("CDP browser WebSocket connect timeout"))??;
-
-    ws.send(Message::Text(
-        json!({ "id": 1, "method": "Target.getTargets", "params": {} }).to_string(),
-    ))
-    .await?;
-
-    let mut target_infos: Vec<Value> = Vec::new();
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1800);
-    while tokio::time::Instant::now() < deadline {
-        match tokio::time::timeout(std::time::Duration::from_millis(900), ws.next()).await {
-            Ok(Some(Ok(Message::Text(txt)))) => {
-                if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                    if v.get("id").and_then(|x| x.as_u64()) == Some(1) {
-                        if let Some(arr) = v.pointer("/result/targetInfos").and_then(|x| x.as_array()) {
-                            target_infos = arr.clone();
-                        }
-                        break;
-                    }
-                }
+    let browser_ws = format_browser_ws_url(port, browser_ws_path);
+    match ensure_global_cdp_conn(&browser_ws).await {
+        Ok(conn) => {
+            if let Ok((tid, _sid, url, title)) = pick_and_attach_best_target(&conn).await {
+                return Ok((format!("{browser_ws}#cdp_target={tid}"), url, title));
             }
-            Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => break,
-            _ => {}
         }
-    }
-
-    let picked = target_infos
-        .iter()
-        .find(|t| {
-            t.get("type").and_then(|v| v.as_str()) == Some("page")
-                && t.get("url")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|u| u.starts_with("http://") || u.starts_with("https://"))
-        })
-        .or_else(|| {
-            target_infos.iter().find(|t| {
-                t.get("type").and_then(|v| v.as_str()) == Some("page")
-                    && !t
-                        .get("url")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .starts_with("devtools://")
-            })
-        })
-        .or_else(|| {
-            target_infos
-                .iter()
-                .find(|t| t.get("type").and_then(|v| v.as_str()) == Some("page"))
-        });
-
-    if let Some(item) = picked {
-        if let Some(tid) = item.get("targetId").and_then(|v| v.as_str()) {
-            let url = item.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let _ = ws.close(None).await;
-            return Ok((format!("{browser_ws}#cdp_target={tid}"), url, title));
-        }
-    }
-
-    ws.send(Message::Text(
-        json!({ "id": 2, "method": "Target.createTarget", "params": { "url": "about:blank" } })
-            .to_string(),
-    ))
-    .await?;
-    let create_deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1800);
-    while tokio::time::Instant::now() < create_deadline {
-        match tokio::time::timeout(std::time::Duration::from_millis(900), ws.next()).await {
-            Ok(Some(Ok(Message::Text(txt)))) => {
-                if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                    if v.get("id").and_then(|x| x.as_u64()) == Some(2) {
-                        if let Some(tid) = v.pointer("/result/targetId").and_then(|x| x.as_str()) {
-                            let _ = ws.close(None).await;
-                            return Ok((
-                                format!("{browser_ws}#cdp_target={tid}"),
-                                "about:blank".to_string(),
-                                String::new(),
-                            ));
-                        }
-                        break;
-                    }
-                }
+        Err(_) if browser_ws_path.is_none() => {
+            if let Ok(http_ok) = fetch_cdp_page_ws(port).await {
+                return Ok(http_ok);
             }
-            Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => break,
-            _ => {}
+        }
+        Err(e) => {
+            if browser_ws_path.is_some() {
+                return Err(e);
+            }
         }
     }
-    let _ = ws.close(None).await;
+    if browser_ws_path.is_none() {
+        if let Ok(http_ok) = fetch_cdp_page_ws(port).await {
+            return Ok(http_ok);
+        }
+    }
     Err(anyhow!("No CDP page target available on port {port}"))
 }
 
@@ -2120,26 +3041,38 @@ pub async fn cdp_dispatch_key_text(ws_url: &str, text: &str) -> Result<()> {
 }
 
 pub async fn cdp_dispatch_key_press(ws_url: &str, key: &str) -> Result<()> {
-    let vk = match key.to_ascii_lowercase().as_str() {
-        "enter" | "return" => 13,
-        "tab" => 9,
-        "escape" | "esc" => 27,
-        "backspace" => 8,
-        "space" => 32,
-        _ => 13,
-    };
-    cdp_call(
-        ws_url,
-        "Input.dispatchKeyEvent",
-        json!({ "type": "keyDown", "key": key, "windowsVirtualKeyCode": vk }),
-    )
-    .await?;
-    cdp_call(
-        ws_url,
-        "Input.dispatchKeyEvent",
-        json!({ "type": "keyUp", "key": key, "windowsVirtualKeyCode": vk }),
-    )
-    .await?;
+    let spec = cdp_key_spec(key)?;
+    let mut down = json!({
+        "type": if spec.text.is_some() { "keyDown" } else { "rawKeyDown" },
+        "key": spec.key,
+        "modifiers": spec.modifiers
+    });
+    if !spec.code.is_empty() {
+        down["code"] = json!(spec.code);
+    }
+    if spec.vk != 0 {
+        down["windowsVirtualKeyCode"] = json!(spec.vk);
+        down["nativeVirtualKeyCode"] = json!(spec.vk);
+    }
+    if let Some(ref t) = spec.text {
+        down["text"] = json!(t);
+        down["unmodifiedText"] = json!(t);
+    }
+    cdp_call(ws_url, "Input.dispatchKeyEvent", down).await?;
+
+    let mut up = json!({
+        "type": "keyUp",
+        "key": spec.key,
+        "modifiers": spec.modifiers
+    });
+    if !spec.code.is_empty() {
+        up["code"] = json!(spec.code);
+    }
+    if spec.vk != 0 {
+        up["windowsVirtualKeyCode"] = json!(spec.vk);
+        up["nativeVirtualKeyCode"] = json!(spec.vk);
+    }
+    cdp_call(ws_url, "Input.dispatchKeyEvent", up).await?;
     Ok(())
 }
 
@@ -2425,109 +3358,1800 @@ pub fn process_cdp_event(
     }
 }
 
-fn spawn_cdp_event_listener(
-    ws_url: String,
-    buffers: Arc<Mutex<CdpTelemetryBuffers>>,
-    ready_tx: Option<tokio::sync::oneshot::Sender<()>>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut ready_opt = ready_tx;
-        let (base_ws_owned, tid_owned) = {
-            let (b, t) = split_cdp_ws_target(&ws_url);
-            (b.to_string(), t.map(String::from))
-        };
-        let Ok((mut ws, _)) = connect_async(&base_ws_owned).await else {
-            if let Some(tx) = ready_opt.take() {
-                let _ = tx.send(());
-            }
-            return;
-        };
-        let mut session_id: Option<String> = None;
-        if let Some(tid) = tid_owned {
-            let _ = ws
-                .send(Message::Text(
-                    json!({
-                        "id": 1000,
-                        "method": "Target.attachToTarget",
-                        "params": { "targetId": tid, "flatten": true }
-                    })
-                    .to_string(),
-                ))
-                .await;
-            let dl = tokio::time::Instant::now() + std::time::Duration::from_millis(1200);
-            while tokio::time::Instant::now() < dl {
-                if let Ok(Some(Ok(Message::Text(txt)))) =
-                    tokio::time::timeout(std::time::Duration::from_millis(800), ws.next()).await
-                {
-                    if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                        if v.get("id").and_then(|x| x.as_u64()) == Some(1000) {
-                            session_id = v
-                                .pointer("/result/sessionId")
-                                .and_then(|s| s.as_str())
-                                .map(String::from);
-                            break;
-                        }
-                    }
-                } else {
-                    break;
-                }
-            }
-        }
-        for (id, method) in [
-            (101, "Runtime.enable"),
-            (102, "Network.enable"),
-            (103, "Log.enable"),
-            (104, "Page.enable"),
-        ] {
-            let mut cmd = json!({ "id": id, "method": method, "params": {} });
-            if let Some(ref sid) = session_id {
-                cmd["sessionId"] = json!(sid);
-            }
-            let _ = ws.send(Message::Text(cmd.to_string())).await;
-        }
-        let mut acked_domains = 0u8;
-        let mut req_meta: std::collections::HashMap<String, (String, String)> =
-            std::collections::HashMap::new();
-        while let Some(msg_res) = ws.next().await {
-            let Ok(Message::Text(txt)) = msg_res else {
-                continue;
-            };
-            let Ok(ev) = serde_json::from_str::<Value>(&txt) else {
-                continue;
-            };
-            if let Some(id) = ev.get("id").and_then(|v| v.as_i64()) {
-                if (101..=104).contains(&id) {
-                    acked_domains = acked_domains.saturating_add(1);
-                    if acked_domains >= 3 {
-                        if let Some(tx) = ready_opt.take() {
-                            let _ = tx.send(());
-                        }
-                    }
-                }
-                continue;
-            }
-            let Some(method) = ev.get("method").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let params = ev.get("params").cloned().unwrap_or(json!({}));
-            process_cdp_event(method, &params, &buffers, &mut req_meta);
-        }
-    })
-}
-
 async fn attach_listener_and_wait(mgr: &BrowserCdpManager, ws_url: &str) {
-    let (tx, rx) = tokio::sync::oneshot::channel();
     if let Ok(mut guard) = mgr.listener_task.lock() {
         if let Some(old_h) = guard.take() {
             old_h.abort();
         }
-        *guard = Some(spawn_cdp_event_listener(
-            ws_url.to_string(),
-            mgr.buffers.clone(),
-            Some(tx),
-        ));
     }
-    let _ = tokio::time::timeout(std::time::Duration::from_millis(1000), rx).await;
+    let (base_ws, target_id_opt) = split_cdp_ws_target(ws_url);
+    let Ok(conn) = mgr.ensure_conn(base_ws).await else {
+        return;
+    };
+    if let Some(tid) = target_id_opt {
+        if !base_ws.contains("/devtools/page/") {
+            if let Ok(sid) = conn.ensure_attached_session(tid).await {
+                if let Ok(mut b) = mgr.buffers.lock() {
+                    b.active_target_id = Some(tid.to_string());
+                }
+                let _ = sid;
+            }
+        }
+    } else if base_ws.contains("/devtools/page/") {
+        let mut acked = 0u8;
+        for method in ["Runtime.enable", "Network.enable", "Log.enable", "Page.enable"] {
+            if let Ok(resp) = conn
+                .call_raw_timeout(
+                    None,
+                    method,
+                    json!({}),
+                    std::time::Duration::from_millis(1200),
+                )
+                .await
+            {
+                if resp.get("error").is_none() && resp.get("result").is_some() {
+                    acked = acked.saturating_add(1);
+                }
+            }
+        }
+        tracing::debug!("Direct page CDP acked {acked}/4 domains");
+    } else if let Ok((tid, _sid, _, _)) = pick_and_attach_best_target(&conn).await {
+        if let Ok(mut b) = mgr.buffers.lock() {
+            b.active_target_id = Some(tid);
+        }
+    }
+}
+
+fn cdp_eval_value(res: &Value) -> Value {
+    res.pointer("/result/value").cloned().unwrap_or(Value::Null)
+}
+
+async fn mgr_eval_js(mgr: &BrowserCdpManager, expr: &str) -> Result<Value> {
+    let (conn, sid) = mgr.active_conn_and_target().await?;
+    let res = conn
+        .call_raw_timeout(
+            sid.as_deref(),
+            "Runtime.evaluate",
+            json!({
+                "expression": expr,
+                "awaitPromise": true,
+                "returnByValue": true
+            }),
+            std::time::Duration::from_secs(12),
+        )
+        .await?;
+    if let Some(err) = res.get("error") {
+        return Err(anyhow!("CDP error: {err}"));
+    }
+    if let Some(exc) = res.pointer("/result/exceptionDetails") {
+        let msg = exc
+            .pointer("/exception/description")
+            .or_else(|| exc.get("text"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("JavaScript execution failed");
+        return Err(anyhow!("Browser JS error: {msg}"));
+    }
+    Ok(cdp_eval_value(&res))
+}
+
+async fn wait_for_document_settled(mgr: &BrowserCdpManager, timeout_ms: u64) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    loop {
+        if let Ok(v) = mgr_eval_js(
+            mgr,
+            "({ rs: document.readyState, url: location.href, title: document.title })",
+        )
+        .await
+        {
+            let rs = v.get("rs").and_then(|x| x.as_str()).unwrap_or("");
+            if rs == "complete" || rs == "interactive" {
+                if let Ok(mut b) = mgr.buffers.lock() {
+                    if let Some(u) = v.get("url").and_then(|x| x.as_str()) {
+                        b.active_url = u.to_string();
+                    }
+                    if let Some(t) = v.get("title").and_then(|x| x.as_str()) {
+                        b.current_title = t.to_string();
+                    }
+                }
+                if rs == "complete" {
+                    break;
+                }
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    }
+}
+
+pub async fn cdp_list_tabs(mgr: &BrowserCdpManager) -> Result<Vec<Value>> {
+    let sess = mgr
+        .session
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| anyhow!("No active browser CDP session. Open a browser session first."))?;
+    let (base_ws, sess_tid) = split_cdp_ws_target(&sess.ws_url);
+    let conn = mgr.ensure_conn(base_ws).await?;
+    let res = conn.call(None, "Target.getTargets", json!({})).await?;
+    let infos = res
+        .get("targetInfos")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let active_tid = mgr
+        .buffers
+        .lock()
+        .ok()
+        .and_then(|b| b.active_target_id.clone())
+        .or_else(|| sess_tid.map(String::from));
+
+    let page_targets: Vec<&Value> = infos
+        .iter()
+        .filter(|t| {
+            t.get("type").and_then(|v| v.as_str()) == Some("page")
+                && !t
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .starts_with("devtools://")
+        })
+        .collect();
+
+    let fallback_active_tid = if active_tid.is_none() {
+        let meta = conn.target_meta.lock().await;
+        pick_best_target_from_infos(
+            &page_targets.iter().map(|v| (*v).clone()).collect::<Vec<_>>(),
+            Some(&meta),
+            None,
+        )
+        .and_then(|t| t.get("targetId").and_then(|v| v.as_str()).map(String::from))
+    } else {
+        active_tid
+    };
+
+    let tabs: Vec<Value> = page_targets
+        .into_iter()
+        .filter_map(|t| {
+            let tid = t.get("targetId").and_then(|v| v.as_str())?;
+            let title = t.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            let url = t.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            let is_active = fallback_active_tid.as_deref() == Some(tid);
+            Some(json!({
+                "id": tid,
+                "title": title,
+                "url": url,
+                "active": is_active,
+            }))
+        })
+        .collect();
+    Ok(tabs)
+}
+
+pub async fn cdp_new_tab(
+    mgr: &BrowserCdpManager,
+    url: Option<&str>,
+    confirmed: bool,
+) -> Result<Value> {
+    let target_url = match url.map(str::trim).filter(|s| !s.is_empty()) {
+        Some("about:blank") | None => "about:blank".to_string(),
+        Some(u) => validate_browser_url(u, confirmed)?.to_string(),
+    };
+    let base_ws = {
+        let sess = mgr
+            .session
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| anyhow!("No active browser CDP session. Open a browser session first."))?;
+        split_cdp_ws_target(&sess.ws_url).0.to_string()
+    };
+    let conn = mgr.ensure_conn(&base_ws).await?;
+    let created = conn
+        .call(None, "Target.createTarget", json!({ "url": target_url }))
+        .await?;
+    let tid = created
+        .get("targetId")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("Target.createTarget did not return targetId"))?
+        .to_string();
+    let _sid = conn.ensure_attached_session(&tid).await?;
+    let _ = conn
+        .call(None, "Target.activateTarget", json!({ "targetId": tid }))
+        .await;
+    conn.bump_target_activity(&tid).await;
+
+    let new_ws_url = format!("{base_ws}#cdp_target={tid}");
+    if let Ok(mut b) = mgr.buffers.lock() {
+        b.active_target_id = Some(tid.clone());
+        b.active_url = target_url.clone();
+        b.current_title.clear();
+        b.cached_refs.clear();
+    }
+    {
+        let mut guard = mgr.session.lock().await;
+        if let Some(ref mut s) = *guard {
+            s.ws_url = new_ws_url;
+            s.current_url = target_url.clone();
+        }
+    }
+    if target_url != "about:blank" {
+        wait_for_document_settled(mgr, 5000).await;
+    }
+    let meta = mgr_eval_js(mgr, "({ url: location.href, title: document.title })")
+        .await
+        .unwrap_or_else(|_| json!({ "url": target_url, "title": "" }));
+    let live_url = meta
+        .get("url")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&target_url)
+        .to_string();
+    let live_title = meta
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if let Ok(mut b) = mgr.buffers.lock() {
+        b.active_url = live_url.clone();
+        b.current_title = live_title.clone();
+    }
+    {
+        let mut guard = mgr.session.lock().await;
+        if let Some(ref mut s) = *guard {
+            s.current_url = live_url.clone();
+            s.current_title = live_title.clone();
+        }
+    }
+    Ok(json!({
+        "id": tid,
+        "title": live_title,
+        "url": live_url,
+        "active": true,
+    }))
+}
+
+pub async fn cdp_switch_tab(mgr: &BrowserCdpManager, target_id: &str) -> Result<Value> {
+    let tid = target_id.trim();
+    if tid.is_empty() {
+        return Err(anyhow!("target_id cannot be empty"));
+    }
+    let base_ws = {
+        let sess = mgr
+            .session
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| anyhow!("No active browser CDP session. Open a browser session first."))?;
+        split_cdp_ws_target(&sess.ws_url).0.to_string()
+    };
+    let conn = mgr.ensure_conn(&base_ws).await?;
+    conn.call(None, "Target.activateTarget", json!({ "targetId": tid }))
+        .await?;
+    let _sid = conn.ensure_attached_session(tid).await?;
+    conn.bump_target_activity(tid).await;
+    if let Ok(mut b) = mgr.buffers.lock() {
+        b.active_target_id = Some(tid.to_string());
+        b.cached_refs.clear();
+    }
+    {
+        let mut guard = mgr.session.lock().await;
+        if let Some(ref mut s) = *guard {
+            s.ws_url = format!("{base_ws}#cdp_target={tid}");
+        }
+    }
+    let meta = mgr_eval_js(mgr, "({ url: location.href, title: document.title })")
+        .await
+        .unwrap_or_else(|_| json!({}));
+    let live_url = meta
+        .get("url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let live_title = meta
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if let Ok(mut b) = mgr.buffers.lock() {
+        if !live_url.is_empty() {
+            b.active_url = live_url.clone();
+        }
+        b.current_title = live_title.clone();
+    }
+    {
+        let mut guard = mgr.session.lock().await;
+        if let Some(ref mut s) = *guard {
+            if !live_url.is_empty() {
+                s.current_url = live_url.clone();
+            }
+            s.current_title = live_title.clone();
+        }
+    }
+    Ok(json!({
+        "id": tid,
+        "title": live_title,
+        "url": live_url,
+        "active": true,
+    }))
+}
+
+pub async fn cdp_close_tab(mgr: &BrowserCdpManager, target_id: &str) -> Result<()> {
+    let tid = target_id.trim();
+    if tid.is_empty() {
+        return Err(anyhow!("target_id cannot be empty"));
+    }
+    let base_ws = {
+        let sess = mgr
+            .session
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| anyhow!("No active browser CDP session. Open a browser session first."))?;
+        split_cdp_ws_target(&sess.ws_url).0.to_string()
+    };
+    let conn = mgr.ensure_conn(&base_ws).await?;
+    conn.call(None, "Target.closeTarget", json!({ "targetId": tid }))
+        .await?;
+    conn.attached_sessions.lock().await.remove(tid);
+    conn.target_meta.lock().await.remove(tid);
+    let was_active = mgr
+        .buffers
+        .lock()
+        .ok()
+        .is_some_and(|b| b.active_target_id.as_deref() == Some(tid));
+    if was_active {
+        if let Ok(mut b) = mgr.buffers.lock() {
+            b.active_target_id = None;
+            b.cached_refs.clear();
+        }
+        if let Ok(tabs) = cdp_list_tabs(mgr).await {
+            if let Some(next_id) = tabs.first().and_then(|t| t.get("id").and_then(|v| v.as_str())) {
+                let _ = cdp_switch_tab(mgr, next_id).await;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub async fn cdp_navigate(
+    mgr: &BrowserCdpManager,
+    url: &str,
+    confirmed: bool,
+) -> Result<Value> {
+    let target_url = if url.trim() == "about:blank" {
+        "about:blank".to_string()
+    } else {
+        validate_browser_url(url.trim(), confirmed)?.to_string()
+    };
+    let (conn, sid) = mgr.active_conn_and_target().await?;
+    let nav = conn
+        .call(sid.as_deref(), "Page.navigate", json!({ "url": target_url }))
+        .await?;
+    if let Some(err_txt) = nav.get("errorText").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        return Err(anyhow!("Navigation to '{target_url}' failed: {err_txt}"));
+    }
+    if target_url != "about:blank" {
+        wait_for_document_settled(mgr, 6000).await;
+    }
+    let meta = mgr_eval_js(mgr, "({ url: location.href, title: document.title })")
+        .await
+        .unwrap_or_else(|_| json!({ "url": target_url, "title": "" }));
+    let live_url = meta
+        .get("url")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&target_url)
+        .to_string();
+    let live_title = meta
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if let Ok(mut b) = mgr.buffers.lock() {
+        b.active_url = live_url.clone();
+        b.current_title = live_title.clone();
+        b.cached_refs.clear();
+        if let Some(ref tid) = b.active_target_id {
+            let tid_c = tid.clone();
+            let conn_c = conn.clone();
+            tokio::spawn(async move {
+                conn_c.bump_target_activity(&tid_c).await;
+            });
+        }
+    }
+    {
+        let mut guard = mgr.session.lock().await;
+        if let Some(ref mut s) = *guard {
+            s.current_url = live_url.clone();
+            s.current_title = live_title.clone();
+        }
+    }
+    Ok(json!({ "ok": true, "url": live_url, "title": live_title }))
+}
+
+pub async fn cdp_go_back(mgr: &BrowserCdpManager) -> Result<Value> {
+    let (conn, sid) = mgr.active_conn_and_target().await?;
+    let hist = conn
+        .call(sid.as_deref(), "Page.getNavigationHistory", json!({}))
+        .await?;
+    let idx = hist.get("currentIndex").and_then(|v| v.as_i64()).unwrap_or(0);
+    if idx > 0 {
+        if let Some(entry_id) = hist
+            .get("entries")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.get((idx - 1) as usize))
+            .and_then(|e| e.get("id"))
+            .and_then(|v| v.as_i64())
+        {
+            conn.call(
+                sid.as_deref(),
+                "Page.navigateToHistoryEntry",
+                json!({ "entryId": entry_id }),
+            )
+            .await?;
+            wait_for_document_settled(mgr, 4000).await;
+        }
+    }
+    let meta = mgr_eval_js(mgr, "({ url: location.href, title: document.title })")
+        .await
+        .unwrap_or_else(|_| json!({}));
+    Ok(json!({ "ok": true, "url": meta.get("url").cloned().unwrap_or(Value::Null), "title": meta.get("title").cloned().unwrap_or(Value::Null) }))
+}
+
+pub async fn cdp_go_forward(mgr: &BrowserCdpManager) -> Result<Value> {
+    let (conn, sid) = mgr.active_conn_and_target().await?;
+    let hist = conn
+        .call(sid.as_deref(), "Page.getNavigationHistory", json!({}))
+        .await?;
+    let idx = hist.get("currentIndex").and_then(|v| v.as_i64()).unwrap_or(0);
+    if let Some(entries) = hist.get("entries").and_then(|v| v.as_array()) {
+        if (idx + 1) < entries.len() as i64 {
+            if let Some(entry_id) = entries[(idx + 1) as usize].get("id").and_then(|v| v.as_i64()) {
+                conn.call(
+                    sid.as_deref(),
+                    "Page.navigateToHistoryEntry",
+                    json!({ "entryId": entry_id }),
+                )
+                .await?;
+                wait_for_document_settled(mgr, 4000).await;
+            }
+        }
+    }
+    let meta = mgr_eval_js(mgr, "({ url: location.href, title: document.title })")
+        .await
+        .unwrap_or_else(|_| json!({}));
+    Ok(json!({ "ok": true, "url": meta.get("url").cloned().unwrap_or(Value::Null), "title": meta.get("title").cloned().unwrap_or(Value::Null) }))
+}
+
+pub async fn cdp_reload(mgr: &BrowserCdpManager) -> Result<Value> {
+    let (conn, sid) = mgr.active_conn_and_target().await?;
+    conn.call(sid.as_deref(), "Page.reload", json!({ "ignoreCache": false }))
+        .await?;
+    wait_for_document_settled(mgr, 5000).await;
+    let meta = mgr_eval_js(mgr, "({ url: location.href, title: document.title })")
+        .await
+        .unwrap_or_else(|_| json!({}));
+    if let Ok(mut b) = mgr.buffers.lock() {
+        b.cached_refs.clear();
+        if let Some(u) = meta.get("url").and_then(|v| v.as_str()) {
+            b.active_url = u.to_string();
+        }
+        if let Some(t) = meta.get("title").and_then(|v| v.as_str()) {
+            b.current_title = t.to_string();
+        }
+    }
+    Ok(json!({ "ok": true, "url": meta.get("url").cloned().unwrap_or(Value::Null), "title": meta.get("title").cloned().unwrap_or(Value::Null) }))
+}
+
+pub async fn cdp_press_key(mgr: &BrowserCdpManager, key: &str) -> Result<()> {
+    let spec = cdp_key_spec(key)?;
+    let (conn, sid) = mgr.active_conn_and_target().await?;
+    let mut down = json!({
+        "type": if spec.text.is_some() { "keyDown" } else { "rawKeyDown" },
+        "key": spec.key,
+        "modifiers": spec.modifiers
+    });
+    if !spec.code.is_empty() {
+        down["code"] = json!(spec.code);
+    }
+    if spec.vk != 0 {
+        down["windowsVirtualKeyCode"] = json!(spec.vk);
+        down["nativeVirtualKeyCode"] = json!(spec.vk);
+    }
+    if let Some(ref t) = spec.text {
+        down["text"] = json!(t);
+        down["unmodifiedText"] = json!(t);
+    }
+    conn.call(sid.as_deref(), "Input.dispatchKeyEvent", down).await?;
+
+    let mut up = json!({
+        "type": "keyUp",
+        "key": spec.key,
+        "modifiers": spec.modifiers
+    });
+    if !spec.code.is_empty() {
+        up["code"] = json!(spec.code);
+    }
+    if spec.vk != 0 {
+        up["windowsVirtualKeyCode"] = json!(spec.vk);
+        up["nativeVirtualKeyCode"] = json!(spec.vk);
+    }
+    conn.call(sid.as_deref(), "Input.dispatchKeyEvent", up).await?;
+    Ok(())
+}
+
+pub async fn cdp_eval_js(mgr: &BrowserCdpManager, script: &str) -> Result<Value> {
+    mgr_eval_js(mgr, script).await
+}
+
+pub async fn cdp_screenshot(mgr: &BrowserCdpManager, full_page: bool) -> Result<Vec<u8>> {
+    use base64::Engine;
+    let (conn, sid) = mgr.active_conn_and_target().await?;
+    let mut params = json!({ "format": "png" });
+    if full_page {
+        if let Ok(metrics) = conn.call(sid.as_deref(), "Page.getLayoutMetrics", json!({})).await {
+            if let Some(cs) = metrics.get("cssContentSize").or_else(|| metrics.get("contentSize")) {
+                let w = cs.get("width").and_then(|v| v.as_f64()).unwrap_or(1280.0).ceil();
+                let h = cs.get("height").and_then(|v| v.as_f64()).unwrap_or(800.0).ceil().min(16384.0);
+                params["captureBeyondViewport"] = json!(true);
+                params["clip"] = json!({ "x": 0, "y": 0, "width": w, "height": h, "scale": 1 });
+            }
+        }
+    }
+    let res = conn.call(sid.as_deref(), "Page.captureScreenshot", params).await?;
+    let b64 = res
+        .get("data")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("Page.captureScreenshot returned no image data"))?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .context("Failed to decode CDP screenshot base64")?;
+    Ok(bytes)
+}
+
+pub async fn cdp_scroll(
+    mgr: &BrowserCdpManager,
+    delta_y: f64,
+    selector: Option<&str>,
+) -> Result<()> {
+    if let Some(sel) = selector.map(str::trim).filter(|s| !s.is_empty()) {
+        let sel_json = serde_json::to_string(sel)?;
+        let expr = format!(
+            "(() => {{ const el = document.querySelector({sel_json}); if (el) {{ el.scrollBy(0, {delta_y}); return true; }} return false; }})()"
+        );
+        let ok = mgr_eval_js(mgr, &expr).await?.as_bool().unwrap_or(false);
+        if ok {
+            return Ok(());
+        }
+    }
+    let (conn, sid) = mgr.active_conn_and_target().await?;
+    conn.call(
+        sid.as_deref(),
+        "Input.dispatchMouseEvent",
+        json!({
+            "type": "mouseWheel",
+            "x": 300.0,
+            "y": 300.0,
+            "deltaX": 0.0,
+            "deltaY": delta_y
+        }),
+    )
+    .await?;
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    Ok(())
+}
+
+pub async fn cdp_wait_for(
+    mgr: &BrowserCdpManager,
+    selector: Option<&str>,
+    text: Option<&str>,
+    timeout_ms: u64,
+) -> Result<bool> {
+    let clamped_ms = timeout_ms.clamp(100, 30_000);
+    let sel_json = serde_json::to_string(&selector.unwrap_or("")).unwrap_or_else(|_| "\"\"".into());
+    let txt_json = serde_json::to_string(&text.unwrap_or("")).unwrap_or_else(|_| "\"\"".into());
+    let expr = format!(
+        r#"(() => {{
+            const sel = {sel_json};
+            const wantText = {txt_json};
+            if (sel) {{
+                const el = document.querySelector(sel);
+                if (!el) return false;
+                const r = el.getBoundingClientRect();
+                if (r.width === 0 && r.height === 0) return false;
+            }}
+            if (wantText) {{
+                const bodyText = (document.body?.innerText || document.documentElement?.innerText || '');
+                if (!bodyText.includes(wantText)) return false;
+            }}
+            return true;
+        }})()"#
+    );
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(clamped_ms);
+    loop {
+        if mgr_eval_js(mgr, &expr).await.ok().and_then(|v| v.as_bool()) == Some(true) {
+            return Ok(true);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(anyhow!(
+                "wait_for timed out after {clamped_ms}ms (selector={:?}, text={:?})",
+                selector,
+                text
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    }
+}
+
+pub async fn cdp_read_markdown(mgr: &BrowserCdpManager) -> Result<Value> {
+    let expr = r#"(() => {
+        const title = document.title || '';
+        const url = location.href || '';
+        const main = document.querySelector('main, article, [role="main"]') || document.body;
+        const lines = [];
+        if (title) lines.push('# ' + title);
+        lines.push('URL: ' + url, '');
+        if (main) {
+            const blocks = main.querySelectorAll('h1,h2,h3,h4,p,li,pre,blockquote,tr');
+            const seen = new Set();
+            for (const el of blocks) {
+                const txt = (el.innerText || '').trim().replace(/\s+/g, ' ');
+                if (!txt || seen.has(txt)) continue;
+                seen.add(txt);
+                const tag = el.tagName.toLowerCase();
+                if (tag === 'h1') lines.push('# ' + txt);
+                else if (tag === 'h2') lines.push('## ' + txt);
+                else if (tag === 'h3') lines.push('### ' + txt);
+                else if (tag === 'h4') lines.push('#### ' + txt);
+                else if (tag === 'li') lines.push('- ' + txt);
+                else if (tag === 'pre') lines.push('```\n' + (el.innerText || '').trim() + '\n```');
+                else lines.push(txt);
+                if (lines.length > 260) break;
+            }
+            if (lines.length <= 3) {
+                lines.push((main.innerText || '').trim().slice(0, 12000));
+            }
+        }
+        const links = Array.from(document.querySelectorAll('a[href]')).slice(0, 40).map(a => ({
+            text: (a.innerText || a.getAttribute('aria-label') || '').trim().slice(0, 100),
+            href: a.href
+        }));
+        return { url, title, markdown: lines.join('\n').slice(0, 24000), links };
+    })()"#;
+    mgr_eval_js(mgr, expr).await
+}
+
+pub async fn cdp_snapshot_refs(
+    mgr: &BrowserCdpManager,
+    include_screenshot: bool,
+) -> Result<Value> {
+    use base64::Engine;
+    let (conn, sid) = mgr.active_conn_and_target().await?;
+
+    let ax_pairs: HashMap<(String, String), String> = match conn
+        .call_raw_timeout(
+            sid.as_deref(),
+            "Accessibility.getFullAXTree",
+            json!({ "depth": 12 }),
+            std::time::Duration::from_millis(2500),
+        )
+        .await
+    {
+        Ok(ax_res) if ax_res.get("error").is_none() => {
+            let mut m = HashMap::new();
+            if let Some(nodes) = ax_res.pointer("/result/nodes").and_then(|v| v.as_array()) {
+                for n in nodes {
+                    let role = n
+                        .pointer("/role/value")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let name = n
+                        .pointer("/name/value")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if !role.is_empty() && !name.is_empty() && role != "StaticText" && role != "generic" {
+                        m.insert((name.to_ascii_lowercase(), role.to_ascii_lowercase()), role.to_string());
+                        m.insert((name.to_ascii_lowercase(), String::new()), role.to_string());
+                    }
+                }
+            }
+            m
+        }
+        _ => HashMap::new(),
+    };
+
+    let collect_js = r#"(() => {
+        const reg = new Map();
+        window.__geminiRefRegistry = reg;
+        const out = [];
+        const selectorFor = (el) => {
+            if (el.id) return '#' + CSS.escape(el.id);
+            const tid = el.getAttribute('data-testid');
+            if (tid) return `[data-testid="${tid.replace(/"/g, '\\"')}"]`;
+            const nm = el.getAttribute('name');
+            const tag = el.tagName.toLowerCase();
+            if (nm) return `${tag}[name="${nm.replace(/"/g, '\\"')}"]`;
+            const al = el.getAttribute('aria-label');
+            if (al) return `${tag}[aria-label="${al.replace(/"/g, '\\"')}"]`;
+            const parts = [];
+            let cur = el;
+            while (cur && cur.nodeType === 1 && parts.length < 4) {
+                let s = cur.tagName.toLowerCase();
+                if (cur.parentElement) {
+                    const sibs = Array.from(cur.parentElement.children).filter(c => c.tagName === cur.tagName);
+                    if (sibs.length > 1) {
+                        s += `:nth-of-type(${sibs.indexOf(cur) + 1})`;
+                    }
+                }
+                parts.unshift(s);
+                if (cur.parentElement && cur.parentElement.id) {
+                    parts.unshift('#' + CSS.escape(cur.parentElement.id));
+                    break;
+                }
+                cur = cur.parentElement;
+            }
+            return parts.join(' > ');
+        };
+        const inferRole = (el) => {
+            const explicit = (el.getAttribute('role') || '').trim();
+            if (explicit) return explicit;
+            const tag = el.tagName.toLowerCase();
+            if (tag === 'a') return 'link';
+            if (tag === 'button' || tag === 'summary') return 'button';
+            if (tag === 'textarea') return 'textbox';
+            if (tag === 'select') return 'combobox';
+            if (tag === 'option') return 'option';
+            if (tag === 'input') {
+                const t = (el.getAttribute('type') || 'text').toLowerCase();
+                if (t === 'submit' || t === 'button' || t === 'reset') return 'button';
+                if (t === 'checkbox') return 'checkbox';
+                if (t === 'radio') return 'radio';
+                if (t === 'range') return 'slider';
+                if (t === 'search') return 'searchbox';
+                return 'textbox';
+            }
+            if (el.isContentEditable) return 'textbox';
+            return tag;
+        };
+        const getLabel = (el, doc) => {
+            const al = el.getAttribute('aria-label');
+            if (al && al.trim()) return al.trim();
+            const labelledBy = el.getAttribute('aria-labelledby');
+            if (labelledBy && doc) {
+                const txt = labelledBy.split(/\s+/).map(id => doc.getElementById(id)?.innerText || '').join(' ').trim();
+                if (txt) return txt;
+            }
+            if (el.id && doc) {
+                try {
+                    const lbl = doc.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+                    if (lbl && lbl.innerText) return lbl.innerText.trim();
+                } catch {}
+            }
+            const tag = el.tagName.toLowerCase();
+            if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+                if (el.placeholder) return el.placeholder.trim();
+                const parentLabel = el.closest('label');
+                if (parentLabel && parentLabel.innerText) return parentLabel.innerText.trim();
+                if (tag === 'input' && (el.type === 'submit' || el.type === 'button') && el.value) return el.value.trim();
+            }
+            return (el.innerText || el.textContent || el.getAttribute('title') || el.getAttribute('alt') || '').trim().replace(/\s+/g, ' ');
+        };
+        const isInteractive = (el) => {
+            if (!el || el.nodeType !== 1) return false;
+            const tag = el.tagName.toLowerCase();
+            if (tag === 'input' && (el.getAttribute('type') || '').toLowerCase() === 'hidden') return false;
+            if (['a', 'button', 'input', 'textarea', 'select', 'summary'].includes(tag)) {
+                return tag !== 'a' || el.hasAttribute('href') || el.hasAttribute('onclick');
+            }
+            const role = (el.getAttribute('role') || '').toLowerCase();
+            if (['button', 'link', 'textbox', 'searchbox', 'checkbox', 'radio', 'combobox', 'tab', 'menuitem', 'switch', 'slider', 'option'].includes(role)) return true;
+            if (el.isContentEditable) return true;
+            const ti = el.getAttribute('tabindex');
+            if (ti !== null && ti !== '-1') return true;
+            return false;
+        };
+        const isVisible = (el, win) => {
+            try {
+                const cs = win.getComputedStyle(el);
+                if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') === 0) return false;
+                const r = el.getBoundingClientRect();
+                return r.width >= 2 && r.height >= 2;
+            } catch { return false; }
+        };
+        const visitedDocs = new Set();
+        const walkRoot = (root, doc, win, ox, oy, frameDepth) => {
+            if (!root || out.length >= 250 || frameDepth > 4) return;
+            const walker = (node) => {
+                if (!node || out.length >= 250) return;
+                if (node.nodeType === 1) {
+                    const el = node;
+                    if (isInteractive(el) && isVisible(el, win)) {
+                        const r = el.getBoundingClientRect();
+                        const idx = out.length + 1;
+                        const ref_id = '@e' + idx;
+                        const tag = el.tagName.toLowerCase();
+                        const role = inferRole(el);
+                        const name = getLabel(el, doc).slice(0, 140);
+                        const val = (tag === 'input' || tag === 'textarea' || tag === 'select') ? String(el.value ?? '').slice(0, 160) : '';
+                        const href = tag === 'a' && el.href ? String(el.href) : null;
+                        const selector = selectorFor(el);
+                        reg.set(ref_id, { el, doc, win, ox, oy, selector, tag, role, name });
+                        out.push({
+                            ref_id,
+                            role,
+                            tag,
+                            name,
+                            value: val,
+                            href,
+                            selector,
+                            rect: {
+                                x: Math.round(r.left + ox),
+                                y: Math.round(r.top + oy),
+                                width: Math.round(r.width),
+                                height: Math.round(r.height)
+                            }
+                        });
+                    }
+                    if (el.shadowRoot) {
+                        walkRoot(el.shadowRoot, doc, win, ox, oy, frameDepth);
+                    }
+                    if (el.tagName.toLowerCase() === 'iframe') {
+                        try {
+                            const fdoc = el.contentDocument;
+                            const fwin = el.contentWindow;
+                            if (fdoc && fwin && !visitedDocs.has(fdoc)) {
+                                visitedDocs.add(fdoc);
+                                const fr = el.getBoundingClientRect();
+                                walkRoot(fdoc.body || fdoc.documentElement, fdoc, fwin, ox + fr.left, oy + fr.top, frameDepth + 1);
+                            }
+                        } catch {}
+                    }
+                    for (const child of el.children || []) {
+                        walker(child);
+                    }
+                } else {
+                    for (const child of node.children || []) {
+                        walker(child);
+                    }
+                }
+            };
+            walker(root);
+        };
+        visitedDocs.add(document);
+        walkRoot(document.body || document.documentElement, document, window, 0, 0, 0);
+        return {
+            url: location.href,
+            title: document.title,
+            refs: out
+        };
+    })()"#;
+
+    let raw = mgr_eval_js(mgr, collect_js).await?;
+    let page_url = raw
+        .get("url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let page_title = raw
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let mut cached_list: Vec<CachedDomRef> = Vec::new();
+    let mut refs_json: Vec<Value> = Vec::new();
+
+    if let Some(arr) = raw.get("refs").and_then(|v| v.as_array()) {
+        for item in arr {
+            let ref_id = item.get("ref_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let mut role = item.get("role").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let tag = item.get("tag").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let value = item.get("value").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let href = item.get("href").and_then(|v| v.as_str()).map(String::from);
+            let selector = item.get("selector").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let rect = item.get("rect").cloned().unwrap_or_else(|| json!({}));
+
+            if let Some(ax_role) = ax_pairs
+                .get(&(name.to_ascii_lowercase(), role.to_ascii_lowercase()))
+                .or_else(|| ax_pairs.get(&(name.to_ascii_lowercase(), String::new())))
+            {
+                if role == tag || role.is_empty() {
+                    role = ax_role.clone();
+                }
+            }
+
+            cached_list.push(CachedDomRef {
+                ref_id: ref_id.clone(),
+                role: role.clone(),
+                tag: tag.clone(),
+                name: name.clone(),
+                value: value.clone(),
+                href: href.clone(),
+                selector,
+                rect: rect.clone(),
+                frame_index: None,
+                backend_node_id: None,
+            });
+            refs_json.push(json!({
+                "ref_id": ref_id,
+                "role": role,
+                "tag": tag,
+                "name": name,
+                "value": value,
+                "href": href,
+                "rect": rect,
+            }));
+        }
+    }
+
+    if let Ok(mut b) = mgr.buffers.lock() {
+        b.cached_refs = cached_list;
+        if !page_url.is_empty() {
+            b.active_url = page_url.clone();
+        }
+        if !page_title.is_empty() {
+            b.current_title = page_title.clone();
+        }
+    }
+
+    let screenshot_base64 = if include_screenshot {
+        cdp_screenshot(mgr, false)
+            .await
+            .ok()
+            .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes))
+    } else {
+        None
+    };
+
+    let mut resp = json!({
+        "ok": true,
+        "url": page_url,
+        "title": page_title,
+        "refs": refs_json,
+    });
+    if let Some(b64) = screenshot_base64 {
+        resp["screenshot_base64"] = json!(b64);
+    }
+    Ok(resp)
+}
+
+fn normalize_ref_id(raw: &str) -> String {
+    let t = raw.trim();
+    if t.starts_with('@') {
+        t.to_string()
+    } else if !t.is_empty() {
+        format!("@{t}")
+    } else {
+        String::new()
+    }
+}
+
+async fn resolve_cached_or_refresh_ref(
+    mgr: &BrowserCdpManager,
+    ref_id: &str,
+) -> Result<CachedDomRef> {
+    let norm = normalize_ref_id(ref_id);
+    if norm.is_empty() {
+        return Err(anyhow!("ref_id cannot be empty"));
+    }
+    if let Ok(b) = mgr.buffers.lock() {
+        if let Some(found) = b.cached_refs.iter().find(|r| r.ref_id == norm) {
+            return Ok(found.clone());
+        }
+    }
+    let _ = cdp_snapshot_refs(mgr, false).await?;
+    let (found_opt, count) = mgr
+        .buffers
+        .lock()
+        .map(|b| {
+            (
+                b.cached_refs.iter().find(|r| r.ref_id == norm).cloned(),
+                b.cached_refs.len(),
+            )
+        })
+        .unwrap_or((None, 0));
+    found_opt.ok_or_else(|| {
+        anyhow!("Element ref '{norm}' was not found ({count} interactive refs visible on current page)")
+    })
+}
+
+async fn prepare_ref_center_and_focus(
+    mgr: &BrowserCdpManager,
+    cached: &CachedDomRef,
+    focus_node: bool,
+) -> Result<(f64, f64, Option<String>)> {
+    let ref_json = serde_json::to_string(&cached.ref_id)?;
+    let sel_json = serde_json::to_string(&cached.selector)?;
+    let expr = format!(
+        r#"(() => {{
+            const reg = window.__geminiRefRegistry;
+            let entry = reg ? reg.get({ref_json}) : null;
+            let el = entry?.el;
+            if (!el || !el.isConnected) {{
+                el = document.querySelector({sel_json});
+                entry = el ? {{ el, doc: document, win: window, ox: 0, oy: 0 }} : null;
+            }}
+            if (!el) return null;
+            try {{ el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }}); }} catch {{}}
+            if ({focus_node}) {{
+                try {{ el.focus(); }} catch {{}}
+            }}
+            const r = el.getBoundingClientRect();
+            const ox = entry?.ox || 0;
+            const oy = entry?.oy || 0;
+            const cx = r.left + ox + r.width / 2;
+            const cy = r.top + oy + r.height / 2;
+            return {{ cx, cy, tag: el.tagName.toLowerCase(), type: (el.type || '').toLowerCase() }};
+        }})()"#
+    );
+    let info = mgr_eval_js(mgr, &expr).await?;
+    let (cx, cy) = match (
+        info.get("cx").and_then(|v| v.as_f64()),
+        info.get("cy").and_then(|v| v.as_f64()),
+    ) {
+        (Some(x), Some(y)) => (x, y),
+        _ => {
+            let rx = cached.rect.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let ry = cached.rect.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let rw = cached.rect.get("width").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let rh = cached.rect.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            if rw <= 0.0 || rh <= 0.0 {
+                return Err(anyhow!("Could not resolve coordinates for element ref '{}'", cached.ref_id));
+            }
+            (rx + rw / 2.0, ry + rh / 2.0)
+        }
+    };
+
+    let mut focused_obj_id: Option<String> = None;
+    if focus_node {
+        if let Ok((conn, sid)) = mgr.active_conn_and_target().await {
+            let obj_expr = format!(
+                "(() => {{ const e = window.__geminiRefRegistry?.get({ref_json})?.el || document.querySelector({sel_json}); return e || null; }})()"
+            );
+            if let Ok(eval_obj) = conn
+                .call_raw_timeout(
+                    sid.as_deref(),
+                    "Runtime.evaluate",
+                    json!({ "expression": obj_expr, "returnByValue": false }),
+                    std::time::Duration::from_secs(3),
+                )
+                .await
+            {
+                if let Some(oid) = eval_obj.pointer("/result/result/objectId").and_then(|v| v.as_str()) {
+                    let _ = conn
+                        .call_raw_timeout(
+                            sid.as_deref(),
+                            "DOM.focus",
+                            json!({ "objectId": oid }),
+                            std::time::Duration::from_secs(2),
+                        )
+                        .await;
+                    focused_obj_id = Some(oid.to_string());
+                }
+            }
+        }
+    }
+
+    Ok((cx, cy, focused_obj_id))
+}
+
+pub async fn cdp_hover_ref(mgr: &BrowserCdpManager, ref_id: &str) -> Result<Value> {
+    let cached = resolve_cached_or_refresh_ref(mgr, ref_id).await?;
+    let (cx, cy, _) = prepare_ref_center_and_focus(mgr, &cached, false).await?;
+    let (conn, sid) = mgr.active_conn_and_target().await?;
+    conn.call(
+        sid.as_deref(),
+        "Input.dispatchMouseEvent",
+        json!({ "type": "mouseMoved", "x": cx, "y": cy }),
+    )
+    .await?;
+    Ok(json!({ "ok": true, "ref_id": cached.ref_id, "x": cx, "y": cy }))
+}
+
+pub async fn cdp_click_ref(mgr: &BrowserCdpManager, ref_id: &str) -> Result<Value> {
+    let cached = resolve_cached_or_refresh_ref(mgr, ref_id).await?;
+    let (cx, cy, _) = prepare_ref_center_and_focus(mgr, &cached, false).await?;
+    let (conn, sid) = mgr.active_conn_and_target().await?;
+    conn.call(
+        sid.as_deref(),
+        "Input.dispatchMouseEvent",
+        json!({ "type": "mouseMoved", "x": cx, "y": cy }),
+    )
+    .await?;
+    conn.call(
+        sid.as_deref(),
+        "Input.dispatchMouseEvent",
+        json!({ "type": "mousePressed", "x": cx, "y": cy, "button": "left", "clickCount": 1 }),
+    )
+    .await?;
+    conn.call(
+        sid.as_deref(),
+        "Input.dispatchMouseEvent",
+        json!({ "type": "mouseReleased", "x": cx, "y": cy, "button": "left", "clickCount": 1 }),
+    )
+    .await?;
+    tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+    let meta = mgr_eval_js(mgr, "({ url: location.href, title: document.title })")
+        .await
+        .unwrap_or_else(|_| json!({}));
+    Ok(json!({
+        "ok": true,
+        "ref_id": cached.ref_id,
+        "x": cx,
+        "y": cy,
+        "url": meta.get("url").cloned().unwrap_or(Value::Null),
+        "title": meta.get("title").cloned().unwrap_or(Value::Null),
+    }))
+}
+
+pub async fn cdp_type_ref(
+    mgr: &BrowserCdpManager,
+    ref_id: &str,
+    text: &str,
+    clear: bool,
+) -> Result<Value> {
+    let cached = resolve_cached_or_refresh_ref(mgr, ref_id).await?;
+    let (cx, cy, _) = prepare_ref_center_and_focus(mgr, &cached, true).await?;
+    let (conn, sid) = mgr.active_conn_and_target().await?;
+
+    let _ = conn
+        .call(
+            sid.as_deref(),
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mouseMoved", "x": cx, "y": cy }),
+        )
+        .await;
+    let _ = conn
+        .call(
+            sid.as_deref(),
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mousePressed", "x": cx, "y": cy, "button": "left", "clickCount": 1 }),
+        )
+        .await;
+    let _ = conn
+        .call(
+            sid.as_deref(),
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mouseReleased", "x": cx, "y": cy, "button": "left", "clickCount": 1 }),
+        )
+        .await;
+
+    let ref_json = serde_json::to_string(&cached.ref_id)?;
+    let sel_json = serde_json::to_string(&cached.selector)?;
+    let prep_js = if clear {
+        format!(
+            "(() => {{ const el = window.__geminiRefRegistry?.get({ref_json})?.el || document.querySelector({sel_json}); if (!el) return false; try {{ el.focus(); }} catch {{}} if ('value' in el && !el.isContentEditable) {{ el.value = ''; el.dispatchEvent(new Event('input', {{ bubbles: true }})); }} else if (el.isContentEditable) {{ el.textContent = ''; }} return true; }})()"
+        )
+    } else {
+        format!(
+            "(() => {{ const el = window.__geminiRefRegistry?.get({ref_json})?.el || document.querySelector({sel_json}); if (!el) return false; try {{ el.focus(); }} catch {{}} return true; }})()"
+        )
+    };
+    let _ = mgr_eval_js(mgr, &prep_js).await;
+
+    conn.call(sid.as_deref(), "Input.insertText", json!({ "text": text }))
+        .await?;
+
+    let text_json = serde_json::to_string(text)?;
+    let verify_js = format!(
+        r#"(() => {{
+            const el = window.__geminiRefRegistry?.get({ref_json})?.el || document.querySelector({sel_json});
+            if (!el) return {{ value: null }};
+            if ('value' in el && !el.isContentEditable) {{
+                if (!String(el.value || '').includes({text_json})) {{
+                    const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+                    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                    const nextVal = {clear} ? {text_json} : (String(el.value || '') + {text_json});
+                    if (setter) setter.call(el, nextVal); else el.value = nextVal;
+                    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                    el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                }}
+                return {{ value: el.value }};
+            }}
+            return {{ value: el.innerText || el.textContent || '' }};
+        }})()"#
+    );
+    let after = mgr_eval_js(mgr, &verify_js).await.unwrap_or_else(|_| json!({}));
+    Ok(json!({
+        "ok": true,
+        "ref_id": cached.ref_id,
+        "value": after.get("value").cloned().unwrap_or(json!(text)),
+    }))
+}
+
+pub async fn cdp_select_ref(
+    mgr: &BrowserCdpManager,
+    ref_id: &str,
+    value: &str,
+) -> Result<Value> {
+    let cached = resolve_cached_or_refresh_ref(mgr, ref_id).await?;
+    let ref_json = serde_json::to_string(&cached.ref_id)?;
+    let sel_json = serde_json::to_string(&cached.selector)?;
+    let val_json = serde_json::to_string(value)?;
+    let js = format!(
+        r#"(() => {{
+            const el = window.__geminiRefRegistry?.get({ref_json})?.el || document.querySelector({sel_json});
+            if (!el || el.tagName.toLowerCase() !== 'select') return {{ ok: false, error: 'Target element is not a <select>' }};
+            const want = {val_json};
+            let idx = Array.from(el.options).findIndex(o => o.value === want || (o.textContent || '').trim() === want);
+            if (idx < 0) {{
+                const lw = want.toLowerCase();
+                idx = Array.from(el.options).findIndex(o => (o.textContent || '').trim().toLowerCase().includes(lw));
+            }}
+            if (idx < 0) return {{ ok: false, error: 'Option not found: ' + want }};
+            el.selectedIndex = idx;
+            el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+            el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+            return {{ ok: true, value: el.value, text: el.options[idx]?.textContent || '' }};
+        }})()"#
+    );
+    let res = mgr_eval_js(mgr, &js).await?;
+    if res.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        let msg = res.get("error").and_then(|v| v.as_str()).unwrap_or("select_ref failed");
+        return Err(anyhow!("{msg}"));
+    }
+    Ok(res)
+}
+
+async fn resolve_selector_to_coords(
+    mgr: &BrowserCdpManager,
+    selector: Option<&str>,
+    role: Option<&str>,
+    label: Option<&str>,
+) -> Result<Option<(f64, f64, String)>> {
+    let sel_json = serde_json::to_string(&selector.unwrap_or("")).unwrap_or_else(|_| "\"\"".into());
+    let role_json = serde_json::to_string(&role.unwrap_or("")).unwrap_or_else(|_| "\"\"".into());
+    let label_json = serde_json::to_string(&label.unwrap_or("")).unwrap_or_else(|_| "\"\"".into());
+    let expr = format!(
+        r#"(() => {{
+            const sel = {sel_json};
+            const role = {role_json}.toLowerCase();
+            const lbl = {label_json}.toLowerCase();
+            let el = sel ? document.querySelector(sel) : null;
+            if (!el && (lbl || role)) {{
+                const cands = Array.from(document.querySelectorAll('a,button,input,textarea,select,[role]'));
+                el = cands.find(e => {{
+                    const r = (e.getAttribute('role') || e.tagName).toLowerCase();
+                    const t = (e.innerText || e.getAttribute('aria-label') || e.placeholder || e.value || '').trim().toLowerCase();
+                    if (role && !r.includes(role)) return false;
+                    if (lbl && !t.includes(lbl)) return false;
+                    return true;
+                }}) || null;
+            }}
+            if (!el) return null;
+            try {{ el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }}); }} catch {{}}
+            const r = el.getBoundingClientRect();
+            return {{ cx: r.left + r.width / 2, cy: r.top + r.height / 2, tag: el.tagName.toLowerCase() }};
+        }})()"#
+    );
+    let v = mgr_eval_js(mgr, &expr).await?;
+    if let (Some(cx), Some(cy)) = (
+        v.get("cx").and_then(|x| x.as_f64()),
+        v.get("cy").and_then(|x| x.as_f64()),
+    ) {
+        let tag = v.get("tag").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        return Ok(Some((cx, cy, tag)));
+    }
+    Ok(None)
+}
+
+pub async fn cdp_execute_batch(
+    db: &Database,
+    mgr: &BrowserCdpManager,
+    req: crate::browser::BrowserRunRequest,
+) -> Result<crate::browser::BrowserRunReport> {
+    for step in &req.steps {
+        if let Some(ref u) = step.url {
+            if !crate::browser::is_origin_allowed_with_confirm(u, &req.allowed_origins, req.confirmed) {
+                return Err(anyhow!(
+                    "Browser URL ('{u}') is blocked by safety/SSRF guard or requires explicit confirmation."
+                ));
+            }
+        }
+    }
+    std::fs::create_dir_all(&req.artifact_dir)?;
+
+    let initial_url = req
+        .steps
+        .first()
+        .and_then(|s| {
+            if matches!(s.action.as_str(), "open" | "navigate" | "goto") {
+                s.url.as_deref()
+            } else {
+                None
+            }
+        });
+    let has_open_session = mgr.session.lock().await.is_some();
+    if !has_open_session {
+        open_browser_session(
+            db,
+            mgr,
+            req.profile_id.as_deref(),
+            initial_url,
+            false,
+            req.confirmed,
+        )
+        .await?;
+    }
+
+    if let Some(ref vp) = req.viewport {
+        let w = vp.get("width").and_then(|v| v.as_i64()).unwrap_or(1280);
+        let h = vp.get("height").and_then(|v| v.as_i64()).unwrap_or(800);
+        let dpr = vp.get("deviceScaleFactor").and_then(|v| v.as_f64()).unwrap_or(1.0);
+        let mobile = vp.get("mobile").and_then(|v| v.as_bool()).unwrap_or(false);
+        if let Ok((conn, sid)) = mgr.active_conn_and_target().await {
+            let _ = conn
+                .call(
+                    sid.as_deref(),
+                    "Emulation.setDeviceMetricsOverride",
+                    json!({ "width": w, "height": h, "deviceScaleFactor": dpr, "mobile": mobile }),
+                )
+                .await;
+        }
+    }
+
+    let mut step_logs = Vec::new();
+    let mut screenshot_paths = Vec::new();
+    let mut last_refs: Vec<Value> = Vec::new();
+    let mut extracted_text: Option<String> = None;
+    let mut extracted_links: Vec<Value> = Vec::new();
+    let mut accessibility_snapshot: Option<Value> = None;
+    let mut failed_step: Option<usize> = None;
+    let mut failure_locator: Option<String> = None;
+    let mut failure_reason: Option<String> = None;
+
+    for (idx, step) in req.steps.iter().enumerate() {
+        let act = step.action.trim();
+        let step_res: Result<()> = match act {
+            "open" | "navigate" | "goto" => {
+                if let Some(ref u) = step.url {
+                    cdp_navigate(mgr, u, req.confirmed).await?;
+                    step_logs.push(format!("{act}: {u}"));
+                }
+                Ok(())
+            }
+            "search" => {
+                let q = step.value.as_deref().unwrap_or("");
+                let search_url = if let Some(ref u) = step.url {
+                    u.clone()
+                } else {
+                    let encoded: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
+                    format!("https://duckduckgo.com/?q={encoded}")
+                };
+                if !crate::browser::is_origin_allowed_with_confirm(
+                    &search_url,
+                    &req.allowed_origins,
+                    req.confirmed,
+                ) {
+                    return Err(anyhow!(
+                        "Search URL ('{search_url}') requires explicit confirmation or origin allowance."
+                    ));
+                }
+                cdp_navigate(mgr, &search_url, req.confirmed).await?;
+                step_logs.push(format!("search: {q}"));
+                Ok(())
+            }
+            "snapshot_refs" => {
+                let snap = cdp_snapshot_refs(mgr, false).await?;
+                if let Some(arr) = snap.get("refs").and_then(|v| v.as_array()) {
+                    last_refs = arr.clone();
+                }
+                step_logs.push(format!("snapshot_refs: {} refs", last_refs.len()));
+                Ok(())
+            }
+            "click_ref" => {
+                let rid = step
+                    .ref_id
+                    .as_deref()
+                    .or(step.selector.as_deref())
+                    .ok_or_else(|| anyhow!("click_ref requires ref_id"))?;
+                cdp_click_ref(mgr, rid).await?;
+                step_logs.push(format!("click_ref: {rid}"));
+                Ok(())
+            }
+            "hover_ref" => {
+                let rid = step
+                    .ref_id
+                    .as_deref()
+                    .or(step.selector.as_deref())
+                    .ok_or_else(|| anyhow!("hover_ref requires ref_id"))?;
+                cdp_hover_ref(mgr, rid).await?;
+                step_logs.push(format!("hover_ref: {rid}"));
+                Ok(())
+            }
+            "type_ref" => {
+                let rid = step
+                    .ref_id
+                    .as_deref()
+                    .or(step.selector.as_deref())
+                    .ok_or_else(|| anyhow!("type_ref requires ref_id"))?;
+                let val = step.value.as_deref().unwrap_or("");
+                cdp_type_ref(mgr, rid, val, true).await?;
+                step_logs.push(format!("type_ref: {rid}"));
+                Ok(())
+            }
+            "select_ref" => {
+                let rid = step
+                    .ref_id
+                    .as_deref()
+                    .or(step.selector.as_deref())
+                    .ok_or_else(|| anyhow!("select_ref requires ref_id"))?;
+                let val = step.value.as_deref().unwrap_or("");
+                cdp_select_ref(mgr, rid, val).await?;
+                step_logs.push(format!("select_ref: {rid}={val}"));
+                Ok(())
+            }
+            "click" | "tap" => {
+                if let Some((x, y)) = step.coords {
+                    let (conn, sid) = mgr.active_conn_and_target().await?;
+                    conn.call(
+                        sid.as_deref(),
+                        "Input.dispatchMouseEvent",
+                        json!({ "type": "mouseMoved", "x": x, "y": y }),
+                    )
+                    .await?;
+                    conn.call(
+                        sid.as_deref(),
+                        "Input.dispatchMouseEvent",
+                        json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1 }),
+                    )
+                    .await?;
+                    conn.call(
+                        sid.as_deref(),
+                        "Input.dispatchMouseEvent",
+                        json!({ "type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1 }),
+                    )
+                    .await?;
+                    step_logs.push(format!("{act}: ({x:.0},{y:.0})"));
+                    Ok(())
+                } else if let Some(ref rid) = step.ref_id {
+                    cdp_click_ref(mgr, rid).await?;
+                    step_logs.push(format!("{act}: {rid}"));
+                    Ok(())
+                } else if let Some((cx, cy, _)) = resolve_selector_to_coords(
+                    mgr,
+                    step.selector.as_deref(),
+                    step.role.as_deref(),
+                    step.label.as_deref(),
+                )
+                .await?
+                {
+                    let (conn, sid) = mgr.active_conn_and_target().await?;
+                    conn.call(
+                        sid.as_deref(),
+                        "Input.dispatchMouseEvent",
+                        json!({ "type": "mouseMoved", "x": cx, "y": cy }),
+                    )
+                    .await?;
+                    conn.call(
+                        sid.as_deref(),
+                        "Input.dispatchMouseEvent",
+                        json!({ "type": "mousePressed", "x": cx, "y": cy, "button": "left", "clickCount": 1 }),
+                    )
+                    .await?;
+                    conn.call(
+                        sid.as_deref(),
+                        "Input.dispatchMouseEvent",
+                        json!({ "type": "mouseReleased", "x": cx, "y": cy, "button": "left", "clickCount": 1 }),
+                    )
+                    .await?;
+                    step_logs.push(format!("{act}: matched element"));
+                    Ok(())
+                } else {
+                    Err(anyhow!(
+                        "Could not locate clickable element (selector={:?}, role={:?}, label={:?})",
+                        step.selector,
+                        step.role,
+                        step.label
+                    ))
+                }
+            }
+            "type" => {
+                if let Some(ref rid) = step.ref_id {
+                    cdp_type_ref(mgr, rid, step.value.as_deref().unwrap_or(""), true).await?;
+                    step_logs.push(format!("type: {rid}"));
+                    Ok(())
+                } else {
+                    let sel = step.selector.as_deref().unwrap_or("input,textarea");
+                    let val = step.value.as_deref().unwrap_or("");
+                    let (cx, cy, _) = resolve_selector_to_coords(
+                        mgr,
+                        Some(sel),
+                        step.role.as_deref(),
+                        step.label.as_deref(),
+                    )
+                    .await?
+                    .ok_or_else(|| anyhow!("Could not locate input '{sel}'"))?;
+                    let (conn, sid) = mgr.active_conn_and_target().await?;
+                    let _ = conn
+                        .call(
+                            sid.as_deref(),
+                            "Input.dispatchMouseEvent",
+                            json!({ "type": "mousePressed", "x": cx, "y": cy, "button": "left", "clickCount": 1 }),
+                        )
+                        .await;
+                    let _ = conn
+                        .call(
+                            sid.as_deref(),
+                            "Input.dispatchMouseEvent",
+                            json!({ "type": "mouseReleased", "x": cx, "y": cy, "button": "left", "clickCount": 1 }),
+                        )
+                        .await;
+                    let sel_json = serde_json::to_string(sel)?;
+                    let _ = mgr_eval_js(
+                        mgr,
+                        &format!("(() => {{ const el = document.querySelector({sel_json}); if (el) {{ el.focus(); if ('value' in el) el.value = ''; }} }})()"),
+                    )
+                    .await;
+                    conn.call(sid.as_deref(), "Input.insertText", json!({ "text": val }))
+                        .await?;
+                    step_logs.push(format!("type: {sel}"));
+                    Ok(())
+                }
+            }
+            "select" => {
+                if let Some(ref rid) = step.ref_id {
+                    cdp_select_ref(mgr, rid, step.value.as_deref().unwrap_or("")).await?;
+                    step_logs.push(format!("select: {rid}"));
+                    Ok(())
+                } else {
+                    let sel = step.selector.as_deref().ok_or_else(|| anyhow!("select requires selector or ref_id"))?;
+                    let val = step.value.as_deref().unwrap_or("");
+                    let sel_json = serde_json::to_string(sel)?;
+                    let val_json = serde_json::to_string(val)?;
+                    let r = mgr_eval_js(
+                        mgr,
+                        &format!("(() => {{ const el = document.querySelector({sel_json}); if (!el) return false; const opts = Array.from(el.options || []); const idx = opts.findIndex(o => o.value === {val_json} || (o.textContent||'').trim() === {val_json}); if (idx < 0) return false; el.selectedIndex = idx; el.dispatchEvent(new Event('change', {{ bubbles: true }})); return true; }})()"),
+                    )
+                    .await?;
+                    if r.as_bool() == Some(true) {
+                        step_logs.push(format!("select: {sel}={val}"));
+                        Ok(())
+                    } else {
+                        Err(anyhow!("select failed on '{sel}' for '{val}'"))
+                    }
+                }
+            }
+            "press_key" => {
+                let k = step
+                    .value
+                    .as_deref()
+                    .or(step.selector.as_deref())
+                    .unwrap_or("Enter");
+                cdp_press_key(mgr, k).await?;
+                step_logs.push(format!("press_key: {k}"));
+                Ok(())
+            }
+            "scroll" => {
+                let dy = step.delta_y.unwrap_or_else(|| {
+                    step.value
+                        .as_deref()
+                        .and_then(|v| {
+                            if v.eq_ignore_ascii_case("up") {
+                                Some(-600.0)
+                            } else if v.eq_ignore_ascii_case("down") {
+                                Some(600.0)
+                            } else {
+                                v.parse::<f64>().ok()
+                            }
+                        })
+                        .unwrap_or(600.0)
+                });
+                cdp_scroll(mgr, dy, step.selector.as_deref()).await?;
+                step_logs.push(format!("scroll: delta_y={dy}"));
+                Ok(())
+            }
+            "wait_for" => {
+                let ms = step.timeout_ms.or(step.settle_ms).unwrap_or(5000);
+                cdp_wait_for(mgr, step.selector.as_deref(), step.value.as_deref(), ms).await?;
+                step_logs.push("wait_for: matched".into());
+                Ok(())
+            }
+            "eval_js" => {
+                let script = step
+                    .value
+                    .as_deref()
+                    .or(step.selector.as_deref())
+                    .ok_or_else(|| anyhow!("eval_js requires expression in value"))?;
+                let v = cdp_eval_js(mgr, script).await?;
+                extracted_text = Some(serde_json::to_string_pretty(&v).unwrap_or_default());
+                step_logs.push("eval_js: ok".into());
+                Ok(())
+            }
+            "extract_text" | "read_markdown" => {
+                let md = cdp_read_markdown(mgr).await?;
+                extracted_text = md
+                    .get("markdown")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                if let Some(arr) = md.get("links").and_then(|v| v.as_array()) {
+                    extracted_links = arr.clone();
+                }
+                step_logs.push(format!("{act}: ok"));
+                Ok(())
+            }
+            "extract_links" => {
+                let md = cdp_read_markdown(mgr).await?;
+                if let Some(arr) = md.get("links").and_then(|v| v.as_array()) {
+                    extracted_links = arr.clone();
+                }
+                step_logs.push(format!("extract_links: {} links", extracted_links.len()));
+                Ok(())
+            }
+            "accessibility_tree" => {
+                let (conn, sid) = mgr.active_conn_and_target().await?;
+                let ax = conn
+                    .call(sid.as_deref(), "Accessibility.getFullAXTree", json!({ "depth": 10 }))
+                    .await
+                    .unwrap_or_else(|_| json!({}));
+                accessibility_snapshot = Some(ax);
+                step_logs.push("accessibility_tree: ok".into());
+                Ok(())
+            }
+            "list_tabs" => {
+                let tabs = cdp_list_tabs(mgr).await?;
+                extracted_text = Some(serde_json::to_string_pretty(&tabs)?);
+                step_logs.push(format!("list_tabs: {}", tabs.len()));
+                Ok(())
+            }
+            "new_tab" => {
+                let tab = cdp_new_tab(mgr, step.url.as_deref(), req.confirmed).await?;
+                extracted_text = Some(serde_json::to_string_pretty(&tab)?);
+                step_logs.push("new_tab: ok".into());
+                Ok(())
+            }
+            "switch_tab" => {
+                let tid = step
+                    .target_id
+                    .as_deref()
+                    .or(step.value.as_deref())
+                    .ok_or_else(|| anyhow!("switch_tab requires target_id"))?;
+                cdp_switch_tab(mgr, tid).await?;
+                step_logs.push(format!("switch_tab: {tid}"));
+                Ok(())
+            }
+            "close_tab" => {
+                let tid = step
+                    .target_id
+                    .as_deref()
+                    .or(step.value.as_deref())
+                    .ok_or_else(|| anyhow!("close_tab requires target_id"))?;
+                cdp_close_tab(mgr, tid).await?;
+                step_logs.push(format!("close_tab: {tid}"));
+                Ok(())
+            }
+            "go_back" => {
+                cdp_go_back(mgr).await?;
+                step_logs.push("go_back: ok".into());
+                Ok(())
+            }
+            "go_forward" => {
+                cdp_go_forward(mgr).await?;
+                step_logs.push("go_forward: ok".into());
+                Ok(())
+            }
+            "reload" | "reload_and_verify" => {
+                cdp_reload(mgr).await?;
+                if let Some(expect) = step.value.as_deref().filter(|s| !s.trim().is_empty()) {
+                    cdp_wait_for(mgr, None, Some(expect), 3500).await?;
+                }
+                if step.role.as_deref() == Some("screenshot") {
+                    let png = cdp_screenshot(mgr, step.full_page.unwrap_or(false)).await?;
+                    let p = Path::new(&req.artifact_dir)
+                        .join(format!("{}_shot_{idx}.png", req.context_id));
+                    std::fs::write(&p, png)?;
+                    screenshot_paths.push(p.to_string_lossy().to_string());
+                }
+                let snap = cdp_snapshot_refs(mgr, false).await?;
+                if let Some(arr) = snap.get("refs").and_then(|v| v.as_array()) {
+                    last_refs = arr.clone();
+                }
+                step_logs.push(format!("{act}: ok"));
+                Ok(())
+            }
+            "assert_text" => {
+                let want = step.value.as_deref().unwrap_or("");
+                cdp_wait_for(mgr, step.selector.as_deref(), Some(want), 2500).await?;
+                step_logs.push(format!("assert_text: matched '{want}'"));
+                Ok(())
+            }
+            "assert_url" => {
+                let want = step.url.as_deref().or(step.value.as_deref()).unwrap_or("");
+                let cur = mgr_eval_js(mgr, "location.href")
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_str().map(String::from))
+                    .unwrap_or_default();
+                if !cur.contains(want) {
+                    Err(anyhow!("Expected URL containing '{want}', got '{cur}'"))
+                } else {
+                    step_logs.push(format!("assert_url: matched '{want}'"));
+                    Ok(())
+                }
+            }
+            "screenshot" => {
+                let png = cdp_screenshot(mgr, step.full_page.unwrap_or(false)).await?;
+                let p = Path::new(&req.artifact_dir)
+                    .join(format!("{}_shot_{idx}.png", req.context_id));
+                std::fs::write(&p, png)?;
+                screenshot_paths.push(p.to_string_lossy().to_string());
+                step_logs.push(format!("screenshot: {}", p.display()));
+                Ok(())
+            }
+            "trace" => {
+                step_logs.push("trace: handled by persistent CDP buffers".into());
+                Ok(())
+            }
+            other => Err(anyhow!("Unsupported browser action '{other}'")),
+        };
+
+        if let Err(e) = step_res {
+            failed_step = Some(idx);
+            failure_locator = step
+                .ref_id
+                .clone()
+                .or_else(|| step.selector.clone())
+                .or_else(|| step.url.clone());
+            failure_reason = Some(e.to_string());
+            step_logs.push(format!("step {idx} failed: {e}"));
+            break;
+        }
+        if let Some(ms) = step.settle_ms {
+            if ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(ms.min(5000))).await;
+            }
+        }
+    }
+
+    let final_url = mgr_eval_js(mgr, "location.href")
+        .await
+        .ok()
+        .and_then(|v| v.as_str().map(String::from))
+        .unwrap_or_else(|| {
+            mgr.buffers
+                .lock()
+                .ok()
+                .map(|b| b.active_url.clone())
+                .unwrap_or_default()
+        });
+    let (console_errors, network_failures) = if let Ok(b) = mgr.buffers.lock() {
+        (
+            b.console_errors
+                .iter()
+                .filter_map(|e| serde_json::to_value(e).ok())
+                .collect::<Vec<Value>>(),
+            b.network_failures
+                .iter()
+                .filter_map(|e| serde_json::to_value(e).ok())
+                .collect::<Vec<Value>>(),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    Ok(crate::browser::BrowserRunReport {
+        ok: failed_step.is_none(),
+        context_id: req.context_id,
+        final_url,
+        failed_step,
+        failure_locator,
+        failure_reason,
+        screenshot_path: screenshot_paths.last().cloned(),
+        screenshot_paths,
+        trace_path: None,
+        accessibility_snapshot,
+        extracted_text,
+        extracted_links,
+        refs: last_refs,
+        console_errors,
+        network_failures,
+        cookies_redacted: true,
+        step_logs,
+    })
 }
 
 pub async fn open_browser_session(
@@ -2586,6 +5210,7 @@ pub async fn open_browser_session(
         let _ = mgr.close_session().await;
     }
 
+    let mut mode = "managed".to_string();
     let mut active_sess = mgr.session.lock().await.clone();
     if let Some(ref mut sess) = active_sess {
         let reuse_ws_path = read_devtools_active_port(&sess.profile_dir).map(|(_, p)| p);
@@ -2594,47 +5219,71 @@ pub async fn open_browser_session(
         {
             attach_listener_and_wait(mgr, &ws_url).await;
             if target_url != "about:blank" {
-                let _ = cdp_call(&ws_url, "Page.navigate", json!({ "url": target_url })).await;
+                let _ = mgr.cdp_call(&ws_url, "Page.navigate", json!({ "url": target_url })).await;
                 tokio::time::sleep(std::time::Duration::from_millis(600)).await;
             }
             sess.ws_url = ws_url;
+            if !sess.spawned_by_us {
+                mode = "attach".to_string();
+            }
         } else {
             active_sess = None;
         }
     }
 
     if active_sess.is_none() {
-        // Check if browser is already running with this persistent profile via DevToolsActivePort
         if let Some((existing_port, ws_path)) = read_devtools_active_port(&profile_dir) {
-            if let Ok((ws_url, cur_u, cur_t)) = fetch_cdp_target_ws_with_fallback(existing_port, Some(&ws_path)).await {
-                attach_listener_and_wait(mgr, &ws_url).await;
-                if target_url != "about:blank" {
-                    let _ = cdp_call(&ws_url, "Page.navigate", json!({ "url": target_url })).await;
-                    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            if check_tcp_port_alive_async(existing_port).await {
+                if let Ok((ws_url, cur_u, cur_t)) =
+                    fetch_cdp_target_ws_with_fallback(existing_port, Some(&ws_path)).await
+                {
+                    attach_listener_and_wait(mgr, &ws_url).await;
+                    if target_url != "about:blank" {
+                        let _ = mgr
+                            .cdp_call(&ws_url, "Page.navigate", json!({ "url": target_url }))
+                            .await;
+                        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                    }
+                    mode = "attach".to_string();
+                    active_sess = Some(ActiveCdpBrowserSession {
+                        profile_id: profile.id.clone(),
+                        profile_dir: profile_dir.clone(),
+                        port: existing_port,
+                        pid: 0,
+                        spawned_by_us: false,
+                        ws_url,
+                        current_url: if target_url == "about:blank" {
+                            cur_u
+                        } else {
+                            target_url.clone()
+                        },
+                        current_title: cur_t,
+                        window_hwnd: None,
+                        side_by_side,
+                    });
                 }
-                active_sess = Some(ActiveCdpBrowserSession {
-                    profile_id: profile.id.clone(),
-                    profile_dir: profile_dir.clone(),
-                    port: existing_port,
-                    pid: 0,
-                    spawned_by_us: false,
-                    ws_url,
-                    current_url: if target_url == "about:blank" { cur_u } else { target_url.clone() },
-                    current_title: cur_t,
-                    window_hwnd: None,
-                    side_by_side,
-                });
             }
         }
     }
 
     if active_sess.is_none() {
+        if profile.is_detected || is_default_chromium_user_data_dir(&profile_dir) {
+            return Err(anyhow!(
+                "{}",
+                format_chrome_136_cdp_refusal_message(&profile.name)
+            ));
+        }
         #[cfg(not(windows))]
         {
             return Err(anyhow!("Launching visible desktop browser session requires Windows host"));
         }
         #[cfg(windows)]
         {
+            if let Some((old_port, _)) = read_devtools_active_port(&profile_dir) {
+                if !check_tcp_port_alive_sync(old_port) {
+                    let _ = std::fs::remove_file(profile_dir.join("DevToolsActivePort"));
+                }
+            }
             let explicit_exe = profile
                 .executable_path
                 .as_deref()
@@ -2645,14 +5294,9 @@ pub async fn open_browser_session(
                 .filter(|p| p.exists())
                 .or_else(crate::computer_use::find_installed_browser_path)
                 .ok_or_else(|| anyhow!("No Chrome, Edge, or Brave browser executable found"))?;
-            let cdp_port = std::net::TcpListener::bind("127.0.0.1:0")
-                .and_then(|l| l.local_addr())
-                .map(|a| a.port())
-                .unwrap_or(9233);
-            // Launch on about:blank first so CDP Runtime/Network/Log listeners subscribe before target URL loads
             let spawned_pid = crate::computer_use::launch_visible_cdp_browser_with_profile(
                 &browser_exe,
-                cdp_port,
+                0,
                 &profile_dir,
                 "about:blank",
                 profile.profile_directory.as_deref(),
@@ -2667,19 +5311,19 @@ pub async fn open_browser_session(
             }
 
             let mut found: Option<(u16, (String, String, String))> = None;
-            for step in 0..25 {
+            for step in 0..35 {
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                if let Ok(info) = fetch_cdp_page_ws(cdp_port).await {
-                    found = Some((cdp_port, info));
-                    break;
-                }
                 if let Some((dt_port, ws_path)) = read_devtools_active_port(&profile_dir) {
-                    if let Ok(info) = fetch_cdp_target_ws_with_fallback(dt_port, Some(&ws_path)).await {
-                        found = Some((dt_port, info));
-                        break;
+                    if check_tcp_port_alive_async(dt_port).await {
+                        if let Ok(info) =
+                            fetch_cdp_target_ws_with_fallback(dt_port, Some(&ws_path)).await
+                        {
+                            found = Some((dt_port, info));
+                            break;
+                        }
                     }
                 }
-                if step >= 2 && spawned_pid != 0 && !is_pid_alive_win(spawned_pid) {
+                if step >= 4 && spawned_pid != 0 && !is_pid_alive_win(spawned_pid) {
                     break;
                 }
             }
@@ -2691,12 +5335,6 @@ pub async fn open_browser_session(
                             *jg = None;
                         }
                     }
-                    if profile.is_detected || is_default_chromium_user_data_dir(&profile_dir) {
-                        return Err(anyhow!(
-                            "{}",
-                            format_chrome_136_cdp_refusal_message(&profile.name)
-                        ));
-                    }
                     return Err(anyhow!(
                         "Browser launched for profile '{}' but CDP port did not become ready",
                         profile.name
@@ -2706,7 +5344,9 @@ pub async fn open_browser_session(
 
             attach_listener_and_wait(mgr, &ws_url).await;
             if target_url != "about:blank" {
-                let _ = cdp_call(&ws_url, "Page.navigate", json!({ "url": target_url })).await;
+                let _ = mgr
+                    .cdp_call(&ws_url, "Page.navigate", json!({ "url": target_url }))
+                    .await;
                 tokio::time::sleep(std::time::Duration::from_millis(650)).await;
             }
 
@@ -2717,7 +5357,11 @@ pub async fn open_browser_session(
                 pid: spawned_pid,
                 spawned_by_us: true,
                 ws_url,
-                current_url: if target_url == "about:blank" { cur_u } else { target_url.clone() },
+                current_url: if target_url == "about:blank" {
+                    cur_u
+                } else {
+                    target_url.clone()
+                },
                 current_title: cur_t,
                 window_hwnd: None,
                 side_by_side,
@@ -2766,21 +5410,33 @@ pub async fn open_browser_session(
         );
     }
 
+    let sess_ws_url = sess.ws_url.clone();
+    let base_ws_url = split_cdp_ws_target(&sess_ws_url).0.to_string();
+    let sess_id = format!("cdp_{}_{}", sess.profile_id, sess.port);
+    *mgr.session.lock().await = Some(sess.clone());
+    let tabs = cdp_list_tabs(mgr).await.unwrap_or_default();
+
     let resp = json!({
         "ok": true,
         "session": {
+            "id": sess_id,
             "profile_id": sess.profile_id,
             "profile_name": profile.name,
             "user_data_dir": sess.profile_dir.to_string_lossy(),
             "port": sess.port,
+            "cdp_port": sess.port,
+            "cdp_ws_url": base_ws_url,
             "pid": sess.pid,
+            "current_url": sess.current_url,
             "url": sess.current_url,
             "title": sess.current_title,
+            "status": "connected",
+            "mode": mode,
+            "tabs": tabs,
             "side_by_side": side_by_side,
             "hwnd": sess.window_hwnd,
         }
     });
-    *mgr.session.lock().await = Some(sess);
     Ok(resp)
 }
 
@@ -2916,6 +5572,33 @@ pub async fn start_element_picker(mgr: &BrowserCdpManager) -> Result<Value> {
         .await
         .clone()
         .ok_or_else(|| anyhow!("No active browser CDP session. Open a browser session first."))?;
+    start_element_picker_on_ws(mgr, &sess.ws_url).await
+}
+
+pub async fn start_element_picker_with_options(
+    db: &Database,
+    mgr: &BrowserCdpManager,
+    url: Option<&str>,
+    profile_id: Option<&str>,
+    confirmed: bool,
+) -> Result<Value> {
+    let url_clean = url.map(str::trim).filter(|s| !s.is_empty());
+    let has_sess = mgr.session.lock().await.is_some();
+    if !has_sess {
+        open_browser_session(db, mgr, profile_id, url_clean, false, confirmed).await?;
+    } else if let Some(u) = url_clean {
+        cdp_navigate(mgr, u, confirmed).await?;
+    }
+    let sess = mgr
+        .session
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| anyhow!("No active browser CDP session. Open a browser session first."))?;
+    start_element_picker_on_ws(mgr, &sess.ws_url).await
+}
+
+async fn start_element_picker_on_ws(mgr: &BrowserCdpManager, ws_url: &str) -> Result<Value> {
 
     let script = r#"(() => {
         if (window.__geminiPickerCleanup) { try { window.__geminiPickerCleanup(); } catch {} }
@@ -2997,8 +5680,8 @@ pub async fn start_element_picker(mgr: &BrowserCdpManager) -> Result<Value> {
         return true;
     })()"#;
 
-    cdp_call(
-        &sess.ws_url,
+    mgr.cdp_call(
+        ws_url,
         "Runtime.evaluate",
         json!({ "expression": script, "returnByValue": true }),
     )
@@ -3145,10 +5828,24 @@ pub async fn run_verify_ui(
     profile_id: Option<&str>,
     confirmed: bool,
 ) -> Result<UiVerifyReport> {
+    run_verify_ui_with_options(db, mgr, url, profile_id, None, confirmed).await
+}
+
+pub async fn run_verify_ui_with_options(
+    db: &Database,
+    mgr: &BrowserCdpManager,
+    url: Option<&str>,
+    profile_id: Option<&str>,
+    viewports_opt: Option<Vec<ViewportSpec>>,
+    confirmed: bool,
+) -> Result<UiVerifyReport> {
     let has_session = mgr.session.lock().await.is_some();
-    if !has_session || url.is_some_and(|u| !u.trim().is_empty()) {
-        open_browser_session(db, mgr, profile_id, url, false, confirmed).await?;
-        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    let clean_url = url.map(str::trim).filter(|u| !u.is_empty());
+    if !has_session {
+        open_browser_session(db, mgr, profile_id, clean_url, false, confirmed).await?;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    } else if let Some(u) = clean_url {
+        cdp_navigate(mgr, u, confirmed).await?;
     }
 
     let sess = mgr
@@ -3164,60 +5861,89 @@ pub async fn run_verify_ui(
         return JSON.stringify({ url: location.href, overflow, brokenImages });
     })()"#;
 
-    // 1. Desktop 1280x800
-    let _ = cdp_call(
-        &sess.ws_url,
-        "Emulation.setDeviceMetricsOverride",
-        json!({ "width": 1280, "height": 800, "deviceScaleFactor": 1, "mobile": false }),
-    )
-    .await;
-    tokio::time::sleep(std::time::Duration::from_millis(180)).await;
-    let desk_res = cdp_call(
-        &sess.ws_url,
-        "Runtime.evaluate",
-        json!({ "expression": check_expr, "returnByValue": true }),
-    )
-    .await?;
-    let desk_v: Value = desk_res
-        .pointer("/result/value")
-        .and_then(|v| v.as_str())
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or(json!({}));
-    let desktop_overflow = desk_v.get("overflow").and_then(|v| v.as_bool()).unwrap_or(false);
-    let broken_images = desk_v.get("brokenImages").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-    let page_url = desk_v
-        .get("url")
-        .and_then(|v| v.as_str())
-        .unwrap_or(&sess.current_url)
-        .to_string();
+    let specs = match viewports_opt {
+        Some(v) if !v.is_empty() => v,
+        _ => vec![
+            ViewportSpec {
+                name: Some("desktop".into()),
+                width: 1280,
+                height: 800,
+                device_scale_factor: Some(1.0),
+                mobile: Some(false),
+            },
+            ViewportSpec {
+                name: Some("mobile".into()),
+                width: 390,
+                height: 844,
+                device_scale_factor: Some(2.0),
+                mobile: Some(true),
+            },
+        ],
+    };
 
-    let shot_b64 = cdp_call(&sess.ws_url, "Page.captureScreenshot", json!({ "format": "png" }))
-        .await
-        .ok()
-        .and_then(|v| v.get("data").and_then(|x| x.as_str()).map(|b| format!("data:image/png;base64,{b}")));
+    let mut desktop_overflow = false;
+    let mut mobile_overflow = false;
+    let mut broken_images = 0usize;
+    let mut page_url = sess.current_url.clone();
+    let mut shot_b64: Option<String> = None;
 
-    // 2. Mobile 390x844
-    let _ = cdp_call(
-        &sess.ws_url,
-        "Emulation.setDeviceMetricsOverride",
-        json!({ "width": 390, "height": 844, "deviceScaleFactor": 2, "mobile": true }),
-    )
-    .await;
-    tokio::time::sleep(std::time::Duration::from_millis(180)).await;
-    let mob_res = cdp_call(
-        &sess.ws_url,
-        "Runtime.evaluate",
-        json!({ "expression": check_expr, "returnByValue": true }),
-    )
-    .await?;
-    let mob_v: Value = mob_res
-        .pointer("/result/value")
-        .and_then(|v| v.as_str())
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or(json!({}));
-    let mobile_overflow = mob_v.get("overflow").and_then(|v| v.as_bool()).unwrap_or(false);
+    for (idx, vp) in specs.iter().enumerate() {
+        let is_mobile = vp.mobile.unwrap_or(vp.width < 600);
+        let dpr = vp.device_scale_factor.unwrap_or(if is_mobile { 2.0 } else { 1.0 });
+        let _ = mgr
+            .cdp_call(
+                &sess.ws_url,
+                "Emulation.setDeviceMetricsOverride",
+                json!({
+                    "width": vp.width.max(240),
+                    "height": vp.height.max(240),
+                    "deviceScaleFactor": dpr,
+                    "mobile": is_mobile
+                }),
+            )
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+        let eval_res = mgr
+            .cdp_call(
+                &sess.ws_url,
+                "Runtime.evaluate",
+                json!({ "expression": check_expr, "returnByValue": true }),
+            )
+            .await?;
+        let v: Value = eval_res
+            .pointer("/result/value")
+            .and_then(|val| val.as_str())
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or(json!({}));
+        let overflow = v.get("overflow").and_then(|x| x.as_bool()).unwrap_or(false);
+        let broken = v.get("brokenImages").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+        broken_images = broken_images.max(broken);
+        if let Some(u) = v.get("url").and_then(|x| x.as_str()) {
+            if !u.is_empty() {
+                page_url = u.to_string();
+            }
+        }
+        if is_mobile {
+            mobile_overflow |= overflow;
+        } else {
+            desktop_overflow |= overflow;
+        }
+        if idx == 0 {
+            shot_b64 = mgr
+                .cdp_call(&sess.ws_url, "Page.captureScreenshot", json!({ "format": "png" }))
+                .await
+                .ok()
+                .and_then(|val| {
+                    val.get("data")
+                        .and_then(|x| x.as_str())
+                        .map(|b| format!("data:image/png;base64,{b}"))
+                });
+        }
+    }
 
-    let _ = cdp_call(&sess.ws_url, "Emulation.clearDeviceMetricsOverride", json!({})).await;
+    let _ = mgr
+        .cdp_call(&sess.ws_url, "Emulation.clearDeviceMetricsOverride", json!({}))
+        .await;
 
     let (console_errors, network_failures) = if let Ok(b) = mgr.buffers.lock() {
         (
@@ -3573,7 +6299,7 @@ mod tests {
         // Clone detected profile to Studio Safe Copy
         let cloned = clone_browser_profile_to_safe_copy(&db, &p_work_chrome.id).unwrap();
         assert!(!cloned.is_detected);
-        assert_eq!(cloned.kind, "custom");
+        assert_eq!(cloned.kind, "user_chrome_clone");
         assert_eq!(cloned.profile_directory.as_deref(), Some("Default"));
         assert!(cloned.name.contains("Studio Copy"));
         assert!(Path::new(&cloned.user_data_dir).join("Default").join("Cookies").exists());
@@ -3743,5 +6469,205 @@ mod tests {
         let dom = inspect_dom_via_cdp(&ws_url, None, false, false).await.unwrap();
         assert_eq!(dom["source"], "chrome_remote_debugging");
         assert_eq!(dom["title"], "Example Live");
+    }
+
+    #[tokio::test]
+    async fn stale_devtools_active_port_rejected_and_does_not_bias_default_profile() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_with_migrations(&dir.path().join("studio.db")).unwrap();
+
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+
+        let stale_dir = dir.path().join("Google").join("Chrome").join("User Data");
+        std::fs::create_dir_all(stale_dir.join("Default")).unwrap();
+        std::fs::write(stale_dir.join("Default").join("Preferences"), "{}").unwrap();
+        std::fs::write(
+            stale_dir.join("DevToolsActivePort"),
+            format!("{dead_port}\n/devtools/browser/stale-guid\n"),
+        )
+        .unwrap();
+
+        assert_ne!(quick_lock_status_sync(&stale_dir), "cdp_attachable");
+        assert!(!check_cdp_port_alive(dead_port).await);
+        assert!(!probe_cdp_endpoint(dead_port, Some("/devtools/browser/stale-guid")).await);
+
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO browser_profiles(id, name, kind, user_data_dir, browser_family, profile_directory, is_detected, created_at, updated_at)
+                 VALUES ('det_stale_1', 'Stale Chrome', 'detected', ?1, 'chrome', 'Default', 1, ?2, ?2)",
+                params![stale_dir.to_string_lossy().to_string(), now],
+            )
+            .unwrap();
+            let clone_dir = dir.path().join("clones").join("prof_clone");
+            std::fs::create_dir_all(clone_dir.join("Default")).unwrap();
+            std::fs::write(clone_dir.join("Default").join("Preferences"), "{}").unwrap();
+            conn.execute(
+                "INSERT INTO browser_profiles(id, name, kind, user_data_dir, browser_family, profile_directory, is_detected, created_at, updated_at)
+                 VALUES ('prof_live_clone', 'Chrome (Studio Copy)', 'user_chrome_clone', ?1, 'chrome', 'Default', 0, ?2, ?2)",
+                params![clone_dir.to_string_lossy().to_string(), now],
+            )
+            .unwrap();
+        }
+
+        let pref = resolve_preferred_default_profile(&db).unwrap();
+        assert_eq!(
+            pref.id, "prof_live_clone",
+            "Stale DevToolsActivePort must never win preferred default selection over real Studio profile"
+        );
+    }
+
+    #[test]
+    fn full_cdp_key_mapping_never_falls_back_to_enter() {
+        let enter = cdp_key_spec("Enter").unwrap();
+        assert_eq!(enter.vk, 13);
+        assert_eq!(enter.code, "Enter");
+
+        let down = cdp_key_spec("ArrowDown").unwrap();
+        assert_eq!(down.key, "ArrowDown");
+        assert_eq!(down.code, "ArrowDown");
+        assert_eq!(down.vk, 40);
+
+        let f5 = cdp_key_spec("F5").unwrap();
+        assert_eq!(f5.vk, 116);
+        assert_eq!(f5.code, "F5");
+
+        let letter_a = cdp_key_spec("a").unwrap();
+        assert_eq!(letter_a.vk, 65);
+        assert_eq!(letter_a.code, "KeyA");
+        assert_eq!(letter_a.text.as_deref(), Some("a"));
+
+        let chord = cdp_key_spec("Ctrl+Shift+R").unwrap();
+        assert_eq!(chord.modifiers, 2 | 8);
+        assert_eq!(chord.vk, 82);
+        assert!(chord.text.is_none());
+
+        assert!(
+            cdp_key_spec("CompletelyBogusUnknownKey").is_err(),
+            "Unknown multi-character key must return an Err instead of silently dispatching Enter (vk=13)"
+        );
+    }
+
+    #[tokio::test]
+    async fn persistent_cdp_multiplexer_reuses_single_ws_and_checks_domain_errors() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ws_accept_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ws_count_srv = ws_accept_count.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { break; };
+                let cnt = ws_count_srv.clone();
+                tokio::spawn(async move {
+                    let mut peek_buf = [0u8; 256];
+                    let n = stream.peek(&mut peek_buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&peek_buf[..n]);
+                    if !head.to_ascii_lowercase().contains("upgrade: websocket") {
+                        let mut dummy = [0u8; 256];
+                        let _ = stream.read(&mut dummy).await;
+                        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
+                        return;
+                    }
+                    cnt.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else { return; };
+                    while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                        let Ok(req) = serde_json::from_str::<Value>(&txt) else { continue; };
+                        let id = req["id"].as_u64().unwrap_or(1);
+                        let method = req["method"].as_str().unwrap_or("");
+                        let sid = req.get("sessionId").cloned();
+                        let reply = if method == "Network.enable" {
+                            json!({ "id": id, "error": { "code": -32000, "message": "Network disabled" } })
+                        } else {
+                            let res = match method {
+                                "Target.getTargets" => json!({
+                                    "targetInfos": [
+                                        { "targetId": "t_old", "type": "page", "url": "about:blank", "title": "Blank" },
+                                        { "targetId": "t_app", "type": "page", "url": "http://127.0.0.1:5173/dash", "title": "Dashboard", "attached": true }
+                                    ]
+                                }),
+                                "Target.attachToTarget" => json!({ "sessionId": "sid_mux_1" }),
+                                "Runtime.evaluate" => json!({ "result": { "value": { "url": "http://127.0.0.1:5173/dash", "title": "Dashboard" } } }),
+                                _ => json!({}),
+                            };
+                            let mut obj = json!({ "id": id, "result": res });
+                            if let Some(s) = sid {
+                                obj["sessionId"] = s;
+                            }
+                            obj
+                        };
+                        let _ = ws.send(Message::Text(reply.to_string())).await;
+                    }
+                });
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let db = Database::open_with_migrations(&dir.path().join("studio.db")).unwrap();
+        let prof_dir = dir.path().join("managed_prof");
+        std::fs::create_dir_all(&prof_dir).unwrap();
+        std::fs::write(
+            prof_dir.join("DevToolsActivePort"),
+            format!("{port}\n/devtools/browser/mux\n"),
+        )
+        .unwrap();
+
+        let mgr = BrowserCdpManager::new();
+        {
+            let mut b = mgr.buffers.lock().unwrap();
+            b.active_url = "https://live-navigated.local/page".into();
+        }
+        {
+            let mut sg = mgr.session.lock().await;
+            *sg = Some(ActiveCdpBrowserSession {
+                profile_id: "prof_work".into(),
+                profile_dir: prof_dir.clone(),
+                port,
+                pid: 0,
+                spawned_by_us: false,
+                ws_url: format!("ws://127.0.0.1:{port}/devtools/browser/mux"),
+                current_url: "https://stale-initial.local/".into(),
+                current_title: "Old".into(),
+                window_hwnd: None,
+                side_by_side: false,
+            });
+        }
+
+        let snap = mgr.inspect_snapshot().await;
+        assert_eq!(snap["active_url"], "https://live-navigated.local/page");
+        assert_eq!(snap["url"], "https://live-navigated.local/page");
+
+        let resolved = resolve_browser_run_profile_target(&db, &mgr, Some("prof_work"), None).await;
+        assert_eq!(
+            resolved.cdp_url.as_deref(),
+            Some(format!("ws://127.0.0.1:{port}/devtools/browser/mux").as_str())
+        );
+
+        let ws_before = ws_accept_count.load(std::sync::atomic::Ordering::SeqCst);
+        let tabs = cdp_list_tabs(&mgr).await.unwrap();
+        assert_eq!(tabs.len(), 2);
+        let targets = [
+            json!({ "targetId": "t_old", "type": "page", "url": "about:blank" }),
+            json!({ "targetId": "t_app", "type": "page", "url": "http://127.0.0.1:5173/dash", "attached": true }),
+        ];
+        let picked = pick_best_target_from_infos(&targets, None, None).unwrap();
+        assert_eq!(picked["targetId"], "t_app");
+
+        let conn = mgr.ensure_conn(&format!("ws://127.0.0.1:{port}/devtools/browser/mux")).await.unwrap();
+        let acked = conn.enable_target_domains("sid_mux_1").await;
+        assert_eq!(acked, 3, "Network.enable error payload must not increment acked_domains!");
+        let _ = cdp_eval_js(&mgr, "1+1").await.unwrap();
+        let _ = cdp_eval_js(&mgr, "2+2").await.unwrap();
+        let ws_after = ws_accept_count.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            ws_after - ws_before,
+            1,
+            "All multiplexed commands and tab queries must share ONE persistent WebSocket"
+        );
     }
 }

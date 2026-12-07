@@ -1,17 +1,20 @@
 import React, { useEffect, useState } from 'react';
-import { Bot, Copy, Minus, Square, X } from 'lucide-react';
+import { Copy, Minus, Square, X } from 'lucide-react';
+import { useI18n } from '../lib/i18n';
 
 export const WindowTitleBar: React.FC<{
   subtitle?: string;
   petVisible?: boolean;
   onTogglePet?: () => void;
-}> = ({ subtitle, petVisible, onTogglePet }) => {
+}> = ({ subtitle }) => {
+  const { t } = useI18n();
   const isTauri = typeof window !== 'undefined' && Boolean((window as any).__TAURI_INTERNALS__);
   const [maximized, setMaximized] = useState(false);
 
   useEffect(() => {
     if (!isTauri) return;
     let disposed = false;
+    let unlistenFn: (() => void) | null = null;
     (async () => {
       try {
         const { getCurrentWindow } = await import('@tauri-apps/api/window');
@@ -24,11 +27,21 @@ export const WindowTitleBar: React.FC<{
             if (!disposed) setMaximized(m);
           } catch {}
         });
-        return () => unlisten();
+        if (disposed) {
+          unlisten();
+        } else {
+          unlistenFn = unlisten;
+        }
       } catch {}
     })();
     return () => {
       disposed = true;
+      if (unlistenFn) {
+        try {
+          unlistenFn();
+        } catch {}
+        unlistenFn = null;
+      }
     };
   }, [isTauri]);
 
@@ -74,25 +87,19 @@ export const WindowTitleBar: React.FC<{
         )}
       </div>
       <div className="window-titlebar-controls">
-        {onTogglePet && (
-          <button
-            type="button"
-            className={`win-btn ${petVisible ? 'active' : ''}`}
-            aria-label="Toggle Desktop Pet Companion"
-            title="Pop out / hide animated Desktop Pet"
-            onClick={onTogglePet}
-            data-testid="titlebar-pet-btn"
-          >
-            <Bot size={13} />
-          </button>
-        )}
-        <button type="button" className="win-btn" aria-label="Minimize" onClick={handleMin}>
+        <button type="button" className="win-btn" aria-label={t('titlebar.minimize')} title={t('titlebar.minimize')} onClick={handleMin}>
           <Minus size={13} />
         </button>
-        <button type="button" className="win-btn" aria-label="Maximize or restore" onClick={handleToggleMax}>
+        <button
+          type="button"
+          className="win-btn"
+          aria-label={maximized ? t('titlebar.restore') : t('titlebar.maximize')}
+          title={maximized ? t('titlebar.restore') : t('titlebar.maximize')}
+          onClick={handleToggleMax}
+        >
           {maximized ? <Copy size={11} /> : <Square size={11} />}
         </button>
-        <button type="button" className="win-btn win-close" aria-label="Close" onClick={handleClose}>
+        <button type="button" className="win-btn win-close" aria-label={t('titlebar.close')} title={t('titlebar.close')} onClick={handleClose}>
           <X size={13} />
         </button>
       </div>

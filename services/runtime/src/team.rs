@@ -1032,7 +1032,7 @@ pub fn summarize_tool_call(tool_name: &str, args: &Value) -> (String, String, Op
             let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("").trim();
             ("web".to_string(), format!("Web search: {q}"), Some(q.to_string()))
         }
-        "browser_run" | "verify_ui" => {
+        "browser_run" | "browser_step" | "browser_snapshot_refs" | "verify_ui" => {
             let act = args.get("action").or_else(|| args.get("url")).and_then(|v| v.as_str()).unwrap_or(tool_name);
             ("web".to_string(), format!("{tool_name}: {act}"), Some(act.to_string()))
         }

@@ -51,6 +51,7 @@ import type {
 } from '../lib/runtime';
 import { StudioSelect } from './StudioSelect';
 import { ConnectorLogo } from './ConnectorLogo';
+import { useI18n } from '../lib/i18n';
 
 export type WorkbenchTabId = 'ports' | 'ci' | 'api' | 'db' | 'vault' | 'rules_docs' | 'terminal';
 
@@ -58,6 +59,7 @@ export interface WorkbenchToolsDrawerProps {
   client: RuntimeApiClient;
   workspaceRoot: string | null;
   open: boolean;
+  embedded?: boolean;
   initialTab?: WorkbenchTabId;
   activeTab?: WorkbenchTabId;
   onTabChange?: (tab: WorkbenchTabId) => void;
@@ -153,6 +155,7 @@ export const WorkbenchToolsDrawer: React.FC<WorkbenchToolsDrawerProps> = ({
   client,
   workspaceRoot,
   open,
+  embedded = false,
   initialTab = 'ports',
   activeTab: controlledTab,
   onTabChange,
@@ -160,12 +163,13 @@ export const WorkbenchToolsDrawer: React.FC<WorkbenchToolsDrawerProps> = ({
   onSendPrompt,
   onWorkspaceMutated,
 }) => {
+  const { t } = useI18n();
   const [internalTab, setInternalTab] = useState<WorkbenchTabId>(initialTab);
   const activeTab = controlledTab ?? internalTab;
 
-  const selectTab = (t: WorkbenchTabId) => {
-    setInternalTab(t);
-    onTabChange?.(t);
+  const selectTab = (tabId: WorkbenchTabId) => {
+    setInternalTab(tabId);
+    onTabChange?.(tabId);
   };
 
   // --- Ports State ---
@@ -199,9 +203,10 @@ export const WorkbenchToolsDrawer: React.FC<WorkbenchToolsDrawerProps> = ({
   const [vaultSyncNotice, setVaultSyncNotice] = useState('');
 
   // --- API Tester State ---
+  const defaultApiBaseUrl = ((client as { baseUrl?: string } | undefined)?.baseUrl || 'http://127.0.0.1:43111').replace(/\/+$/, '');
   const [endpoints, setEndpoints] = useState<DiscoveredHttpEndpoint[]>([]);
   const [apiMethod, setApiMethod] = useState('GET');
-  const [apiUrl, setApiUrl] = useState('http://127.0.0.1:43111/healthz');
+  const [apiUrl, setApiUrl] = useState(`${defaultApiBaseUrl}/healthz`);
   const [apiHeadersJson, setApiHeadersJson] = useState('{}');
   const [apiBodyJson, setApiBodyJson] = useState('');
   const [apiSending, setApiSending] = useState(false);
@@ -1157,6 +1162,14 @@ export const WorkbenchToolsDrawer: React.FC<WorkbenchToolsDrawerProps> = ({
         >
           {WORKBENCH_TABS.map(({ id, label, Icon }) => {
             const isSelected = activeTab === id;
+            const tabLabel =
+              id === 'ports'
+                ? t('workbench.tabPorts')
+                : id === 'api'
+                  ? t('workbench.tabApi')
+                  : id === 'terminal'
+                    ? t('workbench.tabTerminal')
+                    : label;
             return (
               <button
                 key={id}
@@ -1169,22 +1182,24 @@ export const WorkbenchToolsDrawer: React.FC<WorkbenchToolsDrawerProps> = ({
                 style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
               >
                 <Icon size={12} />
-                <span>{label}</span>
+                <span>{tabLabel}</span>
               </button>
             );
           })}
         </div>
 
-        <button
-          type="button"
-          className="pill-btn"
-          style={{ minHeight: 26, padding: '0 8px' }}
-          data-testid="workbench-close-btn"
-          aria-label="Close workbench tools"
-          onClick={onClose}
-        >
-          <X size={13} />
-        </button>
+        {!embedded && (
+          <button
+            type="button"
+            className="pill-btn"
+            style={{ minHeight: 26, padding: '0 8px' }}
+            data-testid="workbench-close-btn"
+            aria-label={t('workbench.close')}
+            onClick={onClose}
+          >
+            <X size={13} />
+          </button>
+        )}
       </div>
 
       {/* Scrollable Body */}
@@ -1727,7 +1742,7 @@ export const WorkbenchToolsDrawer: React.FC<WorkbenchToolsDrawerProps> = ({
                 aria-label="HTTP request URL"
                 value={apiUrl}
                 onChange={(e) => setApiUrl(e.target.value)}
-                placeholder="http://127.0.0.1:43111/healthz"
+                placeholder={`${defaultApiBaseUrl}/healthz`}
               />
               <button
                 type="button"
@@ -1737,7 +1752,7 @@ export const WorkbenchToolsDrawer: React.FC<WorkbenchToolsDrawerProps> = ({
                 disabled={apiSending || !apiUrl.trim()}
                 onClick={() => void handleSendHttp(false)}
               >
-                <Send size={12} /> {apiSending ? 'Sending...' : 'Send'}
+                <Send size={12} /> {apiSending ? t('common.loading') : t('composer.send')}
               </button>
             </div>
 

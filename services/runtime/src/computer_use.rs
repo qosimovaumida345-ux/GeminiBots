@@ -1,14 +1,12 @@
 use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use chrono::Utc;
-use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BotComputerState {
@@ -409,164 +407,22 @@ pub struct ScreenCaptureResult {
     pub hwnd: Option<isize>,
 }
 
-type CdpWsStream = tokio_tungstenite::WebSocketStream<
-    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
->;
-
-#[derive(Debug)]
-struct PooledCdpWs {
-    ws: CdpWsStream,
-    next_id: u64,
-    session_id: Option<String>,
-}
-
 #[derive(Debug, Clone)]
 struct CdpWsHandle {
     ws_url: String,
-    conn: Arc<tokio::sync::Mutex<Option<PooledCdpWs>>>,
 }
 
 impl CdpWsHandle {
     fn new(ws_url: String) -> Self {
-        Self {
-            ws_url,
-            conn: Arc::new(tokio::sync::Mutex::new(None)),
-        }
+        Self { ws_url }
     }
 
     async fn close(&self) {
-        let mut guard = self.conn.lock().await;
-        if let Some(mut pooled) = guard.take() {
-            let _ = pooled.ws.close(None).await;
-        }
+        // Persistent connection lifecycle is managed centrally by browser_cdp::PersistentCdpConn
     }
 
     async fn send_command(&self, method: &str, params: Value) -> Result<Value> {
-        let mut guard = self.conn.lock().await;
-        let mut last_err: Option<anyhow::Error> = None;
-
-        for attempt in 0..2 {
-            if guard.is_none() {
-                let (base_ws, target_id_opt) = crate::browser_cdp::split_cdp_ws_target(&self.ws_url);
-                let (mut ws, _) = tokio::time::timeout(
-                    std::time::Duration::from_secs(4),
-                    connect_async(base_ws),
-                )
-                .await
-                .map_err(|_| anyhow!("CDP WebSocket connect timeout"))??;
-
-                let mut resolved_sid: Option<String> = None;
-                if let Some(tid) = target_id_opt {
-                    let attach_cmd = json!({
-                        "id": 9000,
-                        "method": "Target.attachToTarget",
-                        "params": { "targetId": tid, "flatten": true }
-                    });
-                    ws.send(Message::Text(attach_cmd.to_string())).await?;
-                    let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
-                    while tokio::time::Instant::now() < dl {
-                        match tokio::time::timeout(std::time::Duration::from_secs(3), ws.next()).await {
-                            Ok(Some(Ok(Message::Text(txt)))) => {
-                                if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                                    if v.get("id").and_then(|x| x.as_u64()) == Some(9000) {
-                                        if let Some(err) = v.get("error") {
-                                            return Err(anyhow!("CDP Target.attachToTarget error: {err}"));
-                                        }
-                                        resolved_sid = v
-                                            .pointer("/result/sessionId")
-                                            .and_then(|s| s.as_str())
-                                            .map(String::from);
-                                        break;
-                                    }
-                                }
-                            }
-                            Ok(Some(Ok(Message::Close(_)))) | Ok(None) => break,
-                            Ok(Some(Err(e))) => return Err(anyhow!("CDP attach socket error: {e}")),
-                            _ => {}
-                        }
-                    }
-                    if resolved_sid.is_none() {
-                        return Err(anyhow!("CDP Target.attachToTarget did not return sessionId"));
-                    }
-                }
-                *guard = Some(PooledCdpWs {
-                    ws,
-                    next_id: 1,
-                    session_id: resolved_sid,
-                });
-            }
-
-            let pooled = guard.as_mut().unwrap();
-            let id = pooled.next_id;
-            pooled.next_id = pooled.next_id.wrapping_add(1).max(1);
-
-            let mut cmd = json!({
-                "id": id,
-                "method": method,
-                "params": params
-            });
-            if let Some(ref sid) = pooled.session_id {
-                cmd["sessionId"] = json!(sid);
-            }
-            if let Err(e) = pooled.ws.send(Message::Text(cmd.to_string())).await {
-                *guard = None;
-                last_err = Some(anyhow!("CDP send error: {e}"));
-                if attempt == 0 {
-                    continue;
-                }
-                break;
-            }
-
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
-            let mut should_reconnect = false;
-            while tokio::time::Instant::now() < deadline {
-                let next =
-                    tokio::time::timeout(std::time::Duration::from_secs(5), pooled.ws.next())
-                        .await;
-                match next {
-                    Ok(Some(Ok(Message::Text(txt)))) => {
-                        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                            if v.get("id").and_then(|x| x.as_u64()) == Some(id) {
-                                if let Some(err) = v.get("error") {
-                                    return Err(anyhow!("CDP error: {err}"));
-                                }
-                                return Ok(v.get("result").cloned().unwrap_or(json!({})));
-                            }
-                        }
-                    }
-                    Ok(Some(Ok(Message::Ping(p)))) => {
-                        let _ = pooled.ws.send(Message::Pong(p)).await;
-                    }
-                    Ok(Some(Ok(Message::Close(_)))) | Ok(None) => {
-                        *guard = None;
-                        last_err = Some(anyhow!("CDP socket closed while waiting for {method}"));
-                        should_reconnect = true;
-                        break;
-                    }
-                    Ok(Some(Err(e))) => {
-                        *guard = None;
-                        last_err = Some(anyhow!("CDP socket error: {e}"));
-                        should_reconnect = true;
-                        break;
-                    }
-                    Ok(Some(Ok(_))) => {}
-                    Err(_) => {
-                        *guard = None;
-                        return Err(anyhow!("Timed out waiting for CDP response ({method})"));
-                    }
-                }
-            }
-
-            if !should_reconnect {
-                *guard = None;
-                return Err(anyhow!("Timed out waiting for CDP response ({method})"));
-            }
-            if attempt == 1 {
-                break;
-            }
-        }
-
-        Err(last_err.unwrap_or_else(|| anyhow!("CDP command '{method}' failed")))
+        crate::browser_cdp::cdp_call(&self.ws_url, method, params).await
     }
 }
 
@@ -676,13 +532,13 @@ impl BotDesktopManager {
 
     pub async fn ensure_native_chrome_devtools_attached(&self) -> bool {
         if let Some(sess) = self.cdp_session.lock().await.clone() {
-            if fetch_cdp_page_ws(sess.port).await.is_ok() {
-                return true;
-            }
             if let Some((dt_port, ws_path)) = crate::browser_cdp::read_devtools_active_port(&sess.profile_dir) {
                 if crate::browser_cdp::probe_cdp_endpoint(dt_port, Some(&ws_path)).await {
                     return true;
                 }
+            }
+            if crate::browser_cdp::probe_cdp_endpoint(sess.port, None).await {
+                return true;
             }
         }
         if let Some((fam, ud, port, ws_path)) =
@@ -1326,22 +1182,9 @@ impl BotDesktopManager {
                 if let Some(pid_name) = explicit_pid {
                     (base.join(pid_name), false)
                 } else {
-                    let prof_work_dir = base.join("prof_work");
-                    let work_has_prefs = prof_work_dir.join("Default").join("Preferences").is_file()
-                        || prof_work_dir.join("Preferences").is_file();
-                    let real_chrome_ud = std::env::var("LOCALAPPDATA")
-                        .ok()
-                        .map(|l| PathBuf::from(l).join("Google").join("Chrome").join("User Data"))
-                        .filter(|p| p.join("Default").join("Preferences").is_file());
-                    if !work_has_prefs {
-                        if let Some(ud) = real_chrome_ud {
-                            (ud, false)
-                        } else {
-                            (prof_work_dir, false)
-                        }
-                    } else {
-                        (prof_work_dir, false)
-                    }
+                    // Always use managed isolated profile directory for CDP launches
+                    // (never launch Chrome with --remote-debugging-port against default Chrome User Data).
+                    (base.join("prof_work"), false)
                 }
             };
 
@@ -1428,12 +1271,26 @@ impl BotDesktopManager {
             }
 
             if active_sess.is_none() {
-                let cdp_port = pick_free_local_port();
-                let _ = std::fs::create_dir_all(&profile_dir);
+                // Never pass --remote-debugging-port against Chrome's default User Data dir;
+                // redirect launch to managed isolated profile dir instead.
+                let launch_profile_dir = if crate::browser_cdp::is_default_chromium_user_data_dir(&profile_dir) {
+                    let fallback = std::env::var("LOCALAPPDATA")
+                        .map(|l| PathBuf::from(l).join("GeminiBots").join("browser-profiles").join("prof_work"))
+                        .unwrap_or_else(|_| PathBuf::from(".gemini-bots-data").join("browser-profiles").join("prof_work"));
+                    fallback
+                } else {
+                    profile_dir.clone()
+                };
+                if let Some((old_port, _)) = crate::browser_cdp::read_devtools_active_port(&launch_profile_dir) {
+                    if !crate::browser_cdp::check_tcp_port_alive_sync(old_port) {
+                        let _ = std::fs::remove_file(launch_profile_dir.join("DevToolsActivePort"));
+                    }
+                }
+                let _ = std::fs::create_dir_all(&launch_profile_dir);
                 let spawned_pid = win32_desktop::launch_visible_browser_process_with_profile(
                     &browser_exe,
-                    cdp_port,
-                    &profile_dir,
+                    0,
+                    &launch_profile_dir,
                     &target_url,
                     explicit_profile_directory,
                     explicit_exe,
@@ -1446,27 +1303,25 @@ impl BotDesktopManager {
                 let mut found_ws: Option<(u16, String)> = None;
                 let mut elapsed_ms = 0u64;
                 let mut step_idx = 0usize;
-                let schedule = [25u64, 25, 50, 50, 50, 100];
-                while elapsed_ms < 4500 {
-                    let wait_ms = schedule.get(step_idx).copied().unwrap_or(100);
+                let schedule = [50u64, 50, 75, 100, 100, 150];
+                while elapsed_ms < 6000 {
+                    let wait_ms = schedule.get(step_idx).copied().unwrap_or(150);
                     step_idx += 1;
                     tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
                     elapsed_ms += wait_ms;
-                    if let Ok(ws) = fetch_cdp_page_ws(cdp_port).await {
-                        found_ws = Some((cdp_port, ws));
-                        break;
-                    }
                     if let Some((dt_port, ws_path)) =
-                        crate::browser_cdp::read_devtools_active_port(&profile_dir)
+                        crate::browser_cdp::read_devtools_active_port(&launch_profile_dir)
                     {
-                        if let Ok((ws, _, _)) = crate::browser_cdp::fetch_cdp_target_ws_with_fallback(
-                            dt_port,
-                            Some(&ws_path),
-                        )
-                        .await
-                        {
-                            found_ws = Some((dt_port, ws));
-                            break;
+                        if crate::browser_cdp::check_tcp_port_alive_async(dt_port).await {
+                            if let Ok((ws, _, _)) = crate::browser_cdp::fetch_cdp_target_ws_with_fallback(
+                                dt_port,
+                                Some(&ws_path),
+                            )
+                            .await
+                            {
+                                found_ws = Some((dt_port, ws));
+                                break;
+                            }
                         }
                     }
                 }
@@ -1478,15 +1333,19 @@ impl BotDesktopManager {
                         ws_url,
                         ws_pool: pool,
                         browser_exe: browser_exe.to_string_lossy().to_string(),
-                        profile_dir,
+                        profile_dir: launch_profile_dir,
                         is_ephemeral,
                         window_hwnd: None,
                     });
                 } else {
                     if is_ephemeral {
-                        let _ = std::fs::remove_dir_all(&profile_dir);
+                        let _ = std::fs::remove_dir_all(&launch_profile_dir);
                     }
                     *existing = None;
+                    return Err(anyhow!(
+                        "Failed to connect or launch visible browser with CDP on '{}': DevTools debugging port did not become ready",
+                        launch_profile_dir.display()
+                    ));
                 }
             }
 
@@ -1506,31 +1365,38 @@ impl BotDesktopManager {
                     }
                     dom_summary = meta.2;
                 }
-                if dom_summary.is_empty() && !skip_screenshot {
+                if !skip_screenshot {
                     cdp_shot = cdp_capture_screenshot(&sess.ws_pool).await.ok();
                 }
+            } else {
+                return Err(anyhow!("Visible browser CDP session is unavailable"));
             }
 
             let pid_hint = active_sess.as_ref().map(|s| s.pid).unwrap_or(0);
             let title_hint = page_title.clone();
             let hwnd_arc = self.target_hwnd.clone();
             let meta_arc = self.target_meta.clone();
+            let need_win32_shot = !skip_screenshot && cdp_shot.is_none();
 
-            let win_outcome = tokio::task::spawn_blocking(move || {
-                if side_by_side {
-                    let _ = win32_desktop::tile_side_by_side_windows(pid_hint, &title_hint);
-                }
-                win32_desktop::attach_and_capture_browser_window(
-                    pid_hint,
-                    &title_hint,
-                    &hwnd_arc,
-                    &meta_arc,
-                    skip_screenshot,
-                )
-            })
-            .await
-            .ok()
-            .and_then(|r| r.ok());
+            let win_outcome = if side_by_side || need_win32_shot {
+                tokio::task::spawn_blocking(move || {
+                    if side_by_side {
+                        let _ = win32_desktop::tile_side_by_side_windows(pid_hint, &title_hint);
+                    }
+                    win32_desktop::attach_and_capture_browser_window(
+                        pid_hint,
+                        &title_hint,
+                        &hwnd_arc,
+                        &meta_arc,
+                        !need_win32_shot,
+                    )
+                })
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+            } else {
+                None
+            };
 
             if let (Some(ref mut sess), Some(ref wo)) = (&mut active_sess, &win_outcome) {
                 sess.window_hwnd = wo.hwnd;
@@ -1578,7 +1444,7 @@ impl BotDesktopManager {
                     if skip_screenshot {
                         st.screenshot_data_url = None;
                     } else {
-                        st.screenshot_data_url = wo.png_data_url.or(cdp_shot);
+                        st.screenshot_data_url = cdp_shot.or(wo.png_data_url);
                     }
                     let mut acc = Vec::new();
                     if !dom_summary.is_empty() {
@@ -1879,14 +1745,12 @@ impl BotDesktopManager {
                     .ok()
                     .map(|s| s.capture_scale)
                     .unwrap_or(1.0);
-                let win_x = upscale_image_coord(x_raw, cap_scale) as f64;
-                let win_y = upscale_image_coord(y_raw, cap_scale) as f64;
                 let Ok(geom) = sess
                     .ws_pool
                     .send_command(
                         "Runtime.evaluate",
                         json!({
-                            "expression": "(() => ({ oh: window.outerHeight, ih: window.innerHeight, ow: window.outerWidth, iw: window.innerWidth }))()",
+                            "expression": "(() => ({ oh: window.outerHeight, ih: window.innerHeight, ow: window.outerWidth, iw: window.innerWidth, dpr: window.devicePixelRatio || 1 }))()",
                             "returnByValue": true
                         }),
                     )
@@ -1899,17 +1763,10 @@ impl BotDesktopManager {
                 let ih = val.get("ih").and_then(|v| v.as_f64()).unwrap_or(0.0);
                 let ow = val.get("ow").and_then(|v| v.as_f64()).unwrap_or(0.0);
                 let iw = val.get("iw").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                if iw <= 10.0 || ih <= 10.0 {
+                let dpr = val.get("dpr").and_then(|v| v.as_f64()).filter(|&d| d > 0.0).unwrap_or(1.0);
+                let Some((vx, vy)) = compute_cdp_viewport_coords(x_raw, y_raw, cap_scale, ow, iw, oh, ih, dpr) else {
                     return Ok(None);
-                }
-                let border_x = ((ow - iw) / 2.0).max(0.0);
-                let top_chrome = (oh - ih - 8.0).max(52.0);
-                let vx = win_x - border_x;
-                let vy = win_y - top_chrome;
-                if vy < 0.0 || vy > ih || vx < 0.0 || vx > iw {
-                    // Toolbar / tab bar / address bar click — let UIA / Win32 handle it
-                    return Ok(None);
-                }
+                };
                 let button = if action == "right_click" { "right" } else { "left" };
                 let clicks = if action == "double_click" { 2 } else { 1 };
                 cdp_dispatch_mouse_click(&sess.ws_pool, vx, vy, button, clicks).await?;
@@ -1925,7 +1782,7 @@ impl BotDesktopManager {
                     .send_command(
                         "Runtime.evaluate",
                         json!({
-                            "expression": "(() => { const a = document.activeElement; return Boolean(document.hasFocus() && a && (a.isContentEditable || ['INPUT','TEXTAREA','SELECT'].includes(a.tagName))); })()",
+                            "expression": "(() => { const a = document.activeElement; return Boolean(a && (a.isContentEditable || ['INPUT','TEXTAREA','SELECT'].includes(a.tagName))); })()",
                             "returnByValue": true
                         }),
                     )
@@ -1962,43 +1819,40 @@ impl BotDesktopManager {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .trim();
-                let vk = match raw_key.to_ascii_lowercase().as_str() {
-                    "enter" | "return" => Some(13),
-                    "tab" => Some(9),
-                    "escape" | "esc" => Some(27),
-                    "backspace" => Some(8),
-                    "space" => Some(32),
-                    _ => None,
-                };
-                let Some(vk_code) = vk else {
+                let Ok(spec) = crate::browser_cdp::cdp_key_spec(raw_key) else {
                     return Ok(None);
                 };
-                let Ok(focused) = sess
-                    .ws_pool
-                    .send_command(
-                        "Runtime.evaluate",
-                        json!({ "expression": "document.hasFocus()", "returnByValue": true }),
-                    )
-                    .await
-                else {
-                    return Ok(None);
-                };
-                if !focused.pointer("/result/value").and_then(|v| v.as_bool()).unwrap_or(false) {
-                    return Ok(None);
+                let mut down = json!({
+                    "type": if spec.text.is_some() { "keyDown" } else { "rawKeyDown" },
+                    "key": spec.key,
+                    "modifiers": spec.modifiers
+                });
+                if !spec.code.is_empty() {
+                    down["code"] = json!(spec.code);
                 }
-                for typ in ["rawKeyDown", "keyUp"] {
-                    let _ = sess
-                        .ws_pool
-                        .send_command(
-                            "Input.dispatchKeyEvent",
-                            json!({
-                                "type": typ,
-                                "windowsVirtualKeyCode": vk_code,
-                                "nativeVirtualKeyCode": vk_code
-                            }),
-                        )
-                        .await;
+                if spec.vk != 0 {
+                    down["windowsVirtualKeyCode"] = json!(spec.vk);
+                    down["nativeVirtualKeyCode"] = json!(spec.vk);
                 }
+                if let Some(ref t) = spec.text {
+                    down["text"] = json!(t);
+                    down["unmodifiedText"] = json!(t);
+                }
+                let _ = sess.ws_pool.send_command("Input.dispatchKeyEvent", down).await;
+
+                let mut up = json!({
+                    "type": "keyUp",
+                    "key": spec.key,
+                    "modifiers": spec.modifiers
+                });
+                if !spec.code.is_empty() {
+                    up["code"] = json!(spec.code);
+                }
+                if spec.vk != 0 {
+                    up["windowsVirtualKeyCode"] = json!(spec.vk);
+                    up["nativeVirtualKeyCode"] = json!(spec.vk);
+                }
+                let _ = sess.ws_pool.send_command("Input.dispatchKeyEvent", up).await;
                 let _ = cdp_wait_animation_frame(&sess.ws_pool).await;
             }
             "scroll" => {
@@ -2303,6 +2157,34 @@ pub fn build_browser_launch_args(
     )
 }
 
+pub fn compute_cdp_viewport_coords(
+    x_raw: i32,
+    y_raw: i32,
+    cap_scale: f64,
+    ow: f64,
+    iw: f64,
+    oh: f64,
+    ih: f64,
+    dpr: f64,
+) -> Option<(f64, f64)> {
+    if iw <= 10.0 || ih <= 10.0 {
+        return None;
+    }
+    let eff_dpr = if dpr > 0.0 { dpr } else { 1.0 };
+    let win_x = upscale_image_coord(x_raw, cap_scale) as f64;
+    let win_y = upscale_image_coord(y_raw, cap_scale) as f64;
+    let win_css_x = win_x / eff_dpr;
+    let win_css_y = win_y / eff_dpr;
+    let border_x = ((ow - iw) / 2.0).max(0.0);
+    let top_chrome = (oh - ih - 8.0).max(52.0);
+    let vx = win_css_x - border_x;
+    let vy = win_css_y - top_chrome;
+    if vy < 0.0 || vy > ih || vx < 0.0 || vx > iw {
+        return None;
+    }
+    Some((vx, vy))
+}
+
 pub fn upscale_image_coord(coord: i32, capture_scale: f64) -> i32 {
     if capture_scale > 0.0 && (capture_scale - 1.0).abs() > 1e-6 {
         ((coord as f64) / capture_scale).round() as i32
@@ -2552,30 +2434,6 @@ fn pick_free_local_port() -> u16 {
         .and_then(|l| l.local_addr())
         .map(|a| a.port())
         .unwrap_or(9229)
-}
-
-async fn fetch_cdp_page_ws(port: u16) -> Result<String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_millis(900))
-        .build()?;
-    let resp = client
-        .get(format!("http://127.0.0.1:{port}/json/list"))
-        .send()
-        .await?;
-    let list: Vec<Value> = resp.json().await?;
-    for item in &list {
-        if item.get("type").and_then(|v| v.as_str()) == Some("page") {
-            if let Some(ws) = item.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) {
-                return Ok(ws.to_string());
-            }
-        }
-    }
-    for item in &list {
-        if let Some(ws) = item.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) {
-            return Ok(ws.to_string());
-        }
-    }
-    Err(anyhow!("No CDP page target available on port {port}"))
 }
 
 async fn cdp_navigate_url(pool: &CdpWsHandle, url: &str) -> Result<()> {
@@ -4411,14 +4269,11 @@ mod win32_desktop {
             .ok_or_else(|| anyhow!("Visible browser window not found"))?;
 
         save_target_ref(hwnd_arc, meta_arc, &found);
+        const SW_SHOWNOACTIVATE_VAL: i32 = 4;
         unsafe {
             if IsIconic(found.hwnd) != 0 {
-                ShowWindow(found.hwnd, SW_RESTORE);
-            } else {
-                ShowWindow(found.hwnd, SW_SHOW);
+                ShowWindow(found.hwnd, SW_SHOWNOACTIVATE_VAL);
             }
-            let _ = BringWindowToTop(found.hwnd);
-            let _ = SetForegroundWindow(found.hwnd);
         }
 
         let win_w = (found.rect.right - found.rect.left).max(160);
@@ -8320,5 +8175,20 @@ mod tests {
         .unwrap();
         assert!(!plain_chrome_cmd.contains("--user-data-dir="));
         assert!(plain_chrome_cmd.contains("\"https://example.com\""));
+    }
+
+    #[test]
+    fn high_dpi_cdp_viewport_coords_divide_by_device_pixel_ratio() {
+        // 1920x1200 physical window on 150% DPI -> outer CSS 1280x800, inner CSS 1264x710
+        // border_x = (1280 - 1264)/2 = 8, top_chrome = 800 - 710 - 8 = 82
+        // Physical center (960, 600) captured at scale 0.75 => (720, 450) in image space
+        // 720 / 0.75 = 960 physical px; 960 / 1.5 dpr = 640 CSS px; vx = 640 - 8 = 632
+        // 450 / 0.75 = 600 physical px; 600 / 1.5 dpr = 400 CSS px; vy = 400 - 82 = 318
+        let (vx, vy) = compute_cdp_viewport_coords(720, 450, 0.75, 1280.0, 1264.0, 800.0, 710.0, 1.5).unwrap();
+        assert!((vx - 632.0).abs() < 1e-6);
+        assert!((vy - 318.0).abs() < 1e-6);
+
+        // Toolbar click (e.g., y_raw=15 => 20px physical / 1.5 = 13.3 CSS < top_chrome 82) returns None
+        assert!(compute_cdp_viewport_coords(300, 15, 0.75, 1280.0, 1264.0, 800.0, 710.0, 1.5).is_none());
     }
 }

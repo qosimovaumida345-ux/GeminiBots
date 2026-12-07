@@ -19,6 +19,7 @@ import {
   type ReasoningEffortLevel,
 } from '../lib/runtime';
 import { StudioSelect } from './StudioSelect';
+import { useI18n } from '../lib/i18n';
 
 export interface CompareArenaViewProps {
   prompt: string;
@@ -69,6 +70,7 @@ export const CompareArenaView: React.FC<CompareArenaViewProps> = ({
   onApplyWinner,
   onBackToChat,
 }) => {
+  const { t } = useI18n();
   const [promptDraft, setPromptDraft] = useState(prompt);
 
   React.useEffect(() => {
@@ -246,9 +248,9 @@ export const CompareArenaView: React.FC<CompareArenaViewProps> = ({
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <Columns2 size={20} color="var(--accent-blue)" />
             <div>
-              <h2 style={{ margin: 0, fontSize: 18 }}>A/B Model Compare Arena</h2>
+              <h2 style={{ margin: 0, fontSize: 18 }}>{t('compare.title')}</h2>
               <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                Side-by-side latency, throughput, output, and workspace diffs.
+                {t('compare.subtitle')}
               </span>
             </div>
           </div>
@@ -348,7 +350,7 @@ export const CompareArenaView: React.FC<CompareArenaViewProps> = ({
               disabled={loading || !promptDraft.trim() || identicalSpecs}
             >
               {loading ? <Loader2 size={14} className="studio-spin" /> : <Play size={14} />}
-              {loading ? 'Comparing...' : 'Run Compare'}
+              {loading ? t('compare.running') : t('compare.runCompare')}
             </button>
           </div>
         </form>

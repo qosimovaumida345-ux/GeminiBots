@@ -62,7 +62,7 @@ export const QUOTA_PLANS: Record<QuotaPlanCode, QuotaPlanSpec> = {
   basic: {
     code: 'basic',
     name: 'Basic',
-    priceLabel: 'Tekin',
+    priceLabel: 'Free',
     priceUzs: 0,
     dailyTokenLimit: 5_000_000,
     dailyImageLimit: 3,

@@ -6,6 +6,7 @@ import type {
   SubmitUserChoicePayload,
   UserChoiceRequestPayload,
 } from '../lib/runtime';
+import { useI18n } from '../lib/i18n';
 
 export function toggleChoiceSelection(
   current: string[],
@@ -48,6 +49,7 @@ interface Props {
 }
 
 export const UserChoiceCard: React.FC<Props> = ({ choice, busy = false, onSubmit }) => {
+  const { t } = useI18n();
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [customText, setCustomText] = useState('');
   const [batchSelections, setBatchSelections] = useState<Record<string, string[]>>({});
@@ -212,7 +214,7 @@ export const UserChoiceCard: React.FC<Props> = ({ choice, busy = false, onSubmit
     >
       <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
         <HelpCircle size={16} color="var(--accent)" />
-        <strong>{choice.title || 'Choice Required'}</strong>
+        <strong>{choice.title || t('choice.title')}</strong>
         <span className="badge" style={{ marginLeft: 'auto' }}>
           {allowMultiple ? 'Multi-select' : 'Single choice'}
         </span>
@@ -268,7 +270,7 @@ export const UserChoiceCard: React.FC<Props> = ({ choice, busy = false, onSubmit
             type="text"
             className="studio-input"
             data-testid="user-choice-custom-input"
-            placeholder="Or type a custom answer..."
+            placeholder={t('choice.customPlaceholder')}
             value={customText}
             disabled={busy}
             onChange={(e) => setCustomText(e.target.value)}
@@ -291,7 +293,7 @@ export const UserChoiceCard: React.FC<Props> = ({ choice, busy = false, onSubmit
           disabled={busy || !canSubmit}
           onClick={handleSubmit}
         >
-          <Check size={14} /> {busy ? 'Submitting...' : 'Submit Choice'}
+          <Check size={14} /> {busy ? t('common.saving') : t('choice.submit')}
         </button>
       </div>
     </div>

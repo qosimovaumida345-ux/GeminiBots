@@ -356,8 +356,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/browser/run", post(api_browser_run))
         .route("/api/browser/profiles", get(api_browser_list_profiles).post(api_browser_create_profile))
         .route("/api/browser/profiles/discover", post(api_browser_discover_profiles))
+        .route("/api/browser/profiles/detect", post(api_browser_discover_profiles))
         .route("/api/browser/profiles/:id", delete(api_browser_delete_profile))
         .route("/api/browser/profiles/:id/clone", post(api_browser_clone_profile))
+        .route("/api/browser/profiles/clone", post(api_browser_clone_profile_body))
         .route("/api/browser/permissions", get(api_list_all_browser_permissions))
         .route(
             "/api/bots/:id/browser-permissions",
@@ -371,6 +373,11 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/browser/session/open", post(api_browser_session_open))
         .route("/api/browser/session/close", post(api_browser_session_close))
+        .route("/api/browser/tabs", get(api_browser_tabs_list))
+        .route("/api/browser/tabs/switch", post(api_browser_tabs_switch))
+        .route("/api/browser/tabs/new", post(api_browser_tabs_new))
+        .route("/api/browser/tabs/close", post(api_browser_tabs_close))
+        .route("/api/browser/snapshot-refs", post(api_browser_snapshot_refs))
         .route("/api/browser/inspect", get(api_browser_inspect))
         .route("/api/browser/inspect/clear", post(api_browser_inspect_clear))
         .route("/api/browser/handover/resume", post(api_browser_handover_resume))
@@ -378,6 +385,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/browser/picker/result", get(api_browser_picker_result))
         .route("/api/browser/picker/stop", post(api_browser_picker_stop))
         .route("/api/browser/verify", post(api_browser_verify))
+        .route("/api/browser/verify-ui", post(api_browser_verify))
         .route("/api/chrome-extension/status", get(api_chrome_ext_status))
         .route("/api/chrome-extension/extract", post(api_chrome_ext_extract))
         .route("/api/chrome-extension/inspect", post(api_chrome_ext_inspect))
@@ -3145,14 +3153,18 @@ fn enforce_bot_browser_profile_access(
     let Some(bot_id) = bot_id_opt.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(());
     };
+    let fallback_pid = browser_cdp::resolve_preferred_default_profile(db)
+        .map(|p| p.id)
+        .unwrap_or_else(|| "prof_work".to_string());
     let target_pid = profile_id_opt
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("prof_work");
+        .map(String::from)
+        .unwrap_or(fallback_pid);
     let profiles = browser_cdp::list_browser_profiles(db).map_err(err_resp)?;
     if let Some(prof) = profiles
         .into_iter()
-        .find(|p| p.id == target_pid || p.name.eq_ignore_ascii_case(target_pid))
+        .find(|p| p.id == target_pid || p.name.eq_ignore_ascii_case(&target_pid))
     {
         let perm = browser_cdp::evaluate_bot_browser_permission(db, bot_id, &prof.id).map_err(err_resp)?;
         if perm == "deny" {
@@ -3201,8 +3213,9 @@ async fn api_browser_run(
     let mut selectors = String::new();
     let mut values = String::new();
     for o in &b.allowed_origins {
-        if !o.trim().is_empty() {
-            urls.push(o.trim().to_string());
+        let trimmed = o.trim();
+        if !trimmed.is_empty() && trimmed != "*" {
+            urls.push(trimmed.to_string());
         }
     }
     for st in &b.steps {
@@ -3261,10 +3274,17 @@ async fn api_browser_run(
         .await;
         b.profile_id = resolved.profile_id;
         b.profile_dir = resolved.profile_dir;
+        b.profile_directory = resolved.profile_directory;
+        b.executable_path = resolved.executable_path;
         b.cdp_url = resolved.cdp_url;
     }
-    let worker_path = crate::browser::default_worker_script(&state.runtime_dir);
-    let report = run_isolated_browser_session(&worker_path, b).await.map_err(err_resp)?;
+    let report = if let Some(custom_worker) = crate::browser::custom_worker_override(&state.runtime_dir) {
+        run_isolated_browser_session(&custom_worker, b).await.map_err(err_resp)?
+    } else {
+        browser_cdp::cdp_execute_batch(&state.db, &state.runs.browser_cdp, b)
+            .await
+            .map_err(err_resp)?
+    };
     Ok(Json(json!({ "report": report })))
 }
 
@@ -4840,7 +4860,7 @@ fn cloud_default_plans() -> Value {
         {
             "code": "basic",
             "name": "Basic",
-            "price_label": "Tekin",
+            "price_label": "Free",
             "price_uzs": 0,
             "daily_token_limit": 5_000_000u64,
             "multiplier_label": "5M tokens/day"
@@ -4885,7 +4905,7 @@ async fn api_cloud_account(
             "is_unlimited": false,
             "plan_code": "basic",
             "plan_name": "Basic",
-            "price_label": "Tekin",
+            "price_label": "Free",
             "price_uzs": 0,
             "tokens_used_today": 0,
             "daily_token_limit": 5_000_000u64,
@@ -4942,7 +4962,7 @@ async fn api_cloud_account(
                 "is_unlimited": false,
                 "plan_code": "basic",
                 "plan_name": "Basic",
-                "price_label": "Tekin",
+                "price_label": "Free",
                 "price_uzs": 0,
                 "tokens_used_today": 0,
                 "daily_token_limit": 5_000_000u64,
@@ -7474,6 +7494,34 @@ async fn api_browser_clone_profile(
 }
 
 #[derive(Deserialize, Default)]
+struct CloneBrowserProfileBody {
+    id: Option<String>,
+    profile_id: Option<String>,
+}
+
+async fn api_browser_clone_profile_body(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<CloneBrowserProfileBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let target = b
+        .id
+        .as_deref()
+        .or(b.profile_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "id or profile_id is required" })),
+            )
+        })?;
+    let profile = browser_cdp::clone_browser_profile_to_safe_copy(&state.db, target).map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "profile": profile })))
+}
+
+#[derive(Deserialize, Default)]
 struct BotPermissionQuery {
     profile_id: Option<String>,
 }
@@ -7583,7 +7631,7 @@ async fn api_browser_session_open(
     )
     .await
     .map_err(err_resp)?;
-    Ok(Json(json!({ "ok": true, "session": sess })))
+    Ok(Json(sess))
 }
 
 // --- R6: External Service Connectors (GitHub, Render, Vercel, Supabase, Neon, Cloudflare, Linear, Slack/Discord) ---
@@ -8861,6 +8909,186 @@ async fn api_browser_session_close(
     Ok(Json(out))
 }
 
+async fn api_browser_tabs_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let has_session = state.runs.browser_cdp.session.lock().await.is_some();
+    if !has_session {
+        return Ok(Json(json!({ "ok": true, "tabs": [] })));
+    }
+    let tabs = browser_cdp::cdp_list_tabs(&state.runs.browser_cdp)
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "tabs": tabs })))
+}
+
+#[derive(Deserialize)]
+struct BrowserTabTargetBody {
+    target_id: String,
+}
+
+async fn api_browser_tabs_switch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<BrowserTabTargetBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let tab = browser_cdp::cdp_switch_tab(&state.runs.browser_cdp, &b.target_id)
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "active_tab": tab })))
+}
+
+#[derive(Deserialize, Default)]
+struct BrowserNewTabBody {
+    url: Option<String>,
+    profile_id: Option<String>,
+    confirmed: Option<bool>,
+}
+
+async fn api_browser_tabs_new(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<BrowserNewTabBody>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let b = body.map(|Json(v)| v).unwrap_or_default();
+    let confirmed = b.confirmed.unwrap_or(false);
+    let url_clean = b
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(u) = url_clean {
+        if u != "about:blank" {
+            browser_cdp::validate_browser_url(u, confirmed).map_err(|e| {
+                (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": e.to_string(), "requires_confirmation": true })),
+                )
+            })?;
+        }
+    }
+    let has_session = state.runs.browser_cdp.session.lock().await.is_some();
+    if !has_session {
+        let opened = browser_cdp::open_browser_session(
+            &state.db,
+            &state.runs.browser_cdp,
+            b.profile_id.as_deref(),
+            url_clean,
+            false,
+            confirmed,
+        )
+        .await
+        .map_err(err_resp)?;
+        let tab = opened
+            .pointer("/session/tabs/0")
+            .cloned()
+            .unwrap_or_else(|| {
+                json!({
+                    "id": opened.pointer("/session/id").and_then(|v| v.as_str()).unwrap_or("tab_1"),
+                    "title": opened.pointer("/session/title").and_then(|v| v.as_str()).unwrap_or(""),
+                    "url": opened.pointer("/session/current_url").and_then(|v| v.as_str()).unwrap_or("about:blank"),
+                    "active": true,
+                })
+            });
+        return Ok(Json(json!({ "ok": true, "tab": tab })));
+    }
+    let tab = browser_cdp::cdp_new_tab(&state.runs.browser_cdp, url_clean, confirmed)
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true, "tab": tab })))
+}
+
+async fn api_browser_tabs_close(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<BrowserTabTargetBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    browser_cdp::cdp_close_tab(&state.runs.browser_cdp, &b.target_id)
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize, Default)]
+struct BrowserSnapshotRefsBody {
+    profile_id: Option<String>,
+    url: Option<String>,
+    include_screenshot: Option<bool>,
+    confirmed: Option<bool>,
+    bot_id: Option<String>,
+}
+
+async fn api_browser_snapshot_refs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<BrowserSnapshotRefsBody>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let b = body.map(|Json(v)| v).unwrap_or_default();
+    let confirmed = b.confirmed.unwrap_or(false);
+    enforce_bot_browser_profile_access(
+        &state.db,
+        b.bot_id.as_deref(),
+        b.profile_id.as_deref(),
+        confirmed,
+    )?;
+    let url_clean = b
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(u) = url_clean {
+        browser_cdp::validate_browser_url(u, confirmed).map_err(|e| {
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": e.to_string(), "requires_confirmation": true })),
+            )
+        })?;
+    }
+    let req_pid = b
+        .profile_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let active_matches = {
+        let guard = state.runs.browser_cdp.session.lock().await;
+        match (&*guard, req_pid.as_deref()) {
+            (Some(s), Some(pid)) => s.profile_id == pid,
+            (Some(_), None) => true,
+            (None, _) => false,
+        }
+    };
+    if !active_matches {
+        browser_cdp::open_browser_session(
+            &state.db,
+            &state.runs.browser_cdp,
+            req_pid.as_deref(),
+            url_clean,
+            false,
+            confirmed,
+        )
+        .await
+        .map_err(err_resp)?;
+    } else if let Some(u) = url_clean {
+        browser_cdp::cdp_navigate(&state.runs.browser_cdp, u, confirmed)
+            .await
+            .map_err(err_resp)?;
+    }
+    let snap = browser_cdp::cdp_snapshot_refs(
+        &state.runs.browser_cdp,
+        b.include_screenshot.unwrap_or(false),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(snap))
+}
+
 async fn api_browser_inspect(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -8923,14 +9151,52 @@ async fn api_browser_handover_resume(
     Ok(Json(json!({ "ok": true, "resumed_run_ids": resumed_ids })))
 }
 
+#[derive(Deserialize, Default)]
+struct PickerStartBody {
+    url: Option<String>,
+    target: Option<String>,
+    profile_id: Option<String>,
+    confirmed: Option<bool>,
+}
+
 async fn api_browser_picker_start(
     State(state): State<AppState>,
     headers: HeaderMap,
+    body: Option<Json<PickerStartBody>>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
-    browser_cdp::start_element_picker(&state.runs.browser_cdp)
+    let b = body.map(|Json(v)| v).unwrap_or_default();
+    let confirmed = b.confirmed.unwrap_or(false);
+    let url_clean = b
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(u) = url_clean {
+        browser_cdp::validate_browser_url(u, confirmed).map_err(|e| {
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": e.to_string(), "requires_confirmation": true })),
+            )
+        })?;
+    }
+    let _ = b.target.as_deref();
+    let has_session = state.runs.browser_cdp.session.lock().await.is_some();
+    if url_clean.is_some() || !has_session {
+        browser_cdp::start_element_picker_with_options(
+            &state.db,
+            &state.runs.browser_cdp,
+            url_clean,
+            b.profile_id.as_deref(),
+            confirmed,
+        )
         .await
         .map_err(err_resp)?;
+    } else {
+        browser_cdp::start_element_picker(&state.runs.browser_cdp)
+            .await
+            .map_err(err_resp)?;
+    }
     Ok(Json(json!({ "ok": true, "active": true })))
 }
 
@@ -8967,6 +9233,8 @@ async fn api_browser_picker_stop(
 struct VerifyUiBody {
     url: Option<String>,
     profile_id: Option<String>,
+    workspace_root: Option<String>,
+    viewports: Option<Vec<Value>>,
     confirmed: Option<bool>,
 }
 
@@ -8977,11 +9245,18 @@ async fn api_browser_verify(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
     let b = body.map(|Json(v)| v).unwrap_or_default();
-    let res = browser_cdp::run_verify_ui(
+    let _ = b.workspace_root.as_deref();
+    let parsed_viewports = b
+        .viewports
+        .as_deref()
+        .map(browser_cdp::parse_viewport_specs)
+        .filter(|v| !v.is_empty());
+    let res = browser_cdp::run_verify_ui_with_options(
         &state.db,
         &state.runs.browser_cdp,
         b.url.as_deref(),
         b.profile_id.as_deref(),
+        parsed_viewports,
         b.confirmed.unwrap_or(false),
     )
     .await
@@ -10385,12 +10660,15 @@ async fn api_chrome_ext_status(
     check_auth(&state, &headers)?;
     let port = resolve_runtime_port_from_headers(&headers);
     let data_dir = app_data_dir(&state);
-    let dir = crate::chrome_ext::extract_extension_to_dir(
-        &data_dir,
-        port,
-        &state.runs.chrome_bridge.extension_token,
-    )
-    .map_err(err_resp)?;
+    let dir = crate::chrome_ext::extension_dir(&data_dir);
+    if !dir.join("manifest.json").exists() || !dir.join("bridge_config.json").exists() {
+        let _ = crate::chrome_ext::extract_extension_to_dir(
+            &data_dir,
+            port,
+            &state.runs.chrome_bridge.extension_token,
+        )
+        .map_err(err_resp)?;
+    }
     let installed = dir.join("manifest.json").exists();
     let bridge = state.runs.chrome_bridge.status();
     let remote_debugging = crate::browser_cdp::get_native_devtools_status().await;
@@ -13240,5 +13518,90 @@ rl.on('line', (line) => {
         assert!(mc_res["counts"]["artifacts"].as_u64().unwrap() >= 1);
         assert!(mc_res["counts"]["knowledge"].as_u64().unwrap() >= 1);
         assert!(mc_res["counts"]["ci_watches"].as_u64().unwrap() >= 1);
+    }
+
+    #[tokio::test]
+    async fn browser_contract_tabs_wildcard_ext_status_and_cloud_price_label() {
+        let dir = tempdir().unwrap();
+        let state = test_app_state(dir.path());
+        let app = build_router(state.clone());
+        let nonce = { state.scope_nonce.lock().unwrap().clone() };
+
+        let authed = |method: &str, uri: &str, body_opt: Option<Value>| {
+            let app = app.clone();
+            let nonce = nonce.clone();
+            let m = method.to_string();
+            let u = uri.to_string();
+            async move {
+                let mut builder = Request::builder()
+                    .method(m.as_str())
+                    .uri(u.as_str())
+                    .header("x-gemini-bots-nonce", &nonce);
+                let body = if let Some(v) = body_opt {
+                    builder = builder.header("content-type", "application/json");
+                    Body::from(v.to_string())
+                } else {
+                    Body::empty()
+                };
+                let resp = app.oneshot(builder.body(body).unwrap()).await.unwrap();
+                let st = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                let json_val: Value = serde_json::from_slice(&bytes).unwrap_or(json!({}));
+                (st, json_val)
+            }
+        };
+
+        // (a) GET /api/browser/tabs returns empty array when no session is open
+        let (st_tabs, tabs_res) = authed("GET", "/api/browser/tabs", None).await;
+        assert_eq!(st_tabs, StatusCode::OK);
+        assert_eq!(tabs_res["ok"], true);
+        assert_eq!(tabs_res["tabs"], json!([]));
+
+        // (b) POST /api/browser/run with allowed_origins: ["*"] must not fail URL validation on "*"
+        let (st_wild, wild_res) = authed(
+            "POST",
+            "/api/browser/run",
+            Some(json!({
+                "context_id": "ctx_wild",
+                "allowed_origins": ["*"],
+                "steps": [{ "action": "click", "selector": "button#pay-now", "url": "https://paypal.com/checkout" }],
+                "artifact_dir": dir.path().join("art_wild").to_string_lossy(),
+                "confirmed": false
+            })),
+        )
+        .await;
+        // Blocked by dangerous external click classifier (not URL parser error on "*")
+        assert_eq!(st_wild, StatusCode::FORBIDDEN);
+        assert!(
+            !wild_res["error"]
+                .as_str()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains("wildcard")
+                && !wild_res["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("'*'")
+        );
+
+        // (c) Consecutive GET /api/chrome-extension/status calls must NOT rewrite bridge_config.json
+        let (st_ext1, ext1) = authed("GET", "/api/chrome-extension/status", None).await;
+        assert_eq!(st_ext1, StatusCode::OK);
+        let cfg_path = PathBuf::from(ext1["extension_dir"].as_str().unwrap()).join("bridge_config.json");
+        let cfg1: Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let (st_ext2, _) = authed("GET", "/api/chrome-extension/status", None).await;
+        assert_eq!(st_ext2, StatusCode::OK);
+        let cfg2: Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(cfg1["updated_at"], cfg2["updated_at"]);
+
+        // (d) GET /api/cloud/account returns "Free", never "Tekin"
+        let (st_acc, acc_res) = authed("GET", "/api/cloud/account", None).await;
+        assert_eq!(st_acc, StatusCode::OK);
+        assert_eq!(acc_res["price_label"], "Free");
+        let acc_raw = acc_res.to_string();
+        assert!(!acc_raw.contains("Tekin"), "Cloud account response leaked Uzbek 'Tekin': {acc_raw}");
     }
 }

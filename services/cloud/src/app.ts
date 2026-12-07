@@ -1919,7 +1919,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       ? ent.rows[0].allowed_models_json
       : JSON.parse(ent.rows[0]?.allowed_models_json || '[]');
     if (!allowed.includes(body.model_id)) {
-      return reply.code(403).send({ error: `Model ('${body.model_id}') joriy tarifingizda ochiq emas` });
+      return reply.code(403).send({ error: `Model '${body.model_id}' is not enabled on your current plan` });
     }
 
     const runId = `crun_${crypto.randomUUID()}`;
@@ -1934,14 +1934,14 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
         [runId, userId, body.conversation_id || null, body.idempotency_key, body.model_id, body.max_cost_cents],
       );
       await tx.query(
-        `INSERT INTO run_events(run_id, seq, kind, summary, payload_json) VALUES ($1,1,'run_started','Bulut vazifasi boshlandi',$2)`,
+        `INSERT INTO run_events(run_id, seq, kind, summary, payload_json) VALUES ($1,1,'run_started','Cloud task started',$2)`,
         [runId, JSON.stringify({ model_id: body.model_id })],
       );
       const r = await tx.query('SELECT * FROM runs WHERE id = $1', [runId]);
       return r.rows[0];
     });
     if (!createdRun) {
-      return reply.code(402).send({ error: 'Oylik kredit limiti yetarli emas' });
+      return reply.code(402).send({ error: 'Insufficient monthly credit limit' });
     }
     return reply.code(201).send({ run: createdRun, idempotent_replay: false });
   });

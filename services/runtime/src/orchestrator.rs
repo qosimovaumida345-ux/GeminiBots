@@ -410,7 +410,7 @@ pub fn create_bot_profile_with_reasoning(
 ) -> Result<crate::models::BotProfile> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
-        return Err(anyhow!("Bot nomi bo'sh bo'lishi mumkin emas"));
+        return Err(anyhow!("Bot name cannot be empty"));
     }
     let effort = match reasoning_effort {
         Some(raw) => crate::models::normalize_reasoning_effort(raw)

@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   CalendarClock,
   CheckCircle2,
   Cloud,
@@ -8,6 +9,7 @@ import {
   Globe,
   KeyRound,
   Link2,
+  Loader2,
   Pause,
   Play,
   Plus,
@@ -34,6 +36,7 @@ import {
 } from '../lib/runtime';
 import { StudioSelect } from './StudioSelect';
 import { ConnectorLogo } from './ConnectorLogo';
+import { useI18n } from '../lib/i18n';
 
 export const FREE_API_TESTER_METHODS = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH'] as const;
 export type FreeApiTesterMethod = (typeof FREE_API_TESTER_METHODS)[number];
@@ -118,11 +121,16 @@ export const ExtensionsView: React.FC<{
   workspaceRoot: string | null;
   initialTab?: 'skills' | 'mcp' | 'free_apis' | 'plugins';
 }> = ({ client, workspaceRoot, initialTab = 'skills' }) => {
+  const { t } = useI18n();
+  const defaultApiBaseUrl = ((client as { baseUrl?: string } | undefined)?.baseUrl || 'http://127.0.0.1:43111').replace(/\/+$/, '');
   const [tab, setTab] = useState<'skills' | 'mcp' | 'free_apis' | 'plugins'>(initialTab);
   const [skills, setSkills] = useState<any[]>([]);
   const [mcpServers, setMcpServers] = useState<any[]>([]);
   const [presets, setPresets] = useState<ConnectorPreset[]>([]);
   const [plugins, setPlugins] = useState<any[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState('');
+  const [mutationBusy, setMutationBusy] = useState(false);
 
   const [showAddSkill, setShowAddSkill] = useState(false);
   const [skillScope, setSkillScope] = useState<'global' | 'workspace'>('global');
@@ -152,7 +160,7 @@ export const ExtensionsView: React.FC<{
   const [apiTestResult, setApiTestResult] = useState<FreeApiCallResult | null>(null);
 
   const [customApiMethod, setCustomApiMethod] = useState<FreeApiTesterMethod>('GET');
-  const [customApiUrl, setCustomApiUrl] = useState('http://127.0.0.1:43111/healthz');
+  const [customApiUrl, setCustomApiUrl] = useState(`${defaultApiBaseUrl}/healthz`);
   const [customApiHeaders, setCustomApiHeaders] = useState('{}');
   const [customApiBody, setCustomApiBody] = useState('');
   const [customApiBusy, setCustomApiBusy] = useState(false);
@@ -174,19 +182,34 @@ export const ExtensionsView: React.FC<{
   const [extraFieldInputs, setExtraFieldInputs] = useState<Record<string, string>>({});
 
   const loadAll = async () => {
+    setLoading(true);
+    setLoadError('');
     const q = workspaceRoot ? `?workspace_root=${encodeURIComponent(workspaceRoot)}` : '';
-    const [s, m, p, c, svc] = await Promise.all([
-      client.req<{ skills: any[] }>(`/api/skills${q}`),
-      client.req<{ servers: any[] }>('/api/mcp/servers'),
-      client.req<{ plugins: any[] }>('/api/plugins'),
-      client.getConnectorPresets().catch(() => ({ presets: [] })),
-      client.listConnectors().catch(() => ({ connectors: [] })),
-    ]);
-    setSkills(s.skills);
-    setMcpServers(m.servers);
-    setPlugins(p.plugins);
-    setPresets(c.presets || []);
-    setServiceConnectors(svc.connectors || []);
+    try {
+      const results = await Promise.allSettled([
+        client.req<{ skills: any[] }>(`/api/skills${q}`),
+        client.req<{ servers: any[] }>('/api/mcp/servers'),
+        client.req<{ plugins: any[] }>('/api/plugins'),
+        client.getConnectorPresets(),
+        client.listConnectors(),
+      ]);
+      const [s, m, p, c, svc] = results;
+      const errs: string[] = [];
+      if (s.status === 'fulfilled') setSkills(s.value?.skills || []);
+      else errs.push(s.reason?.message || 'skills');
+      if (m.status === 'fulfilled') setMcpServers(m.value?.servers || []);
+      else errs.push(m.reason?.message || 'mcp');
+      if (p.status === 'fulfilled') setPlugins(p.value?.plugins || []);
+      if (c.status === 'fulfilled') setPresets(c.value?.presets || []);
+      if (svc.status === 'fulfilled') setServiceConnectors(svc.value?.connectors || []);
+      if (s.status === 'rejected' && m.status === 'rejected') {
+        setLoadError(errs.join('; ') || t('ext.loadError'));
+      }
+    } catch (err: any) {
+      setLoadError(err?.message || t('ext.loadError'));
+    } finally {
+      setLoading(false);
+    }
   };
 
   const handleGitHubDeviceStart = async () => {
@@ -302,86 +325,122 @@ export const ExtensionsView: React.FC<{
   };
 
   const loadFreeApis = async (q = apiQuery, cat = apiCategory) => {
-    const res = await client.searchFreeApis(q, cat, 40);
-    setApiCatalogTotal(res.total_catalog);
-    setApiMatchedTotal(res.matched_total);
-    setApiCategories(res.categories || []);
-    setFreeApis(res.apis || []);
+    try {
+      const res = await client.searchFreeApis(q, cat, 40);
+      setApiCatalogTotal(res.total_catalog);
+      setApiMatchedTotal(res.matched_total);
+      setApiCategories(res.categories || []);
+      setFreeApis(res.apis || []);
+    } catch {
+      // Non-fatal optional catalog fetch
+    }
   };
 
   useEffect(() => {
-    loadAll().catch(() => {});
-    loadFreeApis('', 'All').catch(() => {});
+    void loadAll();
+    void loadFreeApis('', 'All');
   }, [client, workspaceRoot]);
 
   const handleInstallSkill = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!skillName.trim()) return;
-    await client.installSkill({
-      scope: skillScope,
-      workspace_root: workspaceRoot,
-      name: skillName.trim(),
-      description: skillDesc.trim() || `${skillName.trim()} Codex skill`,
-      instructions: skillInstructions.trim() || `# ${skillName.trim()}\n\nFollow standard project verification steps.`,
-    });
-    setNotice(`Installed SKILL.md: ${skillName.trim()}`);
-    setNeedsRestart(true);
-    setSkillName('');
-    setSkillDesc('');
-    setSkillInstructions('');
-    setShowAddSkill(false);
-    await loadAll();
+    setMutationBusy(true);
+    setLoadError('');
+    try {
+      await client.installSkill({
+        scope: skillScope,
+        workspace_root: workspaceRoot,
+        name: skillName.trim(),
+        description: skillDesc.trim() || `${skillName.trim()} Codex skill`,
+        instructions: skillInstructions.trim() || `# ${skillName.trim()}\n\nFollow standard project verification steps.`,
+      });
+      setNotice(`Installed SKILL.md: ${skillName.trim()}`);
+      setNeedsRestart(true);
+      setSkillName('');
+      setSkillDesc('');
+      setSkillInstructions('');
+      setShowAddSkill(false);
+      await loadAll();
+    } catch (err: any) {
+      setLoadError(err?.message || 'Failed to install skill');
+    } finally {
+      setMutationBusy(false);
+    }
   };
 
   const installStarterSkill = async (starter: (typeof CODEX_SKILL_STARTERS)[number]) => {
-    await client.installSkill({
-      scope: workspaceRoot ? skillScope : 'global',
-      workspace_root: workspaceRoot,
-      name: starter.name,
-      description: starter.description,
-      instructions: starter.instructions,
-    });
-    setNotice(`Installed starter skill: ${starter.name}`);
-    setNeedsRestart(true);
-    await loadAll();
+    setMutationBusy(true);
+    setLoadError('');
+    try {
+      await client.installSkill({
+        scope: workspaceRoot ? skillScope : 'global',
+        workspace_root: workspaceRoot,
+        name: starter.name,
+        description: starter.description,
+        instructions: starter.instructions,
+      });
+      setNotice(`Installed starter skill: ${starter.name}`);
+      setNeedsRestart(true);
+      await loadAll();
+    } catch (err: any) {
+      setLoadError(err?.message || `Failed to install ${starter.name}`);
+    } finally {
+      setMutationBusy(false);
+    }
   };
 
   const handleDeleteSkill = async (sourcePath: string, name: string) => {
-    await client.deleteSkill(sourcePath);
-    setNotice(`Removed skill: ${name}`);
-    await loadAll();
+    setMutationBusy(true);
+    setLoadError('');
+    try {
+      await client.deleteSkill(sourcePath);
+      setNotice(`Removed skill: ${name}`);
+      await loadAll();
+    } catch (err: any) {
+      setLoadError(err?.message || `Failed to remove skill ${name}`);
+    } finally {
+      setMutationBusy(false);
+    }
   };
 
   const addMcpServer = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!mcpName.trim() || !mcpCmdUrl.trim()) return;
     const boundSecret = mcpSecretId.trim();
-    const res = await client.req<{
-      ok: boolean;
-      connected?: boolean;
-      tools_count?: number;
-      last_status?: string;
-    }>('/api/mcp/servers', {
-      method: 'POST',
-      body: JSON.stringify({
-        name: mcpName.trim(),
-        transport: mcpTransport,
-        command_or_url: mcpCmdUrl.trim(),
-        args: mcpArgs
-          .split(/\s+/)
-          .map((x) => x.trim())
-          .filter(Boolean),
-        ...(boundSecret ? { secret_id: boundSecret, auto_link_connector: true } : {}),
-      }),
-    });
-    const statusLabel = res.last_status || (res.connected ? `Connected (${res.tools_count ?? 0} tools)` : 'Saved');
-    setNotice(`MCP connector ${mcpName.trim()}: ${statusLabel}`);
-    setMcpName('');
-    setMcpCmdUrl('');
-    setMcpArgs('');
-    setMcpSecretId('');
-    setShowAddMcp(false);
-    await loadAll();
+    setMutationBusy(true);
+    setLoadError('');
+    try {
+      const res = await client.req<{
+        ok: boolean;
+        connected?: boolean;
+        tools_count?: number;
+        last_status?: string;
+      }>('/api/mcp/servers', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: mcpName.trim(),
+          transport: mcpTransport,
+          command_or_url: mcpCmdUrl.trim(),
+          args: mcpArgs
+            .split(/\s+/)
+            .map((x) => x.trim())
+            .filter(Boolean),
+          ...(boundSecret ? { secret_id: boundSecret, auto_link_connector: true } : {}),
+        }),
+      });
+      const statusLabel = res.last_status || (res.connected ? `Connected (${res.tools_count ?? 0} tools)` : 'Saved');
+      setNotice(`MCP connector ${mcpName.trim()}: ${statusLabel}`);
+      setMcpName('');
+      setMcpCmdUrl('');
+      setMcpArgs('');
+      setMcpSecretId('');
+      setShowAddMcp(false);
+      await loadAll();
+    } catch (err: any) {
+      setLoadError(err?.message || 'Failed to add MCP server');
+    } finally {
+      setMutationBusy(false);
+    }
   };
 
   const handleImportMcpJson = async (e: React.FormEvent) => {
@@ -467,14 +526,30 @@ export const ExtensionsView: React.FC<{
   };
 
   const handleToggleMcp = async (id: string, nextEnabled: boolean) => {
-    await client.toggleMcpServer(id, nextEnabled);
-    await loadAll();
+    setMutationBusy(true);
+    setLoadError('');
+    try {
+      await client.toggleMcpServer(id, nextEnabled);
+      await loadAll();
+    } catch (err: any) {
+      setLoadError(err?.message || 'Failed to update MCP server');
+    } finally {
+      setMutationBusy(false);
+    }
   };
 
   const handleDeleteMcp = async (id: string, name: string) => {
-    await client.deleteMcpServer(id);
-    setNotice(`Removed connector: ${name}`);
-    await loadAll();
+    setMutationBusy(true);
+    setLoadError('');
+    try {
+      await client.deleteMcpServer(id);
+      setNotice(`Removed connector: ${name}`);
+      await loadAll();
+    } catch (err: any) {
+      setLoadError(err?.message || `Failed to remove connector ${name}`);
+    } finally {
+      setMutationBusy(false);
+    }
   };
 
   const handleTestApi = async (entry: FreePublicApiEntry) => {
@@ -525,9 +600,9 @@ export const ExtensionsView: React.FC<{
       <div className="view-container">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
           <div>
-            <h2 style={{ margin: 0 }}>Skills, Connectors &amp; Free APIs</h2>
+            <h2 style={{ margin: 0 }}>{t('ext.title')}</h2>
             <p style={{ margin: '4px 0 0', color: 'var(--text-muted)' }}>
-              Codex-compatible skills, 1-click MCP connectors, and {apiCatalogTotal || 1151} keyless public REST APIs.
+              {t('ext.subtitle')} ({apiCatalogTotal || 1151} APIs)
             </p>
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -540,7 +615,7 @@ export const ExtensionsView: React.FC<{
                 onClick={() => setTab('skills')}
                 data-testid="ext-tab-skills"
               >
-                Skills ({skills.length})
+                {t('ext.skillsTab')} ({skills.length})
               </button>
               <button
                 type="button"
@@ -550,7 +625,7 @@ export const ExtensionsView: React.FC<{
                 onClick={() => setTab('mcp')}
                 data-testid="ext-tab-mcp"
               >
-                Connectors ({mcpServers.length})
+                {t('ext.connectorsTab')} ({mcpServers.length})
               </button>
               <button
                 type="button"
@@ -572,8 +647,8 @@ export const ExtensionsView: React.FC<{
                 Plugins ({plugins.length})
               </button>
             </div>
-            <button type="button" className="pill-btn" onClick={() => loadAll()}>
-              <Puzzle size={14} /> Refresh
+            <button type="button" className="pill-btn" disabled={loading || mutationBusy} onClick={() => void loadAll()}>
+              {loading ? <Loader2 size={14} className="studio-spin" /> : <Puzzle size={14} />} {t('common.refresh')}
             </button>
             <button
               type="button"
@@ -582,10 +657,47 @@ export const ExtensionsView: React.FC<{
               onClick={() => void restartDesktopApp()}
               title="Restart Gemini Bots Studio to reload external connectors cleanly"
             >
-              <RotateCw size={14} /> Restart App
+              <RotateCw size={14} /> {t('settings.restartNow')}
             </button>
           </div>
         </div>
+
+        {loading && skills.length === 0 && mcpServers.length === 0 && (
+          <div className="panel-card" data-testid="ext-loading-state" style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
+            <Loader2 size={15} className="studio-spin" />
+            <span>{t('common.loading')}</span>
+          </div>
+        )}
+
+        {loadError && (
+          <div
+            className="panel-card"
+            role="alert"
+            data-testid="ext-error-banner"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              flexWrap: 'wrap',
+              borderColor: 'rgba(248, 113, 113, 0.4)',
+              background: 'var(--danger-soft)',
+            }}
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, color: 'var(--danger)', fontSize: 12.5 }}>
+              <AlertTriangle size={14} /> {loadError}
+            </span>
+            <button
+              type="button"
+              className="pill-btn"
+              data-testid="ext-retry-btn"
+              disabled={loading}
+              onClick={() => void loadAll()}
+            >
+              <RotateCw size={12} /> {t('common.retry')}
+            </button>
+          </div>
+        )}
 
         {(notice || needsRestart) && (
           <div
@@ -1409,7 +1521,7 @@ export const ExtensionsView: React.FC<{
                   aria-label="API Tester URL"
                   value={customApiUrl}
                   onChange={(e) => setCustomApiUrl(e.target.value)}
-                  placeholder="https://httpbin.org/anything or http://127.0.0.1:43111/healthz"
+                  placeholder={`https://httpbin.org/anything or ${defaultApiBaseUrl}/healthz`}
                 />
                 <button
                   type="button"
@@ -1683,7 +1795,11 @@ export const SchedulesView: React.FC<{ client: RuntimeApiClient; workspaceRoot: 
   client,
   workspaceRoot,
 }) => {
+  const { t } = useI18n();
   const [items, setItems] = useState<any[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [loadError, setLoadError] = useState('');
   const [name, setName] = useState('Morning Check');
   const [cron, setCron] = useState('0 9 * * 1-5');
   const [tz, setTz] = useState('UTC');
@@ -1691,42 +1807,97 @@ export const SchedulesView: React.FC<{ client: RuntimeApiClient; workspaceRoot: 
   const [misfire, setMisfire] = useState('skip');
 
   const reload = async () => {
-    const r = await client.req<{ schedules: any[] }>('/api/schedules');
-    setItems(r.schedules);
+    setLoading(true);
+    setLoadError('');
+    try {
+      const r = await client.req<{ schedules: any[] }>('/api/schedules');
+      setItems(r.schedules || []);
+    } catch (err: any) {
+      setLoadError(err?.message || t('sched.loadError'));
+    } finally {
+      setLoading(false);
+    }
   };
 
   useEffect(() => {
-    reload().catch(() => {});
+    void reload();
   }, [client]);
 
   const create = async (e: React.FormEvent) => {
     e.preventDefault();
-    await client.req('/api/schedules', {
-      method: 'POST',
-      body: JSON.stringify({
-        name,
-        workspace_root: workspaceRoot,
-        bot_id: 'bot_koordinator',
-        prompt,
-        cron_expr: cron,
-        timezone: tz,
-        misfire_policy: misfire,
-      }),
-    });
-    await reload();
+    setBusy(true);
+    setLoadError('');
+    try {
+      await client.req('/api/schedules', {
+        method: 'POST',
+        body: JSON.stringify({
+          name,
+          workspace_root: workspaceRoot,
+          bot_id: 'bot_koordinator',
+          prompt,
+          cron_expr: cron,
+          timezone: tz,
+          misfire_policy: misfire,
+        }),
+      });
+      await reload();
+    } catch (err: any) {
+      setLoadError(err?.message || 'Failed to create schedule');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const togglePause = async (id: string) => {
-    await client.req(`/api/schedules/${id}/pause`, { method: 'POST' });
-    await reload();
+    setBusy(true);
+    setLoadError('');
+    try {
+      await client.req(`/api/schedules/${id}/pause`, { method: 'POST' });
+      await reload();
+    } catch (err: any) {
+      setLoadError(err?.message || 'Failed to toggle schedule');
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
     <div className="view-scroll">
       <div className="view-container">
-        <h2 style={{ margin: 0 }}>Schedules (Local Automation)</h2>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <div>
+            <h2 style={{ margin: 0 }}>{t('sched.title')}</h2>
+            <p style={{ margin: '4px 0 0', color: 'var(--text-muted)' }}>{t('sched.subtitle')}</p>
+          </div>
+          <button type="button" className="pill-btn" disabled={loading || busy} onClick={() => void reload()}>
+            {loading ? <Loader2 size={14} className="studio-spin" /> : <RotateCw size={14} />} {t('common.refresh')}
+          </button>
+        </div>
+        {loadError && (
+          <div
+            className="panel-card"
+            role="alert"
+            data-testid="sched-error-banner"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              flexWrap: 'wrap',
+              borderColor: 'rgba(248, 113, 113, 0.4)',
+              background: 'var(--danger-soft)',
+            }}
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, color: 'var(--danger)', fontSize: 12.5 }}>
+              <AlertTriangle size={14} /> {loadError}
+            </span>
+            <button type="button" className="pill-btn" data-testid="sched-retry-btn" disabled={loading} onClick={() => void reload()}>
+              <RotateCw size={12} /> {t('common.retry')}
+            </button>
+          </div>
+        )}
         <form className="panel-card" onSubmit={create} style={{ display: 'grid', gap: 10 }}>
-          <strong>Create Local Schedule</strong>
+          <strong>{t('sched.createSchedule')}</strong>
           <div className="grid-2">
             <input className="studio-input" value={name} onChange={(e) => setName(e.target.value)} placeholder="Name" />
             <input className="studio-input" value={cron} onChange={(e) => setCron(e.target.value)} placeholder="Cron (0 9 * * 1-5)" />
@@ -1744,11 +1915,22 @@ export const SchedulesView: React.FC<{ client: RuntimeApiClient; workspaceRoot: 
           <input className="studio-input" value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder="Task prompt" />
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
             <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>Local schedules execute while Studio is running.</span>
-            <button type="submit" className="pill-btn primary">
-              <CalendarClock size={14} /> Create Schedule
+            <button type="submit" className="pill-btn primary" disabled={busy}>
+              {busy ? <Loader2 size={14} className="studio-spin" /> : <CalendarClock size={14} />} {t('sched.createSchedule')}
             </button>
           </div>
         </form>
+
+        {loading && items.length === 0 ? (
+          <div className="panel-card" data-testid="sched-loading-state" style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
+            <Loader2 size={15} className="studio-spin" />
+            <span>{t('common.loading')}</span>
+          </div>
+        ) : items.length === 0 ? (
+          <div className="panel-card" style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
+            {t('sched.noSchedules')}
+          </div>
+        ) : null}
 
         {items.map((s) => (
           <div key={s.id} className="panel-card" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
@@ -1763,7 +1945,7 @@ export const SchedulesView: React.FC<{ client: RuntimeApiClient; workspaceRoot: 
                 Next 3 runs: {(s.next_three_local || []).join(' • ') || 'Unknown'}
               </div>
             </div>
-            <button type="button" className="pill-btn" onClick={() => togglePause(s.id)}>
+            <button type="button" className="pill-btn" disabled={busy} onClick={() => void togglePause(s.id)}>
               {s.status === 'active' ? (
                 <>
                   <Pause size={13} /> Pause

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { CheckCircle2, ExternalLink, LogOut, ShieldCheck, X } from 'lucide-react';
 import type { RuntimeApiClient } from '../lib/runtime';
+import { useI18n } from '../lib/i18n';
 
 export interface GoogleAuthStatus {
   configured: boolean;
@@ -53,10 +54,21 @@ export const GoogleAuthModal: React.FC<Props> = ({
   onStatusChange,
   onClose,
 }) => {
+  const { t } = useI18n();
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const [fallbackAuthUrl, setFallbackAuthUrl] = useState('');
   const [avatarFailed, setAvatarFailed] = useState(false);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busy) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [busy, onClose]);
 
   useEffect(() => {
     setAvatarFailed(false);
@@ -116,14 +128,22 @@ export const GoogleAuthModal: React.FC<Props> = ({
   };
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Sign in with Google">
+    <div
+      className="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label={t('auth.title')}
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !busy) onClose();
+      }}
+    >
       <div className="modal-dialog" style={{ display: 'grid', gap: 16, maxWidth: 460 }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <GoogleMark />
-            <h3 style={{ margin: 0 }}>Gemini Bots Account</h3>
+            <h3 style={{ margin: 0 }}>{t('auth.title')}</h3>
           </div>
-          <button type="button" className="pill-btn" aria-label="Close" onClick={onClose}>
+          <button type="button" className="pill-btn" aria-label={t('modal.close')} onClick={onClose}>
             <X size={14} />
           </button>
         </div>
@@ -158,14 +178,14 @@ export const GoogleAuthModal: React.FC<Props> = ({
             </div>
             <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
               <button type="button" className="pill-btn" onClick={handleLogout} disabled={busy}>
-                <LogOut size={14} /> Sign Out
+                <LogOut size={14} /> {t('auth.signOut')}
               </button>
             </div>
           </div>
         ) : (
           <div style={{ display: 'grid', gap: 14 }}>
             <p style={{ margin: 0, fontSize: 13.5, color: 'var(--text-muted)' }}>
-              Sign in with one click using your Google account. Credentials and tokens stay encrypted locally via Windows DPAPI.
+              {t('auth.subtitle')}
             </p>
 
             <button
@@ -177,7 +197,7 @@ export const GoogleAuthModal: React.FC<Props> = ({
               onClick={handleOneClickSignIn}
             >
               <GoogleMark />
-              <span>{status?.pending ? 'Waiting for browser confirmation...' : 'Sign in with Google'}</span>
+              <span>{status?.pending ? t('auth.signingIn') : t('auth.signInGoogle')}</span>
             </button>
           </div>
         )}

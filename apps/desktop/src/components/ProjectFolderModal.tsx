@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Folder, FolderOpen, Trash2, X } from 'lucide-react';
 import { useI18n } from '../lib/i18n';
 
@@ -21,6 +21,16 @@ export const ProjectFolderModal: React.FC<Props> = ({
   const [pathInput, setPathInput] = useState(currentRoot || '');
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busy) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [busy, onClose]);
 
   const submitPath = async (rawPath: string) => {
     const trimmed = rawPath.trim();
@@ -63,22 +73,25 @@ export const ProjectFolderModal: React.FC<Props> = ({
       className="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="Select Project Folder"
+      aria-label={t('project.modalTitle')}
       data-testid="project-folder-modal"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !busy) onClose();
+      }}
     >
       <div className="modal-dialog" style={{ display: 'grid', gap: 16, maxWidth: 520 }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <FolderOpen size={18} style={{ color: 'var(--text-muted)' }} />
-            <h3 style={{ margin: 0 }}>Select Project Folder</h3>
+            <h3 style={{ margin: 0 }}>{t('project.modalTitle')}</h3>
           </div>
-          <button type="button" className="pill-btn" aria-label="Close" onClick={onClose}>
+          <button type="button" className="pill-btn" aria-label={t('modal.close')} onClick={onClose}>
             <X size={14} />
           </button>
         </div>
 
         <p style={{ margin: 0, fontSize: 13, color: 'var(--text-muted)' }}>
-          Attach a local project folder for this chat so Gemini can inspect code, apply patches, and run tests.
+          {t('project.modalSubtitle')}
         </p>
 
         <form
@@ -127,7 +140,7 @@ export const ProjectFolderModal: React.FC<Props> = ({
               data-testid="confirm-project-folder-btn"
               disabled={busy || !pathInput.trim()}
             >
-              {busy ? 'Opening...' : t('project.open')}
+              {busy ? t('project.opening') : t('project.open')}
             </button>
           </div>
         </form>

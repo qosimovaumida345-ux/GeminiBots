@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Gemini Bots — Unit 4 GAIA Benchmark Agent</title>
+  <style>
+    :root {
+      --bg: #090A0F;
+      --surface: #0E1117;
+      --surface-2: #151A24;
+      --border: rgba(148, 163, 184, 0.16);
+      --text: #F1F5F9;
+      --muted: #94A3B8;
+      --cyan: #00F0FF;
+      --violet: #8B5CF6;
+      --emerald: #10B981;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background:
+        radial-gradient(900px 420px at 15% -10%, rgba(0, 240, 255, 0.08), transparent 60%),
+        radial-gradient(760px 380px at 88% 0%, rgba(139, 92, 246, 0.10), transparent 60%),
+        var(--bg);
+      color: var(--text);
+      line-height: 1.55;
+      min-height: 100vh;
+    }
+    .container {
+      max-width: 1020px;
+      margin: 0 auto;
+      padding: 36px 20px 64px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 24px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      margin-bottom: 24px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+    .logo-box {
+      width: 46px;
+      height: 46px;
+      border-radius: 12px;
+      background: linear-gradient(135deg, rgba(0, 240, 255, 0.18), rgba(139, 92, 246, 0.22));
+      border: 1px solid rgba(0, 240, 255, 0.32);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    h1 {
+      margin: 0;
+      font-size: 1.35rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .subtitle {
+      margin: 4px 0 0;
+      color: var(--muted);
+      font-size: 0.92rem;
+    }
+    .badge-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 11px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--text);
+    }
+    .badge.emerald {
+      border-color: rgba(16, 185, 129, 0.45);
+      color: #6EE7B7;
+    }
+    .badge.cyan {
+      border-color: rgba(0, 240, 255, 0.35);
+      color: #67E8F9;
+    }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 24px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 16px;
+      border-radius: 10px;
+      text-decoration: none;
+      font-size: 0.88rem;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      transition: border-color 140ms ease, background 140ms ease;
+    }
+    .btn:hover {
+      border-color: rgba(0, 240, 255, 0.5);
+      background: var(--surface-2);
+    }
+    .btn.primary {
+      background: rgba(0, 240, 255, 0.14);
+      border-color: rgba(0, 240, 255, 0.45);
+      color: #E0F2FE;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+      gap: 16px;
+      margin-bottom: 24px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px 20px;
+    }
+    .card h2 {
+      margin: 0 0 10px;
+      font-size: 1rem;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .card p, .card li {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.88rem;
+    }
+    .card ul {
+      margin: 8px 0 0;
+      padding-left: 18px;
+      display: grid;
+      gap: 6px;
+    }
+    .code-panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px 20px;
+    }
+    .code-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 10px;
+    }
+    .code-head h2 {
+      margin: 0;
+      font-size: 1rem;
+    }
+    .copy-btn {
+      cursor: pointer;
+      padding: 6px 12px;
+      border-radius: 8px;
+      border: 1px solid rgba(139, 92, 246, 0.45);
+      background: rgba(139, 92, 246, 0.16);
+      color: #EDE9FE;
+      font-size: 0.8rem;
+      font-weight: 600;
+    }
+    .copy-btn:hover {
+      background: rgba(139, 92, 246, 0.28);
+    }
+    pre {
+      margin: 0;
+      padding: 14px 16px;
+      border-radius: 10px;
+      background: #06070B;
+      border: 1px solid var(--border);
+      color: #E2E8F0;
+      font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.83rem;
+      overflow-x: auto;
+    }
+    .files {
+      margin-top: 20px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .file-pill {
+      padding: 4px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: #CBD5E1;
+      font-family: ui-monospace, monospace;
+      font-size: 0.78rem;
+      text-decoration: none;
+    }
+    .file-pill:hover {
+      border-color: var(--cyan);
+      color: #FFFFFF;
+    }
+  </style>
+</head>
+<body>
+  <main class="container">
+    <header>
+      <div class="brand">
+        <div class="logo-box" aria-hidden="true">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#00F0FF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="4" y="8" width="16" height="12" rx="3"></rect>
+            <path d="M12 4v4"></path>
+            <circle cx="9" cy="14" r="1"></circle>
+            <circle cx="15" cy="14" r="1"></circle>
+            <path d="M9 17h6"></path>
+          </svg>
+        </div>
+        <div>
+          <h1>Gemini Bots — Unit 4 GAIA Benchmark Agent</h1>
+          <p class="subtitle">Autonomous ReAct + Code-Interpreter + Multimodal Harness for Hugging Face AI Agents Course</p>
+        </div>
+      </div>
+      <div class="badge-row">
+        <span class="badge cyan">Target: ≥ 30% Exact Match</span>
+        <span class="badge emerald">11 Multimodal Tools</span>
+      </div>
+    </header>
+
+    <div class="actions">
+      <a class="btn primary" href="https://huggingface.co/spaces/qosimovaumida345/gemini-bots-gaia-agent/tree/main" target="_blank" rel="noopener">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"></polyline><polyline points="8 6 2 12 8 18"></polyline></svg>
+        Inspect Agent Source (tree/main)
+      </a>
+      <a class="btn" href="https://huggingface.co/spaces/agents-course/Students_leaderboard" target="_blank" rel="noopener">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 21h8"></path><path d="M12 17v4"></path><path d="M7 4h10v6a5 5 0 0 1-10 0V4z"></path></svg>
+        Student Leaderboard
+      </a>
+      <a class="btn" href="https://huggingface.co/spaces/agents-course/Unit4-Final-Certificate" target="_blank" rel="noopener">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="8" r="6"></circle><path d="M15.477 12.89 17 22l-5-3-5 3 1.523-9.11"></path></svg>
+        Claim Unit 4 Certificate
+      </a>
+    </div>
+
+    <section class="grid">
+      <article class="card">
+        <h2>Harness &amp; Safety Architecture</h2>
+        <ul>
+          <li>Multi-step ReAct loop with native OpenAI/Anthropic `tool_calls` and textual `&lt;tool_call&gt;` fallback.</li>
+          <li>Consecutive &amp; alternating (<code>A-&gt;B-&gt;A-&gt;B</code>) loop circuit-breakers and exponential HTTP retry backoff.</li>
+          <li>Deterministic two-stage GAIA Exact-Match formatter (zero `"FINAL ANSWER"` leakage).</li>
+          <li>Isolated per-task workspaces blocking path traversal, missing-file hallucinations, and SSRF IPs.</li>
+        </ul>
+      </article>
+
+      <article class="card">
+        <h2>11 Multimodal Tools</h2>
+        <ul>
+          <li><strong>Web &amp; Knowledge:</strong> <code>web_search</code>, <code>wikipedia_search</code>, <code>wikipedia_page</code> (historical <code>revision_date</code> + <code>lang</code>), <code>fetch_webpage</code> (PDF + links + pagination)</li>
+          <li><strong>Academic &amp; Video:</strong> <code>arxiv_search</code>, <code>youtube_transcript</code>, <code>analyze_youtube_video</code></li>
+          <li><strong>Code &amp; Files:</strong> <code>run_python</code>, <code>read_file</code> (.xlsx, .csv, .pdf, .docx, .pptx, .zip)</li>
+          <li><strong>Audio &amp; Vision:</strong> <code>transcribe_audio</code> (Gemini / Whisper), <code>analyze_image</code></li>
+        </ul>
+      </article>
+    </section>
+
+    <section class="code-panel">
+      <div class="code-head">
+        <h2>Run Locally &amp; Submit to Unit 4 Leaderboard</h2>
+        <button class="copy-btn" type="button" id="copy-cmd-btn">Copy Command</button>
+      </div>
+      <pre id="eval-cmd">python run_eval.py --submit --resume --provider nvidia_nim</pre>
+      <div class="files">
+        <a class="file-pill" href="https://huggingface.co/spaces/qosimovaumida345/gemini-bots-gaia-agent/blob/main/gemini_bots_agent.py" target="_blank" rel="noopener">gemini_bots_agent.py</a>
+        <a class="file-pill" href="https://huggingface.co/spaces/qosimovaumida345/gemini-bots-gaia-agent/blob/main/gaia_tools.py" target="_blank" rel="noopener">gaia_tools.py</a>
+        <a class="file-pill" href="https://huggingface.co/spaces/qosimovaumida345/gemini-bots-gaia-agent/blob/main/gaia_formatter.py" target="_blank" rel="noopener">gaia_formatter.py</a>
+        <a class="file-pill" href="https://huggingface.co/spaces/qosimovaumida345/gemini-bots-gaia-agent/blob/main/run_eval.py" target="_blank" rel="noopener">run_eval.py</a>
+        <a class="file-pill" href="https://huggingface.co/spaces/qosimovaumida345/gemini-bots-gaia-agent/blob/main/app.py" target="_blank" rel="noopener">app.py</a>
+        <a class="file-pill" href="https://huggingface.co/spaces/qosimovaumida345/gemini-bots-gaia-agent/blob/main/requirements.txt" target="_blank" rel="noopener">requirements.txt</a>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const btn = document.getElementById("copy-cmd-btn");
+    const pre = document.getElementById("eval-cmd");
+    if (btn && pre) {
+      btn.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(pre.textContent || "");
+          btn.textContent = "Copied!";
+          setTimeout(() => { btn.textContent = "Copy Command"; }, 1600);
+        } catch {
+          btn.textContent = "Copy failed";
+        }
+      });
+    }
+  </script>
+</body>
+</html>

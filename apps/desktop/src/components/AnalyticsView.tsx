@@ -27,6 +27,7 @@ import type {
   RuntimeApiClient,
 } from '../lib/runtime';
 import { StudioSelect } from './StudioSelect';
+import { useI18n } from '../lib/i18n';
 
 export interface AnalyticsViewProps {
   client: RuntimeApiClient;
@@ -54,6 +55,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   activeBotId = null,
   onBotUpdated,
 }) => {
+  const { t } = useI18n();
   const [subTab, setSubTab] = useState<'overview' | 'harness'>('overview');
   const [days, setDays] = useState<7 | 30>(7);
   const [scope, setScope] = useState<'all' | 'workspace'>('all');
@@ -157,9 +159,9 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <BarChart3 size={20} color="var(--accent-blue)" />
             <div>
-              <h2 style={{ margin: 0, fontSize: 18 }}>Workspace &amp; Model Analytics</h2>
+              <h2 style={{ margin: 0, fontSize: 18 }}>{t('analytics.title')}</h2>
               <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                Token usage, speed (tok/s), latency, and error rates across runs.
+                {t('analytics.subtitle')}
               </span>
             </div>
           </div>
@@ -174,7 +176,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                 data-testid="analytics-tab-overview"
                 onClick={() => setSubTab('overview')}
               >
-                <BarChart3 size={12} /> Metrics
+                <Gauge size={12} /> {t('analytics.metricsTab')}
               </button>
               <button
                 type="button"
@@ -184,7 +186,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                 data-testid="analytics-tab-harness"
                 onClick={() => setSubTab('harness')}
               >
-                <Sparkles size={12} /> Harness 2.0 &amp; Self-Improve
+                <Sparkles size={12} /> {t('harness.tabHarness')}
               </button>
             </div>
 

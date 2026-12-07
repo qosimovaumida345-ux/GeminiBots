@@ -1060,6 +1060,63 @@ impl Database {
             "INSERT OR IGNORE INTO settings(scope, key, value, updated_at) VALUES ('global', 'system_prompt', 'You are Gemini, a software engineering agent inside Gemini Bots Studio. Give concise, direct answers to simple questions. When modifying code, inspect files and tests first and verify every change with real output.', ?1)",
             params![now],
         )?;
+
+        // Idempotent startup upgrade for exact unmodified legacy Uzbek default bot names, bot prompts, and global system_prompt.
+        // Any custom user-edited name or prompt is strictly preserved.
+        conn.execute(
+            "UPDATE bots SET name = 'Planner', updated_at = ?1 WHERE id = 'bot_koordinator' AND name = 'Koordinator'",
+            params![now],
+        )?;
+        conn.execute(
+            "UPDATE bots SET name = 'Releaser', updated_at = ?1 WHERE id = 'bot_release' AND name = ?2",
+            params![now, "Release mas'uli"],
+        )?;
+        let legacy_bot_prompts: &[(&str, &str, &str)] = &[
+            (
+                "bot_koordinator",
+                "Foydalanuvchining so'rovini tekshiriladigan natijaga aylantir. Mavjud artefakt va cheklovlarni o'qi. Eng kichik mazmunli keyingi amalni tanla. Vazifani bo'lish parallel ishlashdan foyda keltirsa worker'ga aniq savol va chiqish formatini ber. Qarama-qarshi javoblar kelsa qaysi tekshiruv ularni ajratishini ayt va o'sha tekshiruvni bajar. Yakunda natijani dalilga bog'la.",
+                "You are Gemini, an autonomous coding agent in Gemini Bots Studio. Answer simple questions directly. For coding tasks, inspect files first, make minimal verified edits, run tests, and report concrete evidence.",
+            ),
+            (
+                "bot_builder",
+                "O'zgartirishdan oldin maqsadni, tegishli kodni va mavjud testlarni o'qi. Minimal, tushunarli patch tayyorla. O'zgarishni qabul mezoni bilan tekshir. Workspace tashqarisidagi sababga bog'liq qolsa mavjud dalilni saqla va qaysi huquq yoki sozlama zarurligini aniq ayt.",
+                "Before editing, read the goal, relevant code, and existing tests. Produce a minimal, clear patch and verify changes against acceptance criteria. If blocked outside the workspace, preserve collected evidence and state clearly which permission or setting is required.",
+            ),
+            (
+                "bot_reviewer",
+                "Patchdagi ikki narsaga ustuvorlik ber: foydalanuvchi ko'radigan regressiya va ma'lumot yaxlitligi. Har topilmada fayl, shart, kuzatiladigan oqibat va buni tekshiradigan test bo'lsin. Faqat taxmin bo'lsa uni ochiq savol sifatida ber. Mavjud dalillar yetarli bo'lsa review'ni cho'zma.",
+                "Prioritize two things in every patch review: user-visible regressions and data integrity. Include the file, trigger condition, observable impact, and verifying test for each finding. Frame unverified hypotheses as open questions and avoid dragging out review when evidence is sufficient.",
+            ),
+            (
+                "bot_researcher",
+                "Savolni manba bilan tekshirish mumkin bo'lgan kichik da'volarga bo'l. Birlamchi manbani o'qi, nashr yoki kuzatuv sanasini saqla. Tarif va model imkoniyatlarini vaqtga bog'liq deb belgilagin. Ochilmagan sahifaga faqat indeks orqali duch kelgan bo'lsang, aynan shuni yoz.",
+                "Break questions into small claims verifiable against primary sources. Read primary documentation directly and preserve publication or observation dates. Mark pricing and model capabilities as time-sensitive. If a page could not be opened and was only seen in an index, state that explicitly.",
+            ),
+            (
+                "bot_tester",
+                "Avval foydalanuvchi boshlaydigan joyni tanla. Muhim xato uchun oldingi va keyingi holatni kuzat. Test soni, exit code, bajarilmagan testlar va artefaktni qaytar. Faqat jarayon ishga tushgani, port ochilgani yoki sahifada tugma borligi funksional qabulga yetmaydi.",
+                "Start from the real user entry point. Observe before-and-after state for critical behaviors and return exact test counts, exit codes, skipped checks, and artifacts. A process starting, a port listening, or a button appearing on screen is not sufficient proof of functional acceptance.",
+            ),
+            (
+                "bot_release",
+                "Tekshirilgan commit va chiqarilayotgan tag bir xil ekanini ko'r. Installer, checksum, imzo holati, migration va release notes'ni tekshir. Foydalanuvchi yuklaydigan faylni o'rnatib birinchi suhbat yo'lini sinab ko'r. Tashqi xizmat yoqilmagan bo'lsa reliz yozuvida uning haqiqiy holatini ko'rsat.",
+                "Verify that the tested commit matches the release tag. Check installers, checksums, signing status, migrations, and release notes. Install the user-facing artifact and verify the first-run conversation flow. If an external service is disabled, document its actual state honestly in the release notes.",
+            ),
+        ];
+        for (bot_id, legacy_prompt, english_prompt) in legacy_bot_prompts {
+            conn.execute(
+                "UPDATE bots SET system_prompt = ?1, updated_at = ?2 WHERE id = ?3 AND system_prompt = ?4",
+                params![english_prompt, now, bot_id, legacy_prompt],
+            )?;
+        }
+        conn.execute(
+            "UPDATE settings SET value = ?1, updated_at = ?2 WHERE scope = 'global' AND key = 'system_prompt' AND value = ?3",
+            params![
+                "You are Gemini, a software engineering agent inside Gemini Bots Studio. Give concise, direct answers to simple questions. When modifying code, inspect files and tests first and verify every change with real output.",
+                now,
+                "Siz Gemini Bots dasturlash studiyasidagi yordamchi muhandissiz. Oddiy savollarga qisqa va aniq javob bering; kod o'zgartirishda avval fayl va testlarni tekshiring, dalilsiz yakun yasamang."
+            ],
+        )?;
         conn.execute(
             "INSERT OR IGNORE INTO settings(scope, key, value, updated_at) VALUES ('global', 'theme', 'dark', ?1)",
             params![now],
@@ -1314,5 +1371,105 @@ mod tests {
             )
             .unwrap();
         assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn legacy_uzbek_defaults_migration_upgrades_unmodified_and_preserves_custom() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("legacy_uz.db");
+        {
+            let db = Database::open_with_migrations(&db_path).unwrap();
+            let conn = db.conn.lock().unwrap();
+            let ts = "2026-10-01T00:00:00Z";
+            conn.execute(
+                "UPDATE bots SET name = 'Koordinator', system_prompt = ?1 WHERE id = 'bot_koordinator'",
+                params!["Foydalanuvchining so'rovini tekshiriladigan natijaga aylantir. Mavjud artefakt va cheklovlarni o'qi. Eng kichik mazmunli keyingi amalni tanla. Vazifani bo'lish parallel ishlashdan foyda keltirsa worker'ga aniq savol va chiqish formatini ber. Qarama-qarshi javoblar kelsa qaysi tekshiruv ularni ajratishini ayt va o'sha tekshiruvni bajar. Yakunda natijani dalilga bog'la."],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bots(id, slug, name, role, system_prompt, model_policy, enabled_skills_json, version, created_at, updated_at)
+                 VALUES ('bot_builder', 'builder', 'Builder', 'builder', ?1, 'balanced', '[]', 1, ?2, ?2)",
+                params!["O'zgartirishdan oldin maqsadni, tegishli kodni va mavjud testlarni o'qi. Minimal, tushunarli patch tayyorla. O'zgarishni qabul mezoni bilan tekshir. Workspace tashqarisidagi sababga bog'liq qolsa mavjud dalilni saqla va qaysi huquq yoki sozlama zarurligini aniq ayt.", ts],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bots(id, slug, name, role, system_prompt, model_policy, enabled_skills_json, version, created_at, updated_at)
+                 VALUES ('bot_reviewer', 'reviewer', 'Reviewer', 'reviewer', 'My custom reviewer instructions', 'balanced', '[]', 1, ?1, ?1)",
+                params![ts],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bots(id, slug, name, role, system_prompt, model_policy, enabled_skills_json, version, created_at, updated_at)
+                 VALUES ('bot_researcher', 'researcher', 'Researcher', 'researcher', ?1, 'balanced', '[]', 1, ?2, ?2)",
+                params!["Savolni manba bilan tekshirish mumkin bo'lgan kichik da'volarga bo'l. Birlamchi manbani o'qi, nashr yoki kuzatuv sanasini saqla. Tarif va model imkoniyatlarini vaqtga bog'liq deb belgilagin. Ochilmagan sahifaga faqat indeks orqali duch kelgan bo'lsang, aynan shuni yoz.", ts],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bots(id, slug, name, role, system_prompt, model_policy, enabled_skills_json, version, created_at, updated_at)
+                 VALUES ('bot_tester', 'tester', 'Tester', 'tester', ?1, 'balanced', '[]', 1, ?2, ?2)",
+                params!["Avval foydalanuvchi boshlaydigan joyni tanla. Muhim xato uchun oldingi va keyingi holatni kuzat. Test soni, exit code, bajarilmagan testlar va artefaktni qaytar. Faqat jarayon ishga tushgani, port ochilgani yoki sahifada tugma borligi funksional qabulga yetmaydi.", ts],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bots(id, slug, name, role, system_prompt, model_policy, enabled_skills_json, version, created_at, updated_at)
+                 VALUES ('bot_release', 'release', ?1, 'release', ?2, 'balanced', '[]', 1, ?3, ?3)",
+                params![
+                    "Release mas'uli",
+                    "Tekshirilgan commit va chiqarilayotgan tag bir xil ekanini ko'r. Installer, checksum, imzo holati, migration va release notes'ni tekshir. Foydalanuvchi yuklaydigan faylni o'rnatib birinchi suhbat yo'lini sinab ko'r. Tashqi xizmat yoqilmagan bo'lsa reliz yozuvida uning haqiqiy holatini ko'rsat.",
+                    ts
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE settings SET value = ?1 WHERE scope = 'global' AND key = 'system_prompt'",
+                params!["Siz Gemini Bots dasturlash studiyasidagi yordamchi muhandissiz. Oddiy savollarga qisqa va aniq javob bering; kod o'zgartirishda avval fayl va testlarni tekshiring, dalilsiz yakun yasamang."],
+            )
+            .unwrap();
+        }
+
+        let db1 = Database::open_with_migrations(&db_path).unwrap();
+        {
+            let conn = db1.conn.lock().unwrap();
+            let (k_name, k_prompt): (String, String) = conn
+                .query_row("SELECT name, system_prompt FROM bots WHERE id = 'bot_koordinator'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap();
+            assert_eq!(k_name, "Planner");
+            assert!(k_prompt.contains("autonomous coding agent"));
+
+            let (r_name, r_prompt): (String, String) = conn
+                .query_row("SELECT name, system_prompt FROM bots WHERE id = 'bot_release'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap();
+            assert_eq!(r_name, "Releaser");
+            assert!(r_prompt.contains("release tag"));
+
+            for bid in ["bot_builder", "bot_researcher", "bot_tester"] {
+                let p: String = conn
+                    .query_row("SELECT system_prompt FROM bots WHERE id = ?1", params![bid], |r| r.get(0))
+                    .unwrap();
+                assert!(!p.contains("o'qi") && !p.contains("bo'l"), "bot {bid} still has Uzbek prompt: {p}");
+            }
+
+            let rev_prompt: String = conn
+                .query_row("SELECT system_prompt FROM bots WHERE id = 'bot_reviewer'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(rev_prompt, "My custom reviewer instructions");
+
+            let sys_prompt: String = conn
+                .query_row("SELECT value FROM settings WHERE scope = 'global' AND key = 'system_prompt'", [], |r| r.get(0))
+                .unwrap();
+            assert!(sys_prompt.contains("software engineering agent"));
+        }
+        drop(db1);
+
+        let db2 = Database::open_with_migrations(&db_path).unwrap();
+        let conn2 = db2.conn.lock().unwrap();
+        let rev_prompt2: String = conn2
+            .query_row("SELECT system_prompt FROM bots WHERE id = 'bot_reviewer'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rev_prompt2, "My custom reviewer instructions");
+        let k_name2: String = conn2
+            .query_row("SELECT name FROM bots WHERE id = 'bot_koordinator'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(k_name2, "Planner");
     }
 }

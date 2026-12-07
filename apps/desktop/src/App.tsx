@@ -880,7 +880,7 @@ export function App() {
   const newChatInFlightRef = useRef(false);
 
   const [voiceModel, setVoiceModel] = useState('heygen/heygen-voice-1-turbo');
-  const [voiceName, setVoiceName] = useState('nadine');
+  const [voiceName, setVoiceName] = useState('noelle');
   const [isRecordingVoice, setIsRecordingVoice] = useState(false);
   const [voiceBusy, setVoiceBusy] = useState(false);
   const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
@@ -972,7 +972,7 @@ export function App() {
   const [showJumpToBottom, setShowJumpToBottom] = useState(false);
   const activeCaptureRef = useRef<ActiveVoiceCapture | null>(null);
   const voiceModelRef = useRef('heygen/heygen-voice-1-turbo');
-  const voiceNameRef = useRef('nadine');
+  const voiceNameRef = useRef('noelle');
 
   const messages = useMemo(
     () => messagesByConv[activeConvId] ?? EMPTY_MESSAGES,
@@ -1483,7 +1483,7 @@ export function App() {
     const fs = setRes.settings?.font_size?.value || '14px';
     const rm = setRes.settings?.reduced_motion?.value === 'true';
     const vm = setRes.settings?.voice_model?.value || 'heygen/heygen-voice-1-turbo';
-    const vn = setRes.settings?.voice_name?.value || 'nadine';
+    const vn = setRes.settings?.voice_name?.value || 'noelle';
     const savedDbLocale = setRes.settings?.ui_locale?.value;
     try {
       if (!window.localStorage.getItem(LOCALE_STORAGE_KEY) && savedDbLocale) {
@@ -1797,7 +1797,16 @@ export function App() {
 
   useEffect(() => {
     const onGlobalKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'p') {
+      if (e.key === 'Escape') {
+        setWindowSnapOpen(false);
+        setShowContextModal(false);
+        setConfirmDeleteConv(null);
+        setShowOnboarding(false);
+        setCommandPaletteOpen(false);
+      } else if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'b') {
+        e.preventDefault();
+        setSidebarOpen((prev) => !prev);
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'p') {
         e.preventDefault();
         setCommandPaletteOpen((prev) => {
           const next = !prev;
@@ -6120,38 +6129,50 @@ export function App() {
   const changedCount = Object.keys(changedFiles).length;
   const isSignedIn = Boolean(googleAuthStatus?.signed_in);
 
+  const hasWindowTitlebar = isTauriEnvironment();
+
   return (
     <div
-      className="studio-root"
+      className={`studio-root${hasWindowTitlebar ? ' has-window-titlebar' : ''}`}
       data-privacy-blur={privacyBlur ? 'true' : 'false'}
       data-winter-theme="true"
     >
       <div className="winter-frost-vignette" aria-hidden="true" />
       <SnowfallOverlay />
       <WindowTitleBar
-        petVisible={petVisible}
-        onTogglePet={() => void handleTogglePet()}
         subtitle={
           view === 'chat'
             ? workspaceRoot
               ? workspaceRoot.split(/[/\\]/).pop()
               : undefined
-            : view === 'bots'
-              ? 'Bot Studio'
-              : view === 'models'
-                ? 'Models'
-                : view === 'extensions'
-                  ? 'Skills, Connectors & Free APIs'
-                  : view === 'schedules'
-                    ? 'Schedules'
-                    : view === 'analytics'
-                      ? 'Analytics'
-                      : view === 'compare'
-                        ? 'A/B Compare Arena'
-                        : 'Settings'
+            : view === 'mission'
+              ? t('titlebar.mission')
+              : view === 'bots'
+                ? t('titlebar.bots')
+                : view === 'models'
+                  ? t('titlebar.models')
+                  : view === 'extensions'
+                    ? t('titlebar.extensions')
+                    : view === 'schedules'
+                      ? t('titlebar.schedules')
+                      : view === 'analytics'
+                        ? t('titlebar.analytics')
+                        : view === 'compare'
+                          ? t('titlebar.compare')
+                          : view === 'settings' && requestedAdminTab === 'providers' && adminFocusNonce > 0
+                            ? t('titlebar.admin')
+                            : t('titlebar.settings')
         }
       />
       <div className="studio-shell">
+      {sidebarOpen && (
+        <div
+          className="sidebar-mobile-backdrop"
+          data-testid="sidebar-mobile-backdrop"
+          aria-hidden="true"
+          onClick={() => setSidebarOpen(false)}
+        />
+      )}
       <aside className={`sidebar ${sidebarOpen ? '' : 'collapsed'}`} aria-label="Main Navigation">
         <div className="brand-row">
           {sidebarOpen && (
@@ -6259,7 +6280,7 @@ export function App() {
           onClick={() => setView('mission')}
         >
           <Radar size={16} />
-          {sidebarOpen && <span>Mission Control</span>}
+          {sidebarOpen && <span>{t('nav.missionControl')}</span>}
         </button>
         {cloudAccount?.is_admin === true && (
           <button
@@ -6275,7 +6296,7 @@ export function App() {
             <Crown size={16} color="var(--warn)" />
             {sidebarOpen && (
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flex: 1 }}>
-                <span>Admin Console</span>
+                <span>{t('nav.adminConsole')}</span>
                 <span className="badge warn" style={{ fontSize: 9.5, padding: '1px 5px' }}>
                   Live
                 </span>
@@ -6405,7 +6426,7 @@ export function App() {
                 >
                   {googleAuthStatus?.signed_in && googleAuthStatus.user
                     ? googleAuthStatus.user.name
-                    : 'Sign in with Google'}
+                    : t('auth.signInGoogle')}
                 </div>
                 <div
                   className={googleAuthStatus?.signed_in && googleAuthStatus.user ? 'privacy-sensitive' : ''}
@@ -6413,7 +6434,7 @@ export function App() {
                 >
                   {googleAuthStatus?.signed_in && googleAuthStatus.user
                     ? googleAuthStatus.user.email
-                    : 'One-click desktop sign-in'}
+                    : t('auth.desktopSignInDesc')}
                 </div>
               </div>
             )}
@@ -6434,6 +6455,17 @@ export function App() {
       <main className="main-area">
         <header className="global-workspace-bar" data-testid="global-workspace-bar">
           <div className="topbar-group">
+            <button
+              type="button"
+              className="pill-btn mobile-sidebar-toggle-btn"
+              data-testid="mobile-sidebar-toggle-btn"
+              aria-label={sidebarOpen ? t('nav.hideSidebar') : t('nav.showSidebar')}
+              title={sidebarOpen ? t('nav.hideSidebar') : t('nav.showSidebar')}
+              onClick={() => setSidebarOpen((prev) => !prev)}
+            >
+              {sidebarOpen ? <PanelLeftClose size={14} /> : <PanelLeftOpen size={14} />}
+            </button>
+
             <button type="button" className="pill-btn" data-testid="pick-workspace-btn" onClick={handlePickWorkspace}>
               <FolderOpen size={14} />
               <span className={workspaceRoot ? 'privacy-sensitive' : ''}>
@@ -7476,7 +7508,7 @@ export function App() {
                         <div className="auth-gate-bar" data-testid="auth-required-banner">
                           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
                             <Lock size={13} />
-                            <span>Sign in with Google to run Gemini 4 AI models.</span>
+                            <span>{t('composer.signInRequired')}</span>
                           </span>
                           <button
                             type="button"
@@ -7484,7 +7516,7 @@ export function App() {
                             style={{ minHeight: 26, fontSize: 11.5, padding: '0 10px' }}
                             onClick={() => setShowGoogleAuthModal(true)}
                           >
-                            Sign in
+                            {t('nav.signIn')}
                           </button>
                         </div>
                       )}
@@ -7514,59 +7546,19 @@ export function App() {
                         </div>
                       )}
 
-                      {(cloudMode || goalMode || boostMode || teamworkMode || swarmMode || councilMode || nightshiftMode || browserMode || computerMode || imageMode || autoVerify) && (
+                      {(cloudMode || nightshiftMode || browserMode || computerMode || imageMode || autoVerify) && (
                         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
                           {cloudMode && (
                             <span className="composer-mode-chip cloud-chip" data-testid="cloud-mode-active-chip">
-                              <Cloud size={11} /> Cloud Run
+                              <Cloud size={11} /> {t('composer.cloud')}
                               <button type="button" className="attachment-remove-btn" aria-label="Exit Cloud Mode" onClick={() => setCloudMode(false)}>
-                                <X size={11} />
-                              </button>
-                            </span>
-                          )}
-                          {goalMode && (
-                            <span className="composer-mode-chip" data-testid="goal-mode-active-chip">
-                              Goal Mode Active
-                              <button type="button" className="attachment-remove-btn" aria-label="Exit Goal Mode" onClick={() => setGoalMode(false)}>
-                                <X size={11} />
-                              </button>
-                            </span>
-                          )}
-                          {boostMode && (
-                            <span className="composer-mode-chip" data-testid="boost-mode-active-chip">
-                              <Brain size={11} /> Boost Active
-                              <button type="button" className="attachment-remove-btn" aria-label="Exit Boost Mode" onClick={() => setBoostMode(false)}>
-                                <X size={11} />
-                              </button>
-                            </span>
-                          )}
-                          {teamworkMode && (
-                            <span className="composer-mode-chip" data-testid="teamwork-mode-active-chip">
-                              <Users size={11} /> Teamwork
-                              <button type="button" className="attachment-remove-btn" aria-label="Exit Teamwork" onClick={() => setTeamworkMode(false)}>
-                                <X size={11} />
-                              </button>
-                            </span>
-                          )}
-                          {swarmMode && (
-                            <span className="composer-mode-chip" data-testid="swarm-mode-active-chip">
-                              Swarm Parallel
-                              <button type="button" className="attachment-remove-btn" aria-label="Exit Swarm" onClick={() => setSwarmMode(false)}>
-                                <X size={11} />
-                              </button>
-                            </span>
-                          )}
-                          {councilMode && (
-                            <span className="composer-mode-chip" data-testid="council-mode-active-chip">
-                              <Scale size={11} /> Council Debate
-                              <button type="button" className="attachment-remove-btn" aria-label="Exit Council" onClick={() => setCouncilMode(false)}>
                                 <X size={11} />
                               </button>
                             </span>
                           )}
                           {nightshiftMode && (
                             <span className="composer-mode-chip" data-testid="nightshift-mode-active-chip">
-                              <Moon size={11} /> Nightshift Sweep
+                              <Moon size={11} /> {t('composer.nightshift')}
                               <button type="button" className="attachment-remove-btn" aria-label="Exit Nightshift" onClick={() => setNightshiftMode(false)}>
                                 <X size={11} />
                               </button>
@@ -7574,7 +7566,7 @@ export function App() {
                           )}
                           {browserMode && (
                             <span className="composer-mode-chip" data-testid="browser-mode-active-chip">
-                              Browser Mode
+                              {t('composer.browser')}
                               <button type="button" className="attachment-remove-btn" aria-label="Exit Browser" onClick={() => setBrowserMode(false)}>
                                 <X size={11} />
                               </button>
@@ -7582,7 +7574,7 @@ export function App() {
                           )}
                           {computerMode && (
                             <span className="composer-mode-chip" data-testid="computer-mode-active-chip">
-                              Computer Use (Blue)
+                              {t('composer.computer')}
                               <button type="button" className="attachment-remove-btn" aria-label="Exit Computer Use" onClick={() => setComputerMode(false)}>
                                 <X size={11} />
                               </button>
@@ -7590,7 +7582,7 @@ export function App() {
                           )}
                           {imageMode && (
                             <span className="composer-mode-chip" data-testid="image-mode-active-chip">
-                              <ImageIcon size={11} /> Image Mode
+                              <ImageIcon size={11} /> {t('composer.image')}
                               <button type="button" className="attachment-remove-btn" aria-label="Exit Image Mode" onClick={() => setImageMode(false)}>
                                 <X size={11} />
                               </button>
@@ -7598,7 +7590,7 @@ export function App() {
                           )}
                           {autoVerify && (
                             <span className="composer-mode-chip" data-testid="verify-mode-active-chip">
-                              Auto-Verify
+                              {t('composer.verify')}
                               <button type="button" className="attachment-remove-btn" aria-label="Exit Auto-Verify" onClick={() => setAutoVerify(false)}>
                                 <X size={11} />
                               </button>
@@ -7639,9 +7631,8 @@ export function App() {
                             window.setTimeout(() => composerInputRef.current?.focus(), 20);
                           }}
                         >
-                          <span className="mode-switch-dot" aria-hidden="true" />
                           <Target size={11} />
-                          <span>Goal</span>
+                          <span>{t('composer.goal')}</span>
                         </button>
                         <button
                           type="button"
@@ -7654,9 +7645,8 @@ export function App() {
                             window.setTimeout(() => composerInputRef.current?.focus(), 20);
                           }}
                         >
-                          <span className="mode-switch-dot" aria-hidden="true" />
                           <Zap size={11} />
-                          <span>Boost</span>
+                          <span>{t('composer.boost')}</span>
                         </button>
                         <button
                           type="button"
@@ -7669,9 +7659,8 @@ export function App() {
                             window.setTimeout(() => composerInputRef.current?.focus(), 20);
                           }}
                         >
-                          <span className="mode-switch-dot" aria-hidden="true" />
                           <Users size={11} />
-                          <span>Teamwork</span>
+                          <span>{t('composer.teamwork')}</span>
                         </button>
                         <button
                           type="button"
@@ -7684,9 +7673,8 @@ export function App() {
                             window.setTimeout(() => composerInputRef.current?.focus(), 20);
                           }}
                         >
-                          <span className="mode-switch-dot" aria-hidden="true" />
                           <Layers size={11} />
-                          <span>Swarm</span>
+                          <span>{t('composer.swarm')}</span>
                         </button>
                         <button
                           type="button"
@@ -7699,9 +7687,8 @@ export function App() {
                             window.setTimeout(() => composerInputRef.current?.focus(), 20);
                           }}
                         >
-                          <span className="mode-switch-dot" aria-hidden="true" />
                           <Scale size={11} />
-                          <span>Council</span>
+                          <span>{t('composer.council')}</span>
                         </button>
                       </div>
 
@@ -7983,10 +7970,20 @@ export function App() {
                               value: eff,
                               label:
                                 eff === 'off'
-                                  ? 'Off (Instant)'
+                                  ? t('effort.offInstant')
                                   : eff === 'low'
-                                    ? 'Low (Fast)'
-                                    : REASONING_EFFORT_LABELS[eff],
+                                    ? t('effort.lowFast')
+                                    : eff === 'medium'
+                                      ? t('effort.medium')
+                                      : eff === 'high'
+                                        ? t('effort.high')
+                                        : eff === 'xhigh'
+                                          ? t('effort.xhigh')
+                                          : eff === 'max'
+                                            ? t('effort.max')
+                                            : eff === 'adaptive'
+                                              ? t('effort.adaptive')
+                                              : REASONING_EFFORT_LABELS[eff],
                             }))}
                           />
                         </div>
@@ -8658,14 +8655,25 @@ export function App() {
       )}
 
       {showOnboarding && (
-        <div className="modal-backdrop" role="dialog" aria-label="Welcome">
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t('modal.onboardingTitle')}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              localStorage.setItem('gemini_bots_onboarding_dismissed', '1');
+              setShowOnboarding(false);
+            }
+          }}
+        >
           <div className="modal-dialog" style={{ maxWidth: 460 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 10 }}>
               <img src="/brand/gemini-bots-logo.png" alt="Gemini Bots" className="brand-logo" />
-              <h2 style={{ margin: 0 }}>Welcome to Gemini Bots</h2>
+              <h2 style={{ margin: 0 }}>{t('modal.onboardingTitle')}</h2>
             </div>
             <p style={{ color: 'var(--text-muted)' }}>
-              Sign in with Google to unlock Gemini 4 coding and vision models in your desktop workspace.
+              {t('modal.onboardingSubtitle')}
             </p>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, marginTop: 18, flexWrap: 'wrap' }}>
               <button
@@ -8677,7 +8685,7 @@ export function App() {
                   setShowGoogleAuthModal(true);
                 }}
               >
-                Sign in with Google
+                {t('auth.signInGoogle')}
               </button>
               <button
                 type="button"
@@ -8687,7 +8695,7 @@ export function App() {
                   setShowOnboarding(false);
                 }}
               >
-                Skip for offline view
+                {t('modal.skip')}
               </button>
             </div>
           </div>
@@ -8695,15 +8703,23 @@ export function App() {
       )}
 
       {confirmDeleteConv && (
-        <div className="modal-backdrop" role="dialog" aria-label="Delete Chat">
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t('modal.deleteTitle')}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setConfirmDeleteConv(null);
+          }}
+        >
           <div className="modal-dialog" style={{ maxWidth: 420 }}>
-            <h3 style={{ marginTop: 0 }}>Delete Chat</h3>
+            <h3 style={{ marginTop: 0 }}>{t('modal.deleteTitle')}</h3>
             <p style={{ fontSize: 13, color: 'var(--text-muted)' }}>
-              Permanently delete <strong>{confirmDeleteConv.title}</strong> and its message history? This cannot be undone.
+              {t('modal.deleteWarning')} (<strong>{confirmDeleteConv.title}</strong>)
             </p>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 16 }}>
               <button type="button" className="pill-btn" onClick={() => setConfirmDeleteConv(null)}>
-                Cancel
+                {t('common.cancel')}
               </button>
               <button
                 type="button"
@@ -8712,7 +8728,7 @@ export function App() {
                 data-testid="confirm-delete-conv-btn"
                 onClick={() => void handleConfirmDeleteConversation()}
               >
-                Delete Permanently
+                {t('modal.deleteConfirm')}
               </button>
             </div>
           </div>
@@ -8720,9 +8736,17 @@ export function App() {
       )}
 
       {showContextModal && contextBreakdown && (
-        <div className="modal-backdrop" role="dialog" aria-label="Context Window Breakdown">
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t('modal.contextTitle')}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowContextModal(false);
+          }}
+        >
           <div className="modal-dialog">
-            <h3 style={{ marginTop: 0 }}>Context Window Breakdown</h3>
+            <h3 style={{ marginTop: 0 }}>{t('modal.contextTitle')}</h3>
             <p style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>{contextBreakdown.note}</p>
             <div className="num-tabular" style={{ display: 'grid', gap: 6, fontSize: 13 }}>
               <div>System prompt: <strong>{contextBreakdown.system_prompt_tokens}</strong></div>
@@ -8775,7 +8799,7 @@ export function App() {
                 type="text"
                 className="command-palette-input"
                 data-testid="command-palette-input"
-                placeholder="Search modes (/council, /nightshift, /learn), bots, Gemini 4 models, Privacy, Live Preview..."
+                placeholder={t('palette.placeholder')}
                 value={commandPaletteQuery}
                 onChange={(e) => {
                   setCommandPaletteQuery(e.target.value);
@@ -8816,7 +8840,7 @@ export function App() {
             <div className="command-palette-list" data-testid="command-palette-list">
               {filteredCommandItems.length === 0 ? (
                 <div style={{ padding: 18, textAlign: 'center', fontSize: 13, color: 'var(--text-muted)' }}>
-                  No matching commands found.
+                  {t('palette.empty')}
                 </div>
               ) : (
                 filteredCommandItems.map((item, idx) => (

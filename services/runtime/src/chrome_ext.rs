@@ -109,7 +109,7 @@ impl ChromeExtensionBridge {
             let mut st = hb.1.clone();
             let alive = hb
                 .0
-                .map(|dt| (now - dt).num_seconds() <= 8)
+                .map(|dt| (now - dt).num_seconds() <= 70)
                 .unwrap_or(false);
             st.connected = alive;
             return st;

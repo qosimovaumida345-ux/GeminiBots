@@ -1,6 +1,7 @@
 import React, { useEffect } from 'react';
 import { ShieldAlert, Check, Globe, ShieldCheck, Ban, X, Image as ImageIcon } from 'lucide-react';
 import type { ApprovalDecisionScope, ApprovalRequestPayload } from '../lib/runtime';
+import { useI18n } from '../lib/i18n';
 
 interface Props {
   approval: ApprovalRequestPayload;
@@ -8,6 +9,7 @@ interface Props {
 }
 
 export const ApprovalCard: React.FC<Props> = ({ approval, onDecide }) => {
+  const { t } = useI18n();
   const isBrowserProfilePrompt =
     approval.approval_kind === 'browser_profile_access' || Boolean(approval.browser_profile);
   const isImageGenPrompt =
@@ -185,13 +187,13 @@ export const ApprovalCard: React.FC<Props> = ({ approval, onDecide }) => {
             disabled={approval.stale}
             onClick={() => onDecide(true, 'always_allow')}
           >
-            <ShieldCheck size={14} /> Always Allow
+            <ShieldCheck size={14} /> {t('approval.alwaysAllow')}
           </button>
         </div>
       ) : (
         <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
           <button type="button" className="pill-btn" data-testid="approval-reject-btn" onClick={() => onDecide(false)}>
-            <X size={14} /> Reject (Alt+R)
+            <X size={14} /> {t('approval.deny')} (Alt+R)
           </button>
           <button
             type="button"
@@ -200,7 +202,7 @@ export const ApprovalCard: React.FC<Props> = ({ approval, onDecide }) => {
             disabled={approval.stale}
             onClick={() => onDecide(true)}
           >
-            <Check size={14} /> Approve (Alt+A)
+            <Check size={14} /> {t('approval.approve')} (Alt+A)
           </button>
         </div>
       )}

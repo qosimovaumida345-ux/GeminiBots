@@ -24,6 +24,7 @@ import type { MissionControlSnapshot, RuntimeApiClient } from '../lib/runtime';
 import { ArtifactReviewPanel } from './ArtifactReviewPanel';
 import { renderSafeMarkdown } from '../lib/markdown';
 import { StudioSelect } from './StudioSelect';
+import { useI18n } from '../lib/i18n';
 
 type MissionTab = 'runs' | 'shells' | 'artifacts' | 'knowledge' | 'ci';
 
@@ -38,6 +39,7 @@ export const MissionControlView: React.FC<Props> = ({
   workspaceRoot,
   onJumpToConversation,
 }) => {
+  const { t } = useI18n();
   const [snap, setSnap] = useState<MissionControlSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -217,19 +219,19 @@ export const MissionControlView: React.FC<Props> = ({
   const counts = snap?.counts;
 
   return (
-    <div className="main-scroll" data-testid="mission-control-view">
-      <div className="content-wrap" style={{ display: 'grid', gap: 16 }}>
+    <div className="view-scroll" data-testid="mission-control-view">
+      <div className="view-container" style={{ display: 'grid', gap: 16 }}>
         <div className="mission-control-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <div className="mission-control-icon-box">
               <Radar size={18} color="var(--accent)" />
             </div>
             <div>
-              <h2 style={{ margin: 0, fontSize: 18 }}>Mission Control</h2>
+              <h2 style={{ margin: 0, fontSize: 18 }}>{t('mission.title')}</h2>
               <div style={{ fontSize: 12, color: 'var(--text-subtle)' }}>
                 {workspaceRoot
-                  ? `Unified control plane for ${workspaceRoot}`
-                  : 'Unified live runtime, Cloud Runs, shells, ports, artifacts & CI watch'}
+                  ? `${t('mission.subtitle')} (${workspaceRoot})`
+                  : t('mission.subtitle')}
               </div>
             </div>
           </div>
@@ -240,7 +242,7 @@ export const MissionControlView: React.FC<Props> = ({
               onClick={() => void refresh()}
               data-testid="mission-refresh-btn"
             >
-              <RefreshCw size={13} /> Refresh
+              <RefreshCw size={13} /> {t('mission.refresh')}
             </button>
           </div>
         </div>
@@ -267,42 +269,42 @@ export const MissionControlView: React.FC<Props> = ({
 
         <div className="mission-kpi-grid" data-testid="mission-kpi-grid">
           <div className="mission-kpi-card">
-            <div className="mission-kpi-label"><Activity size={13} /> Local Runs</div>
+            <div className="mission-kpi-label"><Activity size={13} /> {t('mission.localRuns')}</div>
             <div className="mission-kpi-val">
               {counts?.active_local_runs ?? 0}
               <span className="mission-kpi-sub"> / {counts?.local_runs ?? 0}</span>
             </div>
           </div>
           <div className="mission-kpi-card">
-            <div className="mission-kpi-label"><Cloud size={13} /> Cloud Runs</div>
+            <div className="mission-kpi-label"><Cloud size={13} /> {t('mission.cloudRuns')}</div>
             <div className="mission-kpi-val">
               {counts?.active_cloud_runs ?? 0}
               <span className="mission-kpi-sub"> / {counts?.cloud_runs ?? 0}</span>
             </div>
           </div>
           <div className="mission-kpi-card">
-            <div className="mission-kpi-label"><Terminal size={13} /> Shells & Ports</div>
+            <div className="mission-kpi-label"><Terminal size={13} /> {t('mission.shellsPorts')}</div>
             <div className="mission-kpi-val">
               {counts?.bg_shells ?? 0}
-              <span className="mission-kpi-sub"> shells · {counts?.ports ?? 0} ports</span>
+              <span className="mission-kpi-sub"> {t('mission.shellsCountSuffix')} · {counts?.ports ?? 0} {t('mission.portsCountSuffix')}</span>
             </div>
           </div>
           <div className="mission-kpi-card">
-            <div className="mission-kpi-label"><FileText size={13} /> Artifacts</div>
+            <div className="mission-kpi-label"><FileText size={13} /> {t('mission.artifacts')}</div>
             <div className="mission-kpi-val">
               {counts?.pending_artifacts ?? 0}
-              <span className="mission-kpi-sub"> pending / {counts?.artifacts ?? 0} total</span>
+              <span className="mission-kpi-sub"> {t('mission.pendingSuffix')} / {counts?.artifacts ?? 0} {t('mission.totalSuffix')}</span>
             </div>
           </div>
           <div className="mission-kpi-card">
-            <div className="mission-kpi-label"><Brain size={13} /> Knowledge</div>
+            <div className="mission-kpi-label"><Brain size={13} /> {t('mission.knowledge')}</div>
             <div className="mission-kpi-val">
               {counts?.knowledge ?? 0}
-              <span className="mission-kpi-sub"> · {counts?.workflows ?? 0} workflows</span>
+              <span className="mission-kpi-sub"> · {counts?.workflows ?? 0} {t('mission.workflowsSuffix')}</span>
             </div>
           </div>
           <div className="mission-kpi-card">
-            <div className="mission-kpi-label"><GitBranch size={13} /> CI Watch</div>
+            <div className="mission-kpi-label"><GitBranch size={13} /> {t('mission.ciWatch')}</div>
             <div className="mission-kpi-val">{counts?.ci_watches ?? 0}</div>
           </div>
         </div>
@@ -310,11 +312,11 @@ export const MissionControlView: React.FC<Props> = ({
         <div className="mission-tabs" role="tablist" aria-label="Mission Control sections">
           {(
             [
-              { id: 'runs', label: 'Runs & Swarm', Icon: Activity },
-              { id: 'shells', label: 'Shells & Ports', Icon: Terminal },
-              { id: 'artifacts', label: 'Artifacts & Plans', Icon: FileText },
-              { id: 'knowledge', label: 'Knowledge & Workflows', Icon: BookOpen },
-              { id: 'ci', label: 'CI Watch', Icon: GitBranch },
+              { id: 'runs', label: t('mission.tabRuns'), Icon: Activity },
+              { id: 'shells', label: t('mission.tabShells'), Icon: Terminal },
+              { id: 'artifacts', label: t('mission.tabArtifacts'), Icon: FileText },
+              { id: 'knowledge', label: t('mission.tabKnowledge'), Icon: BookOpen },
+              { id: 'ci', label: t('mission.tabCi'), Icon: GitBranch },
             ] as const
           ).map(({ id, label, Icon }) => (
             <button
@@ -332,15 +334,15 @@ export const MissionControlView: React.FC<Props> = ({
         </div>
 
         {loading && !snap ? (
-          <div className="panel-card">Loading Mission Control telemetry...</div>
+          <div className="panel-card">{t('mission.loadingTelemetry')}</div>
         ) : (
           <>
             {tab === 'runs' && snap && (
               <div style={{ display: 'grid', gap: 14 }}>
                 <div className="panel-card">
-                  <h3 className="mission-sec-title"><Activity size={15} /> Recent Local & Cloud Runs</h3>
+                  <h3 className="mission-sec-title"><Activity size={15} /> {t('mission.recentRunsTitle')}</h3>
                   {snap.local_runs.length === 0 && snap.cloud_runs.length === 0 ? (
-                    <div className="mission-empty">No runs recorded yet. Start a local or Cloud run in Chat.</div>
+                    <div className="mission-empty">{t('mission.emptyRuns')}</div>
                   ) : (
                     <div style={{ display: 'grid', gap: 8 }}>
                       {snap.cloud_runs.map((c) => (

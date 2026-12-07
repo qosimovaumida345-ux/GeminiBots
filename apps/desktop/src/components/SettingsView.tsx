@@ -4,6 +4,8 @@ import {
   Bot,
   Brain,
   Check,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Crown,
   Download,
@@ -20,6 +22,7 @@ import {
   Search,
   Server,
   ShieldCheck,
+  Terminal,
   Trash2,
   UserCheck,
   Users,
@@ -29,6 +32,7 @@ import {
   APP_VERSION,
   RuntimeApiClient,
   VoiceModelOption,
+  mergeBrowserProfilesById,
   restartDesktopApp,
   type BotBrowserPermissionRecord,
   type BotBrowserPermissionValue,
@@ -54,7 +58,7 @@ const FALLBACK_PLANS: CloudPlanTier[] = [
   {
     code: 'basic',
     name: 'Basic',
-    price_label: 'Tekin',
+    price_label: 'Free',
     price_uzs: 0,
     daily_token_limit: 5_000_000,
     daily_image_limit: 3,
@@ -160,7 +164,7 @@ export const SettingsView: React.FC<Props> = ({
   initialAdminTab,
   adminFocusNonce = 0,
   voiceModel = 'heygen/heygen-voice-1-turbo',
-  voiceName = 'nadine',
+  voiceName = 'noelle',
   petVisible = false,
   updateInfo = null,
   checkingUpdates = false,
@@ -237,6 +241,19 @@ export const SettingsView: React.FC<Props> = ({
   const [allPerms, setAllPerms] = useState<BotBrowserPermissionRecord[]>([]);
   const [chromePermBusy, setChromePermBusy] = useState(false);
   const [chromePermNotice, setChromePermNotice] = useState('');
+  const [browserSearchQuery, setBrowserSearchQuery] = useState('');
+  const [showDetectedProfiles, setShowDetectedProfiles] = useState(false);
+
+  useEffect(() => {
+    if (!restartPromptLocale) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !restartingApp) {
+        setRestartPromptLocale(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [restartPromptLocale, restartingApp]);
 
   // Chrome Inspector Extension + Remote Debugging state
   const [chromeExtStatus, setChromeExtStatus] = useState<{
@@ -615,14 +632,14 @@ export const SettingsView: React.FC<Props> = ({
   return (
     <div className="view-scroll">
       <div className="view-container">
-        <h2 style={{ margin: 0 }}>Settings &amp; Privacy</h2>
+        <h2 style={{ margin: 0 }}>{t('settings.pageHeading')}</h2>
 
         {/* Account & Quota Card */}
         <div className="panel-card" data-testid="settings-quota-card" style={{ display: 'grid', gap: 12 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <UserCheck size={16} color="var(--text-muted)" />
-              <strong>Account &amp; Daily Quota</strong>
+              <strong>{t('settings.accountQuotaTitle')}</strong>
               {isAccountSignedIn && (
                 <>
                   <span className="badge blue" data-testid="cloud-plan-badge">
@@ -644,7 +661,7 @@ export const SettingsView: React.FC<Props> = ({
                 disabled={refreshingAccount}
                 onClick={() => void handleRefreshQuota()}
               >
-                <RefreshCw size={13} className={refreshingAccount ? 'studio-spin' : ''} /> Refresh
+                <RefreshCw size={13} className={refreshingAccount ? 'studio-spin' : ''} /> {t('settings.refresh')}
               </button>
               <button
                 type="button"
@@ -652,7 +669,7 @@ export const SettingsView: React.FC<Props> = ({
                 data-testid="settings-google-auth-btn"
                 onClick={onOpenGoogleAuth}
               >
-                {isAccountSignedIn ? 'Manage Account' : 'Sign in with Google'}
+                {isAccountSignedIn ? t('settings.manageAccount') : t('auth.signInGoogle')}
               </button>
             </div>
           </div>
@@ -660,7 +677,7 @@ export const SettingsView: React.FC<Props> = ({
           {!isAccountSignedIn ? (
             <div className="quota-signed-out-box" data-testid="quota-signed-out-prompt">
               <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>
-                Sign in with Google to track your daily Gemini 4 token quota, redeem activation codes, and unlock higher UZS plans.
+                {t('settings.quotaSignInPrompt')}
               </div>
             </div>
           ) : (
@@ -796,10 +813,14 @@ export const SettingsView: React.FC<Props> = ({
           <div className="plans-grid">
             {plansList.map((tier) => {
               const isCurrent = isAccountSignedIn && cloudAccount?.plan_code === tier.code;
-              const limitLabel = `${formatTokensCompact(tier.daily_token_limit)} tokens/kun`;
+              const limitLabel = `${formatTokensCompact(tier.daily_token_limit)} ${t('settings.tokensPerDay')}`;
               const imageCap =
                 tier.daily_image_limit ?? tierFallbackImages[tier.code] ?? 3;
               const cleanMult = formatTierMultiplier(tier.multiplier_label);
+              const priceText =
+                tier.code === 'basic' && (!tier.price_label || /^(tekin|free)$/i.test(tier.price_label.trim()))
+                  ? t('settings.free')
+                  : tier.price_label;
               return (
                 <div
                   key={tier.code}
@@ -808,13 +829,13 @@ export const SettingsView: React.FC<Props> = ({
                 >
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
                     <strong style={{ fontSize: 14 }}>{tier.name}</strong>
-                    {isCurrent && <span className="badge ok">Active</span>}
+                    {isCurrent && <span className="badge ok">{t('common.active')}</span>}
                   </div>
                   <div className="privacy-sensitive" style={{ fontSize: 16, fontWeight: 600, color: 'var(--text)', marginTop: 2 }}>
-                    {tier.price_label}
+                    {priceText}
                   </div>
                   <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                    {limitLabel} &middot; {imageCap} images/kun
+                    {limitLabel} &middot; {imageCap} {t('settings.imagesPerDay')}
                     {cleanMult ? ` · ${cleanMult}` : ''}
                   </div>
                 </div>
@@ -944,7 +965,7 @@ export const SettingsView: React.FC<Props> = ({
                   value={grantPlan}
                   onChange={setGrantPlan}
                   options={[
-                    { value: 'basic', label: 'Basic (Tekin)' },
+                    { value: 'basic', label: t('settings.basicFree') },
                     { value: 'pro', label: 'Pro (20k UZS)' },
                     { value: 'max', label: 'Max (100k UZS)' },
                     { value: 'ultra', label: 'Ultra (200k UZS)' },
@@ -1443,7 +1464,7 @@ export const SettingsView: React.FC<Props> = ({
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <Brain size={16} color="var(--accent-blue)" />
-              <strong>Memory Brain (Global &amp; Workspace Rules)</strong>
+              <strong>{t('settings.memoryBrainTitle')}</strong>
             </div>
             <div className="tab-bar">
               {(['all', 'global', 'workspace'] as const).map((f) => (
@@ -1579,7 +1600,7 @@ export const SettingsView: React.FC<Props> = ({
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <Globe size={16} color="var(--accent-blue)" />
-              <strong>Chrome &amp; Browser Profile Permissions</strong>
+              <strong>{t('settings.browserPermTitle')}</strong>
             </div>
             <button
               type="button"
@@ -1591,8 +1612,12 @@ export const SettingsView: React.FC<Props> = ({
                 setChromePermNotice('');
                 try {
                   const res = await client.discoverBrowserProfiles();
-                  setBrowserProfiles(res.profiles || []);
-                  setChromePermNotice(`Detected ${res.profiles?.length ?? 0} browser profile(s).`);
+                  const detected = res.profiles || [];
+                  setBrowserProfiles((prev) => mergeBrowserProfilesById(prev, detected));
+                  if (detected.some((p) => p.is_detected)) {
+                    setShowDetectedProfiles(true);
+                  }
+                  setChromePermNotice(`Detected ${detected.length} browser profile(s).`);
                 } catch (err: any) {
                   setChromePermNotice(`Error: ${err?.message || 'Failed to detect browsers'}`);
                 } finally {
@@ -1600,19 +1625,41 @@ export const SettingsView: React.FC<Props> = ({
                 }
               }}
             >
-              <Search size={13} /> {chromePermBusy ? 'Scanning...' : 'Detect Local Chrome'}
+              <Search size={13} /> {chromePermBusy ? t('common.loading') : t('bots.detectProfiles')}
             </button>
           </div>
           <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
-            Manage which installed Chrome, Edge, or Brave profiles each bot may open automatically, ask before opening, or clone into a safe automation copy.
+            {t('settings.browserPermDesc')}
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <input
+              type="text"
+              className="studio-input compact"
+              style={{ flex: '1 1 220px' }}
+              data-testid="settings-browser-search-input"
+              aria-label={t('settings.browserSearchPlaceholder')}
+              placeholder={t('settings.browserSearchPlaceholder')}
+              value={browserSearchQuery}
+              onChange={(e) => setBrowserSearchQuery(e.target.value)}
+            />
           </div>
           {chromePermNotice && (
             <div style={{ fontSize: 12, color: chromePermNotice.startsWith('Error') ? 'var(--danger)' : 'var(--ok)' }}>
               {chromePermNotice}
             </div>
           )}
-          <div style={{ display: 'grid', gap: 8 }}>
-            {browserProfiles.map((prof) => (
+          {(() => {
+            const q = browserSearchQuery.trim().toLowerCase();
+            const filtered = browserProfiles.filter((prof) => {
+              if (!q) return true;
+              return `${prof.name} ${prof.account_email || ''} ${prof.browser_family || ''}`
+                .toLowerCase()
+                .includes(q);
+            });
+            const studioProfs = filtered.filter((p) => !p.is_detected);
+            const detectedProfs = filtered.filter((p) => Boolean(p.is_detected));
+
+            const renderProfileCard = (prof: BrowserProfileRecord) => (
               <div
                 key={prof.id}
                 data-testid={`settings-profile-row-${prof.id}`}
@@ -1641,6 +1688,7 @@ export const SettingsView: React.FC<Props> = ({
                       className="pill-btn"
                       style={{ minHeight: 24, fontSize: 11 }}
                       data-testid={`settings-clone-profile-${prof.id}`}
+                      disabled={chromePermBusy}
                       onClick={async () => {
                         setChromePermBusy(true);
                         try {
@@ -1654,7 +1702,7 @@ export const SettingsView: React.FC<Props> = ({
                         }
                       }}
                     >
-                      <Copy size={11} /> Clone Safe Copy
+                      <Copy size={11} /> {t('browser.cloneProfile')}
                     </button>
                   )}
                 </div>
@@ -1686,16 +1734,29 @@ export const SettingsView: React.FC<Props> = ({
                                 type="button"
                                 className={`tab-btn ${eff === pval ? 'active' : ''}`}
                                 data-testid={`settings-perm-${b.id}-${prof.id}-${pval}`}
+                                disabled={chromePermBusy}
                                 onClick={async () => {
-                                  await client.setBotBrowserPermission(b.id, {
-                                    profile_id: prof.id,
-                                    permission: pval,
-                                    granted_by: 'settings_matrix',
-                                  });
-                                  await loadChromePermissions();
+                                  setChromePermBusy(true);
+                                  setChromePermNotice('');
+                                  try {
+                                    await client.setBotBrowserPermission(b.id, {
+                                      profile_id: prof.id,
+                                      permission: pval,
+                                      granted_by: 'settings_matrix',
+                                    });
+                                    await loadChromePermissions();
+                                  } catch (err: any) {
+                                    setChromePermNotice(`Error: ${err?.message || 'Failed to update permission'}`);
+                                  } finally {
+                                    setChromePermBusy(false);
+                                  }
                                 }}
                               >
-                                {pval}
+                                {pval === 'allow'
+                                  ? t('settings.permAllow')
+                                  : pval === 'ask'
+                                    ? t('settings.permAsk')
+                                    : t('settings.permDeny')}
                               </button>
                             ))}
                           </div>
@@ -1705,8 +1766,34 @@ export const SettingsView: React.FC<Props> = ({
                   </div>
                 )}
               </div>
-            ))}
-          </div>
+            );
+
+            const showDetected = showDetectedProfiles || q.length > 0 || detectedProfs.length <= 4;
+
+            return (
+              <div style={{ display: 'grid', gap: 10 }}>
+                {studioProfs.map(renderProfileCard)}
+                {detectedProfs.length > 0 && (
+                  <div style={{ display: 'grid', gap: 8 }}>
+                    <button
+                      type="button"
+                      className="pill-btn"
+                      data-testid="settings-toggle-detected-profiles-btn"
+                      aria-expanded={showDetected}
+                      onClick={() => setShowDetectedProfiles((v) => !v)}
+                      style={{ justifySelf: 'start', minHeight: 28, fontSize: 12 }}
+                    >
+                      {showDetected ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                      <span>
+                        {t('settings.chromeDetectedGroup')} ({detectedProfs.length})
+                      </span>
+                    </button>
+                    {showDetected && detectedProfs.map(renderProfileCard)}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
         </div>
 
         <div className="panel-card" data-testid="settings-chrome-extension-card" style={{ display: 'grid', gap: 10 }}>
@@ -1839,7 +1926,7 @@ export const SettingsView: React.FC<Props> = ({
                 }
               }}
             >
-              <Globe size={13} /> Chrome Remote Debugging
+              <Terminal size={13} /> {t('settings.chromeDebugTitle')}
             </button>
             <button
               type="button"
@@ -1877,7 +1964,7 @@ export const SettingsView: React.FC<Props> = ({
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <Download size={16} color="var(--accent-blue)" />
-              <strong>App Updates &amp; Version</strong>
+              <strong>{t('settings.updatesTitle')}</strong>
               <span className="badge blue num-tabular" data-testid="settings-version-badge">
                 v{updateInfo?.current_version || APP_VERSION}
               </span>
@@ -1895,7 +1982,7 @@ export const SettingsView: React.FC<Props> = ({
                 }}
               >
                 <RefreshCw size={13} className={checkingUpdates ? 'studio-spin' : ''} />{' '}
-                {checkingUpdates ? 'Checking...' : 'Check for Updates'}
+                {checkingUpdates ? t('settings.checkingUpdates') : t('settings.checkUpdates')}
               </button>
               {updateInfo?.has_update && (
                 <button
@@ -1934,7 +2021,7 @@ export const SettingsView: React.FC<Props> = ({
 
         <div className="panel-card" style={{ display: 'grid', gap: 10 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-            <strong>Persistent System Prompt</strong>
+            <strong>{t('settings.systemPromptTitle')}</strong>
             <div style={{ display: 'flex', gap: 6 }}>
               <button
                 type="button"
@@ -2019,7 +2106,7 @@ export const SettingsView: React.FC<Props> = ({
         </div>
 
         <div className="panel-card" style={{ display: 'grid', gap: 10 }}>
-          <strong>Appearance &amp; Typography</strong>
+          <strong>{t('settings.appearanceTitle')}</strong>
           <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'center' }}>
             <span className="badge" data-testid="permanent-dark-badge">
               <Moon size={12} /> Obsidian Dark (Always On)
@@ -2070,7 +2157,7 @@ export const SettingsView: React.FC<Props> = ({
         <div className="panel-card" style={{ display: 'grid', gap: 8 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <ShieldCheck size={16} color="var(--text-muted)" />
-            <strong>Local Security &amp; Diagnostics Export</strong>
+            <strong>{t('settings.securityExportTitle')}</strong>
           </div>
           <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
             All credentials and OAuth tokens are encrypted via Windows DPAPI and automatically redacted from exported diagnostics.
@@ -2089,7 +2176,7 @@ export const SettingsView: React.FC<Props> = ({
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <Volume2 size={16} color="var(--text-muted)" />
-              <strong>Voice Mode (Speech &amp; STT)</strong>
+              <strong>{t('settings.voiceModeTitle')}</strong>
             </div>
             <span className="badge ok">Studio Voice</span>
           </div>
@@ -2147,11 +2234,11 @@ export const SettingsView: React.FC<Props> = ({
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <Bot size={16} color="var(--text-muted)" />
-              <strong>Desktop Pet Companion &amp; Studio Lifecycle</strong>
+              <strong>{t('settings.petCompanionTitle')}</strong>
             </div>
           </div>
           <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
-            Keep your selected bot docked outside the window as an interactive desktop companion, or restart Studio cleanly after installing MCP connectors and skills.
+            {t('settings.petCompanionDesc')}
           </div>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             {onTogglePet && (
@@ -2161,7 +2248,7 @@ export const SettingsView: React.FC<Props> = ({
                 data-testid="settings-toggle-pet-btn"
                 onClick={onTogglePet}
               >
-                <Bot size={14} /> {petVisible ? 'Hide Desktop Pet' : 'Show Desktop Pet'}
+                <Bot size={14} /> {petVisible ? t('settings.hidePet') : t('settings.showPet')}
               </button>
             )}
             <button
@@ -2170,7 +2257,7 @@ export const SettingsView: React.FC<Props> = ({
               data-testid="settings-restart-app-btn"
               onClick={() => void restartDesktopApp(client)}
             >
-              <RotateCw size={14} /> Restart App
+              <RotateCw size={14} /> {t('settings.restartApp')}
             </button>
           </div>
         </div>

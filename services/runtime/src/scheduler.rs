@@ -246,7 +246,7 @@ pub fn create_local_schedule(
         let dt = DateTime::parse_from_rfc3339(os)?.with_timezone(&Utc);
         vec![dt]
     } else {
-        return Err(anyhow!("cron_expr yoki one_shot_at ko'rsatilishi shart"));
+        return Err(anyhow!("Either cron_expr or one_shot_at must be specified"));
     };
 
     let id = format!("sch_{}", uuid::Uuid::new_v4().simple());

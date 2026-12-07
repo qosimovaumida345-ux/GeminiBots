@@ -17,6 +17,7 @@ import {
   type UpstreamProviderId,
 } from '../lib/runtime';
 import { StudioSelect } from './StudioSelect';
+import { useI18n } from '../lib/i18n';
 
 const ALL_PROVIDERS: UpstreamProviderId[] = ['nvidia_nim', 'opencode'];
 
@@ -146,6 +147,7 @@ export const AdminLiveRoutingPanel: React.FC<AdminLiveRoutingPanelProps> = ({
   client,
   compact = false,
 }) => {
+  const { t } = useI18n();
   const [health, setHealth] = useState<CloudAdminProviderHealthResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -374,7 +376,7 @@ export const AdminLiveRoutingPanel: React.FC<AdminLiveRoutingPanelProps> = ({
           <Crown size={14} color="var(--warn)" />
           <SlidersHorizontal size={14} color="var(--accent-blue)" />
           <strong style={{ fontSize: 13 }}>
-            Admin Live Provider &amp; Live Model Control
+            {t('admin.title')}
           </strong>
           <span className={`badge ${routingMode === 'pinned' ? 'ok' : ''}`}>
             {routingMode === 'pinned' ? `Live Pin: ${pinnedProvider}` : 'Auto Failover'}
@@ -397,7 +399,7 @@ export const AdminLiveRoutingPanel: React.FC<AdminLiveRoutingPanelProps> = ({
           onClick={() => void loadHealth()}
         >
           <RefreshCw size={12} className={loading ? 'studio-spin' : ''} />
-          <span>Refresh Live Status</span>
+          <span>{t('admin.refresh')}</span>
         </button>
       </div>
 

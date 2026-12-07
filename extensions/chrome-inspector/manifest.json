@@ -4,7 +4,7 @@
   "version": "1.0.5",
   "description": "Lets Gemini Bots inspect live page HTML, DOM structure, and computed CSS styles directly without Vision overhead.",
   "permissions": ["activeTab", "scripting", "tabs", "alarms"],
-  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
+  "host_permissions": ["http://*/*", "https://*/*"],
   "background": {
     "service_worker": "background.js"
   },

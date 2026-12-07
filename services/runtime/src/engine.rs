@@ -1996,7 +1996,7 @@ impl RunManager {
             },
             ToolDefinition {
                 name: "browser_run".into(),
-                description: "Run a visible persistent Playwright browser session (Work/Personal profile) to search the web, open pages, read DOM/accessibility trees, click, type, and take screenshots".into(),
+                description: "Run an autonomous persistent CDP browser session (Work/Personal/cloned/attached Chrome profile) to navigate, search, snapshot @e refs, click_ref, type_ref, select_ref, hover_ref, press_key, scroll, wait_for, read markdown, manage tabs, and verify pages".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -2010,12 +2010,31 @@ impl RunManager {
                             "items": {
                                 "type": "object",
                                 "properties": {
-                                    "action": { "type": "string" },
+                                    "action": {
+                                        "type": "string",
+                                        "enum": [
+                                            "navigate", "open", "search", "snapshot_refs",
+                                            "click_ref", "type_ref", "select_ref", "hover_ref",
+                                            "click", "tap", "type", "select", "press_key",
+                                            "scroll", "wait_for", "screenshot", "extract",
+                                            "extract_text", "read_markdown", "extract_links",
+                                            "accessibility_tree", "eval_js", "list_tabs",
+                                            "new_tab", "switch_tab", "close_tab",
+                                            "go_back", "go_forward", "reload_and_verify",
+                                            "assert_text", "assert_url"
+                                        ]
+                                    },
                                     "url": { "type": "string" },
+                                    "ref_id": { "type": "string", "description": "Short interactive element ref like @e1" },
                                     "value": { "type": "string" },
                                     "selector": { "type": "string" },
                                     "role": { "type": "string" },
-                                    "label": { "type": "string" }
+                                    "label": { "type": "string" },
+                                    "target_id": { "type": "string" },
+                                    "settle_ms": { "type": "integer" },
+                                    "timeout_ms": { "type": "integer" },
+                                    "full_page": { "type": "boolean" },
+                                    "delta_y": { "type": "number" }
                                 },
                                 "required": ["action"]
                             }
@@ -2025,13 +2044,49 @@ impl RunManager {
                 }),
             },
             ToolDefinition {
+                name: "browser_step".into(),
+                description: "Execute a single autonomous browser step on the active persistent CDP session (navigate, snapshot_refs, click_ref, type_ref, select_ref, press_key, scroll, wait_for, screenshot, extract_text, list_tabs, new_tab, switch_tab, close_tab, go_back, reload_and_verify)".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": [
+                                "navigate", "open", "search", "snapshot_refs",
+                                "click_ref", "type_ref", "select_ref", "hover_ref",
+                                "click", "type", "select", "press_key",
+                                "scroll", "wait_for", "screenshot", "extract",
+                                "extract_text", "read_markdown", "extract_links",
+                                "list_tabs", "new_tab", "switch_tab", "close_tab",
+                                "go_back", "go_forward", "reload_and_verify"
+                            ]
+                        },
+                        "url": { "type": "string" },
+                        "ref_id": { "type": "string" },
+                        "value": { "type": "string" },
+                        "selector": { "type": "string" },
+                        "role": { "type": "string" },
+                        "label": { "type": "string" },
+                        "target_id": { "type": "string" },
+                        "settle_ms": { "type": "integer" },
+                        "timeout_ms": { "type": "integer" },
+                        "full_page": { "type": "boolean" },
+                        "delta_y": { "type": "number" },
+                        "profile_id": { "type": "string" },
+                        "confirmed": { "type": "boolean" }
+                    },
+                    "required": ["action"]
+                }),
+            },
+            ToolDefinition {
                 name: "verify_ui".into(),
-                description: "Verify the rendered web UI across Desktop (1280x800) and Mobile (390x844) viewports, asserting zero console/network errors and zero horizontal overflow".into(),
+                description: "Verify the rendered web UI across viewports (default Desktop 1280x800 and Mobile 390x844) on the persistent CDP session, asserting zero console/network errors and zero horizontal overflow".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
                         "url": { "type": "string" },
                         "profile_id": { "type": "string" },
+                        "viewports": { "type": "array", "items": { "type": "object" } },
                         "confirmed": { "type": "boolean" }
                     }
                 }),
@@ -2898,14 +2953,14 @@ impl RunManager {
             },
             ToolDefinition {
                 name: "browser_snapshot_refs".into(),
-                description: "AI-first Playwright QA loop: snapshot interactive DOM elements into short @e1/@e2 refs, click/type by @ref, or reload_and_verify asserting zero console/page/network errors.".into(),
+                description: "AI-first persistent CDP QA loop: snapshot interactive DOM/shadow/iframe elements into short @e1/@e2 refs, click/type/hover/select by @ref, or reload_and_verify asserting zero console/page/network errors.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
                         "mode": { "type": "string", "enum": ["snapshot", "act_ref", "reload_verify"], "default": "snapshot" },
                         "url": { "type": "string" },
                         "ref_id": { "type": "string", "description": "Short element ref such as @e1 from a prior snapshot" },
-                        "action": { "type": "string", "enum": ["click_ref", "type_ref"], "description": "When mode=act_ref" },
+                        "action": { "type": "string", "enum": ["click_ref", "type_ref", "hover_ref", "select_ref"], "description": "When mode=act_ref" },
                         "value": { "type": "string" },
                         "expect_text": { "type": "string" },
                         "take_screenshot": { "type": "boolean", "default": false },
@@ -3490,7 +3545,7 @@ impl RunManager {
             bool,
         ) = {
             let uses_browser_profile = !args.get("isolated").and_then(|v| v.as_bool()).unwrap_or(false)
-                && (matches!(tool_name, "browser_run" | "browser_step" | "verify_ui")
+                && (matches!(tool_name, "browser_run" | "browser_step" | "browser_snapshot_refs" | "verify_ui")
                     || (tool_name == "computer_use"
                         && (args.get("mode").and_then(|v| v.as_str()) == Some("browser")
                             || args
@@ -6149,10 +6204,46 @@ impl RunManager {
                         (serde_json::to_string_pretty(&concise)?, frame_artifact_id, None)
                     }
                 }
-                "browser_run" => {
-                    let steps: Vec<BrowserStepAction> = serde_json::from_value(
-                        args.get("steps").cloned().unwrap_or(json!([])),
-                    )?;
+                "browser_run" | "browser_step" => {
+                    let steps: Vec<BrowserStepAction> = if tool_name == "browser_step" {
+                        let raw_act = args
+                            .get("action")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("snapshot_refs")
+                            .trim()
+                            .to_string();
+                        let mapped_act = if raw_act == "extract" {
+                            "read_markdown".to_string()
+                        } else {
+                            raw_act
+                        };
+                        vec![BrowserStepAction {
+                            action: mapped_act,
+                            role: args.get("role").and_then(|v| v.as_str()).map(String::from),
+                            label: args.get("label").and_then(|v| v.as_str()).map(String::from),
+                            selector: args.get("selector").and_then(|v| v.as_str()).map(String::from),
+                            value: args.get("value").and_then(|v| v.as_str()).map(String::from),
+                            url: args.get("url").and_then(|v| v.as_str()).map(String::from),
+                            screenshot_version: args.get("screenshot_version").and_then(|v| v.as_str()).map(String::from),
+                            coords: serde_json::from_value(args.get("coords").cloned().unwrap_or(Value::Null)).ok(),
+                            ref_id: args.get("ref_id").and_then(|v| v.as_str()).map(String::from),
+                            settle_ms: args.get("settle_ms").and_then(|v| v.as_u64()),
+                            timeout_ms: args.get("timeout_ms").and_then(|v| v.as_u64()),
+                            full_page: args.get("full_page").and_then(|v| v.as_bool()),
+                            target_id: args.get("target_id").and_then(|v| v.as_str()).map(String::from),
+                            delta_y: args.get("delta_y").and_then(|v| v.as_f64()),
+                        }]
+                    } else {
+                        let mut parsed: Vec<BrowserStepAction> = serde_json::from_value(
+                            args.get("steps").cloned().unwrap_or(json!([])),
+                        )?;
+                        for st in &mut parsed {
+                            if st.action == "extract" {
+                                st.action = "read_markdown".to_string();
+                            }
+                        }
+                        parsed
+                    };
                     let origins: Vec<String> = serde_json::from_value(
                         args.get("allowed_origins").cloned().unwrap_or(json!([])),
                     )?;
@@ -6189,32 +6280,36 @@ impl RunManager {
                         .filter(|s| !s.is_empty())
                         .map(String::from)
                         .or(resolved_profile.cdp_url);
-                    let worker_path = crate::browser::default_worker_script(&self.runtime_dir);
                     let art_dir = std::env::temp_dir()
                         .join("geminibots-browser")
                         .join(run_id)
                         .to_string_lossy()
                         .to_string();
-                    let report = run_isolated_browser_session(
-                        &worker_path,
-                        BrowserRunRequest {
-                            context_id: format!("ctx_{tc_id}"),
-                            allowed_origins: origins,
-                            steps,
-                            artifact_dir: art_dir,
-                            headless: explicit_headless,
-                            profile_dir: if explicit_cdp_url.is_some() {
-                                None
-                            } else {
-                                resolved_profile.profile_dir
-                            },
-                            profile_id: resolved_profile.profile_id,
-                            cdp_url: explicit_cdp_url,
-                            viewport: args.get("viewport").cloned(),
-                            confirmed,
+                    let req = BrowserRunRequest {
+                        context_id: format!("ctx_{tc_id}"),
+                        allowed_origins: origins,
+                        steps,
+                        artifact_dir: art_dir,
+                        headless: explicit_headless,
+                        profile_dir: if explicit_cdp_url.is_some() {
+                            None
+                        } else {
+                            resolved_profile.profile_dir
                         },
-                    )
-                    .await?;
+                        profile_id: resolved_profile.profile_id,
+                        profile_directory: resolved_profile.profile_directory,
+                        executable_path: resolved_profile.executable_path,
+                        cdp_url: explicit_cdp_url,
+                        viewport: args.get("viewport").cloned(),
+                        confirmed,
+                    };
+                    let report = if let Some(custom_worker) =
+                        crate::browser::custom_worker_override(&self.runtime_dir)
+                    {
+                        run_isolated_browser_session(&custom_worker, req).await?
+                    } else {
+                        browser_cdp::cdp_execute_batch(&self.db, &self.browser_cdp, req).await?
+                    };
                     let ws_str = workspace_root.to_string_lossy().to_string();
                     for err_line in report.console_errors.iter().chain(report.network_failures.iter()) {
                         self.record_workspace_error(
@@ -6242,7 +6337,7 @@ impl RunManager {
                                 run_id,
                                 bot_name,
                                 Some(&report.final_url),
-                                "browser_run:screenshot",
+                                &format!("{tool_name}:screenshot"),
                                 None,
                                 None,
                                 &bytes,
@@ -6268,11 +6363,17 @@ impl RunManager {
                         .map(String::from)
                         .or(run_default_pid);
                     let confirmed = args.get("confirmed").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let mut verify = browser_cdp::run_verify_ui(
+                    let viewports_opt: Option<Vec<browser_cdp::ViewportSpec>> = args
+                        .get("viewports")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| browser_cdp::parse_viewport_specs(arr))
+                        .filter(|v| !v.is_empty());
+                    let mut verify = browser_cdp::run_verify_ui_with_options(
                         &self.db,
                         &self.browser_cdp,
                         url_opt,
                         profile_opt.as_deref(),
+                        viewports_opt,
                         confirmed,
                     )
                     .await?;
@@ -8070,126 +8171,141 @@ impl RunManager {
                 }
                 "browser_snapshot_refs" => {
                     let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("snapshot");
-                    let url_opt = args.get("url").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
-                    let take_shot = args.get("take_screenshot").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let mut steps: Vec<BrowserStepAction> = Vec::new();
-                    if let Some(u) = url_opt {
-                        steps.push(BrowserStepAction {
-                            action: "open".into(),
-                            role: None,
-                            label: None,
-                            selector: None,
-                            value: None,
-                            url: Some(u.to_string()),
-                            screenshot_version: None,
-                            coords: None,
-                            ref_id: None,
-                            settle_ms: None,
-                        });
-                    }
-                    match mode {
-                        "act_ref" => {
-                            let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("click_ref");
-                            steps.push(BrowserStepAction {
-                                action: if act == "type_ref" { "type_ref".into() } else { "click_ref".into() },
-                                role: None,
-                                label: None,
-                                selector: None,
-                                value: args.get("value").and_then(|v| v.as_str()).map(String::from),
-                                url: None,
-                                screenshot_version: None,
-                                coords: None,
-                                ref_id: args.get("ref_id").and_then(|v| v.as_str()).map(String::from),
-                                settle_ms: Some(250),
-                            });
-                        }
-                        "reload_verify" => {
-                            steps.push(BrowserStepAction {
-                                action: "reload_and_verify".into(),
-                                role: if take_shot { Some("screenshot".into()) } else { None },
-                                label: None,
-                                selector: None,
-                                value: args.get("expect_text").and_then(|v| v.as_str()).map(String::from),
-                                url: None,
-                                screenshot_version: None,
-                                coords: None,
-                                ref_id: None,
-                                settle_ms: Some(450),
-                            });
-                        }
-                        _ => {
-                            steps.push(BrowserStepAction {
-                                action: "snapshot_refs".into(),
-                                role: None,
-                                label: None,
-                                selector: None,
-                                value: None,
-                                url: None,
-                                screenshot_version: None,
-                                coords: None,
-                                ref_id: None,
-                                settle_ms: None,
-                            });
-                        }
-                    }
-                    if take_shot && mode != "reload_verify" {
-                        steps.push(BrowserStepAction {
-                            action: "screenshot".into(),
-                            role: None,
-                            label: None,
-                            selector: None,
-                            value: None,
-                            url: None,
-                            screenshot_version: None,
-                            coords: None,
-                            ref_id: None,
-                            settle_ms: None,
-                        });
-                    }
+                    let url_opt = args
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let take_shot = args
+                        .get("take_screenshot")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     let confirmed = args.get("confirmed").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let explicit_headless = args.get("headless").and_then(|v| v.as_bool()).or(Some(true));
+                    let run_default_pid = self
+                        .run_telemetry
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(run_id).and_then(|t| t.browser_profile_id.clone()));
                     let requested_pid = args
                         .get("profile_id")
                         .and_then(|v| v.as_str())
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(String::from);
-                    let resolved_profile = browser_cdp::resolve_browser_run_profile_target(
-                        &self.db,
-                        &self.browser_cdp,
-                        requested_pid.as_deref(),
-                        None,
-                    )
-                    .await;
-                    let worker_path = crate::browser::default_worker_script(&self.runtime_dir);
-                    let art_dir = std::env::temp_dir()
-                        .join("geminibots-browser")
-                        .join(run_id)
-                        .to_string_lossy()
-                        .to_string();
-                    let report = run_isolated_browser_session(
-                        &worker_path,
-                        BrowserRunRequest {
-                            context_id: format!("refs_{tc_id}"),
-                            allowed_origins: Vec::new(),
-                            steps,
-                            artifact_dir: art_dir,
-                            headless: explicit_headless,
-                            profile_dir: if resolved_profile.cdp_url.is_some() { None } else { resolved_profile.profile_dir },
-                            profile_id: resolved_profile.profile_id,
-                            cdp_url: resolved_profile.cdp_url,
-                            viewport: None,
+                        .map(String::from)
+                        .or(run_default_pid);
+
+                    if let Some(u) = url_opt {
+                        browser_cdp::validate_browser_url(u, confirmed)?;
+                    }
+
+                    // Reuse already-open persistent session unless no session exists or a different profile was explicitly requested
+                    let active_matches = {
+                        let guard = self.browser_cdp.session.lock().await;
+                        match (&*guard, &requested_pid) {
+                            (Some(s), Some(pid)) => s.profile_id == *pid,
+                            (Some(_), None) => true,
+                            (None, _) => false,
+                        }
+                    };
+                    if !active_matches {
+                        browser_cdp::open_browser_session(
+                            &self.db,
+                            &self.browser_cdp,
+                            requested_pid.as_deref(),
+                            url_opt,
+                            false,
                             confirmed,
-                        },
-                    )
-                    .await?;
-                    if report.ok {
+                        )
+                        .await?;
+                    } else if let Some(u) = url_opt {
+                        browser_cdp::cdp_navigate(&self.browser_cdp, u, confirmed).await?;
+                    }
+
+                    let mut out_val = match mode {
+                        "act_ref" => {
+                            let rid = args
+                                .get("ref_id")
+                                .and_then(|v| v.as_str())
+                                .ok_or_else(|| anyhow!("browser_snapshot_refs(mode='act_ref') requires ref_id"))?;
+                            let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("click_ref");
+                            let action_res = match act {
+                                "type_ref" => {
+                                    let val = args.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                                    browser_cdp::cdp_type_ref(&self.browser_cdp, rid, val, true).await?
+                                }
+                                "hover_ref" => {
+                                    browser_cdp::cdp_hover_ref(&self.browser_cdp, rid).await?
+                                }
+                                "select_ref" => {
+                                    let val = args.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                                    browser_cdp::cdp_select_ref(&self.browser_cdp, rid, val).await?
+                                }
+                                _ => browser_cdp::cdp_click_ref(&self.browser_cdp, rid).await?,
+                            };
+                            let mut snap = browser_cdp::cdp_snapshot_refs(&self.browser_cdp, take_shot).await?;
+                            if let Some(obj) = snap.as_object_mut() {
+                                obj.insert("action_result".into(), action_res);
+                            }
+                            snap
+                        }
+                        "reload_verify" => {
+                            browser_cdp::cdp_reload(&self.browser_cdp).await?;
+                            if let Some(exp) = args
+                                .get("expect_text")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                browser_cdp::cdp_wait_for(&self.browser_cdp, None, Some(exp), 3500).await?;
+                            }
+                            let mut snap = browser_cdp::cdp_snapshot_refs(&self.browser_cdp, take_shot).await?;
+                            let inspect = self.browser_cdp.inspect_snapshot().await;
+                            let ce = inspect.get("console_errors").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+                            let nf = inspect.get("network_failures").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+                            if let Some(obj) = snap.as_object_mut() {
+                                obj.insert("ok".into(), json!(ce == 0 && nf == 0));
+                                obj.insert("console_errors".into(), inspect.get("console_errors").cloned().unwrap_or(json!([])));
+                                obj.insert("network_failures".into(), inspect.get("network_failures").cloned().unwrap_or(json!([])));
+                            }
+                            snap
+                        }
+                        _ => browser_cdp::cdp_snapshot_refs(&self.browser_cdp, take_shot).await?,
+                    };
+
+                    if let Some(ms) = args.get("settle_ms").and_then(|v| v.as_u64()).filter(|&m| m > 0) {
+                        tokio::time::sleep(std::time::Duration::from_millis(ms.min(5000))).await;
+                    }
+
+                    let mut frame_id: Option<String> = None;
+                    if take_shot {
+                        if let Some(b64) = out_val.get("screenshot_base64").and_then(|v| v.as_str()) {
+                            use base64::Engine;
+                            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                                let page_u = out_val.get("url").and_then(|v| v.as_str());
+                                frame_id = self.record_action_frame(
+                                    run_id,
+                                    bot_name,
+                                    page_u,
+                                    &format!("browser_snapshot_refs:{mode}"),
+                                    None,
+                                    None,
+                                    &bytes,
+                                );
+                            }
+                        }
+                    }
+
+                    let ok = out_val.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
+                    if ok {
                         if let Ok(mut tm) = self.run_telemetry.lock() {
                             let t = tm.entry(run_id.to_string()).or_default();
                             t.saw_post_edit_verify = true;
                         }
                     }
-                    (serde_json::to_string_pretty(&report)?, None, None)
+                    if let Some(obj) = out_val.as_object_mut() {
+                        obj.entry("mode").or_insert_with(|| json!(mode));
+                    }
+                    (serde_json::to_string_pretty(&out_val)?, frame_id, None)
                 }
                 "run_workflow" => {
                     let wf_name = args.get("name").and_then(|v| v.as_str()).unwrap_or("Workflow Run");
@@ -14586,6 +14702,78 @@ process.stdout.write(JSON.stringify({{
         assert_eq!(waves[1], (false, vec![3]));
         assert_eq!(waves[2], (true, vec![4, 5]));
         assert_eq!(waves[3], (false, vec![6]));
+    }
+
+    #[tokio::test]
+    async fn browser_snapshot_refs_enforces_bot_browser_profile_permissions() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let db = Arc::new(Database::open_with_migrations(&dir.path().join("studio.db")).unwrap());
+        let rm = RunManager::with_dirs(db.clone(), dir.path().join("rt"), dir.path().join("skills"));
+
+        let det_dir = dir.path().join("ChromeDefault");
+        std::fs::create_dir_all(det_dir.join("Default")).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            let now = Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO conversations(id, title, workspace_root, created_at, updated_at)
+                 VALUES ('conv_snap_perm', 'Snap Perm Test', ?1, ?2, ?2)",
+                params![ws.to_string_lossy().to_string(), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO runs(id, conversation_id, workspace_root, bot_id, bot_version, execution_mode, permission_profile, provider_id, model_id, goal, success_criteria, max_steps, status, started_at)
+                 VALUES ('run_snap_perm', 'conv_snap_perm', ?1, 'bot_koordinator', 1, 'execute', 'auto_approve', 'gemini', 'gemini-3.8-flash', 'Inspect live tab refs', 'ok', 8, 'running', ?2)",
+                params![ws.to_string_lossy().to_string(), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO browser_profiles(id, name, kind, user_data_dir, browser_family, profile_directory, is_detected, created_at, updated_at)
+                 VALUES ('det_perm_1', 'Personal Chrome', 'detected', ?1, 'chrome', 'Default', 1, ?2, ?2)",
+                params![det_dir.to_string_lossy().to_string(), now],
+            )
+            .unwrap();
+        }
+
+        let (_tx, rx_c) = tokio::sync::watch::channel(false);
+        // Default detected Chrome profile permission = 'ask' -> MUST trigger browser_profile_access approval even under AutoApprove
+        let (_out, appr_opt) = rm
+            .execute_tool_call_gated(
+                "run_snap_perm",
+                "Gemini",
+                "Inspect live tab refs",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::AutoApprove,
+                "nonce-snap",
+                "browser_snapshot_refs",
+                &json!({ "profile_id": "det_perm_1", "mode": "snapshot" }),
+                rx_c.clone(),
+            )
+            .await
+            .unwrap();
+        let appr = appr_opt.expect("detected profile must force approval on browser_snapshot_refs");
+        assert_eq!(appr.approval_kind.as_deref(), Some("browser_profile_access"));
+
+        // Explicit 'deny' MUST block browser_snapshot_refs outright
+        browser_cdp::set_bot_browser_permission(&db, "bot_koordinator", "det_perm_1", "deny", "user").unwrap();
+        let deny_res = rm
+            .execute_tool_call_gated(
+                "run_snap_perm",
+                "Gemini",
+                "Inspect live tab refs",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::AutoApprove,
+                "nonce-snap",
+                "browser_snapshot_refs",
+                &json!({ "profile_id": "det_perm_1", "mode": "snapshot" }),
+                rx_c,
+            )
+            .await;
+        assert!(deny_res.is_err(), "denied profile must block browser_snapshot_refs");
     }
 }
 

@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import type { WorkspaceArtifactRecord } from '../lib/runtime';
 import { renderSafeMarkdown } from '../lib/markdown';
+import { useI18n } from '../lib/i18n';
 
 interface Props {
   artifact: WorkspaceArtifactRecord;
@@ -24,6 +25,7 @@ export const ArtifactReviewPanel: React.FC<Props> = ({
   defaultExpanded,
   onReview,
 }) => {
+  const { t } = useI18n();
   const isPending = artifact.status === 'pending_review' || artifact.request_feedback;
   const [expanded, setExpanded] = useState<boolean>(
     defaultExpanded !== undefined ? defaultExpanded : isPending,
@@ -53,7 +55,7 @@ export const ArtifactReviewPanel: React.FC<Props> = ({
       className="artifact-review-card"
       data-testid={`artifact-review-card-${artifact.id}`}
       role="region"
-      aria-label={`Artifact: ${artifact.title}`}
+      aria-label={`${t('artifact.title')}: ${artifact.title}`}
     >
       <div className="artifact-review-header">
         <button
