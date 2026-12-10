@@ -66,6 +66,13 @@ describe('v1.0.7 Durable Cloud Runs & Offline Reconnect Auto-Sync', () => {
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
       }
+      if (url.endsWith('/api/cloud-runs/handoff')) {
+        expect(init?.keepalive).toBe(true);
+        return new Response(JSON.stringify({ ok: true, handed_off: 1 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
       return new Response(JSON.stringify({ ok: true, cloud_runs: [] }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
@@ -82,6 +89,8 @@ describe('v1.0.7 Durable Cloud Runs & Offline Reconnect Auto-Sync', () => {
       expect(synced.report.synced_events).toBe(4);
       const applied = await client.applyCloudPatches('crun_1', { patchIds: ['p_1'] });
       expect(applied.applied_paths).toEqual(['src/a.ts']);
+      const handoff = await client.handoffActiveRunsToCloud(true);
+      expect(handoff.handed_off).toBe(1);
     } finally {
       globalThis.fetch = origFetch;
     }

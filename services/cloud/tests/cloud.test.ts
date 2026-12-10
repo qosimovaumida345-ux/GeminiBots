@@ -511,7 +511,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       expect(streamResp.body).toContain('Salom ');
       expect(streamResp.body).toContain('dunyo!');
       expect(upstreamCalls[1].body.model).toBe('minimaxai/minimax-m3.1-flash');
-      expect(upstreamCalls[1].body.chat_template_kwargs).toEqual({ enable_thinking: false });
+      expect(upstreamCalls[1].body.chat_template_kwargs).toEqual({ enable_thinking: true });
       expect(upstreamCalls[1].body.stream_options).toEqual({ include_usage: true });
 
       const quotaAfterStream = await app.inject({
@@ -538,8 +538,8 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       expect(upstreamCalls[2].body.model).toBe('z-ai/glm-5.3-flash');
       expect(upstreamCalls[2].body.reasoning_effort).toBe('low');
       expect(upstreamCalls[2].body.chat_template_kwargs).toEqual({
-        enable_thinking: false,
-        clear_thinking: true,
+        enable_thinking: true,
+        clear_thinking: false,
       });
 
       const hydroHighPayload = {
@@ -556,7 +556,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       });
       expect(hydroHighResp.statusCode).toBe(200);
       expect(upstreamCalls[3].body.reasoning_effort).toBe('high');
-      expect(upstreamCalls[3].body.max_tokens).toBe(32_768);
+      expect(upstreamCalls[3].body.max_tokens).toBe(16_384);
       expect(upstreamCalls[3].body.chat_template_kwargs).toEqual({
         enable_thinking: true,
         clear_thinking: false,
@@ -593,7 +593,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       });
       expect(claudeOffResp.statusCode).toBe(200);
       expect(upstreamCalls[5].body.model).toBe('nvidia/nemotron-3.5-super-vl-120b-a12b');
-      expect(upstreamCalls[5].body.reasoning_effort).toBe('low');
+      expect(upstreamCalls[5].body.reasoning_effort).toBeUndefined();
       expect(upstreamCalls[5].body.max_tokens).toBe(32_768);
       expect(upstreamCalls[5].body.chat_template_kwargs).toEqual({
         enable_thinking: false,
@@ -2006,6 +2006,34 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       expect(replaySse.body).not.toContain('"seq":1,"kind":"run_started"');
       expect(replaySse.body).toContain('"kind":"run_completed"');
 
+      // Nullish optional fields + compressed workspace images + handoff from local work without 400 validation errors
+      const nullishHandoffPayload = {
+        idempotency_key: 'idem_durable_nullish_img_1',
+        conversation_id: null,
+        title: null,
+        bot_id: null,
+        permission_profile: null,
+        reasoning_effort: 'high',
+        temperature: 0.92,
+        user_prompt: 'Create src/hello.ts from the UI screenshot',
+        handoff_from_local: true,
+        partial_assistant_text: 'Started reading component...',
+        workspace_context: {
+          workspace_name: 'demo-repo',
+          tree_lines: ['package.json', 'assets/mock.jpg'],
+          files: [{ path: 'package.json', content: '{"name":"demo"}' }],
+          images: [{ path: 'assets/mock.jpg', data_url: 'data:image/jpeg;base64,/9j/4AAQ', mime_type: 'image/jpeg' }],
+        },
+      };
+      const nullishStartRes = await app.inject({
+        method: 'POST',
+        url: '/v1/ai/runs',
+        headers: proofHeaders(sessionA, 'POST', '/v1/ai/runs', nullishHandoffPayload),
+        payload: nullishHandoffPayload,
+      });
+      expect(nullishStartRes.statusCode).toBe(201);
+      expect(nullishStartRes.json().run.id).toMatch(/^crun_/);
+
       // Voice STT prefers Cloudflare Whisper Large v3 Turbo cleanly when configured
       const sttPayload = {
         audio_base64: Buffer.from('RIFF....WAVEfmt ').toString('base64'),
@@ -2144,13 +2172,13 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       expect(models.some((m) => m.toLowerCase().includes('gpt-oss'))).toBe(false);
     }
 
-    // Verify null sampling params are stripped and bounded safely
+    // Verify null sampling params are stripped and bounded safely at the creative 0.92 sweet spot
     const safeFromNull = buildNimUpstreamPayload(
       { model: 'gemini-4-kripton', messages: [], temperature: null, top_p: null },
       'stepfun-ai/step-5-preview',
       'high',
     );
-    expect(safeFromNull.temperature).toBe(0.6);
+    expect(safeFromNull.temperature).toBe(0.92);
     expect(safeFromNull.top_p).toBe(0.95);
 
     const clampedHigh = buildNimUpstreamPayload(
@@ -2158,7 +2186,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       'stepfun-ai/step-5-preview',
       'medium',
     );
-    expect(clampedHigh.temperature).toBe(0.85);
+    expect(clampedHigh.temperature).toBe(1.0);
     expect(clampedHigh.top_p).toBe(0.95);
 
     const mockFetch: typeof fetch = async (input, init) => {
@@ -2170,7 +2198,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       if (url.startsWith('https://integrate.api.nvidia.com/v1')) {
         expect(typeof body.temperature).toBe('number');
         expect(body.temperature).toBeGreaterThanOrEqual(0.05);
-        expect(body.temperature).toBeLessThanOrEqual(0.85);
+        expect(body.temperature).toBeLessThanOrEqual(1.0);
         return new Response(JSON.stringify({ error: { message: 'NVIDIA NIM busy rate limit' } }), {
           status: 429,
           headers: { 'Content-Type': 'application/json' },

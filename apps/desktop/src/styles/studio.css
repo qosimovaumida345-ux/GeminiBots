@@ -6560,3 +6560,178 @@ html[data-reduced-motion='true'] .thinking-drawer-content {
   border-top: 1px solid var(--border);
   background: rgba(15, 23, 42, 0.45);
 }
+
+/* ============================================================================
+ * Sorted Sidebar Nav Grid, Collapsible Bot Roster, Direct AI & Chrome CDP UI
+ * ============================================================================ */
+
+.sidebar-nav-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.sidebar-nav-grid .nav-btn {
+  padding: 5px 6px;
+  min-height: 31px;
+  font-size: 11px;
+  gap: 5px;
+  border-radius: 9px;
+}
+
+.sidebar-nav-grid .nav-btn span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-nav-collapsed {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.bot-roster-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  width: 100%;
+  min-height: 26px;
+  padding: 2px 8px;
+  margin-top: 2px;
+  border-radius: 8px;
+  border: 1px dashed rgba(148, 163, 184, 0.28);
+  background: rgba(255, 255, 255, 0.025);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease;
+}
+
+.bot-roster-toggle:hover {
+  background: rgba(186, 230, 253, 0.09);
+  border-color: rgba(186, 230, 253, 0.42);
+  color: var(--text);
+}
+
+.direct-ai-pill {
+  border: 1px solid rgba(56, 189, 248, 0.22);
+  background: linear-gradient(135deg, rgba(56, 189, 248, 0.09), rgba(139, 92, 246, 0.08));
+}
+
+.direct-ai-pill.active {
+  border-color: rgba(125, 211, 252, 0.56);
+  background: linear-gradient(135deg, rgba(56, 189, 248, 0.18), rgba(139, 92, 246, 0.15));
+}
+
+.browser-account-picker {
+  display: grid;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.65);
+  border: 1px solid rgba(125, 211, 252, 0.34);
+  backdrop-filter: blur(12px);
+}
+
+.browser-console-errors-panel {
+  backdrop-filter: blur(12px);
+}
+
+/* ============================================================================
+ * New Year Frosted Glassmorphism & Smooth GPU-Composited Animations
+ * ============================================================================ */
+
+@keyframes winter-frost-breathe {
+  0%,
+  100% {
+    opacity: 0.72;
+    transform: translateZ(0) scale(1);
+  }
+  50% {
+    opacity: 0.96;
+    transform: translateZ(0) scale(1.006);
+  }
+}
+
+@keyframes winter-panel-glide {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes bot-stage-float {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    transform: translate3d(0, -4px, 0);
+  }
+}
+
+[data-winter-theme='true'] .winter-frost-vignette {
+  animation: winter-frost-breathe 9s ease-in-out infinite;
+  will-change: opacity, transform;
+}
+
+[data-winter-theme='true'] .hero-bot-backdrop {
+  animation: bot-stage-float 5.2s ease-in-out infinite;
+  will-change: transform;
+  filter: drop-shadow(0 12px 24px rgba(56, 189, 248, 0.2));
+}
+
+[data-winter-theme='true'] .panel-card,
+[data-winter-theme='true'] .modal-card,
+[data-winter-theme='true'] .thinking-drawer {
+  background: linear-gradient(180deg, rgba(22, 34, 52, 0.78) 0%, rgba(15, 23, 38, 0.86) 100%);
+  border: 1px solid rgba(186, 230, 253, 0.24);
+  backdrop-filter: blur(14px);
+  box-shadow:
+    inset 0 1px 0 rgba(248, 252, 255, 0.26),
+    inset 0 0 22px rgba(186, 230, 253, 0.06),
+    0 10px 28px rgba(2, 6, 23, 0.34);
+}
+
+[data-winter-theme='true'] .panel-card,
+[data-winter-theme='true'] .modal-card {
+  animation: winter-panel-glide 220ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+[data-winter-theme='true'] .bot-roster-item,
+[data-winter-theme='true'] .sidebar-nav-grid .nav-btn,
+[data-winter-theme='true'] .pill-btn {
+  backdrop-filter: blur(8px);
+}
+
+[data-winter-theme='true'] .bot-roster-item.active,
+[data-winter-theme='true'] .sidebar-nav-grid .nav-btn.active {
+  border-color: rgba(186, 230, 253, 0.48);
+  box-shadow:
+    inset 0 1px 0 rgba(248, 252, 255, 0.32),
+    0 4px 14px rgba(56, 189, 248, 0.14);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-winter-theme='true'] .winter-frost-vignette,
+  [data-winter-theme='true'] .hero-bot-backdrop,
+  [data-winter-theme='true'] .panel-card,
+  [data-winter-theme='true'] .modal-card {
+    animation: none !important;
+  }
+}
+
+html[data-reduced-motion='true'] [data-winter-theme='true'] .winter-frost-vignette,
+html[data-reduced-motion='true'] [data-winter-theme='true'] .hero-bot-backdrop,
+html[data-reduced-motion='true'] [data-winter-theme='true'] .panel-card,
+html[data-reduced-motion='true'] [data-winter-theme='true'] .modal-card {
+  animation: none !important;
+}

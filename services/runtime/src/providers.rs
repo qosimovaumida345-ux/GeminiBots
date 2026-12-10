@@ -7,7 +7,18 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
+
+static SHARED_LLM_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .pool_max_idle_per_host(12)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+});
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCallSpec {
@@ -205,9 +216,93 @@ pub struct StudioModelRoute {
     pub tier_order: usize,
 }
 
-const EFFORTS_FULL: &[&str] = &["off", "low", "medium", "high", "xhigh", "max"];
-const EFFORTS_EXTENDED: &[&str] = &["off", "low", "medium", "high", "xhigh"];
+const EFFORTS_KRIPTON: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+const EFFORTS_CARBON: &[&str] = &["off", "low", "medium", "high", "max"];
 const EFFORTS_STANDARD: &[&str] = &["off", "low", "medium", "high"];
+const EFFORTS_NO_OFF: &[&str] = &["low", "medium", "high"];
+const EFFORTS_OPUS: &[&str] = &["off", "low", "medium", "high", "xhigh", "max"];
+const EFFORTS_FABLE: &[&str] = &["off", "medium", "high", "xhigh"];
+
+pub fn infer_model_reasoning_capabilities(
+    provider_kind: &str,
+    model_id: &str,
+) -> (bool, Vec<String>, Option<String>) {
+    let lower = model_id.trim().to_ascii_lowercase();
+    let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+    match provider_kind {
+        "anthropic" => {
+            if lower.contains("claude-3-haiku")
+                || lower.contains("claude-3-sonnet")
+                || lower.contains("claude-3-opus")
+                || lower.contains("claude-3-5")
+            {
+                return (false, Vec::new(), None);
+            }
+            if lower.contains("opus-4") || lower.contains("opus-5") || lower.contains("sonnet-4") || lower.contains("sonnet-5") {
+                return (true, to_vec(&["off", "low", "medium", "high", "xhigh", "max"]), Some("medium".into()));
+            }
+            (true, to_vec(&["off", "low", "medium", "high"]), Some("medium".into()))
+        }
+        "gemini_native" => {
+            if lower.contains("1.5") || lower.contains("1.0") || (lower.contains("2.0-flash") && !lower.contains("thinking")) {
+                return (false, Vec::new(), None);
+            }
+            if lower.contains("pro") {
+                return (true, to_vec(&["low", "medium", "high", "xhigh"]), Some("medium".into()));
+            }
+            if lower.contains("2.5") || lower.contains("3.") || lower.contains("4.") || lower.contains("thinking") {
+                return (true, to_vec(&["off", "low", "medium", "high"]), Some("medium".into()));
+            }
+            (false, Vec::new(), None)
+        }
+        _ => {
+            let short = lower.rsplit('/').next().unwrap_or(&lower);
+            if short.starts_with("o1") || short.starts_with("o3") || short.starts_with("o4") {
+                if short.contains("pro") {
+                    return (true, to_vec(&["low", "medium", "high", "xhigh"]), Some("medium".into()));
+                }
+                return (true, to_vec(&["low", "medium", "high"]), Some("medium".into()));
+            }
+            if short.contains("gpt-5") {
+                return (true, to_vec(&["off", "low", "medium", "high", "xhigh"]), Some("medium".into()));
+            }
+            if short.contains("deepseek-r1")
+                || short.contains("deepseek-reasoner")
+                || short.contains("qwq")
+                || short.contains("step-5")
+                || short.contains("nemotron-3-ultra")
+            {
+                return (true, to_vec(&["low", "medium", "high"]), Some("medium".into()));
+            }
+            if short.contains("deepseek-v3")
+                || short.contains("deepseek-chat")
+                || short.contains("qwen3")
+                || short.contains("qwen-3")
+                || short.contains("glm-4.5")
+                || short.contains("glm-4.6")
+                || short.contains("glm-5")
+                || short.contains("kimi-k2.5")
+                || short.contains("kimi-k3")
+                || short.contains("minimax-m2")
+                || short.contains("minimax-m3")
+                || short.contains("grok-4")
+                || short.contains("grok-3-mini")
+            {
+                return (true, to_vec(&["off", "low", "medium", "high"]), Some("medium".into()));
+            }
+            if short.contains("claude-sonnet-4")
+                || short.contains("claude-opus-4")
+                || short.contains("claude-3-7")
+                || short.contains("claude-3.7")
+                || short.contains("gemini-2.5")
+                || short.contains("gemini-3")
+            {
+                return (true, to_vec(&["off", "low", "medium", "high", "max"]), Some("medium".into()));
+            }
+            (false, Vec::new(), None)
+        }
+    }
+}
 
 pub const DEFAULT_CLOUD_URL: &str = "https://gemini-bots-api.onrender.com";
 
@@ -237,7 +332,7 @@ pub const GEMINI_4_ROUTES: &[StudioModelRoute] = &[
         max_output_tokens: 65_536,
         supports_vision: false,
         supports_reasoning: true,
-        supported_reasoning_efforts: EFFORTS_FULL,
+        supported_reasoning_efforts: EFFORTS_KRIPTON,
         default_reasoning_effort: "high",
         nim_upstream_model: "stepfun-ai/step-5-preview",
         openrouter_upstream_model: "stepfun-ai/step-5-preview",
@@ -252,7 +347,7 @@ pub const GEMINI_4_ROUTES: &[StudioModelRoute] = &[
         max_output_tokens: 65_536,
         supports_vision: false,
         supports_reasoning: true,
-        supported_reasoning_efforts: EFFORTS_FULL,
+        supported_reasoning_efforts: EFFORTS_CARBON,
         default_reasoning_effort: "high",
         nim_upstream_model: "nvidia/nemotron-3-ultra-550b-a55b",
         openrouter_upstream_model: "nvidia/nemotron-3-ultra-550b-a55b",
@@ -264,7 +359,7 @@ pub const GEMINI_4_ROUTES: &[StudioModelRoute] = &[
         brand: "gemini",
         legacy_alias: None,
         context_length: 1_048_576,
-        max_output_tokens: 65_536,
+        max_output_tokens: 32_768,
         supports_vision: false,
         supports_reasoning: true,
         supported_reasoning_efforts: EFFORTS_STANDARD,
@@ -282,7 +377,7 @@ pub const GEMINI_4_ROUTES: &[StudioModelRoute] = &[
         max_output_tokens: 32_768,
         supports_vision: false,
         supports_reasoning: true,
-        supported_reasoning_efforts: EFFORTS_STANDARD,
+        supported_reasoning_efforts: EFFORTS_NO_OFF,
         default_reasoning_effort: "medium",
         nim_upstream_model: "poolside/laguna-xs-2.1",
         openrouter_upstream_model: "poolside/laguna-xs-2.1",
@@ -294,7 +389,7 @@ pub const GEMINI_4_ROUTES: &[StudioModelRoute] = &[
         brand: "gemini",
         legacy_alias: None,
         context_length: 1_048_576,
-        max_output_tokens: 32_768,
+        max_output_tokens: 16_384,
         supports_vision: true,
         supports_reasoning: true,
         supported_reasoning_efforts: EFFORTS_STANDARD,
@@ -312,7 +407,7 @@ pub const GEMINI_4_ROUTES: &[StudioModelRoute] = &[
         max_output_tokens: 65_536,
         supports_vision: true,
         supports_reasoning: true,
-        supported_reasoning_efforts: EFFORTS_FULL,
+        supported_reasoning_efforts: EFFORTS_OPUS,
         default_reasoning_effort: "high",
         nim_upstream_model: "moonshotai/kimi-k3.1-pro",
         openrouter_upstream_model: "moonshotai/kimi-k3.1-pro",
@@ -327,7 +422,7 @@ pub const GEMINI_4_ROUTES: &[StudioModelRoute] = &[
         max_output_tokens: 32_768,
         supports_vision: true,
         supports_reasoning: true,
-        supported_reasoning_efforts: EFFORTS_EXTENDED,
+        supported_reasoning_efforts: EFFORTS_FABLE,
         default_reasoning_effort: "medium",
         nim_upstream_model: "nvidia/nemotron-3.5-super-vl-120b-a12b",
         openrouter_upstream_model: "nvidia/nemotron-3.5-super-vl-120b-a12b",
@@ -673,10 +768,7 @@ pub async fn refresh_provider_models(db: &Database, provider_id: &str) -> Result
         return Err(anyhow!("API key is not configured for {}", provider.name));
     }
 
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(20))
-        .timeout(Duration::from_secs(95))
-        .build()?;
+    let client = SHARED_LLM_CLIENT.clone();
     let now = Utc::now().to_rfc3339();
     let mut fetched: Vec<ModelMetadata> = Vec::new();
 
@@ -760,6 +852,7 @@ pub async fn refresh_provider_models(db: &Database, provider_id: &str) -> Result
                         .unwrap_or(&id)
                         .to_string();
                     let coding = is_coding_model(&id, &["text".to_string()]);
+                    let (sup_r, eff_r, def_r) = infer_model_reasoning_capabilities("anthropic", &id);
                     fetched.push(ModelMetadata {
                         id,
                         provider_id: provider_id.to_string(),
@@ -768,18 +861,11 @@ pub async fn refresh_provider_models(db: &Database, provider_id: &str) -> Result
                         input_modalities: vec!["text".into(), "image".into()],
                         output_modalities: vec!["text".into()],
                         context_length: Some(200_000),
-                        max_output_tokens: Some(8_192),
+                        max_output_tokens: Some(16_384),
                         supports_vision: Some(true),
-                        supports_reasoning: Some(true),
-                        supported_reasoning_efforts: vec![
-                            "off".into(),
-                            "low".into(),
-                            "medium".into(),
-                            "high".into(),
-                            "xhigh".into(),
-                            "max".into(),
-                        ],
-                        default_reasoning_effort: Some("medium".into()),
+                        supports_reasoning: Some(sup_r),
+                        supported_reasoning_efforts: eff_r,
+                        default_reasoning_effort: def_r,
                         supports_tools: Some(true),
                         supports_streaming: Some(true),
                         supports_structured_output: Some(true),
@@ -825,6 +911,7 @@ pub async fn refresh_provider_models(db: &Database, provider_id: &str) -> Result
                         .unwrap_or_default();
                     let can_chat = methods.is_empty() || methods.iter().any(|m| m == "generateContent");
                     let coding = can_chat && is_coding_model(&id, &["text".to_string()]);
+                    let (sup_r, eff_r, def_r) = infer_model_reasoning_capabilities("gemini_native", &id);
                     fetched.push(ModelMetadata {
                         id,
                         provider_id: provider_id.to_string(),
@@ -835,14 +922,9 @@ pub async fn refresh_provider_models(db: &Database, provider_id: &str) -> Result
                         context_length: ctx,
                         max_output_tokens: out_lim,
                         supports_vision: None,
-                        supports_reasoning: Some(true),
-                        supported_reasoning_efforts: vec![
-                            "off".into(),
-                            "low".into(),
-                            "medium".into(),
-                            "high".into(),
-                        ],
-                        default_reasoning_effort: Some("medium".into()),
+                        supports_reasoning: Some(sup_r),
+                        supported_reasoning_efforts: eff_r,
+                        default_reasoning_effort: def_r,
                         supports_tools: Some(can_chat),
                         supports_streaming: Some(can_chat),
                         supports_structured_output: Some(can_chat),
@@ -859,6 +941,7 @@ pub async fn refresh_provider_models(db: &Database, provider_id: &str) -> Result
         }
         "azure_openai" => {
             if let Some(dep) = &provider.azure_deployment {
+                let (sup_r, eff_r, def_r) = infer_model_reasoning_capabilities("azure_openai", dep);
                 fetched.push(ModelMetadata {
                     id: dep.clone(),
                     provider_id: provider_id.to_string(),
@@ -869,9 +952,9 @@ pub async fn refresh_provider_models(db: &Database, provider_id: &str) -> Result
                     context_length: None,
                     max_output_tokens: None,
                     supports_vision: None,
-                    supports_reasoning: None,
-                    supported_reasoning_efforts: vec![],
-                    default_reasoning_effort: None,
+                    supports_reasoning: Some(sup_r),
+                    supported_reasoning_efforts: eff_r,
+                    default_reasoning_effort: def_r,
                     supports_tools: None,
                     supports_streaming: Some(true),
                     supports_structured_output: None,
@@ -939,6 +1022,7 @@ pub async fn refresh_provider_models(db: &Database, provider_id: &str) -> Result
 
                     let coding = is_coding_model(&id, &output_mod);
                     let has_vis = input_mod.iter().any(|m| m == "image");
+                    let (sup_r, eff_r, def_r) = infer_model_reasoning_capabilities(&provider.kind, &id);
                     fetched.push(ModelMetadata {
                         id,
                         provider_id: provider_id.to_string(),
@@ -949,9 +1033,9 @@ pub async fn refresh_provider_models(db: &Database, provider_id: &str) -> Result
                         context_length: ctx,
                         max_output_tokens: max_out,
                         supports_vision: Some(has_vis),
-                        supports_reasoning: None,
-                        supported_reasoning_efforts: vec![],
-                        default_reasoning_effort: None,
+                        supports_reasoning: Some(sup_r),
+                        supported_reasoning_efforts: eff_r,
+                        default_reasoning_effort: def_r,
                         supports_tools,
                         supports_streaming: Some(true),
                         supports_structured_output: None,
@@ -1683,7 +1767,9 @@ fn apply_studio_reasoning_params(
 
     if effective_kind == "gemini_cloud" {
         if effective_eff == "off" {
-            body["reasoning_effort"] = json!(if opts.disable_thinking { "low" } else { "off" });
+            if let Some(map) = body.as_object_mut() {
+                map.remove("reasoning_effort");
+            }
             body["chat_template_kwargs"] = json!({
                 "enable_thinking": false,
                 "clear_thinking": true
@@ -1692,50 +1778,108 @@ fn apply_studio_reasoning_params(
             body["reasoning_effort"] = json!(effective_eff);
         }
     } else if effective_kind == "nvidia_nim" {
-        let enable_thinking = !matches!(effective_eff.as_str(), "off" | "low");
+        let enable_thinking = effective_eff != "off";
         let nim_effort = match effective_eff.as_str() {
-            "off" | "low" => "low",
-            "medium" => "medium",
-            "high" | "xhigh" | "max" | "adaptive" => "high",
-            _ => "low",
+            "low" => Some("low"),
+            "medium" => Some("medium"),
+            "high" | "xhigh" | "max" | "adaptive" => Some("high"),
+            _ => None,
         };
         if effective_model_id == "minimaxai/minimax-m3.1-flash" {
             body["chat_template_kwargs"] = json!({ "enable_thinking": enable_thinking });
-            if enable_thinking {
-                body["reasoning_effort"] = json!(nim_effort);
+            if let Some(eff_str) = nim_effort {
+                body["reasoning_effort"] = json!(eff_str);
+            } else if let Some(map) = body.as_object_mut() {
+                map.remove("reasoning_effort");
             }
         } else if matches!(
             effective_model_id,
             "z-ai/glm-5.3-flash" | "nvidia/nemotron-3-ultra-550b-a55b" | "nvidia/nemotron-3.5-super-vl-120b-a12b"
         ) {
-            body["reasoning_effort"] = json!(nim_effort);
             body["chat_template_kwargs"] = json!({
                 "enable_thinking": enable_thinking,
                 "clear_thinking": !enable_thinking
             });
+            if let Some(eff_str) = nim_effort {
+                body["reasoning_effort"] = json!(eff_str);
+            } else if let Some(map) = body.as_object_mut() {
+                map.remove("reasoning_effort");
+            }
         } else if effective_eff == "off" {
-            body["reasoning_effort"] = json!("low");
+            if let Some(map) = body.as_object_mut() {
+                map.remove("reasoning_effort");
+            }
             body["chat_template_kwargs"] = json!({
                 "enable_thinking": false,
                 "clear_thinking": true
             });
         } else {
-            body["reasoning_effort"] = json!(nim_effort);
+            body["reasoning_effort"] = json!(nim_effort.unwrap_or("medium"));
+        }
+    } else if effective_kind == "openrouter" {
+        let requested = if opts.disable_thinking {
+            Some("off".to_string())
+        } else {
+            opts.reasoning_effort
+                .map(|r| r.trim().to_ascii_lowercase())
+                .filter(|r| matches!(r.as_str(), "off" | "low" | "medium" | "high" | "xhigh" | "max" | "adaptive"))
+        };
+        if let Some(explicit) = requested {
+            if explicit == "off" {
+                body["reasoning"] = json!({ "enabled": false, "exclude": true });
+            } else {
+                let mapped = match explicit.as_str() {
+                    "max" | "adaptive" => "high",
+                    other => other,
+                };
+                body["reasoning"] = json!({ "effort": mapped, "exclude": false });
+            }
         }
     } else if matches!(
         effective_kind,
-        "openrouter" | "openai" | "openai_compat" | "azure_openai" | "deepseek" | "xai"
+        "openai" | "openai_compat" | "azure_openai" | "deepseek" | "xai" | "ollama" | "lmstudio"
     ) {
-        if let Some(explicit) = opts
-            .reasoning_effort
-            .map(|r| r.trim().to_ascii_lowercase())
-            .filter(|r| matches!(r.as_str(), "off" | "low" | "medium" | "high" | "xhigh" | "max" | "adaptive"))
-        {
-            let upstream_eff = match explicit.as_str() {
-                "xhigh" | "max" => "high",
-                other => other,
-            };
-            body["reasoning_effort"] = json!(upstream_eff);
+        let requested = if opts.disable_thinking {
+            Some("off".to_string())
+        } else {
+            opts.reasoning_effort
+                .map(|r| r.trim().to_ascii_lowercase())
+                .filter(|r| matches!(r.as_str(), "off" | "low" | "medium" | "high" | "xhigh" | "max" | "adaptive"))
+        };
+        if let Some(explicit) = requested {
+            let lower_m = effective_model_id.to_ascii_lowercase();
+            let (supports_r, _, _) = infer_model_reasoning_capabilities(effective_kind, effective_model_id);
+            let is_known_non_reasoning = lower_m.contains("gpt-4o")
+                || lower_m.contains("gpt-4.1")
+                || lower_m.contains("gpt-4-")
+                || lower_m.contains("gpt-3.5")
+                || lower_m.contains("llama-3")
+                || lower_m.contains("llama3")
+                || lower_m.contains("gemma-2")
+                || lower_m.contains("gemma-3")
+                || lower_m.contains("qwen2")
+                || lower_m.contains("mistral")
+                || lower_m.contains("mixtral");
+            if explicit == "off" {
+                if effective_kind == "ollama" {
+                    body["think"] = json!(false);
+                    body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+                } else if lower_m.contains("qwen") || lower_m.contains("glm") || lower_m.contains("deepseek") || lower_m.contains("minimax") {
+                    body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+                } else if lower_m.contains("gpt-5") {
+                    body["reasoning_effort"] = json!("none");
+                }
+            } else if supports_r || (effective_kind == "openai_compat" && !is_known_non_reasoning) {
+                if effective_kind == "ollama" {
+                    body["think"] = json!(true);
+                } else {
+                    let upstream_eff = match explicit.as_str() {
+                        "max" | "adaptive" => "high",
+                        other => other,
+                    };
+                    body["reasoning_effort"] = json!(upstream_eff);
+                }
+            }
         }
     }
 }
@@ -1809,18 +1953,30 @@ pub fn detect_multilingual_gibberish(text: &str, allowed_scripts_mask: u32) -> b
     unexpected_mask.count_ones() >= 4 && unexpected_chars >= 6
 }
 
-fn apply_safe_studio_sampling(body: &mut Value, effective_kind: &str, temperature: Option<f64>) {
+fn apply_safe_studio_sampling(
+    body: &mut Value,
+    effective_kind: &str,
+    effective_model_id: &str,
+    temperature: Option<f64>,
+) {
     let is_studio_cloud = matches!(effective_kind, "gemini_cloud" | "nvidia_nim");
+    let lower_m = effective_model_id.to_ascii_lowercase();
+    let short_m = lower_m.rsplit('/').next().unwrap_or(&lower_m);
+    let fixed_temp_reasoning = matches!(effective_kind, "openai" | "azure_openai")
+        && (short_m.starts_with("o1") || short_m.starts_with("o3") || short_m.starts_with("o4"));
+    if fixed_temp_reasoning {
+        return;
+    }
     if let Some(temp) = temperature.filter(|t| t.is_finite()) {
         let clamped = if is_studio_cloud {
-            temp.clamp(0.05, 0.85)
+            temp.clamp(0.05, 1.0)
         } else {
             temp.clamp(0.0, 1.5)
         };
         let rounded = (clamped * 1000.0).round() / 1000.0;
         body["temperature"] = json!(rounded);
-    } else if is_studio_cloud {
-        body["temperature"] = json!(0.6);
+    } else {
+        body["temperature"] = json!(0.92);
     }
     if is_studio_cloud {
         let clamped_top_p = body
@@ -1923,13 +2079,11 @@ pub async fn explain_images_with_vision_model(
         return Err(anyhow!("Vision model returned an empty description"));
     };
 
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(30))
-        .timeout(Duration::from_secs(95))
-        .build()?;
+    let client = SHARED_LLM_CLIENT.clone();
     let oai_parts = vision_msgs[0].content_parts.clone().unwrap_or_default();
     let resp = client
         .post("https://integrate.api.nvidia.com/v1/chat/completions")
+        .timeout(Duration::from_secs(95))
         .bearer_auth(local_key)
         .json(&json!({
             "model": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
@@ -2084,10 +2238,8 @@ where
     };
 
     let start = Instant::now();
-    // Connection timeout only: no artificial total request timeout so deep-thinking NIM models never get aborted mid-generation
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(30))
-        .build()?;
+    // Connection-pooled HTTP client: avoids per-turn TLS + DNS + socket setup latency
+    let client = SHARED_LLM_CLIENT.clone();
 
     match effective_kind.as_str() {
         "anthropic" => {
@@ -2142,14 +2294,40 @@ where
                     })
                 })
                 .collect();
+            let thinking_budget: Option<u64> = if opts.disable_thinking {
+                None
+            } else {
+                match opts.reasoning_effort.map(|r| r.trim().to_ascii_lowercase()).as_deref() {
+                    Some("low") => Some(2_048),
+                    Some("medium") => Some(8_192),
+                    Some("high") => Some(16_384),
+                    Some("xhigh") | Some("max") | Some("adaptive") => Some(32_768),
+                    Some("off") | None => None,
+                    Some(_) => None,
+                }
+            };
+            let resolved_max_tokens = match thinking_budget {
+                Some(b) => max_tokens.max(b + 4_096),
+                None => max_tokens,
+            };
             let mut body = json!({
                 "model": model_id,
-                "max_tokens": max_tokens,
+                "max_tokens": resolved_max_tokens,
                 "messages": anth_msgs,
                 "stream": true,
             });
-            if let Some(temp) = temperature {
-                body["temperature"] = json!(temp);
+            if let Some(budget) = thinking_budget {
+                body["thinking"] = json!({
+                    "type": "enabled",
+                    "budget_tokens": budget
+                });
+                body["temperature"] = json!(1.0);
+            } else {
+                let resolved_temp = temperature
+                    .filter(|t| t.is_finite())
+                    .map(|t| (f64::from(t).clamp(0.0, 1.0) * 1000.0).round() / 1000.0)
+                    .unwrap_or(0.92);
+                body["temperature"] = json!(resolved_temp);
             }
             if !system_parts.is_empty() {
                 body["system"] = json!(system_parts.join("\n\n"));
@@ -2395,8 +2573,31 @@ where
                 }
             }
             let mut gen_cfg = json!({ "maxOutputTokens": max_tokens });
-            if let Some(temp) = temperature {
-                gen_cfg["temperature"] = json!(temp);
+            let resolved_gem_temp = temperature
+                .filter(|t| t.is_finite())
+                .map(|t| (f64::from(t).clamp(0.0, 2.0) * 1000.0).round() / 1000.0)
+                .unwrap_or(0.92);
+            gen_cfg["temperature"] = json!(resolved_gem_temp);
+            let (gem_supports_r, _, _) = infer_model_reasoning_capabilities("gemini_native", model_id);
+            if gem_supports_r {
+                let eff_opt = if opts.disable_thinking {
+                    Some("off".to_string())
+                } else {
+                    opts.reasoning_effort.map(|r| r.trim().to_ascii_lowercase())
+                };
+                if let Some(eff_str) = eff_opt {
+                    let budget_opt: Option<u64> = match eff_str.as_str() {
+                        "off" => Some(if model_id.to_ascii_lowercase().contains("2.5-pro") { 128 } else { 0 }),
+                        "low" => Some(1_024),
+                        "medium" => Some(8_192),
+                        "high" => Some(16_384),
+                        "xhigh" | "max" | "adaptive" => Some(24_576),
+                        _ => None,
+                    };
+                    if let Some(b) = budget_opt {
+                        gen_cfg["thinkingConfig"] = json!({ "thinkingBudget": b });
+                    }
+                }
             }
             let mut body = json!({
                 "contents": contents,
@@ -2592,7 +2793,7 @@ where
                 "stream": true,
             });
             apply_studio_reasoning_params(&mut body, &effective_kind, &effective_model_id, &opts);
-            apply_safe_studio_sampling(&mut body, &effective_kind, temperature.map(f64::from));
+            apply_safe_studio_sampling(&mut body, &effective_kind, &effective_model_id, temperature.map(f64::from));
             if !tools.is_empty() {
                 body["tools"] = json!(tools
                     .iter()
@@ -3152,7 +3353,17 @@ mod tests {
             &CompletionRequestOptions { reasoning_effort: Some("low"), disable_thinking: false },
         );
         assert_eq!(hydro_low["reasoning_effort"], "low");
-        assert_eq!(hydro_low["chat_template_kwargs"], json!({ "enable_thinking": false, "clear_thinking": true }));
+        assert_eq!(hydro_low["chat_template_kwargs"], json!({ "enable_thinking": true, "clear_thinking": false }));
+
+        let mut hydro_off = json!({});
+        apply_studio_reasoning_params(
+            &mut hydro_off,
+            "nvidia_nim",
+            "z-ai/glm-5.3-flash",
+            &CompletionRequestOptions { reasoning_effort: Some("off"), disable_thinking: false },
+        );
+        assert!(hydro_off.get("reasoning_effort").is_none());
+        assert_eq!(hydro_off["chat_template_kwargs"], json!({ "enable_thinking": false, "clear_thinking": true }));
 
         let mut vision_body = json!({});
         apply_studio_reasoning_params(
@@ -3161,7 +3372,7 @@ mod tests {
             "gemini-4-hydrogen",
             &CompletionRequestOptions { reasoning_effort: Some("high"), disable_thinking: true },
         );
-        assert_eq!(vision_body["reasoning_effort"], "low");
+        assert!(vision_body.get("reasoning_effort").is_none());
         assert_eq!(vision_body["chat_template_kwargs"], json!({ "enable_thinking": false, "clear_thinking": true }));
     }
 
@@ -3207,13 +3418,13 @@ mod tests {
     #[test]
     fn prevents_multilingual_token_collapse_and_clamps_sampling() {
         let mut cloud_body = json!({ "model": "gemini-4-kripton" });
-        apply_safe_studio_sampling(&mut cloud_body, "gemini_cloud", None);
-        assert_eq!(cloud_body["temperature"], json!(0.6));
+        apply_safe_studio_sampling(&mut cloud_body, "gemini_cloud", "gemini-4-kripton", None);
+        assert_eq!(cloud_body["temperature"], json!(0.92));
         assert_eq!(cloud_body["top_p"], json!(0.95));
 
         let mut high_body = json!({ "model": "gemini-4-kripton", "top_p": 1.0 });
-        apply_safe_studio_sampling(&mut high_body, "nvidia_nim", Some(1.4));
-        assert_eq!(high_body["temperature"], json!(0.85));
+        apply_safe_studio_sampling(&mut high_body, "nvidia_nim", "stepfun-ai/step-5-preview", Some(1.4));
+        assert_eq!(high_body["temperature"], json!(1.0));
         assert_eq!(high_body["top_p"], json!(0.95));
 
         let normal_uzbek = "Salom Kai! Bu loyiha TypeScript, Rust va React asosida ishlaydi. ".repeat(10);

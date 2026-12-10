@@ -486,7 +486,7 @@ export const SnowfallOverlay: React.FC<SnowfallOverlayProps> = ({
     let lastRectQueryMs = 0;
 
     const refreshComposerRect = (nowMs: number) => {
-      if (nowMs - lastRectQueryMs < 240) {
+      if (lastRectQueryMs > 0 && nowMs - lastRectQueryMs < 30) {
         return cachedComposerRect;
       }
       lastRectQueryMs = nowMs;
@@ -499,6 +499,12 @@ export const SnowfallOverlay: React.FC<SnowfallOverlayProps> = ({
           r.width > 80 && r.bottom > 0 && r.top < height ? r : null;
       }
       return cachedComposerRect;
+    };
+
+    const handleResize = () => {
+      resize();
+      cachedComposerRect = null;
+      lastRectQueryMs = 0;
     };
 
     const drawParticle = (
@@ -547,7 +553,11 @@ export const SnowfallOverlay: React.FC<SnowfallOverlayProps> = ({
         rafId = 0;
         return;
       }
-      const dt = Math.min(0.05, Math.max(0.004, (nowMs - prevMs) / 1000));
+      if (nowMs - prevMs < 32) {
+        rafId = window.requestAnimationFrame(tick);
+        return;
+      }
+      const dt = Math.min(0.05, Math.max(0.016, (nowMs - prevMs) / 1000));
       prevMs = nowMs;
       const tSec = nowMs / 1000;
       const compRect = !subtle ? refreshComposerRect(nowMs) : null;
@@ -653,13 +663,13 @@ export const SnowfallOverlay: React.FC<SnowfallOverlayProps> = ({
       }
     };
 
-    window.addEventListener('resize', resize);
+    window.addEventListener('resize', handleResize);
     document.addEventListener('visibilitychange', onVisibility);
     startIfVisible();
 
     return () => {
       if (rafId) window.cancelAnimationFrame(rafId);
-      window.removeEventListener('resize', resize);
+      window.removeEventListener('resize', handleResize);
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [enabled, subtle]);

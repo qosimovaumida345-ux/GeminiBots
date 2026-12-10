@@ -655,7 +655,7 @@ impl Database {
         }
 
         let conn = Connection::open(db_path)?;
-        conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16000;")?;
 
         if let Err(err) = Self::apply_migrations(&conn, simulate_migration_failure) {
             drop(conn);
@@ -1143,32 +1143,11 @@ impl Database {
             params![now],
         )?;
 
-        let profiles_base = std::env::var("GEMINI_BOTS_BROWSER_PROFILES_DIR")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                self.path
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .map(|p| p.join("browser-profiles"))
-                    .unwrap_or_else(|| {
-                        std::env::var("LOCALAPPDATA")
-                            .map(|l| PathBuf::from(l).join("GeminiBots").join("browser-profiles"))
-                            .unwrap_or_else(|_| PathBuf::from(".gemini-bots-data").join("browser-profiles"))
-                    })
-            });
-        for (pid, pname, pkind) in [
-            ("prof_work", "Work", "work"),
-            ("prof_personal", "Personal", "personal"),
-        ] {
-            let dir_str = profiles_base.join(pid).to_string_lossy().to_string();
-            conn.execute(
-                "INSERT OR IGNORE INTO browser_profiles(id, name, kind, user_data_dir, last_url, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?5)",
-                params![pid, pname, pkind, dir_str, now],
-            )?;
-        }
+        // Remove legacy synthetic Work/Personal placeholder profiles so Chrome Remote Debugging uses only real Chrome accounts/profiles
+        conn.execute(
+            "DELETE FROM browser_profiles WHERE id IN ('prof_work', 'prof_personal') AND is_detected = 0",
+            [],
+        )?;
 
         Ok(())
     }
@@ -1327,18 +1306,23 @@ mod tests {
             assert!(cols.iter().any(|c| c == expected), "missing column {expected}");
         }
 
-        // Seeded prof_work & prof_personal exist cleanly
-        let work_dir: String = conn
-            .query_row("SELECT user_data_dir FROM browser_profiles WHERE id='prof_work'", [], |r| r.get(0))
+        // Verify legacy synthetic prof_work & prof_personal are NOT seeded
+        let legacy_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM browser_profiles WHERE id IN ('prof_work', 'prof_personal')", [], |r| r.get(0))
             .unwrap();
-        assert!(!work_dir.is_empty());
+        assert_eq!(legacy_cnt, 0);
 
         // Unique index blocks duplicate (LOWER(user_data_dir), COALESCE(profile_directory,''))
         let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO browser_profiles(id, name, kind, user_data_dir, profile_directory, is_detected, created_at, updated_at)
+             VALUES ('prof_real_1', 'Real Profile', 'detected', 'C:/Real/User Data', NULL, 1, ?1, ?1)",
+            params![now],
+        ).unwrap();
         let dup_res = conn.execute(
             "INSERT INTO browser_profiles(id, name, kind, user_data_dir, profile_directory, created_at, updated_at)
-             VALUES ('prof_dup', 'Dup', 'custom', ?1, NULL, ?2, ?2)",
-            params![work_dir.to_uppercase(), now],
+             VALUES ('prof_dup', 'Dup', 'custom', 'C:/REAL/USER DATA', NULL, ?1, ?1)",
+            params![now],
         );
         assert!(dup_res.is_err());
 

@@ -15,6 +15,7 @@ import {
   generateImagesViaApi,
 } from './imageGen.js';
 import {
+  hasImageUrlParts,
   measureInputChars,
   normalizeCloudReasoningEffort,
 } from './nim.js';
@@ -76,10 +77,17 @@ export interface WorkspaceContextFileInput {
   content: string;
 }
 
+export interface WorkspaceContextImageInput {
+  path: string;
+  data_url: string;
+  mime_type?: string;
+}
+
 export interface WorkspaceContextInput {
   workspace_name?: string;
   tree_lines?: string[];
   files?: WorkspaceContextFileInput[];
+  images?: WorkspaceContextImageInput[];
   total_files_scanned?: number;
   total_files_loaded?: number;
   total_bytes_loaded?: number;
@@ -99,6 +107,7 @@ export interface StartCloudRunInput {
   executionMode?: 'execute' | 'plan_only';
   permissionProfile?: string;
   reasoningEffort?: string;
+  temperature?: number;
   userPrompt: string;
   systemPrompt?: string;
   imageMode?: boolean;
@@ -107,6 +116,9 @@ export interface StartCloudRunInput {
   teamworkMode?: boolean;
   swarmMode?: boolean;
   councilMode?: boolean;
+  handoffFromLocal?: boolean;
+  partialAssistantText?: string;
+  images?: Array<{ path?: string; data_url: string; mime_type?: string }>;
   history?: Array<{ role: 'user' | 'assistant' | 'system'; content: string }>;
   workspaceContext?: WorkspaceContextInput;
 }
@@ -166,6 +178,7 @@ interface CloudCheckpointPayload {
     deviceId?: string;
     clientApp?: string;
     modelId: string;
+    temperature?: number;
     userPrompt: string;
     goalMode?: boolean;
     boostMode?: boolean;
@@ -1990,6 +2003,7 @@ export class CloudRunManager {
       deviceId: input.deviceId,
       clientApp: input.clientApp,
       modelId: input.modelId,
+      temperature: typeof input.temperature === 'number' && Number.isFinite(input.temperature) ? input.temperature : undefined,
       userPrompt: input.userPrompt,
       goalMode: input.goalMode,
       boostMode: input.boostMode,
@@ -2152,6 +2166,7 @@ export class CloudRunManager {
             model: inputMeta.modelId,
             messages: state.messages,
             reasoning_effort: effectiveCloudEffort,
+            temperature: typeof inputMeta.temperature === 'number' ? inputMeta.temperature : 0.92,
             stream: true,
           };
           if (executionMode !== 'plan_only') {
@@ -2189,7 +2204,7 @@ export class CloudRunManager {
               body: bodyPayload,
               requestedModel: inputMeta.modelId,
               effectiveEffort: effectiveCloudEffort,
-              hasImages: false,
+              hasImages: hasImageUrlParts(state.messages),
               breaker: this.circuitBreaker,
               routingConfig: this.routingStore?.get(),
               signal: turnAbort.signal,
@@ -2840,6 +2855,15 @@ export class CloudRunManager {
       }
     }
 
+    if (input.handoffFromLocal || input.partialAssistantText?.trim()) {
+      const partial = String(input.partialAssistantText || '').trim();
+      systemParts.push(
+        partial
+          ? `[AUTOMATIC LOCAL-TO-CLOUD HANDOFF CONTINUATION]\nThe desktop operator closed/disconnected the app mid-run. Partial output produced locally so far:\n${partial.slice(-8000)}\nContinue from here automatically and complete all remaining steps without repeating already finished output.`
+          : `[AUTOMATIC LOCAL-TO-CLOUD HANDOFF]\nThe desktop operator closed/disconnected the app mid-run. Execute and complete the entire task automatically in Cloud.`,
+      );
+    }
+
     const out: Array<Record<string, any>> = [{ role: 'system', content: systemParts.join('\n\n') }];
     if (Array.isArray(input.history)) {
       for (const h of input.history.slice(-16)) {
@@ -2848,9 +2872,46 @@ export class CloudRunManager {
         }
       }
     }
+    const collectedImages: Array<{ label: string; dataUrl: string }> = [];
+    const seenUrls = new Set<string>();
+    const addImg = (label: string, rawUrl?: string) => {
+      const url = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+      if (!url.startsWith('data:image/') || seenUrls.has(url) || collectedImages.length >= 8) return;
+      seenUrls.add(url);
+      collectedImages.push({ label, dataUrl: url });
+    };
+    if (Array.isArray(input.images)) {
+      for (const img of input.images) {
+        addImg(img.path || 'attached-image', img.data_url);
+      }
+    }
+    if (Array.isArray(input.workspaceContext?.images)) {
+      for (const img of input.workspaceContext.images) {
+        addImg(img.path, img.data_url);
+      }
+    }
     const last = out[out.length - 1];
-    if (!last || last.role !== 'user' || last.content !== input.userPrompt) {
-      out.push({ role: 'user', content: input.userPrompt });
+    if (!last || last.role !== 'user' || last.content !== input.userPrompt || collectedImages.length > 0) {
+      if (collectedImages.length > 0) {
+        const labels = collectedImages.map((im) => im.label).join(', ');
+        const parts: Array<Record<string, any>> = [
+          {
+            type: 'text',
+            text: `${input.userPrompt}\n\n[Attached / compressed workspace images: ${labels}]`,
+          },
+          ...collectedImages.map((im) => ({
+            type: 'image_url',
+            image_url: { url: im.dataUrl },
+          })),
+        ];
+        if (last && last.role === 'user' && last.content === input.userPrompt) {
+          out[out.length - 1] = { role: 'user', content: parts };
+        } else {
+          out.push({ role: 'user', content: parts });
+        }
+      } else {
+        out.push({ role: 'user', content: input.userPrompt });
+      }
     }
     return out;
   }

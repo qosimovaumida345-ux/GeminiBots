@@ -447,12 +447,12 @@ async fn shutdown_connection_and_wait_opts(
     #[cfg(windows)]
     let proc_handle = pid_opt.and_then(open_process_for_sync).map(Arc::new);
 
-    // 2) Attempt graceful HTTP shutdown with 800ms timeout (once).
+    // 2) Attempt graceful HTTP shutdown with 3200ms timeout (allows auto Cloud handoff + WAL checkpoint).
     let mut graceful_ok = false;
     if !state.shutdown_http_sent.swap(true, Ordering::SeqCst) && !state.base_url.is_empty() {
         if let Ok(client) = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_millis(400))
-            .timeout(std::time::Duration::from_millis(800))
+            .timeout(std::time::Duration::from_millis(3200))
             .build()
         {
             let url = format!("{}/api/system/shutdown", state.base_url);

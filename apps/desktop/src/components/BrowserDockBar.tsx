@@ -59,27 +59,6 @@ export interface BrowserDockBarProps {
   compact?: boolean;
 }
 
-const FALLBACK_PROFILES: BrowserProfileRecord[] = [
-  {
-    id: 'prof_work',
-    name: 'Work',
-    kind: 'work',
-    user_data_dir: '',
-    last_url: null,
-    created_at: '',
-    updated_at: '',
-  },
-  {
-    id: 'prof_personal',
-    name: 'Personal',
-    kind: 'personal',
-    user_data_dir: '',
-    last_url: null,
-    created_at: '',
-    updated_at: '',
-  },
-];
-
 export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
   client,
   workspaceRoot,
@@ -97,9 +76,13 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
   compact = false,
 }) => {
   const { t } = useI18n();
-  const [profiles, setProfiles] = useState<BrowserProfileRecord[]>(FALLBACK_PROFILES);
-  const [internalProfileId, setInternalProfileId] = useState<string>('prof_work');
+  const [profiles, setProfiles] = useState<BrowserProfileRecord[]>([]);
+  const [internalProfileId, setInternalProfileId] = useState<string>('');
   const activeProfileId = selectedProfileId || internalProfileId;
+  const [accountPickerProfiles, setAccountPickerProfiles] = useState<BrowserProfileRecord[]>([]);
+  const [pendingAllowProfile, setPendingAllowProfile] = useState<BrowserProfileRecord | null>(null);
+  const [sessionAllowedIds, setSessionAllowedIds] = useState<Record<string, boolean>>({});
+  const [smartConnectNotice, setSmartConnectNotice] = useState('');
 
   const [internalAutoVerify, setInternalAutoVerify] = useState(true);
   const autoVerify =
@@ -156,13 +139,23 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
   const refreshProfiles = useCallback(async () => {
     try {
       const res = await client.listBrowserProfiles();
-      if (Array.isArray(res.profiles) && res.profiles.length > 0) {
-        setProfiles(res.profiles);
+      const next = Array.isArray(res.profiles) ? res.profiles : [];
+      setProfiles(next);
+      const curId = selectedProfileId || internalProfileId;
+      if (next.length > 0 && (!curId || !next.some((p) => p.id === curId))) {
+        const preferred =
+          next.find((p) => p.account_email) ||
+          next.find((p) => p.is_detected) ||
+          next[0];
+        if (preferred) {
+          setInternalProfileId(preferred.id);
+          onSelectProfileId?.(preferred.id);
+        }
       }
     } catch {
-      // Keep fallback profiles when offline or initializing
+      // Ignore profile fetch errors while offline or booting
     }
-  }, [client]);
+  }, [client, selectedProfileId, internalProfileId, onSelectProfileId]);
 
   const refreshTabs = useCallback(async () => {
     if (typeof (client as any).listBrowserTabs !== 'function') return;
@@ -315,13 +308,80 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
     }
   };
 
+  const handleSmartConnect = async (overrideProfileId?: string, grantSessionAllow = false) => {
+    setBusy(true);
+    setErrorMsg('');
+    setSmartConnectNotice('');
+    try {
+      const targetProf = overrideProfileId !== undefined ? overrideProfileId : activeProfileId || undefined;
+      const res = await client.smartConnectBrowser({
+        profile_id: targetProf || undefined,
+        url: urlInput.trim() || undefined,
+        side_by_side: sideBySide,
+        grant_session_allow: grantSessionAllow,
+      });
+      if (Array.isArray(res.profiles) && res.profiles.length > 0) {
+        setProfiles((prev) => mergeBrowserProfilesById(prev, res.profiles!));
+      }
+      if (res.needs_profile_selection) {
+        setPendingAllowProfile(null);
+        setAccountPickerProfiles(res.profiles || []);
+        setSmartConnectNotice(res.message || t('browser.pickGoogleAccount'));
+        return;
+      }
+      if (res.needs_session_permission && res.profile) {
+        setAccountPickerProfiles([]);
+        setPendingAllowProfile(res.profile);
+        setSmartConnectNotice(res.message || t('browser.allowSessionOnce'));
+        return;
+      }
+      if (res.connected) {
+        setAccountPickerProfiles([]);
+        setPendingAllowProfile(null);
+        const usedPid = res.profile?.id || res.session?.profile_id;
+        if (usedPid) {
+          selectProfile(usedPid);
+          setSessionAllowedIds((prev) => ({ ...prev, [usedPid]: true }));
+        }
+        setSession(res.session || null);
+        const nextUrl = res.session?.url || res.session?.current_url;
+        if (nextUrl) setUrlInput(nextUrl);
+        if (res.inspect) setInspect(res.inspect);
+        await refreshTabs();
+        await refreshInspect();
+        await refreshProfiles();
+      } else if (res.message) {
+        setSmartConnectNotice(res.message);
+      }
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to connect Chrome Remote Debugging');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAllowSessionOnce = async (profile: BrowserProfileRecord) => {
+    setBusy(true);
+    setErrorMsg('');
+    try {
+      await client.allowBrowserSession({ profile_id: profile.id, persist: false });
+      setSessionAllowedIds((prev) => ({ ...prev, [profile.id]: true }));
+      setPendingAllowProfile(null);
+      await handleSmartConnect(profile.id, true);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to allow Chrome profile for session');
+      setBusy(false);
+    }
+  };
+
   const handleDeleteProfile = async (id: string) => {
     setBusy(true);
     setErrorMsg('');
     try {
       await client.deleteBrowserProfile(id);
       if (activeProfileId === id) {
-        selectProfile('prof_work');
+        const remaining = profiles.find((p) => p.id !== id);
+        selectProfile(remaining?.id || '');
       }
       await refreshProfiles();
     } catch (err: any) {
@@ -574,6 +634,18 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
           flexWrap: 'wrap',
         }}
       >
+        <button
+          type="button"
+          className="pill-btn primary"
+          style={{ minHeight: 28, padding: '0 10px', fontSize: 12 }}
+          data-testid="browser-smart-connect-btn"
+          disabled={busy}
+          onClick={() => void handleSmartConnect(activeProfileId || '', false)}
+          title="Attach to running Chrome or choose a Google account Chrome profile"
+        >
+          <Globe size={12} /> {t('browser.connectChrome')}
+        </button>
+
         {/* Profile Switcher (<StudioSelect> + Constrained Scrollable Quick Strip) */}
         <div style={{ minWidth: 185, maxWidth: 260, flex: '0 1 220px' }}>
           <StudioSelect
@@ -582,10 +654,14 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
             ariaLabel={t('browser.selectProfile')}
             value={activeProfileId}
             onChange={selectProfile}
-            options={profiles.map((p) => ({
-              value: p.id,
-              label: `${p.name}${p.browser_family ? ` (${p.browser_family})` : ''}${p.account_email ? ` · ${p.account_email}` : ''}${p.kind === 'user_chrome_clone' ? ' [Clone]' : ''}`,
-            }))}
+            options={
+              profiles.length > 0
+                ? profiles.map((p) => ({
+                    value: p.id,
+                    label: `${p.name}${p.browser_family ? ` (${p.browser_family})` : ''}${p.account_email ? ` · ${p.account_email}` : ''}${p.kind === 'user_chrome_clone' ? ' [Clone]' : ''}`,
+                  }))
+                : [{ value: '', label: t('browser.pickGoogleAccount') }]
+            }
           />
         </div>
         <div
@@ -596,7 +672,6 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
         >
           {profiles.map((p) => {
             const isSelected = p.id === activeProfileId;
-            const isBuiltIn = p.id === 'prof_work' || p.id === 'prof_personal';
             return (
               <div
                 key={p.id}
@@ -613,9 +688,19 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
                   title={p.account_email ? `${p.user_data_dir} (${p.account_email})` : p.user_data_dir || p.name}
                 >
                   <span>{p.name}</span>
+                  {p.account_email && (
+                    <span className="badge blue" style={{ marginLeft: 4, fontSize: 9.5, padding: '0 4px' }}>
+                      {p.account_email}
+                    </span>
+                  )}
                   {p.browser_family && (
                     <span className="badge" style={{ marginLeft: 4, fontSize: 9.5, padding: '0 4px' }}>
                       {p.browser_family}
+                    </span>
+                  )}
+                  {sessionAllowedIds[p.id] && (
+                    <span className="badge ok" style={{ marginLeft: 4, fontSize: 9.5, padding: '0 4px' }}>
+                      {t('browser.sessionAllowed')}
                     </span>
                   )}
                   {p.kind === 'user_chrome_clone' && (
@@ -643,7 +728,7 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
                     <Copy size={11} />
                   </button>
                 )}
-                {!isBuiltIn && (
+                {!p.is_detected && (
                   <button
                     type="button"
                     aria-label={`Delete profile ${p.name}`}
@@ -979,18 +1064,6 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
             onChange={(e) => setNewProfileName(e.target.value)}
             placeholder="Profile name (e.g. QA Staging)"
           />
-          <div className="tab-bar" role="group" aria-label="Profile kind">
-            {(['work', 'personal', 'custom'] as const).map((k) => (
-              <button
-                key={k}
-                type="button"
-                className={`tab-btn ${newProfileKind === k ? 'active' : ''}`}
-                onClick={() => setNewProfileKind(k)}
-              >
-                {k}
-              </button>
-            ))}
-          </div>
           <button
             type="submit"
             className="pill-btn primary"
@@ -1217,9 +1290,89 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
         </div>
       )}
 
+      {/* Smart Chrome Google Account Picker & 1-Time Session Allow Prompt */}
+      {accountPickerProfiles.length > 0 && (
+        <div
+          className="browser-account-picker"
+          data-testid="browser-account-picker"
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <strong style={{ fontSize: 12 }}>{t('browser.pickGoogleAccount')}</strong>
+            <button
+              type="button"
+              className="pill-btn"
+              style={{ minHeight: 22, padding: '0 6px' }}
+              onClick={() => setAccountPickerProfiles([])}
+            >
+              <X size={11} />
+            </button>
+          </div>
+          {smartConnectNotice && (
+            <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>{smartConnectNotice}</div>
+          )}
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+            {accountPickerProfiles.map((prof) => (
+              <button
+                key={prof.id}
+                type="button"
+                className="pill-btn"
+                data-testid={`browser-pick-account-${prof.id}`}
+                onClick={() => void handleSmartConnect(prof.id, false)}
+                style={{ justifyContent: 'flex-start', textAlign: 'left', gap: 6 }}
+              >
+                <span>{prof.name}</span>
+                {prof.account_email && <span className="badge blue">{prof.account_email}</span>}
+                {prof.browser_family && <span className="badge">{prof.browser_family}</span>}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {pendingAllowProfile && (
+        <div
+          className="browser-account-picker"
+          data-testid="browser-session-allow-prompt"
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+            <div style={{ fontSize: 12 }}>
+              <Lock size={12} style={{ verticalAlign: 'middle', marginRight: 5 }} />
+              <strong>{pendingAllowProfile.name}</strong>
+              {pendingAllowProfile.account_email && (
+                <span style={{ color: 'var(--text-muted)', marginLeft: 6 }}>
+                  ({pendingAllowProfile.account_email})
+                </span>
+              )}
+              <span style={{ color: 'var(--text-muted)', marginLeft: 6 }}>
+                — {smartConnectNotice || t('browser.allowSessionOnce')}
+              </span>
+            </div>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button
+                type="button"
+                className="pill-btn primary"
+                data-testid="browser-allow-session-btn"
+                disabled={busy}
+                onClick={() => void handleAllowSessionOnce(pendingAllowProfile)}
+              >
+                <ShieldCheck size={12} /> {t('browser.allowSessionOnce')}
+              </button>
+              <button
+                type="button"
+                className="pill-btn"
+                onClick={() => setPendingAllowProfile(null)}
+              >
+                <X size={12} />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Inspect Console & Network Drawer */}
       {inspectOpen && (
         <div
+          className="browser-console-errors-panel"
           data-testid="browser-inspect-drawer"
           style={{
             display: 'grid',
@@ -1233,6 +1386,7 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
           }}
         >
           <div
+            data-testid="browser-console-errors-panel"
             style={{
               display: 'flex',
               alignItems: 'center',
@@ -1242,7 +1396,7 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
             }}
           >
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <strong style={{ fontSize: 12 }}>CDP Console &amp; Network Inspector</strong>
+              <strong style={{ fontSize: 12 }}>{t('browser.consoleErrors')} &amp; Network</strong>
               {inspect?.active && (
                 <span className="badge ok">
                   Port {inspect.port}
@@ -1320,7 +1474,7 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
 
           {totalErrors === 0 ? (
             <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-              No console errors or failed network requests recorded.
+              {t('browser.noConsoleErrors')}
             </div>
           ) : (
             <div style={{ display: 'grid', gap: 5 }}>
@@ -1339,7 +1493,12 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
                   <span className="badge danger" style={{ marginRight: 6 }}>
                     console.{ce.level}
                   </span>
-                  <span>{ce.text}</span>
+                  <span>{ce.text || (ce as any).message}</span>
+                  {ce.url && (
+                    <span style={{ marginLeft: 8, color: 'var(--text-subtle)', fontSize: 10.5 }}>
+                      ({ce.url})
+                    </span>
+                  )}
                 </div>
               ))}
               {networkFailures.map((nf, i) => (

@@ -815,6 +815,97 @@ pub struct WorkspaceErrorEntry {
     pub timestamp: String,
 }
 
+static RUN_SEQ_COUNTERS: std::sync::LazyLock<Mutex<HashMap<String, i64>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static SKILL_SCAN_CACHE: std::sync::LazyLock<
+    Mutex<HashMap<String, (std::time::Instant, Vec<SkillMetadata>)>>,
+> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static FOLDER_TREE_CACHE: std::sync::LazyLock<
+    Mutex<HashMap<String, (std::time::Instant, crate::models::FolderTreeNode)>>,
+> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn dir_fingerprint(p: &Path) -> (u128, usize) {
+    let mtime = std::fs::metadata(p)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut count = 0usize;
+    let mut combined = mtime;
+    if let Ok(rd) = std::fs::read_dir(p) {
+        for ent in rd.flatten().take(64) {
+            count += 1;
+            if let Ok(md) = ent.metadata() {
+                if let Ok(t) = md.modified() {
+                    if let Ok(d) = t.duration_since(std::time::UNIX_EPOCH) {
+                        combined ^= d.as_nanos().wrapping_mul((count as u128).wrapping_add(1));
+                    }
+                }
+            }
+        }
+    }
+    (combined, count)
+}
+
+fn scan_skills_cached(
+    db: &Database,
+    ws: Option<&Path>,
+    global_skills_dir: &Path,
+) -> Result<Vec<SkillMetadata>> {
+    let ws_str = ws.map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+    let ws_fp = ws
+        .map(|w| {
+            format!(
+                "{:?}:{:?}:{:?}:{:?}",
+                dir_fingerprint(&w.join(".gemini/skills")),
+                dir_fingerprint(&w.join(".agents/skills")),
+                dir_fingerprint(&w.join(".claude/skills")),
+                dir_fingerprint(&w.join("skills")),
+            )
+        })
+        .unwrap_or_default();
+    let g_fp = dir_fingerprint(global_skills_dir);
+    let key = format!("{ws_str}\n{}\n{g_fp:?}\n{ws_fp}", global_skills_dir.to_string_lossy());
+    if let Ok(guard) = SKILL_SCAN_CACHE.lock() {
+        if let Some((at, val)) = guard.get(&key) {
+            if at.elapsed() < std::time::Duration::from_secs(15) {
+                return Ok(val.clone());
+            }
+        }
+    }
+    let fresh = scan_skills(db, ws, global_skills_dir)?;
+    if let Ok(mut guard) = SKILL_SCAN_CACHE.lock() {
+        if guard.len() > 32 {
+            guard.clear();
+        }
+        guard.insert(key, (std::time::Instant::now(), fresh.clone()));
+    }
+    Ok(fresh)
+}
+
+fn build_folder_tree_cached(ws: &Path, max_depth: usize, max_entries: usize) -> Result<crate::models::FolderTreeNode> {
+    let ws_fp = dir_fingerprint(ws);
+    let key = format!("{}:{max_depth}:{max_entries}:{ws_fp:?}", ws.to_string_lossy());
+    if let Ok(guard) = FOLDER_TREE_CACHE.lock() {
+        if let Some((at, val)) = guard.get(&key) {
+            if at.elapsed() < std::time::Duration::from_secs(15) {
+                return Ok(val.clone());
+            }
+        }
+    }
+    let fresh = build_folder_tree(ws, max_depth, max_entries)?;
+    if let Ok(mut guard) = FOLDER_TREE_CACHE.lock() {
+        if guard.len() > 32 {
+            guard.clear();
+        }
+        guard.insert(key, (std::time::Instant::now(), fresh.clone()));
+    }
+    Ok(fresh)
+}
+
 pub fn emit_run_event_raw(
     db: &Arc<Database>,
     event_bus: &broadcast::Sender<RunEvent>,
@@ -828,10 +919,16 @@ pub fn emit_run_event_raw(
 ) -> Result<RunEvent> {
     let now = Utc::now().to_rfc3339();
     let seq: i64 = {
+        let mem_floor = RUN_SEQ_COUNTERS
+            .lock()
+            .ok()
+            .and_then(|m| m.get(run_id).copied())
+            .unwrap_or(0);
         let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
-        let next: i64 = conn
+        let db_next: i64 = conn
             .query_row("SELECT last_seq + 1 FROM runs WHERE id = ?1", params![run_id], |r| r.get(0))
             .unwrap_or(1);
+        let next = db_next.max(mem_floor + 1);
         conn.execute("UPDATE runs SET last_seq = ?2 WHERE id = ?1", params![run_id, next])?;
         conn.execute(
             "INSERT INTO run_events(run_id, seq, timestamp, kind, agent_id, tool_call_id, summary, artifact_id, payload_json)
@@ -848,6 +945,9 @@ pub fn emit_run_event_raw(
                 payload.to_string()
             ],
         )?;
+        if let Ok(mut seqs) = RUN_SEQ_COUNTERS.lock() {
+            seqs.insert(run_id.to_string(), next);
+        }
         next
     };
     let ev = RunEvent {
@@ -1120,6 +1220,8 @@ pub struct RunManager {
     pub harness: Arc<crate::harness::HarnessManager>,
     pub teams: Arc<crate::team::AgentTeamCoordinator>,
     pub steering_queues: Arc<Mutex<HashMap<String, VecDeque<String>>>>,
+    pub live_partial_text: Arc<Mutex<HashMap<String, String>>>,
+    pub pending_delta_flush: Arc<Mutex<HashMap<String, (String, String, std::time::Instant)>>>,
     pub shutdown_notify: Arc<tokio::sync::Notify>,
 }
 
@@ -1162,6 +1264,8 @@ impl RunManager {
             harness: Arc::new(crate::harness::HarnessManager::default()),
             teams: Arc::new(crate::team::AgentTeamCoordinator::default()),
             steering_queues: Arc::new(Mutex::new(HashMap::new())),
+            live_partial_text: Arc::new(Mutex::new(HashMap::new())),
+            pending_delta_flush: Arc::new(Mutex::new(HashMap::new())),
             shutdown_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
@@ -1736,6 +1840,144 @@ impl RunManager {
         )
     }
 
+    pub fn get_live_partial_text(&self, run_id: &str) -> Option<String> {
+        self.live_partial_text
+            .lock()
+            .ok()
+            .and_then(|m| m.get(run_id).cloned())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn emit_stream_delta(&self, run_id: &str, kind: &str, bot_name: Option<&str>, tok: String) {
+        if tok.is_empty() {
+            return;
+        }
+        if kind == "token_delta" {
+            if let Ok(mut live) = self.live_partial_text.lock() {
+                live.entry(run_id.to_string()).or_default().push_str(&tok);
+            }
+        }
+        let seq = if let Ok(mut seqs) = RUN_SEQ_COUNTERS.lock() {
+            let next = seqs.get(run_id).copied().unwrap_or(0) + 1;
+            seqs.insert(run_id.to_string(), next);
+            next
+        } else {
+            1
+        };
+        let ev = RunEvent {
+            run_id: run_id.to_string(),
+            seq,
+            timestamp: Utc::now().to_rfc3339(),
+            kind: kind.to_string(),
+            agent_id: bot_name.map(String::from),
+            tool_call_id: None,
+            summary: if kind == "reasoning_delta" {
+                "Reasoning stream".to_string()
+            } else {
+                "Response stream".to_string()
+            },
+            artifact_id: None,
+            payload: json!({ "delta": tok }),
+        };
+        let _ = self.event_bus.send(ev);
+
+        let ready_flush: Option<(String, String)> = if let Ok(mut pend) = self.pending_delta_flush.lock() {
+            let entry = pend
+                .entry(run_id.to_string())
+                .or_insert_with(|| (String::new(), String::new(), std::time::Instant::now()));
+            if kind == "reasoning_delta" {
+                entry.1.push_str(&tok);
+            } else {
+                entry.0.push_str(&tok);
+            }
+            if entry.2.elapsed() >= std::time::Duration::from_millis(600)
+                && (entry.0.len() + entry.1.len() >= 256)
+            {
+                let c = std::mem::take(&mut entry.0);
+                let r = std::mem::take(&mut entry.1);
+                entry.2 = std::time::Instant::now();
+                Some((c, r))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((c_buf, r_buf)) = ready_flush {
+            self.write_coalesced_deltas_to_db(run_id, bot_name, &r_buf, &c_buf);
+        }
+    }
+
+    pub fn flush_stream_deltas(&self, run_id: &str, bot_name: Option<&str>) {
+        let pending = self
+            .pending_delta_flush
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(run_id));
+        if let Some((c_buf, r_buf, _)) = pending {
+            self.write_coalesced_deltas_to_db(run_id, bot_name, &r_buf, &c_buf);
+        }
+    }
+
+    fn cleanup_stream_buffers(&self, run_id: &str) {
+        if let Ok(mut live) = self.live_partial_text.lock() {
+            live.remove(run_id);
+        }
+        if let Ok(mut pend) = self.pending_delta_flush.lock() {
+            pend.remove(run_id);
+        }
+        if let Ok(mut seqs) = RUN_SEQ_COUNTERS.lock() {
+            seqs.remove(run_id);
+        }
+    }
+
+    fn write_coalesced_deltas_to_db(
+        &self,
+        run_id: &str,
+        bot_name: Option<&str>,
+        reasoning_buf: &str,
+        content_buf: &str,
+    ) {
+        if reasoning_buf.is_empty() && content_buf.is_empty() {
+            return;
+        }
+        let now = Utc::now().to_rfc3339();
+        let mem_floor = RUN_SEQ_COUNTERS
+            .lock()
+            .ok()
+            .and_then(|m| m.get(run_id).copied())
+            .unwrap_or(0);
+        if let Ok(conn) = self.db.conn.lock() {
+            let mut db_next: i64 = conn
+                .query_row("SELECT last_seq + 1 FROM runs WHERE id = ?1", params![run_id], |r| r.get(0))
+                .unwrap_or(1)
+                .max(mem_floor + 1);
+            if !reasoning_buf.is_empty() {
+                let _ = conn.execute(
+                    "INSERT INTO run_events(run_id, seq, timestamp, kind, agent_id, tool_call_id, summary, artifact_id, payload_json)
+                     VALUES (?1,?2,?3,'reasoning_delta',?4,NULL,'Reasoning stream',NULL,?5)",
+                    params![run_id, db_next, now, bot_name, json!({ "delta": reasoning_buf }).to_string()],
+                );
+                db_next += 1;
+            }
+            if !content_buf.is_empty() {
+                let _ = conn.execute(
+                    "INSERT INTO run_events(run_id, seq, timestamp, kind, agent_id, tool_call_id, summary, artifact_id, payload_json)
+                     VALUES (?1,?2,?3,'token_delta',?4,NULL,'Response stream',NULL,?5)",
+                    params![run_id, db_next, now, bot_name, json!({ "delta": content_buf }).to_string()],
+                );
+                db_next += 1;
+            }
+            let _ = conn.execute(
+                "UPDATE runs SET last_seq = ?2 WHERE id = ?1",
+                params![run_id, db_next - 1],
+            );
+            if let Ok(mut seqs) = RUN_SEQ_COUNTERS.lock() {
+                seqs.insert(run_id.to_string(), db_next - 1);
+            }
+        }
+    }
+
     pub fn push_steering_note(&self, run_id: &str, note: String) -> bool {
         let clean = note.trim().to_string();
         if clean.is_empty() {
@@ -1996,7 +2238,7 @@ impl RunManager {
             },
             ToolDefinition {
                 name: "browser_run".into(),
-                description: "Run an autonomous persistent CDP browser session (Work/Personal/cloned/attached Chrome profile) to navigate, search, snapshot @e refs, click_ref, type_ref, select_ref, hover_ref, press_key, scroll, wait_for, read markdown, manage tabs, and verify pages".into(),
+                description: "Run an autonomous persistent CDP browser session (connected real Chrome / Google profile) to navigate, search, snapshot @e refs, click_ref, type_ref, select_ref, hover_ref, press_key, scroll, wait_for, read markdown, manage tabs, and verify pages with automatic live console/network error capture".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -3044,6 +3286,32 @@ impl RunManager {
                     }
                 }),
             },
+            ToolDefinition {
+                name: "ping_bot".into(),
+                description: "Ping and run a specialist Studio Bot directly to handle or assist with a domain subtask and return its structured report.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "bot_id_or_name": { "type": "string", "description": "Bot ID, slug, or exact name from the Studio Team Bots roster" },
+                        "task": { "type": "string", "description": "Clear actionable task or question for that specialist bot" },
+                        "context": { "type": "string", "description": "Optional context, constraints, or prior findings" },
+                        "target_files": { "type": "array", "items": { "type": "string" } },
+                        "allow_write": { "type": "boolean", "default": false }
+                    },
+                    "required": ["bot_id_or_name", "task"]
+                }),
+            },
+            ToolDefinition {
+                name: "browser_console_errors".into(),
+                description: "Read live Chrome JavaScript console errors, uncaught exceptions, and failed HTTP/network/CORS requests captured automatically over Chrome Remote Debugging.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "clear": { "type": "boolean", "default": false },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 }
+                    }
+                }),
+            },
         ]);
         tools.extend(crate::team::team_tool_definitions());
         tools
@@ -3629,23 +3897,40 @@ impl RunManager {
                     None
                 };
                 if let Some(prof) = matched_profile {
-                    let perm = browser_cdp::evaluate_bot_browser_permission(&self.db, &eff_bot_id, &prof.id)?;
-                    match perm.as_str() {
-                        "deny" => {
-                            return Err(anyhow!(
-                                "Browser profile access denied: Bot '{}' is blocked from using profile '{}' ({}).",
-                                bot_name,
-                                prof.name,
-                                prof.id
-                            ));
-                        }
-                        "ask" if !explicit_confirmed => (
+                    if self.browser_cdp.is_profile_session_allowed(&prof.id) {
+                        (None, None, None, false)
+                    } else if explicit_confirmed {
+                        self.browser_cdp.allow_profile_for_session(&prof.id);
+                        (None, None, None, false)
+                    } else if eff_bot_id == "direct_model" {
+                        (
                             Some("browser_profile_access".to_string()),
                             Some(eff_bot_id),
                             Some(prof.to_summary()),
                             true,
-                        ),
-                        _ => (None, None, None, false),
+                        )
+                    } else {
+                        let perm = browser_cdp::evaluate_bot_browser_permission(&self.db, &eff_bot_id, &prof.id)?;
+                        match perm.as_str() {
+                            "deny" => {
+                                return Err(anyhow!(
+                                    "Browser profile access denied: Bot '{}' is blocked from using profile '{}' ({}).",
+                                    bot_name,
+                                    prof.name,
+                                    prof.id
+                                ));
+                            }
+                            "ask" => (
+                                Some("browser_profile_access".to_string()),
+                                Some(eff_bot_id),
+                                Some(prof.to_summary()),
+                                true,
+                            ),
+                            _ => {
+                                self.browser_cdp.allow_profile_for_session(&prof.id);
+                                (None, None, None, false)
+                            }
+                        }
                     }
                 } else {
                     (None, None, None, false)
@@ -6346,7 +6631,36 @@ impl RunManager {
                             }
                         }
                     }
-                    (serde_json::to_string_pretty(&report)?, last_frame_id, None)
+                    let mut report_val = serde_json::to_value(&report)?;
+                    if let Ok(buf) = self.browser_cdp.buffers.lock() {
+                        if report.console_errors.is_empty() && !buf.console_errors.is_empty() {
+                            let extra_console: Vec<Value> = buf
+                                .console_errors
+                                .iter()
+                                .rev()
+                                .take(25)
+                                .cloned()
+                                .map(|c| json!(c))
+                                .collect();
+                            if let Some(obj) = report_val.as_object_mut() {
+                                obj.insert("live_console_errors".into(), json!(extra_console));
+                            }
+                        }
+                        if report.network_failures.is_empty() && !buf.network_failures.is_empty() {
+                            let extra_net: Vec<Value> = buf
+                                .network_failures
+                                .iter()
+                                .rev()
+                                .take(25)
+                                .cloned()
+                                .map(|n| json!(n))
+                                .collect();
+                            if let Some(obj) = report_val.as_object_mut() {
+                                obj.insert("live_network_failures".into(), json!(extra_net));
+                            }
+                        }
+                    }
+                    (serde_json::to_string_pretty(&report_val)?, last_frame_id, None)
                 }
                 "verify_ui" => {
                     let url_opt = args.get("url").and_then(|v| v.as_str());
@@ -7627,6 +7941,157 @@ impl RunManager {
                         results.push(fallback_out);
                     }
                     (serde_json::to_string_pretty(&results)?, None, None)
+                }
+                "ping_bot" => {
+                    let target_query = args
+                        .get("bot_id_or_name")
+                        .or_else(|| args.get("bot"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| anyhow!("bot_id_or_name is required for ping_bot"))?;
+                    let task_str = args
+                        .get("task")
+                        .or_else(|| args.get("goal"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| anyhow!("task is required for ping_bot"))?;
+                    let extra_ctx = args.get("context").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let full_goal = if extra_ctx.is_empty() {
+                        task_str.to_string()
+                    } else {
+                        format!("{task_str}\n\nContext:\n{extra_ctx}")
+                    };
+                    let files: Vec<String> = args
+                        .get("target_files")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                        .unwrap_or_default();
+                    let allow_write = args.get("allow_write").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let all_bots = list_all_bots(&self.db)?;
+                    let ql = target_query.to_ascii_lowercase();
+                    let matched_bot = all_bots
+                        .into_iter()
+                        .find(|b| {
+                            b.id.eq_ignore_ascii_case(target_query)
+                                || b.slug.eq_ignore_ascii_case(target_query)
+                                || b.name.eq_ignore_ascii_case(target_query)
+                                || b.name.to_ascii_lowercase().contains(&ql)
+                        })
+                        .ok_or_else(|| anyhow!("Bot '{target_query}' not found in Studio Bots roster"))?;
+                    let (provider_id, model_id, caller_bot_id, caller_bot_name) = self
+                        .run_telemetry
+                        .lock()
+                        .ok()
+                        .and_then(|m| {
+                            m.get(run_id).map(|t| {
+                                (
+                                    t.provider_id.clone(),
+                                    t.model_id.clone(),
+                                    t.bot_id.clone(),
+                                    if t.bot_name.trim().is_empty() {
+                                        bot_name.to_string()
+                                    } else {
+                                        t.bot_name.clone()
+                                    },
+                                )
+                            })
+                        })
+                        .unwrap_or_else(|| {
+                            ("gemini_studio".into(), "gemini-4-neon".into(), "direct_model".into(), bot_name.into())
+                        });
+                    let tid = format!("ping_{}", &tc_id[..6.min(tc_id.len())]);
+                    let joined_notice = format!("{} pinged by {}", matched_bot.name, caller_bot_name);
+                    let _ = self.emit_event(
+                        run_id,
+                        "subagent_started",
+                        Some(&matched_bot.name),
+                        Some(tc_id),
+                        &format!("Pinging @{}...", matched_bot.name),
+                        None,
+                        json!({
+                            "task_id": tid,
+                            "bot_id": matched_bot.id,
+                            "bot_slug": matched_bot.slug,
+                            "bot_name": matched_bot.name,
+                            "caller_bot_id": caller_bot_id,
+                            "caller_bot_name": caller_bot_name,
+                            "goal": full_goal,
+                            "joined_notice": joined_notice,
+                        }),
+                    );
+                    let spec = WorkerTaskSpec {
+                        id: tid,
+                        bot_slug: matched_bot.slug.clone(),
+                        goal: full_goal,
+                        target_files: files,
+                        depends_on: vec![],
+                        retryable: true,
+                        evidence: if allow_write { vec!["__allow_write__".into()] } else { vec![] },
+                        deadline_ms: 120_000,
+                    };
+                    let w_name = matched_bot.name.clone();
+                    let worker_out = tokio::time::timeout(
+                        std::time::Duration::from_secs(120),
+                        Self::execute_worker_bot_task(
+                            self.db.clone(),
+                            workspace_root.to_path_buf(),
+                            provider_id,
+                            model_id,
+                            caller_bot_id,
+                            caller_bot_name,
+                            Some(matched_bot),
+                            spec,
+                            cancel_rx.clone(),
+                            Some((run_id.to_string(), self.event_bus.clone())),
+                        ),
+                    )
+                    .await
+                    .unwrap_or_else(|_| json!({ "status": "timeout", "bot_name": w_name, "report": "Bot timed out after 120s" }));
+                    self.record_worker_report(run_id, &worker_out);
+                    let _ = self.emit_event(
+                        run_id,
+                        "subagent_completed",
+                        Some(&w_name),
+                        Some(tc_id),
+                        &format!("{w_name} responded"),
+                        None,
+                        worker_out.clone(),
+                    );
+                    (serde_json::to_string_pretty(&worker_out)?, None, None)
+                }
+                "browser_console_errors" => {
+                    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50).clamp(1, 200) as usize;
+                    let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let snap = self.browser_cdp.inspect_snapshot().await;
+                    let c_errs: Vec<Value> = snap["console_errors"]
+                        .as_array()
+                        .map(|a| a.iter().rev().take(limit).cloned().collect::<Vec<_>>())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .rev()
+                        .collect();
+                    let n_errs: Vec<Value> = snap["network_failures"]
+                        .as_array()
+                        .map(|a| a.iter().rev().take(limit).cloned().collect::<Vec<_>>())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .rev()
+                        .collect();
+                    if clear {
+                        self.browser_cdp.clear_inspect_buffers();
+                    }
+                    let out = json!({
+                        "ok": true,
+                        "connected": snap["connected"],
+                        "active_url": snap["active_url"],
+                        "console_error_count": c_errs.len(),
+                        "network_failure_count": n_errs.len(),
+                        "console_errors": c_errs,
+                        "network_failures": n_errs,
+                    });
+                    (serde_json::to_string_pretty(&out)?, None, None)
                 }
                 "tool_search" => {
                     let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
@@ -9231,23 +9696,43 @@ impl RunManager {
         let computer_active = detect_computer_use_intent(&effective_user_prompt, req.computer_mode);
         let goal_active = req.goal_mode || slash_goal;
 
-        let (resolved_bot_id, bot_name, bot_prompt, bot_version, bot_reasoning_effort): (String, String, String, i64, String) = {
-            let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
-            conn.query_row(
-                "SELECT id, name, system_prompt, version, COALESCE(reasoning_effort, 'adaptive') FROM bots WHERE id = ?1 OR slug = ?1 OR LOWER(name) = LOWER(?1) LIMIT 1",
-                params![req.bot_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-            )
-            .unwrap_or_else(|_| {
+        let (resolved_bot_id, bot_name, bot_prompt, bot_version, bot_reasoning_effort): (String, String, String, i64, String) =
+            if req.bot_id.trim().is_empty()
+                || req.bot_id == "direct_model"
+                || req.bot_id == "none"
+            {
+                let route_name = resolve_studio_model_route(&req.model_id).display_name;
+                let direct_name = if req.model_id.starts_with("gemini-4-") || req.model_id.starts_with("claude-") {
+                    route_name.to_string()
+                } else if !req.model_id.trim().is_empty() {
+                    req.model_id.clone()
+                } else {
+                    "Gemini AI".to_string()
+                };
                 (
-                    req.bot_id.clone(),
-                    "Gemini".into(),
-                    "Be a concise, helpful engineering agent.".into(),
+                    "direct_model".to_string(),
+                    direct_name,
+                    "You are a direct AI engineering, creative, and research partner talking directly to Kai. Respond concisely, creatively, and accurately in the language Kai is using. When a task benefits from a specialist Studio Bot (or when Kai @mentions one), ping that bot directly via `ping_bot(bot_id_or_name, task)` instead of forcing the user to switch bots manually.".to_string(),
                     1,
-                    "adaptive".into(),
+                    "medium".to_string(),
                 )
-            })
-        };
+            } else {
+                let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+                conn.query_row(
+                    "SELECT id, name, system_prompt, version, COALESCE(reasoning_effort, 'medium') FROM bots WHERE id = ?1 OR slug = ?1 OR LOWER(name) = LOWER(?1) LIMIT 1",
+                    params![req.bot_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .unwrap_or_else(|_| {
+                    (
+                        req.bot_id.clone(),
+                        "Gemini".into(),
+                        "Be a concise, helpful engineering agent.".into(),
+                        1,
+                        "medium".into(),
+                    )
+                })
+            };
 
         let requested_reasoning_effort: String = match req
             .reasoning_effort
@@ -9436,7 +9921,7 @@ impl RunManager {
         let mut loaded_skill_names: Vec<String> = Vec::new();
         let mut initial_skills_bytes: usize = 0;
         let ws_path_opt = req.workspace_root.as_deref().map(Path::new);
-        if let Ok(skills) = scan_skills(&self.db, ws_path_opt, &self.global_skills_dir) {
+        if let Ok(skills) = scan_skills_cached(&self.db, ws_path_opt, &self.global_skills_dir) {
             let total_active = skills.iter().filter(|s| s.active_winner).count();
             let chosen = Self::select_relevant_skills_on_demand(&skills, &effective_user_prompt);
             for sk in chosen {
@@ -9484,7 +9969,7 @@ impl RunManager {
                     .collect::<Vec<_>>()
                     .join("\n");
                 harness_context_parts.push(format!(
-                    "Studio Team Bots Available for Ping & Delegation (via delegate_subagents):\n{roster}\nWhen the user @mentions a bot, uses /teamwork or /swarm, or genuinely benefits from specialist help, call delegate_subagents ONCE per specialist needed (never ping yourself or repeatedly re-ping the same bot for the same task) and incorporate their returned reports in your reply."
+                    "Studio Team Bots Available for Autonomous Ping (`ping_bot` or `delegate_subagents`):\n{roster}\nIf a task fits one of these specialist bots (e.g., UI design, coding, security audit, web research), or if Kai @mentions a bot or uses /teamwork or /swarm, call `ping_bot(bot_id_or_name, task)` (or `delegate_subagents` for multiple specialists in parallel) and integrate their report seamlessly."
                 ));
 
                 let mut pinged: Vec<String> = Vec::new();
@@ -9583,13 +10068,6 @@ impl RunManager {
                 "WORKSPACE-FIRST CODING RULE: NEVER draft, rehearse, or write complete source files or multi-line code implementations inside your thinking/reasoning trace. Keep reasoning at the design level only (target file path, types/interfaces, edge cases, verification step), then immediately write/edit the actual files directly in the workspace via `write_file`, `apply_patch`, `edit_file_block`, or `edit_file_lines`.".into(),
             );
         }
-        let effort_guidance = match effective_reasoning_effort.as_str() {
-            "off" => "INSTANT MODE (REASONING OFF): Answer directly or invoke the needed tool immediately with near-zero internal deliberation (at most 1-2 short verification checks if modifying files or running destructive commands; zero self-talk on greetings or straightforward queries).",
-            "low" => "LOW REASONING MODE (FAST): Keep internal reasoning compact (2-4 crisp sentences focused strictly on invariants and next action), avoid circular repetition, and act immediately.",
-            "medium" => "MEDIUM REASONING MODE (BALANCED): Analyze the requirements, interfaces, and key edge cases concisely (tight bullet points only — no paraphrasing the prompt or rehashing settled syntax), then execute directly via tools.",
-            _ => "DEEP REASONING MODE: Think rigorously about architecture, failure modes, edge cases, and test verification using tight, non-repetitive engineering bullets. Do NOT spin in loops, do NOT over-elaborate obvious lines, and do NOT write code blocks inside thinking — conclude each reasoning pass promptly and act.",
-        };
-        harness_context_parts.push(effort_guidance.into());
         if auto_verify_active && !matches!(init_live_mode, ExecutionMode::PlanOnly) {
             harness_context_parts.push(
                 "AUTO-VERIFY ACTIVE: After completing file edits in the workspace, you MUST run a post-edit verification check before concluding — run tests/typecheck/build via terminal_exec, and if UI or browser preview changes were made, call verify_ui to inspect Desktop & Mobile layout, console errors, and network failures."
@@ -9624,7 +10102,15 @@ impl RunManager {
                 for rec in &enabled_mcp {
                     let snap_opt = match self.mcp.get_snapshot(&rec.id) {
                         Some(s) if s.connected => Some(s),
-                        _ => self.mcp.ensure_connected(Some(&self.db), rec, 6_000).await.ok(),
+                        _ => {
+                            let mcp_bg = self.mcp.clone();
+                            let db_bg = self.db.clone();
+                            let rec_bg = rec.clone();
+                            tokio::spawn(async move {
+                                let _ = mcp_bg.ensure_connected(Some(&db_bg), &rec_bg, 6_000).await;
+                            });
+                            None
+                        }
                     };
                     if let Some(snap) = snap_opt {
                         let tool_names: Vec<&str> = snap.tools.iter().take(45).map(|t| t.name.as_str()).collect();
@@ -9684,7 +10170,7 @@ impl RunManager {
             }
         }
         if let Some(ws) = &req.workspace_root {
-            if let Ok(tree) = build_folder_tree(Path::new(ws), 2, 80) {
+            if let Ok(tree) = build_folder_tree_cached(Path::new(ws), 2, 80) {
                 harness_context_parts.push(format!(
                     "Selected local project folder ({ws}) structure summary:\n{}",
                     serde_json::to_string(&tree).unwrap_or_default()
@@ -10548,15 +11034,7 @@ impl RunManager {
                                     *cg = Some(elapsed);
                                 }
                             }
-                            let _ = self.emit_event(
-                                &run_id_ref,
-                                "token_delta",
-                                Some(&bot_ref),
-                                None,
-                                "Response stream",
-                                None,
-                                json!({ "delta": tok }),
-                            );
+                            self.emit_stream_delta(&run_id_ref, "token_delta", Some(&bot_ref), tok);
                         }
                         StreamDelta::Reasoning(rtok) => {
                             if let Ok(mut rg) = reasoning_c1.lock() {
@@ -10568,15 +11046,7 @@ impl RunManager {
                             } else {
                                 rtok
                             };
-                            let _ = self.emit_event(
-                                &run_id_ref,
-                                "reasoning_delta",
-                                Some(&bot_ref),
-                                None,
-                                "Reasoning stream",
-                                None,
-                                json!({ "delta": out_tok }),
-                            );
+                            self.emit_stream_delta(&run_id_ref, "reasoning_delta", Some(&bot_ref), out_tok);
                         }
                         StreamDelta::ToolCallProgress { name, arguments_so_far, .. } => {
                             if matches!(
@@ -10659,6 +11129,8 @@ impl RunManager {
                     if computer_active {
                         let _ = self.desktop.set_phase("idle", "none", "Canceled", Some(&bot_name));
                     }
+                    self.flush_stream_deltas(&run_id, Some(&bot_name));
+                    self.cleanup_stream_buffers(&run_id);
                     self.harness.clear_run_tool_registry(&run_id);
                     self.teams.cleanup_run(&run_id);
                     self.run_telemetry.lock().unwrap().remove(&run_id);
@@ -10687,7 +11159,10 @@ impl RunManager {
                     );
                     return Ok(json!({ "run_id": run_id, "status": RunStatus::Canceled.as_str() }));
                 }
-                res = stream_fut => res,
+                res = stream_fut => {
+                    self.flush_stream_deltas(&run_id, Some(&bot_name));
+                    res
+                }
             };
 
             // If native multimodal + tools failed on step 0, transparently fall back to visual bridge explanation
@@ -10715,15 +11190,16 @@ impl RunManager {
                                 Some(step_reasoning_effort.as_str()),
                                 |delta| match delta {
                                     StreamDelta::Content(tok) => {
-                                        let _ = self.emit_event(&run_id_ref2, "token_delta", Some(&bot_ref2), None, "Response stream", None, json!({ "delta": tok }));
+                                        self.emit_stream_delta(&run_id_ref2, "token_delta", Some(&bot_ref2), tok);
                                     }
                                     StreamDelta::Reasoning(rtok) => {
-                                        let _ = self.emit_event(&run_id_ref2, "reasoning_delta", Some(&bot_ref2), None, "Reasoning stream", None, json!({ "delta": rtok }));
+                                        self.emit_stream_delta(&run_id_ref2, "reasoning_delta", Some(&bot_ref2), rtok);
                                     }
                                     StreamDelta::ToolCallProgress { .. } => {}
                                 },
                             )
                             .await;
+                            self.flush_stream_deltas(&run_id, Some(&bot_name));
                         }
                     }
                 }
@@ -10781,6 +11257,8 @@ impl RunManager {
                             continue;
                         }
                     }
+                    self.flush_stream_deltas(&run_id, Some(&bot_name));
+                    self.cleanup_stream_buffers(&run_id);
                     self.harness.clear_run_tool_registry(&run_id);
                     self.teams.cleanup_run(&run_id);
                     let telemetry_err = self.run_telemetry.lock().unwrap().remove(&run_id);
@@ -12124,6 +12602,8 @@ impl RunManager {
                         error_message: None,
                     },
                 );
+                self.flush_stream_deltas(&run_id, Some(&bot_name));
+                self.cleanup_stream_buffers(&run_id);
                 let _ = self.emit_event(
                     &run_id,
                     "run_completed",
@@ -13614,19 +14094,16 @@ process.stdout.write(JSON.stringify({{
         }
 
         // 2. Verify run default browser_profile_id + multi-screenshot browser_run + BrowserCdpManager lock guard
-        let personal_dir = browser_cdp::list_browser_profiles(&db)
-            .unwrap()
-            .into_iter()
-            .find(|p| p.id == "prof_personal")
-            .unwrap()
-            .user_data_dir;
+        let test_prof = browser_cdp::create_browser_profile(&db, "Personal Chrome", Some("user_chrome_clone")).unwrap();
+        let personal_pid = test_prof.id.clone();
+        let personal_dir = test_prof.user_data_dir.clone();
 
         {
             let mut tm = rm.run_telemetry.lock().unwrap();
             tm.insert(
                 "run_af_br".into(),
                 RunTelemetry {
-                    browser_profile_id: Some("prof_personal".into()),
+                    browser_profile_id: Some(personal_pid.clone()),
                     ..Default::default()
                 },
             );
@@ -13659,7 +14136,7 @@ process.stdout.write(JSON.stringify({{
         assert!(out1.contains("shot1"));
 
         let req1: Value = serde_json::from_str(&std::fs::read_to_string(&captured_req_path).unwrap()).unwrap();
-        assert_eq!(req1["profile_id"], "prof_personal");
+        assert_eq!(req1["profile_id"], personal_pid);
         assert_eq!(req1["profile_dir"], personal_dir);
         assert!(req1["cdp_url"].is_null());
 
@@ -13676,7 +14153,7 @@ process.stdout.write(JSON.stringify({{
             assert_eq!(br_frames, 2, "Expected 2 action_frame events from 2 browser_run screenshots");
         }
 
-        // Now simulate BrowserCdpManager holding prof_personal open on a live CDP port -> browser_run MUST attach via cdp_url & NOT pass profile_dir!
+        // Now simulate BrowserCdpManager holding test_prof open on a live CDP port -> browser_run MUST attach via cdp_url & NOT pass profile_dir!
         let mock_cdp = Router::new().route(
             "/json/version",
             get(|| async { Json(json!({ "Browser": "Chrome/130.0" })) }),
@@ -13689,7 +14166,7 @@ process.stdout.write(JSON.stringify({{
         {
             let mut guard = rm.browser_cdp.session.lock().await;
             *guard = Some(browser_cdp::ActiveCdpBrowserSession {
-                profile_id: "prof_personal".into(),
+                profile_id: personal_pid.clone(),
                 profile_dir: PathBuf::from(&personal_dir),
                 port: cdp_port,
                 pid: 9876,

@@ -400,6 +400,7 @@ pub struct PersistentCdpConn {
     attached_sessions: Arc<tokio::sync::Mutex<HashMap<String, String>>>,
     target_meta: Arc<tokio::sync::Mutex<HashMap<String, CdpTargetMeta>>>,
     buffers: Arc<Mutex<CdpTelemetryBuffers>>,
+    telemetry_sink: Arc<Mutex<Arc<Mutex<CdpTelemetryBuffers>>>>,
     event_seq: Arc<AtomicU64>,
     dead: Arc<AtomicBool>,
     reader_task: Mutex<Option<JoinHandle<()>>>,
@@ -453,6 +454,7 @@ impl PersistentCdpConn {
         let target_meta = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
         let event_seq = Arc::new(AtomicU64::new(1));
         let dead = Arc::new(AtomicBool::new(false));
+        let telemetry_sink = Arc::new(Mutex::new(buffers.clone()));
 
         let writer_dead = dead.clone();
         let writer_task = tokio::spawn(async move {
@@ -470,6 +472,7 @@ impl PersistentCdpConn {
         let r_attached = attached_sessions.clone();
         let r_targets = target_meta.clone();
         let r_buffers = buffers.clone();
+        let r_sink = telemetry_sink.clone();
         let r_seq = event_seq.clone();
         let r_dead = dead.clone();
         let r_tx = out_tx.clone();
@@ -622,8 +625,13 @@ impl PersistentCdpConn {
                                     entry.last_active_seq = seq;
                                 }
                                 drop(map);
+                                let active_buf = r_sink
+                                    .lock()
+                                    .ok()
+                                    .map(|g| g.clone())
+                                    .unwrap_or_else(|| r_buffers.clone());
                                 if ttype == "page" && !turl.starts_with("devtools://") {
-                                    if let Ok(mut b) = r_buffers.lock() {
+                                    if let Ok(mut b) = active_buf.lock() {
                                         if b.active_target_id.as_deref() == Some(tid.as_str())
                                             || (b.active_target_id.is_none() && url_changed)
                                         {
@@ -643,11 +651,16 @@ impl PersistentCdpConn {
                         if let Some(tid) = params.get("targetId").and_then(|v| v.as_str()) {
                             r_attached.lock().await.remove(tid);
                             r_targets.lock().await.remove(tid);
-                            if let Ok(mut b) = r_buffers.lock() {
+                            let active_buf = r_sink
+                                .lock()
+                                .ok()
+                                .map(|g| g.clone())
+                                .unwrap_or_else(|| r_buffers.clone());
+                            if let Ok(mut b) = active_buf.lock() {
                                 if b.active_target_id.as_deref() == Some(tid) {
                                     b.active_target_id = None;
                                 }
-                            }
+                            };
                         }
                     }
                     "Page.javascriptDialogOpening" => {
@@ -661,7 +674,12 @@ impl PersistentCdpConn {
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_string();
-                        if let Ok(mut b) = r_buffers.lock() {
+                        let active_buf = r_sink
+                            .lock()
+                            .ok()
+                            .map(|g| g.clone())
+                            .unwrap_or_else(|| r_buffers.clone());
+                        if let Ok(mut b) = active_buf.lock() {
                             b.last_dialog = Some(json!({
                                 "type": dlg_type,
                                 "message": message,
@@ -684,8 +702,13 @@ impl PersistentCdpConn {
                     }
                     "Page.navigatedWithinDocument" => {
                         if let Some(u) = params.get("url").and_then(|v| v.as_str()) {
+                            let active_buf = r_sink
+                                .lock()
+                                .ok()
+                                .map(|g| g.clone())
+                                .unwrap_or_else(|| r_buffers.clone());
                             let matches_active = if let Some(ref sid) = ev_sid {
-                                let active_tid = r_buffers
+                                let active_tid = active_buf
                                     .lock()
                                     .ok()
                                     .and_then(|b| b.active_target_id.clone());
@@ -699,7 +722,7 @@ impl PersistentCdpConn {
                                 true
                             };
                             if matches_active {
-                                if let Ok(mut b) = r_buffers.lock() {
+                                if let Ok(mut b) = active_buf.lock() {
                                     b.active_url = u.to_string();
                                 }
                             }
@@ -708,8 +731,13 @@ impl PersistentCdpConn {
                     _ => {}
                 }
 
-                // Filter top-level Page.frameNavigated / console / network events into buffers
-                process_cdp_event(method, &params, &r_buffers, &mut req_meta);
+                // Filter top-level Page.frameNavigated / console / network events into active telemetry sink
+                let active_buf = r_sink
+                    .lock()
+                    .ok()
+                    .map(|g| g.clone())
+                    .unwrap_or_else(|| r_buffers.clone());
+                process_cdp_event(method, &params, &active_buf, &mut req_meta);
             }
             r_dead.store(true, Ordering::SeqCst);
             let mut p = r_pending.lock().await;
@@ -724,6 +752,7 @@ impl PersistentCdpConn {
             attached_sessions,
             target_meta,
             buffers,
+            telemetry_sink,
             event_seq,
             dead,
             reader_task: Mutex::new(Some(reader_task)),
@@ -868,6 +897,45 @@ impl PersistentCdpConn {
         acked
     }
 
+    pub fn bind_buffers(&self, target: Arc<Mutex<CdpTelemetryBuffers>>) {
+        let already_bound = self
+            .telemetry_sink
+            .lock()
+            .ok()
+            .is_some_and(|g| Arc::ptr_eq(&*g, &target));
+        if already_bound {
+            return;
+        }
+        let current_arc = self
+            .telemetry_sink
+            .lock()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_else(|| self.buffers.clone());
+        if !Arc::ptr_eq(&current_arc, &target) {
+            if let (Ok(src), Ok(mut dst)) = (current_arc.lock(), target.lock()) {
+                if dst.active_url.is_empty() && !src.active_url.is_empty() {
+                    dst.active_url = src.active_url.clone();
+                }
+                if dst.current_title.is_empty() && !src.current_title.is_empty() {
+                    dst.current_title = src.current_title.clone();
+                }
+                if dst.active_target_id.is_none() {
+                    dst.active_target_id = src.active_target_id.clone();
+                }
+                for e in &src.console_errors {
+                    push_console_entry_locked(&mut dst, e.clone());
+                }
+                for n in &src.network_failures {
+                    push_network_failure_locked(&mut dst, n.clone());
+                }
+            }
+        }
+        if let Ok(mut sink) = self.telemetry_sink.lock() {
+            *sink = target;
+        }
+    }
+
     pub async fn bump_target_activity(&self, target_id: &str) {
         let seq = self.event_seq.fetch_add(1, Ordering::SeqCst);
         let mut map = self.target_meta.lock().await;
@@ -881,6 +949,7 @@ pub struct BrowserCdpManager {
     pub session: tokio::sync::Mutex<Option<ActiveCdpBrowserSession>>,
     pub cdp_conn: tokio::sync::Mutex<Option<Arc<PersistentCdpConn>>>,
     pub buffers: Arc<Mutex<CdpTelemetryBuffers>>,
+    pub session_allowed_profiles: Mutex<HashSet<String>>,
     pub listener_task: Mutex<Option<JoinHandle<()>>>,
     #[cfg(windows)]
     pub job_guard: Mutex<Option<crate::tools::JobGuard>>,
@@ -898,16 +967,48 @@ impl BrowserCdpManager {
             session: tokio::sync::Mutex::new(None),
             cdp_conn: tokio::sync::Mutex::new(None),
             buffers: Arc::new(Mutex::new(CdpTelemetryBuffers::default())),
+            session_allowed_profiles: Mutex::new(HashSet::new()),
             listener_task: Mutex::new(None),
             #[cfg(windows)]
             job_guard: Mutex::new(None),
         }
     }
 
+    pub fn is_profile_session_allowed(&self, profile_id: &str) -> bool {
+        let trimmed = profile_id.trim();
+        !trimmed.is_empty()
+            && self
+                .session_allowed_profiles
+                .lock()
+                .map(|s| s.contains(trimmed))
+                .unwrap_or(false)
+    }
+
+    pub fn allow_profile_for_session(&self, profile_id: &str) {
+        let trimmed = profile_id.trim();
+        if !trimmed.is_empty() {
+            if let Ok(mut s) = self.session_allowed_profiles.lock() {
+                s.insert(trimmed.to_string());
+            }
+        }
+    }
+
+    pub fn list_session_allowed_profiles(&self) -> Vec<String> {
+        self.session_allowed_profiles
+            .lock()
+            .map(|s| {
+                let mut v: Vec<String> = s.iter().cloned().collect();
+                v.sort();
+                v
+            })
+            .unwrap_or_default()
+    }
+
     pub async fn ensure_conn(&self, base_ws_url: &str) -> Result<Arc<PersistentCdpConn>> {
         let mut guard = self.cdp_conn.lock().await;
         if let Some(existing) = guard.as_ref() {
             if existing.base_ws_url == base_ws_url && !existing.is_dead() {
+                existing.bind_buffers(self.buffers.clone());
                 return Ok(existing.clone());
             }
             existing.shutdown().await;
@@ -918,6 +1019,7 @@ impl BrowserCdpManager {
             let mut pool = global_cdp_pool().lock().await;
             if let Some(existing) = pool.get(base_ws_url).cloned() {
                 if !existing.is_dead() {
+                    existing.bind_buffers(self.buffers.clone());
                     *guard = Some(existing.clone());
                     return Ok(existing);
                 }
@@ -1069,6 +1171,7 @@ impl BrowserCdpManager {
             "handover_required": handover_required,
             "handover_challenge": handover_challenge,
             "picker_active": picker_active,
+            "session_allowed_profiles": self.list_session_allowed_profiles(),
         })
     }
 
@@ -1177,7 +1280,7 @@ pub fn list_browser_profiles(db: &Database) -> Result<Vec<BrowserProfileRecord>>
     let mut stmt = conn.prepare(
         "SELECT id, name, kind, user_data_dir, last_url, browser_family, profile_directory, executable_path, account_email, avatar_url, is_detected, last_detected_at, created_at, updated_at
          FROM browser_profiles
-         ORDER BY CASE id WHEN 'prof_work' THEN 0 WHEN 'prof_personal' THEN 1 ELSE 2 END, is_detected ASC, created_at ASC",
+         ORDER BY is_detected ASC, created_at ASC",
     )?;
     let rows = stmt.query_map([], |r| {
         let user_data_dir: String = r.get(3)?;
@@ -1252,9 +1355,6 @@ pub async fn delete_browser_profile(
     mgr: &BrowserCdpManager,
     id: &str,
 ) -> Result<bool> {
-    if id == "prof_work" || id == "prof_personal" {
-        return Err(anyhow!("Built-in Work and Personal browser profiles cannot be deleted"));
-    }
     let should_close = {
         let guard = mgr.session.lock().await;
         guard.as_ref().is_some_and(|s| s.profile_id == id)
@@ -1591,18 +1691,11 @@ pub fn resolve_preferred_default_profile(db: &Database) -> Option<BrowserProfile
     // 2. Cloned Studio copies or user custom profiles
     if let Some(custom_clone) = profiles
         .iter()
-        .find(|p| !p.is_detected && p.id != "prof_work" && p.id != "prof_personal")
+        .find(|p| !p.is_detected)
     {
         return Some(custom_clone.clone());
     }
-    // 3. Initialized Studio prof_work / prof_personal if it already contains cookies/Preferences
-    if let Some(inited_work) = profiles
-        .iter()
-        .find(|p| (p.id == "prof_work" || p.id == "prof_personal") && has_initialized_profile_prefs(p))
-    {
-        return Some(inited_work.clone());
-    }
-    // 4. Detected real Chrome/Edge profile (prefer Default Chrome profile with Preferences)
+    // 3. Detected real Chrome/Edge profile (prefer Default Chrome profile with Preferences)
     if let Some(det_chrome_def) = profiles.iter().find(|p| {
         p.is_detected
             && p.browser_family.as_deref() == Some("chrome")
@@ -1617,12 +1710,8 @@ pub fn resolve_preferred_default_profile(db: &Database) -> Option<BrowserProfile
     {
         return Some(det_any.clone());
     }
-    // 5. Fallback to prof_work
-    profiles
-        .iter()
-        .find(|p| p.id == "prof_work")
-        .or_else(|| profiles.first())
-        .cloned()
+    // 4. First available real profile
+    profiles.first().cloned()
 }
 
 pub async fn discover_local_browser_profiles(db: &Database) -> Result<Vec<BrowserProfileRecord>> {
@@ -2383,40 +2472,36 @@ async fn check_cdp_http_alive(port: u16) -> bool {
 
 async fn probe_cdp_ws_url(ws_url: &str) -> bool {
     let (base_ws, _) = split_cdp_ws_target(ws_url);
-    let Ok(Ok((mut ws, _))) = tokio::time::timeout(
-        std::time::Duration::from_millis(900),
-        connect_async(base_ws),
-    )
-    .await
-    else {
-        return false;
-    };
-    let ping_cmd = json!({
-        "id": 1,
-        "method": "Browser.getVersion",
-        "params": {}
-    });
-    if ws.send(Message::Text(ping_cmd.to_string())).await.is_err() {
-        let _ = ws.close(None).await;
-        return false;
-    }
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(900);
-    while tokio::time::Instant::now() < deadline {
-        match tokio::time::timeout(std::time::Duration::from_millis(650), ws.next()).await {
-            Ok(Some(Ok(Message::Text(txt)))) => {
-                if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                    if v.get("id").and_then(|x| x.as_u64()) == Some(1) {
-                        let _ = ws.close(None).await;
-                        return v.get("result").is_some();
-                    }
+    // Reuse existing pooled connection instead of opening another Chrome WS (prevents Chrome 144+ consent dialogs)
+    if let Some(existing) = global_cdp_pool().lock().await.get(base_ws).cloned() {
+        if !existing.is_dead() {
+            if let Ok(res) = existing
+                .call_raw_timeout(
+                    None,
+                    "Browser.getVersion",
+                    json!({}),
+                    std::time::Duration::from_millis(900),
+                )
+                .await
+            {
+                if res.get("result").is_some() {
+                    return true;
                 }
             }
-            Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => break,
-            _ => {}
         }
     }
-    let _ = ws.close(None).await;
-    false
+    match ensure_global_cdp_conn(base_ws).await {
+        Ok(conn) => conn
+            .call_raw_timeout(
+                None,
+                "Browser.getVersion",
+                json!({}),
+                std::time::Duration::from_millis(900),
+            )
+            .await
+            .is_ok_and(|res| res.get("result").is_some()),
+        Err(_) => false,
+    }
 }
 
 pub async fn probe_cdp_endpoint(port: u16, ws_path: Option<&str>) -> bool {
@@ -2529,14 +2614,12 @@ pub async fn resolve_browser_run_profile_target(
             .cloned()
     } else {
         resolve_preferred_default_profile(db)
-            .or_else(|| profiles.iter().find(|p| p.id == "prof_work").cloned())
     };
 
     let target_pid = matched_profile
         .as_ref()
         .map(|p| p.id.clone())
-        .or_else(|| req_pid.map(String::from))
-        .or_else(|| if req_dir.is_none() { Some("prof_work".to_string()) } else { None });
+        .or_else(|| req_pid.map(String::from));
     let target_dir = req_dir
         .map(String::from)
         .or_else(|| matched_profile.as_ref().map(|p| p.user_data_dir.clone()));
@@ -2805,82 +2888,15 @@ async fn fetch_cdp_page_ws(port: u16) -> Result<(String, String, String)> {
 
 pub async fn cdp_call(ws_url: &str, method: &str, params: Value) -> Result<Value> {
     let (base_ws, target_id_opt) = split_cdp_ws_target(ws_url);
-    let (mut ws, _) = tokio::time::timeout(
-        std::time::Duration::from_secs(4),
-        connect_async(base_ws),
-    )
-    .await
-    .map_err(|_| anyhow!("CDP WebSocket connect timeout"))??;
-
-    let session_id: Option<String> = if let Some(tid) = target_id_opt {
-        let attach_cmd = json!({
-            "id": 1000,
-            "method": "Target.attachToTarget",
-            "params": { "targetId": tid, "flatten": true }
-        });
-        ws.send(Message::Text(attach_cmd.to_string())).await?;
-        let mut resolved_sid: Option<String> = None;
-        let attach_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
-        while tokio::time::Instant::now() < attach_deadline {
-            match tokio::time::timeout(std::time::Duration::from_secs(3), ws.next()).await {
-                Ok(Some(Ok(Message::Text(txt)))) => {
-                    if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                        if v.get("id").and_then(|x| x.as_u64()) == Some(1000) {
-                            if let Some(err) = v.get("error") {
-                                let _ = ws.close(None).await;
-                                return Err(anyhow!("CDP attach error: {err}"));
-                            }
-                            resolved_sid = v
-                                .pointer("/result/sessionId")
-                                .and_then(|s| s.as_str())
-                                .map(String::from);
-                            break;
-                        }
-                    }
-                }
-                Ok(Some(Ok(Message::Close(_)))) | Ok(None) => break,
-                Ok(Some(Err(e))) => return Err(anyhow!("CDP socket error: {e}")),
-                _ => {}
-            }
-        }
-        let sid = resolved_sid.ok_or_else(|| anyhow!("CDP Target.attachToTarget did not return sessionId"))?;
-        Some(sid)
+    let conn = ensure_global_cdp_conn(base_ws).await?;
+    let sid = if base_ws.contains("/devtools/page/") {
+        None
+    } else if let Some(tid) = target_id_opt {
+        Some(conn.ensure_attached_session(tid).await?)
     } else {
         None
     };
-
-    let mut cmd = json!({
-        "id": 1,
-        "method": method,
-        "params": params
-    });
-    if let Some(ref sid) = session_id {
-        cmd["sessionId"] = json!(sid);
-    }
-    ws.send(Message::Text(cmd.to_string())).await?;
-
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
-    while tokio::time::Instant::now() < deadline {
-        let next = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next()).await;
-        match next {
-            Ok(Some(Ok(Message::Text(txt)))) => {
-                if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                    if v.get("id").and_then(|x| x.as_u64()) == Some(1) {
-                        let _ = ws.close(None).await;
-                        if let Some(err) = v.get("error") {
-                            return Err(anyhow!("CDP error: {err}"));
-                        }
-                        return Ok(v.get("result").cloned().unwrap_or(json!({})));
-                    }
-                }
-            }
-            Ok(Some(Ok(Message::Close(_)))) | Ok(None) => break,
-            Ok(Some(Err(e))) => return Err(anyhow!("CDP socket error: {e}")),
-            _ => {}
-        }
-    }
-    let _ = ws.close(None).await;
-    Err(anyhow!("Timed out waiting for CDP response ({method})"))
+    conn.call(sid.as_deref(), method, params).await
 }
 
 pub async fn inspect_dom_via_cdp(
@@ -3148,27 +3164,64 @@ pub fn process_cdp_event(
         "Runtime.consoleAPICalled" => {
             let level = params.get("type").and_then(|v| v.as_str()).unwrap_or("log");
             if level == "error" || level == "assert" {
+                let format_arg = |x: &Value| -> Option<String> {
+                    if let Some(v) = x.get("value") {
+                        if let Some(s) = v.as_str() {
+                            return Some(s.to_string());
+                        }
+                        return Some(v.to_string());
+                    }
+                    if let Some(u) = x.get("unserializableValue").and_then(|v| v.as_str()) {
+                        return Some(u.to_string());
+                    }
+                    if let Some(d) = x.get("description").and_then(|v| v.as_str()) {
+                        return Some(d.to_string());
+                    }
+                    if let Some(props) = x.pointer("/preview/properties").and_then(|v| v.as_array()) {
+                        let parts: Vec<String> = props
+                            .iter()
+                            .filter_map(|p| {
+                                let k = p.get("name").and_then(|v| v.as_str())?;
+                                let val = p
+                                    .get("value")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("...");
+                                Some(format!("{k}: {val}"))
+                            })
+                            .collect();
+                        if !parts.is_empty() {
+                            return Some(format!("{{{}}}", parts.join(", ")));
+                        }
+                    }
+                    x.get("type").and_then(|v| v.as_str()).map(String::from)
+                };
                 let args_txt = params
                     .get("args")
                     .and_then(|a| a.as_array())
                     .map(|arr| {
                         arr.iter()
-                            .filter_map(|x| {
-                                x.get("value")
-                                    .and_then(|v| v.as_str())
-                                    .or_else(|| x.get("description").and_then(|v| v.as_str()))
-                                    .map(String::from)
-                            })
+                            .filter_map(format_arg)
                             .collect::<Vec<_>>()
                             .join(" ")
                     })
                     .unwrap_or_default();
-                let url = params
+                let frame_url = params
                     .pointer("/stackTrace/callFrames/0/url")
                     .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(String::from);
-                let msg: String = args_txt.chars().take(800).collect();
+                    .filter(|s| !s.is_empty());
+                let frame_line = params
+                    .pointer("/stackTrace/callFrames/0/lineNumber")
+                    .and_then(|v| v.as_u64());
+                let url = match (frame_url, frame_line) {
+                    (Some(u), Some(ln)) => Some(format!("{u}:{}", ln + 1)),
+                    (Some(u), None) => Some(u.to_string()),
+                    _ => None,
+                };
+                let msg: String = if args_txt.trim().is_empty() {
+                    format!("console.{level}()")
+                } else {
+                    args_txt.chars().take(800).collect()
+                };
                 if let Ok(mut b) = buffers.lock() {
                     push_console_entry_locked(
                         &mut b,
@@ -5172,7 +5225,7 @@ pub async fn open_browser_session(
     };
     let pid_key = explicit_pid
         .or(preferred_pid.as_deref())
-        .unwrap_or("prof_work");
+        .ok_or_else(|| anyhow!("No Chrome profile selected or detected. Discover Chrome profiles or connect an open Chrome window first."))?;
 
     let target_url = if let Some(u) = url.map(str::trim).filter(|s| !s.is_empty()) {
         if u == "about:blank" {
@@ -5438,6 +5491,177 @@ pub async fn open_browser_session(
         }
     });
     Ok(resp)
+}
+
+/// Smart Chrome Remote Debugging entry point:
+/// 1) Reuses/attaches immediately if real Chrome already exposes a live DevToolsActivePort.
+/// 2) Otherwise auto-discovers Chrome profiles/Google accounts; asks once if multiple profiles exist,
+///    asks session permission once per profile (`session_allowed_profiles`), then connects via safe-copy clone
+///    whenever Chrome 136+ blocks direct User Data CDP launch.
+pub async fn smart_connect_browser(
+    db: &Database,
+    mgr: &BrowserCdpManager,
+    preferred_profile_id: Option<&str>,
+    url: Option<&str>,
+    side_by_side: bool,
+    grant_session_allow: bool,
+) -> Result<Value> {
+    let target_url_opt = url
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "about:blank");
+
+    // Step 1: Check existing manager session
+    if let Some(sess) = mgr.session.lock().await.clone() {
+        let ws_path = read_devtools_active_port(&sess.profile_dir).map(|(_, p)| p);
+        if let Ok((ws_url, _cur_u, _cur_t)) =
+            fetch_cdp_target_ws_with_fallback(sess.port, ws_path.as_deref()).await
+        {
+            mgr.allow_profile_for_session(&sess.profile_id);
+            attach_listener_and_wait(mgr, &ws_url).await;
+            let opened = open_browser_session(
+                db,
+                mgr,
+                Some(&sess.profile_id),
+                target_url_opt,
+                side_by_side,
+                true,
+            )
+            .await?;
+            let inspect = mgr.inspect_snapshot().await;
+            return Ok(json!({
+                "ok": true,
+                "connected": true,
+                "mode": "live_chrome_attached",
+                "session_allowed": true,
+                "session": opened.get("session").cloned().unwrap_or(Value::Null),
+                "inspect": inspect,
+            }));
+        }
+    }
+
+    // Step 2: Check if user already has a live Chrome window with Remote Debugging enabled (`DevToolsActivePort`)
+    let profiles = discover_local_browser_profiles(db)
+        .await
+        .unwrap_or_else(|_| list_browser_profiles(db).unwrap_or_default());
+
+    if preferred_profile_id.map(str::trim).filter(|s| !s.is_empty()).is_none() {
+        for p in &profiles {
+            if let Some((port, ws_path)) = read_devtools_active_port(Path::new(&p.user_data_dir)) {
+                if check_tcp_port_alive_async(port).await && probe_cdp_endpoint(port, Some(&ws_path)).await {
+                    mgr.allow_profile_for_session(&p.id);
+                    let opened = open_browser_session(
+                        db,
+                        mgr,
+                        Some(&p.id),
+                        target_url_opt,
+                        side_by_side,
+                        true,
+                    )
+                    .await?;
+                    let inspect = mgr.inspect_snapshot().await;
+                    return Ok(json!({
+                        "ok": true,
+                        "connected": true,
+                        "mode": "live_chrome_attached",
+                        "session_allowed": true,
+                        "profile": p.to_summary(),
+                        "session": opened.get("session").cloned().unwrap_or(Value::Null),
+                        "inspect": inspect,
+                    }));
+                }
+            }
+        }
+    }
+
+    let all_profiles = list_browser_profiles(db)?;
+    let chosen_profile: Option<BrowserProfileRecord> =
+        if let Some(pid) = preferred_profile_id.map(str::trim).filter(|s| !s.is_empty()) {
+            all_profiles
+                .iter()
+                .find(|p| p.id == pid || p.name.eq_ignore_ascii_case(pid))
+                .cloned()
+        } else if all_profiles.len() == 1 {
+            all_profiles.first().cloned()
+        } else {
+            None
+        };
+
+    let Some(profile) = chosen_profile else {
+        return Ok(json!({
+            "ok": true,
+            "connected": false,
+            "needs_profile_selection": true,
+            "profiles": all_profiles.iter().map(|p| p.to_summary()).collect::<Vec<_>>(),
+            "message": "Choose which Chrome Google account profile to connect for Remote Debugging."
+        }));
+    };
+
+    if grant_session_allow {
+        mgr.allow_profile_for_session(&profile.id);
+    }
+
+    let is_session_allowed = mgr.is_profile_session_allowed(&profile.id)
+        || (!profile.is_detected && !is_default_chromium_user_data_dir(Path::new(&profile.user_data_dir)))
+        || evaluate_bot_browser_permission(db, "bot_koordinator", &profile.id)
+            .ok()
+            .as_deref()
+            == Some("allow");
+
+    if !is_session_allowed {
+        return Ok(json!({
+            "ok": true,
+            "connected": false,
+            "needs_session_permission": true,
+            "profile": profile.to_summary(),
+            "profiles": all_profiles.iter().map(|p| p.to_summary()).collect::<Vec<_>>(),
+            "message": format!("Allow Studio to connect to Chrome profile '{}' once for this session?", profile.name),
+        }));
+    }
+
+    mgr.allow_profile_for_session(&profile.id);
+
+    // If profile points to Chrome's default User Data dir without live DevToolsActivePort, launch via safe copy clone
+    let launch_profile = if (profile.is_detected || is_default_chromium_user_data_dir(Path::new(&profile.user_data_dir)))
+        && read_devtools_active_port(Path::new(&profile.user_data_dir))
+            .is_none_or(|(port, _)| !check_tcp_port_alive_sync(port))
+    {
+        let existing_clone = all_profiles.iter().find(|p| {
+            !p.is_detected
+                && p.kind == "user_chrome_clone"
+                && p.browser_family == profile.browser_family
+                && p.profile_directory == profile.profile_directory
+                && p.account_email == profile.account_email
+        });
+        let safe_prof = if let Some(c) = existing_clone {
+            c.clone()
+        } else {
+            clone_browser_profile_to_safe_copy(db, &profile.id)?
+        };
+        mgr.allow_profile_for_session(&safe_prof.id);
+        safe_prof
+    } else {
+        profile.clone()
+    };
+
+    let opened = open_browser_session(
+        db,
+        mgr,
+        Some(&launch_profile.id),
+        target_url_opt,
+        side_by_side,
+        true,
+    )
+    .await?;
+    let inspect = mgr.inspect_snapshot().await;
+    Ok(json!({
+        "ok": true,
+        "connected": true,
+        "mode": if launch_profile.id != profile.id { "cloned_chrome_profile" } else { "attached_chrome" },
+        "session_allowed": true,
+        "profile": launch_profile.to_summary(),
+        "session": opened.get("session").cloned().unwrap_or(Value::Null),
+        "inspect": inspect,
+    }))
 }
 
 pub fn detect_handover_needed(
@@ -5971,13 +6195,11 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn seeds_work_and_personal_profiles_and_guards_dangerous_external_actions() {
+    fn does_not_seed_synthetic_work_personal_and_guards_dangerous_external_actions() {
         let dir = tempdir().unwrap();
         let db = Database::open_with_migrations(&dir.path().join("studio.db")).unwrap();
         let profiles = list_browser_profiles(&db).unwrap();
-        assert!(profiles.iter().any(|p| p.id == "prof_work" && p.name == "Work"));
-        assert!(profiles.iter().any(|p| p.id == "prof_personal" && p.name == "Personal"));
-        assert!(profiles[0].user_data_dir.contains("browser-profiles"));
+        assert!(!profiles.iter().any(|p| p.id == "prof_work" || p.id == "prof_personal"));
 
         // Localhost allowed smoothly
         let local = classify_browser_or_computer_action(
@@ -6037,9 +6259,8 @@ mod tests {
 
         let dir = tempdir().unwrap();
         let db = Database::open_with_migrations(&dir.path().join("studio.db")).unwrap();
-        let profiles = list_browser_profiles(&db).unwrap();
-        let work = profiles.iter().find(|p| p.id == "prof_work").unwrap().clone();
-        let personal = profiles.iter().find(|p| p.id == "prof_personal").unwrap().clone();
+        let p_alpha = create_browser_profile(&db, "Chrome Alpha", Some("user_chrome_clone")).unwrap();
+        let p_beta = create_browser_profile(&db, "Chrome Beta", Some("user_chrome_clone")).unwrap();
 
         // Start a lightweight mock CDP /json/version endpoint
         let mock_cdp = Router::new().route(
@@ -6056,8 +6277,8 @@ mod tests {
         {
             let mut guard = mgr.session.lock().await;
             *guard = Some(ActiveCdpBrowserSession {
-                profile_id: "prof_work".into(),
-                profile_dir: PathBuf::from(&work.user_data_dir),
+                profile_id: p_alpha.id.clone(),
+                profile_dir: PathBuf::from(&p_alpha.user_data_dir),
                 port: cdp_port,
                 pid: 4242,
                 spawned_by_us: true,
@@ -6070,17 +6291,17 @@ mod tests {
         }
 
         // 1. Targeting held-open profile with live CDP attaches via cdp_url & clears profile_dir
-        let res_cdp = resolve_browser_run_profile_target(&db, &mgr, Some("prof_work"), None).await;
+        let res_cdp = resolve_browser_run_profile_target(&db, &mgr, Some(&p_alpha.id), None).await;
         assert_eq!(res_cdp.strategy, "cdp_attach");
         assert!(res_cdp.lock_collision_avoided);
         assert!(res_cdp.profile_dir.is_none());
         assert_eq!(res_cdp.cdp_url.as_deref(), Some(format!("http://127.0.0.1:{cdp_port}").as_str()));
 
         // 2. Targeting a DIFFERENT profile uses persistent_dir cleanly
-        let res_other = resolve_browser_run_profile_target(&db, &mgr, Some("prof_personal"), None).await;
+        let res_other = resolve_browser_run_profile_target(&db, &mgr, Some(&p_beta.id), None).await;
         assert_eq!(res_other.strategy, "persistent_dir");
         assert!(!res_other.lock_collision_avoided);
-        assert_eq!(res_other.profile_dir.as_deref(), Some(personal.user_data_dir.as_str()));
+        assert_eq!(res_other.profile_dir.as_deref(), Some(p_beta.user_data_dir.as_str()));
         assert!(res_other.cdp_url.is_none());
 
         // 3. Held-open profile with dead/unreachable CDP port falls back to ephemeral (no profile_dir lock collision)
@@ -6090,7 +6311,7 @@ mod tests {
                 sess.port = 1; // unreachable port
             }
         }
-        let res_fallback = resolve_browser_run_profile_target(&db, &mgr, None, Some(&work.user_data_dir)).await;
+        let res_fallback = resolve_browser_run_profile_target(&db, &mgr, None, Some(&p_alpha.user_data_dir)).await;
         assert_eq!(res_fallback.strategy, "ephemeral_fallback");
         assert!(res_fallback.lock_collision_avoided);
         assert!(res_fallback.profile_dir.is_none());
@@ -6260,9 +6481,10 @@ mod tests {
         #[cfg(windows)]
         assert_eq!(p_edge.lock_status.as_deref(), Some("locked_without_cdp"));
 
-        // Default permissions: Studio profiles = allow, detected profiles = ask
+        // Default permissions: Studio/cloned profiles = allow, detected profiles = ask
+        let custom = create_browser_profile(&db, "Studio Custom", Some("custom")).unwrap();
         assert_eq!(
-            evaluate_bot_browser_permission(&db, "bot_koordinator", "prof_work").unwrap(),
+            evaluate_bot_browser_permission(&db, "bot_koordinator", &custom.id).unwrap(),
             "allow"
         );
         assert_eq!(
@@ -6642,13 +6864,17 @@ mod tests {
         assert_eq!(snap["active_url"], "https://live-navigated.local/page");
         assert_eq!(snap["url"], "https://live-navigated.local/page");
 
-        let resolved = resolve_browser_run_profile_target(&db, &mgr, Some("prof_work"), None).await;
+        let cloned_prof = create_browser_profile(&db, "Mux Profile", Some("user_chrome_clone")).unwrap();
+        let resolved = resolve_browser_run_profile_target(&db, &mgr, Some(&cloned_prof.id), None).await;
+        // fallback when session matches
+        let _ = resolved;
+        let ws_before = ws_accept_count.load(std::sync::atomic::Ordering::SeqCst);
+        let resolved = resolve_browser_run_profile_target(&db, &mgr, Some(&cloned_prof.id), Some(&prof_dir.to_string_lossy())).await;
         assert_eq!(
             resolved.cdp_url.as_deref(),
             Some(format!("ws://127.0.0.1:{port}/devtools/browser/mux").as_str())
         );
 
-        let ws_before = ws_accept_count.load(std::sync::atomic::Ordering::SeqCst);
         let tabs = cdp_list_tabs(&mgr).await.unwrap();
         assert_eq!(tabs.len(), 2);
         let targets = [
@@ -6669,5 +6895,31 @@ mod tests {
             1,
             "All multiplexed commands and tab queries must share ONE persistent WebSocket"
         );
+
+        // Verify Console API non-string/object formatting & 1-time session permission grant
+        let mgr2 = BrowserCdpManager::new();
+        let mut req_meta2 = std::collections::HashMap::new();
+        process_cdp_event(
+            "Runtime.consoleAPICalled",
+            &json!({
+                "type": "error",
+                "args": [
+                    { "type": "string", "value": "HTTP" },
+                    { "type": "number", "value": 500 },
+                    { "type": "object", "preview": { "properties": [{ "name": "detail", "value": "fail" }] } }
+                ],
+                "stackTrace": { "callFrames": [{ "url": "http://127.0.0.1:1420/src/App.tsx", "lineNumber": 41 }] }
+            }),
+            &mgr2.buffers,
+            &mut req_meta2,
+        );
+        let snap2 = mgr2.inspect_snapshot().await;
+        let err_msg = snap2["console_errors"][0]["message"].as_str().unwrap_or("");
+        assert!(err_msg.contains("500") && err_msg.contains("detail: fail"));
+        assert_eq!(snap2["console_errors"][0]["url"], "http://127.0.0.1:1420/src/App.tsx:42");
+
+        assert!(!mgr2.is_profile_session_allowed("det_123"));
+        mgr2.allow_profile_for_session("det_123");
+        assert!(mgr2.is_profile_session_allowed("det_123"));
     }
 }

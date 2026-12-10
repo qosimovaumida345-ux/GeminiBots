@@ -29,7 +29,7 @@ export const STUDIO_MODEL_SPECS: StudioModelSpec[] = [
     max_output_tokens: 65_536,
     supports_vision: false,
     supports_reasoning: true,
-    supported_reasoning_efforts: ['off', 'low', 'medium', 'high', 'xhigh', 'max'],
+    supported_reasoning_efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
     default_reasoning_effort: 'high',
     description: 'Flagship frontier model for complex architecture, deep reasoning, and full-repo engineering.',
   },
@@ -41,7 +41,7 @@ export const STUDIO_MODEL_SPECS: StudioModelSpec[] = [
     max_output_tokens: 65_536,
     supports_vision: false,
     supports_reasoning: true,
-    supported_reasoning_efforts: ['off', 'low', 'medium', 'high', 'xhigh', 'max'],
+    supported_reasoning_efforts: ['off', 'low', 'medium', 'high', 'max'],
     default_reasoning_effort: 'high',
     description: 'High-precision coding specialist built for multi-file refactors and hard debugging.',
   },
@@ -50,7 +50,7 @@ export const STUDIO_MODEL_SPECS: StudioModelSpec[] = [
     name: 'Gemini 4 Neon',
     brand: 'gemini',
     context_length: 1_048_576,
-    max_output_tokens: 65_536,
+    max_output_tokens: 32_768,
     supports_vision: false,
     supports_reasoning: true,
     supported_reasoning_efforts: ['off', 'low', 'medium', 'high'],
@@ -65,7 +65,7 @@ export const STUDIO_MODEL_SPECS: StudioModelSpec[] = [
     max_output_tokens: 32_768,
     supports_vision: false,
     supports_reasoning: true,
-    supported_reasoning_efforts: ['off', 'low', 'medium', 'high'],
+    supported_reasoning_efforts: ['low', 'medium', 'high'],
     default_reasoning_effort: 'medium',
     description: 'Compact software-engineering specialist tuned for targeted patches and test suites.',
   },
@@ -74,7 +74,7 @@ export const STUDIO_MODEL_SPECS: StudioModelSpec[] = [
     name: 'Gemini 4 Hydrogen',
     brand: 'gemini',
     context_length: 1_048_576,
-    max_output_tokens: 32_768,
+    max_output_tokens: 16_384,
     supports_vision: true,
     supports_reasoning: true,
     supported_reasoning_efforts: ['off', 'low', 'medium', 'high'],
@@ -101,7 +101,7 @@ export const STUDIO_MODEL_SPECS: StudioModelSpec[] = [
     max_output_tokens: 32_768,
     supports_vision: true,
     supports_reasoning: true,
-    supported_reasoning_efforts: ['off', 'low', 'medium', 'high', 'xhigh'],
+    supported_reasoning_efforts: ['off', 'medium', 'high', 'xhigh'],
     default_reasoning_effort: 'medium',
     description: 'Precision multimodal model for screenshot analysis, UI verification, and creative craft.',
   },
@@ -124,9 +124,9 @@ export const GEMINI_4_NIM_MODEL_MAP: Record<string, string> = {
 export const MODEL_MAX_OUTPUT_BY_DISPLAY_ID: Record<string, number> = {
   'gemini-4-kripton': 65_536,
   'gemini-4-carbon': 65_536,
-  'gemini-4-neon': 65_536,
+  'gemini-4-neon': 32_768,
   'gemini-4-argon': 32_768,
-  'gemini-4-hydrogen': 32_768,
+  'gemini-4-hydrogen': 16_384,
   'claude-opus-5-5': 65_536,
   'claude-fable-5-2': 32_768,
   'gemini-4-ultra': 65_536,
@@ -252,8 +252,8 @@ export function applySafeSamplingDefaults(payload: Record<string, unknown>): voi
 
   payload.temperature =
     typeof payload.temperature === 'number'
-      ? Math.min(0.85, Math.max(0.05, payload.temperature))
-      : 0.6;
+      ? Math.min(1.0, Math.max(0.05, payload.temperature))
+      : 0.92;
   payload.top_p =
     typeof payload.top_p === 'number'
       ? Math.min(0.95, Math.max(0.1, payload.top_p))
@@ -286,15 +286,15 @@ export function buildNimUpstreamPayload(
   } else {
     upstreamPayload.max_tokens = Math.max(1, Math.floor(upstreamPayload.max_tokens));
   }
-  const upstreamNimEffort: 'low' | 'medium' | 'high' =
+  const enableThinking = effectiveEffort !== 'off';
+  const upstreamNimEffort: 'low' | 'medium' | 'high' | null =
     effectiveEffort === 'off'
-      ? 'low'
+      ? null
       : effectiveEffort === 'xhigh' || effectiveEffort === 'max' || effectiveEffort === 'adaptive'
         ? 'high'
         : effectiveEffort;
-  const enableThinking = effectiveEffort !== 'off' && effectiveEffort !== 'low';
 
-  if (LOW_LATENCY_REASONING_MODELS.has(upstreamModel)) {
+  if (upstreamNimEffort && LOW_LATENCY_REASONING_MODELS.has(upstreamModel)) {
     upstreamPayload.reasoning_effort = upstreamNimEffort;
   } else {
     delete upstreamPayload.reasoning_effort;

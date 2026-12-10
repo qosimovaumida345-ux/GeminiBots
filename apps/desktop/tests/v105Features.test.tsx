@@ -19,6 +19,7 @@ import {
 } from '../src/lib/i18n';
 import {
   APP_VERSION,
+  DEFAULT_CREATIVE_TEMPERATURE,
   formatModelDisplayName,
   getDefaultMaxOutputForModel,
   getSupportedReasoningEfforts,
@@ -38,20 +39,20 @@ describe('v1.0.5+ Studio Polish, Models, i18n, Live Cursors, Chrome Extension & 
     expect(formatModelDisplayName('claude-opus-5-5')).toBe('Claude Opus 5.5');
     expect(formatModelDisplayName('claude-fable-5-2')).toBe('Claude Fable 5.2');
 
+    expect(DEFAULT_CREATIVE_TEMPERATURE).toBe(0.92);
     expect(getDefaultMaxOutputForModel('gemini-4-kripton')).toBe(65536);
     expect(getDefaultMaxOutputForModel('claude-opus-5-5')).toBe(65536);
-    expect(getDefaultMaxOutputForModel('gemini-4-hydrogen')).toBe(32768);
+    expect(getDefaultMaxOutputForModel('gemini-4-hydrogen')).toBe(16384);
     expect(getSupportedReasoningEfforts('gemini-4-kripton')).toEqual([
-      'off',
       'low',
       'medium',
       'high',
       'xhigh',
       'max',
-      'adaptive',
     ]);
-    expect(getSupportedReasoningEfforts('claude-opus-5-5')).toContain('adaptive');
+    expect(getSupportedReasoningEfforts('claude-opus-5-5')).toContain('xhigh');
     expect(getSupportedReasoningEfforts('claude-opus-5-5')).toContain('max');
+    expect(getSupportedReasoningEfforts('gpt-4o')).toEqual([]);
 
     const geminiLogo = renderToStaticMarkup(
       React.createElement(ModelBrandLogo, { modelId: 'gemini-4-kripton', size: 16 }),

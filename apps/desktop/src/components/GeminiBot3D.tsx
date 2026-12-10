@@ -22,7 +22,17 @@ export type BotShape =
   | 'alien'
   | 'robot'
   | 'crown'
-  | 'spiral';
+  | 'spiral'
+  | 'aurora_kite'
+  | 'frost_flake'
+  | 'nebula_orb'
+  | 'cyber_owl'
+  | 'mecha_helm'
+  | 'lotus_bloom'
+  | 'comet_drop'
+  | 'citadel_crest'
+  | 'quantum_ring'
+  | 'valkyrie_wing';
 
 export type BotFinish =
   | 'studio_obsidian'
@@ -39,7 +49,14 @@ export type BotFinish =
   | 'violet_nebula'
   | 'obsidian_prism'
   | 'sakura_rose'
-  | 'gold_aurelia';
+  | 'gold_aurelia'
+  | 'glacier_frost'
+  | 'aurora_crystal'
+  | 'champagne_gold'
+  | 'starlight_pearl'
+  | 'cryo_mint'
+  | 'midnight_velvet'
+  | 'frost_sapphire';
 
 export type BotMood =
   | 'idle'
@@ -177,6 +194,56 @@ export const BOT_SHAPES: { id: BotShape; label: string; path: string }[] = [
     id: 'spiral',
     label: 'Orbit',
     path: 'M60 16 C83 14 100 32 100 54 C100 78 82 96 58 96 C34 96 18 80 18 57 C18 35 37 18 60 16 Z',
+  },
+  {
+    id: 'aurora_kite',
+    label: 'Aurora Kite',
+    path: 'M60 13 L99 44 L86 85 Q60 100 34 85 L21 44 Z',
+  },
+  {
+    id: 'frost_flake',
+    label: 'Frost Star',
+    path: 'M60 14 L72 28 L93 26 L88 46 L102 58 L88 70 L93 88 L72 86 L60 99 L48 86 L27 88 L32 70 L18 58 L32 46 L27 26 L48 28 Z',
+  },
+  {
+    id: 'nebula_orb',
+    label: 'Nebula',
+    path: 'M60 17 C81 17 97 30 98 48 C105 56 104 68 95 75 C87 91 74 97 60 97 C46 97 33 91 25 75 C16 68 15 56 22 48 C23 30 39 17 60 17 Z',
+  },
+  {
+    id: 'cyber_owl',
+    label: 'Cyber Owl',
+    path: 'M24 22 L43 30 Q60 22 77 30 L96 22 L100 56 Q100 94 60 97 Q20 94 20 56 Z',
+  },
+  {
+    id: 'mecha_helm',
+    label: 'Vanguard',
+    path: 'M36 18 L84 18 L99 39 L95 78 L75 95 L45 95 L25 78 L21 39 Z',
+  },
+  {
+    id: 'lotus_bloom',
+    label: 'Lotus',
+    path: 'M60 14 C73 24 81 26 95 29 C102 44 102 68 89 83 C78 94 68 97 60 97 C52 97 42 94 31 83 C18 68 18 44 25 29 C39 26 47 24 60 14 Z',
+  },
+  {
+    id: 'comet_drop',
+    label: 'Comet',
+    path: 'M60 14 Q89 24 97 52 C102 76 84 96 60 96 C36 96 18 76 23 52 Q31 24 60 14 Z',
+  },
+  {
+    id: 'citadel_crest',
+    label: 'Citadel',
+    path: 'M28 21 L44 21 L49 29 L71 29 L76 21 L92 21 Q101 34 99 64 Q97 92 60 97 Q23 92 21 64 Q19 34 28 21 Z',
+  },
+  {
+    id: 'quantum_ring',
+    label: 'Quantum',
+    path: 'M42 18 L78 18 Q100 22 100 44 L100 68 Q100 94 74 96 L46 96 Q20 94 20 68 L20 44 Q20 22 42 18 Z',
+  },
+  {
+    id: 'valkyrie_wing',
+    label: 'Valkyrie',
+    path: 'M17 28 L42 36 Q60 19 78 36 L103 28 L94 67 Q84 94 60 97 Q36 94 26 67 Z',
   },
 ];
 
@@ -399,6 +466,101 @@ export const BOT_FINISHES: FinishPalette[] = [
     eyeColor: '#E0F2FE',
     catchlight: 'rgba(125, 211, 252, 0.78)',
   },
+  {
+    id: 'glacier_frost',
+    label: 'Glacier Frost',
+    swatch: 'linear-gradient(135deg, #E0F2FE, #7DD3FC 55%, #0284C7)',
+    top: '#E0F2FE',
+    mid: '#7DD3FC',
+    bottom: '#0284C7',
+    rim: 'rgba(248, 252, 255, 0.85)',
+    visorFill: 'rgba(8, 28, 48, 0.42)',
+    visorStroke: 'rgba(224, 242, 254, 0.58)',
+    eyeColor: '#FFFFFF',
+    catchlight: 'rgba(224, 242, 254, 0.94)',
+    animated: true,
+    cycleHues: ['#E0F2FE', '#38BDF8', '#7DD3FC'],
+  },
+  {
+    id: 'aurora_crystal',
+    label: 'Aurora Crystal',
+    swatch: 'linear-gradient(135deg, #22D3EE, #34D399 50%, #A78BFA)',
+    top: '#22D3EE',
+    mid: '#34D399',
+    bottom: '#6366F1',
+    rim: 'rgba(167, 243, 208, 0.72)',
+    visorFill: 'rgba(10, 18, 34, 0.48)',
+    visorStroke: 'rgba(167, 243, 208, 0.36)',
+    eyeColor: '#ECFEFF',
+    catchlight: 'rgba(110, 231, 183, 0.88)',
+    animated: true,
+    cycleHues: ['#22D3EE', '#34D399', '#818CF8'],
+  },
+  {
+    id: 'champagne_gold',
+    label: 'Champagne Gold',
+    swatch: 'linear-gradient(135deg, #FEF3C7, #FBBF24 52%, #B45309)',
+    top: '#FEF3C7',
+    mid: '#F59E0B',
+    bottom: '#92400E',
+    rim: 'rgba(254, 243, 199, 0.78)',
+    visorFill: 'rgba(24, 16, 8, 0.52)',
+    visorStroke: 'rgba(253, 230, 138, 0.45)',
+    eyeColor: '#FFFBEB',
+    catchlight: 'rgba(253, 224, 71, 0.88)',
+  },
+  {
+    id: 'starlight_pearl',
+    label: 'Starlight Pearl',
+    swatch: 'linear-gradient(135deg, #F5F3FF, #BAE6FD 55%, #C4B5FD)',
+    top: '#F5F3FF',
+    mid: '#E0F2FE',
+    bottom: '#A5B4FC',
+    rim: 'rgba(255, 255, 255, 0.88)',
+    visorFill: 'rgba(15, 23, 42, 0.28)',
+    visorStroke: 'rgba(186, 230, 253, 0.55)',
+    eyeColor: '#0F172A',
+    catchlight: 'rgba(255, 255, 255, 0.92)',
+  },
+  {
+    id: 'cryo_mint',
+    label: 'Cryo Mint',
+    swatch: 'linear-gradient(135deg, #99F6E4, #2DD4BF 52%, #0F766E)',
+    top: '#99F6E4',
+    mid: '#14B8A6',
+    bottom: '#115E59',
+    rim: 'rgba(204, 251, 241, 0.72)',
+    visorFill: 'rgba(7, 25, 28, 0.48)',
+    visorStroke: 'rgba(153, 246, 228, 0.4)',
+    eyeColor: '#F0FDFA',
+    catchlight: 'rgba(94, 234, 212, 0.88)',
+  },
+  {
+    id: 'midnight_velvet',
+    label: 'Midnight Velvet',
+    swatch: 'linear-gradient(135deg, #1E1B4B, #4338CA 52%, #090A14)',
+    top: '#312E81',
+    mid: '#1E1B4B',
+    bottom: '#090A14',
+    rim: 'rgba(165, 180, 252, 0.52)',
+    visorFill: 'rgba(5, 7, 18, 0.62)',
+    visorStroke: 'rgba(129, 140, 248, 0.38)',
+    eyeColor: '#E0E7FF',
+    catchlight: 'rgba(165, 180, 252, 0.9)',
+  },
+  {
+    id: 'frost_sapphire',
+    label: 'Frost Sapphire',
+    swatch: 'linear-gradient(135deg, #60A5FA, #2563EB 52%, #1E3A8A)',
+    top: '#93C5FD',
+    mid: '#2563EB',
+    bottom: '#172554',
+    rim: 'rgba(191, 219, 254, 0.76)',
+    visorFill: 'rgba(10, 19, 44, 0.5)',
+    visorStroke: 'rgba(147, 197, 253, 0.44)',
+    eyeColor: '#EFF6FF',
+    catchlight: 'rgba(191, 219, 254, 0.92)',
+  },
 ];
 
 export function normalizeBotFinish(raw?: string): BotFinish {
@@ -452,7 +614,7 @@ function renderShapeAccents(
   mood: BotMood = 'idle',
   clipId?: string,
 ) {
-  const isLight = palette.id === 'ceramic_pearl';
+  const isLight = palette.id === 'ceramic_pearl' || palette.id === 'starlight_pearl';
   const lineStroke = isLight ? 'rgba(15, 23, 42, 0.16)' : 'rgba(255, 255, 255, 0.24)';
   const softFill = isLight ? 'rgba(15, 23, 42, 0.08)' : 'rgba(255, 255, 255, 0.16)';
   const earTint = isLight ? 'rgba(244, 114, 182, 0.34)' : 'rgba(253, 164, 175, 0.36)';
@@ -612,6 +774,74 @@ function renderShapeAccents(
       return (
         <g pointerEvents="none" data-accent="clover">
           <path d="M 40 27 Q 48 22 55 29 M 80 27 Q 72 22 65 29" fill="none" stroke={lineStroke} strokeWidth="1.2" strokeLinecap="round" />
+        </g>
+      );
+    case 'aurora_kite':
+      return (
+        <g pointerEvents="none" data-accent="aurora_kite">
+          <path d="M 60 15 L 60 28 M 31 44 L 89 44" fill="none" stroke={lineStroke} strokeWidth="1.15" strokeLinecap="round" />
+          <circle cx="60" cy="22" r="2.2" fill={softFill} />
+        </g>
+      );
+    case 'frost_flake':
+      return (
+        <g pointerEvents="none" data-accent="frost_flake">
+          <path d="M 60 17 L 60 27 M 32 30 L 39 36 M 88 30 L 81 36" fill="none" stroke={lineStroke} strokeWidth="1.2" strokeLinecap="round" />
+          <circle cx="60" cy="22" r="2" fill={softFill} />
+        </g>
+      );
+    case 'nebula_orb':
+      return (
+        <g pointerEvents="none" data-accent="nebula_orb">
+          <ellipse cx="60" cy="56" rx="44" ry="12" transform="rotate(-14 60 56)" fill="none" stroke={lineStroke} strokeWidth="1.2" />
+          <circle cx="96" cy="48" r="2.3" fill={softFill} />
+        </g>
+      );
+    case 'cyber_owl':
+      return (
+        <g pointerEvents="none" data-accent="cyber_owl">
+          <path d="M 27 25 L 40 31 M 93 25 L 80 31 M 55 31 L 60 36 L 65 31" fill="none" stroke={lineStroke} strokeWidth="1.3" strokeLinecap="round" />
+        </g>
+      );
+    case 'mecha_helm':
+      return (
+        <g pointerEvents="none" data-accent="mecha_helm">
+          <path d="M 43 22 L 77 22 M 60 18 L 60 32" fill="none" stroke={lineStroke} strokeWidth="1.4" strokeLinecap="round" />
+          <path d="M 24 44 L 24 68 M 96 44 L 96 68" fill="none" stroke={lineStroke} strokeWidth="1.8" strokeLinecap="round" />
+        </g>
+      );
+    case 'lotus_bloom':
+      return (
+        <g pointerEvents="none" data-accent="lotus_bloom">
+          <path d="M 60 17 C 54 24 54 30 60 33 C 66 30 66 24 60 17 Z" fill={softFill} />
+          <path d="M 33 33 Q 45 29 53 33 M 87 33 Q 75 29 67 33" fill="none" stroke={lineStroke} strokeWidth="1.1" strokeLinecap="round" />
+        </g>
+      );
+    case 'comet_drop':
+      return (
+        <g pointerEvents="none" data-accent="comet_drop">
+          <path d="M 52 20 Q 60 13 68 20" fill="none" stroke={lineStroke} strokeWidth="1.3" strokeLinecap="round" />
+          <circle cx="60" cy="24" r="2.3" fill={softFill} />
+        </g>
+      );
+    case 'citadel_crest':
+      return (
+        <g pointerEvents="none" data-accent="citadel_crest">
+          <path d="M 34 25 L 42 25 M 78 25 L 86 25 M 52 32 L 68 32" fill="none" stroke={lineStroke} strokeWidth="1.5" strokeLinecap="round" />
+        </g>
+      );
+    case 'quantum_ring':
+      return (
+        <g pointerEvents="none" data-accent="quantum_ring">
+          <circle cx="31" cy="30" r="2.1" fill={softFill} />
+          <circle cx="89" cy="30" r="2.1" fill={softFill} />
+          <path d="M 46 21 L 74 21" fill="none" stroke={lineStroke} strokeWidth="1.35" strokeLinecap="round" />
+        </g>
+      );
+    case 'valkyrie_wing':
+      return (
+        <g pointerEvents="none" data-accent="valkyrie_wing">
+          <path d="M 22 33 L 39 40 M 98 33 L 81 40 M 48 29 L 60 22 L 72 29" fill="none" stroke={lineStroke} strokeWidth="1.3" strokeLinecap="round" />
         </g>
       );
     default:

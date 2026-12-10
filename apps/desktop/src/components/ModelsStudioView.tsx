@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { CheckCircle2, Image as ImageIcon, RefreshCw, Search, Sliders } from 'lucide-react';
 import {
+  DEFAULT_CREATIVE_TEMPERATURE,
   REASONING_EFFORT_LABELS,
   formatModelDisplayName,
   getDefaultMaxOutputForModel,
@@ -107,7 +108,7 @@ export const ModelsStudioView: React.FC<Props> = ({
   }, [client]);
 
   const [customizingModel, setCustomizingModel] = useState<ModelMetadata | null>(null);
-  const [tempDraft, setTempDraft] = useState<number>(0.4);
+  const [tempDraft, setTempDraft] = useState<number>(DEFAULT_CREATIVE_TEMPERATURE);
   const [maxTokDraft, setMaxTokDraft] = useState<number>(65536);
   const [reasoningDraft, setReasoningDraft] = useState<ReasoningEffort>('high');
   const [noteDraft, setNoteDraft] = useState<string>('');
@@ -140,7 +141,7 @@ export const ModelsStudioView: React.FC<Props> = ({
     const maxOut = getDefaultMaxOutputForModel(m.id, m);
     const defaultEff = getDefaultReasoningEffortForModel(m.id, m);
     setCustomizingModel(m);
-    setTempDraft(existing?.temperature ?? 0.4);
+    setTempDraft(existing?.temperature ?? DEFAULT_CREATIVE_TEMPERATURE);
     setMaxTokDraft(existing?.max_tokens ?? maxOut);
     setReasoningDraft(existing?.reasoning_effort ?? defaultEff);
     setNoteDraft(existing?.note || '');

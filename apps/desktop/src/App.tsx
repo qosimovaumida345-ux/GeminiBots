@@ -9,11 +9,11 @@ import {
   Brain,
   CalendarClock,
   ChevronDown,
+  ChevronUp,
   Cloud,
   Code2,
   Cpu,
   Crop,
-  Crown,
   Download,
   ExternalLink,
   FileDown,
@@ -50,6 +50,7 @@ import {
   Shield,
   ShieldOff,
   SlidersHorizontal,
+  Sparkles,
   Square,
   Target,
   ThumbsDown,
@@ -646,6 +647,23 @@ function ChatFreezeOverlay() {
   );
 }
 
+const MemoizedMarkdownContent = React.memo(function MemoizedMarkdownContent({
+  content,
+  streaming,
+  botNames,
+  className = 'reading-prose',
+  testId,
+}: {
+  content: string;
+  streaming: boolean;
+  botNames: string[];
+  className?: string;
+  testId?: string;
+}) {
+  const html = useMemo(() => renderSafeMarkdown(content, streaming, botNames), [content, streaming, botNames]);
+  return <div className={className} data-testid={testId} dangerouslySetInnerHTML={{ __html: html }} />;
+});
+
 export function App() {
   const { t, locale, setLocale } = useI18n();
   const [client, setClient] = useState<RuntimeApiClient | null>(null);
@@ -691,7 +709,8 @@ export function App() {
   >({});
   const [aiHighlightRange, setAiHighlightRange] = useState<{ start: number; end: number } | null>(null);
 
-  const [selectedBotId, setSelectedBotId] = useState<string>('bot_koordinator');
+  const [selectedBotId, setSelectedBotId] = useState<string>('direct_model');
+  const [botsExpanded, setBotsExpanded] = useState<boolean>(false);
   const [selectedProviderId, setSelectedProviderId] = useState<string>('gemini_studio');
   const [selectedModelId, setSelectedModelId] = useState<string>('gemini-4-kripton');
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>(() => {
@@ -794,7 +813,7 @@ export function App() {
 
   // Wave 2: Browser Dock, Auto-Verify, Action Filmstrip, Resizable Split Workbench
   const [browserDockOpen, setBrowserDockOpen] = useState(false);
-  const [selectedBrowserProfileId, setSelectedBrowserProfileId] = useState<string>('prof_work');
+  const [selectedBrowserProfileId, setSelectedBrowserProfileId] = useState<string>('');
   const [autoVerify, setAutoVerify] = useState<boolean>(false);
   const [filmstripOpen, setFilmstripOpen] = useState<boolean>(false);
   const [previewDefaultUrl, setPreviewDefaultUrl] = useState<string | null>(null);
@@ -864,6 +883,10 @@ export function App() {
   >(new Map());
   const activeRunIdRef = useRef<string | null>(null);
   const activeRunIdByConvRef = useRef<Record<string, string | null>>({});
+  const pendingStreamDeltasRef = useRef<
+    Map<string, { convId: string; msgId: string; content: string; reasoning: string }>
+  >(new Map());
+  const streamDeltaRafRef = useRef<number | null>(null);
   const messagesByConvRef = useRef<Record<string, ChatMessage[]>>({});
   const changedFilesByConvRef = useRef<Record<string, Record<string, ChangedFileEntry>>>({});
   const workspaceRootRef = useRef<string | null>(workspaceRoot);
@@ -1056,6 +1079,67 @@ export function App() {
   const setMessages = (updater: ChatMessage[] | ((prev: ChatMessage[]) => ChatMessage[])) => {
     setMessagesForConv(activeConvIdRef.current, updater);
   };
+
+  const flushPendingStreamDeltas = (onlyConvId?: string) => {
+    const pending = pendingStreamDeltasRef.current;
+    if (pending.size === 0) return;
+    const byConv = new Map<string, Map<string, { content: string; reasoning: string }>>();
+    for (const [k, entry] of pending.entries()) {
+      if (onlyConvId && entry.convId !== onlyConvId) continue;
+      if (!entry.content && !entry.reasoning) {
+        pending.delete(k);
+        continue;
+      }
+      let msgMap = byConv.get(entry.convId);
+      if (!msgMap) {
+        msgMap = new Map();
+        byConv.set(entry.convId, msgMap);
+      }
+      const prevChunk = msgMap.get(entry.msgId);
+      msgMap.set(entry.msgId, {
+        content: (prevChunk?.content || '') + entry.content,
+        reasoning: (prevChunk?.reasoning || '') + entry.reasoning,
+      });
+      pending.delete(k);
+    }
+    for (const [cid, msgMap] of byConv.entries()) {
+      setMessagesForConv(cid, (prev) =>
+        prev.map((m) => {
+          const patch = msgMap.get(m.id);
+          if (!patch) return m;
+          return {
+            ...m,
+            content: patch.content ? m.content + patch.content : m.content,
+            reasoning_summary: patch.reasoning
+              ? (m.reasoning_summary || '') + patch.reasoning
+              : m.reasoning_summary,
+            streaming: true,
+          };
+        }),
+      );
+    }
+  };
+
+  useEffect(() => {
+    const handleBeforeUnload = () => {
+      const api = clientRef.current;
+      const hasActive =
+        Boolean(activeRunIdRef.current) || Object.values(activeRunIdByConvRef.current).some(Boolean);
+      if (api && hasActive) {
+        void api.handoffActiveRunsToCloud(true).catch(() => {});
+      }
+    };
+    window.addEventListener('pagehide', handleBeforeUnload);
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => {
+      window.removeEventListener('pagehide', handleBeforeUnload);
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      if (streamDeltaRafRef.current !== null) {
+        window.cancelAnimationFrame(streamDeltaRafRef.current);
+        streamDeltaRafRef.current = null;
+      }
+    };
+  }, []);
 
   const setActiveRunIdForConv = (convId: string, runId: string | null) => {
     setActiveRunIdByConv((prev) => {
@@ -2169,8 +2253,16 @@ export function App() {
   );
 
   const activeBot = useMemo(
-    () => bots.find((b) => b.id === selectedBotId) || bots[0] || null,
+    () =>
+      selectedBotId === 'direct_model'
+        ? null
+        : bots.find((b) => b.id === selectedBotId) || bots[0] || null,
     [bots, selectedBotId],
+  );
+
+  const supportedEfforts = useMemo(
+    () => getSupportedReasoningEfforts(selectedModelId, activeModelMeta),
+    [selectedModelId, activeModelMeta],
   );
 
   const activeBotAvatar = useMemo(
@@ -2709,19 +2801,41 @@ export function App() {
       } else if (ev.kind === 'token_delta') {
         if (isReplayedText) return;
         const delta = String(ev.payload?.delta || '');
-        setMessagesForConv(targetConvId, (prev) =>
-          prev.map((m) => (m.id === streamMsgId ? { ...m, content: m.content + delta, streaming: true } : m)),
-        );
+        if (!delta) return;
+        const bufKey = `${targetConvId}:${streamMsgId}`;
+        const existingBuf = pendingStreamDeltasRef.current.get(bufKey) || {
+          convId: targetConvId,
+          msgId: streamMsgId,
+          content: '',
+          reasoning: '',
+        };
+        existingBuf.content += delta;
+        pendingStreamDeltasRef.current.set(bufKey, existingBuf);
+        if (streamDeltaRafRef.current === null) {
+          streamDeltaRafRef.current = window.requestAnimationFrame(() => {
+            streamDeltaRafRef.current = null;
+            flushPendingStreamDeltas();
+          });
+        }
       } else if (ev.kind === 'reasoning_delta') {
         if (isReplayedText) return;
         const delta = String(ev.payload?.delta || '');
-        setMessagesForConv(targetConvId, (prev) =>
-          prev.map((m) =>
-            m.id === streamMsgId
-              ? { ...m, reasoning_summary: (m.reasoning_summary || '') + delta, streaming: true }
-              : m,
-          ),
-        );
+        if (!delta) return;
+        const bufKey = `${targetConvId}:${streamMsgId}`;
+        const existingBuf = pendingStreamDeltasRef.current.get(bufKey) || {
+          convId: targetConvId,
+          msgId: streamMsgId,
+          content: '',
+          reasoning: '',
+        };
+        existingBuf.reasoning += delta;
+        pendingStreamDeltasRef.current.set(bufKey, existingBuf);
+        if (streamDeltaRafRef.current === null) {
+          streamDeltaRafRef.current = window.requestAnimationFrame(() => {
+            streamDeltaRafRef.current = null;
+            flushPendingStreamDeltas();
+          });
+        }
       } else if (ev.kind === 'folder_tree_artifact' && ev.payload?.tree) {
         if (isForeground) {
           setWorkspaceTree(ev.payload.tree as FolderTreeNode);
@@ -3658,6 +3772,7 @@ export function App() {
           setConvBadgeMap((prev) => ({ ...prev, [targetConvId]: 'running' }));
         }
       } else if (ev.kind === 'run_completed') {
+        flushPendingStreamDeltas(targetConvId);
         setAgentCodeCursorsByConv((prev) => {
           if (!prev[targetConvId] || Object.keys(prev[targetConvId]).length === 0) return prev;
           return { ...prev, [targetConvId]: {} };
@@ -3835,6 +3950,7 @@ export function App() {
           finalContent || 'Task completed',
         );
       } else if (ev.kind === 'run_failed' || ev.kind === 'run_canceled') {
+        flushPendingStreamDeltas(targetConvId);
         setAgentCodeCursorsByConv((prev) => {
           if (!prev[targetConvId] || Object.keys(prev[targetConvId]).length === 0) return prev;
           return { ...prev, [targetConvId]: {} };
@@ -4115,15 +4231,20 @@ export function App() {
         preview_url: a.kind === 'image' ? a.content : undefined,
       })),
     };
-    const activeBotObj = bots.find((b) => b.id === selectedBotId) || bots[0];
+    const isDirectModel = selectedBotId === 'direct_model';
+    const activeBotObj = isDirectModel
+      ? null
+      : bots.find((b) => b.id === selectedBotId) || bots[0];
     const placeholderAssistant: ChatMessage = {
       id: streamMsgId,
       role: 'assistant',
       content: '',
       reasoning_summary: '',
       streaming: true,
-      bot_id: activeBotObj?.id || selectedBotId,
-      bot_name: activeBotObj?.name || 'Gemini',
+      bot_id: isDirectModel ? 'direct_model' : activeBotObj?.id || selectedBotId,
+      bot_name: isDirectModel
+        ? formatModelDisplayName(selectedModelId, activeModelMeta)
+        : activeBotObj?.name || 'Gemini',
       worker_reports: [],
       citations: [],
       generated_images: [],
@@ -4233,7 +4354,12 @@ export function App() {
             async_mode: true,
             temperature: pref?.temperature ?? null,
             max_tokens: pref?.max_tokens ?? getDefaultMaxOutputForModel(selectedModelId, activeModelMeta),
-            reasoning_effort: reasoningEffort,
+            reasoning_effort:
+              supportedEfforts.length > 0
+                ? supportedEfforts.includes(reasoningEffort)
+                  ? reasoningEffort
+                  : getDefaultReasoningEffortForModel(selectedModelId, activeModelMeta)
+                : null,
             goal_mode: parsed.goalMode,
             boost_mode: parsed.boostMode,
             teamwork_mode: parsed.teamworkMode,
@@ -4609,6 +4735,7 @@ export function App() {
       unpersistedConvsRef.current.has(prevConvId);
 
     resetRunModeToggles();
+    setSelectedBotId('direct_model');
     setSpeakingError(null);
     setActiveCodeFile(null);
     setAiHighlightRange(null);
@@ -4890,7 +5017,11 @@ export function App() {
         const streamMsgId = reuseTrailingAssistant
           ? lastLoadedMsg!.id
           : `a_stream_${runningRun.id}`;
-        const activeBotObj = bots.find((b) => b.id === (runningRun.bot_id || selectedBotId)) || bots[0];
+        const effectiveBotId = runningRun.bot_id || selectedBotId;
+        const isDirectRun = effectiveBotId === 'direct_model';
+        const activeBotObj = isDirectRun
+          ? null
+          : bots.find((b) => b.id === effectiveBotId) || bots[0];
         const hasStreamingAlready = loadedMessages.some((m) => m.id === streamMsgId);
         const withPlaceholder: ChatMessage[] =
           reuseTrailingAssistant || hasStreamingAlready
@@ -4903,8 +5034,10 @@ export function App() {
                   content: '',
                   reasoning_summary: '',
                   streaming: true,
-                  bot_id: activeBotObj?.id || selectedBotId,
-                  bot_name: activeBotObj?.name || 'Gemini',
+                  bot_id: isDirectRun ? 'direct_model' : activeBotObj?.id || selectedBotId,
+                  bot_name: isDirectRun
+                    ? formatModelDisplayName(runningRun.model_id || selectedModelId, activeModelMeta)
+                    : activeBotObj?.name || 'Gemini',
                   worker_reports: [],
                   citations: [],
                 },
@@ -6213,7 +6346,30 @@ export function App() {
           </div>
         )}
         <div className="bot-roster">
-          {bots.map((b) => {
+          <div className="bot-roster-row">
+            <button
+              type="button"
+              data-testid="sidebar-direct-ai-btn"
+              className={`bot-roster-item direct-ai-pill ${selectedBotId === 'direct_model' && view === 'chat' ? 'active' : ''}`}
+              style={{ flex: 1, minWidth: 0 }}
+              title={t('composer.directAiHint')}
+              onClick={() => {
+                setSelectedBotId('direct_model');
+                setView('chat');
+              }}
+            >
+              <Sparkles size={15} color="var(--accent-blue)" />
+              {sidebarOpen && (
+                <>
+                  <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {t('nav.directAi')}
+                  </span>
+                  {selectedBotId === 'direct_model' && <span className="bot-dot" />}
+                </>
+              )}
+            </button>
+          </div>
+          {(botsExpanded || !sidebarOpen ? bots : bots.slice(0, 2)).map((b) => {
             const av = avatarMap[b.id] || getDefaultAvatarForBot(b.id, b.role);
             const isSel = b.id === selectedBotId && view === 'chat';
             return (
@@ -6246,67 +6402,63 @@ export function App() {
               </div>
             );
           })}
+          {sidebarOpen && bots.length > 2 && (
+            <button
+              type="button"
+              className="bot-roster-toggle"
+              data-testid="sidebar-bots-toggle"
+              aria-expanded={botsExpanded}
+              onClick={() => setBotsExpanded((v) => !v)}
+            >
+              {botsExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+              <span>
+                {botsExpanded
+                  ? t('nav.showLessBots')
+                  : `${t('nav.showMoreBots')} (+${bots.length - 2})`}
+              </span>
+            </button>
+          )}
         </div>
 
-        <button type="button" className={`nav-btn ${view === 'bots' ? 'active' : ''}`} onClick={() => setView('bots')}>
-          <SlidersHorizontal size={16} />
-          {sidebarOpen && <span>{t('nav.botStudio')}</span>}
-        </button>
-        <button type="button" className={`nav-btn ${view === 'models' ? 'active' : ''}`} onClick={() => setView('models')}>
-          <Cpu size={16} />
-          {sidebarOpen && <span>{t('nav.models')}</span>}
-        </button>
-        <button type="button" className={`nav-btn ${view === 'extensions' ? 'active' : ''}`} onClick={() => setView('extensions')}>
-          <Puzzle size={16} />
-          {sidebarOpen && <span>{t('nav.skillsMcp')}</span>}
-        </button>
-        <button type="button" className={`nav-btn ${view === 'schedules' ? 'active' : ''}`} onClick={() => setView('schedules')}>
-          <CalendarClock size={16} />
-          {sidebarOpen && <span>{t('nav.schedules')}</span>}
-        </button>
-        <button
-          type="button"
-          className={`nav-btn ${view === 'analytics' ? 'active' : ''}`}
-          data-testid="nav-analytics-btn"
-          onClick={() => setView('analytics')}
-        >
-          <BarChart3 size={16} />
-          {sidebarOpen && <span>{t('nav.analytics')}</span>}
-        </button>
-        <button
-          type="button"
-          className={`nav-btn ${view === 'mission' ? 'active' : ''}`}
-          data-testid="nav-mission-control-btn"
-          onClick={() => setView('mission')}
-        >
-          <Radar size={16} />
-          {sidebarOpen && <span>{t('nav.missionControl')}</span>}
-        </button>
-        {cloudAccount?.is_admin === true && (
+        <div className={sidebarOpen ? 'sidebar-nav-grid' : 'sidebar-nav-collapsed'}>
+          <button type="button" className={`nav-btn ${view === 'bots' ? 'active' : ''}`} onClick={() => setView('bots')}>
+            <SlidersHorizontal size={15} />
+            {sidebarOpen && <span>{t('nav.botStudio')}</span>}
+          </button>
+          <button type="button" className={`nav-btn ${view === 'models' ? 'active' : ''}`} onClick={() => setView('models')}>
+            <Cpu size={15} />
+            {sidebarOpen && <span>{t('nav.models')}</span>}
+          </button>
+          <button type="button" className={`nav-btn ${view === 'extensions' ? 'active' : ''}`} onClick={() => setView('extensions')}>
+            <Puzzle size={15} />
+            {sidebarOpen && <span>{t('nav.skillsMcp')}</span>}
+          </button>
+          <button type="button" className={`nav-btn ${view === 'schedules' ? 'active' : ''}`} onClick={() => setView('schedules')}>
+            <CalendarClock size={15} />
+            {sidebarOpen && <span>{t('nav.schedules')}</span>}
+          </button>
           <button
             type="button"
-            className={`nav-btn ${view === 'settings' && requestedAdminTab === 'providers' && adminFocusNonce > 0 ? 'active' : ''}`}
-            data-testid="nav-admin-btn"
-            onClick={() => {
-              setRequestedAdminTab('providers');
-              setAdminFocusNonce((n) => n + 1);
-              setView('settings');
-            }}
+            className={`nav-btn ${view === 'analytics' ? 'active' : ''}`}
+            data-testid="nav-analytics-btn"
+            onClick={() => setView('analytics')}
           >
-            <Crown size={16} color="var(--warn)" />
-            {sidebarOpen && (
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flex: 1 }}>
-                <span>{t('nav.adminConsole')}</span>
-                <span className="badge warn" style={{ fontSize: 9.5, padding: '1px 5px' }}>
-                  Live
-                </span>
-              </span>
-            )}
+            <BarChart3 size={15} />
+            {sidebarOpen && <span>{t('nav.analytics')}</span>}
           </button>
-        )}
+          <button
+            type="button"
+            className={`nav-btn ${view === 'mission' ? 'active' : ''}`}
+            data-testid="nav-mission-control-btn"
+            onClick={() => setView('mission')}
+          >
+            <Radar size={15} />
+            {sidebarOpen && <span>{t('nav.missionControl')}</span>}
+          </button>
+        </div>
 
         {sidebarOpen && conversations.length > 0 && (
-          <div style={{ flex: 1, minHeight: 60, overflowY: 'auto', marginTop: 4, borderTop: '1px solid var(--border)', paddingTop: 6 }}>
+          <div style={{ flex: 1, minHeight: 160, overflowY: 'auto', marginTop: 4, borderTop: '1px solid var(--border)', paddingTop: 6 }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 8px 6px' }}>
               <div style={{ fontSize: 11, color: 'var(--text-subtle)' }}>{t('nav.chats')}</div>
               <div className="chat-filter-pills">
@@ -6328,7 +6480,7 @@ export function App() {
                 </button>
               </div>
             </div>
-            {filteredConversations.slice(0, 20).map((c) => {
+            {filteredConversations.slice(0, 50).map((c) => {
               const bgBadge = convBadgeMap[c.id];
               return (
               <div
@@ -6892,11 +7044,17 @@ export function App() {
                             mood={activeBotMood}
                             size={128}
                             interactive
-                            label={`${activeBot?.name || 'Gemini'}`}
+                            label={
+                              selectedBotId === 'direct_model'
+                                ? `${t('composer.directAi')} — ${formatModelDisplayName(selectedModelId, activeModelMeta)}`
+                                : `${activeBot?.name || 'Gemini'}`
+                            }
                           />
                         </div>
                         <span className="badge" data-testid="hero-bot-name" style={{ marginTop: 6 }}>
-                          {activeBot?.name || 'Gemini'}
+                          {selectedBotId === 'direct_model'
+                            ? `${t('composer.directAi')} · ${formatModelDisplayName(selectedModelId, activeModelMeta)}`
+                            : activeBot?.name || 'Gemini'}
                         </span>
                         <h1>{t('chat.heroTitle')}</h1>
                         <p>{t('chat.heroSubtitle')}</p>
@@ -7006,11 +7164,10 @@ export function App() {
                                   />
                                 )}
                                 {m.content && (
-                                  <div
-                                    className="reading-prose"
-                                    dangerouslySetInnerHTML={{
-                                      __html: renderSafeMarkdown(m.content, Boolean(m.streaming), botNamesList),
-                                    }}
+                                  <MemoizedMarkdownContent
+                                    content={m.content}
+                                    streaming={Boolean(m.streaming)}
+                                    botNames={botNamesList}
                                   />
                                 )}
                                 {m.folder_tree && (
@@ -7113,12 +7270,12 @@ export function App() {
                                               </div>
                                             )}
                                             {reportBody && (
-                                              <div
+                                              <MemoizedMarkdownContent
+                                                content={reportBody}
+                                                streaming={false}
+                                                botNames={botNamesList}
                                                 className="reading-prose worker-report-markdown"
-                                                data-testid="worker-report-markdown"
-                                                dangerouslySetInnerHTML={{
-                                                  __html: renderSafeMarkdown(reportBody, false, botNamesList),
-                                                }}
+                                                testId="worker-report-markdown"
                                               />
                                             )}
                                           </div>
@@ -7546,16 +7703,8 @@ export function App() {
                         </div>
                       )}
 
-                      {(cloudMode || nightshiftMode || browserMode || computerMode || imageMode || autoVerify) && (
+                      {(nightshiftMode || browserMode || computerMode || imageMode || autoVerify) && (
                         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
-                          {cloudMode && (
-                            <span className="composer-mode-chip cloud-chip" data-testid="cloud-mode-active-chip">
-                              <Cloud size={11} /> {t('composer.cloud')}
-                              <button type="button" className="attachment-remove-btn" aria-label="Exit Cloud Mode" onClick={() => setCloudMode(false)}>
-                                <X size={11} />
-                              </button>
-                            </span>
-                          )}
                           {nightshiftMode && (
                             <span className="composer-mode-chip" data-testid="nightshift-mode-active-chip">
                               <Moon size={11} /> {t('composer.nightshift')}
@@ -7770,23 +7919,6 @@ export function App() {
                             <ImageIcon size={13} /> {t('composer.image')}
                           </button>
 
-                          <button
-                            type="button"
-                            className={`pill-btn composer-cloud-btn ${cloudMode ? 'active' : ''}`}
-                            style={{ minHeight: 29, fontSize: 12 }}
-                            aria-pressed={cloudMode}
-                            aria-label="Toggle Durable Cloud Mode"
-                            data-testid="composer-cloud-btn"
-                            title="Run persistently on Cloud & auto-sync on reconnect (/cloud)"
-                            onClick={() => {
-                              setCloudMode((v) => !v);
-                              setExecutionMode('execute');
-                              window.setTimeout(() => composerInputRef.current?.focus(), 20);
-                            }}
-                          >
-                            <Cloud size={13} /> {t('composer.cloud')}
-                          </button>
-
                           <StudioSelect
                             compact
                             placement="up"
@@ -7959,33 +8091,39 @@ export function App() {
                             )}
                           </div>
 
-                          <StudioSelect
-                            compact
-                            placement="up"
-                            ariaLabel="Reasoning Level"
-                            testId="reasoning-effort-select"
-                            value={reasoningEffort}
-                            onChange={(val) => handleChangeReasoningEffort(val as ReasoningEffort)}
-                            options={getSupportedReasoningEfforts(selectedModelId, activeModelMeta).map((eff) => ({
-                              value: eff,
-                              label:
-                                eff === 'off'
-                                  ? t('effort.offInstant')
-                                  : eff === 'low'
-                                    ? t('effort.lowFast')
-                                    : eff === 'medium'
-                                      ? t('effort.medium')
-                                      : eff === 'high'
-                                        ? t('effort.high')
-                                        : eff === 'xhigh'
-                                          ? t('effort.xhigh')
-                                          : eff === 'max'
-                                            ? t('effort.max')
-                                            : eff === 'adaptive'
-                                              ? t('effort.adaptive')
-                                              : REASONING_EFFORT_LABELS[eff],
-                            }))}
-                          />
+                          {supportedEfforts.length > 0 && (
+                            <StudioSelect
+                              compact
+                              placement="up"
+                              ariaLabel="Reasoning Level"
+                              testId="reasoning-effort-select"
+                              value={
+                                supportedEfforts.includes(reasoningEffort)
+                                  ? reasoningEffort
+                                  : getDefaultReasoningEffortForModel(selectedModelId, activeModelMeta)
+                              }
+                              onChange={(val) => handleChangeReasoningEffort(val as ReasoningEffort)}
+                              options={supportedEfforts.map((eff) => ({
+                                value: eff,
+                                label:
+                                  eff === 'off'
+                                    ? t('effort.offInstant')
+                                    : eff === 'low'
+                                      ? t('effort.lowFast')
+                                      : eff === 'medium'
+                                        ? t('effort.medium')
+                                        : eff === 'high'
+                                          ? t('effort.high')
+                                          : eff === 'xhigh'
+                                            ? t('effort.xhigh')
+                                            : eff === 'max'
+                                              ? t('effort.max')
+                                              : eff === 'adaptive'
+                                                ? t('effort.adaptive')
+                                                : REASONING_EFFORT_LABELS[eff],
+                              }))}
+                            />
+                          )}
                         </div>
 
                         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>

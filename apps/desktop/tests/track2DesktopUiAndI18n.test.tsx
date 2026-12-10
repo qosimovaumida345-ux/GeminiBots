@@ -210,6 +210,11 @@ describe('Track 2 — i18n parity, English cleanup, CSS, icons, browser UI & lif
     const merged = mergeBrowserProfilesById(studioProfiles, detected);
     expect(merged.map((p) => p.id)).toEqual(['prof_work', 'prof_clone_1', 'prof_chrome_default']);
     expect(merged[0].name).toBe('Work Updated');
+
+    await client.smartConnectBrowser({ profile_id: 'prof_chrome_default', side_by_side: true });
+    await client.allowBrowserSession({ profile_id: 'prof_chrome_default', persist: false });
+    expect(calls.some((c) => c.url.endsWith('/api/browser/smart-connect'))).toBe(true);
+    expect(calls.some((c) => c.url.endsWith('/api/browser/session-allow'))).toBe(true);
   });
 
   it('fixes CSS variables/classes, Mission Control layout/title, duplicate icons, loading guards, and dynamic baseUrl', () => {

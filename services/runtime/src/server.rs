@@ -141,6 +141,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/settings", get(get_settings).put(put_setting))
         .route("/api/diagnostics/export", get(export_diagnostics))
         .route("/api/system/shutdown", post(api_system_shutdown))
+        .route("/api/cloud-runs/handoff", post(api_cloud_runs_handoff))
         .route("/api/auth/google/status", get(api_google_auth_status))
         .route("/api/auth/google/config", post(api_google_auth_config))
         .route("/api/auth/google/start", post(api_google_auth_start))
@@ -373,6 +374,8 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/browser/session/open", post(api_browser_session_open))
         .route("/api/browser/session/close", post(api_browser_session_close))
+        .route("/api/browser/smart-connect", post(api_browser_smart_connect))
+        .route("/api/browser/session-allow", post(api_browser_session_allow))
         .route("/api/browser/tabs", get(api_browser_tabs_list))
         .route("/api/browser/tabs/switch", post(api_browser_tabs_switch))
         .route("/api/browser/tabs/new", post(api_browser_tabs_new))
@@ -1956,6 +1959,14 @@ async fn start_run(
             .unwrap_or_else(|_| "\"auto_approve\"".to_string())
             .trim_matches('"')
             .to_string();
+        let compressed_images: Vec<Value> = req
+            .attachments
+            .iter()
+            .filter_map(|att| {
+                let (mime, url) = crate::cloud_sync::compress_data_url_for_cloud(&att.content)?;
+                Some(json!({ "path": att.name, "mime_type": mime, "data_url": url }))
+            })
+            .collect();
         let _ = crate::cloud_sync::start_cloud_run_from_local(
             state.db.clone(),
             state.runs.clone(),
@@ -1969,6 +1980,7 @@ async fn start_run(
                 permission_profile: perm_profile_str,
                 model_id: req.model_id.clone(),
                 reasoning_effort: req.reasoning_effort.clone(),
+                temperature: req.temperature,
                 user_prompt: req.user_prompt.clone(),
                 image_mode: req.image_mode,
                 goal_mode: req.goal_mode,
@@ -1976,6 +1988,9 @@ async fn start_run(
                 teamwork_mode: req.teamwork_mode,
                 swarm_mode: req.swarm_mode,
                 council_mode: req.council_mode,
+                handoff_from_local: false,
+                partial_assistant_text: None,
+                attached_images: compressed_images,
             },
         );
         return Ok(Json(json!({
@@ -3146,6 +3161,7 @@ struct BrowserRunApiBody {
 
 fn enforce_bot_browser_profile_access(
     db: &Database,
+    mgr: &browser_cdp::BrowserCdpManager,
     bot_id_opt: Option<&str>,
     profile_id_opt: Option<&str>,
     confirmed: bool,
@@ -3153,19 +3169,37 @@ fn enforce_bot_browser_profile_access(
     let Some(bot_id) = bot_id_opt.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(());
     };
-    let fallback_pid = browser_cdp::resolve_preferred_default_profile(db)
-        .map(|p| p.id)
-        .unwrap_or_else(|| "prof_work".to_string());
-    let target_pid = profile_id_opt
+    if bot_id == "direct_model" {
+        if let Some(pid) = profile_id_opt.map(str::trim).filter(|s| !s.is_empty()) {
+            if confirmed {
+                mgr.allow_profile_for_session(pid);
+            }
+        }
+        return Ok(());
+    }
+    let fallback_pid = browser_cdp::resolve_preferred_default_profile(db).map(|p| p.id);
+    let Some(target_pid) = profile_id_opt
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from)
-        .unwrap_or(fallback_pid);
+        .or(fallback_pid)
+    else {
+        return Ok(());
+    };
+    if confirmed {
+        mgr.allow_profile_for_session(&target_pid);
+    }
+    if mgr.is_profile_session_allowed(&target_pid) {
+        return Ok(());
+    }
     let profiles = browser_cdp::list_browser_profiles(db).map_err(err_resp)?;
     if let Some(prof) = profiles
         .into_iter()
         .find(|p| p.id == target_pid || p.name.eq_ignore_ascii_case(&target_pid))
     {
+        if mgr.is_profile_session_allowed(&prof.id) {
+            return Ok(());
+        }
         let perm = browser_cdp::evaluate_bot_browser_permission(db, bot_id, &prof.id).map_err(err_resp)?;
         if perm == "deny" {
             return Err((
@@ -3204,6 +3238,7 @@ async fn api_browser_run(
     let mut b = wrapper.req;
     enforce_bot_browser_profile_access(
         &state.db,
+        &state.runs.browser_cdp,
         wrapper.bot_id.as_deref(),
         b.profile_id.as_deref(),
         b.confirmed,
@@ -4441,6 +4476,12 @@ async fn api_system_shutdown(
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
+    // Automatically hand off any active in-flight local runs to durable Cloud execution before teardown
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(2400),
+        crate::cloud_sync::handoff_active_local_runs_to_cloud(&state.db, &state.runs),
+    )
+    .await;
     let _ = tokio::time::timeout(
         std::time::Duration::from_millis(800),
         state.runs.desktop.close_session(),
@@ -4461,6 +4502,17 @@ async fn api_system_shutdown(
     }
     state.runs.shutdown_notify.notify_waiters();
     Ok(Json(json!({ "ok": true, "shutting_down": true })))
+}
+
+async fn api_cloud_runs_handoff(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let res = crate::cloud_sync::handoff_active_local_runs_to_cloud(&state.db, &state.runs)
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(res))
 }
 
 async fn api_computer_state(
@@ -7617,10 +7669,16 @@ async fn api_browser_session_open(
     let confirmed = b.confirmed.unwrap_or(false);
     enforce_bot_browser_profile_access(
         &state.db,
+        &state.runs.browser_cdp,
         b.bot_id.as_deref(),
         b.profile_id.as_deref(),
         confirmed,
     )?;
+    if confirmed {
+        if let Some(pid) = b.profile_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            state.runs.browser_cdp.allow_profile_for_session(pid);
+        }
+    }
     let sess = browser_cdp::open_browser_session(
         &state.db,
         &state.runs.browser_cdp,
@@ -7632,6 +7690,66 @@ async fn api_browser_session_open(
     .await
     .map_err(err_resp)?;
     Ok(Json(sess))
+}
+
+#[derive(Deserialize, Default)]
+struct SmartConnectBrowserBody {
+    profile_id: Option<String>,
+    url: Option<String>,
+    side_by_side: Option<bool>,
+    grant_session_allow: Option<bool>,
+}
+
+async fn api_browser_smart_connect(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<SmartConnectBrowserBody>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let b = body.map(|Json(v)| v).unwrap_or_default();
+    let res = browser_cdp::smart_connect_browser(
+        &state.db,
+        &state.runs.browser_cdp,
+        b.profile_id.as_deref(),
+        b.url.as_deref(),
+        b.side_by_side.unwrap_or(false),
+        b.grant_session_allow.unwrap_or(false),
+    )
+    .await
+    .map_err(err_resp)?;
+    Ok(Json(res))
+}
+
+#[derive(Deserialize)]
+struct SessionAllowBrowserBody {
+    profile_id: String,
+    bot_id: Option<String>,
+    persist: Option<bool>,
+}
+
+async fn api_browser_session_allow(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<SessionAllowBrowserBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let pid = b.profile_id.trim();
+    if pid.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": "profile_id is required" }))));
+    }
+    state.runs.browser_cdp.allow_profile_for_session(pid);
+    if b.persist.unwrap_or(false) {
+        let target_bot = b.bot_id.as_deref().filter(|s| !s.trim().is_empty() && *s != "direct_model");
+        if let Some(bid) = target_bot {
+            let _ = browser_cdp::set_bot_browser_permission(&state.db, bid, pid, "allow", "user");
+        }
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "profile_id": pid,
+        "session_allowed": true,
+        "session_allowed_profiles": state.runs.browser_cdp.list_session_allowed_profiles(),
+    })))
 }
 
 // --- R6: External Service Connectors (GitHub, Render, Vercel, Supabase, Neon, Cloudflare, Linear, Slack/Discord) ---
@@ -9033,6 +9151,7 @@ async fn api_browser_snapshot_refs(
     let confirmed = b.confirmed.unwrap_or(false);
     enforce_bot_browser_profile_access(
         &state.db,
+        &state.runs.browser_cdp,
         b.bot_id.as_deref(),
         b.profile_id.as_deref(),
         confirmed,
@@ -11930,11 +12049,12 @@ Active Connections\n\
         .await;
         assert_eq!(st_dq_wr_ok, StatusCode::OK);
 
-        // 6. Browser profiles + dangerous external action safety check
+        // 6. Browser profiles (no synthetic prof_work/prof_personal) + dangerous external action safety check
         let (st_bp, bp) = json_req(&app, "GET", "/api/browser/profiles", None).await;
         assert_eq!(st_bp, StatusCode::OK);
-        assert!(bp["profiles"].as_array().unwrap().iter().any(|p| p["id"] == "prof_work"));
-        assert!(bp["profiles"].as_array().unwrap().iter().any(|p| p["id"] == "prof_personal"));
+        let profs = bp["profiles"].as_array().unwrap();
+        assert!(!profs.iter().any(|p| p["id"] == "prof_work"));
+        assert!(!profs.iter().any(|p| p["id"] == "prof_personal"));
 
         let (st_br_danger, br_danger) = json_req(
             &app,

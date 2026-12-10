@@ -422,6 +422,20 @@ export const EN_STRINGS = {
   'settings.showPet': 'Show Desktop Pet',
   'settings.hidePet': 'Hide Desktop Pet',
   'settings.restartApp': 'Restart App',
+  'nav.showMoreBots': 'Show all bots',
+  'nav.showLessBots': 'Collapse bots',
+  'nav.tools': 'Workspace Tools',
+  'nav.directAi': 'Direct AI (Auto-Bot)',
+  'composer.directAi': 'Direct AI',
+  'composer.directAiHint': 'Chat directly with the model — Studio bots are pinged automatically when needed',
+  'composer.autoCloudBadge': 'Auto Cloud Handoff',
+  'browser.connectChrome': 'Connect Chrome',
+  'browser.pickGoogleAccount': 'Select Google Account / Chrome Profile',
+  'browser.allowSessionOnce': 'Allow for this session',
+  'browser.sessionAllowed': 'Session Allowed',
+  'browser.consoleErrors': 'Console Errors',
+  'browser.noConsoleErrors': 'No live console errors captured.',
+  'browser.liveAttached': 'Live Chrome Attached',
 } as const;
 
 export type TranslationKey = keyof typeof EN_STRINGS;
@@ -784,6 +798,20 @@ export const UZ_STRINGS: Record<TranslationKey, string> = {
   'settings.showPet': 'Desktop hamrohni koʻrsatish',
   'settings.hidePet': 'Desktop hamrohni yashirish',
   'settings.restartApp': 'Ilovani qayta ishga tushirish',
+  'nav.showMoreBots': 'Barcha botlarni koʻrish',
+  'nav.showLessBots': 'Botlarni yigʻish',
+  'nav.tools': 'Studiya boʻlimlari',
+  'nav.directAi': 'Toʻgʻridan-toʻgʻri AI',
+  'composer.directAi': 'Toʻgʻridan-toʻgʻri AI',
+  'composer.directAiHint': 'Model bilan toʻgʻridan-toʻgʻri yozishing — kerakli botlar avtomatik chaqiriladi',
+  'composer.autoCloudBadge': 'Avto Bulut davomi',
+  'browser.connectChrome': 'Chrome ulash',
+  'browser.pickGoogleAccount': 'Google akkaunt / Chrome profilini tanlang',
+  'browser.allowSessionOnce': 'Shu sessiya uchun ruxsat berish',
+  'browser.sessionAllowed': 'Sessiyaga ruxsat berilgan',
+  'browser.consoleErrors': 'Konsol xatolari',
+  'browser.noConsoleErrors': 'Hozircha konsol xatolari aniqlanmadi.',
+  'browser.liveAttached': 'Jonli Chrome ulangan',
 };
 
 export const RU_STRINGS: Record<TranslationKey, string> = {
@@ -1144,6 +1172,20 @@ export const RU_STRINGS: Record<TranslationKey, string> = {
   'settings.showPet': 'Показать компаньона',
   'settings.hidePet': 'Скрыть компаньона',
   'settings.restartApp': 'Перезапустить приложение',
+  'nav.showMoreBots': 'Показать всех ботов',
+  'nav.showLessBots': 'Свернуть ботов',
+  'nav.tools': 'Инструменты студии',
+  'nav.directAi': 'Прямой AI (Авто-бот)',
+  'composer.directAi': 'Прямой AI',
+  'composer.directAiHint': 'Общайтесь напрямую с моделью — нужные боты подключаются автоматически',
+  'composer.autoCloudBadge': 'Авто-перенос в облако',
+  'browser.connectChrome': 'Подключить Chrome',
+  'browser.pickGoogleAccount': 'Выберите аккаунт Google / профиль Chrome',
+  'browser.allowSessionOnce': 'Разрешить на эту сессию',
+  'browser.sessionAllowed': 'Разрешено на сессию',
+  'browser.consoleErrors': 'Ошибки консоли',
+  'browser.noConsoleErrors': 'Ошибки консоли не обнаружены.',
+  'browser.liveAttached': 'Chrome подключён',
 };
 
 export const DICTIONARIES: Record<StudioLocale, Record<TranslationKey, string>> = {

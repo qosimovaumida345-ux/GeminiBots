@@ -63,6 +63,8 @@ pub const CORE_TOOL_NAMES: &[&str] = &[
     "affected_tests",
     "mcp_resource",
     "delegate_subagents",
+    "ping_bot",
+    "browser_console_errors",
 ];
 
 pub fn normalize_workspace_scope(workspace_root: Option<&str>) -> String {

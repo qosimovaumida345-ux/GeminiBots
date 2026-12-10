@@ -345,6 +345,75 @@ fn code_file_priority(rel_posix: &str, file_name_lower: &str, lower_prompt: &str
     3
 }
 
+fn is_image_file_ext(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let ext = lower.rsplit('.').next().unwrap_or("");
+    ext != lower && matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff")
+}
+
+pub fn compress_image_bytes_to_data_url(raw_bytes: &[u8]) -> Option<(String, String)> {
+    use image::codecs::jpeg::JpegEncoder;
+    use image::imageops::FilterType;
+
+    if raw_bytes.is_empty() || raw_bytes.len() > 12 * 1024 * 1024 {
+        return None;
+    }
+    let decoded = image::load_from_memory(raw_bytes).ok()?;
+    let (w, h) = (decoded.width(), decoded.height());
+    let resized = if w > 1280 || h > 1280 {
+        decoded.resize(1280, 1280, FilterType::Triangle)
+    } else {
+        decoded
+    };
+    let rgba = resized.to_rgba8();
+    let (rw, rh) = rgba.dimensions();
+    let mut rgb = image::RgbImage::new(rw, rh);
+    for (x, y, px) in rgba.enumerate_pixels() {
+        let a = f32::from(px[3]) / 255.0;
+        let inv = 1.0 - a;
+        let r = (f32::from(px[0]) * a + 18.0 * inv).round().clamp(0.0, 255.0) as u8;
+        let g = (f32::from(px[1]) * a + 24.0 * inv).round().clamp(0.0, 255.0) as u8;
+        let b = (f32::from(px[2]) * a + 38.0 * inv).round().clamp(0.0, 255.0) as u8;
+        rgb.put_pixel(x, y, image::Rgb([r, g, b]));
+    }
+    let mut out_buf: Vec<u8> = Vec::new();
+    let mut enc = JpegEncoder::new_with_quality(&mut out_buf, 78);
+    enc.encode(rgb.as_raw(), rw, rh, image::ExtendedColorType::Rgb8)
+        .ok()?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&out_buf);
+    Some(("image/jpeg".to_string(), format!("data:image/jpeg;base64,{b64}")))
+}
+
+pub fn compress_data_url_for_cloud(raw_data_url: &str) -> Option<(String, String)> {
+    let trimmed = raw_data_url.trim();
+    if !trimmed.starts_with("data:image/") {
+        return None;
+    }
+    let (meta, b64) = trimmed.split_once(";base64,")?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()?;
+    if bytes.len() <= 90_000 {
+        let mime = meta.strip_prefix("data:").unwrap_or("image/jpeg").to_string();
+        return Some((mime, trimmed.to_string()));
+    }
+    compress_image_bytes_to_data_url(&bytes)
+}
+
+fn image_file_priority(rel_posix: &str, file_name_lower: &str, lower_prompt: &str) -> u8 {
+    if (!lower_prompt.is_empty() && lower_prompt.contains(&rel_posix.to_ascii_lowercase()))
+        || (!file_name_lower.is_empty() && !lower_prompt.is_empty() && lower_prompt.contains(file_name_lower))
+    {
+        return 0;
+    }
+    if rel_posix.to_ascii_lowercase().contains("screenshot")
+        || file_name_lower.contains("mock")
+        || file_name_lower.contains("ui")
+        || file_name_lower.contains("design")
+    {
+        return 1;
+    }
+    2
+}
+
 fn scrub_secrets(raw: &str) -> String {
     SECRET_REDACT_RE.replace_all(raw, "[REDACTED]").to_string()
 }
@@ -355,6 +424,8 @@ pub fn collect_workspace_context(workspace_root: Option<&str>, user_prompt: &str
     const MAX_FILE_BYTES: u64 = 256 * 1024;
     const MAX_FILE_CHARS: usize = 180_000;
     const MAX_TOTAL_BYTES: usize = 12 * 1024 * 1024;
+    const MAX_IMAGES: usize = 6;
+    const MAX_IMAGE_RAW_BYTES: u64 = 8 * 1024 * 1024;
 
     let root_str = workspace_root?.trim();
     if root_str.is_empty() {
@@ -372,6 +443,7 @@ pub fn collect_workspace_context(workspace_root: Option<&str>, user_prompt: &str
 
     let mut tree_lines: Vec<String> = Vec::new();
     let mut candidate_files: Vec<(u8, usize, String, PathBuf)> = Vec::new();
+    let mut candidate_images: Vec<(u8, usize, String, PathBuf)> = Vec::new();
     let lower_prompt = user_prompt.to_ascii_lowercase();
     let mut total_files_scanned: usize = 0;
 
@@ -391,7 +463,8 @@ pub fn collect_workspace_context(workspace_root: Option<&str>, user_prompt: &str
             continue;
         }
         let name = entry.file_name().to_string_lossy();
-        if entry.file_type().is_file() && is_skipped_library_or_binary_file(&name) {
+        let is_img = entry.file_type().is_file() && is_image_file_ext(&name);
+        if entry.file_type().is_file() && !is_img && is_skipped_library_or_binary_file(&name) {
             continue;
         }
         let Ok(rel) = entry.path().strip_prefix(root) else {
@@ -407,12 +480,18 @@ pub fn collect_workspace_context(workspace_root: Option<&str>, user_prompt: &str
         if entry.file_type().is_file() {
             total_files_scanned += 1;
             let file_name_lower = name.to_ascii_lowercase();
-            let prio = code_file_priority(&rel_posix, &file_name_lower, &lower_prompt);
-            candidate_files.push((prio, rel_posix.len(), rel_posix, entry.path().to_path_buf()));
+            if is_img {
+                let prio = image_file_priority(&rel_posix, &file_name_lower, &lower_prompt);
+                candidate_images.push((prio, rel_posix.len(), rel_posix, entry.path().to_path_buf()));
+            } else {
+                let prio = code_file_priority(&rel_posix, &file_name_lower, &lower_prompt);
+                candidate_files.push((prio, rel_posix.len(), rel_posix, entry.path().to_path_buf()));
+            }
         }
     }
 
     candidate_files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+    candidate_images.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
 
     let mut attached_files: Vec<Value> = Vec::new();
     let mut total_bytes_loaded: usize = 0;
@@ -456,13 +535,41 @@ pub fn collect_workspace_context(workspace_root: Option<&str>, user_prompt: &str
         }));
     }
 
+    let mut attached_images: Vec<Value> = Vec::new();
+    for (_, _, rel, path) in candidate_images {
+        if attached_images.len() >= MAX_IMAGES {
+            break;
+        }
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if meta.len() == 0 || meta.len() > MAX_IMAGE_RAW_BYTES {
+            continue;
+        }
+        let Ok(raw_bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        if let Some((mime, data_url)) = compress_image_bytes_to_data_url(&raw_bytes) {
+            if data_url.len() <= 1_600_000 {
+                attached_images.push(json!({
+                    "path": rel,
+                    "mime_type": mime,
+                    "data_url": data_url,
+                }));
+            }
+        }
+    }
+
     let total_files_loaded = attached_files.len();
+    let total_images_compressed = attached_images.len();
     Some(json!({
         "workspace_name": ws_name,
         "tree_lines": tree_lines,
         "files": attached_files,
+        "images": attached_images,
         "total_files_scanned": total_files_scanned,
         "total_files_loaded": total_files_loaded,
+        "total_images_compressed": total_images_compressed,
         "total_bytes_loaded": total_bytes_loaded,
         "truncated": truncated,
     }))
@@ -681,24 +788,7 @@ pub fn start_cloud_run_from_local(
             .and_then(|v| v.get("total_files_loaded"))
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
-        let payload = json!({
-            "idempotency_key": format!("idem_{}", local_run_id),
-            "title": args.user_prompt.chars().take(60).collect::<String>(),
-            "model_id": args.model_id,
-            "bot_id": args.bot_id,
-            "execution_mode": args.execution_mode,
-            "permission_profile": args.permission_profile,
-            "reasoning_effort": args.reasoning_effort.unwrap_or_else(|| "medium".to_string()),
-            "user_prompt": args.user_prompt,
-            "image_mode": args.image_mode,
-            "goal_mode": args.goal_mode,
-            "boost_mode": args.boost_mode,
-            "teamwork_mode": args.teamwork_mode,
-            "swarm_mode": args.swarm_mode,
-            "council_mode": args.council_mode,
-            "history": history,
-            "workspace_context": workspace_context,
-        });
+        let payload = build_cloud_run_start_payload(&args, &history, workspace_context.as_ref());
 
         let client = match build_cloud_http_client(120) {
             Ok(c) => c,
@@ -851,6 +941,7 @@ pub struct StartCloudRunArgs {
     pub permission_profile: String,
     pub model_id: String,
     pub reasoning_effort: Option<String>,
+    pub temperature: Option<f32>,
     pub user_prompt: String,
     pub image_mode: bool,
     pub goal_mode: bool,
@@ -858,6 +949,51 @@ pub struct StartCloudRunArgs {
     pub teamwork_mode: bool,
     pub swarm_mode: bool,
     pub council_mode: bool,
+    pub handoff_from_local: bool,
+    pub partial_assistant_text: Option<String>,
+    pub attached_images: Vec<Value>,
+}
+
+fn build_cloud_run_start_payload(
+    args: &StartCloudRunArgs,
+    history: &[Value],
+    workspace_context: Option<&Value>,
+) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("idempotency_key".into(), json!(format!("idem_{}", args.local_run_id)));
+    map.insert("title".into(), json!(args.user_prompt.chars().take(60).collect::<String>()));
+    map.insert("model_id".into(), json!(args.model_id));
+    if let Some(bid) = args.bot_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        map.insert("bot_id".into(), json!(bid));
+    }
+    map.insert("execution_mode".into(), json!(args.execution_mode));
+    map.insert("permission_profile".into(), json!(args.permission_profile));
+    map.insert(
+        "reasoning_effort".into(),
+        json!(args.reasoning_effort.clone().unwrap_or_else(|| "medium".to_string())),
+    );
+    map.insert("temperature".into(), json!(args.temperature.unwrap_or(0.92)));
+    map.insert("user_prompt".into(), json!(args.user_prompt));
+    map.insert("image_mode".into(), json!(args.image_mode));
+    map.insert("goal_mode".into(), json!(args.goal_mode));
+    map.insert("boost_mode".into(), json!(args.boost_mode));
+    map.insert("teamwork_mode".into(), json!(args.teamwork_mode));
+    map.insert("swarm_mode".into(), json!(args.swarm_mode));
+    map.insert("council_mode".into(), json!(args.council_mode));
+    map.insert("history".into(), json!(history));
+    if args.handoff_from_local {
+        map.insert("handoff_from_local".into(), json!(true));
+    }
+    if let Some(partial) = args.partial_assistant_text.as_deref().filter(|s| !s.trim().is_empty()) {
+        map.insert("partial_assistant_text".into(), json!(partial));
+    }
+    if !args.attached_images.is_empty() {
+        map.insert("images".into(), json!(args.attached_images));
+    }
+    if let Some(ws) = workspace_context {
+        map.insert("workspace_context".into(), ws.clone());
+    }
+    Value::Object(map)
 }
 
 fn mark_local_run_failed(
@@ -1827,6 +1963,195 @@ pub async fn sync_pending_cloud_runs_with_base(
     Ok(report)
 }
 
+/// Automatically hands off any still-running local runs (that do not already have a Cloud link)
+/// to durable Cloud execution when the desktop app is closed or backgrounded.
+pub async fn handoff_active_local_runs_to_cloud(db: &Arc<Database>, runs: &Arc<RunManager>) -> Result<Value> {
+    let candidates: Vec<(
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+        String,
+        String,
+    )> = {
+        let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+        let mut stmt = conn.prepare(
+            "SELECT r.id, r.conversation_id, r.workspace_root, r.bot_id, r.execution_mode, r.permission_profile, r.model_id, r.goal
+             FROM runs r
+             WHERE r.status IN ('running', 'waiting_approval')
+               AND NOT EXISTS (SELECT 1 FROM cloud_run_links c WHERE c.local_run_id = r.id)
+             ORDER BY r.started_at DESC
+             LIMIT 6",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+            ))
+        })?;
+        rows.filter_map(|x| x.ok()).collect()
+    };
+
+    if candidates.is_empty() {
+        return Ok(json!({ "ok": true, "handed_off": 0, "runs": [] }));
+    }
+
+    let token = match ensure_cloud_access_token(db).await {
+        Ok(t) => t,
+        Err(err) => {
+            return Ok(json!({
+                "ok": false,
+                "handed_off": 0,
+                "reason": format!("Cloud sign-in unavailable for automatic handoff: {err}")
+            }));
+        }
+    };
+
+    let cloud_base = cloud_base_url();
+    let client = build_cloud_http_client(12)?;
+    let start_url = format!("{}/v1/ai/runs", cloud_base.trim_end_matches('/'));
+    let mut handed_off: Vec<Value> = Vec::new();
+
+    for (local_run_id, conv_id, ws_root, bot_id, exec_mode, perm_profile, model_id, user_prompt) in candidates {
+        let (bot_name, history, partial_text) = {
+            let Ok(conn) = db.conn.lock() else {
+                continue;
+            };
+            let bname = bot_id
+                .as_deref()
+                .and_then(|bid| {
+                    conn.query_row("SELECT name FROM bots WHERE id = ?1 LIMIT 1", params![bid], |r| r.get::<_, String>(0))
+                        .ok()
+                })
+                .unwrap_or_else(|| "Gemini".to_string());
+            let mut hist = Vec::new();
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT role, content FROM messages WHERE conversation_id = ?1 ORDER BY created_at DESC LIMIT 12",
+            ) {
+                if let Ok(rows) = stmt.query_map(params![conv_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                }) {
+                    let mut collected: Vec<(String, String)> = rows.filter_map(|x| x.ok()).collect();
+                    collected.reverse();
+                    for (role, content) in collected {
+                        if matches!(role.as_str(), "user" | "assistant") {
+                            hist.push(json!({ "role": role, "content": content }));
+                        }
+                    }
+                }
+            }
+            let mut partial = runs.get_live_partial_text(&local_run_id).unwrap_or_default();
+            if partial.is_empty() {
+                if let Ok(mut estmt) = conn.prepare(
+                    "SELECT payload_json FROM run_events WHERE run_id = ?1 AND kind = 'token_delta' ORDER BY seq ASC",
+                ) {
+                    if let Ok(erows) = estmt.query_map(params![local_run_id], |r| r.get::<_, String>(0)) {
+                        for pstr in erows.flatten() {
+                            if let Ok(v) = serde_json::from_str::<Value>(&pstr) {
+                                if let Some(d) = v.get("delta").and_then(|x| x.as_str()) {
+                                    partial.push_str(d);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            (bname, hist, partial)
+        };
+
+        let lower_p = user_prompt.to_ascii_lowercase();
+        let workspace_context = collect_workspace_context(ws_root.as_deref(), &user_prompt);
+        let args = StartCloudRunArgs {
+            local_run_id: local_run_id.clone(),
+            conversation_id: conv_id.clone(),
+            workspace_root: ws_root.clone(),
+            bot_id: bot_id.clone(),
+            bot_name: bot_name.clone(),
+            execution_mode: exec_mode.clone(),
+            permission_profile: perm_profile.clone(),
+            model_id: if model_id.trim().is_empty() { "gemini-4-neon".to_string() } else { model_id.clone() },
+            reasoning_effort: None,
+            temperature: Some(0.92),
+            user_prompt,
+            image_mode: false,
+            goal_mode: lower_p.contains("/goal"),
+            boost_mode: lower_p.contains("/boost"),
+            teamwork_mode: lower_p.contains("/teamwork"),
+            swarm_mode: lower_p.contains("/swarm"),
+            council_mode: lower_p.contains("/council"),
+            handoff_from_local: true,
+            partial_assistant_text: if partial_text.trim().is_empty() { None } else { Some(partial_text) },
+            attached_images: Vec::new(),
+        };
+        let payload = build_cloud_run_start_payload(&args, &history, workspace_context.as_ref());
+        let payload_bytes = serde_json::to_vec(&payload).unwrap_or_default();
+        let proof_headers = build_cloud_proof_headers(db, "POST", "/v1/ai/runs", &payload_bytes);
+        if let Ok(resp) = client
+            .post(&start_url)
+            .headers(proof_headers)
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .header(CONTENT_TYPE, "application/json")
+            .body(payload_bytes)
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<Value>().await {
+                    if let Some(cloud_run_id) = v.get("run_id").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                        let cloud_conv_id = v.get("conversation_id").and_then(|x| x.as_str()).map(|s| s.to_string());
+                        let now = Utc::now().to_rfc3339();
+                        if let Ok(conn) = db.conn.lock() {
+                            let _ = conn.execute(
+                                "INSERT OR REPLACE INTO cloud_run_links(
+                                    local_run_id, cloud_run_id, conversation_id, cloud_conversation_id,
+                                    workspace_root, bot_id, bot_name, last_synced_seq, status,
+                                    permission_profile, pending_patches_json, created_at, updated_at
+                                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,0,'running',?8,'[]',?9,?9)",
+                                params![
+                                    local_run_id,
+                                    cloud_run_id,
+                                    conv_id,
+                                    cloud_conv_id,
+                                    ws_root,
+                                    bot_id,
+                                    bot_name,
+                                    perm_profile,
+                                    now
+                                ],
+                            );
+                        }
+                        let _ = runs.cancel_run(&local_run_id);
+                        let _ = runs.emit_event(
+                            &local_run_id,
+                            "cloud_run_linked",
+                            Some(&bot_name),
+                            None,
+                            &format!("Automatically handed off to Cloud ({cloud_run_id})"),
+                            None,
+                            json!({ "cloud_run_id": cloud_run_id, "handoff": true, "cloud_mode": true }),
+                        );
+                        handed_off.push(json!({ "local_run_id": local_run_id, "cloud_run_id": cloud_run_id }));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(json!({
+        "ok": true,
+        "handed_off": handed_off.len(),
+        "runs": handed_off,
+    }))
+}
+
 pub fn spawn_cloud_sync_loop(db: Arc<Database>, runs: Arc<RunManager>) {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handle.spawn(async move {
@@ -2179,19 +2504,36 @@ mod tests {
         std::fs::write(ws.join("node_modules/pkg/index.js"), "module.exports = 1;\n").unwrap();
         std::fs::write(ws.join("target/debug/out.rs"), "fn dead() {}\n").unwrap();
         std::fs::write(ws.join(".git/objects/blob"), "raw").unwrap();
+        std::fs::write(ws.join("demo_video.mp4"), "fake-mp4-video-bytes").unwrap();
+        // Tiny valid 2x2 PNG image in workspace should be compressed & included for Cloud
+        let mut png_buf: Vec<u8> = Vec::new();
+        {
+            let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 240, 255, 255]));
+            img.write_to(&mut std::io::Cursor::new(&mut png_buf), image::ImageFormat::Png).unwrap();
+        }
+        std::fs::write(ws.join("ui_preview.png"), &png_buf).unwrap();
 
-        let ctx = collect_workspace_context(Some(ws.to_string_lossy().as_ref()), "inspect repo").unwrap();
+        let ctx = collect_workspace_context(Some(ws.to_string_lossy().as_ref()), "inspect repo and ui_preview.png").unwrap();
         let files = ctx["files"].as_array().unwrap();
         let paths: Vec<String> = files
             .iter()
             .filter_map(|f| f["path"].as_str().map(String::from))
             .collect();
+        let images = ctx["images"].as_array().unwrap();
+        let image_paths: Vec<String> = images
+            .iter()
+            .filter_map(|i| i["path"].as_str().map(String::from))
+            .collect();
 
         assert!(paths.contains(&"src/main.ts".to_string()));
         assert!(paths.contains(&"package.json".to_string()));
+        assert!(image_paths.contains(&"ui_preview.png".to_string()));
+        assert!(images[0]["data_url"].as_str().unwrap_or("").starts_with("data:image/jpeg;base64,"));
         assert!(!paths.iter().any(|p| p.contains("node_modules")));
         assert!(!paths.iter().any(|p| p.contains("target/")));
         assert!(!paths.iter().any(|p| p.contains(".git")));
+        assert!(!paths.contains(&"demo_video.mp4".to_string()));
+        assert!(!image_paths.contains(&"demo_video.mp4".to_string()));
         assert!(!paths.contains(&"package-lock.json".to_string()));
         assert!(!paths.contains(&".env".to_string()));
     }

@@ -626,7 +626,11 @@ describe('Winter Theme UI, Santa Hats on Bots, Upgraded Drawers, Admin Console &
     const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
     expect(appSrc).toContain('data-testid="composer-mode-switches"');
     expect(appSrc).toContain('data-testid="steer-run-btn"');
-    expect(appSrc).toContain('data-testid="nav-admin-btn"');
+    expect(appSrc).not.toContain('data-testid="nav-admin-btn"');
+    expect(appSrc).not.toContain('data-testid="composer-cloud-btn"');
+    expect(appSrc).toContain('data-testid="sidebar-bots-toggle"');
+    expect(appSrc).toContain('data-testid="sidebar-direct-ai-btn"');
+    expect(appSrc).toContain('direct_model');
     expect(appSrc).toContain('run_resumed');
     expect(appSrc).toContain('step_heartbeat');
     const freezeUsages = appSrc.match(/<ChatFreezeOverlay\s*\/>/g) || [];

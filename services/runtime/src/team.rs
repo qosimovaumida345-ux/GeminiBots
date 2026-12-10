@@ -1071,6 +1071,20 @@ pub fn summarize_tool_call(tool_name: &str, args: &Value) -> (String, String, Op
         }
         "agent_team_status" => ("team".to_string(), "Check team progress".to_string(), None),
         "delegate_subagents" => ("team".to_string(), "Delegate parallel specialist subtasks".to_string(), None),
+        "ping_bot" => {
+            let bot = args
+                .get("bot_id_or_name")
+                .or_else(|| args.get("bot"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("bot")
+                .trim();
+            ("team".to_string(), format!("Ping specialist bot @{bot}"), Some(bot.to_string()))
+        }
+        "browser_console_errors" => (
+            "browser".to_string(),
+            "Inspect live Chrome console & network errors".to_string(),
+            None,
+        ),
         _ => ("tool".to_string(), tool_name.to_string(), pick_path()),
     }
 }

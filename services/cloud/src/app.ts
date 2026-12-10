@@ -1251,21 +1251,34 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     const body = z
       .object({
         idempotency_key: z.string().trim().min(4),
-        conversation_id: z.string().trim().min(1).optional(),
-        title: z.string().optional(),
-        model_id: z.string().trim().min(1).default('gemini-4-neon'),
-        bot_id: z.string().optional(),
-        execution_mode: z.enum(['execute', 'plan_only']).default('execute'),
-        permission_profile: z.string().optional(),
-        reasoning_effort: z.string().optional(),
+        conversation_id: z.string().trim().min(1).nullish(),
+        title: z.string().nullish(),
+        model_id: z.string().trim().min(1).nullish().transform((v) => v || 'gemini-4-neon'),
+        bot_id: z.string().nullish(),
+        execution_mode: z.enum(['execute', 'plan_only']).nullish().transform((v) => v ?? 'execute'),
+        permission_profile: z.string().nullish(),
+        reasoning_effort: z.string().nullish(),
+        temperature: z.number().min(0).max(2).nullish(),
         user_prompt: z.string().trim().min(1),
-        system_prompt: z.string().optional(),
-        image_mode: z.boolean().optional(),
-        goal_mode: z.boolean().optional(),
-        boost_mode: z.boolean().optional(),
-        teamwork_mode: z.boolean().optional(),
-        swarm_mode: z.boolean().optional(),
-        council_mode: z.boolean().optional(),
+        system_prompt: z.string().nullish(),
+        image_mode: z.boolean().nullish(),
+        goal_mode: z.boolean().nullish(),
+        boost_mode: z.boolean().nullish(),
+        teamwork_mode: z.boolean().nullish(),
+        swarm_mode: z.boolean().nullish(),
+        council_mode: z.boolean().nullish(),
+        handoff_from_local: z.boolean().nullish(),
+        partial_assistant_text: z.string().nullish(),
+        images: z
+          .array(
+            z.object({
+              path: z.string().nullish().transform((v) => v ?? undefined),
+              data_url: z.string().min(10),
+              mime_type: z.string().nullish().transform((v) => v ?? undefined),
+            }).passthrough(),
+          )
+          .max(12)
+          .nullish(),
         history: z
           .array(
             z.object({
@@ -1273,11 +1286,11 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
               content: z.string(),
             }),
           )
-          .optional(),
+          .nullish(),
         workspace_context: z
           .object({
-            workspace_name: z.string().optional(),
-            tree_lines: z.array(z.string()).optional(),
+            workspace_name: z.string().nullish().transform((v) => v ?? undefined),
+            tree_lines: z.array(z.string()).nullish().transform((v) => v ?? undefined),
             files: z
               .array(
                 z.object({
@@ -1285,10 +1298,22 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
                   content: z.string(),
                 }),
               )
-              .optional(),
+              .nullish()
+              .transform((v) => v ?? undefined),
+            images: z
+              .array(
+                z.object({
+                  path: z.string(),
+                  data_url: z.string().min(10),
+                  mime_type: z.string().nullish().transform((v) => v ?? undefined),
+                }),
+              )
+              .max(12)
+              .nullish()
+              .transform((v) => v ?? undefined),
           })
           .passthrough()
-          .optional(),
+          .nullish(),
       })
       .parse(req.body);
 
@@ -1297,24 +1322,28 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       userEmail: email,
       deviceId: deviceId ?? undefined,
       clientApp: clientApp ?? undefined,
-      conversationId: body.conversation_id,
-      title: body.title,
+      conversationId: body.conversation_id ?? undefined,
+      title: body.title ?? undefined,
       idempotencyKey: body.idempotency_key,
       modelId: body.model_id,
-      botId: body.bot_id,
+      botId: body.bot_id ?? undefined,
       executionMode: body.execution_mode,
-      permissionProfile: body.permission_profile,
-      reasoningEffort: body.reasoning_effort,
+      permissionProfile: body.permission_profile ?? undefined,
+      reasoningEffort: body.reasoning_effort ?? undefined,
+      temperature: body.temperature ?? undefined,
       userPrompt: body.user_prompt,
-      systemPrompt: body.system_prompt,
-      imageMode: body.image_mode,
-      goalMode: body.goal_mode,
-      boostMode: body.boost_mode,
-      teamworkMode: body.teamwork_mode,
-      swarmMode: body.swarm_mode,
-      councilMode: body.council_mode,
-      history: body.history,
-      workspaceContext: body.workspace_context,
+      systemPrompt: body.system_prompt ?? undefined,
+      imageMode: body.image_mode ?? undefined,
+      goalMode: body.goal_mode ?? undefined,
+      boostMode: body.boost_mode ?? undefined,
+      teamworkMode: body.teamwork_mode ?? undefined,
+      swarmMode: body.swarm_mode ?? undefined,
+      councilMode: body.council_mode ?? undefined,
+      handoffFromLocal: body.handoff_from_local ?? undefined,
+      partialAssistantText: body.partial_assistant_text ?? undefined,
+      images: body.images ?? undefined,
+      history: body.history ?? undefined,
+      workspaceContext: body.workspace_context ?? undefined,
     });
 
     return reply.code(started.idempotent_replay ? 200 : 201).send({

@@ -80,14 +80,16 @@ export const REASONING_EFFORT_LABELS: Record<ReasoningEffortLevel, string> = {
   adaptive: 'Adaptive',
 };
 
+export const DEFAULT_CREATIVE_TEMPERATURE = 0.92;
+
 const MODEL_DEFAULT_EFFORTS: Record<string, ReasoningEffortLevel[]> = {
-  'gemini-4-kripton': ['off', 'low', 'medium', 'high', 'xhigh', 'max'],
-  'gemini-4-carbon': ['off', 'low', 'medium', 'high', 'xhigh', 'max'],
+  'gemini-4-kripton': ['low', 'medium', 'high', 'xhigh', 'max'],
+  'gemini-4-carbon': ['off', 'low', 'medium', 'high', 'max'],
   'gemini-4-neon': ['off', 'low', 'medium', 'high'],
-  'gemini-4-argon': ['off', 'low', 'medium', 'high'],
+  'gemini-4-argon': ['low', 'medium', 'high'],
   'gemini-4-hydrogen': ['off', 'low', 'medium', 'high'],
   'claude-opus-5-5': ['off', 'low', 'medium', 'high', 'xhigh', 'max'],
-  'claude-fable-5-2': ['off', 'low', 'medium', 'high', 'xhigh'],
+  'claude-fable-5-2': ['off', 'medium', 'high', 'xhigh'],
 };
 
 const MODEL_DEFAULT_EFFORT_VALUE: Record<string, ReasoningEffortLevel> = {
@@ -103,9 +105,9 @@ const MODEL_DEFAULT_EFFORT_VALUE: Record<string, ReasoningEffortLevel> = {
 const MODEL_DEFAULT_MAX_OUTPUT: Record<string, number> = {
   'gemini-4-kripton': 65536,
   'gemini-4-carbon': 65536,
-  'gemini-4-neon': 65536,
+  'gemini-4-neon': 32768,
   'gemini-4-argon': 32768,
-  'gemini-4-hydrogen': 32768,
+  'gemini-4-hydrogen': 16384,
   'claude-opus-5-5': 65536,
   'claude-fable-5-2': 32768,
 };
@@ -122,25 +124,53 @@ export function getSupportedReasoningEfforts(
   meta?: ModelMetadata | null,
 ): ReasoningEffortLevel[] {
   const fromMeta = Array.isArray(meta?.supported_reasoning_efforts)
-    ? (meta!.supported_reasoning_efforts.filter((e): e is ReasoningEffortLevel =>
+    ? meta!.supported_reasoning_efforts.filter((e): e is ReasoningEffortLevel =>
         ['off', 'low', 'medium', 'high', 'xhigh', 'max', 'adaptive'].includes(e),
-      ))
+      )
     : [];
+  if (fromMeta.length > 0) {
+    return fromMeta;
+  }
+  if (meta?.supports_reasoning === false) {
+    return [];
+  }
   const canonicalId = canonicalStudioModelId(modelId);
-  const base = fromMeta.length > 0 ? fromMeta : MODEL_DEFAULT_EFFORTS[canonicalId] || ['off', 'low', 'medium', 'high'];
-  return base.includes('adaptive') ? base : [...base, 'adaptive'];
+  if (MODEL_DEFAULT_EFFORTS[canonicalId]) {
+    return MODEL_DEFAULT_EFFORTS[canonicalId];
+  }
+  const lower = modelId.toLowerCase();
+  if (/(?:o1|o3|o4|deepseek-r1|deepseek-reasoner|qwq)/i.test(lower)) {
+    return ['low', 'medium', 'high'];
+  }
+  if (
+    /(?:gpt-5|claude-sonnet-4|claude-opus-4|claude-4|claude-5|gemini-2\.5|gemini-3|qwen3|glm-4\.[56]|glm-5|kimi-k2\.5|kimi-k3|minimax-m|grok-4|grok-3-mini)/i.test(
+      lower,
+    )
+  ) {
+    return ['off', 'low', 'medium', 'high'];
+  }
+  return [];
 }
 
 export function getDefaultReasoningEffortForModel(
   modelId: string,
   meta?: ModelMetadata | null,
 ): ReasoningEffortLevel {
+  const supported = getSupportedReasoningEfforts(modelId, meta);
   const candidate = (meta?.default_reasoning_effort || '').trim().toLowerCase() as ReasoningEffortLevel;
-  if (candidate && ['off', 'low', 'medium', 'high', 'xhigh', 'max', 'adaptive'].includes(candidate)) {
+  if (
+    candidate &&
+    ['off', 'low', 'medium', 'high', 'xhigh', 'max', 'adaptive'].includes(candidate) &&
+    (supported.length === 0 || supported.includes(candidate))
+  ) {
     return candidate;
   }
   const canonicalId = canonicalStudioModelId(modelId);
-  return MODEL_DEFAULT_EFFORT_VALUE[canonicalId] || 'high';
+  const preset = MODEL_DEFAULT_EFFORT_VALUE[canonicalId];
+  if (preset && (supported.length === 0 || supported.includes(preset))) {
+    return preset;
+  }
+  return supported[0] || 'medium';
 }
 
 export function getDefaultMaxOutputForModel(
@@ -1964,6 +1994,49 @@ export class RuntimeApiClient {
       method: 'POST',
       body: JSON.stringify(payload || {}),
     });
+  }
+
+  async smartConnectBrowser(payload?: {
+    profile_id?: string;
+    url?: string;
+    side_by_side?: boolean;
+    grant_session_allow?: boolean;
+  }): Promise<{
+    ok: boolean;
+    connected: boolean;
+    mode?: string;
+    session_allowed?: boolean;
+    needs_profile_selection?: boolean;
+    needs_session_permission?: boolean;
+    profile?: BrowserProfileRecord;
+    profiles?: BrowserProfileRecord[];
+    session?: BrowserCdpSession | null;
+    inspect?: BrowserInspectSnapshot;
+    message?: string;
+  }> {
+    return this.req('/api/browser/smart-connect', {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  }
+
+  async allowBrowserSession(payload: {
+    profile_id: string;
+    bot_id?: string;
+    persist?: boolean;
+  }): Promise<{ ok: boolean; profile_id: string; session_allowed: boolean; session_allowed_profiles: string[] }> {
+    return this.req('/api/browser/session-allow', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async handoffActiveRunsToCloud(keepalive = false): Promise<{ ok: boolean; handed_off: number }> {
+    return this.req('/api/cloud-runs/handoff', {
+      method: 'POST',
+      body: '{}',
+      keepalive,
+    } as RequestInit);
   }
 
   async closeBrowserSession(): Promise<{ ok: boolean; closed?: boolean }> {
