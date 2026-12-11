@@ -238,6 +238,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/runs/:id/undo", post(api_undo_run_changes))
         .route("/api/runs/:id/filmstrip", get(api_get_run_filmstrip))
         .route("/api/cloud-runs", get(api_list_cloud_runs))
+        .route("/api/cloud-runs/health", get(api_cloud_runs_health))
         .route("/api/cloud-runs/sync", post(api_sync_cloud_runs))
         .route("/api/cloud-runs/:id/apply-patches", post(api_apply_cloud_run_patches))
         .route("/api/harness/summary", get(api_harness_summary))
@@ -4024,6 +4025,18 @@ async fn api_list_cloud_runs(
     let runs = crate::cloud_sync::load_cloud_run_links(&state.db, q.conversation_id.as_deref())
         .map_err(err_resp)?;
     Ok(Json(json!({ "ok": true, "cloud_runs": runs })))
+}
+
+async fn api_cloud_runs_health(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let base = crate::providers::cloud_base_url();
+    let health = crate::cloud_sync::fetch_cloud_runs_health_with_base(&state.db, &base)
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(health))
 }
 
 async fn api_sync_cloud_runs(

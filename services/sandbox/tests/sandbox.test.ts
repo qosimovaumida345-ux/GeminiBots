@@ -77,4 +77,25 @@ describe('SandboxManager & HTTP Sandbox Service', () => {
     await expect(manager.exec(rec.id, 'powershell', ['-Command', 'whoami'])).rejects.toThrow(/allowlist/i);
     manager.destroy(rec.id);
   });
+
+  it('exposes /healthz telemetry and reaps expired sandboxes automatically', async () => {
+    const manager = new SandboxManager();
+    const { app } = buildSandboxApp(manager);
+    const activeBox = manager.create('local://active', 'HEAD', { ttl_minutes: 10 });
+    const expiredBox = manager.create('local://expired', 'HEAD', { ttl_minutes: 1 });
+    expiredBox.expires_at = Date.now() - 5000;
+
+    const healthBefore = await app.inject({ method: 'GET', url: '/healthz' });
+    expect(healthBefore.statusCode).toBe(200);
+    expect(healthBefore.json().active_sandboxes).toBe(2);
+    expect(typeof healthBefore.json().memory_rss_mb).toBe('number');
+
+    const reaped = manager.reapExpired(Date.now());
+    expect(reaped).toBe(1);
+    expect(manager.status(expiredBox.id).status).toBe('destroyed');
+    expect(manager.status(activeBox.id).status).toBe('created');
+
+    manager.destroy(activeBox.id);
+    await app.close();
+  });
 });

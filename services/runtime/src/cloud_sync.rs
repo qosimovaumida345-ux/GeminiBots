@@ -2314,6 +2314,199 @@ pub async fn apply_cloud_patches(
     }))
 }
 
+pub async fn fetch_cloud_runs_health_with_base(
+    db: &Database,
+    cloud_base_url: &str,
+) -> Result<Value> {
+    let links = load_cloud_run_links(db, None).unwrap_or_default();
+    let running_links = links.iter().filter(|l| l.status == "running").count();
+    let completed_links = links.iter().filter(|l| l.status == "completed").count();
+    let failed_links = links
+        .iter()
+        .filter(|l| matches!(l.status.as_str(), "failed" | "canceled"))
+        .count();
+    let pending_patches_total: usize = links
+        .iter()
+        .map(|l| {
+            l.pending_patches
+                .iter()
+                .filter(|p| p.status == "pending")
+                .count()
+        })
+        .sum();
+    let recent_links: Vec<Value> = links
+        .iter()
+        .take(5)
+        .map(|l| {
+            json!({
+                "local_run_id": l.local_run_id,
+                "cloud_run_id": l.cloud_run_id,
+                "conversation_id": l.conversation_id,
+                "status": l.status,
+                "last_synced_seq": l.last_synced_seq,
+                "pending_patches": l.pending_patches.len(),
+                "error_message": l.error_message,
+            })
+        })
+        .collect();
+
+    let base = cloud_base_url.trim().trim_end_matches('/');
+    let client = build_cloud_http_client(6)?;
+    let started = std::time::Instant::now();
+    let mut api_reachable = false;
+    let mut ready = false;
+    let mut service_health: Value = Value::Null;
+    let mut cloud_health: Value = Value::Null;
+    let mut authenticated = false;
+    let mut err_msg: Option<String> = None;
+
+    match client.get(format!("{base}/healthz")).send().await {
+        Ok(resp) => {
+            api_reachable = resp.status().is_success();
+            if let Ok(v) = resp.json::<Value>().await {
+                service_health = v;
+            }
+        }
+        Err(e) => {
+            err_msg = Some(format!("Cloud /healthz unreachable: {e}"));
+        }
+    }
+    let api_latency_ms = started.elapsed().as_millis() as u64;
+
+    if api_reachable {
+        if let Ok(r) = client.get(format!("{base}/readyz")).send().await {
+            ready = r.status().is_success();
+        }
+        if let Ok(tok) = ensure_cloud_access_token(db).await {
+            authenticated = true;
+            let health_path = "/v1/cloud-runs/health";
+            let proof = build_cloud_proof_headers(db, "GET", health_path, b"");
+            if let Ok(hr) = client
+                .get(format!("{base}{health_path}"))
+                .headers(proof)
+                .header(AUTHORIZATION, format!("Bearer {tok}"))
+                .send()
+                .await
+            {
+                if hr.status().is_success() {
+                    if let Ok(v) = hr.json::<Value>().await {
+                        cloud_health = v;
+                    }
+                } else {
+                    err_msg = Some(format!("Cloud diagnostics HTTP {}", hr.status().as_u16()));
+                }
+            }
+        }
+    }
+
+    Ok(json!({
+        "ok": true,
+        "cloud_base_url": base,
+        "api_reachable": api_reachable,
+        "api_latency_ms": api_latency_ms,
+        "ready": ready,
+        "authenticated": authenticated,
+        "service_health": service_health,
+        "cloud_health": cloud_health,
+        "local_runs": {
+            "total": links.len(),
+            "running": running_links,
+            "completed": completed_links,
+            "failed": failed_links,
+            "pending_patches_total": pending_patches_total,
+            "recent": recent_links,
+        },
+        "error": err_msg,
+    }))
+}
+
+pub async fn inspect_cloud_run_with_base(
+    db: &Database,
+    cloud_base_url: &str,
+    cloud_run_id: &str,
+) -> Result<Value> {
+    let cid = cloud_run_id.trim();
+    if cid.is_empty() {
+        return Err(anyhow!("cloud_run_id is required"));
+    }
+    let links = load_cloud_run_links(db, None).unwrap_or_default();
+    let local_link = links
+        .into_iter()
+        .find(|l| l.cloud_run_id == cid || l.local_run_id == cid);
+    let target_cloud_id = local_link
+        .as_ref()
+        .map(|l| l.cloud_run_id.clone())
+        .unwrap_or_else(|| cid.to_string());
+
+    let base = cloud_base_url.trim().trim_end_matches('/');
+    let mut remote_run: Value = Value::Null;
+    let mut remote_events: Value = Value::Null;
+    let mut err_msg: Option<String> = None;
+
+    match ensure_cloud_access_token(db).await {
+        Ok(tok) => {
+            let client = build_cloud_http_client(8)?;
+            let run_path = format!("/v1/ai/runs/{target_cloud_id}");
+            let proof = build_cloud_proof_headers(db, "GET", &run_path, b"");
+            match client
+                .get(format!("{base}{run_path}"))
+                .headers(proof)
+                .header(AUTHORIZATION, format!("Bearer {tok}"))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(v) = resp.json::<Value>().await {
+                        remote_run = v.get("run").cloned().unwrap_or(v);
+                    }
+                }
+                Ok(resp) => {
+                    err_msg = Some(format!("Cloud inspect HTTP {}", resp.status().as_u16()));
+                }
+                Err(e) => {
+                    err_msg = Some(format!("Cloud inspect network error: {e}"));
+                }
+            }
+
+            let sync_path = format!("/v1/ai/runs/sync?run_id={target_cloud_id}&after_seq=0");
+            let sync_proof = build_cloud_proof_headers(db, "GET", &sync_path, b"");
+            if let Ok(sr) = client
+                .get(format!("{base}{sync_path}"))
+                .headers(sync_proof)
+                .header(AUTHORIZATION, format!("Bearer {tok}"))
+                .send()
+                .await
+            {
+                if sr.status().is_success() {
+                    if let Ok(sv) = sr.json::<Value>().await {
+                        let evs = sv
+                            .get("events")
+                            .and_then(|e| e.as_array())
+                            .map(|arr| {
+                                let start = arr.len().saturating_sub(10);
+                                Value::Array(arr[start..].to_vec())
+                            })
+                            .unwrap_or(Value::Null);
+                        remote_events = evs;
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            err_msg = Some(format!("Cloud auth unavailable: {e}"));
+        }
+    }
+
+    Ok(json!({
+        "ok": true,
+        "cloud_run_id": target_cloud_id,
+        "local_link": local_link,
+        "remote_run": remote_run,
+        "recent_events": remote_events,
+        "error": err_msg,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2655,5 +2848,47 @@ mod tests {
         .unwrap();
         assert!(steered);
         assert_eq!(*captured.lock().unwrap(), "Focus on src/app.ts only");
+    }
+
+    #[tokio::test]
+    async fn fetch_cloud_runs_health_and_inspect_report_worker_ram_status() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_with_migrations(&dir.path().join("health.db")).unwrap();
+
+        let mock_app = Router::new()
+            .route(
+                "/healthz",
+                get(|| async {
+                    Json(json!({
+                        "ok": true,
+                        "service": "gemini-bots-cloud",
+                        "memory_rss_mb": 96.4,
+                        "memory_pressure": "ok",
+                        "worker_mode": "cloudflare_workflow"
+                    }))
+                }),
+            )
+            .route("/readyz", get(|| async { Json(json!({ "ready": true })) }));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let report = fetch_cloud_runs_health_with_base(&db, &format!("http://{addr}"))
+            .await
+            .unwrap();
+        assert_eq!(report["ok"], true);
+        assert_eq!(report["api_reachable"], true);
+        assert_eq!(report["ready"], true);
+        assert_eq!(report["service_health"]["worker_mode"], "cloudflare_workflow");
+        assert_eq!(report["local_runs"]["total"], 0);
+
+        let inspected = inspect_cloud_run_with_base(&db, &format!("http://{addr}"), "crun_missing_1")
+            .await
+            .unwrap();
+        assert_eq!(inspected["ok"], true);
+        assert_eq!(inspected["cloud_run_id"], "crun_missing_1");
     }
 }

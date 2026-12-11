@@ -246,6 +246,8 @@ describe('Track 2 — i18n parity, English cleanup, CSS, icons, browser UI & lif
     );
     expect(missionHtml).toContain('view-scroll');
     expect(missionHtml).toContain('view-container');
+    expect(missionHtml).toContain('data-testid="mission-cloud-health-card"');
+    expect(missionHtml).toContain('data-testid="mission-cloud-health-btn"');
 
     const embeddedDrawerHtml = renderToStaticMarkup(
       React.createElement(WorkbenchToolsDrawer, {

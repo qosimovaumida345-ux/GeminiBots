@@ -1,0 +1,23 @@
+name = "gemini-minis-cloud-worker"
+main = "src/index.ts"
+compatibility_date = "2026-12-11"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+WORKER_VERSION = "1.0.0"
+CLOUD_PUBLIC_BASE_URL = "https://gemini-bots-api.onrender.com"
+
+[observability]
+enabled = true
+
+[observability.logs]
+enabled = true
+invocation_logs = true
+
+[observability.traces]
+enabled = true
+
+[[workflows]]
+name = "gemini-minis-cloud-run"
+binding = "CLOUD_RUN_WORKFLOW"
+class_name = "CloudRunWorkflow"

@@ -40,6 +40,26 @@ services:
         sync: false
       - key: STRIPE_PRICE_STUDIO_MONTHLY
         sync: false
+      - key: CLOUD_DISABLE_LOCAL_SANDBOX
+        value: "true"
+      - key: CLOUD_MAX_LOCAL_CONCURRENT_RUNS
+        value: "2"
+      - key: CLOUD_RAM_WARN_MB
+        value: "370"
+      - key: CLOUD_RAM_CRITICAL_MB
+        value: "430"
+      - key: CLOUD_WORKER_URL
+        sync: false
+      - key: CLOUD_WORKER_SECRET
+        sync: false
+      - key: CLOUD_PUBLIC_BASE_URL
+        sync: false
+      - key: CLOUD_SANDBOX_URL
+        sync: false
+      - key: SANDBOX_AUTH_TOKEN
+        sync: false
+      - key: CODESANDBOX_API_KEY
+        sync: false
 
 databases:
   - name: gemini-bots-db

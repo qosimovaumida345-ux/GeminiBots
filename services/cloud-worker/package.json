@@ -1,0 +1,13 @@
+{
+  "name": "@gemini-bots/cloud-worker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "npx wrangler dev",
+    "deploy": "npx wrangler deploy",
+    "build": "esbuild src/index.ts --bundle --format=esm --platform=neutral --target=es2022 --external:cloudflare:workers --outfile=dist/index.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  }
+}

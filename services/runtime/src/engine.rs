@@ -3312,6 +3312,30 @@ impl RunManager {
                     }
                 }),
             },
+            ToolDefinition {
+                name: "cloud_run_check".into(),
+                description: "Check live Cloud Run health (Cloud API reachability, Cloudflare Worker mode/heartbeat, remote Sandbox status, Render RAM pressure) or list/inspect active and recent Cloud Runs.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["health", "list", "inspect"],
+                            "default": "health"
+                        },
+                        "cloud_run_id": {
+                            "type": "string",
+                            "description": "Cloud Run ID (crun_...) or local_run_id when action is inspect"
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 50,
+                            "default": 10
+                        }
+                    }
+                }),
+            },
         ]);
         tools.extend(crate::team::team_tool_definitions());
         tools
@@ -3803,7 +3827,7 @@ impl RunManager {
             | "memory_read" | "memory_save" | "delegate_subagents" | "mcp_list_tools"
             | "github_workspace_status" | "connector_read"
             | "workspace_diagnostics" | "code_outline" | "env_audit" | "ask_user_choice"
-            | "show_screen_guide" | "chrome_extension_inspect"
+            | "show_screen_guide" | "chrome_extension_inspect" | "cloud_run_check"
             | "tool_search" | "progress_ledger" | "scratchpad" | "self_reflect" | "repo_map" | "symbol_search"
             | "semantic_code_search" | "affected_tests" | "agent_team_verify"
             | "agent_team_spawn" | "agent_team_wait" | "agent_team_send" | "agent_team_status" => {
@@ -8180,6 +8204,45 @@ impl RunManager {
                         "console_errors": c_errs,
                         "network_failures": n_errs,
                     });
+                    (serde_json::to_string_pretty(&out)?, None, None)
+                }
+                "cloud_run_check" => {
+                    let action = args
+                        .get("action")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("health")
+                        .trim()
+                        .to_ascii_lowercase();
+                    let cloud_base = crate::providers::cloud_base_url();
+                    let out = match action.as_str() {
+                        "list" => {
+                            let limit = args
+                                .get("limit")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(10)
+                                .clamp(1, 50) as usize;
+                            let links = crate::cloud_sync::load_cloud_run_links(&self.db, None)?;
+                            let slice: Vec<_> = links.into_iter().take(limit).collect();
+                            json!({
+                                "ok": true,
+                                "action": "list",
+                                "count": slice.len(),
+                                "cloud_runs": slice,
+                            })
+                        }
+                        "inspect" => {
+                            let cid = args
+                                .get("cloud_run_id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            crate::cloud_sync::inspect_cloud_run_with_base(&self.db, &cloud_base, cid)
+                                .await?
+                        }
+                        _ => {
+                            crate::cloud_sync::fetch_cloud_runs_health_with_base(&self.db, &cloud_base)
+                                .await?
+                        }
+                    };
                     (serde_json::to_string_pretty(&out)?, None, None)
                 }
                 "tool_search" => {

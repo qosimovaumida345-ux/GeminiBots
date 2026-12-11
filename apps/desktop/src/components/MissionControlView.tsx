@@ -20,7 +20,11 @@ import {
   Users,
   Workflow,
 } from 'lucide-react';
-import type { MissionControlSnapshot, RuntimeApiClient } from '../lib/runtime';
+import type {
+  CloudRunsHealthSnapshot,
+  MissionControlSnapshot,
+  RuntimeApiClient,
+} from '../lib/runtime';
 import { ArtifactReviewPanel } from './ArtifactReviewPanel';
 import { renderSafeMarkdown } from '../lib/markdown';
 import { StudioSelect } from './StudioSelect';
@@ -41,6 +45,8 @@ export const MissionControlView: React.FC<Props> = ({
 }) => {
   const { t } = useI18n();
   const [snap, setSnap] = useState<MissionControlSnapshot | null>(null);
+  const [cloudHealth, setCloudHealth] = useState<CloudRunsHealthSnapshot | null>(null);
+  const [cloudChecking, setCloudChecking] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [tab, setTab] = useState<MissionTab>('runs');
@@ -64,8 +70,12 @@ export const MissionControlView: React.FC<Props> = ({
 
   const refresh = useCallback(async () => {
     try {
-      const next = await client.getMissionControl(workspaceRoot);
+      const [next, ch] = await Promise.all([
+        client.getMissionControl(workspaceRoot),
+        client.getCloudRunsHealth().catch(() => null),
+      ]);
       setSnap(next);
+      if (ch) setCloudHealth(ch);
       setError(null);
     } catch (e: any) {
       setError(e?.message || 'Failed to load Mission Control snapshot');
@@ -73,6 +83,23 @@ export const MissionControlView: React.FC<Props> = ({
       setLoading(false);
     }
   }, [client, workspaceRoot]);
+
+  const handleCheckCloudHealth = async () => {
+    setCloudChecking(true);
+    try {
+      const ch = await client.getCloudRunsHealth();
+      setCloudHealth(ch);
+      setNotice(
+        ch.api_reachable
+          ? `Cloud Run API reachable (${ch.api_latency_ms}ms) · Worker: ${ch.cloud_health?.worker_mode || ch.service_health?.worker_mode || 'local_inline'}`
+          : ch.error || 'Cloud Run API unreachable',
+      );
+    } catch (e: any) {
+      setNotice(e?.message || 'Cloud health check failed');
+    } finally {
+      setCloudChecking(false);
+    }
+  };
 
   useEffect(() => {
     void refresh();
@@ -307,6 +334,65 @@ export const MissionControlView: React.FC<Props> = ({
             <div className="mission-kpi-label"><GitBranch size={13} /> {t('mission.ciWatch')}</div>
             <div className="mission-kpi-val">{counts?.ci_watches ?? 0}</div>
           </div>
+        </div>
+
+        <div
+          className="panel-card"
+          data-testid="mission-cloud-health-card"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: 10,
+            padding: '10px 14px',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <Cloud size={15} color={cloudHealth?.api_reachable ? 'var(--ok)' : 'var(--accent)'} />
+              <strong style={{ fontSize: 12.5 }}>{t('mission.cloudHealthTitle')}</strong>
+            </div>
+            <span className={`badge ${cloudHealth?.api_reachable ? 'ok' : ''}`}>
+              API: {cloudHealth ? (cloudHealth.api_reachable ? `Online (${cloudHealth.api_latency_ms}ms)` : 'Offline') : 'Checking...'}
+            </span>
+            <span className="badge blue">
+              {t('mission.cloudWorkerLabel')}:{' '}
+              {cloudHealth?.cloud_health?.worker_mode ||
+                cloudHealth?.service_health?.worker_mode ||
+                'local_inline'}
+            </span>
+            <span
+              className={`badge ${
+                (cloudHealth?.cloud_health?.memory?.pressure || cloudHealth?.service_health?.memory_pressure) === 'critical'
+                  ? 'danger'
+                  : (cloudHealth?.cloud_health?.memory?.pressure || cloudHealth?.service_health?.memory_pressure) === 'warn'
+                    ? 'warn'
+                    : 'ok'
+              }`}
+            >
+              {t('mission.cloudRamLabel')}:{' '}
+              {cloudHealth?.cloud_health?.memory
+                ? `${cloudHealth.cloud_health.memory.rss_mb}/${cloudHealth.cloud_health.memory.limit_mb} MB`
+                : cloudHealth?.service_health?.memory_rss_mb !== undefined
+                  ? `${cloudHealth.service_health.memory_rss_mb} MB`
+                  : '—'}
+            </span>
+            {cloudHealth?.cloud_health?.sandbox_mode && (
+              <span className="badge">
+                {t('mission.cloudSandboxLabel')}: {cloudHealth.cloud_health.sandbox_mode}
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            className="pill-btn"
+            data-testid="mission-cloud-health-btn"
+            disabled={cloudChecking}
+            onClick={() => void handleCheckCloudHealth()}
+          >
+            <RefreshCw size={12} /> {cloudChecking ? t('common.loading') : t('mission.cloudCheckNow')}
+          </button>
         </div>
 
         <div className="mission-tabs" role="tablist" aria-label="Mission Control sections">

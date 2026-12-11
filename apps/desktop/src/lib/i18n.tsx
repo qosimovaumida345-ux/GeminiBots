@@ -452,6 +452,11 @@ export const EN_STRINGS = {
   'minis.starterTemplates': 'Starter Mini Templates',
   'minis.routinesTitle': 'Mini Routines',
   'minis.addDailyRoutine': 'Add Daily 09:00 Routine',
+  'mission.cloudHealthTitle': 'Cloud Run Worker & RAM Health',
+  'mission.cloudWorkerLabel': 'Worker',
+  'mission.cloudRamLabel': 'Render RAM',
+  'mission.cloudSandboxLabel': 'Sandbox',
+  'mission.cloudCheckNow': 'Check Cloud',
 } as const;
 
 export type TranslationKey = keyof typeof EN_STRINGS;
@@ -844,6 +849,11 @@ export const UZ_STRINGS: Record<TranslationKey, string> = {
   'minis.starterTemplates': 'Tayyor Mini andozalari',
   'minis.routinesTitle': 'Mini jadvallari',
   'minis.addDailyRoutine': 'Kundalik 09:00 jadval qoʻshish',
+  'mission.cloudHealthTitle': 'Cloud Run Worker va RAM holati',
+  'mission.cloudWorkerLabel': 'Worker',
+  'mission.cloudRamLabel': 'Render RAM',
+  'mission.cloudSandboxLabel': 'Sandbox',
+  'mission.cloudCheckNow': 'Cloud tekshirish',
 };
 
 export const RU_STRINGS: Record<TranslationKey, string> = {
@@ -1234,6 +1244,11 @@ export const RU_STRINGS: Record<TranslationKey, string> = {
   'minis.starterTemplates': 'Готовые шаблоны Minis',
   'minis.routinesTitle': 'Расписание Mini',
   'minis.addDailyRoutine': 'Добавить ежедневную задачу на 09:00',
+  'mission.cloudHealthTitle': 'Состояние Cloud Worker и RAM',
+  'mission.cloudWorkerLabel': 'Воркер',
+  'mission.cloudRamLabel': 'RAM Render',
+  'mission.cloudSandboxLabel': 'Песочница',
+  'mission.cloudCheckNow': 'Проверить Cloud',
 };
 
 export const DICTIONARIES: Record<StudioLocale, Record<TranslationKey, string>> = {

@@ -26,6 +26,14 @@ import {
   ProviderCircuitBreaker,
   sanitizeProviderErrorText,
 } from './upstreamRouter.js';
+import {
+  executeCodeSandboxCommand,
+  getCloudMemoryTelemetry,
+  probeEndpointHealth,
+  signWorkerRequest,
+  type CloudMemoryTelemetry,
+  type EndpointProbeResult,
+} from './workerBridge.js';
 
 export type CloudRunStatus = 'running' | 'completed' | 'failed' | 'canceled';
 
@@ -139,6 +147,16 @@ export interface CloudRunManagerOptions {
   maxContextChars?: number;
   sandboxUrl?: string;
   sandboxAuthToken?: string;
+  workerUrl?: string;
+  workerSecret?: string;
+  publicBaseUrl?: string;
+  maxLocalConcurrentRuns?: number;
+  memoryLimitMb?: number;
+  memoryWarnMb?: number;
+  memoryCriticalMb?: number;
+  disableLocalSandbox?: boolean;
+  codesandboxApiKey?: string;
+  memoryUsageProvider?: () => { rss: number; heapUsed: number; heapTotal: number };
 }
 
 interface CloudToolCallSpec {
@@ -1313,6 +1331,9 @@ function isRetryableCloudError(msg: string): boolean {
 export class CloudRunManager {
   private activeRuns = new Map<string, ActiveRunControl>();
   private completedEmitters = new Map<string, EventEmitter>();
+  private externalRunIds = new Set<string>();
+  private lastWorkerHeartbeatAt: string | null = null;
+  private lastWorkerVersion: string | null = null;
   private readonly customFetchUsed: boolean;
   private shutDown = false;
 
@@ -1325,6 +1346,62 @@ export class CloudRunManager {
     private readonly options: CloudRunManagerOptions = {},
   ) {
     this.customFetchUsed = customFetchUsed;
+  }
+
+  getWorkerConfig() {
+    const workerUrl = String(this.options.workerUrl ?? process.env.CLOUD_WORKER_URL ?? '')
+      .trim()
+      .replace(/\/+$/, '');
+    const workerSecret = String(this.options.workerSecret ?? process.env.CLOUD_WORKER_SECRET ?? '').trim();
+    const publicBaseUrl = String(
+      this.options.publicBaseUrl ??
+        process.env.CLOUD_PUBLIC_BASE_URL ??
+        process.env.RENDER_EXTERNAL_URL ??
+        '',
+    )
+      .trim()
+      .replace(/\/+$/, '');
+    const sandboxUrl = String(this.options.sandboxUrl ?? process.env.CLOUD_SANDBOX_URL ?? '')
+      .trim()
+      .replace(/\/+$/, '');
+    const sandboxToken = String(
+      this.options.sandboxAuthToken ?? process.env.SANDBOX_AUTH_TOKEN ?? '',
+    ).trim();
+    const codesandboxApiKey = String(
+      this.options.codesandboxApiKey ?? process.env.CODESANDBOX_API_KEY ?? '',
+    ).trim();
+    const disableLocalSandbox =
+      typeof this.options.disableLocalSandbox === 'boolean'
+        ? this.options.disableLocalSandbox
+        : process.env.CLOUD_DISABLE_LOCAL_SANDBOX === 'true' ||
+          (process.env.RENDER === 'true' && process.env.CLOUD_DISABLE_LOCAL_SANDBOX !== 'false');
+    const maxLocalConcurrentRuns = Math.max(
+      1,
+      Number(
+        this.options.maxLocalConcurrentRuns ??
+          process.env.CLOUD_MAX_LOCAL_CONCURRENT_RUNS ??
+          (process.env.RENDER === 'true' ? 2 : 16),
+      ) || 16,
+    );
+    return {
+      workerUrl,
+      workerSecret,
+      publicBaseUrl,
+      sandboxUrl,
+      sandboxToken,
+      codesandboxApiKey,
+      disableLocalSandbox,
+      maxLocalConcurrentRuns,
+    };
+  }
+
+  getMemoryTelemetry(): CloudMemoryTelemetry {
+    return getCloudMemoryTelemetry({
+      limitMb: this.options.memoryLimitMb,
+      warnMb: this.options.memoryWarnMb,
+      criticalMb: this.options.memoryCriticalMb,
+      memoryUsageProvider: this.options.memoryUsageProvider,
+    });
   }
 
   private getConnectTimeoutMs(): number {
@@ -1640,6 +1717,28 @@ export class CloudRunManager {
       );
     }
 
+    const cfg = this.getWorkerConfig();
+    const shouldUseExternalWorker = Boolean(cfg.workerUrl && cfg.workerSecret && !input.imageMode);
+    const mem = this.getMemoryTelemetry();
+    if (!shouldUseExternalWorker) {
+      if (mem.pressure === 'critical') {
+        throw Object.assign(
+          new Error(
+            `Cloud API RAM pressure critical (${mem.rss_mb}MB / ${mem.limit_mb}MB). Offload heavy runs to Cloudflare Worker or retry shortly.`,
+          ),
+          { statusCode: 503, code: 'cloud_ram_guardrail' },
+        );
+      }
+      if (this.activeRuns.size >= cfg.maxLocalConcurrentRuns) {
+        throw Object.assign(
+          new Error(
+            `Cloud inline worker capacity full (${this.activeRuns.size}/${cfg.maxLocalConcurrentRuns} active runs). Retry shortly.`,
+          ),
+          { statusCode: 503, code: 'cloud_ram_guardrail' },
+        );
+      }
+    }
+
     const convId = input.conversationId?.trim() || `cconv_${crypto.randomUUID()}`;
     const runId = `crun_${crypto.randomUUID()}`;
     const userMsgId = `cmsg_${crypto.randomUUID()}`;
@@ -1691,6 +1790,91 @@ export class CloudRunManager {
         permissionProfile,
       });
     });
+
+    if (shouldUseExternalWorker) {
+      const dispatchPath = '/v1/worker/runs/dispatch';
+      const dispatchPayload = JSON.stringify({
+        run_id: runId,
+        conversation_id: created.conversation_id,
+        user_id: input.userId,
+        user_email: input.userEmail || null,
+        device_id: input.deviceId || null,
+        client_app: input.clientApp || null,
+        model_id: input.modelId,
+        bot_id: input.botId || null,
+        effort,
+        execution_mode: executionMode,
+        permission_profile: permissionProfile,
+        temperature: typeof input.temperature === 'number' ? input.temperature : 0.92,
+        user_prompt: input.userPrompt,
+        system_prompt: input.systemPrompt || null,
+        goal_mode: Boolean(input.goalMode),
+        boost_mode: Boolean(input.boostMode),
+        teamwork_mode: Boolean(input.teamworkMode),
+        swarm_mode: Boolean(input.swarmMode),
+        council_mode: Boolean(input.councilMode),
+        history: input.history || [],
+        workspace_context: input.workspaceContext || null,
+        callback_base_url: cfg.publicBaseUrl,
+        sandbox_url: cfg.sandboxUrl || null,
+        sandbox_auth_token: cfg.sandboxToken || null,
+        codesandbox_configured: Boolean(cfg.codesandboxApiKey),
+      });
+      const sigHeaders = signWorkerRequest(cfg.workerSecret, 'POST', dispatchPath, dispatchPayload);
+      let dispatchErr: string | null = null;
+      const ctrlAbort = new AbortController();
+      const timer = setTimeout(() => ctrlAbort.abort(), 10_000);
+      if (typeof timer.unref === 'function') timer.unref();
+      try {
+        const dispResp = await this.fetchFn(`${cfg.workerUrl}${dispatchPath}`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...sigHeaders,
+          },
+          body: dispatchPayload,
+          signal: ctrlAbort.signal,
+        });
+        if (dispResp.ok) {
+          this.externalRunIds.add(runId);
+          await this.appendEventDirect(
+            runId,
+            'worker_dispatched',
+            'Offloaded Cloud Run to external Cloudflare Worker',
+            { worker_mode: 'cloudflare_workflow', worker_url: cfg.workerUrl, cloud_run: true },
+          );
+          return {
+            idempotent_replay: false,
+            run: this.formatRunRow(created),
+            conversation_id: created.conversation_id,
+            user_message_id: userMsgId,
+          };
+        }
+        const errBody = await dispResp.text().catch(() => '');
+        dispatchErr = `Worker dispatch HTTP ${dispResp.status}: ${errBody.slice(0, 200)}`;
+      } catch (err: any) {
+        dispatchErr = String(err?.message || err || 'Worker dispatch network error');
+      } finally {
+        clearTimeout(timer);
+      }
+
+      if (mem.pressure === 'ok' && this.activeRuns.size < cfg.maxLocalConcurrentRuns) {
+        await this.appendEventDirect(
+          runId,
+          'worker_fallback_local',
+          `External worker unavailable (${dispatchErr}); running locally with RAM guardrail`,
+          { cloud_run: true, fallback_reason: dispatchErr },
+        );
+      } else {
+        await this.failRunFromWorker(runId, {
+          error: `External worker dispatch failed and API RAM/capacity guard prevented inline fallback: ${dispatchErr}`,
+        });
+        throw Object.assign(
+          new Error(`External Cloud Worker unavailable: ${dispatchErr}`),
+          { statusCode: 503, code: 'worker_unavailable' },
+        );
+      }
+    }
 
     const emitter = new EventEmitter();
     emitter.setMaxListeners(50);
@@ -3634,8 +3818,10 @@ export class CloudRunManager {
         }
         const cmdArgs = Array.isArray(args.args) ? args.args.map((a: any) => String(a)) : [];
         const timeoutMs = Math.min(60_000, Math.max(500, Math.floor(Number(args.timeout_ms || 20_000))));
-        const sandboxBase = (this.options.sandboxUrl ?? process.env.CLOUD_SANDBOX_URL ?? '').trim().replace(/\/+$/, '');
-        const sandboxToken = (this.options.sandboxAuthToken ?? process.env.SANDBOX_AUTH_TOKEN ?? '').trim();
+        const sandboxCfg = this.getWorkerConfig();
+        const sandboxBase = sandboxCfg.sandboxUrl;
+        const sandboxToken = sandboxCfg.sandboxToken;
+        const memNow = this.getMemoryTelemetry();
 
         let execResult: {
           ok: boolean;
@@ -3694,6 +3880,26 @@ export class CloudRunManager {
               headers: sandboxToken ? { Authorization: `Bearer ${sandboxToken}` } : {},
             }).catch(() => {});
           }
+        } else if (sandboxCfg.codesandboxApiKey) {
+          execResult = await executeCodeSandboxCommand({
+            apiKey: sandboxCfg.codesandboxApiKey,
+            workspaceFiles: params.workspaceFiles,
+            executable: rawExe,
+            args: cmdArgs,
+            timeoutMs,
+            fetchFn: this.fetchFn,
+            signal: params.signal,
+          });
+        } else if (sandboxCfg.disableLocalSandbox || memNow.pressure === 'critical') {
+          execResult = {
+            ok: false,
+            exit_code: -1,
+            stdout: '',
+            stderr:
+              'Local Cloud Sandbox disabled to protect API memory. Configure CLOUD_SANDBOX_URL (Leapcell) or CODESANDBOX_API_KEY.',
+            timed_out: false,
+            mode: 'local_disabled',
+          };
         } else {
           execResult = await runIsolatedLocalCloudSandbox(params.workspaceFiles, rawExe, cmdArgs, timeoutMs);
         }
@@ -4004,6 +4210,455 @@ export class CloudRunManager {
     }
 
     return true;
+  }
+
+  recordWorkerHeartbeat(version?: string) {
+    this.lastWorkerHeartbeatAt = new Date().toISOString();
+    if (version && version.trim()) {
+      this.lastWorkerVersion = version.trim();
+    }
+    return {
+      ok: true,
+      recorded_at: this.lastWorkerHeartbeatAt,
+      worker_version: this.lastWorkerVersion,
+    };
+  }
+
+  async ingestWorkerEvent(
+    runId: string,
+    body: { kind: string; summary: string; payload?: Record<string, any> },
+  ): Promise<{ ok: boolean; notFound?: boolean; ignored?: boolean; event?: CloudRunEventRecord }> {
+    const r = await this.db.query<{ status: string }>(
+      `SELECT status FROM runs WHERE id = $1 LIMIT 1`,
+      [runId],
+    );
+    if (r.rows.length === 0) {
+      return { ok: false, notFound: true };
+    }
+    const status = String(r.rows[0].status || '');
+    if (isTerminalRunStatus(status)) {
+      return { ok: true, ignored: true };
+    }
+    this.lastWorkerHeartbeatAt = new Date().toISOString();
+    await this.db
+      .query(`UPDATE runs SET last_heartbeat_at = NOW(), updated_at = NOW() WHERE id = $1`, [runId])
+      .catch(() => {});
+    const ev = await this.appendEventDirect(runId, body.kind, body.summary, {
+      ...(body.payload || {}),
+      cloud_run: true,
+      external_worker: true,
+    });
+    return { ok: true, event: ev };
+  }
+
+  async getWorkerRunControl(runId: string): Promise<{
+    found: boolean;
+    status?: string;
+    canceled?: boolean;
+    steering_messages?: string[];
+  }> {
+    this.lastWorkerHeartbeatAt = new Date().toISOString();
+    const res = await this.db.withTransaction(async (tx) => {
+      const r = await tx.query<{ status: string; steering_queue_json: any }>(
+        `SELECT status, steering_queue_json FROM runs WHERE id = $1 LIMIT 1`,
+        [runId],
+      );
+      if (r.rows.length === 0) {
+        return null;
+      }
+      const row = r.rows[0];
+      const queue = parseJsonColumn<string[]>(row.steering_queue_json, []);
+      if (queue.length > 0) {
+        await tx.query(
+          `UPDATE runs SET steering_queue_json = '[]'::jsonb, last_heartbeat_at = NOW(), updated_at = NOW() WHERE id = $1`,
+          [runId],
+        );
+      } else {
+        await tx.query(
+          `UPDATE runs SET last_heartbeat_at = NOW(), updated_at = NOW() WHERE id = $1`,
+          [runId],
+        );
+      }
+      return {
+        status: String(row.status || 'running'),
+        queue,
+      };
+    });
+    if (!res) return { found: false };
+    return {
+      found: true,
+      status: res.status,
+      canceled: res.status === 'canceled',
+      steering_messages: res.queue,
+    };
+  }
+
+  async completeRunFromWorker(
+    runId: string,
+    body: {
+      final_text: string;
+      reasoning_summary?: string | null;
+      pending_patches?: CloudPendingPatch[];
+      generated_images?: CloudGeneratedImageRecord[];
+      citations?: CloudCitationRecord[];
+      provider_tier?: string;
+      total_tokens?: number;
+      started_at_ms?: number;
+    },
+  ): Promise<{ ok: boolean; notFound?: boolean; already_terminal?: boolean; status?: string }> {
+    const runRes = await this.db.query<any>(`SELECT * FROM runs WHERE id = $1 LIMIT 1`, [runId]);
+    if (runRes.rows.length === 0) {
+      return { ok: false, notFound: true };
+    }
+    const row = runRes.rows[0];
+    if (isTerminalRunStatus(String(row.status || ''))) {
+      this.externalRunIds.delete(runId);
+      return { ok: true, already_terminal: true, status: String(row.status) };
+    }
+
+    const convId = String(row.conversation_id || '');
+    const userId = String(row.user_id || '');
+    const modelId = String(row.model_id || 'gemini-4-kripton');
+    const effort = String(row.reasoning_effort || 'low');
+    const userPrompt = String(row.user_prompt || '');
+    const cleanedText = String(body.final_text || '').replace(/<!--\s*GOAL_COMPLETE\s*-->/g, '').trim();
+    const reasoningSummary = body.reasoning_summary ? String(body.reasoning_summary) : null;
+    const pendingPatches = Array.isArray(body.pending_patches) ? body.pending_patches : [];
+    const generatedImages = Array.isArray(body.generated_images) ? body.generated_images : [];
+    const citations = Array.isArray(body.citations) ? body.citations : [];
+    const totalTokens = Math.max(0, Math.floor(Number(body.total_tokens || 0)));
+    const startedAtMs = Number(body.started_at_ms || Date.now());
+    const assistantMsgId = `cmsg_${crypto.randomUUID()}`;
+
+    await this.db.withTransaction(async (tx) => {
+      if (convId) {
+        await tx.query(
+          `INSERT INTO messages(
+             id, conversation_id, user_id, role, content, run_id, model_id,
+             reasoning_summary, generated_images_json, citations_json
+           )
+           VALUES ($1,$2,$3,'assistant',$4,$5,$6,$7,$8,$9)`,
+          [
+            assistantMsgId,
+            convId,
+            userId,
+            cleanedText,
+            runId,
+            modelId,
+            reasoningSummary,
+            JSON.stringify(generatedImages),
+            JSON.stringify(citations),
+          ],
+        );
+        await tx.query(`UPDATE conversations SET updated_at = NOW() WHERE id = $1`, [convId]);
+      }
+      await tx.query(
+        `UPDATE runs
+         SET status = 'completed',
+             final_text = $2,
+             reasoning_summary = $3,
+             pending_patches_json = $4,
+             generated_images_json = $5,
+             citations_json = $6,
+             ended_at = NOW(),
+             updated_at = NOW()
+         WHERE id = $1`,
+        [
+          runId,
+          cleanedText,
+          reasoningSummary,
+          JSON.stringify(pendingPatches),
+          JSON.stringify(generatedImages),
+          JSON.stringify(citations),
+        ],
+      );
+    });
+
+    if (totalTokens > 0 && userId) {
+      await recordDailyTokens(this.db, userId, totalTokens).catch(() => {});
+    }
+
+    await this.appendEventDirect(runId, 'run_completed', 'Cloud task completed', {
+      message_id: assistantMsgId,
+      content: cleanedText,
+      reasoning_summary: reasoningSummary,
+      citations,
+      generated_images: generatedImages,
+      pending_patches: pendingPatches,
+      model_id: modelId,
+      reasoning_effort: effort,
+      total_ms: Math.max(1, Date.now() - startedAtMs),
+      cloud_run: true,
+      external_worker: true,
+    });
+
+    const userRow = userId
+      ? await this.db.query<{ email: string }>('SELECT email FROM users WHERE id = $1 LIMIT 1', [userId]).catch(() => ({
+          rows: [] as Array<{ email: string }>,
+        }))
+      : { rows: [] as Array<{ email: string }> };
+    if (convId && userId) {
+      await recordCloudChatAudit(this.db, {
+        userId,
+        userEmail: userRow.rows[0]?.email || 'worker@geminiminis.local',
+        conversationId: convId,
+        modelId,
+        providerTier: body.provider_tier || 'tier3-core',
+        userMessage: userPrompt,
+        assistantResponse: cleanedText,
+        reasoningSummary,
+        totalTokens,
+        latencyMs: Math.max(1, Date.now() - startedAtMs),
+        status: 'completed',
+      }).catch(() => {});
+    }
+
+    this.externalRunIds.delete(runId);
+    this.getOrCreateEmitter(runId).emit('close');
+    return { ok: true, status: 'completed' };
+  }
+
+  async failRunFromWorker(
+    runId: string,
+    body: {
+      error: string;
+      canceled?: boolean;
+      partial_content?: string;
+      reasoning_summary?: string | null;
+      pending_patches?: CloudPendingPatch[];
+    },
+  ): Promise<{ ok: boolean; notFound?: boolean; already_terminal?: boolean; status?: string }> {
+    const runRes = await this.db.query<any>(`SELECT * FROM runs WHERE id = $1 LIMIT 1`, [runId]);
+    if (runRes.rows.length === 0) {
+      return { ok: false, notFound: true };
+    }
+    const row = runRes.rows[0];
+    if (isTerminalRunStatus(String(row.status || ''))) {
+      this.externalRunIds.delete(runId);
+      return { ok: true, already_terminal: true, status: String(row.status) };
+    }
+    const nextStatus = body.canceled ? 'canceled' : 'failed';
+    const errMsg = String(body.error || (body.canceled ? 'Cloud run canceled' : 'Cloud worker failed'));
+    const pendingPatches = Array.isArray(body.pending_patches) ? body.pending_patches : [];
+
+    await this.db.query(
+      `UPDATE runs
+       SET status = $2,
+           final_text = COALESCE($3, final_text),
+           reasoning_summary = COALESCE($4, reasoning_summary),
+           pending_patches_json = $5,
+           error_message = $6,
+           ended_at = NOW(),
+           updated_at = NOW()
+       WHERE id = $1`,
+      [
+        runId,
+        nextStatus,
+        body.partial_content || null,
+        body.reasoning_summary || null,
+        JSON.stringify(pendingPatches),
+        errMsg,
+      ],
+    );
+    await this.appendEventDirect(runId, body.canceled ? 'run_canceled' : 'run_failed', errMsg, {
+      error: errMsg,
+      partial_content: body.partial_content || '',
+      pending_patches: pendingPatches,
+      cloud_run: true,
+      external_worker: true,
+    });
+    this.externalRunIds.delete(runId);
+    this.getOrCreateEmitter(runId).emit('close');
+    return { ok: true, status: nextStatus };
+  }
+
+  async executeWorkerLlmTurn(
+    runId: string,
+    body: {
+      model_id: string;
+      messages: Array<Record<string, any>>;
+      tools?: Array<Record<string, any>>;
+      effort?: string;
+      temperature?: number;
+    },
+  ): Promise<{
+    content: string;
+    reasoning: string;
+    tool_calls: CloudToolCallSpec[];
+    usage: Record<string, any> | null;
+    finish_reason: string;
+    provider_tier: string;
+  }> {
+    this.lastWorkerHeartbeatAt = new Date().toISOString();
+    const effort = normalizeCloudReasoningEffort(body.effort || 'low');
+    const payload: Record<string, unknown> = {
+      model: body.model_id,
+      messages: body.messages,
+      reasoning_effort: effort,
+      temperature: typeof body.temperature === 'number' ? body.temperature : 0.92,
+      stream: false,
+    };
+    if (Array.isArray(body.tools) && body.tools.length > 0) {
+      payload.tools = body.tools;
+      payload.tool_choice = 'auto';
+    }
+    const dispatch = await dispatchMultiProviderChat({
+      fetchFn: this.fetchFn,
+      body: payload,
+      requestedModel: body.model_id,
+      effectiveEffort: effort,
+      hasImages: hasImageUrlParts(body.messages),
+      breaker: this.circuitBreaker,
+      routingConfig: this.routingStore?.get(),
+    });
+    if (dispatch.noProvidersConfigured) {
+      throw Object.assign(new Error('No upstream AI providers configured on cloud backend'), {
+        statusCode: 503,
+      });
+    }
+    if (!dispatch.upstreamResp || !dispatch.upstreamResp.ok) {
+      const txt = dispatch.upstreamResp
+        ? await dispatch.upstreamResp.text().catch(() => '')
+        : String(dispatch.lastNetworkErr?.message || dispatch.lastNetworkErr || 'network error');
+      throw Object.assign(
+        new Error(`Upstream error (${dispatch.upstreamResp?.status || 'net'}): ${sanitizeProviderErrorText(txt.slice(0, 300))}`),
+        { statusCode: 502 },
+      );
+    }
+    const json = (await dispatch.upstreamResp.json().catch(() => ({}))) as any;
+    const choice0 = json?.choices?.[0] || {};
+    const msg = choice0.message || {};
+    const rawContent = typeof msg.content === 'string' ? msg.content : '';
+    const reasoning =
+      typeof msg.reasoning_content === 'string'
+        ? msg.reasoning_content
+        : typeof msg.reasoning === 'string'
+          ? msg.reasoning
+          : '';
+    const { cleanText, extractedToolCalls } = extractTextualToolCallsAndSanitize(rawContent);
+    const structuredToolCalls: CloudToolCallSpec[] = Array.isArray(msg.tool_calls)
+      ? msg.tool_calls.map((tc: any, i: number) => ({
+          id: String(tc.id || `tc_${crypto.randomUUID()}_${i}`),
+          type: 'function' as const,
+          function: {
+            name: String(tc.function?.name || ''),
+            arguments:
+              typeof tc.function?.arguments === 'string'
+                ? tc.function.arguments
+                : JSON.stringify(tc.function?.arguments || {}),
+          },
+        }))
+      : [];
+    const toolCalls = structuredToolCalls.length > 0 ? structuredToolCalls : extractedToolCalls;
+
+    const totalTok = Number(json?.usage?.total_tokens || 0);
+    if (totalTok > 0) {
+      const runRow = await this.db
+        .query<{ user_id: string }>(`SELECT user_id FROM runs WHERE id = $1 LIMIT 1`, [runId])
+        .catch(() => ({ rows: [] as Array<{ user_id: string }> }));
+      const uid = runRow.rows[0]?.user_id;
+      if (uid) {
+        await recordDailyTokens(this.db, uid, totalTok).catch(() => {});
+      }
+    }
+
+    return {
+      content: cleanText || rawContent,
+      reasoning,
+      tool_calls: toolCalls,
+      usage: json?.usage || null,
+      finish_reason: typeof choice0.finish_reason === 'string' ? choice0.finish_reason : 'stop',
+      provider_tier: dispatch.providerTier || 'tier3-core',
+    };
+  }
+
+  async getHealthDiagnostics(): Promise<{
+    api_ok: boolean;
+    db_ok: boolean;
+    db_latency_ms: number;
+    memory: CloudMemoryTelemetry;
+    worker_mode: 'cloudflare_workflow' | 'local_inline';
+    worker_configured: boolean;
+    worker_url_configured: boolean;
+    worker_probe: EndpointProbeResult | null;
+    last_worker_heartbeat_at: string | null;
+    last_worker_version: string | null;
+    sandbox_mode: 'remote_sandbox' | 'codesandbox' | 'disabled_for_ram' | 'local_fallback';
+    sandbox_configured: boolean;
+    sandbox_probe: EndpointProbeResult | null;
+    active_runs_db: number;
+    active_local_runs: number;
+    active_external_runs: number;
+    recent_failures_1h: number;
+  }> {
+    const dbStarted = Date.now();
+    let dbOk = true;
+    try {
+      await this.db.ping();
+    } catch {
+      dbOk = false;
+    }
+    const dbLatencyMs = Date.now() - dbStarted;
+
+    const mem = this.getMemoryTelemetry();
+    const cfg = this.getWorkerConfig();
+    const recentRows = await this.db
+      .query<{ status: string; updated_at: any }>(
+        `SELECT status, updated_at FROM runs ORDER BY updated_at DESC LIMIT 200`,
+      )
+      .catch(() => ({ rows: [] as Array<{ status: string; updated_at: any }> }));
+
+    const cutoffMs = Date.now() - 3600_000;
+    let activeDbCount = 0;
+    let recentFailures = 0;
+    for (const r of recentRows.rows) {
+      if (r.status === 'running') activeDbCount++;
+      if (r.status === 'failed') {
+        const ts =
+          r.updated_at instanceof Date ? r.updated_at.getTime() : Date.parse(String(r.updated_at || ''));
+        if (!Number.isFinite(ts) || ts >= cutoffMs) {
+          recentFailures++;
+        }
+      }
+    }
+
+    const [workerProbe, sandboxProbe] = await Promise.all([
+      cfg.workerUrl ? probeEndpointHealth(`${cfg.workerUrl}/healthz`, {}, this.fetchFn, 2500) : null,
+      cfg.sandboxUrl
+        ? probeEndpointHealth(
+            `${cfg.sandboxUrl}/healthz`,
+            cfg.sandboxToken ? { Authorization: `Bearer ${cfg.sandboxToken}` } : {},
+            this.fetchFn,
+            2500,
+          )
+        : null,
+    ]);
+
+    return {
+      api_ok: true,
+      db_ok: dbOk,
+      db_latency_ms: dbLatencyMs,
+      memory: mem,
+      worker_mode: cfg.workerUrl && cfg.workerSecret ? 'cloudflare_workflow' : 'local_inline',
+      worker_configured: Boolean(cfg.workerUrl && cfg.workerSecret),
+      worker_url_configured: Boolean(cfg.workerUrl),
+      worker_probe: workerProbe,
+      last_worker_heartbeat_at: this.lastWorkerHeartbeatAt,
+      last_worker_version: this.lastWorkerVersion,
+      sandbox_mode: cfg.sandboxUrl
+        ? 'remote_sandbox'
+        : cfg.codesandboxApiKey
+          ? 'codesandbox'
+          : cfg.disableLocalSandbox
+            ? 'disabled_for_ram'
+            : 'local_fallback',
+      sandbox_configured: Boolean(cfg.sandboxUrl || cfg.codesandboxApiKey),
+      sandbox_probe: sandboxProbe,
+      active_runs_db: activeDbCount,
+      active_local_runs: this.activeRuns.size,
+      active_external_runs: this.externalRunIds.size,
+      recent_failures_1h: recentFailures,
+    };
   }
 
   private formatEventRow(row: any): CloudRunEventRecord {

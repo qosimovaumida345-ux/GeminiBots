@@ -3137,6 +3137,10 @@ export class RuntimeApiClient {
     return this.req(`/api/mission-control${qs}`);
   }
 
+  async getCloudRunsHealth(): Promise<CloudRunsHealthSnapshot> {
+    return this.req('/api/cloud-runs/health');
+  }
+
   async stopMissionBgShell(shellId: string): Promise<{ ok: boolean; shell_id: string; status: string }> {
     return this.req('/api/mission-control/bg-shell/stop', {
       method: 'POST',
@@ -4622,4 +4626,46 @@ export interface MissionControlSnapshot {
   workflows: WorkflowRunRecord[];
   knowledge: WorkspaceKnowledgeRecord[];
   ci_watches: CiWatchSessionRecord[];
+}
+
+export interface CloudRunsHealthSnapshot {
+  ok: boolean;
+  cloud_base_url: string;
+  api_reachable: boolean;
+  api_latency_ms: number;
+  ready: boolean;
+  authenticated: boolean;
+  service_health?: {
+    ok?: boolean;
+    memory_rss_mb?: number;
+    memory_pressure?: 'ok' | 'warn' | 'critical';
+    worker_mode?: 'cloudflare_workflow' | 'local_inline';
+  } | null;
+  cloud_health?: {
+    api_ok?: boolean;
+    db_ok?: boolean;
+    db_latency_ms?: number;
+    memory?: {
+      rss_mb: number;
+      limit_mb: number;
+      pressure: 'ok' | 'warn' | 'critical';
+    };
+    worker_mode?: 'cloudflare_workflow' | 'local_inline';
+    worker_configured?: boolean;
+    worker_probe?: { reachable: boolean; latency_ms: number; error?: string } | null;
+    last_worker_heartbeat_at?: string | null;
+    sandbox_mode?: string;
+    sandbox_probe?: { reachable: boolean; latency_ms: number; error?: string } | null;
+    active_runs_db?: number;
+    active_local_runs?: number;
+    active_external_runs?: number;
+  } | null;
+  local_runs?: {
+    total: number;
+    running: number;
+    completed: number;
+    failed: number;
+    pending_patches_total: number;
+  };
+  error?: string | null;
 }

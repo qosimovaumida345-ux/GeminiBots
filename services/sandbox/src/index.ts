@@ -229,6 +229,32 @@ export class SandboxManager {
     };
   }
 
+  reapExpired(nowMs = Date.now()): number {
+    let reaped = 0;
+    for (const [id, box] of this.boxes.entries()) {
+      if (box.status !== 'destroyed' && box.expires_at <= nowMs) {
+        try {
+          this.destroy(id);
+          reaped++;
+        } catch {}
+      }
+    }
+    return reaped;
+  }
+
+  metrics() {
+    let active = 0;
+    for (const box of this.boxes.values()) {
+      if (box.status !== 'destroyed' && box.status !== 'canceled') active++;
+    }
+    const rssMb = Math.round((process.memoryUsage().rss / (1024 * 1024)) * 10) / 10;
+    return {
+      active_sandboxes: active,
+      total_sandboxes: this.boxes.size,
+      memory_rss_mb: rssMb,
+    };
+  }
+
   private mustGet(id: string): SandboxRecord {
     const box = this.boxes.get(id);
     if (!box) throw new Error(`Sandbox topilmadi: ${id}`);
@@ -251,8 +277,17 @@ export function buildSandboxApp(manager = new SandboxManager(), authToken = proc
     }
   });
 
-  app.get('/healthz', async () => ({ ok: true, service: 'gemini-bots-sandbox', version: '0.1.0' }));
-  app.get('/readyz', async () => ({ ready: true, adapter: 'local_isolated' }));
+  app.get('/healthz', async () => ({
+    ok: true,
+    service: 'gemini-bots-sandbox',
+    version: '0.2.0',
+    ...manager.metrics(),
+  }));
+  app.get('/readyz', async () => ({
+    ready: true,
+    adapter: 'isolated_container',
+    ...manager.metrics(),
+  }));
 
   app.post('/v1/sandboxes', async (req, reply) => {
     const b = z
@@ -296,9 +331,14 @@ export function buildSandboxApp(manager = new SandboxManager(), authToken = proc
 }
 
 if (process.argv[1]?.endsWith('index.ts') || process.argv[1]?.endsWith('index.js')) {
-  const { app } = buildSandboxApp();
-  const port = Number(process.env.SANDBOX_PORT || 43130);
-  app.listen({ host: '127.0.0.1', port }).then(() => {
-    console.log(`Gemini Bots Sandbox listening on 127.0.0.1:${port}`);
+  const { app, manager } = buildSandboxApp();
+  const port = Number(process.env.PORT || process.env.SANDBOX_PORT || 43130);
+  const host = (process.env.SANDBOX_HOST || (process.env.PORT ? '0.0.0.0' : '127.0.0.1')).trim();
+  const reaper = setInterval(() => {
+    manager.reapExpired();
+  }, 60_000);
+  if (typeof reaper.unref === 'function') reaper.unref();
+  app.listen({ host, port }).then(() => {
+    console.log(`Gemini Minis Sandbox listening on ${host}:${port}`);
   });
 }

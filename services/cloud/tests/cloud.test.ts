@@ -3137,4 +3137,176 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       await db.close();
     }
   });
+
+  it('offloads Cloud Runs via HMAC to external Cloudflare Worker, enforces RAM guardrail, and exposes /v1/cloud-runs/health', async () => {
+    const { signWorkerRequest } = await import('../src/workerBridge.js');
+    const db = await createDatabase();
+    const workerDispatches: Array<{ url: string; headers: any; body: any }> = [];
+
+    const app = await buildCloudApp(db, {
+      verifyGoogleToken: async () => ({ email: 'worker.kai@gmail.com', name: 'Kai' }),
+      cloudRunOptions: {
+        workerUrl: 'https://worker.cf.example',
+        workerSecret: 'super-worker-secret-abc',
+        publicBaseUrl: 'https://render-api.example',
+        sandboxUrl: 'https://sandbox.leapcell.example',
+        memoryLimitMb: 512,
+        memoryWarnMb: 370,
+        memoryCriticalMb: 430,
+        memoryUsageProvider: () => ({
+          rss: 112 * 1024 * 1024,
+          heapUsed: 48 * 1024 * 1024,
+          heapTotal: 64 * 1024 * 1024,
+        }),
+      },
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        if (url === 'https://worker.cf.example/v1/worker/runs/dispatch') {
+          workerDispatches.push({
+            url,
+            headers: init?.headers || {},
+            body: JSON.parse(String(init?.body || '{}')),
+          });
+          return new Response(
+            JSON.stringify({ ok: true, accepted: true, workflow_id: 'wf_crun_1' }),
+            { status: 202, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url === 'https://worker.cf.example/healthz') {
+          return new Response(JSON.stringify({ ok: true, runtime: 'cloudflare_workflows' }), { status: 200 });
+        }
+        if (url === 'https://sandbox.leapcell.example/healthz') {
+          return new Response(JSON.stringify({ ok: true, active_sandboxes: 0 }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+
+    try {
+      const auth = (
+        await app.inject({
+          method: 'POST',
+          url: '/v1/auth/google',
+          payload: { id_token: 'kai', client_app: 'gemini-bots-desktop', client_version: '1.3.0' },
+        })
+      ).json();
+
+      const startPayload = {
+        idempotency_key: 'idem_cf_worker_1',
+        model_id: 'gemini-4-kripton',
+        user_prompt: 'Refactor module safely in worker',
+      };
+      const startRes = await app.inject({
+        method: 'POST',
+        url: '/v1/ai/runs',
+        headers: proofHeaders(auth, 'POST', '/v1/ai/runs', startPayload),
+        payload: startPayload,
+      });
+      expect(startRes.statusCode).toBe(201);
+      const runId = startRes.json().run_id;
+      expect(workerDispatches).toHaveLength(1);
+      expect(workerDispatches[0].body.callback_base_url).toBe('https://render-api.example');
+
+      // Queue live steering and let worker poll /control
+      const steerPayload = { message: 'Add strict error handling' };
+      const steerRes = await app.inject({
+        method: 'POST',
+        url: `/v1/ai/runs/${runId}/steer`,
+        headers: proofHeaders(auth, 'POST', `/v1/ai/runs/${runId}/steer`, steerPayload),
+        payload: steerPayload,
+      });
+      expect(steerRes.statusCode).toBe(200);
+
+      // Unsigned internal worker callback rejected
+      const unauthCb = await app.inject({
+        method: 'GET',
+        url: `/v1/internal/worker/runs/${runId}/control`,
+      });
+      expect(unauthCb.statusCode).toBe(401);
+
+      const ctrlPath = `/v1/internal/worker/runs/${runId}/control`;
+      const ctrlRes = await app.inject({
+        method: 'GET',
+        url: ctrlPath,
+        headers: signWorkerRequest('super-worker-secret-abc', 'GET', ctrlPath, ''),
+      });
+      expect(ctrlRes.statusCode).toBe(200);
+      expect(ctrlRes.json().steering_messages).toEqual(['Add strict error handling']);
+
+      const completePath = `/v1/internal/worker/runs/${runId}/complete`;
+      const completeBody = {
+        final_text: 'Refactored in Cloudflare Worker cleanly.',
+        total_tokens: 321,
+        pending_patches: [],
+      };
+      const completeRes = await app.inject({
+        method: 'POST',
+        url: completePath,
+        headers: {
+          'Content-Type': 'application/json',
+          ...signWorkerRequest('super-worker-secret-abc', 'POST', completePath, JSON.stringify(completeBody)),
+        },
+        payload: completeBody,
+      });
+      expect(completeRes.statusCode).toBe(200);
+
+      const healthRes = await app.inject({
+        method: 'GET',
+        url: '/v1/cloud-runs/health',
+        headers: proofHeaders(auth, 'GET', '/v1/cloud-runs/health'),
+      });
+      expect(healthRes.statusCode).toBe(200);
+      const hj = healthRes.json();
+      expect(hj.worker_mode).toBe('cloudflare_workflow');
+      expect(hj.worker_probe.reachable).toBe(true);
+      expect(hj.sandbox_probe.reachable).toBe(true);
+      expect(hj.memory.pressure).toBe('ok');
+      expect(hj.memory.rss_mb).toBe(112);
+
+      // RAM critical guardrail protects local inline execution when no external worker exists
+      const hotDb = await createDatabase();
+      const hotApp = await buildCloudApp(hotDb, {
+        verifyGoogleToken: async () => ({ email: 'hot.kai@gmail.com', name: 'Hot' }),
+        cloudRunOptions: {
+          memoryLimitMb: 512,
+          memoryWarnMb: 370,
+          memoryCriticalMb: 430,
+          memoryUsageProvider: () => ({
+            rss: 465 * 1024 * 1024,
+            heapUsed: 300 * 1024 * 1024,
+            heapTotal: 360 * 1024 * 1024,
+          }),
+        },
+      });
+      try {
+        const hotAuth = (
+          await hotApp.inject({
+            method: 'POST',
+            url: '/v1/auth/google',
+            payload: { id_token: 'kai', client_app: 'gemini-bots-desktop', client_version: '1.3.0' },
+          })
+        ).json();
+        const blockedPayload = {
+          idempotency_key: 'idem_hot_ram_1',
+          model_id: 'gemini-4-kripton',
+          user_prompt: 'Trigger inline OOM check',
+        };
+        const blockedRes = await hotApp.inject({
+          method: 'POST',
+          url: '/v1/ai/runs',
+          headers: proofHeaders(hotAuth, 'POST', '/v1/ai/runs', blockedPayload),
+          payload: blockedPayload,
+        });
+        expect(blockedRes.statusCode).toBe(503);
+        expect(blockedRes.json().code).toBe('cloud_ram_guardrail');
+      } finally {
+        await hotApp.close();
+        await hotDb.close();
+      }
+    } finally {
+      await app.close();
+      await db.close();
+    }
+  });
 });
+

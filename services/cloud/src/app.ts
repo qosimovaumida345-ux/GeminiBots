@@ -63,6 +63,11 @@ import {
   verifyClientProofRequest,
 } from './clientProof.js';
 import {
+  WORKER_SIG_HEADER,
+  WORKER_TS_HEADER,
+  verifyWorkerRequestSignature,
+} from './workerBridge.js';
+import {
   AdminRoutingStore,
   ProviderCircuitBreaker,
   dispatchMultiProviderChat,
@@ -238,12 +243,19 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     return { userId, email: dbEmail };
   }
 
-  app.get('/healthz', async () => ({
-    ok: true,
-    service: 'gemini-bots-cloud',
-    version: '1.0.7',
-    cloud_runs_enabled: true,
-  }));
+  app.get('/healthz', async () => {
+    const mem = cloudRuns.getMemoryTelemetry();
+    const cfg = cloudRuns.getWorkerConfig();
+    return {
+      ok: true,
+      service: 'gemini-bots-cloud',
+      version: '1.0.7',
+      cloud_runs_enabled: true,
+      memory_rss_mb: mem.rss_mb,
+      memory_pressure: mem.pressure,
+      worker_mode: cfg.workerUrl && cfg.workerSecret ? 'cloudflare_workflow' : 'local_inline',
+    };
+  });
 
   app.get('/readyz', async (_req, reply) => {
     try {
@@ -1466,6 +1478,123 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       return reply.code(404).send({ error: 'Cloud run not found' });
     }
     return reply.send(steered);
+  });
+
+  function requireVerifiedWorker(req: any) {
+    const cfg = cloudRuns.getWorkerConfig();
+    if (!cfg.workerSecret) {
+      throw Object.assign(new Error('CLOUD_WORKER_SECRET not configured'), {
+        statusCode: 503,
+        code: 'worker_secret_not_configured',
+      });
+    }
+    const rawBody: Buffer | string = (req as any).rawBody ?? '';
+    const check = verifyWorkerRequestSignature({
+      secret: cfg.workerSecret,
+      method: req.method,
+      pathAndQuery: req.url,
+      rawBody,
+      timestampHeader: req.headers[WORKER_TS_HEADER] as string | undefined,
+      signatureHeader: req.headers[WORKER_SIG_HEADER] as string | undefined,
+    });
+    if (!check.valid) {
+      throw Object.assign(new Error(`Unauthorized worker request (${check.reason || 'invalid'})`), {
+        statusCode: 401,
+        code: check.reason || 'unauthorized_worker',
+      });
+    }
+  }
+
+  app.get('/v1/cloud-runs/health', async (req, reply) => {
+    await requireVerifiedStudioClient(req);
+    const diag = await cloudRuns.getHealthDiagnostics();
+    return reply.send({ ok: true, ...diag });
+  });
+
+  app.post('/v1/internal/worker/heartbeat', async (req, reply) => {
+    requireVerifiedWorker(req);
+    const body = z
+      .object({
+        version: z.string().optional(),
+      })
+      .parse(req.body ?? {});
+    return reply.send(cloudRuns.recordWorkerHeartbeat(body.version));
+  });
+
+  app.post('/v1/internal/worker/runs/:id/events', async (req, reply) => {
+    requireVerifiedWorker(req);
+    const { id } = req.params as { id: string };
+    const body = z
+      .object({
+        kind: z.string().trim().min(1),
+        summary: z.string().default(''),
+        payload: z.record(z.any()).optional(),
+      })
+      .parse(req.body ?? {});
+    const res = await cloudRuns.ingestWorkerEvent(id, body);
+    if (res.notFound) return reply.code(404).send({ error: 'Cloud run not found' });
+    return reply.send(res);
+  });
+
+  app.get('/v1/internal/worker/runs/:id/control', async (req, reply) => {
+    requireVerifiedWorker(req);
+    const { id } = req.params as { id: string };
+    const res = await cloudRuns.getWorkerRunControl(id);
+    if (!res.found) return reply.code(404).send({ error: 'Cloud run not found' });
+    return reply.send({ ok: true, ...res });
+  });
+
+  app.post('/v1/internal/worker/runs/:id/complete', async (req, reply) => {
+    requireVerifiedWorker(req);
+    const { id } = req.params as { id: string };
+    const body = z
+      .object({
+        final_text: z.string(),
+        reasoning_summary: z.string().nullable().optional(),
+        pending_patches: z.array(z.any()).optional(),
+        generated_images: z.array(z.any()).optional(),
+        citations: z.array(z.any()).optional(),
+        provider_tier: z.string().optional(),
+        total_tokens: z.number().optional(),
+        started_at_ms: z.number().optional(),
+      })
+      .parse(req.body ?? {});
+    const res = await cloudRuns.completeRunFromWorker(id, body as any);
+    if (res.notFound) return reply.code(404).send({ error: 'Cloud run not found' });
+    return reply.send(res);
+  });
+
+  app.post('/v1/internal/worker/runs/:id/fail', async (req, reply) => {
+    requireVerifiedWorker(req);
+    const { id } = req.params as { id: string };
+    const body = z
+      .object({
+        error: z.string().min(1),
+        canceled: z.boolean().optional(),
+        partial_content: z.string().optional(),
+        reasoning_summary: z.string().nullable().optional(),
+        pending_patches: z.array(z.any()).optional(),
+      })
+      .parse(req.body ?? {});
+    const res = await cloudRuns.failRunFromWorker(id, body as any);
+    if (res.notFound) return reply.code(404).send({ error: 'Cloud run not found' });
+    return reply.send(res);
+  });
+
+  app.post('/v1/internal/worker/runs/:id/llm-turn', async (req, reply) => {
+    requireVerifiedWorker(req);
+    const { id } = req.params as { id: string };
+    const body = z
+      .object({
+        model_id: z.string().min(1),
+        messages: z.array(z.record(z.any())),
+        tools: z.array(z.record(z.any())).optional(),
+        effort: z.string().optional(),
+        temperature: z.number().optional(),
+      })
+      .parse(req.body ?? {});
+    const res = await cloudRuns.executeWorkerLlmTurn(id, body);
+    return reply.send({ ok: true, ...res });
   });
 
   app.post('/v1/ai/runs/:id/patches/:patchId/ack', async (req, reply) => {
