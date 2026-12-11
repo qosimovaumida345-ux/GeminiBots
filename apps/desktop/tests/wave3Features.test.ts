@@ -182,6 +182,16 @@ describe('Wave 3 R1-R6 Desktop UI & Client Wiring', () => {
     await client.discoverBrowserProfiles();
     await client.cloneBrowserProfile('prof_chrome_1');
     await client.setBotBrowserPermission('bot_1', { profile_id: 'prof_chrome_1', permission: 'allow' });
+    await client.setBotBrowserPermission('direct_model', {
+      profile_id: 'prof_chrome_1',
+      permission: 'allow',
+      granted_by: 'settings_matrix',
+    });
+    await client.allowBrowserSession({
+      profile_id: 'prof_chrome_1',
+      bot_id: 'direct_model',
+      persist: true,
+    });
     await client.decideApproval('appr_1', {
       approve: true,
       approval_hash: 'h1',
@@ -202,13 +212,18 @@ describe('Wave 3 R1-R6 Desktop UI & Client Wiring', () => {
       '/api/browser/profiles/discover',
       '/api/browser/profiles/prof_chrome_1/clone',
       '/api/bots/bot_1/browser-permissions',
+      '/api/bots/direct_model/browser-permissions',
+      '/api/browser/session-allow',
       '/api/approvals/appr_1',
       '/api/connectors',
       '/api/connectors/github/commit',
       '/api/connectors/github/push',
       '/api/connectors/render/env/sync',
     ]);
-    expect(JSON.parse(calls[4].body || '{}').decision_scope).toBe('always_allow');
-    expect(JSON.parse(calls[7].body || '{}').confirmed).toBe(true);
+    expect(JSON.parse(calls[4].body || '{}').permission).toBe('allow');
+    expect(JSON.parse(calls[5].body || '{}').bot_id).toBe('direct_model');
+    expect(JSON.parse(calls[5].body || '{}').persist).toBe(true);
+    expect(JSON.parse(calls[6].body || '{}').decision_scope).toBe('always_allow');
+    expect(JSON.parse(calls[9].body || '{}').confirmed).toBe(true);
   });
 });

@@ -1,4 +1,4 @@
-export const APP_VERSION = '1.4.0';
+export const APP_VERSION = '1.4.1';
 
 export type ExecutionMode = 'plan_only' | 'execute';
 export type PermissionProfile = 'ask_every_time' | 'auto_approve' | 'full_access';
@@ -3444,6 +3444,43 @@ export async function relaunchAfterUpdate(): Promise<void> {
   } catch {}
   const { relaunch } = await import('@tauri-apps/plugin-process');
   await relaunch();
+}
+
+export function formatUpdateNotesSummary(notes?: string | null, maxLen = 130): string {
+  const raw = String(notes || '').replace(/\r\n/g, '\n').trim();
+  if (!raw) return '';
+  const cleanedLines = raw
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(
+      (line) =>
+        line &&
+        !/^#\s*Changelog\b/i.test(line) &&
+        !/^##\s*\[\d+\.\d+\.\d+[^\]]*\]/.test(line),
+    )
+    .map((line) =>
+      line
+        .replace(/^#{1,6}\s+/, '')
+        .replace(/^[-*]\s+/, '')
+        .replace(/\*\*([^*]+)\*\*/g, '$1')
+        .replace(/`([^`]+)`/g, '$1')
+        .trim(),
+    )
+    .filter(Boolean);
+  const joined = cleanedLines.join(' · ').replace(/\s+/g, ' ').trim();
+  if (!joined) return '';
+  if (joined.length <= maxLen) return joined;
+  return `${joined.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+}
+
+export function shouldRelaunchAfterTauriInstall(userAgent?: string): boolean {
+  const ua =
+    userAgent !== undefined
+      ? userAgent
+      : typeof navigator !== 'undefined'
+        ? navigator.userAgent || ''
+        : '';
+  return !/\bWindows\b/i.test(ua);
 }
 
 export async function checkForUpdateUnified(client: RuntimeApiClient): Promise<UpdateCheckInfo> {

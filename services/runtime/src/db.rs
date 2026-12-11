@@ -366,6 +366,17 @@ CREATE TABLE IF NOT EXISTS bot_browser_permissions (
     FOREIGN KEY (profile_id) REFERENCES browser_profiles(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS virtual_browser_permissions (
+    actor_id TEXT NOT NULL,
+    profile_id TEXT NOT NULL,
+    permission TEXT NOT NULL CHECK (permission IN ('allow', 'ask', 'deny')),
+    granted_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (actor_id, profile_id),
+    FOREIGN KEY (profile_id) REFERENCES browser_profiles(id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS service_connectors (
     id TEXT PRIMARY KEY,
     provider TEXT NOT NULL,
@@ -679,11 +690,50 @@ impl Database {
             path: db_path.to_path_buf(),
             conn: Arc::new(Mutex::new(conn)),
             degraded_readonly: false,
-            backup_path,
+            backup_path: backup_path.clone(),
             migration_error: None,
         };
         db.seed_defaults()?;
+        Self::prune_old_backups(db_path, 5, backup_path.as_deref());
         Ok(db)
+    }
+
+    fn prune_old_backups(db_path: &Path, keep_latest: usize, protected: Option<&Path>) {
+        let Some(parent) = db_path.parent() else {
+            return;
+        };
+        let db_name = db_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("studio.db");
+        let prefix = format!("{db_name}.bak.");
+        let Ok(entries) = std::fs::read_dir(parent) else {
+            return;
+        };
+        let mut baks: Vec<(String, PathBuf)> = entries
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.starts_with(&prefix) && e.path().is_file() {
+                    Some((name, e.path()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if baks.len() <= keep_latest {
+            return;
+        }
+        baks.sort_by(|a, b| b.0.cmp(&a.0));
+        let mut kept = 0usize;
+        for (_name, path) in baks {
+            let is_protected = protected.is_some_and(|p| p == path.as_path());
+            if is_protected || kept < keep_latest {
+                kept += 1;
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
     }
 
     fn apply_migrations(conn: &Connection, simulate_failure: bool) -> Result<()> {
@@ -1366,6 +1416,18 @@ mod tests {
             params![now],
         )
         .unwrap();
+        let bad_vperm = conn.execute(
+            "INSERT INTO virtual_browser_permissions(actor_id, profile_id, permission, granted_by, created_at, updated_at)
+             VALUES ('direct_model', 'det_abc', 'invalid_mode', 'user', ?1, ?1)",
+            params![now],
+        );
+        assert!(bad_vperm.is_err());
+        conn.execute(
+            "INSERT INTO virtual_browser_permissions(actor_id, profile_id, permission, granted_by, created_at, updated_at)
+             VALUES ('direct_model', 'det_abc', 'allow', 'user_always', ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
         conn.execute("DELETE FROM browser_profiles WHERE id='det_abc'", []).unwrap();
         let remaining: i64 = conn
             .query_row(
@@ -1375,6 +1437,14 @@ mod tests {
             )
             .unwrap();
         assert_eq!(remaining, 0);
+        let remaining_virtual: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM virtual_browser_permissions WHERE profile_id='det_abc'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_virtual, 0);
     }
 
     #[test]
@@ -1475,5 +1545,34 @@ mod tests {
             .query_row("SELECT name FROM bots WHERE id = 'bot_koordinator'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(k_name2, "Planner");
+    }
+
+    #[test]
+    fn prunes_old_db_backups_keeping_latest_five() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("studio.db");
+        std::fs::write(&db_path, b"dummy").unwrap();
+
+        for i in 1..=9 {
+            let bak = dir.path().join(format!("studio.db.bak.2026120100000{i}"));
+            std::fs::write(&bak, b"bak").unwrap();
+        }
+        let current_bak = dir.path().join("studio.db.bak.20261211173000");
+        std::fs::write(&current_bak, b"current").unwrap();
+
+        Database::prune_old_backups(&db_path, 5, Some(&current_bak));
+
+        let mut remaining: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with("studio.db.bak."))
+            .collect();
+        remaining.sort();
+        assert_eq!(remaining.len(), 5);
+        assert!(remaining.contains(&"studio.db.bak.20261211173000".to_string()));
+        assert!(remaining.contains(&"studio.db.bak.20261201000009".to_string()));
+        assert!(!remaining.contains(&"studio.db.bak.20261201000001".to_string()));
+        assert!(db_path.exists());
     }
 }

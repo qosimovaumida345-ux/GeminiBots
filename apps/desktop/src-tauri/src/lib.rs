@@ -1237,10 +1237,10 @@ pub fn run() {
             }
 
             // 3. System Tray so closing the Studio keeps the Pet companion running cleanly on desktop
-            let show_item = MenuItem::with_id(handle, "show_studio", "Open Gemini Bots Studio", true, None::<&str>)?;
+            let show_item = MenuItem::with_id(handle, "show_studio", "Open Gemini Minis", true, None::<&str>)?;
             let toggle_pet_item = MenuItem::with_id(handle, "toggle_pet", "Toggle Desktop Pet", true, None::<&str>)?;
             let restart_item = MenuItem::with_id(handle, "restart_studio", "Restart Studio", true, None::<&str>)?;
-            let quit_item = MenuItem::with_id(handle, "quit_studio", "Quit Gemini Bots", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(handle, "quit_studio", "Quit Gemini Minis", true, None::<&str>)?;
             let tray_menu = Menu::with_items(handle, &[&show_item, &toggle_pet_item, &restart_item, &quit_item])?;
 
             if let Some(icon) = app.default_window_icon().cloned() {
@@ -1248,7 +1248,7 @@ pub fn run() {
                 let state_for_tray = conn_state.clone();
                 let _ = TrayIconBuilder::new()
                     .icon(icon)
-                    .tooltip("Gemini Bots Studio")
+                    .tooltip("Gemini Minis")
                     .menu(&tray_menu)
                     .show_menu_on_left_click(false)
                     .on_tray_icon_event(move |tray, event| {
@@ -1324,7 +1324,7 @@ pub fn run() {
             }
         })
         .build(tauri::generate_context!())
-        .expect("Failed to launch Gemini Bots Studio window");
+        .expect("Failed to launch Gemini Minis window");
 
     let exit_state = app.state::<Arc<RuntimeConnection>>().inner().clone();
     app.run(move |app_handle, event| {

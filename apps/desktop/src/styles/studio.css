@@ -4464,6 +4464,11 @@ html.overlay-window-mode #root {
 .filmstrip-drawer-wrap {
   padding: 8px 14px 0;
   flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
+  width: 100%;
+  box-sizing: border-box;
+  overflow: hidden;
 }
 
 .chat-queue-bar {
@@ -6514,10 +6519,14 @@ html[data-reduced-motion='true'] .thinking-drawer-content {
   display: flex;
   align-items: center;
   gap: 6px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
   overflow-x: auto;
   overflow-y: hidden;
-  max-width: 100%;
-  padding: 2px 0;
+  padding: 3px 6px;
+  border-radius: 10px;
+  box-sizing: border-box;
   scrollbar-width: thin;
 }
 

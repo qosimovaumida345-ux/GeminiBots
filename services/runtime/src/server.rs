@@ -2506,13 +2506,18 @@ async fn decide_approval(
     .map_err(err_resp)?;
 
     if resolved.approval_kind.as_deref() == Some("browser_profile_access") {
-        if let (Some(ref bot_id), Some(ref prof)) = (&resolved.bot_id, &resolved.browser_profile) {
-            if scope_norm == "always_allow" {
-                browser_cdp::set_bot_browser_permission(&state.db, bot_id, &prof.id, "allow", "user_always")
-                    .map_err(err_resp)?;
-            } else if scope_norm == "deny_always" {
-                browser_cdp::set_bot_browser_permission(&state.db, bot_id, &prof.id, "deny", "user_deny")
-                    .map_err(err_resp)?;
+        if let Some(ref prof) = resolved.browser_profile {
+            if effective_approve {
+                state.runs.browser_cdp.allow_profile_for_session(&prof.id);
+            }
+            if let Some(ref bot_id) = resolved.bot_id {
+                if scope_norm == "always_allow" {
+                    browser_cdp::set_bot_browser_permission(&state.db, bot_id, &prof.id, "allow", "user_always")
+                        .map_err(err_resp)?;
+                } else if scope_norm == "deny_always" {
+                    browser_cdp::set_bot_browser_permission(&state.db, bot_id, &prof.id, "deny", "user_deny")
+                        .map_err(err_resp)?;
+                }
             }
         }
     }
@@ -2533,7 +2538,15 @@ async fn decide_approval(
             )
             .map_err(|e| err_resp(e.into()))?
         };
-        let args_val: Value = serde_json::from_str(&args_json).unwrap_or(json!({}));
+        let mut args_val: Value = serde_json::from_str(&args_json).unwrap_or(json!({}));
+        if matches!(
+            tool_name.as_str(),
+            "browser_run" | "browser_step" | "browser_snapshot_refs" | "verify_ui"
+        ) {
+            if let Some(obj) = args_val.as_object_mut() {
+                obj.insert("confirmed".into(), json!(true));
+            }
+        }
         let (_tx, rx) = watch::channel(false);
         let out = state
             .runs
@@ -3193,14 +3206,6 @@ fn enforce_bot_browser_profile_access(
     let Some(bot_id) = bot_id_opt.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(());
     };
-    if bot_id == "direct_model" {
-        if let Some(pid) = profile_id_opt.map(str::trim).filter(|s| !s.is_empty()) {
-            if confirmed {
-                mgr.allow_profile_for_session(pid);
-            }
-        }
-        return Ok(());
-    }
     let fallback_pid = browser_cdp::resolve_preferred_default_profile(db).map(|p| p.id);
     let Some(target_pid) = profile_id_opt
         .map(str::trim)
@@ -3210,20 +3215,11 @@ fn enforce_bot_browser_profile_access(
     else {
         return Ok(());
     };
-    if confirmed {
-        mgr.allow_profile_for_session(&target_pid);
-    }
-    if mgr.is_profile_session_allowed(&target_pid) {
-        return Ok(());
-    }
     let profiles = browser_cdp::list_browser_profiles(db).map_err(err_resp)?;
     if let Some(prof) = profiles
         .into_iter()
         .find(|p| p.id == target_pid || p.name.eq_ignore_ascii_case(&target_pid))
     {
-        if mgr.is_profile_session_allowed(&prof.id) {
-            return Ok(());
-        }
         let perm = browser_cdp::evaluate_bot_browser_permission(db, bot_id, &prof.id).map_err(err_resp)?;
         if perm == "deny" {
             return Err((
@@ -3235,6 +3231,12 @@ fn enforce_bot_browser_profile_access(
                     "browser_profile": prof.to_summary(),
                 })),
             ));
+        }
+        if confirmed {
+            mgr.allow_profile_for_session(&prof.id);
+        }
+        if mgr.is_profile_session_allowed(&prof.id) {
+            return Ok(());
         }
         if perm == "ask" && !confirmed {
             return Err((
@@ -3249,6 +3251,8 @@ fn enforce_bot_browser_profile_access(
                 })),
             ));
         }
+    } else if confirmed {
+        mgr.allow_profile_for_session(&target_pid);
     }
     Ok(())
 }
@@ -7820,10 +7824,14 @@ async fn api_browser_session_allow(
     }
     state.runs.browser_cdp.allow_profile_for_session(pid);
     if b.persist.unwrap_or(false) {
-        let target_bot = b.bot_id.as_deref().filter(|s| !s.trim().is_empty() && *s != "direct_model");
-        if let Some(bid) = target_bot {
-            let _ = browser_cdp::set_bot_browser_permission(&state.db, bid, pid, "allow", "user");
-        }
+        let target_bot = b
+            .bot_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("direct_model");
+        browser_cdp::set_bot_browser_permission(&state.db, target_bot, pid, "allow", "user")
+            .map_err(err_resp)?;
     }
     Ok(Json(json!({
         "ok": true,
@@ -9259,7 +9267,7 @@ async fn api_browser_snapshot_refs(
     let active_matches = {
         let guard = state.runs.browser_cdp.session.lock().await;
         match (&*guard, req_pid.as_deref()) {
-            (Some(s), Some(pid)) => s.profile_id == pid,
+            (Some(s), Some(pid)) => s.profile_id == pid || s.source_profile_id.as_deref() == Some(pid),
             (Some(_), None) => true,
             (None, _) => false,
         }
@@ -12781,6 +12789,125 @@ rl.on('line', (line) => {
         let (st_clone, clone_res) = json_req(&app, "POST", "/api/browser/profiles/prof_det_chrome/clone", None).await;
         assert_eq!(st_clone, StatusCode::OK);
         assert_eq!(clone_res["profile"]["is_detected"], false);
+
+        // 4b. Direct AI (virtual bot_id="direct_model") Chrome permissions MUST NOT fail with SQLite FOREIGN KEY error!
+        {
+            let dm_prof_dir = dir.path().join("FakeChromeDM").join("User Data");
+            std::fs::create_dir_all(dm_prof_dir.join("Default")).unwrap();
+            let conn = state.db.conn.lock().unwrap();
+            let now = chrono::Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO browser_profiles(id,name,kind,user_data_dir,browser_family,profile_directory,account_email,is_detected,created_at,updated_at)
+                 VALUES ('prof_det_dm','Chrome (DirectAI)','detected',?1,'chrome','Default','kai-dm@example.com',1,?2,?2)",
+                params![dm_prof_dir.to_string_lossy().to_string(), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO runs(id,conversation_id,workspace_root,bot_id,bot_version,execution_mode,permission_profile,provider_id,model_id,goal,success_criteria,max_steps,status,started_at)
+                 VALUES ('r_dm_br','conv_dm_br',?1,'direct_model',1,'execute','auto_approve','gemini','gemini-3.8-flash','Check direct_model chrome gate','ok',8,'running',?2)",
+                params![dir.path().to_string_lossy().to_string(), now],
+            )
+            .unwrap();
+        }
+        let (_dm_out, dm_pending_opt) = state
+            .runs
+            .execute_tool_call_gated(
+                "r_dm_br",
+                "Gemini",
+                "Check direct_model chrome gate",
+                dir.path(),
+                &crate::models::ExecutionMode::Execute,
+                &crate::models::PermissionProfile::AutoApprove,
+                "test_nonce",
+                "browser_run",
+                &json!({
+                    "profile_id": "prof_det_dm",
+                    "allowed_origins": ["http://127.0.0.1:3000"],
+                    "steps": [{ "action": "open", "url": "http://127.0.0.1:3000" }]
+                }),
+                cancel_rx.clone(),
+            )
+            .await
+            .unwrap();
+        let dm_pending = dm_pending_opt.expect("direct_model detected profile should trigger consent approval");
+        assert_eq!(dm_pending.approval_kind.as_deref(), Some("browser_profile_access"));
+        assert_eq!(dm_pending.bot_id.as_deref(), Some("direct_model"));
+
+        let (dm_wtx, _dm_wrx) = tokio::sync::oneshot::channel::<bool>();
+        state.runs.approval_waiters.lock().unwrap().insert(
+            dm_pending.id.clone(),
+            crate::engine::ApprovalWaiter {
+                run_id: "r_dm_br".into(),
+                tool_call_id: dm_pending.tool_call_id.clone(),
+                tx: dm_wtx,
+            },
+        );
+        let (st_dm_allow, dec_dm_res) = json_req(
+            &app,
+            "POST",
+            &format!("/api/approvals/{}", dm_pending.id),
+            Some(json!({
+                "approve": true,
+                "approval_hash": dm_pending.approval_hash,
+                "workspace_root": dir.path().to_string_lossy(),
+                "decision_scope": "always_allow"
+            })),
+        )
+        .await;
+        assert_eq!(st_dm_allow, StatusCode::OK, "direct_model always_allow must succeed: {dec_dm_res}");
+        assert_eq!(dec_dm_res["resumed_loop"], true);
+        assert_eq!(
+            browser_cdp::evaluate_bot_browser_permission(&state.db, "direct_model", "prof_det_dm").unwrap(),
+            "allow"
+        );
+        assert!(state.runs.browser_cdp.is_profile_session_allowed("prof_det_dm"));
+
+        let (st_dm_put, set_dm_put) = json_req(
+            &app,
+            "PUT",
+            "/api/bots/direct_model/browser-permissions",
+            Some(json!({ "profile_id": "prof_det_dm", "permission": "deny" })),
+        )
+        .await;
+        assert_eq!(st_dm_put, StatusCode::OK, "PUT direct_model permission failed: {set_dm_put}");
+        assert_eq!(set_dm_put["permission"]["permission"], "deny");
+        let deny_dm_exec = state
+            .runs
+            .execute_tool_call_gated(
+                "r_dm_br",
+                "Gemini",
+                "Blocked direct_model gate",
+                dir.path(),
+                &crate::models::ExecutionMode::Execute,
+                &crate::models::PermissionProfile::AutoApprove,
+                "test_nonce",
+                "browser_snapshot_refs",
+                &json!({ "profile_id": "prof_det_dm", "mode": "snapshot" }),
+                cancel_rx.clone(),
+            )
+            .await;
+        // Explicit 'deny' overrides session allow immediately
+        assert!(deny_dm_exec.is_err(), "denied direct_model profile must block browser_snapshot_refs");
+
+        let (st_dm_sess, sess_dm_res) = json_req(
+            &app,
+            "POST",
+            "/api/browser/session-allow",
+            Some(json!({ "profile_id": "prof_det_dm", "bot_id": "direct_model", "persist": true })),
+        )
+        .await;
+        assert_eq!(st_dm_sess, StatusCode::OK, "session-allow persist failed: {sess_dm_res}");
+        assert_eq!(
+            browser_cdp::evaluate_bot_browser_permission(&state.db, "direct_model", "prof_det_dm").unwrap(),
+            "allow"
+        );
+        let (st_perms_all, perms_all) = json_req(&app, "GET", "/api/browser/permissions", None).await;
+        assert_eq!(st_perms_all, StatusCode::OK);
+        assert!(perms_all["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["bot_id"] == "direct_model" && p["profile_id"] == "prof_det_dm" && p["permission"] == "allow"));
 
         // 5. R6: Connectors HTTP routes (GitHub mock + Render mock + git status/commit/push gate + diagnostics scrub)
         let bare_dir = dir.path().join("origin.git");

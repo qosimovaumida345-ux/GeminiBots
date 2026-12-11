@@ -68,6 +68,7 @@ import {
   checkForUpdateUnified,
   detectRuntimeConnection,
   formatModelDisplayName,
+  formatUpdateNotesSummary,
   getDefaultMaxOutputForModel,
   getDefaultReasoningEffortForModel,
   getPetWindowVisible,
@@ -79,6 +80,7 @@ import {
   relaunchAfterUpdate,
   RuntimeApiClient,
   setPetWindowVisible,
+  shouldRelaunchAfterTauriInstall,
   type ActionFrameItem,
   type ActiveImageGenerationJob,
   type AgentCodeCursor,
@@ -1472,7 +1474,12 @@ export function App() {
           await prepareSidecarForRestartOrUpdate();
           await updateInfo.tauri_update.downloadAndInstall();
         }
-        await relaunchAfterUpdate();
+        if (shouldRelaunchAfterTauriInstall()) {
+          await relaunchAfterUpdate();
+        } else {
+          setRunStatusState('running');
+          setRunStatusText(`Installing update v${updateInfo.latest_version} and restarting Gemini Minis...`);
+        }
         return;
       }
       const targetUrl = updateInfo.download_url || updateInfo.release_url;
@@ -4630,6 +4637,7 @@ export function App() {
         );
       }
     } catch (err: any) {
+      setPendingApprovalForConv(convId, current);
       setRunStatusForConv(convId, { state: 'error', text: err.message });
     }
   };
@@ -6739,7 +6747,10 @@ export function App() {
             <Download size={15} />
             <span>
               <strong>Update v{updateInfo.latest_version} ready</strong>
-              {updateInfo.notes ? ` — ${updateInfo.notes.slice(0, 120)}` : ' — Restart & apply seamlessly'}
+              {(() => {
+                const summary = formatUpdateNotesSummary(updateInfo.notes, 130);
+                return summary ? ` — ${summary}` : ' — Restart & apply seamlessly';
+              })()}
             </span>
             <div style={{ display: 'flex', gap: 6, marginLeft: 'auto' }}>
               <button

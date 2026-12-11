@@ -78,6 +78,7 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
   const { t } = useI18n();
   const [profiles, setProfiles] = useState<BrowserProfileRecord[]>([]);
   const [internalProfileId, setInternalProfileId] = useState<string>('');
+  const userPickedProfileRef = useRef(false);
   const activeProfileId = selectedProfileId || internalProfileId;
   const [accountPickerProfiles, setAccountPickerProfiles] = useState<BrowserProfileRecord[]>([]);
   const [pendingAllowProfile, setPendingAllowProfile] = useState<BrowserProfileRecord | null>(null);
@@ -126,6 +127,7 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
   }, [defaultUrl, session]);
 
   const selectProfile = (id: string) => {
+    userPickedProfileRef.current = Boolean(id);
     setInternalProfileId(id);
     onSelectProfileId?.(id);
   };
@@ -374,6 +376,24 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
     }
   };
 
+  const handleAlwaysAllowSession = async (profile: BrowserProfileRecord) => {
+    setBusy(true);
+    setErrorMsg('');
+    try {
+      await client.allowBrowserSession({
+        profile_id: profile.id,
+        bot_id: 'direct_model',
+        persist: true,
+      });
+      setSessionAllowedIds((prev) => ({ ...prev, [profile.id]: true }));
+      setPendingAllowProfile(null);
+      await handleSmartConnect(profile.id, true);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to save permanent Chrome profile permission');
+      setBusy(false);
+    }
+  };
+
   const handleDeleteProfile = async (id: string) => {
     setBusy(true);
     setErrorMsg('');
@@ -618,7 +638,12 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
       data-testid="browser-dock-bar"
       style={{
         display: 'grid',
+        gridTemplateColumns: 'minmax(0, 1fr)',
         gap: 8,
+        minWidth: 0,
+        maxWidth: '100%',
+        width: '100%',
+        boxSizing: 'border-box',
         padding: compact ? '6px 10px' : '8px 12px',
         background: 'var(--surface)',
         border: '1px solid var(--border)',
@@ -632,6 +657,8 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
           alignItems: 'center',
           gap: 6,
           flexWrap: 'wrap',
+          minWidth: 0,
+          maxWidth: '100%',
         }}
       >
         <button
@@ -640,7 +667,7 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
           style={{ minHeight: 28, padding: '0 10px', fontSize: 12 }}
           data-testid="browser-smart-connect-btn"
           disabled={busy}
-          onClick={() => void handleSmartConnect(activeProfileId || '', false)}
+          onClick={() => void handleSmartConnect(userPickedProfileRef.current ? activeProfileId || '' : '', false)}
           title="Attach to running Chrome or choose a Google account Chrome profile"
         >
           <Globe size={12} /> {t('browser.connectChrome')}
@@ -663,92 +690,6 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
                 : [{ value: '', label: t('browser.pickGoogleAccount') }]
             }
           />
-        </div>
-        <div
-          className="tab-bar browser-profile-strip"
-          role="tablist"
-          aria-label="Browser Profiles"
-          data-testid="browser-profile-switcher"
-        >
-          {profiles.map((p) => {
-            const isSelected = p.id === activeProfileId;
-            return (
-              <div
-                key={p.id}
-                role="presentation"
-                style={{ display: 'inline-flex', alignItems: 'center', gap: 2, flexShrink: 0 }}
-              >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={isSelected}
-                  data-testid={`browser-profile-${p.id}`}
-                  className={`tab-btn ${isSelected ? 'active' : ''}`}
-                  onClick={() => selectProfile(p.id)}
-                  title={p.account_email ? `${p.user_data_dir} (${p.account_email})` : p.user_data_dir || p.name}
-                >
-                  <span>{p.name}</span>
-                  {p.account_email && (
-                    <span className="badge blue" style={{ marginLeft: 4, fontSize: 9.5, padding: '0 4px' }}>
-                      {p.account_email}
-                    </span>
-                  )}
-                  {p.browser_family && (
-                    <span className="badge" style={{ marginLeft: 4, fontSize: 9.5, padding: '0 4px' }}>
-                      {p.browser_family}
-                    </span>
-                  )}
-                  {sessionAllowedIds[p.id] && (
-                    <span className="badge ok" style={{ marginLeft: 4, fontSize: 9.5, padding: '0 4px' }}>
-                      {t('browser.sessionAllowed')}
-                    </span>
-                  )}
-                  {p.kind === 'user_chrome_clone' && (
-                    <span className="badge ok" style={{ marginLeft: 4, fontSize: 9.5, padding: '0 4px' }}>
-                      Clone
-                    </span>
-                  )}
-                </button>
-                {p.is_detected && (
-                  <button
-                    type="button"
-                    aria-label={`Clone safe copy of ${p.name}`}
-                    data-testid={`browser-clone-profile-${p.id}`}
-                    title="Clone into a safe automation copy (avoids Chrome 136 default dir lock)"
-                    onClick={() => void handleCloneSafeCopy(p.id)}
-                    style={{
-                      border: 'none',
-                      background: 'transparent',
-                      color: 'var(--accent-blue)',
-                      cursor: 'pointer',
-                      padding: '2px 4px',
-                      display: 'inline-flex',
-                    }}
-                  >
-                    <Copy size={11} />
-                  </button>
-                )}
-                {!p.is_detected && (
-                  <button
-                    type="button"
-                    aria-label={`Delete profile ${p.name}`}
-                    data-testid={`browser-delete-profile-${p.id}`}
-                    onClick={() => void handleDeleteProfile(p.id)}
-                    style={{
-                      border: 'none',
-                      background: 'transparent',
-                      color: 'var(--text-subtle)',
-                      cursor: 'pointer',
-                      padding: '2px 4px',
-                      display: 'inline-flex',
-                    }}
-                  >
-                    <Trash2 size={11} />
-                  </button>
-                )}
-              </div>
-            );
-          })}
         </div>
 
         <button
@@ -906,6 +847,94 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
         </button>
       </div>
 
+      {/* Scrollable Quick Profile Strip on its own bounded row */}
+      <div
+        className="tab-bar browser-profile-strip"
+        role="tablist"
+        aria-label="Browser Profiles"
+        data-testid="browser-profile-switcher"
+        style={profiles.length === 0 ? { display: 'none' } : undefined}
+      >
+          {profiles.map((p) => {
+            const isSelected = p.id === activeProfileId;
+            return (
+              <div
+                key={p.id}
+                role="presentation"
+                style={{ display: 'inline-flex', alignItems: 'center', gap: 2, flexShrink: 0 }}
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  data-testid={`browser-profile-${p.id}`}
+                  className={`tab-btn ${isSelected ? 'active' : ''}`}
+                  onClick={() => selectProfile(p.id)}
+                  title={p.account_email ? `${p.user_data_dir} (${p.account_email})` : p.user_data_dir || p.name}
+                >
+                  <span>{p.name}</span>
+                  {p.account_email && (
+                    <span className="badge blue" style={{ marginLeft: 4, fontSize: 9.5, padding: '0 4px' }}>
+                      {p.account_email}
+                    </span>
+                  )}
+                  {p.browser_family && (
+                    <span className="badge" style={{ marginLeft: 4, fontSize: 9.5, padding: '0 4px' }}>
+                      {p.browser_family}
+                    </span>
+                  )}
+                  {sessionAllowedIds[p.id] && (
+                    <span className="badge ok" style={{ marginLeft: 4, fontSize: 9.5, padding: '0 4px' }}>
+                      {t('browser.sessionAllowed')}
+                    </span>
+                  )}
+                  {p.kind === 'user_chrome_clone' && (
+                    <span className="badge ok" style={{ marginLeft: 4, fontSize: 9.5, padding: '0 4px' }}>
+                      Clone
+                    </span>
+                  )}
+                </button>
+                {p.is_detected && (
+                  <button
+                    type="button"
+                    aria-label={`Clone safe copy of ${p.name}`}
+                    data-testid={`browser-clone-profile-${p.id}`}
+                    title="Clone into a safe automation copy (avoids Chrome 136 default dir lock)"
+                    onClick={() => void handleCloneSafeCopy(p.id)}
+                    style={{
+                      border: 'none',
+                      background: 'transparent',
+                      color: 'var(--accent-blue)',
+                      cursor: 'pointer',
+                      padding: '2px 4px',
+                      display: 'inline-flex',
+                    }}
+                  >
+                    <Copy size={11} />
+                  </button>
+                )}
+                {!p.is_detected && (
+                  <button
+                    type="button"
+                    aria-label={`Delete profile ${p.name}`}
+                    data-testid={`browser-delete-profile-${p.id}`}
+                    onClick={() => void handleDeleteProfile(p.id)}
+                    style={{
+                      border: 'none',
+                      background: 'transparent',
+                      color: 'var(--text-subtle)',
+                      cursor: 'pointer',
+                      padding: '2px 4px',
+                      display: 'inline-flex',
+                    }}
+                  >
+                    <Trash2 size={11} />
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
       {/* Session Attach / Managed Status & Live Open Tabs Switcher */}
       <div
         data-testid="browser-session-status-banner"
@@ -1347,15 +1376,24 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
                 — {smartConnectNotice || t('browser.allowSessionOnce')}
               </span>
             </div>
-            <div style={{ display: 'flex', gap: 6 }}>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
               <button
                 type="button"
-                className="pill-btn primary"
+                className="pill-btn"
                 data-testid="browser-allow-session-btn"
                 disabled={busy}
                 onClick={() => void handleAllowSessionOnce(pendingAllowProfile)}
               >
                 <ShieldCheck size={12} /> {t('browser.allowSessionOnce')}
+              </button>
+              <button
+                type="button"
+                className="pill-btn primary"
+                data-testid="browser-always-allow-session-btn"
+                disabled={busy}
+                onClick={() => void handleAlwaysAllowSession(pendingAllowProfile)}
+              >
+                <ShieldCheck size={12} /> {t('approval.alwaysAllow')}
               </button>
               <button
                 type="button"

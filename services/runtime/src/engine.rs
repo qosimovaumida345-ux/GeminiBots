@@ -4010,12 +4010,21 @@ impl RunManager {
                     None
                 };
                 if let Some(prof) = matched_profile {
+                    let perm = browser_cdp::evaluate_bot_browser_permission(&self.db, &eff_bot_id, &prof.id)?;
+                    if perm == "deny" {
+                        return Err(anyhow!(
+                            "Browser profile access denied: Bot '{}' is blocked from using profile '{}' ({}).",
+                            bot_name,
+                            prof.name,
+                            prof.id
+                        ));
+                    }
                     if self.browser_cdp.is_profile_session_allowed(&prof.id) {
                         (None, None, None, false)
                     } else if explicit_confirmed {
                         self.browser_cdp.allow_profile_for_session(&prof.id);
                         (None, None, None, false)
-                    } else if eff_bot_id == "direct_model" {
+                    } else if perm == "ask" {
                         (
                             Some("browser_profile_access".to_string()),
                             Some(eff_bot_id),
@@ -4023,27 +4032,8 @@ impl RunManager {
                             true,
                         )
                     } else {
-                        let perm = browser_cdp::evaluate_bot_browser_permission(&self.db, &eff_bot_id, &prof.id)?;
-                        match perm.as_str() {
-                            "deny" => {
-                                return Err(anyhow!(
-                                    "Browser profile access denied: Bot '{}' is blocked from using profile '{}' ({}).",
-                                    bot_name,
-                                    prof.name,
-                                    prof.id
-                                ));
-                            }
-                            "ask" => (
-                                Some("browser_profile_access".to_string()),
-                                Some(eff_bot_id),
-                                Some(prof.to_summary()),
-                                true,
-                            ),
-                            _ => {
-                                self.browser_cdp.allow_profile_for_session(&prof.id);
-                                (None, None, None, false)
-                            }
-                        }
+                        self.browser_cdp.allow_profile_for_session(&prof.id);
+                        (None, None, None, false)
                     }
                 } else {
                     (None, None, None, false)
@@ -8819,7 +8809,7 @@ impl RunManager {
                     let active_matches = {
                         let guard = self.browser_cdp.session.lock().await;
                         match (&*guard, &requested_pid) {
-                            (Some(s), Some(pid)) => s.profile_id == *pid,
+                            (Some(s), Some(pid)) => s.profile_id == *pid || s.source_profile_id.as_deref() == Some(pid.as_str()),
                             (Some(_), None) => true,
                             (None, _) => false,
                         }
@@ -12257,7 +12247,15 @@ impl RunManager {
                                             |r| Ok((r.get(0)?, r.get(1)?)),
                                         )?
                                     };
-                                    let parsed_exec_args: Value = serde_json::from_str(&exec_args_json).unwrap_or(json!({}));
+                                    let mut parsed_exec_args: Value = serde_json::from_str(&exec_args_json).unwrap_or(json!({}));
+                                    if matches!(
+                                        tc.name.as_str(),
+                                        "browser_run" | "browser_step" | "browser_snapshot_refs" | "verify_ui"
+                                    ) {
+                                        if let Some(obj) = parsed_exec_args.as_object_mut() {
+                                            obj.insert("confirmed".into(), json!(true));
+                                        }
+                                    }
                                     match self
                                         .run_approved_tool_call_inner(
                                             &run_id,
@@ -14356,6 +14354,7 @@ process.stdout.write(JSON.stringify({{
             let mut guard = rm.browser_cdp.session.lock().await;
             *guard = Some(browser_cdp::ActiveCdpBrowserSession {
                 profile_id: personal_pid.clone(),
+                source_profile_id: None,
                 profile_dir: PathBuf::from(&personal_dir),
                 port: cdp_port,
                 pid: 9876,

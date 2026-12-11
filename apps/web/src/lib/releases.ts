@@ -194,6 +194,7 @@ export function parseReleasePayload(payload: GitHubReleasePayload): ResolvedRele
 }
 
 export const DEFAULT_RELEASE_HIGHLIGHTS: string[] = [
+  'Seamless Windows Auto-Update Migration & Chrome Direct AI Fix: Cleanly replaces legacy pre-rename Gemini Bots shortcuts & executables without losing data, fixes Direct AI (direct_model) Chrome FOREIGN KEY permission errors + Chrome 136+ safe-copy auto-clone, and prunes old SQLite backups',
   'Cloudflare Workflows Offload & RAM Guardrail: Heavy Cloud Runs execute durably on Cloudflare Workflows keeping Render API lightweight with cloud_run_check diagnostics & Mission Control telemetry',
   'Default Spark Companion: Unassigned auto chat now renders the crisp 4-point Gemini Spark instead of a dark squircle',
   'Gemini Minis Rebrand & Glossy Forms: 41 shapes & 30 pastel glossy Mini palettes with Personal vs Team governance',
@@ -203,8 +204,8 @@ export const DEFAULT_RELEASE_HIGHLIGHTS: string[] = [
 
 export const INITIAL_RELEASE_INFO: ResolvedReleaseInfo = {
   status: 'loading',
-  tagName: 'v1.4.0',
-  releaseName: 'Gemini Minis v1.4.0',
+  tagName: 'v1.4.1',
+  releaseName: 'Gemini Minis v1.4.1',
   releaseUrl: RELEASES_FALLBACK_URL,
   publishedAt: null,
   installer: null,

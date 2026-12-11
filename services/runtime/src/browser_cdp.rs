@@ -117,6 +117,7 @@ pub struct BrowserActionSafety {
 #[derive(Debug, Clone)]
 pub struct ActiveCdpBrowserSession {
     pub profile_id: String,
+    pub source_profile_id: Option<String>,
     pub profile_dir: PathBuf,
     pub port: u16,
     pub pid: u32,
@@ -2055,15 +2056,56 @@ pub fn clone_browser_profile_to_safe_copy(db: &Database, profile_id: &str) -> Re
     })
 }
 
+fn resolve_existing_profile_id(conn: &rusqlite::Connection, raw_profile_id: &str) -> Result<String> {
+    let trimmed = raw_profile_id.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("profile_id is required"));
+    }
+    conn.query_row(
+        "SELECT id FROM browser_profiles WHERE id = ?1 OR LOWER(name) = LOWER(?1) LIMIT 1",
+        params![trimmed],
+        |r| r.get::<_, String>(0),
+    )
+    .map_err(|_| {
+        anyhow!(
+            "Browser profile '{}' not found. Refresh detected Chrome profiles and try again.",
+            trimmed
+        )
+    })
+}
+
+fn bot_exists_in_db(conn: &rusqlite::Connection, bot_id: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM bots WHERE id = ?1 LIMIT 1",
+        params![bot_id],
+        |_| Ok(true),
+    )
+    .unwrap_or(false)
+}
+
 pub fn evaluate_bot_browser_permission(
     db: &Database,
     bot_id: &str,
     profile_id: &str,
 ) -> Result<String> {
     let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+    let effective_pid = conn
+        .query_row(
+            "SELECT id FROM browser_profiles WHERE id = ?1 OR LOWER(name) = LOWER(?1) LIMIT 1",
+            params![profile_id.trim()],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap_or_else(|_| profile_id.trim().to_string());
     if let Ok(perm) = conn.query_row(
         "SELECT permission FROM bot_browser_permissions WHERE bot_id = ?1 AND profile_id = ?2 LIMIT 1",
-        params![bot_id, profile_id],
+        params![bot_id.trim(), effective_pid],
+        |r| r.get::<_, String>(0),
+    ) {
+        return Ok(perm);
+    }
+    if let Ok(perm) = conn.query_row(
+        "SELECT permission FROM virtual_browser_permissions WHERE actor_id = ?1 AND profile_id = ?2 LIMIT 1",
+        params![bot_id.trim(), effective_pid],
         |r| r.get::<_, String>(0),
     ) {
         return Ok(perm);
@@ -2071,7 +2113,7 @@ pub fn evaluate_bot_browser_permission(
     let is_detected: Option<i64> = conn
         .query_row(
             "SELECT is_detected FROM browser_profiles WHERE id = ?1 LIMIT 1",
-            params![profile_id],
+            params![effective_pid],
             |r| r.get(0),
         )
         .ok();
@@ -2107,25 +2149,47 @@ pub fn set_bot_browser_permission(
     };
     let now = Utc::now().to_rfc3339();
     let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
-    conn.execute(
-        "INSERT INTO bot_browser_permissions(bot_id, profile_id, permission, granted_by, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?5)
-         ON CONFLICT(bot_id, profile_id) DO UPDATE SET
-            permission = excluded.permission,
-            granted_by = excluded.granted_by,
-            updated_at = excluded.updated_at",
-        params![b, p, perm, granter, now],
-    )?;
-    let created_at: String = conn
-        .query_row(
+    let resolved_pid = resolve_existing_profile_id(&conn, p)?;
+    let use_real_bot_table = bot_exists_in_db(&conn, b);
+    if use_real_bot_table {
+        conn.execute(
+            "INSERT INTO bot_browser_permissions(bot_id, profile_id, permission, granted_by, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+             ON CONFLICT(bot_id, profile_id) DO UPDATE SET
+                permission = excluded.permission,
+                granted_by = excluded.granted_by,
+                updated_at = excluded.updated_at",
+            params![b, resolved_pid, perm, granter, now],
+        )?;
+    } else {
+        conn.execute(
+            "INSERT INTO virtual_browser_permissions(actor_id, profile_id, permission, granted_by, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+             ON CONFLICT(actor_id, profile_id) DO UPDATE SET
+                permission = excluded.permission,
+                granted_by = excluded.granted_by,
+                updated_at = excluded.updated_at",
+            params![b, resolved_pid, perm, granter, now],
+        )?;
+    }
+    let created_at: String = if use_real_bot_table {
+        conn.query_row(
             "SELECT created_at FROM bot_browser_permissions WHERE bot_id = ?1 AND profile_id = ?2",
-            params![b, p],
+            params![b, resolved_pid],
             |r| r.get(0),
         )
-        .unwrap_or_else(|_| now.clone());
+        .unwrap_or_else(|_| now.clone())
+    } else {
+        conn.query_row(
+            "SELECT created_at FROM virtual_browser_permissions WHERE actor_id = ?1 AND profile_id = ?2",
+            params![b, resolved_pid],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| now.clone())
+    };
     Ok(BotBrowserPermissionRecord {
         bot_id: b.to_string(),
-        profile_id: p.to_string(),
+        profile_id: resolved_pid,
         permission: perm,
         granted_by: granter.to_string(),
         created_at,
@@ -2141,9 +2205,15 @@ pub fn list_bot_browser_permissions(
     let mut out = Vec::new();
     if let Some(bid) = bot_id.map(str::trim).filter(|s| !s.is_empty()) {
         let mut stmt = conn.prepare(
-            "SELECT bot_id, profile_id, permission, granted_by, created_at, updated_at
-             FROM bot_browser_permissions
-             WHERE bot_id = ?1
+            "SELECT bot_id, profile_id, permission, granted_by, created_at, updated_at FROM (
+                SELECT bot_id, profile_id, permission, granted_by, created_at, updated_at
+                FROM bot_browser_permissions
+                WHERE bot_id = ?1
+                UNION ALL
+                SELECT actor_id AS bot_id, profile_id, permission, granted_by, created_at, updated_at
+                FROM virtual_browser_permissions
+                WHERE actor_id = ?1
+             )
              ORDER BY updated_at DESC",
         )?;
         let rows = stmt.query_map(params![bid], |r| {
@@ -2161,8 +2231,13 @@ pub fn list_bot_browser_permissions(
         }
     } else {
         let mut stmt = conn.prepare(
-            "SELECT bot_id, profile_id, permission, granted_by, created_at, updated_at
-             FROM bot_browser_permissions
+            "SELECT bot_id, profile_id, permission, granted_by, created_at, updated_at FROM (
+                SELECT bot_id, profile_id, permission, granted_by, created_at, updated_at
+                FROM bot_browser_permissions
+                UNION ALL
+                SELECT actor_id AS bot_id, profile_id, permission, granted_by, created_at, updated_at
+                FROM virtual_browser_permissions
+             )
              ORDER BY updated_at DESC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -2189,15 +2264,25 @@ pub fn reset_bot_browser_permission(
 ) -> Result<usize> {
     let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
     let changed = if let Some(pid) = profile_id.map(str::trim).filter(|s| !s.is_empty()) {
-        conn.execute(
+        let c1 = conn.execute(
             "DELETE FROM bot_browser_permissions WHERE bot_id = ?1 AND profile_id = ?2",
             params![bot_id.trim(), pid],
-        )?
+        )?;
+        let c2 = conn.execute(
+            "DELETE FROM virtual_browser_permissions WHERE actor_id = ?1 AND profile_id = ?2",
+            params![bot_id.trim(), pid],
+        )?;
+        c1 + c2
     } else {
-        conn.execute(
+        let c1 = conn.execute(
             "DELETE FROM bot_browser_permissions WHERE bot_id = ?1",
             params![bot_id.trim()],
-        )?
+        )?;
+        let c2 = conn.execute(
+            "DELETE FROM virtual_browser_permissions WHERE actor_id = ?1",
+            params![bot_id.trim()],
+        )?;
+        c1 + c2
     };
     Ok(changed)
 }
@@ -2634,7 +2719,7 @@ pub async fn resolve_browser_run_profile_target(
     if let Some(sess) = sess_opt {
         let matches_pid = target_pid
             .as_deref()
-            .is_some_and(|pid| pid == sess.profile_id);
+            .is_some_and(|pid| pid == sess.profile_id || sess.source_profile_id.as_deref() == Some(pid));
         let matches_dir = target_dir
             .as_deref()
             .is_some_and(|d| paths_match(Path::new(d), &sess.profile_dir));
@@ -5207,6 +5292,34 @@ pub async fn cdp_execute_batch(
     })
 }
 
+pub fn resolve_or_create_safe_clone_for_detected(
+    db: &Database,
+    mgr: &BrowserCdpManager,
+    profile: &BrowserProfileRecord,
+) -> Result<BrowserProfileRecord> {
+    let all_profiles = list_browser_profiles(db)?;
+    let expected_name = format!("{} (Studio Copy)", profile.name);
+    let existing_clone = all_profiles.into_iter().find(|p| {
+        !p.is_detected
+            && p.kind == "user_chrome_clone"
+            && p.browser_family == profile.browser_family
+            && Path::new(&p.user_data_dir).is_dir()
+            && (p.name == expected_name
+                || (profile.account_email.is_some() && p.account_email == profile.account_email)
+                || (profile.account_email.is_none()
+                    && profile.profile_directory.as_deref() == Some("Default")
+                    && p.profile_directory.as_deref() == Some("Default")
+                    && p.account_email.is_none()))
+    });
+    let safe_prof = if let Some(c) = existing_clone {
+        c
+    } else {
+        clone_browser_profile_to_safe_copy(db, &profile.id)?
+    };
+    mgr.allow_profile_for_session(&safe_prof.id);
+    Ok(safe_prof)
+}
+
 pub async fn open_browser_session(
     db: &Database,
     mgr: &BrowserCdpManager,
@@ -5238,11 +5351,11 @@ pub async fn open_browser_session(
     };
 
     let profiles = list_browser_profiles(db)?;
-    let profile = profiles
+    let mut profile = profiles
         .into_iter()
         .find(|p| p.id == pid_key || p.name.eq_ignore_ascii_case(pid_key))
         .ok_or_else(|| anyhow!("Browser profile '{pid_key}' not found"))?;
-    let profile_dir = PathBuf::from(&profile.user_data_dir);
+    let mut profile_dir = PathBuf::from(&profile.user_data_dir);
     if profile.is_detected {
         if !profile_dir.is_dir() {
             return Err(anyhow!(
@@ -5257,7 +5370,9 @@ pub async fn open_browser_session(
     // If current session uses a different profile, close it cleanly without deleting its profile folder.
     let same_profile_open = {
         let guard = mgr.session.lock().await;
-        guard.as_ref().is_some_and(|s| s.profile_id == profile.id)
+        guard
+            .as_ref()
+            .is_some_and(|s| s.profile_id == profile.id || s.source_profile_id.as_deref() == Some(profile.id.as_str()))
     };
     if !same_profile_open {
         let _ = mgr.close_session().await;
@@ -5276,7 +5391,9 @@ pub async fn open_browser_session(
                 tokio::time::sleep(std::time::Duration::from_millis(600)).await;
             }
             sess.ws_url = ws_url;
-            if !sess.spawned_by_us {
+            if sess.source_profile_id.is_some() {
+                mode = "cloned_chrome_profile".to_string();
+            } else if !sess.spawned_by_us {
                 mode = "attach".to_string();
             }
         } else {
@@ -5300,6 +5417,7 @@ pub async fn open_browser_session(
                     mode = "attach".to_string();
                     active_sess = Some(ActiveCdpBrowserSession {
                         profile_id: profile.id.clone(),
+                        source_profile_id: None,
                         profile_dir: profile_dir.clone(),
                         port: existing_port,
                         pid: 0,
@@ -5320,105 +5438,153 @@ pub async fn open_browser_session(
     }
 
     if active_sess.is_none() {
+        let mut source_profile_id: Option<String> = None;
         if profile.is_detected || is_default_chromium_user_data_dir(&profile_dir) {
-            return Err(anyhow!(
-                "{}",
-                format_chrome_136_cdp_refusal_message(&profile.name)
-            ));
-        }
-        #[cfg(not(windows))]
-        {
-            return Err(anyhow!("Launching visible desktop browser session requires Windows host"));
-        }
-        #[cfg(windows)]
-        {
-            if let Some((old_port, _)) = read_devtools_active_port(&profile_dir) {
-                if !check_tcp_port_alive_sync(old_port) {
-                    let _ = std::fs::remove_file(profile_dir.join("DevToolsActivePort"));
-                }
+            let safe_clone = resolve_or_create_safe_clone_for_detected(db, mgr, &profile).map_err(|e| {
+                anyhow!(
+                    "{}\nDetails: {e}",
+                    format_chrome_136_cdp_refusal_message(&profile.name)
+                )
+            })?;
+            if confirmed {
+                mgr.allow_profile_for_session(&profile.id);
             }
-            let explicit_exe = profile
-                .executable_path
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let browser_exe = explicit_exe
-                .map(PathBuf::from)
-                .filter(|p| p.exists())
-                .or_else(crate::computer_use::find_installed_browser_path)
-                .ok_or_else(|| anyhow!("No Chrome, Edge, or Brave browser executable found"))?;
-            let spawned_pid = crate::computer_use::launch_visible_cdp_browser_with_profile(
-                &browser_exe,
-                0,
-                &profile_dir,
-                "about:blank",
-                profile.profile_directory.as_deref(),
-                explicit_exe,
-            )?;
-            if spawned_pid != 0 {
-                if let Some(guard) = crate::tools::attach_to_kill_on_close_job(spawned_pid) {
-                    if let Ok(mut jg) = mgr.job_guard.lock() {
-                        *jg = Some(guard);
-                    }
-                }
-            }
+            source_profile_id = Some(profile.id.clone());
+            profile = safe_clone;
+            profile_dir = PathBuf::from(&profile.user_data_dir);
+            std::fs::create_dir_all(&profile_dir)?;
+            mode = "cloned_chrome_profile".to_string();
 
-            let mut found: Option<(u16, (String, String, String))> = None;
-            for step in 0..35 {
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                if let Some((dt_port, ws_path)) = read_devtools_active_port(&profile_dir) {
-                    if check_tcp_port_alive_async(dt_port).await {
-                        if let Ok(info) =
-                            fetch_cdp_target_ws_with_fallback(dt_port, Some(&ws_path)).await
-                        {
-                            found = Some((dt_port, info));
-                            break;
+            if let Some((existing_port, ws_path)) = read_devtools_active_port(&profile_dir) {
+                if check_tcp_port_alive_async(existing_port).await {
+                    if let Ok((ws_url, cur_u, cur_t)) =
+                        fetch_cdp_target_ws_with_fallback(existing_port, Some(&ws_path)).await
+                    {
+                        attach_listener_and_wait(mgr, &ws_url).await;
+                        if target_url != "about:blank" {
+                            let _ = mgr
+                                .cdp_call(&ws_url, "Page.navigate", json!({ "url": target_url }))
+                                .await;
+                            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
                         }
+                        active_sess = Some(ActiveCdpBrowserSession {
+                            profile_id: profile.id.clone(),
+                            source_profile_id: source_profile_id.clone(),
+                            profile_dir: profile_dir.clone(),
+                            port: existing_port,
+                            pid: 0,
+                            spawned_by_us: false,
+                            ws_url,
+                            current_url: if target_url == "about:blank" {
+                                cur_u
+                            } else {
+                                target_url.clone()
+                            },
+                            current_title: cur_t,
+                            window_hwnd: None,
+                            side_by_side,
+                        });
                     }
                 }
-                if step >= 4 && spawned_pid != 0 && !is_pid_alive_win(spawned_pid) {
-                    break;
-                }
             }
-            let (chosen_port, (ws_url, cur_u, cur_t)) = match found {
-                Some(ok) => ok,
-                None => {
-                    if spawned_pid != 0 && is_pid_alive_win(spawned_pid) {
+        }
+
+        if active_sess.is_none() {
+            #[cfg(not(windows))]
+            {
+                return Err(anyhow!("Launching visible desktop browser session requires Windows host"));
+            }
+            #[cfg(windows)]
+            {
+                if let Some((old_port, _)) = read_devtools_active_port(&profile_dir) {
+                    if !check_tcp_port_alive_sync(old_port) {
+                        let _ = std::fs::remove_file(profile_dir.join("DevToolsActivePort"));
+                    }
+                }
+                let explicit_exe = profile
+                    .executable_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let browser_exe = explicit_exe
+                    .map(PathBuf::from)
+                    .filter(|p| p.exists())
+                    .or_else(crate::computer_use::find_installed_browser_path)
+                    .ok_or_else(|| anyhow!("No Chrome, Edge, or Brave browser executable found"))?;
+                let spawned_pid = crate::computer_use::launch_visible_cdp_browser_with_profile(
+                    &browser_exe,
+                    0,
+                    &profile_dir,
+                    "about:blank",
+                    profile.profile_directory.as_deref(),
+                    explicit_exe,
+                )?;
+                if spawned_pid != 0 {
+                    if let Some(guard) = crate::tools::attach_to_kill_on_close_job(spawned_pid) {
                         if let Ok(mut jg) = mgr.job_guard.lock() {
-                            *jg = None;
+                            *jg = Some(guard);
                         }
                     }
-                    return Err(anyhow!(
-                        "Browser launched for profile '{}' but CDP port did not become ready",
-                        profile.name
-                    ));
                 }
-            };
 
-            attach_listener_and_wait(mgr, &ws_url).await;
-            if target_url != "about:blank" {
-                let _ = mgr
-                    .cdp_call(&ws_url, "Page.navigate", json!({ "url": target_url }))
-                    .await;
-                tokio::time::sleep(std::time::Duration::from_millis(650)).await;
+                let mut found: Option<(u16, (String, String, String))> = None;
+                for step in 0..35 {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    if let Some((dt_port, ws_path)) = read_devtools_active_port(&profile_dir) {
+                        if check_tcp_port_alive_async(dt_port).await {
+                            if let Ok(info) =
+                                fetch_cdp_target_ws_with_fallback(dt_port, Some(&ws_path)).await
+                            {
+                                found = Some((dt_port, info));
+                                break;
+                            }
+                        }
+                    }
+                    if step >= 4 && spawned_pid != 0 && !is_pid_alive_win(spawned_pid) {
+                        break;
+                    }
+                }
+                let (chosen_port, (ws_url, cur_u, cur_t)) = match found {
+                    Some(ok) => ok,
+                    None => {
+                        if spawned_pid != 0 && is_pid_alive_win(spawned_pid) {
+                            if let Ok(mut jg) = mgr.job_guard.lock() {
+                                *jg = None;
+                            }
+                        }
+                        return Err(anyhow!(
+                            "Browser launched for profile '{}' but CDP port did not become ready",
+                            profile.name
+                        ));
+                    }
+                };
+
+                attach_listener_and_wait(mgr, &ws_url).await;
+                if target_url != "about:blank" {
+                    let _ = mgr
+                        .cdp_call(&ws_url, "Page.navigate", json!({ "url": target_url }))
+                        .await;
+                    tokio::time::sleep(std::time::Duration::from_millis(650)).await;
+                }
+
+                active_sess = Some(ActiveCdpBrowserSession {
+                    profile_id: profile.id.clone(),
+                    source_profile_id,
+                    profile_dir: profile_dir.clone(),
+                    port: chosen_port,
+                    pid: spawned_pid,
+                    spawned_by_us: true,
+                    ws_url,
+                    current_url: if target_url == "about:blank" {
+                        cur_u
+                    } else {
+                        target_url.clone()
+                    },
+                    current_title: cur_t,
+                    window_hwnd: None,
+                    side_by_side,
+                });
             }
-
-            active_sess = Some(ActiveCdpBrowserSession {
-                profile_id: profile.id.clone(),
-                profile_dir: profile_dir.clone(),
-                port: chosen_port,
-                pid: spawned_pid,
-                spawned_by_us: true,
-                ws_url,
-                current_url: if target_url == "about:blank" {
-                    cur_u
-                } else {
-                    target_url.clone()
-                },
-                current_title: cur_t,
-                window_hwnd: None,
-                side_by_side,
-            });
         }
     }
 
@@ -5474,6 +5640,7 @@ pub async fn open_browser_session(
         "session": {
             "id": sess_id,
             "profile_id": sess.profile_id,
+            "source_profile_id": sess.source_profile_id,
             "profile_name": profile.name,
             "user_data_dir": sess.profile_dir.to_string_lossy(),
             "port": sess.port,
@@ -5509,33 +5676,39 @@ pub async fn smart_connect_browser(
     let target_url_opt = url
         .map(str::trim)
         .filter(|s| !s.is_empty() && *s != "about:blank");
+    let preferred_pid_clean = preferred_profile_id.map(str::trim).filter(|s| !s.is_empty());
 
     // Step 1: Check existing manager session
     if let Some(sess) = mgr.session.lock().await.clone() {
-        let ws_path = read_devtools_active_port(&sess.profile_dir).map(|(_, p)| p);
-        if let Ok((ws_url, _cur_u, _cur_t)) =
-            fetch_cdp_target_ws_with_fallback(sess.port, ws_path.as_deref()).await
-        {
-            mgr.allow_profile_for_session(&sess.profile_id);
-            attach_listener_and_wait(mgr, &ws_url).await;
-            let opened = open_browser_session(
-                db,
-                mgr,
-                Some(&sess.profile_id),
-                target_url_opt,
-                side_by_side,
-                true,
-            )
-            .await?;
-            let inspect = mgr.inspect_snapshot().await;
-            return Ok(json!({
-                "ok": true,
-                "connected": true,
-                "mode": "live_chrome_attached",
-                "session_allowed": true,
-                "session": opened.get("session").cloned().unwrap_or(Value::Null),
-                "inspect": inspect,
-            }));
+        let matches_requested = preferred_pid_clean.is_none_or(|req_pid| {
+            req_pid == sess.profile_id || sess.source_profile_id.as_deref() == Some(req_pid)
+        });
+        if matches_requested {
+            let ws_path = read_devtools_active_port(&sess.profile_dir).map(|(_, p)| p);
+            if let Ok((ws_url, _cur_u, _cur_t)) =
+                fetch_cdp_target_ws_with_fallback(sess.port, ws_path.as_deref()).await
+            {
+                mgr.allow_profile_for_session(&sess.profile_id);
+                attach_listener_and_wait(mgr, &ws_url).await;
+                let opened = open_browser_session(
+                    db,
+                    mgr,
+                    Some(&sess.profile_id),
+                    target_url_opt,
+                    side_by_side,
+                    true,
+                )
+                .await?;
+                let inspect = mgr.inspect_snapshot().await;
+                return Ok(json!({
+                    "ok": true,
+                    "connected": true,
+                    "mode": "live_chrome_attached",
+                    "session_allowed": true,
+                    "session": opened.get("session").cloned().unwrap_or(Value::Null),
+                    "inspect": inspect,
+                }));
+            }
         }
     }
 
@@ -5544,7 +5717,40 @@ pub async fn smart_connect_browser(
         .await
         .unwrap_or_else(|_| list_browser_profiles(db).unwrap_or_default());
 
-    if preferred_profile_id.map(str::trim).filter(|s| !s.is_empty()).is_none() {
+    let live_candidate = if let Some(pref) = preferred_pid_clean {
+        profiles
+            .iter()
+            .find(|p| p.id == pref || p.name.eq_ignore_ascii_case(pref))
+    } else {
+        None
+    };
+
+    if let Some(p) = live_candidate {
+        if let Some((port, ws_path)) = read_devtools_active_port(Path::new(&p.user_data_dir)) {
+            if check_tcp_port_alive_async(port).await && probe_cdp_endpoint(port, Some(&ws_path)).await {
+                mgr.allow_profile_for_session(&p.id);
+                let opened = open_browser_session(
+                    db,
+                    mgr,
+                    Some(&p.id),
+                    target_url_opt,
+                    side_by_side,
+                    true,
+                )
+                .await?;
+                let inspect = mgr.inspect_snapshot().await;
+                return Ok(json!({
+                    "ok": true,
+                    "connected": true,
+                    "mode": "live_chrome_attached",
+                    "session_allowed": true,
+                    "profile": p.to_summary(),
+                    "session": opened.get("session").cloned().unwrap_or(Value::Null),
+                    "inspect": inspect,
+                }));
+            }
+        }
+    } else if preferred_pid_clean.is_none() {
         for p in &profiles {
             if let Some((port, ws_path)) = read_devtools_active_port(Path::new(&p.user_data_dir)) {
                 if check_tcp_port_alive_async(port).await && probe_cdp_endpoint(port, Some(&ws_path)).await {
@@ -5575,7 +5781,7 @@ pub async fn smart_connect_browser(
 
     let all_profiles = list_browser_profiles(db)?;
     let chosen_profile: Option<BrowserProfileRecord> =
-        if let Some(pid) = preferred_profile_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(pid) = preferred_pid_clean {
             all_profiles
                 .iter()
                 .find(|p| p.id == pid || p.name.eq_ignore_ascii_case(pid))
@@ -5602,6 +5808,10 @@ pub async fn smart_connect_browser(
 
     let is_session_allowed = mgr.is_profile_session_allowed(&profile.id)
         || (!profile.is_detected && !is_default_chromium_user_data_dir(Path::new(&profile.user_data_dir)))
+        || evaluate_bot_browser_permission(db, "direct_model", &profile.id)
+            .ok()
+            .as_deref()
+            == Some("allow")
         || evaluate_bot_browser_permission(db, "bot_koordinator", &profile.id)
             .ok()
             .as_deref()
@@ -5625,20 +5835,7 @@ pub async fn smart_connect_browser(
         && read_devtools_active_port(Path::new(&profile.user_data_dir))
             .is_none_or(|(port, _)| !check_tcp_port_alive_sync(port))
     {
-        let existing_clone = all_profiles.iter().find(|p| {
-            !p.is_detected
-                && p.kind == "user_chrome_clone"
-                && p.browser_family == profile.browser_family
-                && p.profile_directory == profile.profile_directory
-                && p.account_email == profile.account_email
-        });
-        let safe_prof = if let Some(c) = existing_clone {
-            c.clone()
-        } else {
-            clone_browser_profile_to_safe_copy(db, &profile.id)?
-        };
-        mgr.allow_profile_for_session(&safe_prof.id);
-        safe_prof
+        resolve_or_create_safe_clone_for_detected(db, mgr, &profile)?
     } else {
         profile.clone()
     };
@@ -5652,6 +5849,12 @@ pub async fn smart_connect_browser(
         true,
     )
     .await?;
+    if launch_profile.id != profile.id {
+        let mut guard = mgr.session.lock().await;
+        if let Some(ref mut s) = *guard {
+            s.source_profile_id = Some(profile.id.clone());
+        }
+    }
     let inspect = mgr.inspect_snapshot().await;
     Ok(json!({
         "ok": true,
@@ -6278,6 +6481,7 @@ mod tests {
             let mut guard = mgr.session.lock().await;
             *guard = Some(ActiveCdpBrowserSession {
                 profile_id: p_alpha.id.clone(),
+                source_profile_id: None,
                 profile_dir: PathBuf::from(&p_alpha.user_data_dir),
                 port: cdp_port,
                 pid: 4242,
@@ -6518,7 +6722,40 @@ mod tests {
             1
         );
 
-        // Clone detected profile to Studio Safe Copy
+        // Virtual direct_model permissions MUST work without FOREIGN KEY errors
+        assert_eq!(
+            evaluate_bot_browser_permission(&db, "direct_model", &p_def.id).unwrap(),
+            "ask"
+        );
+        let dm_allow = set_bot_browser_permission(&db, "direct_model", &p_def.id, "allow", "user_always").unwrap();
+        assert_eq!(dm_allow.bot_id, "direct_model");
+        assert_eq!(dm_allow.permission, "allow");
+        assert_eq!(
+            evaluate_bot_browser_permission(&db, "direct_model", &p_def.id).unwrap(),
+            "allow"
+        );
+        let all_perms = list_bot_browser_permissions(&db, None).unwrap();
+        assert!(all_perms.iter().any(|r| r.bot_id == "direct_model" && r.profile_id == p_def.id));
+        assert!(all_perms.iter().any(|r| r.bot_id == "bot_koordinator" && r.profile_id == p_def.id));
+        assert_eq!(
+            list_bot_browser_permissions(&db, Some("direct_model")).unwrap().len(),
+            1
+        );
+        // Non-existent profile_id must return a friendly error instead of raw SQLite FOREIGN KEY error
+        let missing_prof_err = set_bot_browser_permission(&db, "direct_model", "nonexistent_prof", "allow", "user")
+            .unwrap_err()
+            .to_string();
+        assert!(missing_prof_err.contains("not found"), "unexpected error: {missing_prof_err}");
+        assert_eq!(
+            reset_bot_browser_permission(&db, "direct_model", Some(&p_def.id)).unwrap(),
+            1
+        );
+        assert_eq!(
+            evaluate_bot_browser_permission(&db, "direct_model", &p_def.id).unwrap(),
+            "ask"
+        );
+
+        // Clone detected profile to Studio Safe Copy & ensure resolve_or_create deduplicates Profile 1 clones
         let cloned = clone_browser_profile_to_safe_copy(&db, &p_work_chrome.id).unwrap();
         assert!(!cloned.is_detected);
         assert_eq!(cloned.kind, "user_chrome_clone");
@@ -6530,6 +6767,11 @@ mod tests {
             evaluate_bot_browser_permission(&db, "bot_koordinator", &cloned.id).unwrap(),
             "allow"
         );
+        let mgr_dedup = BrowserCdpManager::new();
+        let reused_clone = resolve_or_create_safe_clone_for_detected(&db, &mgr_dedup, &p_work_chrome).unwrap();
+        assert_eq!(reused_clone.id, cloned.id);
+        let reused_clone2 = resolve_or_create_safe_clone_for_detected(&db, &mgr_dedup, &p_work_chrome).unwrap();
+        assert_eq!(reused_clone2.id, cloned.id);
 
         // Chrome 136+ default User Data refusal helper
         assert!(is_default_chromium_user_data_dir(&chrome_ud));
@@ -6848,6 +7090,7 @@ mod tests {
             let mut sg = mgr.session.lock().await;
             *sg = Some(ActiveCdpBrowserSession {
                 profile_id: "prof_work".into(),
+                source_profile_id: None,
                 profile_dir: prof_dir.clone(),
                 port,
                 pid: 0,

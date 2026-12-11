@@ -32,6 +32,7 @@ import {
   APP_VERSION,
   RuntimeApiClient,
   VoiceModelOption,
+  formatUpdateNotesSummary,
   mergeBrowserProfilesById,
   restartDesktopApp,
   type BotBrowserPermissionRecord,
@@ -1658,6 +1659,10 @@ export const SettingsView: React.FC<Props> = ({
             });
             const studioProfs = filtered.filter((p) => !p.is_detected);
             const detectedProfs = filtered.filter((p) => Boolean(p.is_detected));
+            const matrixActors: { id: string; name: string }[] = [
+              { id: 'direct_model', name: 'Direct AI' },
+              ...botsList.filter((b) => b.id !== 'direct_model'),
+            ];
 
             const renderProfileCard = (prof: BrowserProfileRecord) => (
               <div
@@ -1706,9 +1711,9 @@ export const SettingsView: React.FC<Props> = ({
                     </button>
                   )}
                 </div>
-                {botsList.length > 0 && (
+                {matrixActors.length > 0 && (
                   <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                    {botsList.map((b) => {
+                    {matrixActors.map((b) => {
                       const entry = allPerms.find((p) => p.bot_id === b.id && p.profile_id === prof.id);
                       const eff: BotBrowserPermissionValue =
                         (entry?.permission as BotBrowserPermissionValue) || (prof.is_detected ? 'ask' : 'allow');
@@ -2009,7 +2014,10 @@ export const SettingsView: React.FC<Props> = ({
             ) : updateInfo?.has_update ? (
               <span style={{ color: 'var(--ok)' }}>
                 Update <strong>v{updateInfo.latest_version}</strong> is available
-                {updateInfo.notes ? ` — ${updateInfo.notes}` : '.'}
+                {(() => {
+                  const summary = formatUpdateNotesSummary(updateInfo.notes, 220);
+                  return summary ? ` — ${summary}` : '.';
+                })()}
               </span>
             ) : updateCheckDone ? (
               <span>You are on the latest version (v{APP_VERSION}).</span>

@@ -143,9 +143,24 @@ jobs:
               throw "Updater signature file $($sigFile.Name) is empty"
             }
             $version = $tag -replace '^[vV]', ''
-            $notes = (Get-Content "CHANGELOG.md" -Raw).Trim()
-            if ($notes.Length -gt 8000) {
-              $notes = $notes.Substring(0, 8000)
+            $rawChangelog = (Get-Content "CHANGELOG.md" -Raw).Replace("`r`n", "`n").Trim()
+            $escapedVer = [regex]::Escape($version)
+            $secMatch = [regex]::Match($rawChangelog, "(?ms)^##\s*\[$escapedVer\][^\n]*\n(.*?)(?=\n##\s*\[|\z)")
+            if (-not $secMatch.Success) {
+              $secMatch = [regex]::Match($rawChangelog, "(?ms)^##\s*\[[^\]]+\][^\n]*\n(.*?)(?=\n##\s*\[|\z)")
+            }
+            $sectionBody = if ($secMatch.Success) { $secMatch.Groups[1].Value } else { $rawChangelog }
+            $cleanLines = $sectionBody -split "`n" | ForEach-Object {
+              $line = $_.Trim()
+              $line = $line -replace '^#{1,6}\s+', ''
+              $line = $line -replace '^[-*]\s+', ''
+              $line = $line -replace '\*\*([^*]+)\*\*', '$1'
+              $line = $line -replace '`([^`]+)`', '$1'
+              $line.Trim()
+            } | Where-Object { $_ }
+            $notes = (($cleanLines -join " $([char]0x00B7) ") -replace '\s+', ' ').Trim()
+            if ($notes.Length -gt 4000) {
+              $notes = $notes.Substring(0, 4000).TrimEnd()
             }
             $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
             $manifest = [ordered]@{

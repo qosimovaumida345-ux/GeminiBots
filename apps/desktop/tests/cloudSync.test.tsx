@@ -1,11 +1,21 @@
 import { describe, expect, it, vi } from 'vitest';
 import { parseComposerSlashModes } from '../src/App';
 import { translate } from '../src/lib/i18n';
-import { APP_VERSION, RuntimeApiClient } from '../src/lib/runtime';
+import {
+  APP_VERSION,
+  RuntimeApiClient,
+  formatUpdateNotesSummary,
+  shouldRelaunchAfterTauriInstall,
+} from '../src/lib/runtime';
 
-describe('v1.0.7 Durable Cloud Runs & Offline Reconnect Auto-Sync', () => {
-  it('bumps APP_VERSION to 1.4.0 and provides Cloud i18n labels in EN/UZ/RU', () => {
-    expect(APP_VERSION).toBe('1.4.0');
+describe('v1.0.7+ Durable Cloud Runs, Updater Polish & Offline Reconnect Auto-Sync', () => {
+  it('bumps APP_VERSION to 1.4.1 and provides Cloud i18n labels in EN/UZ/RU', () => {
+    expect(APP_VERSION).toBe('1.4.1');
+    expect(
+      formatUpdateNotesSummary('# Changelog\n\n## [1.4.1] - 2026-12-11\n### Seamless Update\n- **Fixed**: Clean notes `here`.'),
+    ).toBe('Seamless Update · Fixed: Clean notes here.');
+    expect(shouldRelaunchAfterTauriInstall('Mozilla/5.0 (Windows NT 10.0; Win64; x64)')).toBe(false);
+    expect(shouldRelaunchAfterTauriInstall('Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)')).toBe(true);
     expect(translate('en', 'composer.cloud')).toBe('Cloud');
     expect(translate('uz', 'composer.cloud')).toBe('Bulut');
     expect(translate('ru', 'composer.cloud')).toBe('Облако');
