@@ -1,6 +1,6 @@
 [package]
 name = "gemini-bots-desktop"
-version = "1.3.0"
+version = "1.4.0"
 description = "Gemini Minis — Agentic Spark & Minis Studio for Windows"
 authors = ["Gemini Minis Contributors"]
 edition = "2021"

@@ -249,7 +249,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     return {
       ok: true,
       service: 'gemini-bots-cloud',
-      version: '1.0.7',
+      version: '1.4.0',
       cloud_runs_enabled: true,
       memory_rss_mb: mem.rss_mb,
       memory_pressure: mem.pressure,

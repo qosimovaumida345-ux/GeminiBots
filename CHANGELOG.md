@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.4.0] - 2026-12-11
+### Cloudflare Workflows Durable Offload, 512 MB Render RAM Guardrail, `cloud_run_check` & Mission Control Health
+- **Durable Cloudflare Workers + Workflows Offload (`services/cloud-worker/`)**: Offloaded multi-turn Cloud Run execution, tool loops, workspace patching, and optional remote sandbox calls into deterministic Cloudflare Workflows (`CloudRunWorkflow` / `gemini-minis-cloud-run`) with Web Crypto HMAC-SHA256 verification and replay-safe state reconstruction.
+- **Render API 512 MB RAM Guardrail & Signed Worker Bridge (`services/cloud/src/{workerBridge.ts,cloudRuns.ts,app.ts}`, `render.yaml`)**: Added RSS pressure gating (`ok` / `warn` / `critical`) and concurrency caps against inline fallback, HMAC-signed `/v1/internal/worker/*` callbacks, `GET /v1/cloud-runs/health`, and `GET /healthz` memory/worker telemetry.
+- **`cloud_run_check` Agent Tool & Mission Control Cloud Health (`services/runtime/src/{cloud_sync.rs,engine.rs,server.rs}`, `apps/desktop/`)**: Added `cloud_run_check` (`health` / `list` / `inspect`), `GET /api/cloud-runs/health`, Mission Control Cloud Health live status & Worker/RAM badge card, EN/UZ/RU parity, 20s Render cold-start HTTP timeout tolerance, and Docker/Leapcell-ready remote Sandbox packaging (`services/sandbox/Dockerfile`), plus synchronized `1.4.0` version parity across Desktop, Runtime, Cloud, and CI.
+
 ## [1.3.0] - 2026-12-11
 ### Gemini Minis Rebrand, Default Spark Pet, Glossy Mini Forms, Personal/Team Governance & Chat/Task Composer
 - **Default Auto Pet -> 4-Point Spark (`GeminiBot3D.tsx`, `PetCompanion.tsx`, `App.tsx`, `server.rs`)**: Replaced the dark `squircle` (`bot_koordinator`) auto fallback with **Spark** (`shape: "spark"`, `finish: "gemini_spark"`), updated `/api/pet/status` fresh-install fallback to `direct_model` / `Spark`, and rendered the visor-free 4-point Spark emblem in the hero, sidebar, and desktop pet companion.

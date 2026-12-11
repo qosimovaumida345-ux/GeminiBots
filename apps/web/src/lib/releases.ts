@@ -194,6 +194,7 @@ export function parseReleasePayload(payload: GitHubReleasePayload): ResolvedRele
 }
 
 export const DEFAULT_RELEASE_HIGHLIGHTS: string[] = [
+  'Cloudflare Workflows Offload & RAM Guardrail: Heavy Cloud Runs execute durably on Cloudflare Workflows keeping Render API lightweight with cloud_run_check diagnostics & Mission Control telemetry',
   'Default Spark Companion: Unassigned auto chat now renders the crisp 4-point Gemini Spark instead of a dark squircle',
   'Gemini Minis Rebrand & Glossy Forms: 41 shapes & 30 pastel glossy Mini palettes with Personal vs Team governance',
   'Zero-Access Default & Standing Responsibilities: Scoped Team Mini folders, @mini_handle routing, Teach a Skill & Mini Routines',
@@ -202,8 +203,8 @@ export const DEFAULT_RELEASE_HIGHLIGHTS: string[] = [
 
 export const INITIAL_RELEASE_INFO: ResolvedReleaseInfo = {
   status: 'loading',
-  tagName: 'v1.3.0',
-  releaseName: 'Gemini Minis v1.3.0',
+  tagName: 'v1.4.0',
+  releaseName: 'Gemini Minis v1.4.0',
   releaseUrl: RELEASES_FALLBACK_URL,
   publishedAt: null,
   installer: null,

@@ -33,6 +33,7 @@ jobs:
           npm run test:desktop
           npm run test:web
           npm run test:cloud
+          npm run test:cloud-worker
           npm run test:sandbox
 
       - name: Build sidecar and NSIS Windows installer

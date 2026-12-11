@@ -32,5 +32,6 @@ jobs:
       - run: npm run test:desktop
       - run: npm run test:web
       - run: npm run test:cloud
+      - run: npm run test:cloud-worker
       - run: npm run test:sandbox
       - run: node tools/eval-coding-models/harness.mjs

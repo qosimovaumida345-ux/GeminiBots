@@ -1,4 +1,4 @@
-export const APP_VERSION = '1.0.7';
+export const APP_VERSION = '1.4.0';
 
 export type ExecutionMode = 'plan_only' | 'execute';
 export type PermissionProfile = 'ask_every_time' | 'auto_approve' | 'full_access';

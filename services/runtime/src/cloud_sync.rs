@@ -2351,7 +2351,7 @@ pub async fn fetch_cloud_runs_health_with_base(
         .collect();
 
     let base = cloud_base_url.trim().trim_end_matches('/');
-    let client = build_cloud_http_client(6)?;
+    let client = build_cloud_http_client(20)?;
     let started = std::time::Instant::now();
     let mut api_reachable = false;
     let mut ready = false;
@@ -2445,7 +2445,7 @@ pub async fn inspect_cloud_run_with_base(
 
     match ensure_cloud_access_token(db).await {
         Ok(tok) => {
-            let client = build_cloud_http_client(8)?;
+            let client = build_cloud_http_client(20)?;
             let run_path = format!("/v1/ai/runs/{target_cloud_id}");
             let proof = build_cloud_proof_headers(db, "GET", &run_path, b"");
             match client

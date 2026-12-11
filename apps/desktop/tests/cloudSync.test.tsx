@@ -4,8 +4,8 @@ import { translate } from '../src/lib/i18n';
 import { APP_VERSION, RuntimeApiClient } from '../src/lib/runtime';
 
 describe('v1.0.7 Durable Cloud Runs & Offline Reconnect Auto-Sync', () => {
-  it('bumps APP_VERSION to 1.0.7 and provides Cloud i18n labels in EN/UZ/RU', () => {
-    expect(APP_VERSION).toBe('1.0.7');
+  it('bumps APP_VERSION to 1.4.0 and provides Cloud i18n labels in EN/UZ/RU', () => {
+    expect(APP_VERSION).toBe('1.4.0');
     expect(translate('en', 'composer.cloud')).toBe('Cloud');
     expect(translate('uz', 'composer.cloud')).toBe('Bulut');
     expect(translate('ru', 'composer.cloud')).toBe('Облако');

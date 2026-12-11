@@ -1,6 +1,6 @@
 {
   "name": "gemini-bots-monorepo",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "private": true,
   "description": "Gemini Minis — Agentic Spark & Minis Studio for Windows",
   "workspaces": [
