@@ -6735,3 +6735,83 @@ html[data-reduced-motion='true'] [data-winter-theme='true'] .panel-card,
 html[data-reduced-motion='true'] [data-winter-theme='true'] .modal-card {
   animation: none !important;
 }
+
+.composer-chat-task-toggle {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--chrome);
+  border: 1px solid var(--border);
+  gap: 2px;
+}
+
+.composer-work-mode-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+
+.composer-work-mode-btn.active {
+  background: var(--accent-blue);
+  color: #ffffff;
+  box-shadow: 0 2px 8px rgba(37, 99, 235, 0.25);
+}
+
+.mini-starters-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+.mini-starter-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: var(--chrome);
+  border: 1px solid var(--border);
+}
+
+.mini-scope-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.mini-scope-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  background: rgba(99, 102, 241, 0.14);
+  color: var(--accent-blue);
+  border: 1px solid rgba(99, 102, 241, 0.28);
+}
+
+.mini-scope-badge.team {
+  background: rgba(16, 185, 129, 0.14);
+  color: #059669;
+  border-color: rgba(16, 185, 129, 0.28);
+}
+
+.mini-teach-box,
+.mini-routines-box {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--chrome);
+  border: 1px solid var(--border);
+}

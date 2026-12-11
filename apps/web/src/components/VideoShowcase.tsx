@@ -155,7 +155,7 @@ export const VideoShowcase: React.FC = () => {
       <div className="section-header">
         <span className="section-eyebrow">Studio Walkthrough</span>
         <h2 id="video-showcase-heading" className="section-title">
-          See Gemini Bots in live motion.
+          See Gemini Minis in live motion.
         </h2>
         <p className="section-subtitle">
           Watch multi-bot orchestration, inline coding workspace diffs, and real Windows automation
@@ -167,7 +167,7 @@ export const VideoShowcase: React.FC = () => {
         <div className="video-window-bar">
           <div className="video-window-brand">
             <img src={posterLogo} alt="" className="video-window-icon" />
-            <span>Gemini Bots Studio · 1080p 60fps Showcase</span>
+            <span>Gemini Minis Studio · 1080p 60fps Showcase</span>
           </div>
           <div className="video-window-badges">
             <span className="status-chip">
@@ -190,7 +190,7 @@ export const VideoShowcase: React.FC = () => {
         <div className="video-viewport">
           {videoError ? (
             <div className="video-fallback-panel" role="status">
-              <img src={posterLogo} alt="Gemini Bots logo" className="video-fallback-logo" />
+              <img src={posterLogo} alt="Gemini Minis logo" className="video-fallback-logo" />
               <strong>Studio demo video could not be decoded in this browser.</strong>
               <span>
                 You can open the direct stream at <code>{videoSrc}</code> or download the Windows
@@ -293,7 +293,7 @@ export const VideoShowcase: React.FC = () => {
           className="theater-backdrop"
           role="dialog"
           aria-modal="true"
-          aria-label="Gemini Bots Showcase Theater"
+          aria-label="Gemini Minis Showcase Theater"
           data-testid="video-theater-modal"
           onClick={(e) => {
             if (e.target === e.currentTarget) closeTheater();
@@ -303,7 +303,7 @@ export const VideoShowcase: React.FC = () => {
             <div className="theater-header">
               <div className="video-window-brand">
                 <img src={posterLogo} alt="" className="video-window-icon" />
-                <strong>Gemini Bots — Studio Intro</strong>
+                <strong>Gemini Minis — Studio Intro</strong>
               </div>
               <div className="theater-actions">
                 <button

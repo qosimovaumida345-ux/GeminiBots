@@ -56,22 +56,36 @@ export const BotAvatarPreview: React.FC<Props> = ({ bot, size = 56, active = fal
       <path
         d={bot.path}
         fill={`url(#body-${gradId})`}
-        stroke="rgba(255,255,255,0.22)"
+        stroke={bot.id === 'spark' || bot.id.startsWith('mini_') ? 'rgba(255,255,255,0.65)' : 'rgba(255,255,255,0.22)'}
         strokeWidth="2.2"
       />
       <path
         d={bot.path}
         fill={`url(#sheen-${gradId})`}
-        opacity="0.45"
+        opacity="0.52"
         style={{ transform: 'scale(0.9)', transformOrigin: '60px 44px' }}
       />
-      <g
-        transform={`translate(${gaze.x.toFixed(2)}, ${gaze.y.toFixed(2)})`}
-        className="bot-specimen-eyes"
-      >
-        <rect x="42" y="45" width="9" height="19" rx="4.5" fill={bot.eyeColor} />
-        <rect x="69" y="45" width="9" height="19" rx="4.5" fill={bot.eyeColor} />
-      </g>
+      {bot.id === 'mini_bloom' && (
+        <circle cx="60" cy="60" r="8" fill="#FFFFFF" opacity="0.92" />
+      )}
+      {bot.id !== 'spark' && (
+        <g
+          transform={`translate(${gaze.x.toFixed(2)}, ${gaze.y.toFixed(2)})`}
+          className="bot-specimen-eyes"
+        >
+          {bot.id.startsWith('mini_') ? (
+            <>
+              <rect x="51" y="45" width="5.5" height="13" rx="2.75" fill={bot.eyeColor} />
+              <rect x="63.5" y="45" width="5.5" height="13" rx="2.75" fill={bot.eyeColor} />
+            </>
+          ) : (
+            <>
+              <rect x="42" y="45" width="9" height="19" rx="4.5" fill={bot.eyeColor} />
+              <rect x="69" y="45" width="9" height="19" rx="4.5" fill={bot.eyeColor} />
+            </>
+          )}
+        </g>
+      )}
       <g className="bot-santa-hat" data-testid="bot-santa-hat" pointerEvents="none" transform="translate(0, -1) rotate(-5 60 22)">
         <path
           d="M 39 20 C 42 5 57 -4 74 -1 C 83 1 89 8 88 15 C 83 11 77 10 73 14 C 75 16 77 18 79 20 Z"

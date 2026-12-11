@@ -630,6 +630,9 @@ describe('Winter Theme UI, Santa Hats on Bots, Upgraded Drawers, Admin Console &
     expect(appSrc).not.toContain('data-testid="composer-cloud-btn"');
     expect(appSrc).toContain('data-testid="sidebar-bots-toggle"');
     expect(appSrc).toContain('data-testid="sidebar-direct-ai-btn"');
+    expect(appSrc).toContain('data-testid="composer-chat-task-toggle"');
+    expect(appSrc).toContain('SPARK_DEFAULT_AVATAR');
+    expect(appSrc).toContain('Gemini Minis');
     expect(appSrc).toContain('direct_model');
     expect(appSrc).toContain('run_resumed');
     expect(appSrc).toContain('step_heartbeat');

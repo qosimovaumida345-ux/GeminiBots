@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.3.0] - 2026-12-11
+### Gemini Minis Rebrand, Default Spark Pet, Glossy Mini Forms, Personal/Team Governance & Chat/Task Composer
+- **Default Auto Pet -> 4-Point Spark (`GeminiBot3D.tsx`, `PetCompanion.tsx`, `App.tsx`, `server.rs`)**: Replaced the dark `squircle` (`bot_koordinator`) auto fallback with **Spark** (`shape: "spark"`, `finish: "gemini_spark"`), updated `/api/pet/status` fresh-install fallback to `direct_model` / `Spark`, and rendered the visor-free 4-point Spark emblem in the hero, sidebar, and desktop pet companion.
+- **Glossy Pastel Gemini Minis Catalog (`GeminiBot3D.tsx`, `studioCatalog.ts`, `BotAvatarPreview.tsx`)**: Expanded to **41 shapes** and **30 finishes** adding tactile glossy Mini silhouettes (`mini_bubble`, `mini_bloom`, `mini_star`, `mini_kitty`, `mini_clover`, `mini_bulb`, `mini_heart`, `mini_totem`) and pastel finishes (`gemini_spark`, `mini_lavender`, `mini_mint`, `mini_sunshine`, `mini_bubblegum`, `mini_sky`, `mini_tangerine`, `mini_periwinkle`) with clean close-set Mini eyes and visor suppression.
+- **Personal vs. Team Minis Governance & Zero-Access Default (`models.rs`, `db.rs`, `orchestrator.rs`, `engine.rs`, `BotStudioView.tsx`)**: Added `mini_scope` (`personal` / `team`), `@mini_handle` routing, `standing_responsibilities`, and `allowed_paths` enforcement so Team Minis enforce Zero-Access Default unless folders are explicitly shared.
+- **Starter Mini Templates, Teach a Skill, Mini Routines & Chat/Task Switcher (`BotStudioView.tsx`, `App.tsx`, `i18n.tsx`)**: Added 1-click Starter Mini Templates (`Spark Researcher`, `Daily Briefer`, `QA Guardian`, `Docs & Notes`), inline Teach a Skill (`SKILL.md`), 1-click Daily 09:00 Mini Routines, a Composer `Chat | Task` segmented toggle synced with `/goal` mode, and full `Gemini Minis` rebranding across EN/UZ/RU, Desktop, Web, README, and GitHub Release CI.
+
 ## [1.2.2] - 2026-12-10
 ### Real Per-Provider Reasoning, Auto Cloud Handoff, Direct AI, Real Chrome CDP, Performance & 32-Shape Winter UI
 - **Real Per-Provider Reasoning Efforts, Per-Model Capabilities & Creative Temperature (`providers.rs`, `nim.ts`, `runtime.ts`, `ModelsStudioView.tsx`, `App.tsx`)**: Replaced prompt-only effort instructions with genuine upstream wire parameters (`gemini_cloud`, `nvidia_nim`, `openrouter`, `openai`/`openai_compat`/`ollama`, `anthropic` `thinking` budgets, `gemini_native` `thinkingConfig`), enforced per-model effort lists and max output token budgets (hiding reasoning controls when unsupported), and switched default sampling temperature to `0.92`.

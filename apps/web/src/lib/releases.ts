@@ -175,7 +175,7 @@ export function parseReleasePayload(payload: GitHubReleasePayload): ResolvedRele
   const signatureAsset = selectSignatureAsset(assets);
   const releaseUrl = isSafeHttpsUrl(payload.html_url) ? payload.html_url : RELEASES_FALLBACK_URL;
   const tagName = (payload.tag_name || '').trim() || 'Latest';
-  const releaseName = (payload.name || '').trim() || `Gemini Bots ${tagName}`;
+  const releaseName = (payload.name || '').trim() || `Gemini Minis ${tagName}`;
   const highlights = extractReleaseHighlights(payload.body);
 
   return {
@@ -194,16 +194,16 @@ export function parseReleasePayload(payload: GitHubReleasePayload): ResolvedRele
 }
 
 export const DEFAULT_RELEASE_HIGHLIGHTS: string[] = [
-  'Nano Banana Image Generation (/image) with cobalt dot-matrix wave animation, gallery Lightbox, PNG export & Save to Project',
-  '7 Gemini 4 models adding Gemini 4 Vision (Nemotron 3.5 VL) and Gemini 4 Apex (Kimi K3.1 Pro) with automatic NVIDIA NIM failover',
-  'Full Connected Services API automation: GitHub init+repo+push on fresh folders, Render/Vercel/Neon/Linear provisioning & strict anti-computer_use guards',
-  'Composer UI polish with dedicated Image button, 2-line 7-model quick selector, Daily Images quota meter & frameless resize-grip cleanup',
+  'Default Spark Companion: Unassigned auto chat now renders the crisp 4-point Gemini Spark instead of a dark squircle',
+  'Gemini Minis Rebrand & Glossy Forms: 41 shapes & 30 pastel glossy Mini palettes with Personal vs Team governance',
+  'Zero-Access Default & Standing Responsibilities: Scoped Team Mini folders, @mini_handle routing, Teach a Skill & Mini Routines',
+  'Chat vs Task Composer Toggle: Switch between quick conversational Spark turns and structured Goal tasks',
 ];
 
 export const INITIAL_RELEASE_INFO: ResolvedReleaseInfo = {
   status: 'loading',
-  tagName: 'v1.0.4',
-  releaseName: 'Gemini Bots v1.0.4',
+  tagName: 'v1.3.0',
+  releaseName: 'Gemini Minis v1.3.0',
   releaseUrl: RELEASES_FALLBACK_URL,
   publishedAt: null,
   installer: null,

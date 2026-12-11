@@ -3347,6 +3347,95 @@ impl RunManager {
             ));
         }
 
+        // Team Mini Zero-Access Default governance: team-scoped Minis only touch explicitly shared workspace folders
+        if matches!(
+            tool_name,
+            "read_file"
+                | "read_file_range"
+                | "write_file"
+                | "edit_file_block"
+                | "edit_file_hashed"
+                | "edit_file_lines"
+                | "ast_edit_symbol"
+                | "apply_patch"
+        ) {
+            if let Some(target_rel) = args
+                .get("path")
+                .or_else(|| args.get("file_path"))
+                .or_else(|| args.get("target"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let telem_bot = self
+                    .run_telemetry
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(run_id).map(|t| t.bot_id.clone()))
+                    .unwrap_or_default();
+                let eff_bot_id = if !telem_bot.trim().is_empty() {
+                    telem_bot
+                } else if let Ok(conn) = self.db.conn.lock() {
+                    conn.query_row(
+                        "SELECT bot_id FROM runs WHERE id = ?1 LIMIT 1",
+                        params![run_id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                if !eff_bot_id.is_empty() && eff_bot_id != "direct_model" && eff_bot_id != "none" {
+                    let team_rule: Option<(String, String)> = self
+                        .db
+                        .conn
+                        .lock()
+                        .ok()
+                        .and_then(|conn| {
+                            conn.query_row(
+                                "SELECT COALESCE(mini_scope, 'personal'), COALESCE(allowed_paths_json, '[]') FROM bots WHERE id = ?1 LIMIT 1",
+                                params![eff_bot_id],
+                                |r| Ok((r.get(0)?, r.get(1)?)),
+                            )
+                            .ok()
+                        });
+                    if let Some((scope, paths_json)) = team_rule {
+                        if scope.eq_ignore_ascii_case("team") {
+                            let allowed: Vec<String> = serde_json::from_str::<Vec<String>>(&paths_json)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|p| p.trim().replace('\\', "/").trim_matches('/').to_ascii_lowercase())
+                                .filter(|p| !p.is_empty())
+                                .collect();
+                            let norm_rel = target_rel
+                                .replace('\\', "/")
+                                .trim_start_matches("./")
+                                .trim_start_matches('/')
+                                .to_ascii_lowercase();
+                            if allowed.is_empty() {
+                                return Err(anyhow!(
+                                    "Team Mini zero-access policy: share workspace folders with '{}' in Minis Studio before reading or modifying '{}'.",
+                                    bot_name,
+                                    target_rel
+                                ));
+                            }
+                            let is_shared = allowed.iter().any(|pref| {
+                                norm_rel == *pref || norm_rel.starts_with(&format!("{pref}/"))
+                            });
+                            if !is_shared {
+                                return Err(anyhow!(
+                                    "Team Mini folder scope restriction: '{}' is outside shared folders {:?} for '{}'.",
+                                    target_rel,
+                                    allowed,
+                                    bot_name
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let explicit_confirmed = args
             .get("confirmed")
             .and_then(|v| v.as_bool())
@@ -9707,31 +9796,68 @@ impl RunManager {
                 } else if !req.model_id.trim().is_empty() {
                     req.model_id.clone()
                 } else {
-                    "Gemini AI".to_string()
+                    "Spark".to_string()
                 };
                 (
                     "direct_model".to_string(),
                     direct_name,
-                    "You are a direct AI engineering, creative, and research partner talking directly to Kai. Respond concisely, creatively, and accurately in the language Kai is using. When a task benefits from a specialist Studio Bot (or when Kai @mentions one), ping that bot directly via `ping_bot(bot_id_or_name, task)` instead of forcing the user to switch bots manually.".to_string(),
+                    "You are Spark, the default autonomous AI assistant in Gemini Minis Studio talking directly to Kai. Respond concisely, creatively, and accurately in the language Kai is using. When a task benefits from a specialist Mini (or when Kai @mentions one), ping that Mini directly via `ping_bot(bot_id_or_name, task)` instead of forcing the user to switch Minis manually.".to_string(),
                     1,
                     "medium".to_string(),
                 )
             } else {
                 let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
-                conn.query_row(
-                    "SELECT id, name, system_prompt, version, COALESCE(reasoning_effort, 'medium') FROM bots WHERE id = ?1 OR slug = ?1 OR LOWER(name) = LOWER(?1) LIMIT 1",
-                    params![req.bot_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-                )
-                .unwrap_or_else(|_| {
-                    (
-                        req.bot_id.clone(),
-                        "Gemini".into(),
-                        "Be a concise, helpful engineering agent.".into(),
-                        1,
-                        "medium".into(),
+                let row: (String, String, String, i64, String, String, String, String, String) = conn
+                    .query_row(
+                        "SELECT id, name, system_prompt, version, COALESCE(reasoning_effort, 'medium'), COALESCE(mini_scope, 'personal'), COALESCE(mini_handle, ''), COALESCE(standing_responsibilities, ''), COALESCE(allowed_paths_json, '[]') FROM bots WHERE id = ?1 OR slug = ?1 OR LOWER(name) = LOWER(?1) OR LOWER(COALESCE(mini_handle,'')) = LOWER(?1) LIMIT 1",
+                        params![req.bot_id],
+                        |r| {
+                            Ok((
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get(3)?,
+                                r.get(4)?,
+                                r.get(5)?,
+                                r.get(6)?,
+                                r.get(7)?,
+                                r.get(8)?,
+                            ))
+                        },
                     )
-                })
+                    .unwrap_or_else(|_| {
+                        (
+                            req.bot_id.clone(),
+                            "Spark".into(),
+                            "Be a concise, helpful engineering Mini.".into(),
+                            1,
+                            "medium".into(),
+                            "personal".into(),
+                            String::new(),
+                            String::new(),
+                            "[]".into(),
+                        )
+                    });
+                let mut combined_prompt = row.2;
+                if !row.7.trim().is_empty() {
+                    combined_prompt.push_str("\n\n## Standing Responsibilities\n");
+                    combined_prompt.push_str(row.7.trim());
+                }
+                if !row.6.trim().is_empty() {
+                    combined_prompt.push_str(&format!("\n\nMini Identity: {} ({}, scope: {})", row.1, row.6.trim(), row.5));
+                }
+                if row.5.eq_ignore_ascii_case("team") {
+                    let allowed: Vec<String> = serde_json::from_str(&row.8).unwrap_or_default();
+                    if allowed.is_empty() {
+                        combined_prompt.push_str("\n\nGovernance (Team Mini Zero-Access Default): No workspace folders are currently shared with this Team Mini. Do not access or modify private files until folders are shared.");
+                    } else {
+                        combined_prompt.push_str(&format!(
+                            "\n\nGovernance (Team Mini Scope): Operate strictly within shared workspace folders: {}.",
+                            allowed.join(", ")
+                        ));
+                    }
+                }
+                (row.0, row.1, combined_prompt, row.3, row.4)
             };
 
         let requested_reasoning_effort: String = match req
@@ -15251,6 +15377,118 @@ process.stdout.write(JSON.stringify({{
             )
             .await;
         assert!(deny_res.is_err(), "denied profile must block browser_snapshot_refs");
+    }
+
+    #[tokio::test]
+    async fn team_mini_enforces_zero_access_default_and_allowed_paths_scope() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(ws.join("shared")).unwrap();
+        std::fs::create_dir_all(ws.join("private")).unwrap();
+        std::fs::write(ws.join("shared/ok.txt"), "shared ok\n").unwrap();
+        std::fs::write(ws.join("private/secret.txt"), "top secret\n").unwrap();
+
+        let db = Arc::new(Database::open_with_migrations(&dir.path().join("studio.db")).unwrap());
+        let rm = RunManager::with_dirs(db.clone(), dir.path().join("rt"), dir.path().join("skills"));
+        let team_bot = crate::orchestrator::create_bot_profile(
+            &db,
+            "Team Guard",
+            "reviewer",
+            "Check shared docs only.",
+            "balanced",
+            &[],
+        )
+        .unwrap();
+        crate::orchestrator::update_mini_profile_fields(
+            &db,
+            &team_bot.id,
+            Some("team"),
+            Some("@team-guard"),
+            None,
+            Some(&[]),
+        )
+        .unwrap();
+
+        let conv_id = "conv_team_scope_1".to_string();
+        let ws_str = ws.to_string_lossy().to_string();
+        let run_id = "run_team_scope_1".to_string();
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO conversations(id,title,workspace_root,created_at,updated_at) VALUES (?1,'t',?2,?3,?3)",
+                params![conv_id, ws_str, now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO runs(id,conversation_id,workspace_root,bot_id,bot_version,execution_mode,permission_profile,provider_id,model_id,goal,success_criteria,max_steps,status,started_at)
+                 VALUES (?1,?2,?3,?4,1,'execute','auto_approve','gemini_studio','gemini-4-neon','check','ok',4,'running',?5)",
+                params![run_id, conv_id, ws_str, team_bot.id, now],
+            )
+            .unwrap();
+        }
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+
+        // Zero-access default blocks even shared files when allowed_paths is empty
+        let blocked_zero = rm
+            .execute_tool_call_gated(
+                &run_id,
+                "Team Guard",
+                "check",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::AutoApprove,
+                "n1",
+                "read_file",
+                &json!({ "path": "shared/ok.txt" }),
+                rx.clone(),
+            )
+            .await;
+        assert!(blocked_zero.is_err());
+
+        // Grant only `shared` folder -> `shared/ok.txt` succeeds, `private/secret.txt` still blocked
+        crate::orchestrator::update_mini_profile_fields(
+            &db,
+            &team_bot.id,
+            Some("team"),
+            None,
+            None,
+            Some(&["shared/".into()]),
+        )
+        .unwrap();
+
+        let allowed_ok = rm
+            .execute_tool_call_gated(
+                &run_id,
+                "Team Guard",
+                "check",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::AutoApprove,
+                "n1",
+                "read_file",
+                &json!({ "path": "shared/ok.txt" }),
+                rx.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(allowed_ok.0.contains("shared ok"));
+
+        let escaped = rm
+            .execute_tool_call_gated(
+                &run_id,
+                "Team Guard",
+                "check",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::AutoApprove,
+                "n1",
+                "read_file",
+                &json!({ "path": "private/secret.txt" }),
+                rx,
+            )
+            .await;
+        assert!(escaped.is_err());
     }
 }
 

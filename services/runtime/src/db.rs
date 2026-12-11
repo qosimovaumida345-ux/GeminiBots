@@ -791,6 +791,26 @@ impl Database {
                 "ALTER TABLE bots ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT 'adaptive';",
             );
         }
+        if !bot_cols.iter().any(|c| c == "mini_scope") {
+            let _ = conn.execute_batch(
+                "ALTER TABLE bots ADD COLUMN mini_scope TEXT NOT NULL DEFAULT 'personal';",
+            );
+        }
+        if !bot_cols.iter().any(|c| c == "mini_handle") {
+            let _ = conn.execute_batch(
+                "ALTER TABLE bots ADD COLUMN mini_handle TEXT NOT NULL DEFAULT '';",
+            );
+        }
+        if !bot_cols.iter().any(|c| c == "standing_responsibilities") {
+            let _ = conn.execute_batch(
+                "ALTER TABLE bots ADD COLUMN standing_responsibilities TEXT NOT NULL DEFAULT '';",
+            );
+        }
+        if !bot_cols.iter().any(|c| c == "allowed_paths_json") {
+            let _ = conn.execute_batch(
+                "ALTER TABLE bots ADD COLUMN allowed_paths_json TEXT NOT NULL DEFAULT '[]';",
+            );
+        }
         let wt_cols: Vec<String> = {
             let mut stmt = conn.prepare("PRAGMA table_info(workspace_worktrees)")?;
             let mapped = stmt.query_map([], |r| r.get::<_, String>(1))?;
@@ -1038,13 +1058,13 @@ impl Database {
             )?;
         }
 
-        // Seed single flagship Gemini bot on initial boot (extra bots are user-created).
+        // Seed single flagship Gemini Mini on initial boot (extra Minis are user-created).
         let bots = [(
             "bot_koordinator",
             "gemini",
             "Gemini",
             "coordinator",
-            "You are Gemini, an autonomous coding agent in Gemini Bots Studio. Answer simple questions directly. For coding tasks, inspect files first, make minimal verified edits, run tests, and report concrete evidence.",
+            "You are Gemini, an autonomous coding agent in Gemini Minis Studio. Answer simple questions directly. For coding tasks, inspect files first, make minimal verified edits, run tests, and report concrete evidence.",
             "balanced",
         )];
 
@@ -1057,7 +1077,7 @@ impl Database {
 
         // Seed default persistent system prompt if unset.
         conn.execute(
-            "INSERT OR IGNORE INTO settings(scope, key, value, updated_at) VALUES ('global', 'system_prompt', 'You are Gemini, a software engineering agent inside Gemini Bots Studio. Give concise, direct answers to simple questions. When modifying code, inspect files and tests first and verify every change with real output.', ?1)",
+            "INSERT OR IGNORE INTO settings(scope, key, value, updated_at) VALUES ('global', 'system_prompt', 'You are Spark, a software engineering agent inside Gemini Minis Studio. Give concise, direct answers to simple questions. When modifying code, inspect files and tests first and verify every change with real output.', ?1)",
             params![now],
         )?;
 
@@ -1075,7 +1095,7 @@ impl Database {
             (
                 "bot_koordinator",
                 "Foydalanuvchining so'rovini tekshiriladigan natijaga aylantir. Mavjud artefakt va cheklovlarni o'qi. Eng kichik mazmunli keyingi amalni tanla. Vazifani bo'lish parallel ishlashdan foyda keltirsa worker'ga aniq savol va chiqish formatini ber. Qarama-qarshi javoblar kelsa qaysi tekshiruv ularni ajratishini ayt va o'sha tekshiruvni bajar. Yakunda natijani dalilga bog'la.",
-                "You are Gemini, an autonomous coding agent in Gemini Bots Studio. Answer simple questions directly. For coding tasks, inspect files first, make minimal verified edits, run tests, and report concrete evidence.",
+                "You are Gemini, an autonomous coding agent in Gemini Minis Studio. Answer simple questions directly. For coding tasks, inspect files first, make minimal verified edits, run tests, and report concrete evidence.",
             ),
             (
                 "bot_builder",

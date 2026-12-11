@@ -194,6 +194,10 @@ export interface BotProfile {
   preferred_provider_id: string | null;
   preferred_model_id: string | null;
   reasoning_effort?: ReasoningEffortLevel;
+  mini_scope?: 'personal' | 'team' | string;
+  mini_handle?: string;
+  standing_responsibilities?: string;
+  allowed_paths?: string[];
   enabled_skills: string[];
   version?: number;
 }

@@ -258,13 +258,15 @@ impl ModelRouter {
 pub fn list_all_bots(db: &Database) -> Result<Vec<crate::models::BotProfile>> {
     let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
     let mut stmt = conn.prepare(
-        "SELECT id, slug, name, role, system_prompt, model_policy, preferred_provider_id, preferred_model_id, enabled_skills_json, version, COALESCE(reasoning_effort, 'adaptive')
+        "SELECT id, slug, name, role, system_prompt, model_policy, preferred_provider_id, preferred_model_id, enabled_skills_json, version, COALESCE(reasoning_effort, 'adaptive'), COALESCE(mini_scope, 'personal'), COALESCE(mini_handle, ''), COALESCE(standing_responsibilities, ''), COALESCE(allowed_paths_json, '[]')
          FROM bots ORDER BY created_at ASC",
     )?;
     let bots = stmt
         .query_map([], |r| {
             let skills_str: String = r.get(8)?;
             let effort: String = r.get::<_, String>(10).unwrap_or_else(|_| "adaptive".to_string());
+            let scope_raw: String = r.get::<_, String>(11).unwrap_or_else(|_| "personal".to_string());
+            let allowed_str: String = r.get::<_, String>(14).unwrap_or_else(|_| "[]".to_string());
             Ok(crate::models::BotProfile {
                 id: r.get(0)?,
                 slug: r.get(1)?,
@@ -277,6 +279,10 @@ pub fn list_all_bots(db: &Database) -> Result<Vec<crate::models::BotProfile>> {
                 enabled_skills: serde_json::from_str(&skills_str).unwrap_or_default(),
                 reasoning_effort: crate::models::normalize_reasoning_effort(&effort)
                     .unwrap_or_else(|| "adaptive".to_string()),
+                mini_scope: crate::models::normalize_mini_scope(&scope_raw).to_string(),
+                mini_handle: r.get::<_, String>(12).unwrap_or_default(),
+                standing_responsibilities: r.get::<_, String>(13).unwrap_or_default(),
+                allowed_paths: serde_json::from_str(&allowed_str).unwrap_or_default(),
                 version: r.get(9)?,
                 last_run_at: None,
                 last_run_status: None,
@@ -293,10 +299,16 @@ pub fn resolve_bot_for_target(db: &Database, target: &str) -> Option<crate::mode
         return None;
     }
     let bots = list_all_bots(db).ok()?;
-    // Priority: exact id -> exact slug -> exact case-insensitive name -> partial slug/name match
+    // Priority: exact id -> exact slug -> exact @handle -> exact case-insensitive name -> partial slug/name match
     bots.iter()
         .find(|b| b.id.to_ascii_lowercase() == clean)
         .or_else(|| bots.iter().find(|b| b.slug.to_ascii_lowercase() == clean))
+        .or_else(|| {
+            bots.iter().find(|b| {
+                let h = b.mini_handle.trim().trim_start_matches('@').to_ascii_lowercase();
+                !h.is_empty() && h == clean
+            })
+        })
         .or_else(|| bots.iter().find(|b| b.name.trim().to_ascii_lowercase() == clean))
         .or_else(|| {
             let slug_norm = clean.replace(' ', "-");
@@ -434,9 +446,10 @@ pub fn create_bot_profile_with_reasoning(
     let now = Utc::now().to_rfc3339();
     let skills_json = serde_json::to_string(enabled_skills)?;
     let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+    let default_handle = format!("@{}", slug.clone());
     conn.execute(
-        "INSERT INTO bots(id, slug, name, role, system_prompt, model_policy, enabled_skills_json, reasoning_effort, version, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,1,?9,?9)",
-        params![id, slug, trimmed, role.trim(), system_prompt, model_policy, skills_json, effort, now],
+        "INSERT INTO bots(id, slug, name, role, system_prompt, model_policy, enabled_skills_json, reasoning_effort, mini_scope, mini_handle, standing_responsibilities, allowed_paths_json, version, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'personal',?9,'','[]',1,?10,?10)",
+        params![id, slug, trimmed, role.trim(), system_prompt, model_policy, skills_json, effort, default_handle, now],
     )?;
     Ok(crate::models::BotProfile {
         id,
@@ -449,10 +462,71 @@ pub fn create_bot_profile_with_reasoning(
         preferred_model_id: None,
         enabled_skills: enabled_skills.to_vec(),
         reasoning_effort: effort,
+        mini_scope: "personal".to_string(),
+        mini_handle: default_handle,
+        standing_responsibilities: String::new(),
+        allowed_paths: Vec::new(),
         version: 1,
         last_run_at: None,
         last_run_status: None,
     })
+}
+
+pub fn update_mini_profile_fields(
+    db: &Database,
+    id: &str,
+    mini_scope: Option<&str>,
+    mini_handle: Option<&str>,
+    standing_responsibilities: Option<&str>,
+    allowed_paths: Option<&[String]>,
+) -> Result<()> {
+    let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+    let now = Utc::now().to_rfc3339();
+    if let Some(scope) = mini_scope {
+        let norm = crate::models::normalize_mini_scope(scope);
+        conn.execute(
+            "UPDATE bots SET mini_scope=?2, updated_at=?3 WHERE id=?1",
+            params![id, norm, now],
+        )?;
+    }
+    if let Some(handle) = mini_handle {
+        let clean_h = handle.trim().trim_start_matches('@').to_ascii_lowercase();
+        let formatted = if clean_h.is_empty() {
+            String::new()
+        } else {
+            format!("@{clean_h}")
+        };
+        conn.execute(
+            "UPDATE bots SET mini_handle=?2, updated_at=?3 WHERE id=?1",
+            params![id, formatted, now],
+        )?;
+    }
+    if let Some(standing) = standing_responsibilities {
+        conn.execute(
+            "UPDATE bots SET standing_responsibilities=?2, updated_at=?3 WHERE id=?1",
+            params![id, standing.trim(), now],
+        )?;
+    }
+    if let Some(paths) = allowed_paths {
+        let clean_paths: Vec<String> = paths
+            .iter()
+            .map(|p| {
+                let normalized = p.trim().replace('\\', "/");
+                let mut s = normalized.as_str();
+                while let Some(rest) = s.strip_prefix("./") {
+                    s = rest;
+                }
+                s.trim_matches('/').to_string()
+            })
+            .filter(|p| !p.is_empty())
+            .collect();
+        let paths_json = serde_json::to_string(&clean_paths)?;
+        conn.execute(
+            "UPDATE bots SET allowed_paths_json=?2, updated_at=?3 WHERE id=?1",
+            params![id, paths_json, now],
+        )?;
+    }
+    Ok(())
 }
 
 pub fn save_bot_avatar(db: &Database, bot_id: &str, shape: &str, finish: &str) -> Result<()> {
@@ -689,5 +763,43 @@ mod tests {
         assert_eq!(db_name, "Gemini Pro");
         assert_eq!(db_prompt, "Updated prompt in place");
         assert_eq!(db_ver, 1);
+    }
+
+    #[test]
+    fn mini_scope_handle_and_standing_responsibilities_roundtrip() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_with_migrations(&dir.path().join("studio.db")).unwrap();
+
+        let created = create_bot_profile(
+            &db,
+            "Inbox Mini",
+            "researcher",
+            "Summarize docs cleanly.",
+            "balanced",
+            &["browser-web-researcher".into()],
+        )
+        .unwrap();
+        assert_eq!(created.mini_scope, "personal");
+        assert!(created.allowed_paths.is_empty());
+
+        update_mini_profile_fields(
+            &db,
+            &created.id,
+            Some("team"),
+            Some("@inbox-team.mini"),
+            Some("Verify docs every morning before releasing."),
+            Some(&["apps/web/".into(), "./docs".into()]),
+        )
+        .unwrap();
+
+        let found_by_handle = resolve_bot_for_target(&db, "@inbox-team.mini").unwrap();
+        assert_eq!(found_by_handle.id, created.id);
+        assert_eq!(found_by_handle.mini_scope, "team");
+        assert_eq!(found_by_handle.mini_handle, "@inbox-team.mini");
+        assert_eq!(
+            found_by_handle.standing_responsibilities,
+            "Verify docs every morning before releasing."
+        );
+        assert_eq!(found_by_handle.allowed_paths, vec!["apps/web", "docs"]);
     }
 }

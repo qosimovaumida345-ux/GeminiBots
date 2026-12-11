@@ -90,9 +90,9 @@ export function App() {
         <div className="top-nav-inner">
           <a href="#top" className="nav-brand">
             <span className="brand-squircle nav">
-              <img src={logoSrc} alt="Gemini Bots logo" />
+              <img src={logoSrc} alt="Gemini Minis logo" />
             </span>
-            <span className="nav-brand-text">Gemini Bots</span>
+            <span className="nav-brand-text">Gemini Minis</span>
           </a>
 
           <nav className="nav-links" aria-label="Primary navigation">
@@ -110,7 +110,7 @@ export function App() {
               target="_blank"
               rel="noreferrer"
               className="agy-btn agy-btn-tonal nav-action-pill hide-on-mobile"
-              aria-label="Gemini Bots GitHub repository"
+              aria-label="Gemini Minis GitHub repository"
             >
               <span>GitHub</span>
               <ArrowUpRight size={14} />
@@ -130,7 +130,7 @@ export function App() {
             <div className="announcement-content">
               <span className="announcement-badge">+ NEW</span>
               <span>
-                Gemini 4 (&gt;40 tok/s) &amp; Reasoning Level selector now in{' '}
+                Gemini Minis &amp; Spark (&gt;40 tok/s) now live in{' '}
                 <strong className="num-tabular">{release.tagName}</strong>
               </span>
               <a href="#download" className="announcement-link">
@@ -160,7 +160,7 @@ export function App() {
           <div className="hero-inner">
             <div className="hero-lockup">
               <span className="brand-squircle hero">
-                <img src={logoSrc} alt="Gemini Bots emblem" />
+                <img src={logoSrc} alt="Gemini Minis emblem" />
               </span>
               <span className="nav-version-chip num-tabular" data-testid="hero-release-pill">
                 {release.tagName} · Windows x64
@@ -168,7 +168,7 @@ export function App() {
             </div>
 
             <h1 className="hero-headline">
-              Experience liftoff with the Windows agentic coding studio
+              Experience liftoff with Gemini Minis on Windows
             </h1>
 
             <p className="hero-subtitle">
@@ -369,11 +369,11 @@ export function App() {
             <div className="eco-card eco-wide">
               <div className="eco-head">
                 <Bot size={18} />
-                <h3>22 Vector Bot Shapes · 15 Studio Finishes</h3>
+                <h3>41 Glossy Mini Shapes · 30 Pastel &amp; Studio Finishes</h3>
               </div>
               <p>
-                Customize specialized bots in Bot Studio with local SQLite persistence, renameable
-                identities, gaze-tracking eyes, and click-bounce physics.
+                Customize Personal and Team Minis in Minis Studio with local SQLite persistence,
+                @mini handles, standing responsibilities, gaze-tracking eyes, and click-bounce physics.
               </p>
 
               <div className="bot-specimen-strip">
@@ -546,7 +546,7 @@ export function App() {
           </div>
 
           <div className="footer-giant-wordmark" aria-hidden="true">
-            Gemini Bots
+            Gemini Minis
           </div>
 
           <div className="footer-bottom-bar">
@@ -554,7 +554,7 @@ export function App() {
               <span className="brand-squircle nav">
                 <img src={logoSrc} alt="" />
               </span>
-              <span>Gemini Bots · Windows x64</span>
+              <span>Gemini Minis · Windows x64</span>
             </div>
             <div className="footer-bottom-links">
               <a href={GITHUB_REPO_URL} target="_blank" rel="noreferrer">

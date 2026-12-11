@@ -80,6 +80,15 @@ describe('GitHub Release asset selection', () => {
 
     expect(selectWindowsInstallerAsset(assets)?.name).toBe('GeminiBotsInstaller.exe');
     expect(selectUpdaterManifestAsset(assets)?.name).toBe('latest.json');
+
+    const minisAssets: GitHubReleaseAsset[] = [
+      {
+        name: 'Gemini.Minis_1.3.0_x64-setup.exe',
+        size: 46_000_000,
+        browser_download_url: 'https://github.com/qosimovaumida345-ux/GeminiBots/releases/download/v1.3.0/Gemini.Minis_1.3.0_x64-setup.exe',
+      },
+    ];
+    expect(selectWindowsInstallerAsset(minisAssets)?.name).toBe('Gemini.Minis_1.3.0_x64-setup.exe');
   });
 });
 

@@ -909,12 +909,14 @@ async fn get_bots(State(state): State<AppState>, headers: HeaderMap) -> Result<J
     check_auth(&state, &headers)?;
     let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
     let mut stmt = conn
-        .prepare("SELECT id, slug, name, role, system_prompt, model_policy, preferred_provider_id, preferred_model_id, enabled_skills_json, version, COALESCE(reasoning_effort, 'adaptive') FROM bots ORDER BY created_at ASC")
+        .prepare("SELECT id, slug, name, role, system_prompt, model_policy, preferred_provider_id, preferred_model_id, enabled_skills_json, version, COALESCE(reasoning_effort, 'adaptive'), COALESCE(mini_scope, 'personal'), COALESCE(mini_handle, ''), COALESCE(standing_responsibilities, ''), COALESCE(allowed_paths_json, '[]') FROM bots ORDER BY created_at ASC")
         .map_err(|e| err_resp(e.into()))?;
     let bots: Vec<BotProfile> = stmt
         .query_map([], |r| {
             let skills_str: String = r.get(8)?;
             let effort: String = r.get::<_, String>(10).unwrap_or_else(|_| "adaptive".to_string());
+            let scope_raw: String = r.get::<_, String>(11).unwrap_or_else(|_| "personal".to_string());
+            let allowed_str: String = r.get::<_, String>(14).unwrap_or_else(|_| "[]".to_string());
             Ok(BotProfile {
                 id: r.get(0)?,
                 slug: r.get(1)?,
@@ -927,6 +929,10 @@ async fn get_bots(State(state): State<AppState>, headers: HeaderMap) -> Result<J
                 enabled_skills: serde_json::from_str(&skills_str).unwrap_or_default(),
                 reasoning_effort: crate::models::normalize_reasoning_effort(&effort)
                     .unwrap_or_else(|| "adaptive".to_string()),
+                mini_scope: crate::models::normalize_mini_scope(&scope_raw).to_string(),
+                mini_handle: r.get::<_, String>(12).unwrap_or_default(),
+                standing_responsibilities: r.get::<_, String>(13).unwrap_or_default(),
+                allowed_paths: serde_json::from_str(&allowed_str).unwrap_or_default(),
                 version: r.get(9)?,
                 last_run_at: None,
                 last_run_status: None,
@@ -947,6 +953,14 @@ struct EditBotBody {
     enabled_skills: Vec<String>,
     #[serde(default)]
     reasoning_effort: Option<String>,
+    #[serde(default)]
+    mini_scope: Option<String>,
+    #[serde(default)]
+    mini_handle: Option<String>,
+    #[serde(default)]
+    standing_responsibilities: Option<String>,
+    #[serde(default)]
+    allowed_paths: Option<Vec<String>>,
 }
 
 async fn edit_bot(
@@ -965,6 +979,15 @@ async fn edit_bot(
         &body.model_policy,
         &body.enabled_skills,
         body.reasoning_effort.as_deref(),
+    )
+    .map_err(err_resp)?;
+    crate::orchestrator::update_mini_profile_fields(
+        &state.db,
+        &id,
+        body.mini_scope.as_deref(),
+        body.mini_handle.as_deref(),
+        body.standing_responsibilities.as_deref(),
+        body.allowed_paths.as_deref(),
     )
     .map_err(err_resp)?;
     let bot = crate::orchestrator::list_all_bots(&state.db)
@@ -3415,6 +3438,14 @@ struct CreateBotBody {
     enabled_skills: Option<Vec<String>>,
     #[serde(default)]
     reasoning_effort: Option<String>,
+    #[serde(default)]
+    mini_scope: Option<String>,
+    #[serde(default)]
+    mini_handle: Option<String>,
+    #[serde(default)]
+    standing_responsibilities: Option<String>,
+    #[serde(default)]
+    allowed_paths: Option<Vec<String>>,
 }
 
 async fn create_bot(
@@ -3425,11 +3456,11 @@ async fn create_bot(
     check_auth(&state, &headers)?;
     let role = body.role.unwrap_or_else(|| "specialist".into());
     let prompt = body.system_prompt.unwrap_or_else(|| {
-        "You are a specialized assistant bot in Gemini Bots Studio. Complete tasks accurately with concrete verification.".into()
+        "You are a specialized Gemini Mini in Gemini Minis Studio. Complete tasks accurately with concrete verification.".into()
     });
     let policy = body.model_policy.unwrap_or_else(|| "balanced".into());
     let skills = body.enabled_skills.unwrap_or_default();
-    let bot = create_bot_profile_with_reasoning(
+    let created = create_bot_profile_with_reasoning(
         &state.db,
         &body.name,
         &role,
@@ -3439,6 +3470,20 @@ async fn create_bot(
         body.reasoning_effort.as_deref(),
     )
     .map_err(err_resp)?;
+    crate::orchestrator::update_mini_profile_fields(
+        &state.db,
+        &created.id,
+        body.mini_scope.as_deref(),
+        body.mini_handle.as_deref(),
+        body.standing_responsibilities.as_deref(),
+        body.allowed_paths.as_deref(),
+    )
+    .map_err(err_resp)?;
+    let bot = crate::orchestrator::list_all_bots(&state.db)
+        .map_err(err_resp)?
+        .into_iter()
+        .find(|b| b.id == created.id)
+        .unwrap_or(created);
     Ok(Json(json!({ "ok": true, "bot": bot })))
 }
 
@@ -4766,15 +4811,38 @@ async fn api_pet_status(
         )
         .ok();
 
-    let bot_id = latest_run
-        .as_ref()
-        .map(|r| r.2.clone())
-        .unwrap_or_else(|| "bot_koordinator".into());
+    let bot_id = match latest_run.as_ref().map(|r| r.2.as_str()) {
+        Some(raw) if !raw.trim().is_empty() => raw.to_string(),
+        _ => {
+            let has_coord_avatar: bool = conn
+                .query_row(
+                    "SELECT 1 FROM settings WHERE scope = 'global' AND key = 'bot_avatar:bot_koordinator' LIMIT 1",
+                    [],
+                    |_| Ok(true),
+                )
+                .unwrap_or(false);
+            if has_coord_avatar {
+                "bot_koordinator".to_string()
+            } else {
+                "direct_model".to_string()
+            }
+        }
+    };
 
-    let (bot_name, avatar_raw): (String, Option<String>) = {
+    let (bot_name, avatar_raw): (String, Option<String>) = if bot_id == "direct_model" {
+        let av: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE scope = 'global' AND key = 'bot_avatar:direct_model' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        let default_spark = serde_json::json!({ "shape": "spark", "finish": "gemini_spark" }).to_string();
+        ("Spark".into(), Some(av.unwrap_or(default_spark)))
+    } else {
         let bname: String = conn
             .query_row("SELECT name FROM bots WHERE id = ?1 LIMIT 1", params![bot_id], |r| r.get(0))
-            .unwrap_or_else(|_| "Gemini".into());
+            .unwrap_or_else(|_| "Spark".into());
         let av: Option<String> = conn
             .query_row(
                 "SELECT value FROM settings WHERE scope = 'global' AND key = ?1 LIMIT 1",
@@ -13001,10 +13069,19 @@ rl.on('line', (line) => {
         let (_, bi2) = authed("GET", "/api/browser/inspect", None).await;
         assert!(bi2["inspect"]["network_failures"].as_array().unwrap().is_empty());
 
-        // F13: Per-bot reasoning_effort CRUD + validation
+        // Default Spark pet before any run or bot_koordinator override
+        let (st_spark, spark_pet) = authed("GET", "/api/pet/status", None).await;
+        assert_eq!(st_spark, StatusCode::OK);
+        assert_eq!(spark_pet["bot_id"], "direct_model");
+        assert_eq!(spark_pet["bot_name"], "Spark");
+        assert_eq!(spark_pet["avatar"]["shape"], "spark");
+        assert_eq!(spark_pet["avatar"]["finish"], "gemini_spark");
+
+        // F13 + Gemini Minis governance: Per-bot reasoning_effort, mini_scope, handle, standing_responsibilities & allowed_paths CRUD
         let (st_bots, bots_res) = authed("GET", "/api/bots", None).await;
         assert_eq!(st_bots, StatusCode::OK);
         assert!(bots_res["bots"].as_array().unwrap().iter().all(|b| b["reasoning_effort"] == "adaptive"));
+        assert!(bots_res["bots"].as_array().unwrap().iter().all(|b| b["mini_scope"] == "personal"));
 
         let (st_bad_bot, _) = authed(
             "POST",
@@ -13017,12 +13094,23 @@ rl.on('line', (line) => {
         let (st_new_bot, new_bot) = authed(
             "POST",
             "/api/bots",
-            Some(json!({ "name": "DeepThinker", "reasoning_effort": "high" })),
+            Some(json!({
+                "name": "DeepThinker",
+                "reasoning_effort": "high",
+                "mini_scope": "team",
+                "mini_handle": "deep-team",
+                "standing_responsibilities": "Always check tests first",
+                "allowed_paths": ["apps/desktop/src"]
+            })),
         )
         .await;
         assert_eq!(st_new_bot, StatusCode::OK);
         let nb_id = new_bot["bot"]["id"].as_str().unwrap().to_string();
         assert_eq!(new_bot["bot"]["reasoning_effort"], "high");
+        assert_eq!(new_bot["bot"]["mini_scope"], "team");
+        assert_eq!(new_bot["bot"]["mini_handle"], "@deep-team");
+        assert_eq!(new_bot["bot"]["standing_responsibilities"], "Always check tests first");
+        assert_eq!(new_bot["bot"]["allowed_paths"], json!(["apps/desktop/src"]));
 
         let (st_upd_bot, upd_bot) = authed(
             "PUT",
@@ -13033,12 +13121,17 @@ rl.on('line', (line) => {
                 "system_prompt": "Think carefully",
                 "model_policy": "balanced",
                 "enabled_skills": [],
-                "reasoning_effort": "low"
+                "reasoning_effort": "low",
+                "mini_scope": "personal",
+                "standing_responsibilities": "Verify all edge cases",
+                "allowed_paths": []
             })),
         )
         .await;
         assert_eq!(st_upd_bot, StatusCode::OK);
         assert_eq!(upd_bot["bot"]["reasoning_effort"], "low");
+        assert_eq!(upd_bot["bot"]["mini_scope"], "personal");
+        assert_eq!(upd_bot["bot"]["standing_responsibilities"], "Verify all edge cases");
 
         // F21 + F10 + F15 + F17 workspace setup
         let ws = dir.path().join("ws_project");

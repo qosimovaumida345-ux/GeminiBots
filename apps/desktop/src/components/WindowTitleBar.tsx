@@ -78,7 +78,7 @@ export const WindowTitleBar: React.FC<{
       <div className="window-titlebar-left" data-tauri-drag-region>
         <img src="/brand/gemini-bots-logo.png" alt="" style={{ width: 16, height: 16, borderRadius: 4 }} />
         <span style={{ fontWeight: 600, fontSize: 12, color: 'var(--text)' }} data-tauri-drag-region>
-          Gemini Bots
+          Gemini Minis
         </span>
         {subtitle && (
           <span className="privacy-sensitive" style={{ fontSize: 11.5, color: 'var(--text-subtle)' }} data-tauri-drag-region>

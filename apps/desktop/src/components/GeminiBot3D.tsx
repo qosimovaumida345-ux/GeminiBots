@@ -1,6 +1,15 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 
 export type BotShape =
+  | 'spark'
+  | 'mini_bubble'
+  | 'mini_bloom'
+  | 'mini_star'
+  | 'mini_kitty'
+  | 'mini_clover'
+  | 'mini_bulb'
+  | 'mini_heart'
+  | 'mini_totem'
   | 'orb'
   | 'squircle'
   | 'pebble'
@@ -35,6 +44,14 @@ export type BotShape =
   | 'valkyrie_wing';
 
 export type BotFinish =
+  | 'gemini_spark'
+  | 'mini_lavender'
+  | 'mini_mint'
+  | 'mini_sunshine'
+  | 'mini_bubblegum'
+  | 'mini_sky'
+  | 'mini_tangerine'
+  | 'mini_periwinkle'
   | 'studio_obsidian'
   | 'titanium_slate'
   | 'ceramic_pearl'
@@ -85,6 +102,51 @@ export interface BotAvatarConfig {
 }
 
 export const BOT_SHAPES: { id: BotShape; label: string; path: string }[] = [
+  {
+    id: 'spark',
+    label: 'Spark',
+    path: 'M60 11 C63 39 74 50 105 56 C74 62 63 73 60 101 C57 73 46 62 15 56 C46 50 57 39 60 11 Z',
+  },
+  {
+    id: 'mini_bubble',
+    label: 'Mini Bubble',
+    path: 'M26 24 C45 14 78 14 95 29 C106 39 106 67 93 79 C81 90 54 92 38 86 L20 96 L27 78 C15 66 15 35 26 24 Z',
+  },
+  {
+    id: 'mini_bloom',
+    label: 'Mini Bloom',
+    path: 'M60 14 C69 14 75 21 82 22 C90 23 96 30 95 39 C94 46 102 52 102 60 C102 68 94 74 95 81 C96 90 90 97 82 98 C75 99 69 102 60 102 C51 102 45 99 38 98 C30 97 24 90 25 81 C26 74 18 68 18 60 C18 52 26 46 25 39 C24 30 30 23 38 22 C45 21 51 14 60 14 Z',
+  },
+  {
+    id: 'mini_star',
+    label: 'Mini Star',
+    path: 'M60 13 Q65 13 68 20 L76 38 L95 40 Q102 42 100 49 L86 64 L90 85 Q90 92 83 90 L60 79 L37 90 Q30 92 30 85 L34 64 L20 49 Q18 42 25 40 L44 38 L52 20 Q55 13 60 13 Z',
+  },
+  {
+    id: 'mini_kitty',
+    label: 'Mini Kitty',
+    path: 'M27 19 Q34 15 41 25 Q60 19 79 25 Q86 15 93 19 Q102 36 100 59 C100 84 84 96 60 96 C36 96 20 84 20 59 Q18 36 27 19 Z',
+  },
+  {
+    id: 'mini_clover',
+    label: 'Mini Clover',
+    path: 'M39 17 C50 17 57 24 60 31 C63 24 70 17 81 17 C96 17 103 29 101 44 C100 51 96 55 92 58 C97 62 101 68 100 77 C98 90 86 98 73 96 C66 95 62 91 60 86 C58 91 54 95 47 96 C34 98 22 90 20 77 C19 68 23 62 28 58 C24 55 20 51 19 44 C17 29 24 17 39 17 Z',
+  },
+  {
+    id: 'mini_bulb',
+    label: 'Mini Puff',
+    path: 'M60 15 C84 15 99 31 99 54 C99 71 91 81 80 86 C77 95 70 99 60 99 C50 99 43 95 40 86 C29 81 21 71 21 54 C21 31 36 15 60 15 Z',
+  },
+  {
+    id: 'mini_heart',
+    label: 'Mini Heart',
+    path: 'M60 31 C49 17 23 20 20 44 C17 67 42 87 60 97 C78 87 103 67 100 44 C97 20 71 17 60 31 Z',
+  },
+  {
+    id: 'mini_totem',
+    label: 'Mini Totem',
+    path: 'M30 33 L90 33 C101 33 106 42 106 54 C106 66 101 74 90 74 L30 74 C19 74 14 66 14 54 C14 42 19 33 30 33 Z',
+  },
   {
     id: 'orb',
     label: 'Orb',
@@ -264,6 +326,112 @@ interface FinishPalette {
 }
 
 export const BOT_FINISHES: FinishPalette[] = [
+  {
+    id: 'gemini_spark',
+    label: 'Gemini Spark',
+    swatch: 'linear-gradient(135deg, #38BDF8, #6366F1 50%, #A855F7 85%, #22D3EE)',
+    top: '#38BDF8',
+    mid: '#6366F1',
+    bottom: '#A855F7',
+    rim: 'rgba(224, 242, 254, 0.85)',
+    visorFill: 'rgba(15, 23, 42, 0.3)',
+    visorStroke: 'rgba(224, 242, 254, 0.45)',
+    eyeColor: '#FFFFFF',
+    catchlight: 'rgba(224, 242, 254, 0.96)',
+    animated: true,
+    cycleHues: ['#38BDF8', '#6366F1', '#22D3EE'],
+  },
+  {
+    id: 'mini_lavender',
+    label: 'Lavender Pop',
+    swatch: 'linear-gradient(135deg, #DDD6FE, #A78BFA 55%, #7C3AED)',
+    top: '#DDD6FE',
+    mid: '#A78BFA',
+    bottom: '#7C3AED',
+    rim: 'rgba(255, 255, 255, 0.8)',
+    visorFill: 'rgba(30, 27, 75, 0.16)',
+    visorStroke: 'rgba(255, 255, 255, 0.45)',
+    eyeColor: '#1E1B4B',
+    catchlight: 'rgba(255, 255, 255, 0.92)',
+  },
+  {
+    id: 'mini_mint',
+    label: 'Mint Jelly',
+    swatch: 'linear-gradient(135deg, #A7F3D0, #34D399 55%, #059669)',
+    top: '#A7F3D0',
+    mid: '#34D399',
+    bottom: '#059669',
+    rim: 'rgba(236, 253, 245, 0.82)',
+    visorFill: 'rgba(6, 78, 59, 0.16)',
+    visorStroke: 'rgba(236, 253, 245, 0.45)',
+    eyeColor: '#064E3B',
+    catchlight: 'rgba(255, 255, 255, 0.94)',
+  },
+  {
+    id: 'mini_sunshine',
+    label: 'Sunbeam Gold',
+    swatch: 'linear-gradient(135deg, #FEF08A, #FACC15 55%, #CA8A04)',
+    top: '#FEF9C3',
+    mid: '#FDE047',
+    bottom: '#EAB308',
+    rim: 'rgba(254, 249, 195, 0.9)',
+    visorFill: 'rgba(66, 32, 6, 0.14)',
+    visorStroke: 'rgba(255, 255, 255, 0.5)',
+    eyeColor: '#422006',
+    catchlight: 'rgba(255, 255, 255, 0.96)',
+  },
+  {
+    id: 'mini_bubblegum',
+    label: 'Bubblegum Rose',
+    swatch: 'linear-gradient(135deg, #FBCFE8, #F472B6 55%, #DB2777)',
+    top: '#FBCFE8',
+    mid: '#F472B6',
+    bottom: '#DB2777',
+    rim: 'rgba(253, 242, 248, 0.84)',
+    visorFill: 'rgba(80, 7, 36, 0.16)',
+    visorStroke: 'rgba(255, 255, 255, 0.48)',
+    eyeColor: '#500724',
+    catchlight: 'rgba(255, 255, 255, 0.95)',
+  },
+  {
+    id: 'mini_sky',
+    label: 'Sky Mist',
+    swatch: 'linear-gradient(135deg, #E0F2FE, #7DD3FC 55%, #3B82F6)',
+    top: '#E0F2FE',
+    mid: '#93C5FD',
+    bottom: '#3B82F6',
+    rim: 'rgba(240, 249, 255, 0.88)',
+    visorFill: 'rgba(15, 23, 42, 0.15)',
+    visorStroke: 'rgba(255, 255, 255, 0.52)',
+    eyeColor: '#0F172A',
+    catchlight: 'rgba(255, 255, 255, 0.96)',
+  },
+  {
+    id: 'mini_tangerine',
+    label: 'Tangerine Tang',
+    swatch: 'linear-gradient(135deg, #FED7AA, #FB923C 55%, #EA580C)',
+    top: '#FED7AA',
+    mid: '#FB923C',
+    bottom: '#EA580C',
+    rim: 'rgba(255, 247, 237, 0.84)',
+    visorFill: 'rgba(67, 20, 7, 0.16)',
+    visorStroke: 'rgba(255, 255, 255, 0.46)',
+    eyeColor: '#431407',
+    catchlight: 'rgba(255, 255, 255, 0.95)',
+  },
+  {
+    id: 'mini_periwinkle',
+    label: 'Periwinkle Candy',
+    swatch: 'linear-gradient(135deg, #E0E7FF, #818CF8 55%, #4F46E5)',
+    top: '#E0E7FF',
+    mid: '#818CF8',
+    bottom: '#4F46E5',
+    rim: 'rgba(238, 242, 255, 0.85)',
+    visorFill: 'rgba(30, 27, 75, 0.16)',
+    visorStroke: 'rgba(255, 255, 255, 0.48)',
+    eyeColor: '#1E1B4B',
+    catchlight: 'rgba(255, 255, 255, 0.95)',
+  },
   {
     id: 'gemini_rainbow',
     label: 'Rainbow',
@@ -563,13 +731,22 @@ export const BOT_FINISHES: FinishPalette[] = [
   },
 ];
 
+export const SPARK_DEFAULT_AVATAR: BotAvatarConfig = {
+  shape: 'spark',
+  finish: 'gemini_spark',
+};
+
 export function normalizeBotFinish(raw?: string): BotFinish {
-  if (!raw) return 'gemini_rainbow';
+  if (!raw) return 'gemini_spark';
   if (BOT_FINISHES.some((f) => f.id === raw)) return raw as BotFinish;
-  return 'obsidian_prism';
+  return 'gemini_spark';
 }
 
 export function getDefaultAvatarForBot(botId: string, role?: string): BotAvatarConfig {
+  const cleanId = (botId || '').trim().toLowerCase();
+  if (!cleanId || cleanId === 'direct_model' || cleanId === 'spark' || cleanId === 'auto') {
+    return SPARK_DEFAULT_AVATAR;
+  }
   if (botId === 'bot_koordinator' || role === 'coordinator') {
     return { shape: 'squircle', finish: 'obsidian_prism' };
   }
@@ -614,7 +791,10 @@ function renderShapeAccents(
   mood: BotMood = 'idle',
   clipId?: string,
 ) {
-  const isLight = palette.id === 'ceramic_pearl' || palette.id === 'starlight_pearl';
+  const isLight =
+    palette.id === 'ceramic_pearl' ||
+    palette.id === 'starlight_pearl' ||
+    palette.id.startsWith('mini_');
   const lineStroke = isLight ? 'rgba(15, 23, 42, 0.16)' : 'rgba(255, 255, 255, 0.24)';
   const softFill = isLight ? 'rgba(15, 23, 42, 0.08)' : 'rgba(255, 255, 255, 0.16)';
   const earTint = isLight ? 'rgba(244, 114, 182, 0.34)' : 'rgba(253, 164, 175, 0.36)';
@@ -844,6 +1024,42 @@ function renderShapeAccents(
           <path d="M 22 33 L 39 40 M 98 33 L 81 40 M 48 29 L 60 22 L 72 29" fill="none" stroke={lineStroke} strokeWidth="1.3" strokeLinecap="round" />
         </g>
       );
+    case 'spark':
+      return (
+        <g pointerEvents="none" data-accent="spark">
+          <path d="M 60 19 L 60 27 M 60 85 L 60 93 M 24 56 L 32 56 M 88 56 L 96 56" fill="none" stroke="rgba(255,255,255,0.65)" strokeWidth="1.35" strokeLinecap="round" />
+          <circle cx="88" cy="24" r="2.2" fill="#BAE6FD" opacity="0.88" />
+          <circle cx="30" cy="84" r="1.8" fill="#E0E7FF" opacity="0.82" />
+        </g>
+      );
+    case 'mini_bloom':
+      return (
+        <g pointerEvents="none" data-accent="mini_bloom">
+          <circle cx="60" cy="79" r="9.5" fill="rgba(248, 252, 255, 0.82)" stroke={lineStroke} strokeWidth="1.15" />
+          <circle cx="60" cy="79" r="6" fill="rgba(15, 23, 42, 0.22)" />
+        </g>
+      );
+    case 'mini_kitty':
+      return (
+        <g pointerEvents="none" data-accent="mini_kitty">
+          <path d="M 30 22 L 35 28 M 90 22 L 85 28" fill="none" stroke={lineStroke} strokeWidth="1.4" strokeLinecap="round" />
+          <path d="M 79 18 L 83 8" fill="none" stroke="rgba(255,255,255,0.72)" strokeWidth="1.5" strokeLinecap="round" />
+          <circle cx="83" cy="7" r="2.1" fill="#FDE68A" />
+        </g>
+      );
+    case 'mini_bubble':
+      return (
+        <g pointerEvents="none" data-accent="mini_bubble">
+          <ellipse cx="42" cy="30" rx="11" ry="4" transform="rotate(-18 42 30)" fill="rgba(255,255,255,0.34)" />
+        </g>
+      );
+    case 'mini_totem':
+      return (
+        <g pointerEvents="none" data-accent="mini_totem">
+          <path d="M 52 21 L 60 10 L 68 21 L 60 31 Z" fill="#6EE7B7" stroke="rgba(255,255,255,0.7)" strokeWidth="1.1" />
+          <path d="M 41 92 Q 60 71 79 92 Z" fill="#60A5FA" stroke="rgba(255,255,255,0.65)" strokeWidth="1.1" />
+        </g>
+      );
     default:
       return (
         <g pointerEvents="none" data-accent={shape}>
@@ -868,8 +1084,8 @@ export interface GeminiBot3DProps {
 }
 
 export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
-  shape = 'squircle',
-  finish = 'obsidian_prism',
+  shape = 'spark',
+  finish = 'gemini_spark',
   mood = 'idle',
   size = 128,
   interactive = false,
@@ -952,9 +1168,12 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
   const palette = BOT_FINISHES.find((f) => f.id === resolvedFinish) || BOT_FINISHES[0];
   const paletteRef = useRef(palette);
   paletteRef.current = palette;
-  const shapeEntry = BOT_SHAPES.find((s) => s.id === shape) || BOT_SHAPES[1];
+  const shapeEntry = BOT_SHAPES.find((s) => s.id === shape) || BOT_SHAPES[0];
   const shapePath = shapeEntry.path;
-  const isLightFinish = palette.id === 'ceramic_pearl';
+  const isLightFinish =
+    palette.id === 'ceramic_pearl' ||
+    palette.id === 'starlight_pearl' ||
+    palette.id.startsWith('mini_');
 
   useEffect(() => {
     gradStop1Ref.current?.setAttribute('stop-color', palette.top);
@@ -979,9 +1198,24 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
     }
   }, [effectiveMood, celebrating]);
 
-  const eyeBaseY = shape === 'teardrop' ? 61 : 55;
-  const leftEyeX = 48;
-  const rightEyeX = 72;
+  const isGlossyMiniShape = shape === 'spark' || shape.startsWith('mini_');
+  const isPastelMiniFinish =
+    resolvedFinish.startsWith('mini_') ||
+    resolvedFinish === 'gemini_spark' ||
+    resolvedFinish === 'ceramic_pearl' ||
+    resolvedFinish === 'starlight_pearl';
+  const eyeBaseY =
+    shape === 'teardrop' || shape === 'mini_star'
+      ? 61
+      : shape === 'mini_heart'
+        ? 57
+        : shape === 'mini_totem'
+          ? 53
+          : shape === 'mini_bloom' || shape === 'mini_bulb'
+            ? 50
+            : 55;
+  const leftEyeX = isGlossyMiniShape ? 51 : 48;
+  const rightEyeX = isGlossyMiniShape ? 69 : 72;
   const santaTransform =
     shape === 'bunny'
       ? 'translate(0, 5.5) rotate(-3 60 22) scale(0.84)'
@@ -1414,7 +1648,7 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
 
   const showDetailedFace = size >= 44;
   const showBlush = size >= 64 && effectiveMood !== 'error';
-  const showVisor = size >= 44 && shape !== 'star';
+  const showVisor = size >= 44 && !isGlossyMiniShape && !isPastelMiniFinish && shape !== 'star';
 
   const renderBrows = () => {
     if (!showDetailedFace) return null;

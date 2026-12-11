@@ -519,8 +519,8 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
       setHandsfreeStage('working');
       setHandsfreeText(`Heard: "${transcript}"`);
 
-      // Resolve bot, model, and conversation
-      const botId = pet?.bot_id || 'bot_koordinator';
+      // Resolve Mini/Spark, model, and conversation
+      const botId = pet?.bot_id || 'direct_model';
       let providerId = 'gemini_studio';
       let modelId = 'gemini-4-hydrogen';
 
@@ -800,7 +800,7 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
   }, [baseMood, hovering, clipOpen, clipBusy, pet?.computer_active, celebrating, isSleeping]);
 
   const avatar = useMemo(
-    () => parseBotAvatar(pet?.bot_id || 'bot_koordinator', pet?.avatar),
+    () => parseBotAvatar(pet?.bot_id || 'direct_model', pet?.avatar),
     [pet?.bot_id, pet?.avatar],
   );
 
@@ -1162,13 +1162,13 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
           className="pet-dock-btn pet-dock-studio-btn"
           data-testid="pet-open-studio-btn"
           onClick={handleOpenChat}
-          title={pet?.bot_name ? `Open Gemini Bots Studio (${pet.bot_name})` : 'Open Gemini Bots Studio'}
+          title={pet?.bot_name ? `Open Gemini Minis Studio (${pet.bot_name})` : 'Open Gemini Minis Studio'}
         >
           <span
             className={`pet-status-dot ${celebrating ? 'celebrating' : effectiveMood}`}
             aria-hidden="true"
           />
-          <span className="pet-dock-bot-name">{pet?.bot_name || 'Gemini'}</span>
+          <span className="pet-dock-bot-name">{pet?.bot_name || 'Spark'}</span>
         </button>
         <button
           type="button"

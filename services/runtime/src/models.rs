@@ -158,6 +158,18 @@ pub fn default_reasoning_effort() -> String {
     "adaptive".to_string()
 }
 
+pub fn default_mini_scope() -> String {
+    "personal".to_string()
+}
+
+pub fn normalize_mini_scope(value: &str) -> &'static str {
+    if value.trim().eq_ignore_ascii_case("team") {
+        "team"
+    } else {
+        "personal"
+    }
+}
+
 pub fn is_valid_reasoning_effort(value: &str) -> bool {
     matches!(
         value.trim().to_ascii_lowercase().as_str(),
@@ -190,6 +202,14 @@ pub struct BotProfile {
     pub enabled_skills: Vec<String>,
     #[serde(default = "default_reasoning_effort")]
     pub reasoning_effort: String,
+    #[serde(default = "default_mini_scope")]
+    pub mini_scope: String,
+    #[serde(default)]
+    pub mini_handle: String,
+    #[serde(default)]
+    pub standing_responsibilities: String,
+    #[serde(default)]
+    pub allowed_paths: Vec<String>,
     #[serde(default = "default_bot_version", skip_serializing)]
     pub version: i64,
     pub last_run_at: Option<String>,

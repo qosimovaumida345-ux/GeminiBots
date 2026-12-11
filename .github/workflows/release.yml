@@ -105,7 +105,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           draft: true
-          name: "Gemini Bots ${{ github.ref_name }}"
+          name: "Gemini Minis ${{ github.ref_name }}"
           body_path: CHANGELOG.md
           files: |
             release-assets/*-setup.exe

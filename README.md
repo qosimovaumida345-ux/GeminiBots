@@ -1,6 +1,6 @@
-# Gemini Bots
+# Gemini Minis
 
-Windows uchun o'zbek tilidagi agentli dasturlash studiyasi.
+Windows uchun o'zbek tilidagi agentli dasturlash va Spark & Minis studiyasi.
 
 ## 4 ta Mustaqil Mahsulot Sirti va Tekshiruv Buyruqlari
 
@@ -15,7 +15,7 @@ Windows uchun o'zbek tilidagi agentli dasturlash studiyasi.
 ```powershell
 npm run build:installer
 ```
-Chiqish fayli: `apps/desktop/src-tauri/target/release/bundle/nsis/Gemini Bots_0.1.0_x64-setup.exe`
+Chiqish fayli: `apps/desktop/src-tauri/target/release/bundle/nsis/Gemini Minis_1.3.0_x64-setup.exe`
 
 ## Tezkor Testlar
 ```powershell

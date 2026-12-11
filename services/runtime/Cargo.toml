@@ -1,8 +1,8 @@
 [package]
 name = "gemini-bots-runtime"
-version = "1.2.2"
+version = "1.3.0"
 edition = "2021"
-description = "Gemini Bots local agent runtime sidecar for Windows"
+description = "Gemini Minis local agent runtime sidecar for Windows"
 
 [dependencies]
 axum = { version = "0.7", features = ["macros", "multipart", "ws"] }

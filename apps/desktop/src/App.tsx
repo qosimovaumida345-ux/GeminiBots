@@ -145,6 +145,7 @@ import { ScreenGuideOverlay } from './components/ScreenGuideOverlay';
 import { SaveSkillModal } from './components/SaveSkillModal';
 import {
   GeminiBot3D,
+  SPARK_DEFAULT_AVATAR,
   getDefaultAvatarForBot,
   normalizeBotFinish,
   type BotAvatarConfig,
@@ -2269,7 +2270,7 @@ export function App() {
     () =>
       activeBot
         ? avatarMap[activeBot.id] || getDefaultAvatarForBot(activeBot.id, activeBot.role)
-        : getDefaultAvatarForBot('bot_koordinator', 'coordinator'),
+        : avatarMap.direct_model || SPARK_DEFAULT_AVATAR,
     [activeBot, avatarMap],
   );
 
@@ -2699,7 +2700,7 @@ export function App() {
       ]);
       if (typeof document !== 'undefined' && document.hidden && 'Notification' in window) {
         if (Notification.permission === 'granted') {
-          new Notification('Gemini Bots', {
+          new Notification('Gemini Minis', {
             body: `${convTitle}: ${statusKind === 'completed' ? 'Completed' : 'Failed'}`,
           });
         }
@@ -5477,7 +5478,7 @@ export function App() {
     if (!client) return;
     setExportStatusMsg('');
     const convObj = conversations.find((c) => c.id === activeConvId);
-    const title = convObj?.title && convObj.title !== 'New Chat' ? convObj.title : 'Gemini Bots Research Report';
+    const title = convObj?.title && convObj.title !== 'New Chat' ? convObj.title : 'Gemini Minis Research Report';
     const htmlContent = buildSafeResearchExportHtml(title, m.content, m.citations || [], botNamesList);
     const filename = `gemini-bots-report-${Date.now()}.html`;
     const triggerBrowserDownload = (rawHtml: string, outName: string) => {
@@ -6310,8 +6311,8 @@ export function App() {
         <div className="brand-row">
           {sidebarOpen && (
             <div className="brand-id">
-              <img src="/brand/gemini-bots-logo.png" alt="Gemini Bots" className="brand-logo" />
-              <span>Gemini Bots</span>
+              <img src="/brand/gemini-bots-logo.png" alt="Gemini Minis" className="brand-logo" />
+              <span>Gemini Minis</span>
             </div>
           )}
           <button
@@ -6337,8 +6338,8 @@ export function App() {
               type="button"
               className="pill-btn"
               style={{ minHeight: 22, padding: '0 6px', fontSize: 11, border: 'none', background: 'transparent' }}
-              title="Open Bot Studio"
-              aria-label="Open Bot Studio"
+              title="Open Minis Studio"
+              aria-label="Open Minis Studio"
               onClick={() => setView('bots')}
             >
               <Plus size={13} />
@@ -6358,7 +6359,7 @@ export function App() {
                 setView('chat');
               }}
             >
-              <Sparkles size={15} color="var(--accent-blue)" />
+              <GeminiBot3D shape="spark" finish="gemini_spark" mood="idle" size={26} />
               {sidebarOpen && (
                 <>
                   <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
@@ -7767,6 +7768,33 @@ export function App() {
                       )}
 
                       <div className="composer-mode-switches" data-testid="composer-mode-switches" role="group" aria-label="Execution Mode Switches">
+                        <div className="composer-chat-task-toggle" data-testid="composer-chat-task-toggle" role="group" aria-label="Chat or Task Mode">
+                          <button
+                            type="button"
+                            className={`composer-work-mode-btn ${!goalMode ? 'active' : ''}`}
+                            aria-pressed={!goalMode}
+                            data-testid="composer-mode-chat"
+                            onClick={() => {
+                              setGoalMode(false);
+                              window.setTimeout(() => composerInputRef.current?.focus(), 20);
+                            }}
+                          >
+                            {t('composer.chatMode')}
+                          </button>
+                          <button
+                            type="button"
+                            className={`composer-work-mode-btn ${goalMode ? 'active' : ''}`}
+                            aria-pressed={goalMode}
+                            data-testid="composer-mode-task"
+                            onClick={() => {
+                              setGoalMode(true);
+                              setExecutionMode('execute');
+                              window.setTimeout(() => composerInputRef.current?.focus(), 20);
+                            }}
+                          >
+                            {t('composer.taskMode')}
+                          </button>
+                        </div>
                         <button
                           type="button"
                           className={`mode-switch-pill ${goalMode ? 'active' : ''}`}
@@ -7845,7 +7873,7 @@ export function App() {
                         ref={composerInputRef}
                         data-testid="composer-input"
                         className="composer-textarea"
-                        placeholder={t('composer.placeholder')}
+                        placeholder={goalMode ? t('composer.taskPlaceholder') : t('composer.placeholder')}
                         value={currentDraft}
                         onChange={(e) => setCurrentDraft(e.target.value)}
                         onPaste={handleComposerPaste}
@@ -8217,6 +8245,7 @@ export function App() {
           <BotStudioView
             client={client}
             bots={bots}
+            workspaceRoot={workspaceRoot}
             selectedBotId={selectedBotId}
             avatarMap={avatarMap}
             festiveHatEnabled={festiveHatEnabled}
@@ -8807,7 +8836,7 @@ export function App() {
         >
           <div className="modal-dialog" style={{ maxWidth: 460 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 10 }}>
-              <img src="/brand/gemini-bots-logo.png" alt="Gemini Bots" className="brand-logo" />
+              <img src="/brand/gemini-bots-logo.png" alt="Gemini Minis" className="brand-logo" />
               <h2 style={{ margin: 0 }}>{t('modal.onboardingTitle')}</h2>
             </div>
             <p style={{ color: 'var(--text-muted)' }}>

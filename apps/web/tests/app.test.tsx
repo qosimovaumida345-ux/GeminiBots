@@ -40,12 +40,14 @@ describe('Gemini Bots Web Catalog & SSR Render', () => {
     ]);
 
     expect(CLOUD_TIERS.map((t) => t.code)).toEqual(['basic', 'pro', 'max', 'ultra']);
-    expect(BOT_SPECIMENS.length).toBeGreaterThanOrEqual(5);
+    expect(BOT_SPECIMENS.length).toBeGreaterThanOrEqual(6);
+    expect(BOT_SPECIMENS[0].id).toBe('spark');
   });
 
   it('renders App cleanly without errors and without any rainbow computer-use references', () => {
     const html = renderToStaticMarkup(<App />);
 
+    expect(html).toContain('Gemini Minis');
     expect(html).toContain('Download for Windows (.exe)');
     expect(html).toContain('logo.png');
     expect(html).toContain('gemini_bots_intro.mp4');

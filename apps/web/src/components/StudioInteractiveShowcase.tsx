@@ -140,7 +140,7 @@ const SAFE_UNDO_RUNS: SafeUndoRun[] = [
     diffLines: [
       { lineNumber: 198, kind: 'del', text: '-   tagName: "v0.9.0",' },
       { lineNumber: 198, kind: 'add', text: '+   tagName: "v1.0.0",' },
-      { lineNumber: 199, kind: 'add', text: '+   releaseName: "Gemini Bots v1.0.0 Power Suite",' },
+      { lineNumber: 199, kind: 'add', text: '+   releaseName: "Gemini Minis v1.3.0 Spark Suite",' },
     ],
     previewStatus: 'Auto-Verify: Desktop 1440px & Mobile 390px passed · Clean chat bubbles',
     previewRoute: 'http://127.0.0.1:4170/#download',
@@ -167,17 +167,17 @@ const SAFE_UNDO_RUNS: SafeUndoRun[] = [
     id: 'run-1',
     label: 'Bot Run #1 · Visible Browser Handover',
     timestamp: '14:09:22',
-    summary: 'Attached real Chrome Work profile with clean 2FA pause/resume handover.',
+    summary: 'Attached live Chrome profile with clean 2FA pause/resume handover.',
     file: 'apps/desktop/src/components/BrowserBar.tsx',
     diffLines: [
       { lineNumber: 31, kind: 'del', text: '- const mode = "headless";' },
-      { lineNumber: 31, kind: 'add', text: '+ const profile = selectedProfile; // "Work" | "Personal"' },
+      { lineNumber: 31, kind: 'add', text: '+ const profile = selectedProfile; // Live Chrome CDP' },
       { lineNumber: 32, kind: 'add', text: '+ if (needsManualAuth) await pauseForLiveHandover(profile);' },
     ],
-    previewStatus: 'Visible Chrome Work profile verified · Zero blind headless mode',
+    previewStatus: 'Visible Chrome live profile verified · Zero blind headless mode',
     previewRoute: 'http://127.0.0.1:1420/#browser-handover',
     previewHeadline: 'Visible Persistent Browser Handover',
-    previewDetails: ['Chrome / Edge Work Profile', '2FA Pause & Resume', 'Zero Macro Recording'],
+    previewDetails: ['Live Chrome / Edge CDP', '2FA Pause & Resume', 'Zero Macro Recording'],
   },
 ];
 
@@ -413,7 +413,7 @@ export const StudioInteractiveShowcase: React.FC<StudioInteractiveShowcaseProps>
               </div>
               <h3>Pure Blue Aura. Native OS Cursor.</h3>
               <p>
-                Unlike boxed mini-viewers, Gemini Bots steers real Windows applications directly with
+                Unlike boxed mini-viewers, Gemini Minis steers real Windows applications directly with
                 its own visible Blue Bot Cursor — keeping a calm, consistent Blue perimeter aura
                 through planning, clicking, typing, and readback checks.
               </p>

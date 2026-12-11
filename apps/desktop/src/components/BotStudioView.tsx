@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Plus, Save, RotateCcw, MessageSquare, Users, Globe, Search } from 'lucide-react';
+import { Plus, Save, RotateCcw, MessageSquare, Users, Globe, Search, Lock, Sparkles, CalendarClock } from 'lucide-react';
 import {
   mergeBrowserProfilesById,
   type BotBrowserPermissionRecord,
@@ -61,9 +61,81 @@ const SQUAD_PRESETS: {
   },
 ];
 
+const STARTER_MINI_TEMPLATES: Array<{
+  id: string;
+  name: string;
+  role: string;
+  model_policy: string;
+  reasoning_effort: ReasoningEffortLevel;
+  mini_scope: 'personal' | 'team';
+  mini_handle: string;
+  shape: BotShape;
+  finish: BotFinish;
+  standing_responsibilities: string;
+  system_prompt: string;
+}> = [
+  {
+    id: 'spark_researcher',
+    name: 'Spark Researcher',
+    role: 'researcher',
+    model_policy: 'balanced',
+    reasoning_effort: 'adaptive',
+    mini_scope: 'personal',
+    mini_handle: '@spark-research',
+    shape: 'mini_star',
+    finish: 'mini_sunshine',
+    standing_responsibilities: 'Verify live docs and return cited answers before edits.',
+    system_prompt:
+      'You are Spark Researcher inside Gemini Minis. Check primary documentation, inspect sources carefully, and deliver crisp cited answers.',
+  },
+  {
+    id: 'daily_briefer',
+    name: 'Daily Briefer',
+    role: 'coordinator',
+    model_policy: 'balanced',
+    reasoning_effort: 'low',
+    mini_scope: 'personal',
+    mini_handle: '@daily-brief',
+    shape: 'mini_bubble',
+    finish: 'mini_lavender',
+    standing_responsibilities: 'Prepare a clean morning digest of open tasks and schedules.',
+    system_prompt:
+      'You are Daily Briefer, a personal Gemini Mini organizing morning agendas, checkpoints, and prioritized checklists.',
+  },
+  {
+    id: 'qa_guardian',
+    name: 'QA Guardian',
+    role: 'reviewer',
+    model_policy: 'coding_strong',
+    reasoning_effort: 'medium',
+    mini_scope: 'team',
+    mini_handle: '@qa-guard',
+    shape: 'mini_bloom',
+    finish: 'mini_mint',
+    standing_responsibilities: 'Audit diffs, run test suites, and check console errors before shipping.',
+    system_prompt:
+      'You are QA Guardian, a Team Mini inside Gemini Minis. Respect Zero-Access Default folder scope and prove every change with tests.',
+  },
+  {
+    id: 'docs_notes',
+    name: 'Docs & Notes',
+    role: 'specialist',
+    model_policy: 'balanced',
+    reasoning_effort: 'low',
+    mini_scope: 'team',
+    mini_handle: '@docs-mini',
+    shape: 'mini_kitty',
+    finish: 'mini_bubblegum',
+    standing_responsibilities: 'Keep README, CHANGELOG, and technical guides synced with releases.',
+    system_prompt:
+      'You are Docs & Notes, a collaborative Team Mini keeping release notes, architecture docs, and user guides current.',
+  },
+];
+
 interface Props {
   client: RuntimeApiClient;
   bots: BotProfile[];
+  workspaceRoot?: string | null;
   selectedBotId: string;
   avatarMap: Record<string, BotAvatarConfig>;
   festiveHatEnabled?: boolean;
@@ -76,6 +148,7 @@ interface Props {
 export const BotStudioView: React.FC<Props> = ({
   client,
   bots,
+  workspaceRoot = null,
   selectedBotId,
   avatarMap,
   festiveHatEnabled = true,
@@ -99,8 +172,18 @@ export const BotStudioView: React.FC<Props> = ({
   const [policyInput, setPolicyInput] = useState('balanced');
   const [reasoningEffortInput, setReasoningEffortInput] = useState<ReasoningEffortLevel>('low');
   const [promptInput, setPromptInput] = useState('');
-  const [shapeInput, setShapeInput] = useState<BotShape>('squircle');
-  const [finishInput, setFinishInput] = useState<BotFinish>('studio_obsidian');
+  const [shapeInput, setShapeInput] = useState<BotShape>('mini_star');
+  const [finishInput, setFinishInput] = useState<BotFinish>('mini_sunshine');
+  const [miniScopeInput, setMiniScopeInput] = useState<'personal' | 'team'>('personal');
+  const [miniHandleInput, setMiniHandleInput] = useState('');
+  const [standingInput, setStandingInput] = useState('');
+  const [allowedPathsInput, setAllowedPathsInput] = useState('');
+  const [starterBusyId, setStarterBusyId] = useState<string | null>(null);
+  const [teachSkillName, setTeachSkillName] = useState('');
+  const [teachSkillInstructions, setTeachSkillInstructions] = useState('');
+  const [teachSkillBusy, setTeachSkillBusy] = useState(false);
+  const [miniSchedules, setMiniSchedules] = useState<any[]>([]);
+  const [routineBusy, setRoutineBusy] = useState(false);
   const [browserProfiles, setBrowserProfiles] = useState<BrowserProfileRecord[]>([]);
   const [permByProfile, setPermByProfile] = useState<Record<string, BotBrowserPermissionRecord>>({});
   const [detectingProfiles, setDetectingProfiles] = useState(false);
@@ -115,10 +198,31 @@ export const BotStudioView: React.FC<Props> = ({
     setPolicyInput(focusedBot.model_policy);
     setReasoningEffortInput((focusedBot.reasoning_effort as ReasoningEffortLevel) || 'low');
     setPromptInput(focusedBot.system_prompt);
+    setMiniScopeInput(focusedBot.mini_scope === 'team' ? 'team' : 'personal');
+    setMiniHandleInput(focusedBot.mini_handle || '');
+    setStandingInput(focusedBot.standing_responsibilities || '');
+    setAllowedPathsInput((focusedBot.allowed_paths || []).join(', '));
     const av = avatarMap[focusedBot.id] || getDefaultAvatarForBot(focusedBot.id, focusedBot.role);
     setShapeInput(av.shape);
     setFinishInput(normalizeBotFinish(av.finish));
   }, [focusedBot, creating, avatarMap]);
+
+  const loadMiniSchedules = async (botId: string) => {
+    try {
+      const r = await client.req<{ schedules: any[] }>('/api/schedules');
+      setMiniSchedules((r.schedules || []).filter((s) => s.bot_id === botId));
+    } catch {
+      setMiniSchedules([]);
+    }
+  };
+
+  useEffect(() => {
+    if (creating || !focusedBot) {
+      setMiniSchedules([]);
+      return;
+    }
+    void loadMiniSchedules(focusedBot.id);
+  }, [creating, focusedBot?.id]);
 
   const loadBrowserPermissions = async (botId: string) => {
     try {
@@ -180,10 +284,14 @@ export const BotStudioView: React.FC<Props> = ({
     setPolicyInput('coding_strong');
     setReasoningEffortInput('low');
     setPromptInput(
-      'You are a specialized coding bot inside Gemini Bots Studio. Inspect files first, make minimal verified patches, and prove results with tests.',
+      'You are a specialized Mini inside Gemini Minis Studio. Inspect files first, make minimal verified patches, and prove results with tests.',
     );
-    setShapeInput('gem');
-    setFinishInput('cobalt_glass');
+    setShapeInput('mini_star');
+    setFinishInput('mini_sunshine');
+    setMiniScopeInput('personal');
+    setMiniHandleInput('');
+    setStandingInput('');
+    setAllowedPathsInput('');
   };
 
   const handleSaveAvatarImmediate = async (shape: BotShape, finish: BotFinish) => {
@@ -191,7 +299,88 @@ export const BotStudioView: React.FC<Props> = ({
     setFinishInput(finish);
     if (!creating && focusedBot) {
       await onAvatarChange(focusedBot.id, { shape, finish });
-      setNotice('Bot appearance saved locally.');
+      setNotice('Mini appearance saved locally.');
+    }
+  };
+
+  const handleCreateStarterMini = async (tpl: (typeof STARTER_MINI_TEMPLATES)[number]) => {
+    setStarterBusyId(tpl.id);
+    setNotice('');
+    try {
+      const res = await client.req<{ bot: BotProfile }>('/api/bots', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: tpl.name,
+          role: tpl.role,
+          model_policy: tpl.model_policy,
+          reasoning_effort: tpl.reasoning_effort,
+          system_prompt: tpl.system_prompt,
+          enabled_skills: [],
+          mini_scope: tpl.mini_scope,
+          mini_handle: tpl.mini_handle,
+          standing_responsibilities: tpl.standing_responsibilities,
+          allowed_paths: [],
+        }),
+      });
+      await onAvatarChange(res.bot.id, { shape: tpl.shape, finish: tpl.finish });
+      setCreating(false);
+      setFocusedId(res.bot.id);
+      setNotice(`Added Starter Mini: ${res.bot.name}`);
+      await onReload();
+    } catch (err: any) {
+      setNotice(`Error adding starter Mini: ${err?.message || 'Request failed'}`);
+    } finally {
+      setStarterBusyId(null);
+    }
+  };
+
+  const handleTeachSkill = async () => {
+    if (!focusedBot || !teachSkillName.trim() || !teachSkillInstructions.trim()) return;
+    setTeachSkillBusy(true);
+    setNotice('');
+    try {
+      await client.installSkill({
+        scope: workspaceRoot ? 'workspace' : 'global',
+        workspace_root: workspaceRoot,
+        name: teachSkillName.trim(),
+        description: `Skill taught to ${focusedBot.name} in Minis Studio`,
+        instructions: teachSkillInstructions.trim(),
+      });
+      setTeachSkillName('');
+      setTeachSkillInstructions('');
+      setNotice(t('minis.teachSkillSaved'));
+    } catch (err: any) {
+      setNotice(`Error teaching skill: ${err?.message || 'Request failed'}`);
+    } finally {
+      setTeachSkillBusy(false);
+    }
+  };
+
+  const handleAddDailyRoutine = async () => {
+    if (!focusedBot) return;
+    setRoutineBusy(true);
+    setNotice('');
+    try {
+      await client.req('/api/schedules', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: `${focusedBot.name} Daily Routine`,
+          workspace_root: workspaceRoot || null,
+          bot_id: focusedBot.id,
+          prompt:
+            standingInput.trim() ||
+            `Run daily check for ${focusedBot.name} and summarize findings clearly.`,
+          cron_expr: '0 9 * * 1-5',
+          timezone: 'UTC',
+          misfire_policy: 'skip',
+        }),
+      });
+      await loadMiniSchedules(focusedBot.id);
+      setNotice(`Scheduled daily 09:00 routine for ${focusedBot.name}.`);
+    } catch (err: any) {
+      setNotice(`Error adding routine: ${err?.message || 'Request failed'}`);
+    } finally {
+      setRoutineBusy(false);
     }
   };
 
@@ -213,6 +402,10 @@ export const BotStudioView: React.FC<Props> = ({
   const handleSubmitBot = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!nameInput.trim()) return;
+    const parsedPaths = allowedPathsInput
+      .split(/[\n,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
     setSaving(true);
     setNotice('');
     try {
@@ -226,12 +419,16 @@ export const BotStudioView: React.FC<Props> = ({
             reasoning_effort: reasoningEffortInput,
             system_prompt: promptInput,
             enabled_skills: [],
+            mini_scope: miniScopeInput,
+            mini_handle: miniHandleInput.trim(),
+            standing_responsibilities: standingInput.trim(),
+            allowed_paths: miniScopeInput === 'team' ? parsedPaths : [],
           }),
         });
         await onAvatarChange(res.bot.id, { shape: shapeInput, finish: finishInput });
         setCreating(false);
         setFocusedId(res.bot.id);
-        setNotice(`Created new bot: ${res.bot.name}`);
+        setNotice(`Created new Mini: ${res.bot.name}`);
       } else if (focusedBot) {
         await client.req(`/api/bots/${focusedBot.id}`, {
           method: 'PUT',
@@ -242,10 +439,14 @@ export const BotStudioView: React.FC<Props> = ({
             reasoning_effort: reasoningEffortInput,
             system_prompt: promptInput,
             enabled_skills: focusedBot.enabled_skills || [],
+            mini_scope: miniScopeInput,
+            mini_handle: miniHandleInput.trim(),
+            standing_responsibilities: standingInput.trim(),
+            allowed_paths: miniScopeInput === 'team' ? parsedPaths : [],
           }),
         });
         await onAvatarChange(focusedBot.id, { shape: shapeInput, finish: finishInput });
-        setNotice('Bot saved.');
+        setNotice('Mini saved.');
       }
       await onReload();
     } catch (err: any) {
@@ -281,6 +482,45 @@ export const BotStudioView: React.FC<Props> = ({
           >
             <Plus size={14} /> {t('bots.newBot')}
           </button>
+        </div>
+
+        <div className="panel-card" data-testid="mini-starter-templates" style={{ display: 'grid', gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <Sparkles size={15} color="var(--accent-blue)" />
+              <strong>{t('minis.starterTemplates')}</strong>
+            </div>
+            <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+              Glossy Personal &amp; Team Minis inspired by Gemini Minis
+            </span>
+          </div>
+          <div className="mini-starters-grid">
+            {STARTER_MINI_TEMPLATES.map((tpl) => (
+              <div key={tpl.id} className="mini-starter-card" data-testid={`starter-mini-${tpl.id}`}>
+                <GeminiBot3D shape={tpl.shape} finish={tpl.finish} mood="happy" size={44} />
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <strong style={{ fontSize: 13 }}>{tpl.name}</strong>
+                    <span className={`mini-scope-badge ${tpl.mini_scope === 'team' ? 'team' : ''}`}>
+                      {tpl.mini_scope === 'team' ? t('minis.team') : t('minis.personal')}
+                    </span>
+                  </div>
+                  <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
+                    {tpl.mini_handle} · {tpl.standing_responsibilities}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="pill-btn"
+                  data-testid={`create-starter-mini-${tpl.id}`}
+                  disabled={starterBusyId !== null}
+                  onClick={() => void handleCreateStarterMini(tpl)}
+                >
+                  {starterBusyId === tpl.id ? '...' : '+ Add'}
+                </button>
+              </div>
+            ))}
+          </div>
         </div>
 
         <div className="panel-card" data-testid="bot-squads-section" style={{ display: 'grid', gap: 10 }}>
@@ -325,7 +565,7 @@ export const BotStudioView: React.FC<Props> = ({
         <div className="bot-studio-grid">
           <div className="panel-card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             <strong style={{ fontSize: 13, color: 'var(--text-muted)' }}>
-              Your Bots ({bots.length})
+              Your Minis ({bots.length})
             </strong>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               {bots.map((b) => {
@@ -347,6 +587,11 @@ export const BotStudioView: React.FC<Props> = ({
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                         <strong style={{ fontSize: 13.5 }}>{b.name}</strong>
                         <span
+                          className={`mini-scope-badge ${b.mini_scope === 'team' ? 'team' : ''}`}
+                        >
+                          {b.mini_scope === 'team' ? t('minis.team') : t('minis.personal')}
+                        </span>
+                        <span
                           aria-hidden="true"
                           className={`badge ${b.reasoning_effort === 'adaptive' ? 'blue' : ''}`}
                           style={{ fontSize: 10 }}
@@ -355,7 +600,7 @@ export const BotStudioView: React.FC<Props> = ({
                         </span>
                       </div>
                       <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                        {b.role} | {b.model_policy}
+                        {b.mini_handle ? `${b.mini_handle} · ` : ''}{b.role} | {b.model_policy}
                       </div>
                     </div>
                   </button>
@@ -374,13 +619,13 @@ export const BotStudioView: React.FC<Props> = ({
                 interactive
                 celebrating={previewCelebrate}
                 showFestiveHat={festiveHatEnabled}
-                label="Bot appearance preview"
+                label="Mini appearance preview"
               />
               <div style={{ fontSize: 11.5, color: 'var(--text-subtle)' }}>
-                Click bot to test spring bounce, gaze &amp; expressions
+                Click Mini to test spring bounce, gaze &amp; expressions
               </div>
 
-              <div className="mood-strip" role="group" aria-label="Bot mood preview">
+              <div className="mood-strip" role="group" aria-label="Mini mood preview">
                 {MOOD_LIST.map((m) => (
                   <button
                     key={m.id}
@@ -461,7 +706,7 @@ export const BotStudioView: React.FC<Props> = ({
 
             <div className="grid-2">
               <label style={{ display: 'grid', gap: 4 }}>
-                <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>Bot Name</span>
+                <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>Mini Name</span>
                 <div style={{ display: 'flex', gap: 6 }}>
                   <input
                     required
@@ -576,6 +821,141 @@ export const BotStudioView: React.FC<Props> = ({
                 className="studio-input"
               />
             </label>
+
+            <div className="grid-2">
+              <div style={{ display: 'grid', gap: 6 }}>
+                <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>{t('minis.scopeLabel')}</span>
+                <div className="mini-scope-row" role="group" aria-label={t('minis.scopeLabel')}>
+                  <button
+                    type="button"
+                    data-testid="mini-scope-personal"
+                    aria-pressed={miniScopeInput === 'personal'}
+                    className={`pill-btn ${miniScopeInput === 'personal' ? 'primary' : ''}`}
+                    onClick={() => setMiniScopeInput('personal')}
+                  >
+                    {t('minis.personal')}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="mini-scope-team"
+                    aria-pressed={miniScopeInput === 'team'}
+                    className={`pill-btn ${miniScopeInput === 'team' ? 'primary' : ''}`}
+                    onClick={() => setMiniScopeInput('team')}
+                  >
+                    <Lock size={12} /> {t('minis.team')}
+                  </button>
+                </div>
+              </div>
+              <label style={{ display: 'grid', gap: 4 }}>
+                <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>{t('minis.handleLabel')}</span>
+                <input
+                  data-testid="mini-handle-input"
+                  value={miniHandleInput}
+                  onChange={(e) => setMiniHandleInput(e.target.value)}
+                  placeholder="@research-mini"
+                  className="studio-input"
+                />
+              </label>
+            </div>
+
+            <label style={{ display: 'grid', gap: 4 }}>
+              <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>{t('minis.standingLabel')}</span>
+              <textarea
+                rows={2}
+                data-testid="mini-standing-input"
+                value={standingInput}
+                onChange={(e) => setStandingInput(e.target.value)}
+                placeholder={t('minis.standingPlaceholder')}
+                className="studio-input"
+              />
+            </label>
+
+            {miniScopeInput === 'team' && (
+              <label style={{ display: 'grid', gap: 4 }} data-testid="mini-shared-folders-group">
+                <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                  {t('minis.sharedFoldersLabel')}
+                </span>
+                <textarea
+                  rows={2}
+                  data-testid="mini-shared-folders-input"
+                  value={allowedPathsInput}
+                  onChange={(e) => setAllowedPathsInput(e.target.value)}
+                  placeholder="src/, apps/web/, docs/"
+                  className="studio-input"
+                />
+                <span style={{ fontSize: 11, color: 'var(--text-subtle)' }}>
+                  {t('minis.zeroAccessHint')}
+                </span>
+              </label>
+            )}
+
+            {!creating && focusedBot && (
+              <div style={{ display: 'grid', gap: 10 }}>
+                <div className="mini-teach-box" data-testid="mini-teach-skill-box">
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <Sparkles size={14} color="var(--accent-blue)" />
+                    <strong style={{ fontSize: 12.5 }}>{t('minis.teachSkill')}</strong>
+                  </div>
+                  <div style={{ display: 'grid', gap: 6 }}>
+                    <input
+                      data-testid="mini-teach-skill-name"
+                      value={teachSkillName}
+                      onChange={(e) => setTeachSkillName(e.target.value)}
+                      placeholder="Skill slug, e.g. daily-pr-triage"
+                      className="studio-input"
+                    />
+                    <textarea
+                      rows={2}
+                      data-testid="mini-teach-skill-instructions"
+                      value={teachSkillInstructions}
+                      onChange={(e) => setTeachSkillInstructions(e.target.value)}
+                      placeholder="Write repeatable steps for this Mini..."
+                      className="studio-input"
+                    />
+                    <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                      <button
+                        type="button"
+                        className="pill-btn"
+                        data-testid="mini-teach-skill-save-btn"
+                        disabled={teachSkillBusy || !teachSkillName.trim() || !teachSkillInstructions.trim()}
+                        onClick={() => void handleTeachSkill()}
+                      >
+                        {teachSkillBusy ? t('common.loading') : t('minis.teachSkill')}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="mini-routines-box" data-testid="mini-routines-box">
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <CalendarClock size={14} color="var(--accent-blue)" />
+                      <strong style={{ fontSize: 12.5 }}>
+                        {t('minis.routinesTitle')} ({miniSchedules.length})
+                      </strong>
+                    </div>
+                    <button
+                      type="button"
+                      className="pill-btn"
+                      data-testid="mini-add-routine-btn"
+                      disabled={routineBusy}
+                      onClick={() => void handleAddDailyRoutine()}
+                    >
+                      <CalendarClock size={12} /> {routineBusy ? t('common.loading') : t('minis.addDailyRoutine')}
+                    </button>
+                  </div>
+                  {miniSchedules.length > 0 && (
+                    <div style={{ display: 'grid', gap: 4 }}>
+                      {miniSchedules.map((sch) => (
+                        <div key={sch.id} style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                          <strong>{sch.name}</strong> · <code>{sch.cron_expr || 'one-shot'}</code> ({sch.status})
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
 
             {!creating && focusedBot && (
               <div
@@ -702,7 +1082,7 @@ export const BotStudioView: React.FC<Props> = ({
                 data-testid="bot-studio-submit-btn"
                 disabled={saving || !nameInput.trim()}
               >
-                <Save size={14} /> {creating ? 'Create Bot' : 'Save Bot'}
+                <Save size={14} /> {creating ? t('bots.createBot') : t('bots.saveBot')}
               </button>
             </div>
           </form>

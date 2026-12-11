@@ -33,7 +33,7 @@ type DownloadChannelTab = 'windows' | 'verify' | 'updater' | 'source';
 const BUNDLE_MODULES = [
   {
     id: 'studio-ui',
-    title: 'Gemini Bots App',
+    title: 'Gemini Minis App',
     badge: 'Tauri v2 · React',
     desc: 'Light & dark studio workspace with Parallel Chats, Reasoning selector, and Safe Undo diffs.',
     icon: Monitor,
@@ -49,7 +49,7 @@ const BUNDLE_MODULES = [
     id: 'browser-bridge',
     title: 'Visible Persistent Browser',
     badge: 'Chrome / Edge CDP',
-    desc: 'Work & Personal profiles with 2FA Live Handover, Element Picker, and Auto-Verify.',
+    desc: 'Live Chrome & Edge profiles with 2FA Live Handover, Element Picker, and Auto-Verify.',
     icon: Globe,
   },
   {
@@ -130,7 +130,7 @@ export const ReleasePanel: React.FC<Props> = ({ release }) => {
         <div className="download-heading-lockup">
           <span className="typed-cursor" aria-hidden="true" />
           <h2 id="release-download-heading" className="download-main-heading">
-            Download Gemini Bots
+            Download Gemini Minis
           </h2>
         </div>
 
@@ -193,7 +193,7 @@ export const ReleasePanel: React.FC<Props> = ({ release }) => {
       <div className="download-row-block">
         <div className="download-row-head">
           <div className="download-title-chip">
-            <h3>Gemini Bots Studio</h3>
+            <h3>Gemini Minis Studio</h3>
             <span className="nav-version-chip num-tabular" data-testid="release-tag">
               {release.tagName}
             </span>
