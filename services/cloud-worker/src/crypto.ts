@@ -76,8 +76,9 @@ export async function verifyWorkerRequestSignatureWeb(params: {
   const tsStr = String(params.timestampHeader || '').trim();
   const sigStr = String(params.signatureHeader || '').trim().toLowerCase();
   if (!tsStr || !sigStr) return { valid: false, reason: 'missing_worker_signature_headers' };
+  if (!/^\d+$/.test(tsStr)) return { valid: false, reason: 'invalid_worker_timestamp' };
   const tsSec = Number(tsStr);
-  if (!Number.isFinite(tsSec) || tsSec <= 0) return { valid: false, reason: 'invalid_worker_timestamp' };
+  if (!Number.isSafeInteger(tsSec) || tsSec <= 0) return { valid: false, reason: 'invalid_worker_timestamp' };
   const nowSec = Math.floor((params.nowMs ?? Date.now()) / 1000);
   if (Math.abs(nowSec - tsSec) > WORKER_SIG_WINDOW_SEC) {
     return { valid: false, reason: 'worker_timestamp_expired' };

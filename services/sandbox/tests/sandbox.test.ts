@@ -98,4 +98,22 @@ describe('SandboxManager & HTTP Sandbox Service', () => {
     manager.destroy(activeBox.id);
     await app.close();
   });
+
+  it('rejects path-based executables, enforces path containment on patchPreview, and fails closed when auth token is unset', async () => {
+    const manager = new SandboxManager();
+    const rec = manager.create('local://sec', 'HEAD');
+    await expect(manager.exec(rec.id, './node', ['-v'])).rejects.toThrow(/bare allowlisted/i);
+    await expect(manager.exec(rec.id, 'C:\\Windows\\System32\\cmd.exe', [])).rejects.toThrow(/bare allowlisted/i);
+    expect(() => manager.patchPreview(rec.id, { '../escape.txt': 'evil' })).toThrow(/boundary/i);
+    manager.destroy(rec.id);
+
+    const { app } = buildSandboxApp(new SandboxManager(), '');
+    const failClosed = await app.inject({
+      method: 'POST',
+      url: '/v1/sandboxes',
+      payload: { repo_url: 'local://sec', commit_sha: 'HEAD' },
+    });
+    expect(failClosed.statusCode).toBe(503);
+    await app.close();
+  });
 });

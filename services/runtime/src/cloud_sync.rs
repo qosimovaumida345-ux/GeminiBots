@@ -802,7 +802,7 @@ pub fn start_cloud_run_from_local(
         let payload_bytes = serde_json::to_vec(&payload).unwrap_or_default();
         let mut active_token = token;
         let mut resp_opt = None;
-        for attempt in 0..2 {
+        for attempt in 0..3 {
             let proof_headers =
                 build_cloud_proof_headers(&db, "POST", "/v1/ai/runs", &payload_bytes);
             let res = client
@@ -821,6 +821,10 @@ pub fn start_cloud_run_from_local(
                     }
                     resp_opt = Some(Ok(resp));
                     break;
+                }
+                Ok(resp) if resp.status().as_u16() == 429 && attempt < 2 => {
+                    tokio::time::sleep(std::time::Duration::from_millis(800 * (attempt as u64 + 1))).await;
+                    continue;
                 }
                 other => {
                     resp_opt = Some(other);
@@ -1060,13 +1064,14 @@ async fn bridge_cloud_sse_until_disconnect(
     let sse_url = format!("{}{}", cloud_base.trim_end_matches('/'), sse_path);
     let proof_headers = build_cloud_proof_headers(db, "GET", &sse_path, b"");
 
-    let resp = match client
+    let mut req_builder = client
         .get(&sse_url)
         .headers(proof_headers)
-        .header(AUTHORIZATION, format!("Bearer {token}"))
-        .send()
-        .await
-    {
+        .header(AUTHORIZATION, format!("Bearer {token}"));
+    if after_seq > 0 {
+        req_builder = req_builder.header("Last-Event-ID", after_seq.to_string());
+    }
+    let resp = match req_builder.send().await {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
             mark_link_reconnecting(db, runs, local_run_id, cloud_run_id, bot_name, &format!("Cloud SSE status {}", r.status()));
@@ -1405,7 +1410,7 @@ pub async fn steer_cloud_run_with_base(
     let body_bytes = serde_json::to_vec(&json!({ "message": message })).unwrap_or_default();
 
     let mut resp_opt = None;
-    for attempt in 0..2 {
+    for attempt in 0..3 {
         let proof_headers = build_cloud_proof_headers(db, "POST", &steer_path, &body_bytes);
         let res = client
             .post(&url)
@@ -1423,6 +1428,10 @@ pub async fn steer_cloud_run_with_base(
                 active_token = refreshed;
                 continue;
             }
+        }
+        if res.status().as_u16() == 429 && attempt < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(800 * (attempt as u64 + 1))).await;
+            continue;
         }
         resp_opt = Some(res);
         break;
@@ -1701,6 +1710,9 @@ pub fn process_cloud_event(
                 .and_then(|v| v.as_str())
                 .unwrap_or(summary);
             let err_str = crate::providers::summarize_html_or_http_error(None, raw_err);
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("error".into(), json!(err_str));
+            }
             let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
             conn.execute(
                 "UPDATE runs SET status = ?2, error_message = ?3, ended_at = ?4 WHERE id = ?1",
@@ -1833,33 +1845,34 @@ pub async fn sync_pending_cloud_runs_with_base(
         let sync_url = format!("{}{}", cloud_base.trim_end_matches('/'), sync_path);
 
         let mut active_token = token.clone();
-        let resp_res = {
+        let mut resp_res = Err(anyhow!("Cloud sync skipped"));
+        for attempt in 0..3 {
             let proof_headers = build_cloud_proof_headers(db, "GET", &sync_path, b"");
-            let first = client
+            let attempt_res = client
                 .get(&sync_url)
                 .headers(proof_headers)
                 .header(AUTHORIZATION, format!("Bearer {active_token}"))
                 .send()
                 .await;
-            match first {
-                Ok(r) if matches!(r.status().as_u16(), 401 | 403) && explicit_token.is_none() => {
+            match attempt_res {
+                Ok(r) if matches!(r.status().as_u16(), 401 | 403) && attempt == 0 && explicit_token.is_none() => {
                     if let Ok(refreshed) = force_refresh_cloud_access_token(db).await {
                         active_token = refreshed;
-                        let proof_headers_retry =
-                            build_cloud_proof_headers(db, "GET", &sync_path, b"");
-                        client
-                            .get(&sync_url)
-                            .headers(proof_headers_retry)
-                            .header(AUTHORIZATION, format!("Bearer {active_token}"))
-                            .send()
-                            .await
-                    } else {
-                        Ok(r)
+                        continue;
                     }
+                    resp_res = Ok(r);
+                    break;
                 }
-                other => other,
+                Ok(r) if r.status().as_u16() == 429 && attempt < 2 => {
+                    tokio::time::sleep(std::time::Duration::from_millis(800 * (attempt as u64 + 1))).await;
+                    continue;
+                }
+                other => {
+                    resp_res = other.map_err(Into::into);
+                    break;
+                }
             }
-        };
+        }
 
         let resp = match resp_res {
             Ok(r) => r,
@@ -1981,7 +1994,7 @@ pub async fn sync_pending_cloud_runs_with_base(
                     bot_name,
                     &synth,
                 );
-            } else if !saw_term && remote_status == "running" {
+                report.completed_runs.push(link.local_run_id.clone());
                 if let Ok(conn) = db.conn.lock() {
                     let now_ok = Utc::now().to_rfc3339();
                     let _ = conn.execute(

@@ -395,7 +395,7 @@ pub struct CdpTelemetryBuffers {
 
 pub struct PersistentCdpConn {
     pub base_ws_url: String,
-    next_id: AtomicU64,
+    next_id: Arc<AtomicU64>,
     out_tx: tokio::sync::mpsc::UnboundedSender<String>,
     pending: Arc<tokio::sync::Mutex<HashMap<u64, tokio::sync::oneshot::Sender<Value>>>>,
     attached_sessions: Arc<tokio::sync::Mutex<HashMap<String, String>>>,
@@ -454,6 +454,7 @@ impl PersistentCdpConn {
         let attached_sessions = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
         let target_meta = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
         let event_seq = Arc::new(AtomicU64::new(1));
+        let next_id = Arc::new(AtomicU64::new(10));
         let dead = Arc::new(AtomicBool::new(false));
         let telemetry_sink = Arc::new(Mutex::new(buffers.clone()));
 
@@ -475,6 +476,7 @@ impl PersistentCdpConn {
         let r_buffers = buffers.clone();
         let r_sink = telemetry_sink.clone();
         let r_seq = event_seq.clone();
+        let r_next_id = next_id.clone();
         let r_dead = dead.clone();
         let r_tx = out_tx.clone();
         let is_browser_ws = !base_ws_url.contains("/devtools/page/");
@@ -551,13 +553,8 @@ impl PersistentCdpConn {
                                 );
                                 if ttype == "page" && !turl.starts_with("devtools://") {
                                     // Enable per-target observability domains automatically over the same multiplexed WS
-                                    for (offset, dom) in [
-                                        (900_000u64, "Runtime.enable"),
-                                        (900_001, "Network.enable"),
-                                        (900_002, "Log.enable"),
-                                        (900_003, "Page.enable"),
-                                    ] {
-                                        let id = offset.saturating_add(seq.saturating_mul(10));
+                                    for dom in ["Runtime.enable", "Network.enable", "Log.enable", "Page.enable"] {
+                                        let id = r_next_id.fetch_add(1, Ordering::SeqCst);
                                         let _ = r_tx.send(
                                             json!({
                                                 "id": id,
@@ -675,6 +672,7 @@ impl PersistentCdpConn {
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_string();
+                        let accept = matches!(dlg_type.as_str(), "alert" | "beforeunload");
                         let active_buf = r_sink
                             .lock()
                             .ok()
@@ -685,15 +683,17 @@ impl PersistentCdpConn {
                                 "type": dlg_type,
                                 "message": message,
                                 "url": params.get("url").and_then(|v| v.as_str()).unwrap_or(""),
+                                "accepted": accept,
+                                "handled": true,
                                 "timestamp": Utc::now().to_rfc3339(),
                             }));
                         }
-                        if dlg_type == "alert" || dlg_type == "beforeunload" {
-                            let seq = r_seq.fetch_add(1, Ordering::SeqCst);
+                        if matches!(dlg_type.as_str(), "alert" | "beforeunload" | "confirm" | "prompt") {
+                            let id = r_next_id.fetch_add(1, Ordering::SeqCst);
                             let mut cmd = json!({
-                                "id": 950_000u64.saturating_add(seq),
+                                "id": id,
                                 "method": "Page.handleJavaScriptDialog",
-                                "params": { "accept": true }
+                                "params": { "accept": accept }
                             });
                             if let Some(ref sid) = ev_sid {
                                 cmd["sessionId"] = json!(sid);
@@ -738,7 +738,7 @@ impl PersistentCdpConn {
                     .ok()
                     .map(|g| g.clone())
                     .unwrap_or_else(|| r_buffers.clone());
-                process_cdp_event(method, &params, &active_buf, &mut req_meta);
+                process_cdp_event_scoped(ev_sid.as_deref(), method, &params, &active_buf, &mut req_meta);
             }
             r_dead.store(true, Ordering::SeqCst);
             let mut p = r_pending.lock().await;
@@ -747,7 +747,7 @@ impl PersistentCdpConn {
 
         let conn = Arc::new(Self {
             base_ws_url: base_ws_url.to_string(),
-            next_id: AtomicU64::new(10),
+            next_id,
             out_tx,
             pending,
             attached_sessions,
@@ -2685,7 +2685,19 @@ pub async fn resolve_browser_run_profile_target(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let profiles = list_browser_profiles(db).unwrap_or_default();
+    let db_c = db.clone();
+    let need_preferred = req_pid.is_none() && req_dir.is_none();
+    let (profiles, preferred) = tokio::task::spawn_blocking(move || {
+        let profiles = list_browser_profiles(&db_c).unwrap_or_default();
+        let preferred = if need_preferred {
+            resolve_preferred_default_profile(&db_c)
+        } else {
+            None
+        };
+        (profiles, preferred)
+    })
+    .await
+    .unwrap_or_default();
     let matched_profile = if let Some(pid) = req_pid {
         profiles
             .iter()
@@ -2698,7 +2710,7 @@ pub async fn resolve_browser_run_profile_target(
             .find(|p| paths_match(Path::new(&p.user_data_dir), dir_p))
             .cloned()
     } else {
-        resolve_preferred_default_profile(db)
+        preferred
     };
 
     let target_pid = matched_profile
@@ -3219,7 +3231,23 @@ pub fn process_cdp_event(
     buffers: &Mutex<CdpTelemetryBuffers>,
     req_meta: &mut std::collections::HashMap<String, (String, String)>,
 ) {
+    process_cdp_event_scoped(None, method, params, buffers, req_meta);
+}
+
+pub fn process_cdp_event_scoped(
+    session_id: Option<&str>,
+    method: &str,
+    params: &Value,
+    buffers: &Mutex<CdpTelemetryBuffers>,
+    req_meta: &mut std::collections::HashMap<String, (String, String)>,
+) {
     let now = Utc::now().to_rfc3339();
+    let meta_key = |rid: &str| -> String {
+        match session_id {
+            Some(s) if !s.is_empty() => format!("{s}::{rid}"),
+            _ => rid.to_string(),
+        }
+    };
     match method {
         "Network.requestWillBeSent" => {
             if let (Some(rid), Some(u)) = (
@@ -3234,7 +3262,7 @@ pub fn process_cdp_event(
                 if req_meta.len() > 1000 {
                     req_meta.clear();
                 }
-                req_meta.insert(rid.to_string(), (u.to_string(), http_method));
+                req_meta.insert(meta_key(rid), (u.to_string(), http_method));
             }
         }
         "Page.frameNavigated" => {
@@ -3402,7 +3430,7 @@ pub fn process_cdp_event(
                     .get("requestId")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let req_info = req_meta.get(rid).cloned();
+                let req_info = req_meta.get(&meta_key(rid)).cloned();
                 let url = params
                     .pointer("/response/url")
                     .and_then(|v| v.as_str())
@@ -3450,7 +3478,7 @@ pub fn process_cdp_event(
                 .get("requestId")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let (failed_url, http_method) = req_meta.remove(rid).unwrap_or_else(|| {
+            let (failed_url, http_method) = req_meta.remove(&meta_key(rid)).unwrap_or_else(|| {
                 (
                     rid.to_string(),
                     params
@@ -4476,12 +4504,6 @@ async fn resolve_cached_or_refresh_ref(
     if norm.is_empty() {
         return Err(anyhow!("ref_id cannot be empty"));
     }
-    if let Ok(b) = mgr.buffers.lock() {
-        if let Some(found) = b.cached_refs.iter().find(|r| r.ref_id == norm) {
-            return Ok(found.clone());
-        }
-    }
-    let _ = cdp_snapshot_refs(mgr, false).await?;
     let (found_opt, count) = mgr
         .buffers
         .lock()
@@ -4493,7 +4515,9 @@ async fn resolve_cached_or_refresh_ref(
         })
         .unwrap_or((None, 0));
     found_opt.ok_or_else(|| {
-        anyhow!("Element ref '{norm}' was not found ({count} interactive refs visible on current page)")
+        anyhow!(
+            "Element ref '{norm}' is stale or not present in current snapshot ({count} cached refs). Call browser_snapshot_refs to capture fresh @eN element refs before acting."
+        )
     })
 }
 
@@ -4662,7 +4686,7 @@ pub async fn cdp_type_ref(
     let sel_json = serde_json::to_string(&cached.selector)?;
     let prep_js = if clear {
         format!(
-            "(() => {{ const el = window.__geminiRefRegistry?.get({ref_json})?.el || document.querySelector({sel_json}); if (!el) return false; try {{ el.focus(); }} catch {{}} if ('value' in el && !el.isContentEditable) {{ el.value = ''; el.dispatchEvent(new Event('input', {{ bubbles: true }})); }} else if (el.isContentEditable) {{ el.textContent = ''; }} return true; }})()"
+            r#"(() => {{ const el = window.__geminiRefRegistry?.get({ref_json})?.el || document.querySelector({sel_json}); if (!el) return false; try {{ el.focus(); }} catch {{}} if ('value' in el && !el.isContentEditable) {{ const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set; if (setter) setter.call(el, ''); else el.value = ''; el.dispatchEvent(new Event('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); }} else if (el.isContentEditable) {{ el.textContent = ''; }} return true; }})()"#
         )
     } else {
         format!(
@@ -4680,10 +4704,12 @@ pub async fn cdp_type_ref(
             const el = window.__geminiRefRegistry?.get({ref_json})?.el || document.querySelector({sel_json});
             if (!el) return {{ value: null }};
             if ('value' in el && !el.isContentEditable) {{
-                if (!String(el.value || '').includes({text_json})) {{
+                const curVal = String(el.value || '');
+                const matches = {clear} ? (curVal === {text_json}) : curVal.includes({text_json});
+                if (!matches) {{
                     const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
                     const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-                    const nextVal = {clear} ? {text_json} : (String(el.value || '') + {text_json});
+                    const nextVal = {clear} ? {text_json} : (curVal + {text_json});
                     if (setter) setter.call(el, nextVal); else el.value = nextVal;
                     el.dispatchEvent(new Event('input', {{ bubbles: true }}));
                     el.dispatchEvent(new Event('change', {{ bubbles: true }}));
@@ -5022,7 +5048,7 @@ pub async fn cdp_execute_batch(
                     let sel_json = serde_json::to_string(sel)?;
                     let _ = mgr_eval_js(
                         mgr,
-                        &format!("(() => {{ const el = document.querySelector({sel_json}); if (el) {{ el.focus(); if ('value' in el) el.value = ''; }} }})()"),
+                        &format!(r#"(() => {{ const el = document.querySelector({sel_json}); if (el) {{ el.focus(); if ('value' in el && !el.isContentEditable) {{ const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set; if (setter) setter.call(el, ''); else el.value = ''; el.dispatchEvent(new Event('input', {{ bubbles: true }})); }} }} }})()"#),
                     )
                     .await;
                     conn.call(sid.as_deref(), "Input.insertText", json!({ "text": val }))
@@ -5245,6 +5271,18 @@ pub async fn cdp_execute_batch(
         }
     }
 
+    if req.viewport.is_some() {
+        if let Ok((conn, sid)) = mgr.active_conn_and_target().await {
+            let _ = conn
+                .call(
+                    sid.as_deref(),
+                    "Emulation.clearDeviceMetricsOverride",
+                    json!({}),
+                )
+                .await;
+        }
+    }
+
     let final_url = mgr_eval_js(mgr, "location.href")
         .await
         .ok()
@@ -5292,9 +5330,8 @@ pub async fn cdp_execute_batch(
     })
 }
 
-pub fn resolve_or_create_safe_clone_for_detected(
+pub fn find_or_create_safe_clone_for_detected(
     db: &Database,
-    mgr: &BrowserCdpManager,
     profile: &BrowserProfileRecord,
 ) -> Result<BrowserProfileRecord> {
     let all_profiles = list_browser_profiles(db)?;
@@ -5318,11 +5355,19 @@ pub fn resolve_or_create_safe_clone_for_detected(
                             .is_some_and(|pd2| pd1.eq_ignore_ascii_case(pd2))
                     })))
     });
-    let safe_prof = if let Some(c) = existing_clone {
-        c
+    if let Some(c) = existing_clone {
+        Ok(c)
     } else {
-        clone_browser_profile_to_safe_copy(db, &profile.id)?
-    };
+        clone_browser_profile_to_safe_copy(db, &profile.id)
+    }
+}
+
+pub fn resolve_or_create_safe_clone_for_detected(
+    db: &Database,
+    mgr: &BrowserCdpManager,
+    profile: &BrowserProfileRecord,
+) -> Result<BrowserProfileRecord> {
+    let safe_prof = find_or_create_safe_clone_for_detected(db, profile)?;
     mgr.allow_profile_for_session(&safe_prof.id);
     Ok(safe_prof)
 }
@@ -5338,11 +5383,19 @@ pub async fn open_browser_session(
     let explicit_pid = profile_id
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let preferred_pid = if explicit_pid.is_none() {
-        resolve_preferred_default_profile(db).map(|p| p.id)
-    } else {
-        None
-    };
+    let need_preferred = explicit_pid.is_none();
+    let db_c = db.clone();
+    let (profiles, preferred_pid) = tokio::task::spawn_blocking(move || {
+        let profiles = list_browser_profiles(&db_c)?;
+        let pref = if need_preferred {
+            resolve_preferred_default_profile(&db_c).map(|p| p.id)
+        } else {
+            None
+        };
+        Ok::<_, anyhow::Error>((profiles, pref))
+    })
+    .await
+    .map_err(|e| anyhow!("Profile lookup join error: {e}"))??;
     let pid_key = explicit_pid
         .or(preferred_pid.as_deref())
         .ok_or_else(|| anyhow!("No Chrome profile selected or detected. Discover Chrome profiles or connect an open Chrome window first."))?;
@@ -5357,7 +5410,6 @@ pub async fn open_browser_session(
         "about:blank".to_string()
     };
 
-    let profiles = list_browser_profiles(db)?;
     let mut profile = profiles
         .into_iter()
         .find(|p| p.id == pid_key || p.name.eq_ignore_ascii_case(pid_key))
@@ -5447,12 +5499,21 @@ pub async fn open_browser_session(
     if active_sess.is_none() {
         let mut source_profile_id: Option<String> = None;
         if profile.is_detected || is_default_chromium_user_data_dir(&profile_dir) {
-            let safe_clone = resolve_or_create_safe_clone_for_detected(db, mgr, &profile).map_err(|e| {
+            let db_c = db.clone();
+            let prof_c = profile.clone();
+            let prof_name_err = profile.name.clone();
+            let safe_clone = tokio::task::spawn_blocking(move || {
+                find_or_create_safe_clone_for_detected(&db_c, &prof_c)
+            })
+            .await
+            .map_err(|e| anyhow!("Clone profile join error: {e}"))?
+            .map_err(|e| {
                 anyhow!(
                     "{}\nDetails: {e}",
-                    format_chrome_136_cdp_refusal_message(&profile.name)
+                    format_chrome_136_cdp_refusal_message(&prof_name_err)
                 )
             })?;
+            mgr.allow_profile_for_session(&safe_clone.id);
             if confirmed {
                 mgr.allow_profile_for_session(&profile.id);
             }
@@ -5527,7 +5588,7 @@ pub async fn open_browser_session(
                     explicit_exe,
                 )?;
                 if spawned_pid != 0 {
-                    if let Some(guard) = crate::tools::attach_to_kill_on_close_job(spawned_pid) {
+                    if let Some(guard) = crate::tools::attach_to_kill_on_close_job_unlimited(spawned_pid) {
                         if let Ok(mut jg) = mgr.job_guard.lock() {
                             *jg = Some(guard);
                         }
@@ -5824,7 +5885,10 @@ pub async fn smart_connect_browser(
         }
     }
 
-    let all_profiles = list_browser_profiles(db)?;
+    let db_c = db.clone();
+    let all_profiles = tokio::task::spawn_blocking(move || list_browser_profiles(&db_c))
+        .await
+        .map_err(|e| anyhow!("List browser profiles join error: {e}"))??;
     let chosen_profile: Option<BrowserProfileRecord> =
         if let Some(pid) = preferred_pid_clean {
             all_profiles
@@ -6378,6 +6442,7 @@ pub async fn run_verify_ui_with_options(
     let mut page_url = sess.current_url.clone();
     let mut shot_b64: Option<String> = None;
 
+    let mut loop_err: Option<anyhow::Error> = None;
     for (idx, vp) in specs.iter().enumerate() {
         let is_mobile = vp.mobile.unwrap_or(vp.width < 600);
         let dpr = vp.device_scale_factor.unwrap_or(if is_mobile { 2.0 } else { 1.0 });
@@ -6394,13 +6459,20 @@ pub async fn run_verify_ui_with_options(
             )
             .await;
         tokio::time::sleep(std::time::Duration::from_millis(180)).await;
-        let eval_res = mgr
+        let eval_res = match mgr
             .cdp_call(
                 &sess.ws_url,
                 "Runtime.evaluate",
                 json!({ "expression": check_expr, "returnByValue": true }),
             )
-            .await?;
+            .await
+        {
+            Ok(res) => res,
+            Err(e) => {
+                loop_err = Some(e);
+                break;
+            }
+        };
         let v: Value = eval_res
             .pointer("/result/value")
             .and_then(|val| val.as_str())
@@ -6435,6 +6507,9 @@ pub async fn run_verify_ui_with_options(
     let _ = mgr
         .cdp_call(&sess.ws_url, "Emulation.clearDeviceMetricsOverride", json!({}))
         .await;
+    if let Some(e) = loop_err {
+        return Err(e);
+    }
 
     let (console_errors, network_failures) = if let Ok(b) = mgr.buffers.lock() {
         (
@@ -7296,5 +7371,45 @@ mod tests {
         };
         let resolved_subdir = resolve_or_create_safe_clone_for_detected(&db, &mgr, &detected_subdir).unwrap();
         assert_eq!(resolved_subdir.id, "prof_clone_sub");
+    }
+
+    #[test]
+    fn scoped_cdp_network_requests_do_not_collide_across_tabs() {
+        let buffers = Arc::new(Mutex::new(CdpTelemetryBuffers::default()));
+        let mut req_meta = HashMap::new();
+        process_cdp_event_scoped(
+            Some("sid_tab_1"),
+            "Network.requestWillBeSent",
+            &json!({ "requestId": "req_1", "request": { "url": "https://tab1.local/api", "method": "GET" } }),
+            &buffers,
+            &mut req_meta,
+        );
+        process_cdp_event_scoped(
+            Some("sid_tab_2"),
+            "Network.requestWillBeSent",
+            &json!({ "requestId": "req_1", "request": { "url": "https://tab2.local/api", "method": "POST" } }),
+            &buffers,
+            &mut req_meta,
+        );
+        process_cdp_event_scoped(
+            Some("sid_tab_1"),
+            "Network.loadingFailed",
+            &json!({ "requestId": "req_1", "errorText": "net::ERR_FAILED" }),
+            &buffers,
+            &mut req_meta,
+        );
+        process_cdp_event_scoped(
+            Some("sid_tab_2"),
+            "Network.responseReceived",
+            &json!({ "requestId": "req_1", "response": { "url": "https://tab2.local/api", "status": 500, "statusText": "Err" } }),
+            &buffers,
+            &mut req_meta,
+        );
+        let b = buffers.lock().unwrap();
+        assert_eq!(b.network_failures.len(), 2);
+        assert_eq!(b.network_failures[0].url, "https://tab1.local/api");
+        assert_eq!(b.network_failures[0].method, "GET");
+        assert_eq!(b.network_failures[1].url, "https://tab2.local/api");
+        assert_eq!(b.network_failures[1].method, "POST");
     }
 }

@@ -376,18 +376,21 @@ export class ProviderCircuitBreaker {
     nowMs = Date.now(),
   ): void {
     const rec = this.getOrCreate(provider);
-    const cooldownMs =
-      status === 402 || status === 403
-        ? 60 * 60 * 1000
-        : status === 429
-          ? 5 * 60 * 1000
-          : status >= 500 || status === 0
-            ? 3 * 60 * 1000
-            : 2 * 60 * 1000;
-    rec.openedUntilMs = nowMs + cooldownMs;
+    const consecutive = rec.lastStatus === 200 ? 1 : (((rec as any).consecutiveFailures || 0) + 1);
+    (rec as any).consecutiveFailures = consecutive;
     rec.lastStatus = status;
     rec.lastError = errorText.slice(0, 240);
     rec.failCount += 1;
+
+    if (status === 401 || status === 402 || status === 403) {
+      rec.openedUntilMs = nowMs + 15 * 60 * 1000;
+    } else if (status === 429) {
+      rec.openedUntilMs = nowMs + 45_000;
+    } else if ((status >= 500 || status === 0) && consecutive >= 3) {
+      rec.openedUntilMs = nowMs + 90_000;
+    } else if (status >= 400 && status < 500 && consecutive >= 4) {
+      rec.openedUntilMs = nowMs + 60_000;
+    }
   }
 
   reset(provider?: UpstreamProviderId): void {
@@ -466,7 +469,13 @@ export function looksLikeHtmlErrorPayload(raw: string): boolean {
 }
 
 function summarizeHtmlErrorText(raw: string): string {
-  const bounded = String(raw || '').slice(0, 32_000);
+  const preStripped = String(raw || '')
+    .slice(0, 300_000)
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, ' ');
+  const bounded = preStripped.slice(0, 32_000);
   const titleMatch = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(bounded);
   const h1Match = /<h1\b[^>]*>([\s\S]*?)<\/h1>/i.exec(bounded);
   const cleanTag = (s?: string) =>
@@ -483,11 +492,7 @@ function summarizeHtmlErrorText(raw: string): string {
 
   const title = cleanTag(titleMatch?.[1]);
   const h1 = cleanTag(h1Match?.[1]);
-  const stripped = cleanTag(
-    bounded
-      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
-      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' '),
-  );
+  const stripped = cleanTag(bounded);
   const lower = stripped.toLowerCase();
   const idMatch = /\b(?:request|ray|incident)\s*(?:id|#)?[:#\s]+([a-z0-9_-]{6,48})\b/i.exec(stripped);
 
@@ -690,6 +695,19 @@ export async function dispatchMultiProviderChat(params: {
           ? buildNimUpstreamPayload(params.body, modelId, params.effectiveEffort)
           : buildOpenAiCompatiblePayload(params.body, modelId, params.effectiveEffort);
 
+      const attemptController = new AbortController();
+      const onOuterAbort = () => attemptController.abort(params.signal?.reason);
+      if (params.signal) {
+        if (params.signal.aborted) break;
+        params.signal.addEventListener('abort', onOuterAbort, { once: true });
+      }
+      const attemptTimeoutMs = 25_000;
+      const attemptTimer = setTimeout(() => {
+        attemptController.abort(new Error(`Upstream attempt timed out after ${attemptTimeoutMs}ms`));
+      }, attemptTimeoutMs);
+      if (typeof (attemptTimer as any)?.unref === 'function') (attemptTimer as any).unref();
+      let keepAbortWired = false;
+
       try {
         const resp = await params.fetchFn(`${baseUrl}/chat/completions`, {
           method: 'POST',
@@ -699,11 +717,12 @@ export async function dispatchMultiProviderChat(params: {
             ...(provider === 'opencode' ? { 'X-Title': 'Gemini Bots Studio' } : {}),
           },
           body: JSON.stringify(payload),
-          signal: params.signal,
+          signal: attemptController.signal,
         });
 
         const latencyMs = Date.now() - started;
         if (resp.ok) {
+          keepAbortWired = true;
           params.breaker.recordSuccess(provider, latencyMs);
           return {
             upstreamResp: resp,
@@ -717,8 +736,13 @@ export async function dispatchMultiProviderChat(params: {
           };
         }
 
-        const errPreview = await resp.clone().text().catch(() => '');
-        lastResp = resp;
+        const errPreview = await resp.text().catch(() => '');
+        const bufferedResp = new Response(errPreview, {
+          status: resp.status,
+          statusText: resp.statusText,
+          headers: resp.headers,
+        });
+        lastResp = bufferedResp;
         lastProvider = provider;
         lastModel = modelId;
         providerErroredStatus = resp.status;
@@ -729,16 +753,16 @@ export async function dispatchMultiProviderChat(params: {
           break;
         }
         if (resp.status === 429) {
-          // Record rate-limit on this provider; try next model or move to next provider
           params.breaker.recordFailure(provider, resp.status, providerErrSummary);
-          break;
+          if (hasMoreProviders) break;
+          continue;
         }
         if (shouldFailoverStatus(resp.status, errPreview, params.hasImages, hasMoreProviders)) {
           continue;
         }
         // Non-retriable client error (e.g. malformed messages payload)
         return {
-          upstreamResp: resp,
+          upstreamResp: bufferedResp,
           lastNetworkErr: null,
           provider,
           providerTier: PROVIDER_PUBLIC_TIER[provider],
@@ -748,14 +772,23 @@ export async function dispatchMultiProviderChat(params: {
           noProvidersConfigured: false,
         };
       } catch (err) {
+        if (params.signal?.aborted) {
+          lastNetworkErr = err;
+          break;
+        }
         lastNetworkErr = err;
         providerErroredStatus = 0;
         providerErrSummary = String((err as any)?.message || err);
         continue;
+      } finally {
+        clearTimeout(attemptTimer);
+        if (!keepAbortWired) {
+          params.signal?.removeEventListener('abort', onOuterAbort);
+        }
       }
     }
 
-    if (providerErroredStatus >= 500 || providerErroredStatus === 0) {
+    if (!params.signal?.aborted && (providerErroredStatus >= 500 || providerErroredStatus === 0)) {
       params.breaker.recordFailure(provider, providerErroredStatus, providerErrSummary);
     }
   }

@@ -1,4 +1,4 @@
-export const APP_VERSION = '1.4.2';
+export const APP_VERSION = '1.4.3';
 
 export type ExecutionMode = 'plan_only' | 'execute';
 export type PermissionProfile = 'ask_every_time' | 'auto_approve' | 'full_access';
@@ -993,6 +993,27 @@ export class RuntimeApiClient {
         seenSeqs.add(ev.seq);
         onEvent(ev);
       } catch {}
+    };
+    return () => es.close();
+  }
+
+  subscribeComputerStream(
+    onState: (st: Partial<BotComputerState>) => void,
+    onError?: () => void,
+  ): () => void {
+    const tokParam = this.conn.token ? `?token=${encodeURIComponent(this.conn.token)}` : '';
+    const url = `${this.baseUrl}/api/computer/stream${tokParam}`;
+    const es = new EventSource(url);
+    es.addEventListener('overlay', (e: MessageEvent) => {
+      try {
+        const st = JSON.parse(e.data);
+        if (st && typeof st === 'object') {
+          onState(st as Partial<BotComputerState>);
+        }
+      } catch {}
+    });
+    es.onerror = () => {
+      onError?.();
     };
     return () => es.close();
   }
@@ -3420,6 +3441,14 @@ export async function prepareSidecarForRestartOrUpdate(): Promise<void> {
   } catch {}
 }
 
+export async function recoverSidecarAfterFailedUpdate(): Promise<void> {
+  if (!isTauriEnvironment()) return;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke('recover_sidecar_after_failed_update');
+  } catch {}
+}
+
 export async function restartDesktopApp(client?: RuntimeApiClient | null): Promise<void> {
   if (!isTauriEnvironment()) {
     window.location.reload();
@@ -3806,6 +3835,7 @@ export interface BrowserInspectSnapshot {
   active: boolean;
   profile_id: string | null;
   url: string;
+  active_url?: string | null;
   title: string;
   port: number | null;
   console_errors: BrowserConsoleError[];
@@ -4657,6 +4687,7 @@ export interface MissionControlSnapshot {
     execution_mode: string;
     started_at: string;
     ended_at?: string | null;
+    error_message?: string | null;
     conversation_title?: string | null;
   }>;
   cloud_runs: CloudRunLink[];

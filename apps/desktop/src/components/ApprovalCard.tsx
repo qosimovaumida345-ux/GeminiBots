@@ -50,7 +50,7 @@ export const ApprovalCard: React.FC<Props> = ({ approval, onDecide }) => {
               ? 'Browser Profile Permission Required'
               : isImageGenPrompt
                 ? 'Confirm Image Generation'
-                : `Approval Required: ${approval.tool_name}`}
+                : `${t('approval.title')}: ${approval.tool_name}`}
           </strong>
           <span className="badge">{approval.bot_name}</span>
           {isImageGenPrompt && <span className="badge">Nano Banana</span>}

@@ -78,9 +78,10 @@ async fn open_screen_annotate_window_async(app: tauri::AppHandle) -> Result<(), 
         None => serde_json::json!({ "hotkey": SCREEN_GUIDE_HOTKEY_LABEL }),
     };
 
+    let target_mon = resolve_overlay_monitor(&app, None);
     if let Some(existing) = app.get_webview_window("screen-annotate") {
         exclude_window_from_capture(&existing);
-        if let Ok(Some(mon)) = app.primary_monitor() {
+        if let Some(ref mon) = target_mon {
             let sz = mon.size();
             let pos = mon.position();
             let _ = existing.set_position(PhysicalPosition::new(pos.x, pos.y));
@@ -109,7 +110,7 @@ async fn open_screen_annotate_window_async(app: tauri::AppHandle) -> Result<(), 
     .map_err(|e| format!("Failed to open screen-annotate overlay: {e}"))?;
 
     exclude_window_from_capture(&win);
-    if let Ok(Some(mon)) = app.primary_monitor() {
+    if let Some(ref mon) = target_mon {
         let sz = mon.size();
         let pos = mon.position();
         let _ = win.set_position(PhysicalPosition::new(pos.x, pos.y));
@@ -355,6 +356,70 @@ fn exclude_window_from_capture(win: &WebviewWindow) {
 #[cfg(not(windows))]
 fn exclude_window_from_capture(_win: &WebviewWindow) {}
 
+fn lock_recover<'a, T>(m: &'a Mutex<T>) -> std::sync::MutexGuard<'a, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn resolve_overlay_monitor(
+    app: &tauri::AppHandle,
+    pt: Option<(i64, i64)>,
+) -> Option<tauri::Monitor> {
+    if let (Some((cx, cy)), Ok(mons)) = (pt, app.available_monitors()) {
+        if let Some(found) = mons.into_iter().find(|m| {
+            let mp = m.position();
+            let ms = m.size();
+            cx >= mp.x as i64
+                && cx < mp.x as i64 + ms.width as i64
+                && cy >= mp.y as i64
+                && cy < mp.y as i64 + ms.height as i64
+        }) {
+            return Some(found);
+        }
+    }
+    if let Some(main_win) = app.get_webview_window("main") {
+        if let Ok(Some(cur)) = main_win.current_monitor() {
+            return Some(cur);
+        }
+    }
+    app.primary_monitor().ok().flatten()
+}
+
+fn spawn_sidecar_process(app: &tauri::AppHandle, conn_state: &RuntimeConnection) -> Result<(), String> {
+    let port_str = conn_state
+        .base_url
+        .rsplit(':')
+        .next()
+        .filter(|s| s.chars().all(|c| c.is_ascii_digit()) && !s.is_empty())
+        .unwrap_or("43111");
+    let sidecar = app
+        .shell()
+        .sidecar("gemini-bots-runtime")
+        .map_err(|e| format!("Failed to resolve sidecar command: {e}"))?;
+    let data_dir = app
+        .path()
+        .app_local_data_dir()
+        .unwrap_or_else(|_| std::env::temp_dir().join("GeminiBots"));
+    let _ = std::fs::create_dir_all(&data_dir);
+    let (_rx, child) = sidecar
+        .env("GEMINI_BOTS_RUNTIME_PORT", port_str)
+        .env("GEMINI_BOTS_RUNTIME_TOKEN", &conn_state.token)
+        .env("GEMINI_BOTS_DATA_DIR", data_dir.to_string_lossy().to_string())
+        .env("GEMINI_BOTS_PARENT_PID", std::process::id().to_string())
+        .spawn()
+        .map_err(|e| format!("Failed to spawn sidecar: {e}"))?;
+
+    let pid = child.pid();
+    conn_state.quitting.store(false, Ordering::SeqCst);
+    conn_state.shutdown_http_sent.store(false, Ordering::SeqCst);
+    *lock_recover(&conn_state.sidecar_pid) = Some(pid);
+    #[cfg(windows)]
+    {
+        *lock_recover(&conn_state.job) = attach_pid_to_kill_on_close_job(pid);
+    }
+    *lock_recover(&conn_state.child) = Some(child);
+    Ok(())
+}
+
 pub struct RuntimeConnection {
     base_url: String,
     token: String,
@@ -420,25 +485,15 @@ async fn shutdown_connection_and_wait_opts(
     // and prematurely TerminateJobObject mid-WAL-checkpoint.
     let _shutdown_guard = state.shutdown_lock.lock().await;
 
-    let pid_opt = state
-        .sidecar_pid
-        .lock()
-        .ok()
-        .and_then(|g| *g)
-        .or_else(|| {
-            state
-                .child
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().map(|c| c.pid()))
-        });
+    let pid_opt = (*lock_recover(&state.sidecar_pid))
+        .or_else(|| lock_recover(&state.child).as_ref().map(|c| c.pid()));
 
     #[cfg(windows)]
-    let has_job = state.job.lock().ok().is_some_and(|g| g.is_some());
+    let has_job = lock_recover(&state.job).is_some();
     #[cfg(not(windows))]
     let has_job = false;
 
-    let has_child = state.child.lock().ok().is_some_and(|g| g.is_some());
+    let has_child = lock_recover(&state.child).is_some();
 
     if pid_opt.is_none() && !has_job && !has_child {
         return;
@@ -447,12 +502,12 @@ async fn shutdown_connection_and_wait_opts(
     #[cfg(windows)]
     let proc_handle = pid_opt.and_then(open_process_for_sync).map(Arc::new);
 
-    // 2) Attempt graceful HTTP shutdown with 3200ms timeout (allows auto Cloud handoff + WAL checkpoint).
+    // 2) Attempt graceful HTTP shutdown with 6500ms timeout (allows auto Cloud handoff + WAL checkpoint).
     let mut graceful_ok = false;
     if !state.shutdown_http_sent.swap(true, Ordering::SeqCst) && !state.base_url.is_empty() {
         if let Ok(client) = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_millis(400))
-            .timeout(std::time::Duration::from_millis(3200))
+            .timeout(std::time::Duration::from_millis(6500))
             .build()
         {
             let url = format!("{}/api/system/shutdown", state.base_url);
@@ -478,15 +533,9 @@ async fn shutdown_connection_and_wait_opts(
             .await
             .unwrap_or(false);
             if exited_gracefully {
-                if let Ok(mut j) = state.job.lock() {
-                    let _ = j.take();
-                }
-                if let Ok(mut c) = state.child.lock() {
-                    let _ = c.take();
-                }
-                if let Ok(mut p) = state.sidecar_pid.lock() {
-                    *p = None;
-                }
+                let _ = lock_recover(&state.job).take();
+                let _ = lock_recover(&state.child).take();
+                *lock_recover(&state.sidecar_pid) = None;
                 return;
             }
         }
@@ -496,11 +545,9 @@ async fn shutdown_connection_and_wait_opts(
 
     // 3) Drop/terminate JobGuard, call child.kill() if present, wait up to 1500ms, taskkill fallback.
     #[cfg(windows)]
-    let job_to_drop = state.job.lock().ok().and_then(|mut g| g.take());
-    let child_to_kill = state.child.lock().ok().and_then(|mut g| g.take());
-    if let Ok(mut p) = state.sidecar_pid.lock() {
-        *p = None;
-    }
+    let job_to_drop = lock_recover(&state.job).take();
+    let child_to_kill = lock_recover(&state.child).take();
+    *lock_recover(&state.sidecar_pid) = None;
 
     let _ = tokio::task::spawn_blocking(move || {
         #[cfg(windows)]
@@ -734,13 +781,11 @@ fn process_overlay_state_value(
         }
         if last_emitted.as_ref() != Some(&payload) {
             *last_emitted = Some(payload.clone());
-            let _ = overlay.emit("computer-overlay-state", payload.clone());
-            let _ = overlay.emit("computer-overlay-update", payload);
+            let _ = overlay.emit("computer-overlay-state", payload);
         }
     } else if *was_visible {
         let payload = enrich_overlay_payload(st, None, true);
-        let _ = overlay.emit("computer-overlay-state", payload.clone());
-        let _ = overlay.emit("computer-overlay-update", payload);
+        let _ = overlay.emit("computer-overlay-state", payload);
         let _ = overlay.hide();
         let _ = overlay.set_ignore_cursor_events(true);
         *was_visible = false;
@@ -857,9 +902,19 @@ fn open_screen_guide(
     state: tauri::State<'_, Arc<RuntimeConnection>>,
     guide: serde_json::Value,
 ) -> Result<(), String> {
-    if let Ok(mut g) = state.active_guide.lock() {
-        *g = Some(guide.clone());
-    }
+    *lock_recover(&state.active_guide) = Some(guide.clone());
+
+    let step_idx = guide.get("current_step").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let step_pt = guide
+        .get("steps")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.get(step_idx).or_else(|| arr.first()))
+        .and_then(|st| {
+            let tx = st.get("target_x").and_then(|v| v.as_i64())?;
+            let ty = st.get("target_y").and_then(|v| v.as_i64())?;
+            Some((tx, ty))
+        });
+    let target_mon = resolve_overlay_monitor(&app, step_pt);
 
     let hl = if let Some(existing) = app.get_webview_window("screen-guide-highlight") {
         existing
@@ -883,7 +938,7 @@ fn open_screen_guide(
     };
 
     exclude_window_from_capture(&hl);
-    if let Ok(Some(mon)) = app.primary_monitor() {
+    if let Some(ref mon) = target_mon {
         let sz = mon.size();
         let pos = mon.position();
         let _ = hl.set_position(PhysicalPosition::new(pos.x, pos.y));
@@ -916,7 +971,7 @@ fn open_screen_guide(
     };
 
     exclude_window_from_capture(&hud);
-    if let Ok(Some(mon)) = app.primary_monitor() {
+    if let Some(ref mon) = target_mon {
         let sf = mon.scale_factor();
         let sz = mon.size();
         let pos = mon.position();
@@ -970,6 +1025,20 @@ async fn prepare_for_update(
     let _ = state;
     shutdown_sidecar_and_wait(&app).await;
     Ok(())
+}
+
+#[tauri::command]
+async fn recover_sidecar_after_failed_update(
+    state: tauri::State<'_, Arc<RuntimeConnection>>,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    let already_alive = lock_recover(&state.child).is_some();
+    if already_alive {
+        state.quitting.store(false, Ordering::SeqCst);
+        state.shutdown_http_sent.store(false, Ordering::SeqCst);
+        return Ok(());
+    }
+    spawn_sidecar_process(&app, &state)
 }
 
 #[tauri::command]
@@ -1028,6 +1097,7 @@ pub fn run() {
             update_screen_guide,
             close_screen_guide,
             prepare_for_update,
+            recover_sidecar_after_failed_update,
             quit_app,
             restart_app,
         ])
@@ -1035,28 +1105,7 @@ pub fn run() {
             let handle = app.handle();
 
             // 1. Spawn the bundled Rust runtime sidecar + attach Windows Job Object + pass parent PID
-            if let Ok(sidecar) = app.shell().sidecar("gemini-bots-runtime") {
-                let data_dir = app
-                    .path()
-                    .app_local_data_dir()
-                    .unwrap_or_else(|_| std::env::temp_dir().join("GeminiBots"));
-                let _ = std::fs::create_dir_all(&data_dir);
-                if let Ok((_rx, child)) = sidecar
-                    .env("GEMINI_BOTS_RUNTIME_PORT", port.to_string())
-                    .env("GEMINI_BOTS_RUNTIME_TOKEN", &token)
-                    .env("GEMINI_BOTS_DATA_DIR", data_dir.to_string_lossy().to_string())
-                    .env("GEMINI_BOTS_PARENT_PID", std::process::id().to_string())
-                    .spawn()
-                {
-                    let pid = child.pid();
-                    *conn_state.sidecar_pid.lock().unwrap() = Some(pid);
-                    #[cfg(windows)]
-                    {
-                        *conn_state.job.lock().unwrap() = attach_pid_to_kill_on_close_job(pid);
-                    }
-                    *conn_state.child.lock().unwrap() = Some(child);
-                }
-            }
+            let _ = spawn_sidecar_process(handle, &conn_state);
 
             // 2. Create floating transparent frameless always-on-top Desktop Pet Companion window
             let pet_w = 260.0f64;
@@ -1077,6 +1126,7 @@ pub fn run() {
             .visible(false)
             .build()
             {
+                exclude_window_from_capture(&pet);
                 if let Ok(Some(mon)) = app.primary_monitor() {
                     let sf = mon.scale_factor();
                     let sz = mon.size();

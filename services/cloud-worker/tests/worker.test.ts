@@ -437,4 +437,114 @@ describe('Cloudflare Worker & Durable Workflow Execution', () => {
     expect(completeCall!.body.pending_patches[0].id).toBe(cachedPatchId);
     expect(completeCall!.body.pending_patches[0].content).toBe('export function answer() { return 42; }');
   });
+
+  it('terminates workflow via signed endpoint, preserves literal $ patterns in edit_workspace_file, and supports externalized files', async () => {
+    let terminatedId: string | null = null;
+    const fakeEnv: CloudWorkerEnv = {
+      CLOUD_WORKER_SECRET: 'sec_term_test',
+      CLOUD_RUN_WORKFLOW: {
+        create: async ({ id }: any) => ({ id, status: async () => ({ status: 'queued' }) }),
+        get: async (id: string) => ({
+          id,
+          status: async () => ({ status: 'running' }),
+          terminate: async () => {
+            terminatedId = id;
+          },
+        }),
+      },
+    };
+    const handler = createWorkerHandler();
+    const termPath = '/v1/worker/runs/crun_term_1/terminate';
+    const hdrs = await signWorkerRequestWeb('sec_term_test', 'POST', termPath, '{}');
+    const termResp = await handler.fetch(
+      new Request(`https://worker.example.workers.dev${termPath}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...hdrs },
+        body: '{}',
+      }),
+      fakeEnv,
+    );
+    expect(termResp.status).toBe(200);
+    expect(terminatedId).toBe('crun_term_1');
+
+    let llmCalls = 0;
+    let completePayload: any = null;
+    const extFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const body = init?.body ? JSON.parse(String(init.body)) : null;
+      if (url.endsWith('/control')) {
+        return new Response(JSON.stringify({ ok: true, status: 'running', canceled: false }), { status: 200 });
+      }
+      if (url.includes('/file?path=src%2Fmoney.ts')) {
+        return new Response(JSON.stringify({ ok: true, path: 'src/money.ts', content: 'export const price = "$1";\n' }), { status: 200 });
+      }
+      if (url.endsWith('/llm-turn')) {
+        llmCalls++;
+        if (llmCalls === 1) {
+          // Verify trailing duplicate history user prompt was deduplicated
+          expect(body.messages.filter((m: any) => m.role === 'user')).toHaveLength(1);
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              content: '',
+              reasoning: '',
+              tool_calls: [
+                {
+                  id: 'tc_dollar',
+                  type: 'function',
+                  function: {
+                    name: 'edit_workspace_file',
+                    arguments: JSON.stringify({ path: 'src/money.ts', target: '"$1"', replacement: '"$$100 $&"' }),
+                  },
+                },
+              ],
+              usage: { total_tokens: 40 },
+              finish_reason: 'tool_calls',
+              provider_tier: 'tier3-core',
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            content: 'Updated literal dollar pattern.',
+            reasoning: '',
+            tool_calls: [],
+            usage: { total_tokens: 20 },
+            finish_reason: 'stop',
+            provider_tier: 'tier3-core',
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith('/complete')) completePayload = body;
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    const step: WorkflowStep = {
+      do: async (_n: any, a: any, b?: any) => (typeof a === 'function' ? a() : b()),
+      sleep: async () => {},
+    };
+    const wfOut = await runDurableCloudWorkflow(
+      {
+        run_id: 'crun_ext_1',
+        conversation_id: 'conv_1',
+        user_id: 'usr_1',
+        model_id: 'gemini-4-kripton',
+        effort: 'low',
+        execution_mode: 'execute',
+        permission_profile: 'auto_approve',
+        user_prompt: 'Update price',
+        history: [{ role: 'user', content: 'Update price' }],
+        workspace_context: { workspace_name: 'repo', tree_lines: ['src/money.ts'], files_external: true, files: [] },
+        callback_base_url: 'https://api.example.com',
+      },
+      fakeEnv,
+      step,
+      extFetch,
+    );
+    expect(wfOut.status).toBe('completed');
+    expect(completePayload.pending_patches[0].content).toBe('export const price = "$$100 $&";\n');
+  });
 });

@@ -324,7 +324,20 @@ pub fn model_supports_vision(model_id: &str) -> bool {
     let stripped = lower
         .strip_prefix("google/")
         .or_else(|| lower.strip_prefix("anthropic/"))
+        .or_else(|| lower.strip_prefix("openai/"))
         .unwrap_or(&lower);
+    if matches!(
+        stripped,
+        "gemini-4-kripton"
+            | "gemini-4-ultra"
+            | "gemini-4-carbon"
+            | "gemini-4-neon"
+            | "gemini-4-argon"
+            | "gemini-4-lite"
+    ) {
+        return false;
+    }
+    let short = stripped.rsplit('/').next().unwrap_or(stripped);
     matches!(
         stripped,
         "gemini-4-hydrogen"
@@ -332,7 +345,22 @@ pub fn model_supports_vision(model_id: &str) -> bool {
             | "claude-fable-5-2"
             | "gemini-4-vision"
             | "gemini-4-apex"
-    ) || lower.contains("-vl-")
+    ) || short.starts_with("gpt-4o")
+        || short.starts_with("gpt-4.1")
+        || short.starts_with("gpt-5")
+        || short == "o3"
+        || short.starts_with("o3-")
+        || short.starts_with("o4-mini")
+        || short.starts_with("claude-3")
+        || short.starts_with("claude-4")
+        || short.starts_with("claude-5")
+        || short.starts_with("claude-sonnet-4")
+        || short.starts_with("claude-opus-4")
+        || short.starts_with("claude-haiku-4")
+        || short.starts_with("gemini-1.5")
+        || short.starts_with("gemini-2")
+        || short.starts_with("gemini-3")
+        || lower.contains("-vl-")
         || lower.contains("vision")
         || lower.contains("omni")
         || lower.ends_with("-vl")
@@ -2008,7 +2036,7 @@ fn apply_studio_reasoning_params(
         }
     } else if matches!(
         effective_kind,
-        "openai" | "openai_compat" | "azure_openai" | "deepseek" | "xai" | "ollama" | "lmstudio"
+        "openai" | "openai_compat" | "azure_openai" | "deepseek" | "xai" | "ollama" | "ollama_local" | "lmstudio" | "lmstudio_local"
     ) {
         let requested = if opts.disable_thinking {
             Some("off".to_string())
@@ -2032,7 +2060,7 @@ fn apply_studio_reasoning_params(
                 || lower_m.contains("mistral")
                 || lower_m.contains("mixtral");
             if explicit == "off" {
-                if effective_kind == "ollama" {
+                if matches!(effective_kind, "ollama" | "ollama_local") {
                     body["think"] = json!(false);
                     body["chat_template_kwargs"] = json!({ "enable_thinking": false });
                 } else if lower_m.contains("qwen") || lower_m.contains("glm") || lower_m.contains("deepseek") || lower_m.contains("minimax") {
@@ -2041,7 +2069,7 @@ fn apply_studio_reasoning_params(
                     body["reasoning_effort"] = json!("none");
                 }
             } else if supports_r || (effective_kind == "openai_compat" && !is_known_non_reasoning) {
-                if effective_kind == "ollama" {
+                if matches!(effective_kind, "ollama" | "ollama_local") {
                     body["think"] = json!(true);
                 } else {
                     let upstream_eff = match explicit.as_str() {
@@ -2134,7 +2162,10 @@ fn apply_safe_studio_sampling(
     let lower_m = effective_model_id.to_ascii_lowercase();
     let short_m = lower_m.rsplit('/').next().unwrap_or(&lower_m);
     let fixed_temp_reasoning = matches!(effective_kind, "openai" | "azure_openai")
-        && (short_m.starts_with("o1") || short_m.starts_with("o3") || short_m.starts_with("o4"));
+        && (short_m.starts_with("o1")
+            || short_m.starts_with("o3")
+            || short_m.starts_with("o4")
+            || (short_m.starts_with("gpt-5") && body.get("reasoning_effort").and_then(|v| v.as_str()) != Some("none")));
     if fixed_temp_reasoning {
         return;
     }
@@ -2440,14 +2471,65 @@ where
                     }
                 } else if m.role == "tool" {
                     let tcid = m.tool_call_id.clone().unwrap_or_else(|| "call_1".into());
+                    let tool_block = json!({
+                        "type": "tool_result",
+                        "tool_use_id": tcid,
+                        "content": m.content,
+                    });
+                    if let Some(last) = anth_msgs.last_mut() {
+                        if last.get("role").and_then(|v| v.as_str()) == Some("user")
+                            && last
+                                .get("content")
+                                .and_then(|v| v.as_array())
+                                .is_some_and(|arr| {
+                                    arr.first()
+                                        .and_then(|x| x.get("type"))
+                                        .and_then(|t| t.as_str())
+                                        == Some("tool_result")
+                                })
+                        {
+                            if let Some(arr) = last.get_mut("content").and_then(|v| v.as_array_mut()) {
+                                arr.push(tool_block);
+                            }
+                            continue;
+                        }
+                    }
                     anth_msgs.push(json!({
                         "role": "user",
-                        "content": [{
-                            "type": "tool_result",
-                            "tool_use_id": tcid,
-                            "content": m.content,
-                        }]
+                        "content": [tool_block]
                     }));
+                } else if let Some(ref parts) = m.content_parts {
+                    let mut anth_parts = Vec::new();
+                    for p in parts {
+                        match p.get("type").and_then(|v| v.as_str()) {
+                            Some("text") => {
+                                if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
+                                    anth_parts.push(json!({ "type": "text", "text": t }));
+                                }
+                            }
+                            Some("image_url") => {
+                                if let Some(url_str) = p.pointer("/image_url/url").and_then(|v| v.as_str()) {
+                                    if let Some(rest) = url_str.strip_prefix("data:") {
+                                        if let Some((meta, b64)) = rest.split_once(";base64,") {
+                                            anth_parts.push(json!({
+                                                "type": "image",
+                                                "source": {
+                                                    "type": "base64",
+                                                    "media_type": meta,
+                                                    "data": b64
+                                                }
+                                            }));
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if anth_parts.is_empty() {
+                        anth_parts.push(json!({ "type": "text", "text": m.content }));
+                    }
+                    anth_msgs.push(json!({ "role": "user", "content": anth_parts }));
                 } else {
                     anth_msgs.push(json!({
                         "role": "user",
@@ -2728,14 +2810,63 @@ where
                         .and_then(|id| tool_id_to_name.get(id))
                         .cloned()
                         .unwrap_or_else(|| "tool".into());
+                    let resp_part = json!({
+                        "functionResponse": {
+                            "name": fn_name,
+                            "response": { "result": m.content }
+                        }
+                    });
+                    if let Some(last) = contents.last_mut() {
+                        if last.get("role").and_then(|v| v.as_str()) == Some("user")
+                            && last
+                                .get("parts")
+                                .and_then(|v| v.as_array())
+                                .is_some_and(|arr| {
+                                    arr.first().and_then(|x| x.get("functionResponse")).is_some()
+                                })
+                        {
+                            if let Some(arr) = last.get_mut("parts").and_then(|v| v.as_array_mut()) {
+                                arr.push(resp_part);
+                            }
+                            continue;
+                        }
+                    }
                     contents.push(json!({
                         "role": "user",
-                        "parts": [{
-                            "functionResponse": {
-                                "name": fn_name,
-                                "response": { "result": m.content }
+                        "parts": [resp_part]
+                    }));
+                } else if let Some(ref parts) = m.content_parts {
+                    let mut gem_parts = Vec::new();
+                    for p in parts {
+                        match p.get("type").and_then(|v| v.as_str()) {
+                            Some("text") => {
+                                if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
+                                    gem_parts.push(json!({ "text": t }));
+                                }
                             }
-                        }]
+                            Some("image_url") => {
+                                if let Some(url_str) = p.pointer("/image_url/url").and_then(|v| v.as_str()) {
+                                    if let Some(rest) = url_str.strip_prefix("data:") {
+                                        if let Some((meta, b64)) = rest.split_once(";base64,") {
+                                            gem_parts.push(json!({
+                                                "inlineData": {
+                                                    "mimeType": meta,
+                                                    "data": b64
+                                                }
+                                            }));
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if gem_parts.is_empty() {
+                        gem_parts.push(json!({ "text": m.content }));
+                    }
+                    contents.push(json!({
+                        "role": "user",
+                        "parts": gem_parts
                     }));
                 } else {
                     contents.push(json!({
@@ -2959,12 +3090,23 @@ where
                 })
                 .collect();
 
+            let lower_m = effective_model_id.to_ascii_lowercase();
+            let short_m = lower_m.rsplit('/').next().unwrap_or(&lower_m);
+            let use_max_completion_tokens = matches!(effective_kind.as_str(), "openai" | "azure_openai")
+                && (short_m.starts_with("o1")
+                    || short_m.starts_with("o3")
+                    || short_m.starts_with("o4")
+                    || short_m.starts_with("gpt-5"));
             let mut body = json!({
                 "model": effective_model_id,
                 "messages": oai_msgs,
-                "max_tokens": max_tokens,
                 "stream": true,
             });
+            if use_max_completion_tokens {
+                body["max_completion_tokens"] = json!(max_tokens);
+            } else {
+                body["max_tokens"] = json!(max_tokens);
+            }
             apply_studio_reasoning_params(&mut body, &effective_kind, &effective_model_id, &opts);
             apply_safe_studio_sampling(&mut body, &effective_kind, &effective_model_id, temperature.map(f64::from));
             if !tools.is_empty() {
@@ -3436,6 +3578,10 @@ mod tests {
         assert!(!model_supports_vision("gemini-4-carbon"));
         assert!(!model_supports_vision("gemini-4-neon"));
         assert!(!model_supports_vision("gemini-4-argon"));
+        assert!(model_supports_vision("gpt-4o"));
+        assert!(model_supports_vision("gpt-5"));
+        assert!(model_supports_vision("claude-sonnet-4-5"));
+        assert!(model_supports_vision("gemini-2.5-pro"));
         assert_eq!(resolve_studio_model_route("gemini-4-ultra").display_id, "gemini-4-kripton");
         assert_eq!(resolve_studio_model_route("gemini-4-apex").display_id, "claude-opus-5-5");
         assert_eq!(resolve_studio_model_route("gemini-4-vision").display_id, "claude-fable-5-2");

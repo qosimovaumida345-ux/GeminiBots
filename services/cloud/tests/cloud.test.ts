@@ -3308,5 +3308,165 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       await db.close();
     }
   });
+
+  it('preserves active cloudflare_workflow runs across boot, offloads >720KB workspaces to DB, streams worker LLM turns without double billing, and gates prod PKCE', async () => {
+    const { signWorkerRequest } = await import('../src/workerBridge.js');
+    const db = await createDatabase();
+    let capturedDispatchPayload: any = null;
+    const workerFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/v1/worker/runs/dispatch')) {
+        capturedDispatchPayload = JSON.parse(String(init?.body || '{}'));
+        return new Response(
+          JSON.stringify({ ok: true, accepted: true, run_id: capturedDispatchPayload.run_id, workflow_id: 'wf_reattach_1' }),
+          { status: 202, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.startsWith('https://integrate.api.nvidia.com/v1')) {
+        const enc = new TextEncoder();
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(enc.encode('data: {"choices":[{"delta":{"content":"<think>check plan</think>Done!"}}]}\n\n'));
+            controller.enqueue(enc.encode('data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"total_tokens":150}}\n\n'));
+            controller.enqueue(enc.encode('data: [DONE]\n\n'));
+            controller.close();
+          },
+        });
+        return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      }
+      if (url.endsWith('/healthz')) {
+        return new Response(JSON.stringify({ ok: true, version: '1.1.0' }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    // Seed an active cloudflare_workflow run BEFORE boot: must survive restart!
+    await db.query(`INSERT INTO users(id, email, display_name) VALUES ('usr_wf', 'wf@gmail.com', 'WF User')`);
+    await db.query(
+      `INSERT INTO runs(id, user_id, idempotency_key, model_id, status, last_seq, worker_mode, last_heartbeat_at)
+       VALUES ('crun_wf_alive', 'usr_wf', 'idem_wf_alive', 'gemini-4-kripton', 'running', 2, 'cloudflare_workflow', NOW())`,
+    );
+
+    const app = await buildCloudApp(db, {
+      verifyGoogleToken: async () => ({ email: 'wf@gmail.com', name: 'WF User' }),
+      fetchFn: workerFetch,
+      cloudRunOptions: {
+        workerUrl: 'https://worker.example.workers.dev',
+        workerSecret: 'sec_wave1_test',
+        sandboxAuthToken: 'super-secret-sandbox-token',
+      },
+    });
+
+    try {
+      const aliveRow = await db.query<any>(`SELECT status FROM runs WHERE id = 'crun_wf_alive'`);
+      expect(aliveRow.rows[0].status).toBe('running');
+
+      const authRes = await app.inject({
+        method: 'POST',
+        url: '/v1/auth/google',
+        payload: { id_token: 'wf', client_app: 'gemini-bots-desktop', client_version: '1.4.3' },
+      });
+      const auth = authRes.json();
+
+      // Oversized >720KB workspace must offload files to DB & strip sandbox_auth_token from dispatch payload
+      const bigBody = 'x'.repeat(400_000);
+      const bigStartPayload = {
+        idempotency_key: 'idem_big_ws_1',
+        model_id: 'gemini-4-kripton',
+        user_prompt: 'Inspect big workspace',
+        workspace_context: {
+          workspace_name: 'big-repo',
+          tree_lines: ['src/a.ts', 'src/b.ts', 'src/c.ts'],
+          files: [
+            { path: 'src/a.ts', content: bigBody },
+            { path: 'src/b.ts', content: bigBody },
+            { path: 'src/c.ts', content: 'export const ok = true;\n' },
+          ],
+        },
+      };
+      const startRes = await app.inject({
+        method: 'POST',
+        url: '/v1/ai/runs',
+        headers: proofHeaders(auth, 'POST', '/v1/ai/runs', bigStartPayload),
+        payload: bigStartPayload,
+      });
+      expect(startRes.statusCode).toBe(201);
+      const runId = startRes.json().run.id;
+      expect(capturedDispatchPayload).toBeTruthy();
+      expect(capturedDispatchPayload.sandbox_auth_token).toBeUndefined();
+      expect(Buffer.byteLength(JSON.stringify(capturedDispatchPayload), 'utf8')).toBeLessThanOrEqual(720 * 1024);
+      expect(capturedDispatchPayload.workspace_context.files_external).toBe(true);
+
+      // Worker signed endpoints serve files & patch events cleanly
+      const filesPath = `/v1/internal/worker/runs/${runId}/files`;
+      const filesRes = await app.inject({
+        method: 'GET',
+        url: filesPath,
+        headers: signWorkerRequest('sec_wave1_test', 'GET', filesPath, ''),
+      });
+      expect(filesRes.statusCode).toBe(200);
+      expect(filesRes.json().total).toBe(3);
+
+      // Streaming /llm-turn splits <think> and avoids double token billing on complete
+      const turnPath = `/v1/internal/worker/runs/${runId}/llm-turn`;
+      const turnBody = {
+        model_id: 'gemini-4-kripton',
+        messages: [{ role: 'user', content: 'Check' }],
+      };
+      const turnRes = await app.inject({
+        method: 'POST',
+        url: turnPath,
+        headers: {
+          'Content-Type': 'application/json',
+          ...signWorkerRequest('sec_wave1_test', 'POST', turnPath, JSON.stringify(turnBody)),
+        },
+        payload: turnBody,
+      });
+      expect(turnRes.statusCode).toBe(200);
+      expect(turnRes.json().content).toBe('Done!');
+      expect(turnRes.json().reasoning).toContain('check plan');
+
+      const compPath = `/v1/internal/worker/runs/${runId}/complete`;
+      const compBody = { final_text: 'Done!', total_tokens: 150, pending_patches: [] };
+      const compRes = await app.inject({
+        method: 'POST',
+        url: compPath,
+        headers: {
+          'Content-Type': 'application/json',
+          ...signWorkerRequest('sec_wave1_test', 'POST', compPath, JSON.stringify(compBody)),
+        },
+        payload: compBody,
+      });
+      expect(compRes.statusCode).toBe(200);
+
+      const qAfter = await app.inject({
+        method: 'GET',
+        url: '/v1/account/quota',
+        headers: proofHeaders(auth, 'GET', '/v1/account/quota'),
+      });
+      expect(qAfter.json().tokens_used_today).toBe(150);
+
+      // Prod gate on /v1/auth/pkce/authorize
+      const prevNodeEnv = process.env.NODE_ENV;
+      process.env.NODE_ENV = 'production';
+      try {
+        const blockedPkce = await app.inject({
+          method: 'POST',
+          url: '/v1/auth/pkce/authorize',
+          payload: {
+            email: 'attacker@evil.test',
+            code_challenge: 'challenge_123456',
+            redirect_uri: 'http://127.0.0.1:43111/cb',
+          },
+        });
+        expect(blockedPkce.statusCode).toBe(403);
+      } finally {
+        process.env.NODE_ENV = prevNodeEnv;
+      }
+    } finally {
+      await app.close();
+      await db.close();
+    }
+  });
 });
 

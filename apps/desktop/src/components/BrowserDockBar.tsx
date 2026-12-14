@@ -188,12 +188,23 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
         }
         if (!res.inspect.active) {
           setSession(null);
+          setOpenTabs([]);
+        } else {
+          if (res.inspect.profile_id && !userPickedProfileRef.current && !selectedProfileId && !internalProfileId) {
+            setInternalProfileId(res.inspect.profile_id);
+            onSelectProfileId?.(res.inspect.profile_id);
+          }
+          const liveInspectUrl = res.inspect.active_url || res.inspect.url;
+          if (liveInspectUrl && !userEditedUrlRef.current) {
+            setUrlInput(liveInspectUrl);
+          }
+          void refreshTabs();
         }
       }
     } catch {
       // Non-fatal inspect poll miss
     }
-  }, [client]);
+  }, [client, selectedProfileId, internalProfileId, onSelectProfileId, refreshTabs]);
 
   useEffect(() => {
     void refreshProfiles();
@@ -359,6 +370,7 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
           setClonedChromeNotice(null);
         }
         const usedPid = res.profile?.id || res.session?.profile_id;
+        await refreshProfiles();
         if (usedPid) {
           selectProfile(usedPid);
           setSessionAllowedIds((prev) => ({ ...prev, [usedPid]: true }));
@@ -369,7 +381,6 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
         if (res.inspect) setInspect(res.inspect);
         await refreshTabs();
         await refreshInspect();
-        await refreshProfiles();
       } else if (res.message) {
         setSmartConnectNotice(res.message);
       }

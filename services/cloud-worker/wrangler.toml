@@ -4,7 +4,7 @@ compatibility_date = "2026-12-11"
 compatibility_flags = ["nodejs_compat"]
 
 [vars]
-WORKER_VERSION = "1.0.0"
+WORKER_VERSION = "1.1.0"
 CLOUD_PUBLIC_BASE_URL = "https://gemini-bots-api.onrender.com"
 
 [observability]

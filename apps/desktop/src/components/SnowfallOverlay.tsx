@@ -490,18 +490,26 @@ export const SnowfallOverlay: React.FC<SnowfallOverlayProps> = ({
       if (!cachedComposerEl || !cachedComposerEl.isConnected) {
         cachedComposerEl = document.querySelector('.composer-shell');
       }
-      if (!cachedComposerEl) {
+      if (!cachedComposerEl || !cachedComposerEl.isConnected || cachedComposerEl.getClientRects().length === 0) {
+        cachedComposerEl = null;
         cachedComposerRect = null;
         return null;
       }
       const r = cachedComposerEl.getBoundingClientRect();
       cachedComposerRect =
-        r.width > 80 && r.bottom > 0 && r.top < height ? r : null;
+        r.width > 80 && r.height > 20 && r.bottom > 0 && r.top < height ? r : null;
       return cachedComposerRect;
     };
 
     const refreshComposerRect = (nowMs: number) => {
-      if (lastRectQueryMs > 0 && nowMs - lastRectQueryMs < 1200) {
+      // Immediately drop cached composer bounds on view switches so snowdrift never lingers over Models/Mission Control
+      if (cachedComposerEl && (!cachedComposerEl.isConnected || cachedComposerEl.getClientRects().length === 0)) {
+        cachedComposerEl = null;
+        cachedComposerRect = null;
+        lastRectQueryMs = 0;
+        return null;
+      }
+      if (lastRectQueryMs > 0 && nowMs - lastRectQueryMs < 250) {
         return cachedComposerRect;
       }
       lastRectQueryMs = nowMs;

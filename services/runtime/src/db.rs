@@ -4,6 +4,7 @@ use rusqlite::{params, Connection, OpenFlags};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+#[derive(Clone)]
 pub struct Database {
     pub path: PathBuf,
     pub conn: Arc<Mutex<Connection>>,
@@ -428,6 +429,8 @@ CREATE TABLE IF NOT EXISTS run_metrics (
 );
 CREATE INDEX IF NOT EXISTS idx_run_metrics_created_at ON run_metrics(created_at);
 CREATE INDEX IF NOT EXISTS idx_run_metrics_workspace ON run_metrics(workspace_root);
+CREATE INDEX IF NOT EXISTS idx_runs_conv_started ON runs(conversation_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_conv_created ON messages(conversation_id, created_at ASC);
 
 CREATE TABLE IF NOT EXISTS workspace_worktrees (
     id TEXT PRIMARY KEY,

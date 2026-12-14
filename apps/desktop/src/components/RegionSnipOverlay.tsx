@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Camera, Loader2, RotateCcw, X } from 'lucide-react';
-import type { CaptureRegionRect, RuntimeApiClient } from '../lib/runtime';
+import { isTauriEnvironment, type CaptureRegionRect, type RuntimeApiClient } from '../lib/runtime';
 
 export interface RegionSnipOverlayProps {
   open: boolean;
@@ -90,11 +90,25 @@ export const RegionSnipOverlay: React.FC<RegionSnipOverlayProps> = ({
   };
 
   const handleCapture = async () => {
+    const dpr =
+      typeof window !== 'undefined' && window.devicePixelRatio > 0
+        ? window.devicePixelRatio
+        : 1;
+    let originX = Math.round((window.screenX || 0) * dpr);
+    let originY = Math.round((window.screenY || 0) * dpr);
+    if (isTauriEnvironment()) {
+      try {
+        const { getCurrentWindow } = await import('@tauri-apps/api/window');
+        const pos = await getCurrentWindow().innerPosition();
+        originX = pos.x;
+        originY = pos.y;
+      } catch {}
+    }
     const cleanRect: CaptureRegionRect = {
-      x: Math.max(0, Math.round(rect.x)),
-      y: Math.max(0, Math.round(rect.y)),
-      width: Math.max(1, Math.round(rect.width)),
-      height: Math.max(1, Math.round(rect.height)),
+      x: Math.round(originX + rect.x * dpr),
+      y: Math.round(originY + rect.y * dpr),
+      width: Math.max(1, Math.round(rect.width * dpr)),
+      height: Math.max(1, Math.round(rect.height * dpr)),
     };
     setBusy(true);
     setError('');

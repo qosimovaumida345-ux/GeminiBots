@@ -20,6 +20,7 @@ export function signAccessToken(
   const payloadObj: Record<string, unknown> = {
     sub: userId,
     email,
+    aud: 'gemini-minis-cloud',
     exp: Math.floor(Date.now() / 1000) + ttlSeconds,
   };
   if (deviceId) {
@@ -56,6 +57,9 @@ export function verifyAccessToken(token: string): { sub: string; email: string; 
       typeof decoded.email !== 'string' ||
       decoded.email.length === 0
     ) {
+      return null;
+    }
+    if (decoded.aud !== undefined && decoded.aud !== 'gemini-minis-cloud') {
       return null;
     }
     if (decoded.exp < Math.floor(Date.now() / 1000)) {
@@ -168,12 +172,40 @@ export function computePkceChallenge(verifier: string): string {
   return crypto.createHash('sha256').update(verifier).digest('base64url');
 }
 
+export function isAllowedPkceRedirectUri(raw: string): boolean {
+  const val = String(raw || '').trim();
+  if (!val || val.length > 512) return false;
+  try {
+    const u = new URL(val);
+    if (u.protocol === 'gemini-bots:' || u.protocol === 'gemini-minis:' || u.protocol === 'app:') {
+      return true;
+    }
+    if (u.protocol === 'http:' && (u.hostname === '127.0.0.1' || u.hostname === 'localhost')) {
+      return true;
+    }
+    if (
+      u.protocol === 'https:' &&
+      (u.hostname === 'geminiminis.app' ||
+        u.hostname === 'www.geminiminis.app' ||
+        u.hostname === 'qosimovaumida.github.io')
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 export async function createPkceCode(
   db: DbAdapter,
   userId: string,
   codeChallenge: string,
   redirectUri: string,
 ): Promise<string> {
+  if (!isAllowedPkceRedirectUri(redirectUri)) {
+    throw new Error('Disallowed PKCE redirect_uri');
+  }
   const code = `pkce_${crypto.randomBytes(16).toString('hex')}`;
   const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
   await db.query(

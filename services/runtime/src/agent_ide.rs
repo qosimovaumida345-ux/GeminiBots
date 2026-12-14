@@ -1791,7 +1791,7 @@ pub async fn build_mission_control_snapshot(
         let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
         let mut stmt_r = conn.prepare(
             "SELECT r.id, r.conversation_id, r.bot_id, COALESCE(b.name, r.bot_id), r.model_id,
-                    r.status, r.execution_mode, r.started_at, r.ended_at, c.title
+                    r.status, r.execution_mode, r.started_at, r.ended_at, c.title, r.error_message
              FROM runs r
              LEFT JOIN bots b ON b.id = r.bot_id
              LEFT JOIN conversations c ON c.id = r.conversation_id
@@ -1810,6 +1810,7 @@ pub async fn build_mission_control_snapshot(
                     "started_at": r.get::<_, String>(7)?,
                     "ended_at": r.get::<_, Option<String>>(8)?,
                     "conversation_title": r.get::<_, Option<String>>(9)?,
+                    "error_message": r.get::<_, Option<String>>(10)?,
                 }))
             })?
             .filter_map(|x| x.ok())

@@ -415,17 +415,16 @@ pub fn prepare_patch(
     new_content: &str,
 ) -> Result<PatchProposal> {
     let abs = resolve_within_workspace(workspace_root, requested_path)?;
-    let original = if abs.exists() {
-        let b = std::fs::read(&abs)?;
-        decode_lossy_utf8_or_cp1251(&b)
-    } else {
-        String::new()
-    };
-    let base_sha = if abs.exists() {
-        Some(sha256_bytes(original.as_bytes()))
+    let raw_bytes = if abs.exists() {
+        Some(std::fs::read(&abs)?)
     } else {
         None
     };
+    let original = raw_bytes
+        .as_deref()
+        .map(decode_lossy_utf8_or_cp1251)
+        .unwrap_or_default();
+    let base_sha = raw_bytes.as_deref().map(sha256_bytes);
 
     let rel = abs
         .strip_prefix(crate::security::dunce_canonicalize(workspace_root)?)
@@ -481,9 +480,23 @@ pub fn apply_patch(
     if let Some(parent) = abs.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = abs.with_extension("tmp.geminibots");
-    std::fs::write(&tmp, new_content.as_bytes())?;
-    std::fs::rename(&tmp, &abs)?;
+    static ATOMIC_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_name = format!(
+        ".{}.{}.{}.tmp.geminibots",
+        abs.file_name().and_then(|s| s.to_str()).unwrap_or("patch"),
+        std::process::id(),
+        seq
+    );
+    let tmp = abs.with_file_name(tmp_name);
+    if let Err(err) = std::fs::write(&tmp, new_content.as_bytes()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    if let Err(err) = std::fs::rename(&tmp, &abs) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     crate::checkpoints::record_runtime_write(workspace_root, &abs);
     Ok(sha256_bytes(new_content.as_bytes()))
 }
@@ -984,9 +997,13 @@ pub fn check_pre_tool_hooks_in_workspace(
             }
         }
     }
-    if matches!(tool_name, "apply_patch" | "edit_file_block" | "edit_file_lines") {
+    if matches!(
+        tool_name,
+        "apply_patch" | "edit_file_block" | "edit_file_lines" | "edit_file_hashed" | "write_file"
+    ) {
         let text = args
             .get("new_content")
+            .or_else(|| args.get("content"))
             .or_else(|| args.get("replacement"))
             .and_then(|v| v.as_str())
             .unwrap_or("");
@@ -1444,11 +1461,19 @@ where
     let out_task = tokio::spawn(async move {
         let mut buf = String::new();
         if let Some(s) = stdout {
-            let mut lines = BufReader::new(s).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut reader = BufReader::new(s);
+            let mut raw = Vec::new();
+            while let Ok(n) = reader.read_until(b'\n', &mut raw).await {
+                if n == 0 {
+                    break;
+                }
+                let line = decode_lossy_utf8_or_cp1251(&raw)
+                    .trim_end_matches(&['\r', '\n'][..])
+                    .to_string();
                 on_chunk_out("stdout", &line);
                 buf.push_str(&line);
                 buf.push('\n');
+                raw.clear();
             }
         }
         buf
@@ -1456,11 +1481,19 @@ where
     let err_task = tokio::spawn(async move {
         let mut buf = String::new();
         if let Some(s) = stderr {
-            let mut lines = BufReader::new(s).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut reader = BufReader::new(s);
+            let mut raw = Vec::new();
+            while let Ok(n) = reader.read_until(b'\n', &mut raw).await {
+                if n == 0 {
+                    break;
+                }
+                let line = decode_lossy_utf8_or_cp1251(&raw)
+                    .trim_end_matches(&['\r', '\n'][..])
+                    .to_string();
                 on_chunk_err("stderr", &line);
                 buf.push_str(&line);
                 buf.push('\n');
+                raw.clear();
             }
         }
         buf
@@ -1470,6 +1503,17 @@ where
     let mut canceled = false;
     let mut timed_out = false;
 
+    let wait_cancel = async {
+        loop {
+            if *cancel_rx.borrow() {
+                break;
+            }
+            if cancel_rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
     let status = tokio::select! {
         res = child.wait() => Some(res?),
         _ = tokio::time::sleep(timeout) => {
@@ -1477,11 +1521,9 @@ where
             let _ = child.kill().await;
             None
         }
-        _ = cancel_rx.changed() => {
-            if *cancel_rx.borrow() {
-                canceled = true;
-                let _ = child.kill().await;
-            }
+        _ = wait_cancel => {
+            canceled = true;
+            let _ = child.kill().await;
             None
         }
     };
@@ -1526,7 +1568,7 @@ impl Drop for JobGuard {
 }
 
 #[cfg(windows)]
-pub fn attach_to_kill_on_close_job(pid: u32) -> Option<JobGuard> {
+fn attach_job_internal(pid: u32, with_limits: bool) -> Option<JobGuard> {
     use std::mem::size_of;
     use std::ptr;
     use windows_sys::Win32::Foundation::CloseHandle;
@@ -1544,17 +1586,20 @@ pub fn attach_to_kill_on_close_job(pid: u32) -> Option<JobGuard> {
             return None;
         }
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
-            | JOB_OBJECT_LIMIT_PROCESS_MEMORY;
-        info.BasicLimitInformation.ActiveProcessLimit = 64;
-        info.ProcessMemoryLimit = 2usize * 1024 * 1024 * 1024;
-        let mut ok_set = SetInformationJobObject(
-            job,
-            JobObjectExtendedLimitInformation,
-            &info as *const _ as *const _,
-            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        );
+        let mut ok_set = 0;
+        if with_limits {
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+                | JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+            info.BasicLimitInformation.ActiveProcessLimit = 128;
+            info.ProcessMemoryLimit = 8usize * 1024 * 1024 * 1024;
+            ok_set = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const _,
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+        }
         if ok_set == 0 {
             let mut fallback: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
             fallback.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -1582,6 +1627,17 @@ pub fn attach_to_kill_on_close_job(pid: u32) -> Option<JobGuard> {
         }
         Some(JobGuard(job))
     }
+}
+
+#[cfg(windows)]
+pub fn attach_to_kill_on_close_job(pid: u32) -> Option<JobGuard> {
+    attach_job_internal(pid, true)
+}
+
+/// Attaches kill-on-job-close without memory/process caps for GPU/Chromium child trees.
+#[cfg(windows)]
+pub fn attach_to_kill_on_close_job_unlimited(pid: u32) -> Option<JobGuard> {
+    attach_job_internal(pid, false)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1921,11 +1977,16 @@ pub async fn resolve_git_conflict_async(
                             .await
                             {
                                 if let Ok(completion) = res {
-                                    let cleaned = completion
-                                        .content
-                                        .trim()
-                                        .trim_start_matches("```")
-                                        .trim_end_matches("```")
+                                    let trimmed = completion.content.trim();
+                                    let without_open = if let Some(rest) = trimmed.strip_prefix("```") {
+                                        rest.split_once('\n').map(|(_, body)| body).unwrap_or(rest)
+                                    } else {
+                                        trimmed
+                                    };
+                                    let cleaned = without_open
+                                        .trim_end()
+                                        .strip_suffix("```")
+                                        .unwrap_or(without_open)
                                         .trim()
                                         .to_string();
                                     if !cleaned.is_empty()

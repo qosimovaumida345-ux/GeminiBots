@@ -144,12 +144,24 @@ pub async fn run_isolated_browser_session(
         .spawn()
         .context("Failed to start browser worker (node + playwright)")?;
     #[cfg(windows)]
-    let _job_guard = child.id().and_then(crate::tools::attach_to_kill_on_close_job);
+    let _job_guard = child.id().and_then(crate::tools::attach_to_kill_on_close_job_unlimited);
     if let Some(mut stdin) = child.stdin.take() {
         use tokio::io::AsyncWriteExt;
         stdin.write_all(input_json.as_bytes()).await?;
     }
-    let output = child.wait_with_output().await?;
+    let output = match tokio::time::timeout(
+        std::time::Duration::from_secs(90),
+        child.wait_with_output(),
+    )
+    .await
+    {
+        Ok(res) => res?,
+        Err(_) => {
+            #[cfg(windows)]
+            drop(_job_guard);
+            return Err(anyhow!("Browser worker timed out after 90s"));
+        }
+    };
     #[cfg(windows)]
     drop(_job_guard);
     if !output.status.success() {

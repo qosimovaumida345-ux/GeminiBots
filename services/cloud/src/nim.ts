@@ -153,6 +153,24 @@ export const GLM_OR_NEMOTRON_TEMPLATE_MODELS = new Set([
   'nvidia/nemotron-3.5-super-vl-120b-a12b',
 ]);
 
+export const UPSTREAM_MODEL_MAX_OUTPUT: Record<string, number> = {
+  'moonshotai/kimi-k3.1-pro': 65_536,
+  'moonshotai/kimi-k2.5': 32_768,
+  'stepfun-ai/step-5-preview': 65_536,
+  'minimaxai/minimax-m3.1-flash': 32_768,
+  'nvidia/nemotron-3-ultra-550b-a55b': 32_768,
+  'nvidia/nemotron-3.5-super-vl-120b-a12b': 32_768,
+  'nvidia/nemotron-3.5-lightning': 16_384,
+  'z-ai/glm-5.3-flash': 16_384,
+  'poolside/laguna-xs-2.1': 32_768,
+  'qwen/qwen3.5-397b-a17b': 32_768,
+  'google/gemma-4-31b-it': 16_384,
+  'deepseek-v4.1-flash-free': 32_768,
+  'minimax-m3-free': 32_768,
+  'flint-40b-free': 16_384,
+  'nemotron-3.5-lightning-free': 16_384,
+};
+
 export const NIM_FAILOVER_CHAIN = [
   'minimaxai/minimax-m3.1-flash',
   'stepfun-ai/step-5-preview',
@@ -277,14 +295,18 @@ export function buildNimUpstreamPayload(
     model: upstreamModel,
   };
   applySafeSamplingDefaults(upstreamPayload);
+  const maxOutputCap = UPSTREAM_MODEL_MAX_OUTPUT[String(upstreamPayload.model || '')] ?? 65_536;
   if (
     typeof upstreamPayload.max_tokens !== 'number' ||
     !Number.isFinite(upstreamPayload.max_tokens) ||
     upstreamPayload.max_tokens <= 0
   ) {
-    upstreamPayload.max_tokens = resolveModelDefaultMaxOutput(String(body.model || ''));
+    upstreamPayload.max_tokens = Math.min(
+      resolveModelDefaultMaxOutput(String(body.model || '')),
+      maxOutputCap,
+    );
   } else {
-    upstreamPayload.max_tokens = Math.max(1, Math.floor(upstreamPayload.max_tokens));
+    upstreamPayload.max_tokens = Math.min(maxOutputCap, Math.max(1, Math.floor(upstreamPayload.max_tokens)));
   }
   const enableThinking = effectiveEffort !== 'off';
   const upstreamNimEffort: 'low' | 'medium' | 'high' | null =

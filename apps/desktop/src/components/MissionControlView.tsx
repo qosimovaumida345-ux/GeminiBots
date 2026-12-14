@@ -433,7 +433,7 @@ export const MissionControlView: React.FC<Props> = ({
                     <div style={{ display: 'grid', gap: 8 }}>
                       {snap.cloud_runs.map((c) => (
                         <div key={c.cloud_run_id} className="mission-row-item">
-                          <Cloud size={14} color="var(--accent)" />
+                          <Cloud size={14} color={c.status === 'failed' ? '#f87171' : 'var(--accent)'} />
                           <div style={{ flex: 1, minWidth: 0 }}>
                             <div style={{ fontWeight: 600, fontSize: 12.5 }}>
                               Cloud Run {c.cloud_run_id} ({c.permission_profile})
@@ -441,15 +441,39 @@ export const MissionControlView: React.FC<Props> = ({
                             <div style={{ fontSize: 11.5, color: 'var(--text-subtle)' }}>
                               Conv: {c.conversation_id} · Seq {c.last_synced_seq} · {c.pending_patches.length} patch(es)
                             </div>
+                            {c.status === 'failed' && c.error_message && (
+                              <div
+                                data-testid={`mission-cloud-error-${c.cloud_run_id}`}
+                                style={{
+                                  fontSize: 11.5,
+                                  color: '#fca5a5',
+                                  marginTop: 4,
+                                  lineHeight: 1.35,
+                                  wordBreak: 'break-word',
+                                }}
+                              >
+                                {c.error_message}
+                              </div>
+                            )}
                           </div>
                           <span className={`badge ${c.status === 'completed' ? 'ok' : c.status === 'failed' ? 'danger' : 'warn'}`}>
                             {c.status}
                           </span>
+                          {onJumpToConversation && c.conversation_id && (
+                            <button
+                              type="button"
+                              className="pill-btn"
+                              style={{ minHeight: 26, padding: '2px 8px', fontSize: 11 }}
+                              onClick={() => onJumpToConversation(c.conversation_id)}
+                            >
+                              Open
+                            </button>
+                          )}
                         </div>
                       ))}
                       {snap.local_runs.map((r) => (
                         <div key={r.id} className="mission-row-item">
-                          <Users size={14} color="var(--text-muted)" />
+                          <Users size={14} color={r.status === 'failed' ? '#f87171' : 'var(--text-muted)'} />
                           <div style={{ flex: 1, minWidth: 0 }}>
                             <div style={{ fontWeight: 600, fontSize: 12.5 }}>
                               {r.conversation_title || r.bot_name} · {r.model_id}
@@ -457,6 +481,19 @@ export const MissionControlView: React.FC<Props> = ({
                             <div style={{ fontSize: 11.5, color: 'var(--text-subtle)' }}>
                               {r.execution_mode} · {r.bot_name}
                             </div>
+                            {r.status === 'failed' && r.error_message && (
+                              <div
+                                style={{
+                                  fontSize: 11.5,
+                                  color: '#fca5a5',
+                                  marginTop: 4,
+                                  lineHeight: 1.35,
+                                  wordBreak: 'break-word',
+                                }}
+                              >
+                                {r.error_message}
+                              </div>
+                            )}
                           </div>
                           <span className={`badge ${r.status === 'completed' ? 'ok' : r.status === 'failed' ? 'danger' : ''}`}>
                             {r.status}

@@ -28,6 +28,8 @@ pub struct BotComputerState {
     pub capture_origin_y: i32,
     #[serde(default = "default_capture_scale")]
     pub capture_scale: f64,
+    #[serde(default = "default_capture_coord_space")]
+    pub capture_coord_space: String,
     pub cursor_action: String, // "idle" | "move" | "click" | "type" | "key" | "scroll" | "plan"
     pub action_badge: String,
     pub active_bot_name: String,
@@ -115,6 +117,9 @@ fn default_mon_scale() -> f64 {
 }
 fn default_capture_scale() -> f64 {
     1.0
+}
+fn default_capture_coord_space() -> String {
+    "screen".into()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -337,6 +342,7 @@ impl Default for BotComputerState {
             capture_origin_x: 0,
             capture_origin_y: 0,
             capture_scale: 1.0,
+            capture_coord_space: "screen".into(),
             cursor_action: "idle".into(),
             action_badge: String::new(),
             active_bot_name: "Gemini".into(),
@@ -1433,18 +1439,25 @@ impl BotDesktopManager {
                     st.screen_cursor_y = wo.screen_cursor_y;
                     st.capture_origin_x = wo.capture_origin_x;
                     st.capture_origin_y = wo.capture_origin_y;
-                    st.capture_scale = wo.capture_scale;
-                    st.width = wo.width;
-                    st.height = wo.height;
-                    st.mon_x = wo.mon_x;
-                    st.mon_y = wo.mon_y;
                     st.mon_width = wo.mon_width;
                     st.mon_height = wo.mon_height;
                     st.mon_scale = wo.mon_scale;
                     if skip_screenshot {
                         st.screenshot_data_url = None;
+                    } else if let Some(shot) = cdp_shot {
+                        if let Some((pw, ph)) = png_dimensions_from_data_url(&shot) {
+                            st.width = pw;
+                            st.height = ph;
+                        }
+                        st.screenshot_data_url = Some(shot);
+                        st.capture_coord_space = "cdp_viewport".into();
+                        st.capture_scale = 1.0;
                     } else {
-                        st.screenshot_data_url = cdp_shot.or(wo.png_data_url);
+                        st.width = wo.width;
+                        st.height = wo.height;
+                        st.screenshot_data_url = wo.png_data_url;
+                        st.capture_coord_space = "screen".into();
+                        st.capture_scale = wo.capture_scale;
                     }
                     let mut acc = Vec::new();
                     if !dom_summary.is_empty() {
@@ -1592,7 +1605,6 @@ impl BotDesktopManager {
                         st.screen_cursor_y = sy;
                         st.capture_origin_x = origin_x;
                         st.capture_origin_y = origin_y;
-                        st.capture_scale = 1.0;
                     }
                 }
                 st.cursor_action = match action {
@@ -1603,8 +1615,14 @@ impl BotDesktopManager {
                 st.action_badge = log_msg;
                 if skip_screenshot {
                     st.screenshot_data_url = None;
-                } else if cdp_shot.is_some() {
-                    st.screenshot_data_url = cdp_shot;
+                } else if let Some(shot) = cdp_shot {
+                    if let Some((pw, ph)) = png_dimensions_from_data_url(&shot) {
+                        st.width = pw;
+                        st.height = ph;
+                    }
+                    st.screenshot_data_url = Some(shot);
+                    st.capture_coord_space = "cdp_viewport".into();
+                    st.capture_scale = 1.0;
                 }
                 st.verified_text = if text_owned.is_empty() {
                     None
@@ -1651,11 +1669,8 @@ impl BotDesktopManager {
             st.screen_cursor_y = outcome.screen_cursor_y;
             st.capture_origin_x = outcome.capture_origin_x;
             st.capture_origin_y = outcome.capture_origin_y;
-            st.capture_scale = outcome.capture_scale;
             st.cursor_action = outcome.cursor_action;
             st.action_badge = outcome.log_summary;
-            st.width = outcome.width;
-            st.height = outcome.height;
             st.mon_x = outcome.mon_x;
             st.mon_y = outcome.mon_y;
             st.mon_width = outcome.mon_width;
@@ -1664,6 +1679,10 @@ impl BotDesktopManager {
             if skip_screenshot {
                 st.screenshot_data_url = None;
             } else if outcome.png_data_url.is_some() {
+                st.width = outcome.width;
+                st.height = outcome.height;
+                st.capture_scale = outcome.capture_scale;
+                st.capture_coord_space = "screen".into();
                 st.screenshot_data_url = outcome.png_data_url;
             }
             st.accessibility_summary = outcome.windows_summary;
@@ -1739,12 +1758,12 @@ impl BotDesktopManager {
                 let (Some(x_raw), Some(y_raw)) = (raw_x, raw_y) else {
                     return Ok(None);
                 };
-                let cap_scale = self
+                let (cap_scale, coord_space, shot_w, shot_h) = self
                     .state
                     .lock()
                     .ok()
-                    .map(|s| s.capture_scale)
-                    .unwrap_or(1.0);
+                    .map(|s| (s.capture_scale, s.capture_coord_space.clone(), s.width, s.height))
+                    .unwrap_or((1.0, "screen".into(), 0, 0));
                 let Ok(geom) = sess
                     .ws_pool
                     .send_command(
@@ -1764,7 +1783,12 @@ impl BotDesktopManager {
                 let ow = val.get("ow").and_then(|v| v.as_f64()).unwrap_or(0.0);
                 let iw = val.get("iw").and_then(|v| v.as_f64()).unwrap_or(0.0);
                 let dpr = val.get("dpr").and_then(|v| v.as_f64()).filter(|&d| d > 0.0).unwrap_or(1.0);
-                let Some((vx, vy)) = compute_cdp_viewport_coords(x_raw, y_raw, cap_scale, ow, iw, oh, ih, dpr) else {
+                let mapped = if coord_space == "cdp_viewport" {
+                    compute_cdp_direct_viewport_coords(x_raw, y_raw, cap_scale, shot_w, shot_h, iw, ih, dpr)
+                } else {
+                    compute_cdp_viewport_coords(x_raw, y_raw, cap_scale, ow, iw, oh, ih, dpr)
+                };
+                let Some((vx, vy)) = mapped else {
                     return Ok(None);
                 };
                 let button = if action == "right_click" { "right" } else { "left" };
@@ -1902,8 +1926,14 @@ impl BotDesktopManager {
             st.action_badge = log_msg;
             if skip_screenshot {
                 st.screenshot_data_url = None;
-            } else if cdp_shot.is_some() {
-                st.screenshot_data_url = cdp_shot;
+            } else if let Some(shot) = cdp_shot {
+                if let Some((pw, ph)) = png_dimensions_from_data_url(&shot) {
+                    st.width = pw;
+                    st.height = ph;
+                }
+                st.screenshot_data_url = Some(shot);
+                st.capture_coord_space = "cdp_viewport".into();
+                st.capture_scale = 1.0;
             }
             st.verification_ok = Some(true);
         });
@@ -1961,11 +1991,8 @@ impl BotDesktopManager {
                 st.screen_cursor_y = outcome.screen_cursor_y;
                 st.capture_origin_x = outcome.capture_origin_x;
                 st.capture_origin_y = outcome.capture_origin_y;
-                st.capture_scale = outcome.capture_scale;
                 st.cursor_action = outcome.cursor_action;
                 st.action_badge = outcome.log_summary;
-                st.width = outcome.width;
-                st.height = outcome.height;
                 st.mon_x = outcome.mon_x;
                 st.mon_y = outcome.mon_y;
                 st.mon_width = outcome.mon_width;
@@ -1974,6 +2001,10 @@ impl BotDesktopManager {
                 if skip_screenshot && action != "capture_screen" {
                     st.screenshot_data_url = None;
                 } else if outcome.png_data_url.is_some() {
+                    st.width = outcome.width;
+                    st.height = outcome.height;
+                    st.capture_scale = outcome.capture_scale;
+                    st.capture_coord_space = "screen".into();
                     st.screenshot_data_url = outcome.png_data_url;
                 }
                 st.accessibility_summary = outcome.windows_summary;
@@ -2185,6 +2216,46 @@ pub fn compute_cdp_viewport_coords(
     Some((vx, vy))
 }
 
+pub fn png_dimensions_from_data_url(data_url: &str) -> Option<(u32, u32)> {
+    let b64 = data_url.strip_prefix("data:image/png;base64,")?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    if bytes.len() >= 24 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
+    }
+    None
+}
+
+pub fn compute_cdp_direct_viewport_coords(
+    x_raw: i32,
+    y_raw: i32,
+    cap_scale: f64,
+    img_w: u32,
+    img_h: u32,
+    iw: f64,
+    ih: f64,
+    dpr: f64,
+) -> Option<(f64, f64)> {
+    if iw <= 10.0 || ih <= 10.0 {
+        return None;
+    }
+    let eff_dpr = if dpr > 0.0 { dpr } else { 1.0 };
+    let ux = upscale_image_coord(x_raw, cap_scale) as f64;
+    let uy = upscale_image_coord(y_raw, cap_scale) as f64;
+    let (vx, vy) = if img_w > 10 && img_h > 10 {
+        (ux * (iw / (img_w as f64)), uy * (ih / (img_h as f64)))
+    } else {
+        (ux / eff_dpr, uy / eff_dpr)
+    };
+    if vx < 0.0 || vx > iw || vy < 0.0 || vy > ih {
+        return None;
+    }
+    Some((vx, vy))
+}
+
 pub fn upscale_image_coord(coord: i32, capture_scale: f64) -> i32 {
     if capture_scale > 0.0 && (capture_scale - 1.0).abs() > 1e-6 {
         ((coord as f64) / capture_scale).round() as i32
@@ -2355,19 +2426,50 @@ pub struct CaptureRegion {
 }
 
 pub fn validate_capture_region(region: &CaptureRegion) -> Result<()> {
-    if region.x < 0 || region.y < 0 {
-        return Err(anyhow!(
-            "Invalid capture region origin ({}, {}): x and y must be non-negative",
-            region.x,
-            region.y
-        ));
-    }
     if region.width <= 0 || region.height <= 0 || region.width > 16_384 || region.height > 16_384 {
         return Err(anyhow!(
             "Invalid capture region dimensions ({}x{}): width and height must be in 1..=16384",
             region.width,
             region.height
         ));
+    }
+    #[cfg(windows)]
+    {
+        if let Some((vx, vy, vw, vh)) = win32_desktop::virtual_screen_bounds() {
+            if vw > 0 && vh > 0 {
+                let r_right = region.x as i64 + region.width as i64;
+                let r_bottom = region.y as i64 + region.height as i64;
+                let v_right = vx as i64 + vw as i64;
+                let v_bottom = vy as i64 + vh as i64;
+                if (region.x as i64) < (vx as i64)
+                    || (region.y as i64) < (vy as i64)
+                    || r_right > v_right
+                    || r_bottom > v_bottom
+                {
+                    return Err(anyhow!(
+                        "Invalid capture region ({},{} {}x{}): outside virtual desktop bounds ({},{} {}x{})",
+                        region.x,
+                        region.y,
+                        region.width,
+                        region.height,
+                        vx,
+                        vy,
+                        vw,
+                        vh
+                    ));
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if region.x < 0 || region.y < 0 {
+            return Err(anyhow!(
+                "Invalid capture region origin ({}, {}): x and y must be non-negative",
+                region.x,
+                region.y
+            ));
+        }
     }
     Ok(())
 }
@@ -2511,16 +2613,22 @@ async fn cdp_dispatch_mouse_click(
         json!({ "type": "mouseMoved", "x": x, "y": y }),
     )
     .await?;
-    pool.send_command(
-        "Input.dispatchMouseEvent",
-        json!({ "type": "mousePressed", "x": x, "y": y, "button": button, "clickCount": click_count }),
-    )
-    .await?;
-    pool.send_command(
-        "Input.dispatchMouseEvent",
-        json!({ "type": "mouseReleased", "x": x, "y": y, "button": button, "clickCount": click_count }),
-    )
-    .await?;
+    let total = click_count.max(1).min(3);
+    for seq in 1..=total {
+        pool.send_command(
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mousePressed", "x": x, "y": y, "button": button, "clickCount": seq }),
+        )
+        .await?;
+        pool.send_command(
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mouseReleased", "x": x, "y": y, "button": button, "clickCount": seq }),
+        )
+        .await?;
+        if seq < total {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
     Ok(())
 }
 
@@ -2868,9 +2976,8 @@ mod win32_desktop {
     };
     use windows::Win32::UI::Accessibility::{
         CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
-        IUIAutomationTextPattern, IUIAutomationValuePattern, TreeScope_Descendants,
-        UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_InvokePatternId, UIA_TextPatternId,
-        UIA_ValuePatternId,
+        IUIAutomationTextPattern, IUIAutomationValuePattern, UIA_DocumentControlTypeId,
+        UIA_EditControlTypeId, UIA_InvokePatternId, UIA_TextPatternId, UIA_ValuePatternId,
     };
     use windows_sys::Win32::Foundation::{
         BOOL, CloseHandle, ERROR_ACCESS_DENIED, GlobalFree, HWND, LPARAM, POINT, RECT, WPARAM,
@@ -2910,10 +3017,10 @@ mod win32_desktop {
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-        KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
-        MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-        MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VK_BACK, VK_CONTROL,
-        VK_RETURN, VK_SHIFT, VK_TAB,
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE,
+        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+        MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VK_BACK,
+        VK_CONTROL, VK_RETURN, VK_SHIFT, VK_TAB,
     };
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -2923,15 +3030,98 @@ mod win32_desktop {
         PeekMessageW, PostMessageW, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos,
         ShowWindow, MSG, PM_NOREMOVE, SMTO_ABORTIFHUNG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
         SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
-        SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WINDOWINFO, WM_GETTEXT, WM_GETTEXTLENGTH, WM_KEYDOWN,
+        SW_RESTORE, SW_SHOWNORMAL, WINDOWINFO, WM_GETTEXT, WM_GETTEXTLENGTH, WM_KEYDOWN,
         WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN,
         WM_RBUTTONUP, WM_SETTEXT,
     };
+
+    const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
+    const DEFAULT_CAPTURE_MAX_WIDTH: u32 = 1600;
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmGetWindowAttribute(
+            hwnd: HWND,
+            dwAttribute: u32,
+            pvAttribute: *mut core::ffi::c_void,
+            cbAttribute: u32,
+        ) -> i32;
+    }
+
+    #[derive(Clone)]
+    struct UiaRefEntry {
+        name: String,
+        aid: String,
+        cx: i32,
+        cy: i32,
+        brect: UiaBoundingRect,
+    }
 
     static DPI_INIT: Once = Once::new();
     static CHILD_JOB_MAP: OnceLock<Mutex<HashMap<u32, crate::tools::JobGuard>>> = OnceLock::new();
     static APP_DISCOVERY_CACHE: OnceLock<Mutex<Option<(Instant, Vec<DiscoveredApp>)>>> =
         OnceLock::new();
+    static UIA_REF_MAP: OnceLock<Mutex<HashMap<isize, HashMap<String, UiaRefEntry>>>> =
+        OnceLock::new();
+
+    fn uia_ref_map() -> &'static Mutex<HashMap<isize, HashMap<String, UiaRefEntry>>> {
+        UIA_REF_MAP.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(super) fn virtual_screen_bounds() -> Option<(i32, i32, i32, i32)> {
+        unsafe {
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            if vw > 0 && vh > 0 {
+                Some((vx, vy, vw, vh))
+            } else {
+                None
+            }
+        }
+    }
+
+    unsafe fn get_accurate_window_rect(hwnd: HWND, out: &mut RECT) -> bool {
+        let mut dwm_rect: RECT = std::mem::zeroed();
+        let hr = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut dwm_rect as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        );
+        if hr == 0 && (dwm_rect.right - dwm_rect.left) > 0 && (dwm_rect.bottom - dwm_rect.top) > 0 {
+            *out = dwm_rect;
+            return true;
+        }
+        GetWindowRect(hwnd, out) != 0
+    }
+
+    pub(super) fn downscale_rgba_triangle_if_needed(
+        rgba: Vec<u8>,
+        src_w: u32,
+        src_h: u32,
+        max_w: u32,
+    ) -> (Vec<u8>, u32, u32, f64) {
+        if src_w > max_w && max_w > 0 && src_h > 0 {
+            let cap_scale = max_w as f64 / (src_w as f64);
+            let out_h = ((src_h as f64) * cap_scale).round().max(1.0) as u32;
+            if let Some(img) = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(
+                src_w,
+                src_h,
+                rgba.as_slice(),
+            ) {
+                let resized = image::imageops::resize(
+                    &img,
+                    max_w,
+                    out_h,
+                    image::imageops::FilterType::Triangle,
+                );
+                return (resized.into_raw(), max_w, out_h, cap_scale);
+            }
+        }
+        (rgba, src_w, src_h, 1.0)
+    }
 
     fn child_job_map() -> &'static Mutex<HashMap<u32, crate::tools::JobGuard>> {
         CHILD_JOB_MAP.get_or_init(|| Mutex::new(HashMap::new()))
@@ -2941,7 +3131,7 @@ mod win32_desktop {
         if pid == 0 {
             return;
         }
-        if let Some(guard) = crate::tools::attach_to_kill_on_close_job(pid) {
+        if let Some(guard) = crate::tools::attach_to_kill_on_close_job_unlimited(pid) {
             if let Ok(mut map) = child_job_map().lock() {
                 map.insert(pid, guard);
             }
@@ -3230,12 +3420,24 @@ mod win32_desktop {
         }
     }
 
+    unsafe fn open_clipboard_with_retry() -> bool {
+        for attempt in 0..8 {
+            if OpenClipboard(ptr::null_mut()) != 0 {
+                return true;
+            }
+            if attempt < 7 {
+                std::thread::sleep(Duration::from_millis(12));
+            }
+        }
+        false
+    }
+
     pub fn read_clipboard_unicode_impl() -> Result<String> {
         unsafe {
             if IsClipboardFormatAvailable(CF_UNICODETEXT_ID) == 0 {
                 return Ok(String::new());
             }
-            if OpenClipboard(ptr::null_mut()) == 0 {
+            if !open_clipboard_with_retry() {
                 return Err(anyhow!("Could not open Windows clipboard"));
             }
             let mut result = String::new();
@@ -3261,7 +3463,7 @@ mod win32_desktop {
         let wide = to_wide(text);
         let bytes = wide.len() * std::mem::size_of::<u16>();
         unsafe {
-            if OpenClipboard(ptr::null_mut()) == 0 {
+            if !open_clipboard_with_retry() {
                 return Err(anyhow!("Could not open Windows clipboard for writing"));
             }
             if EmptyClipboard() == 0 {
@@ -3898,7 +4100,7 @@ mod win32_desktop {
             let class_name = window_class_name(hwnd);
             if !title.is_empty() && !matches!(class_name.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd") {
                 let mut rect: RECT = std::mem::zeroed();
-                if GetWindowRect(hwnd, &mut rect) != 0 {
+                if get_accurate_window_rect(hwnd, &mut rect) {
                     let w = rect.right - rect.left;
                     let h = rect.bottom - rect.top;
                     if w > 80 && h > 50 {
@@ -4391,7 +4593,7 @@ mod win32_desktop {
         let _ = wait_until_foreground(hwnd, 200);
 
         let mut rect: RECT = unsafe { std::mem::zeroed() };
-        unsafe { GetWindowRect(hwnd, &mut rect) };
+        unsafe { get_accurate_window_rect(hwnd, &mut rect) };
         let win_w = (rect.right - rect.left).max(160);
         let win_h = (rect.bottom - rect.top).max(120);
 
@@ -4816,6 +5018,39 @@ mod win32_desktop {
         None
     }
 
+    fn walk_uia_control_elements(
+        automation: &IUIAutomation,
+        root: &IUIAutomationElement,
+        max_nodes: usize,
+        max_depth: usize,
+    ) -> Vec<IUIAutomationElement> {
+        let mut out = Vec::new();
+        let Ok(walker) = (unsafe { automation.ControlViewWalker() }) else {
+            return out;
+        };
+        let mut queue = std::collections::VecDeque::new();
+        if let Ok(first) = unsafe { walker.GetFirstChildElement(root) } {
+            queue.push_back((first, 1usize));
+        }
+        let mut visited = 0usize;
+        while let Some((el, depth)) = queue.pop_front() {
+            if visited >= max_nodes {
+                break;
+            }
+            visited += 1;
+            if let Ok(sib) = unsafe { walker.GetNextSiblingElement(&el) } {
+                queue.push_back((sib, depth));
+            }
+            if depth < max_depth {
+                if let Ok(child) = unsafe { walker.GetFirstChildElement(&el) } {
+                    queue.push_back((child, depth + 1));
+                }
+            }
+            out.push(el);
+        }
+        out
+    }
+
     fn read_uia_text(automation: &IUIAutomation, target_hwnd: HWND, editor_hwnd: HWND) -> Option<String> {
         let try_elem = |h: HWND| -> Option<String> {
             let elem = unsafe { automation.ElementFromHandle(WinRsHwnd(h as _)).ok()? };
@@ -4838,18 +5073,11 @@ mod win32_desktop {
             return Some(s);
         }
         if let Ok(root) = unsafe { automation.ElementFromHandle(WinRsHwnd(target_hwnd as _)) } {
-            if let Ok(cond) = unsafe { automation.CreateTrueCondition() } {
-                if let Ok(all) = unsafe { root.FindAll(TreeScope_Descendants, &cond) } {
-                    let count = unsafe { all.Length().unwrap_or(0) }.min(48);
-                    for i in 0..count {
-                        if let Ok(el) = unsafe { all.GetElement(i) } {
-                            let ct = unsafe { el.CurrentControlType().ok() };
-                            if ct == Some(UIA_DocumentControlTypeId) || ct == Some(UIA_EditControlTypeId) {
-                                if let Some(s) = try_read_uia_element(&el) {
-                                    return Some(s);
-                                }
-                            }
-                        }
+            for el in walk_uia_control_elements(automation, &root, 96, 6) {
+                let ct = unsafe { el.CurrentControlType().ok() };
+                if ct == Some(UIA_DocumentControlTypeId) || ct == Some(UIA_EditControlTypeId) {
+                    if let Some(s) = try_read_uia_element(&el) {
+                        return Some(s);
                     }
                 }
             }
@@ -4909,19 +5137,12 @@ mod win32_desktop {
             }
         }
         if let Ok(root) = unsafe { automation.ElementFromHandle(WinRsHwnd(target_hwnd as _)) } {
-            if let Ok(cond) = unsafe { automation.CreateTrueCondition() } {
-                if let Ok(all) = unsafe { root.FindAll(TreeScope_Descendants, &cond) } {
-                    let count = unsafe { all.Length().unwrap_or(0) }.min(40);
-                    for i in 0..count {
-                        if let Ok(el) = unsafe { all.GetElement(i) } {
-                            let ct = unsafe { el.CurrentControlType().ok() };
-                            if (ct == Some(UIA_EditControlTypeId) || ct == Some(UIA_DocumentControlTypeId))
-                                && try_set(&el)
-                            {
-                                return true;
-                            }
-                        }
-                    }
+            for el in walk_uia_control_elements(automation, &root, 96, 6) {
+                let ct = unsafe { el.CurrentControlType().ok() };
+                if (ct == Some(UIA_EditControlTypeId) || ct == Some(UIA_DocumentControlTypeId))
+                    && try_set(&el)
+                {
+                    return true;
                 }
             }
         }
@@ -4932,28 +5153,58 @@ mod win32_desktop {
         let Ok(root) = (unsafe { automation.ElementFromHandle(WinRsHwnd(target_hwnd as _)) }) else {
             return String::new();
         };
-        let Ok(cond) = (unsafe { automation.CreateTrueCondition() }) else {
-            return String::new();
-        };
-        let Ok(all) = (unsafe { root.FindAll(TreeScope_Descendants, &cond) }) else {
-            return String::new();
-        };
-        let count = unsafe { all.Length().unwrap_or(0) }.min(40);
         let mut lines = Vec::new();
-        for i in 0..count {
-            if let Ok(el) = unsafe { all.GetElement(i) } {
-                let name = unsafe { el.CurrentName().map(|b| b.to_string()).unwrap_or_default() };
-                let aid = unsafe { el.CurrentAutomationId().map(|b| b.to_string()).unwrap_or_default() };
-                let cls = unsafe { el.CurrentClassName().map(|b| b.to_string()).unwrap_or_default() };
-                let rect = unsafe { el.CurrentBoundingRectangle().ok() };
-                if name.trim().is_empty() && aid.trim().is_empty() && cls.trim().is_empty() {
-                    continue;
-                }
-                let r_txt = rect
-                    .map(|r| format!("[{},{},{}x{}]", r.left, r.top, r.right - r.left, r.bottom - r.top))
-                    .unwrap_or_default();
-                lines.push(format!("- class=\"{cls}\" name=\"{name}\" id=\"{aid}\" {r_txt}"));
+        let mut ref_entries: HashMap<String, UiaRefEntry> = HashMap::new();
+        for el in walk_uia_control_elements(automation, &root, 120, 6) {
+            let name = unsafe { el.CurrentName().map(|b| b.to_string()).unwrap_or_default() };
+            let aid = unsafe { el.CurrentAutomationId().map(|b| b.to_string()).unwrap_or_default() };
+            let cls = unsafe { el.CurrentClassName().map(|b| b.to_string()).unwrap_or_default() };
+            let ctrl = unsafe {
+                el.CurrentLocalizedControlType()
+                    .map(|b| b.to_string())
+                    .unwrap_or_default()
+            };
+            let rect = unsafe { el.CurrentBoundingRectangle().ok() };
+            if name.trim().is_empty() && aid.trim().is_empty() && cls.trim().is_empty() {
+                continue;
             }
+            let r_txt = rect
+                .map(|r| format!("[{},{},{}x{}]", r.left, r.top, r.right - r.left, r.bottom - r.top))
+                .unwrap_or_default();
+            let ref_id = format!("@u{}", lines.len() + 1);
+            if let Some(r) = rect {
+                let w = r.right - r.left;
+                let h = r.bottom - r.top;
+                if w > 0 && h > 0 {
+                    ref_entries.insert(
+                        ref_id.clone(),
+                        UiaRefEntry {
+                            name: name.clone(),
+                            aid: aid.clone(),
+                            cx: (r.left + r.right) / 2,
+                            cy: (r.top + r.bottom) / 2,
+                            brect: UiaBoundingRect {
+                                left: r.left,
+                                top: r.top,
+                                right: r.right,
+                                bottom: r.bottom,
+                            },
+                        },
+                    );
+                }
+            }
+            lines.push(format!(
+                "- {ref_id} [{ctrl}] class=\"{cls}\" name=\"{name}\" id=\"{aid}\" {r_txt}"
+            ));
+            if lines.len() >= 50 {
+                break;
+            }
+        }
+        if let Ok(mut map) = uia_ref_map().lock() {
+            if map.len() > 24 {
+                map.clear();
+            }
+            map.insert(target_hwnd as isize, ref_entries);
         }
         lines.join("\n")
     }
@@ -4963,49 +5214,79 @@ mod win32_desktop {
         target_hwnd: HWND,
         selector: &str,
     ) -> Option<(IUIAutomationElement, i32, i32, String, UiaBoundingRect)> {
-        let needle = selector.trim().to_ascii_lowercase();
+        let trimmed = selector.trim();
+        let needle = trimmed.to_ascii_lowercase();
         if needle.is_empty() {
             return None;
         }
-        let root = unsafe { automation.ElementFromHandle(WinRsHwnd(target_hwnd as _)).ok()? };
-        let cond = unsafe { automation.CreateTrueCondition().ok()? };
-        let all = unsafe { root.FindAll(TreeScope_Descendants, &cond).ok()? };
-        let count = unsafe { all.Length().unwrap_or(0) }.min(80);
-        for i in 0..count {
-            if let Ok(el) = unsafe { all.GetElement(i) } {
-                let name = unsafe { el.CurrentName().map(|b| b.to_string()).unwrap_or_default() };
-                let aid = unsafe { el.CurrentAutomationId().map(|b| b.to_string()).unwrap_or_default() };
-                if name.to_ascii_lowercase().contains(&needle) || aid.to_ascii_lowercase().contains(&needle) {
-                    let rect = unsafe { el.CurrentBoundingRectangle().ok() };
-                    let (cx, cy, brect) = rect
-                        .map(|r| {
-                            (
-                                (r.left + r.right) / 2,
-                                (r.top + r.bottom) / 2,
-                                UiaBoundingRect {
-                                    left: r.left,
-                                    top: r.top,
-                                    right: r.right,
-                                    bottom: r.bottom,
-                                },
-                            )
-                        })
-                        .unwrap_or((
-                            0,
-                            0,
-                            UiaBoundingRect {
-                                left: 0,
-                                top: 0,
-                                right: 0,
-                                bottom: 0,
-                            },
-                        ));
-                    let matched = if name.is_empty() { aid } else { name };
-                    return Some((el, cx, cy, matched, brect));
+        if needle.starts_with("@u") {
+            let ref_entry = uia_ref_map()
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&(target_hwnd as isize)).and_then(|t| t.get(&needle).cloned()));
+            if let Some(entry) = ref_entry {
+                if let Ok(pt_el) = unsafe {
+                    automation.ElementFromPoint(WinRsPoint {
+                        x: entry.cx,
+                        y: entry.cy,
+                    })
+                } {
+                    if uia_element_matches_window_pid(&pt_el, target_hwnd) {
+                        let matched = if !entry.name.is_empty() {
+                            entry.name
+                        } else if !entry.aid.is_empty() {
+                            entry.aid
+                        } else {
+                            needle
+                        };
+                        return Some((pt_el, entry.cx, entry.cy, matched, entry.brect));
+                    }
                 }
             }
         }
-        None
+        let root = unsafe { automation.ElementFromHandle(WinRsHwnd(target_hwnd as _)).ok()? };
+        let candidates = walk_uia_control_elements(automation, &root, 160, 6);
+        let mut fallback_match: Option<(IUIAutomationElement, i32, i32, String, UiaBoundingRect)> = None;
+        for el in candidates {
+            let name = unsafe { el.CurrentName().map(|b| b.to_string()).unwrap_or_default() };
+            let aid = unsafe { el.CurrentAutomationId().map(|b| b.to_string()).unwrap_or_default() };
+            let name_l = name.trim().to_ascii_lowercase();
+            let aid_l = aid.trim().to_ascii_lowercase();
+            let exact = name_l == needle || (!aid_l.is_empty() && aid_l == needle);
+            let partial = name_l.contains(&needle) || aid_l.contains(&needle);
+            if exact || (partial && fallback_match.is_none()) {
+                let rect = unsafe { el.CurrentBoundingRectangle().ok() };
+                let (cx, cy, brect) = rect
+                    .map(|r| {
+                        (
+                            (r.left + r.right) / 2,
+                            (r.top + r.bottom) / 2,
+                            UiaBoundingRect {
+                                left: r.left,
+                                top: r.top,
+                                right: r.right,
+                                bottom: r.bottom,
+                            },
+                        )
+                    })
+                    .unwrap_or((
+                        0,
+                        0,
+                        UiaBoundingRect {
+                            left: 0,
+                            top: 0,
+                            right: 0,
+                            bottom: 0,
+                        },
+                    ));
+                let matched = if name.is_empty() { aid } else { name };
+                if exact {
+                    return Some((el, cx, cy, matched, brect));
+                }
+                fallback_match = Some((el, cx, cy, matched, brect));
+            }
+        }
+        fallback_match
     }
 
     fn resolve_uia_selector_with_cache(
@@ -5095,13 +5376,13 @@ mod win32_desktop {
         Some((el, cx, cy, matched, false))
     }
 
-    fn invoke_uia_element(el: &IUIAutomationElement) {
+    fn invoke_uia_element(el: &IUIAutomationElement) -> bool {
         if let Ok(inv) = unsafe { el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) } {
             if unsafe { inv.Invoke() }.is_ok() {
-                return;
+                return true;
             }
         }
-        let _ = unsafe { el.SetFocus() };
+        false
     }
 
     fn focus_uia_editor_descendant(automation: &IUIAutomation, target_hwnd: HWND, editor_hwnd: HWND) {
@@ -5120,74 +5401,96 @@ mod win32_desktop {
             }
         }
         if let Ok(root) = unsafe { automation.ElementFromHandle(WinRsHwnd(target_hwnd as _)) } {
-            if let Ok(cond) = unsafe { automation.CreateTrueCondition() } {
-                if let Ok(all) = unsafe { root.FindAll(TreeScope_Descendants, &cond) } {
-                    let count = unsafe { all.Length().unwrap_or(0) }.min(40);
-                    for i in 0..count {
-                        if let Ok(el) = unsafe { all.GetElement(i) } {
-                            let ct = unsafe { el.CurrentControlType().ok() };
-                            if ct == Some(UIA_DocumentControlTypeId) || ct == Some(UIA_EditControlTypeId) {
-                                let _ = unsafe { el.SetFocus() };
-                                break;
-                            }
-                        }
-                    }
+            for el in walk_uia_control_elements(automation, &root, 96, 6) {
+                let ct = unsafe { el.CurrentControlType().ok() };
+                if ct == Some(UIA_DocumentControlTypeId) || ct == Some(UIA_EditControlTypeId) {
+                    let _ = unsafe { el.SetFocus() };
+                    break;
                 }
             }
         }
     }
 
+    fn is_extended_vk(vk: u16) -> bool {
+        matches!(
+            vk,
+            0x21..=0x28 | 0x2D | 0x2E | 0x5B | 0x5C | 0x5D | 0x6F | 0x90 | 0xA3 | 0xA5
+        )
+    }
+
     fn send_unicode_text_via_sendinput(text: &str, select_all_first: bool) -> Result<()> {
-        let mut inputs: Vec<INPUT> = Vec::new();
-        if select_all_first {
-            inputs.push(make_vk_input(VK_CONTROL, false));
-            inputs.push(make_vk_input(0x41, false));
-            inputs.push(make_vk_input(0x41, true));
-            inputs.push(make_vk_input(VK_CONTROL, true));
-        }
-
-        let norm = text.replace("\r\n", "\n");
-        if select_all_first && norm.is_empty() {
-            inputs.push(make_vk_input(VK_BACK, false));
-            inputs.push(make_vk_input(VK_BACK, true));
-        }
-        for unit in norm.encode_utf16() {
-            if unit == b'\n' as u16 {
-                inputs.push(make_vk_input(VK_RETURN, false));
-                inputs.push(make_vk_input(VK_RETURN, true));
-            } else if unit == b'\t' as u16 {
-                inputs.push(make_vk_input(VK_TAB, false));
-                inputs.push(make_vk_input(VK_TAB, true));
-            } else {
-                inputs.push(make_unicode_input(unit, false));
-                inputs.push(make_unicode_input(unit, true));
+        let flush_batch = |batch: &mut Vec<INPUT>| -> Result<()> {
+            if batch.is_empty() {
+                return Ok(());
             }
-        }
-
-        for chunk in inputs.chunks(40) {
             let sent = unsafe {
                 SendInput(
-                    chunk.len() as u32,
-                    chunk.as_ptr(),
+                    batch.len() as u32,
+                    batch.as_ptr(),
                     std::mem::size_of::<INPUT>() as i32,
                 )
             };
             if sent == 0 {
                 return Err(format_win32_input_error("Unicode text SendInput"));
             }
+            batch.clear();
             std::thread::sleep(Duration::from_millis(4));
+            Ok(())
+        };
+
+        let mut batch: Vec<INPUT> = Vec::with_capacity(44);
+        if select_all_first {
+            batch.push(make_vk_input(VK_CONTROL, false));
+            batch.push(make_vk_input(0x41, false));
+            batch.push(make_vk_input(0x41, true));
+            batch.push(make_vk_input(VK_CONTROL, true));
         }
+
+        let norm = text.replace("\r\n", "\n");
+        if select_all_first && norm.is_empty() {
+            batch.push(make_vk_input(VK_BACK, false));
+            batch.push(make_vk_input(VK_BACK, true));
+        }
+        let mut utf16_buf = [0u16; 2];
+        for ch in norm.chars() {
+            let mut char_inputs: Vec<INPUT> = Vec::with_capacity(4);
+            if ch == '\n' {
+                char_inputs.push(make_vk_input(VK_RETURN, false));
+                char_inputs.push(make_vk_input(VK_RETURN, true));
+            } else if ch == '\t' {
+                char_inputs.push(make_vk_input(VK_TAB, false));
+                char_inputs.push(make_vk_input(VK_TAB, true));
+            } else {
+                for &mut unit in ch.encode_utf16(&mut utf16_buf) {
+                    char_inputs.push(make_unicode_input(unit, false));
+                    char_inputs.push(make_unicode_input(unit, true));
+                }
+            }
+            if !batch.is_empty() && batch.len() + char_inputs.len() > 40 {
+                flush_batch(&mut batch)?;
+            }
+            batch.extend(char_inputs);
+        }
+        flush_batch(&mut batch)?;
         Ok(())
     }
 
-    fn make_vk_input(vk: u16, key_up: bool) -> INPUT {
+    pub(super) fn make_vk_input(vk: u16, key_up: bool) -> INPUT {
+        let mut flags = if is_extended_vk(vk) {
+            KEYEVENTF_EXTENDEDKEY
+        } else {
+            0
+        };
+        if key_up {
+            flags |= KEYEVENTF_KEYUP;
+        }
         INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: vk,
                     wScan: 0,
-                    dwFlags: if key_up { KEYEVENTF_KEYUP } else { 0 },
+                    dwFlags: flags,
                     time: 0,
                     dwExtraInfo: 0,
                 },
@@ -5312,6 +5615,9 @@ mod win32_desktop {
                 Err(anyhow!("Target window refused foreground activation for key input"))
             };
 
+            if !prev_fg.is_null() && prev_fg != target_hwnd && IsWindow(prev_fg) != 0 {
+                let _ = SetForegroundWindow(prev_fg);
+            }
             if ed_tid != 0 && ed_tid != cur_tid && ed_tid != tgt_tid {
                 AttachThreadInput(cur_tid, ed_tid, 0);
             }
@@ -5643,7 +5949,7 @@ mod win32_desktop {
                     screen_cursor_y,
                     capture_origin_x: mx,
                     capture_origin_y: my,
-                    capture_scale: 1.0,
+                    capture_scale: prev_cap_scale,
                     cursor_action: "key".into(),
                     width: mw,
                     height: mh,
@@ -5789,13 +6095,13 @@ mod win32_desktop {
                     hwnd: None,
                     desktop_name,
                     window_title: "Windows Desktop".into(),
-                    cursor_x: (sx2 - mx).max(0),
-                    cursor_y: (sy2 - my).max(0),
+                    cursor_x: (((sx2 - mx).max(0) as f64) * prev_cap_scale).round() as i32,
+                    cursor_y: (((sy2 - my).max(0) as f64) * prev_cap_scale).round() as i32,
                     screen_cursor_x: sx2,
                     screen_cursor_y: sy2,
                     capture_origin_x: mx,
                     capture_origin_y: my,
-                    capture_scale: 1.0,
+                    capture_scale: prev_cap_scale,
                     cursor_action: "drag".into(),
                     width: mw,
                     height: mh,
@@ -5904,13 +6210,13 @@ mod win32_desktop {
                     hwnd: None,
                     desktop_name,
                     window_title: "Windows Desktop".into(),
-                    cursor_x: (sx - mx).max(0),
-                    cursor_y: (sy - my).max(0),
+                    cursor_x: (((sx - mx).max(0) as f64) * prev_cap_scale).round() as i32,
+                    cursor_y: (((sy - my).max(0) as f64) * prev_cap_scale).round() as i32,
                     screen_cursor_x: sx,
                     screen_cursor_y: sy,
                     capture_origin_x: mx,
                     capture_origin_y: my,
-                    capture_scale: 1.0,
+                    capture_scale: prev_cap_scale,
                     cursor_action: match action {
                         "click" | "double_click" | "right_click" => "click".into(),
                         "type_text" => "type".into(),
@@ -6268,8 +6574,11 @@ mod win32_desktop {
 
         if let Some(ref tw) = target_win {
             let hwnd = tw.hwnd;
+            const SW_SHOWNOACTIVATE_VAL: i32 = 4;
             unsafe {
-                ShowWindow(hwnd, SW_SHOW);
+                if IsIconic(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_SHOWNOACTIVATE_VAL);
+                }
             }
             let (editor_hwnd, editor_cls, editor_rect) = find_best_editor_child(hwnd);
             let win_w = (tw.rect.right - tw.rect.left).max(120);
@@ -6348,9 +6657,41 @@ mod win32_desktop {
                                     );
                                     std::thread::sleep(Duration::from_millis(45));
                                 }
-                                invoke_uia_element(&el);
-                                if use_real_mouse && cx > 0 && cy > 0 {
-                                    let _ = send_real_mouse_move_and_action(cx, cy, action, 0, false);
+                                let invoked = if action == "click" {
+                                    invoke_uia_element(&el)
+                                } else {
+                                    false
+                                };
+                                if !invoked {
+                                    if use_real_mouse {
+                                        bring_window_foreground_with_attach(hwnd);
+                                        let _ = wait_until_foreground(hwnd, 180);
+                                        let _ = send_real_mouse_move_and_action(cx, cy, action, 0, false);
+                                    } else {
+                                        let (hwnd_cx, hwnd_cy) = screen_to_client_point(hwnd, cx, cy);
+                                        let pt = POINT { x: hwnd_cx, y: hwnd_cy };
+                                        let child = unsafe { ChildWindowFromPointEx(hwnd, pt, CWP_SKIPINVISIBLE) };
+                                        let target_click = if !child.is_null() { child } else { hwnd };
+                                        let (tgt_cx, tgt_cy) = screen_to_client_point(target_click, cx, cy);
+                                        let lparam = pack_lparam(tgt_cx, tgt_cy);
+                                        unsafe {
+                                            let _ = PostMessageW(target_click, WM_MOUSEMOVE, 0, lparam);
+                                            let _ = match action {
+                                                "double_click" => {
+                                                    PostMessageW(target_click, WM_LBUTTONDBLCLK, 1, lparam) != 0
+                                                        && PostMessageW(target_click, WM_LBUTTONUP, 0, lparam) != 0
+                                                }
+                                                "right_click" => {
+                                                    PostMessageW(target_click, WM_RBUTTONDOWN, 2, lparam) != 0
+                                                        && PostMessageW(target_click, WM_RBUTTONUP, 0, lparam) != 0
+                                                }
+                                                _ => {
+                                                    PostMessageW(target_click, WM_LBUTTONDOWN, 1, lparam) != 0
+                                                        && PostMessageW(target_click, WM_LBUTTONUP, 0, lparam) != 0
+                                                }
+                                            };
+                                        }
+                                    }
                                 }
                                 log_summary = if cache_hit {
                                     format!("Invoked cached UIA control '{matched}' (cache hit)")
@@ -6652,6 +6993,9 @@ mod win32_desktop {
                                 ))
                             };
 
+                            if !prev_fg.is_null() && prev_fg != hwnd && IsWindow(prev_fg) != 0 {
+                                let _ = SetForegroundWindow(prev_fg);
+                            }
                             if ed_tid != 0 && ed_tid != cur_tid && ed_tid != tgt_tid {
                                 AttachThreadInput(cur_tid, ed_tid, 0);
                             }
@@ -6989,11 +7333,13 @@ mod win32_desktop {
             let (mx, my, mw, mh, mscale) = get_monitor_for_hwnd(tw.hwnd);
             let (captured, out_w, out_h, sc_cx, sc_cy, cscale) =
                 if skip_screenshot && action != "capture_screen" {
-                    (None, src_w, src_h, cursor_x, cursor_y, 1.0)
+                    let sx = ((cursor_x as f64) * prev_cap_scale).round() as i32;
+                    let sy = ((cursor_y as f64) * prev_cap_scale).round() as i32;
+                    (None, src_w, src_h, sx, sy, prev_cap_scale)
                 } else {
                     match unsafe { capture_window_png(tw.hwnd, &tw.rect, src_w, src_h, cursor_x, cursor_y, !isolated) } {
                         Ok((u, ow, oh, ncx, ncy, cs)) => (Some(u), ow, oh, ncx, ncy, cs),
-                        Err(_) => (None, src_w, src_h, cursor_x, cursor_y, 1.0),
+                        Err(_) => (None, src_w, src_h, cursor_x, cursor_y, prev_cap_scale),
                     }
                 };
             cursor_x = sc_cx;
@@ -7028,7 +7374,7 @@ mod win32_desktop {
                     mscale,
                     mx,
                     my,
-                    1.0,
+                    prev_cap_scale,
                     None,
                 )
             } else {
@@ -7261,31 +7607,13 @@ mod win32_desktop {
             None => (-1, -1),
         };
 
-        // Downscale if wider than 1920px to keep PNG fast and compact
-        if src_w > 1920 {
-            let out_w = 1920u32;
-            let cap_scale = out_w as f64 / (src_w as f64);
-            let out_h = ((src_h as f64) * cap_scale).round().max(1.0) as u32;
-            let mut scaled = vec![0u8; (out_w * out_h * 4) as usize];
-            for y in 0..out_h {
-                let sy = ((y as f64) / cap_scale) as u32;
-                let sy_clamped = sy.min(src_h - 1);
-                for x in 0..out_w {
-                    let sx = ((x as f64) / cap_scale) as u32;
-                    let sx_clamped = sx.min(src_w - 1);
-                    let src_idx = ((sy_clamped * src_w + sx_clamped) * 4) as usize;
-                    let dst_idx = ((y * out_w + x) * 4) as usize;
-                    scaled[dst_idx..dst_idx + 4].copy_from_slice(&rgba[src_idx..src_idx + 4]);
-                }
-            }
-            let scx = if cx >= 0 { ((cx as f64) * cap_scale).round() as i32 } else { -1 };
-            let scy = if cy >= 0 { ((cy as f64) * cap_scale).round() as i32 } else { -1 };
-            let url = encode_rgba_with_cursor_to_png_data_url(&mut scaled, out_w, out_h, scx, scy)?;
-            Ok((url, out_w, out_h, cap_scale))
-        } else {
-            let url = encode_rgba_with_cursor_to_png_data_url(&mut rgba, src_w, src_h, cx, cy)?;
-            Ok((url, src_w, src_h, 1.0))
-        }
+        // Smoothly downscale with Triangle filtering if wider than DEFAULT_CAPTURE_MAX_WIDTH
+        let (mut out_rgba, out_w, out_h, cap_scale) =
+            downscale_rgba_triangle_if_needed(rgba, src_w, src_h, DEFAULT_CAPTURE_MAX_WIDTH);
+        let scx = if cx >= 0 { ((cx as f64) * cap_scale).round() as i32 } else { -1 };
+        let scy = if cy >= 0 { ((cy as f64) * cap_scale).round() as i32 } else { -1 };
+        let url = encode_rgba_with_cursor_to_png_data_url(&mut out_rgba, out_w, out_h, scx, scy)?;
+        Ok((url, out_w, out_h, cap_scale))
     }
 
     unsafe fn capture_window_png(
@@ -7305,7 +7633,33 @@ mod win32_desktop {
         let bmp = CreateCompatibleBitmap(hdc_screen, src_w as i32, src_h as i32);
         let old = SelectObject(mem_dc, bmp);
 
-        let _ = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT);
+        let mut win_rect: RECT = std::mem::zeroed();
+        let has_win_rect = GetWindowRect(hwnd, &mut win_rect) != 0;
+        let full_w = if has_win_rect {
+            (win_rect.right - win_rect.left).max(src_w as i32) as u32
+        } else {
+            src_w
+        };
+        let full_h = if has_win_rect {
+            (win_rect.bottom - win_rect.top).max(src_h as i32) as u32
+        } else {
+            src_h
+        };
+        let crop_x = if has_win_rect { (rect.left - win_rect.left).max(0) } else { 0 };
+        let crop_y = if has_win_rect { (rect.top - win_rect.top).max(0) } else { 0 };
+
+        if (full_w != src_w || full_h != src_h) && (crop_x > 0 || crop_y > 0) {
+            let pw_dc = CreateCompatibleDC(hdc_screen);
+            let pw_bmp = CreateCompatibleBitmap(hdc_screen, full_w as i32, full_h as i32);
+            let pw_old = SelectObject(pw_dc, pw_bmp);
+            let _ = PrintWindow(hwnd, pw_dc, PW_RENDERFULLCONTENT);
+            let _ = BitBlt(mem_dc, 0, 0, src_w as i32, src_h as i32, pw_dc, crop_x, crop_y, SRCCOPY);
+            SelectObject(pw_dc, pw_old);
+            DeleteObject(pw_bmp);
+            DeleteDC(pw_dc);
+        } else {
+            let _ = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT);
+        }
 
         let mut bmi: BITMAPINFO = std::mem::zeroed();
         bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
@@ -7350,30 +7704,12 @@ mod win32_desktop {
         DeleteDC(mem_dc);
         ReleaseDC(ptr::null_mut(), hdc_screen);
 
-        if src_w > 1920 {
-            let out_w = 1920u32;
-            let cap_scale = out_w as f64 / (src_w as f64);
-            let out_h = ((src_h as f64) * cap_scale).round().max(1.0) as u32;
-            let mut scaled = vec![0u8; (out_w * out_h * 4) as usize];
-            for y in 0..out_h {
-                let sy = ((y as f64) / cap_scale) as u32;
-                let sy_clamped = sy.min(src_h - 1);
-                for x in 0..out_w {
-                    let sx = ((x as f64) / cap_scale) as u32;
-                    let sx_clamped = sx.min(src_w - 1);
-                    let src_idx = ((sy_clamped * src_w + sx_clamped) * 4) as usize;
-                    let dst_idx = ((y * out_w + x) * 4) as usize;
-                    scaled[dst_idx..dst_idx + 4].copy_from_slice(&rgba[src_idx..src_idx + 4]);
-                }
-            }
-            let scx = if cursor_x >= 0 { ((cursor_x as f64) * cap_scale).round() as i32 } else { -1 };
-            let scy = if cursor_y >= 0 { ((cursor_y as f64) * cap_scale).round() as i32 } else { -1 };
-            let url = encode_rgba_with_cursor_to_png_data_url(&mut scaled, out_w, out_h, scx, scy)?;
-            Ok((url, out_w, out_h, scx, scy, cap_scale))
-        } else {
-            let url = encode_rgba_with_cursor_to_png_data_url(&mut rgba, src_w, src_h, cursor_x, cursor_y)?;
-            Ok((url, src_w, src_h, cursor_x, cursor_y, 1.0))
-        }
+        let (mut out_rgba, out_w, out_h, cap_scale) =
+            downscale_rgba_triangle_if_needed(rgba, src_w, src_h, DEFAULT_CAPTURE_MAX_WIDTH);
+        let scx = if cursor_x >= 0 { ((cursor_x as f64) * cap_scale).round() as i32 } else { -1 };
+        let scy = if cursor_y >= 0 { ((cursor_y as f64) * cap_scale).round() as i32 } else { -1 };
+        let url = encode_rgba_with_cursor_to_png_data_url(&mut out_rgba, out_w, out_h, scx, scy)?;
+        Ok((url, out_w, out_h, scx, scy, cap_scale))
     }
 
     #[cfg(test)]
@@ -8192,5 +8528,38 @@ mod tests {
 
         // Toolbar click (e.g., y_raw=15 => 20px physical / 1.5 = 13.3 CSS < top_chrome 82) returns None
         assert!(compute_cdp_viewport_coords(300, 15, 0.75, 1280.0, 1264.0, 800.0, 710.0, 1.5).is_none());
+
+        // Direct CDP viewport coordinates do NOT subtract chrome border/toolbar offsets
+        let (dvx, dvy) = compute_cdp_direct_viewport_coords(640, 360, 1.0, 1280, 720, 1280.0, 720.0, 1.0).unwrap();
+        assert!((dvx - 640.0).abs() < 1e-6);
+        assert!((dvy - 360.0).abs() < 1e-6);
+
+        // HiDPI DPR without image dims falls back to / dpr without toolbar subtraction
+        let (hvx, hvy) = compute_cdp_direct_viewport_coords(900, 300, 1.0, 0, 0, 1280.0, 800.0, 1.5).unwrap();
+        assert!((hvx - 600.0).abs() < 1e-6);
+        assert!((hvy - 200.0).abs() < 1e-6);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn triangle_downscale_and_extended_vk_flags() {
+        let small = vec![255u8; 800 * 600 * 4];
+        let (out_s, w_s, h_s, scale_s) = win32_desktop::downscale_rgba_triangle_if_needed(small, 800, 600, 1600);
+        assert_eq!((w_s, h_s), (800, 600));
+        assert!((scale_s - 1.0).abs() < 1e-6);
+        assert_eq!(out_s.len(), 800 * 600 * 4);
+
+        let large = vec![128u8; 3200 * 1800 * 4];
+        let (out_l, w_l, h_l, scale_l) = win32_desktop::downscale_rgba_triangle_if_needed(large, 3200, 1800, 1600);
+        assert_eq!((w_l, h_l), (1600, 900));
+        assert!((scale_l - 0.5).abs() < 1e-6);
+        assert_eq!(out_l.len(), 1600 * 900 * 4);
+
+        let arrow_in = win32_desktop::make_vk_input(0x28, false);
+        let letter_in = win32_desktop::make_vk_input(0x41, false);
+        unsafe {
+            assert_ne!(arrow_in.Anonymous.ki.dwFlags & 0x0001, 0);
+            assert_eq!(letter_in.Anonymous.ki.dwFlags & 0x0001, 0);
+        }
     }
 }

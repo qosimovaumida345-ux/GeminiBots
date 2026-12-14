@@ -200,11 +200,15 @@ async function run() {
 
   const consoleErrors = [];
   const networkFailures = [];
+  let consoleEventSeq = 0;
+  let networkFailureSeq = 0;
 
   page.on('console', (msg) => {
     const type = msg.type();
     if (type === 'error' || type === 'warning') {
+      consoleEventSeq += 1;
       consoleErrors.push({
+        seq: consoleEventSeq,
         level: type,
         text: String(msg.text() || '').slice(0, 800),
         timestamp: new Date().toISOString(),
@@ -213,7 +217,9 @@ async function run() {
     }
   });
   page.on('pageerror', (err) => {
+    consoleEventSeq += 1;
     consoleErrors.push({
+      seq: consoleEventSeq,
       level: 'pageerror',
       text: String(err?.message || err).slice(0, 800),
       timestamp: new Date().toISOString(),
@@ -221,7 +227,9 @@ async function run() {
     if (consoleErrors.length > 200) consoleErrors.shift();
   });
   page.on('requestfailed', (failedReq) => {
+    networkFailureSeq += 1;
     networkFailures.push({
+      seq: networkFailureSeq,
       url: failedReq.url(),
       method: failedReq.method(),
       status: null,
@@ -232,7 +240,9 @@ async function run() {
   });
   page.on('response', (resp) => {
     if (resp.status() >= 400) {
+      networkFailureSeq += 1;
       networkFailures.push({
+        seq: networkFailureSeq,
         url: resp.url(),
         method: resp.request().method(),
         status: resp.status(),
@@ -377,8 +387,8 @@ async function run() {
           latestRefs = await captureSnapshotRefs(page);
           stepLogs.push(`Typed into @${rid}`);
         } else if (s.action === 'reload_and_verify') {
-          const errStart = consoleErrors.filter((e) => e.level === 'error' || e.level === 'pageerror').length;
-          const netStart = networkFailures.length;
+          const consoleStartSeq = consoleEventSeq;
+          const netStartSeq = networkFailureSeq;
           try {
             await page.reload({ waitUntil: 'networkidle', timeout: 15000 });
           } catch {
@@ -397,10 +407,10 @@ async function run() {
             await page.screenshot({ path: screenshotPath, fullPage: true });
             screenshotPaths.push(screenshotPath);
           }
-          const newErrs = consoleErrors
-            .slice(errStart)
-            .filter((e) => e.level === 'error' || e.level === 'pageerror');
-          const newNet = networkFailures.slice(netStart);
+          const newErrs = consoleErrors.filter(
+            (e) => e.seq > consoleStartSeq && (e.level === 'error' || e.level === 'pageerror'),
+          );
+          const newNet = networkFailures.filter((e) => e.seq > netStartSeq);
           if (newErrs.length > 0 || newNet.length > 0) {
             throw new Error(
               `Post-reload QA detected ${newErrs.length} console/page error(s) and ${newNet.length} network failure(s)`,
@@ -412,6 +422,8 @@ async function run() {
           await page.screenshot({ path: screenshotPath, fullPage: true });
           screenshotPaths.push(screenshotPath);
           stepLogs.push(`Saved screenshot: ${screenshotPath}`);
+        } else {
+          throw new Error(`Unsupported browser action: ${s.action}`);
         }
       } catch (err) {
         failedStep = i;

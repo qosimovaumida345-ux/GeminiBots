@@ -223,7 +223,16 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
   }
 
   async function requireAdmin(req: any): Promise<{ userId: string; email: string }> {
-    const { userId, email: tokenEmail } = requireUser(req);
+    const { userId, email: tokenEmail, did } = requireUser(req);
+    if (did) {
+      const devRes = await db.query<{ revoked_at: string | null }>(
+        'SELECT revoked_at FROM devices WHERE id = $1 AND user_id = $2 LIMIT 1',
+        [did, userId],
+      );
+      if (devRes.rows.length > 0 && devRes.rows[0].revoked_at) {
+        throw Object.assign(new Error('Device session revoked'), { statusCode: 401 });
+      }
+    }
     const userRes = await db.query<{ email: string }>(
       'SELECT email FROM users WHERE id = $1 LIMIT 1',
       [userId],
@@ -249,7 +258,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     return {
       ok: true,
       service: 'gemini-bots-cloud',
-      version: '1.4.2',
+      version: '1.4.3',
       cloud_runs_enabled: true,
       memory_rss_mb: mem.rss_mb,
       memory_pressure: mem.pressure,
@@ -656,7 +665,21 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
 
       try {
         while (true) {
-          const { done, value } = await reader.read();
+          let stallTimer: ReturnType<typeof setTimeout> | null = null;
+          const readResult = await Promise.race([
+            reader.read(),
+            new Promise<never>((_, reject) => {
+              stallTimer = setTimeout(() => {
+                const err = new Error('Upstream AI stream stalled');
+                abortController.abort(err);
+                reject(err);
+              }, 60_000);
+              if (typeof (stallTimer as any)?.unref === 'function') (stallTimer as any).unref();
+            }),
+          ]).finally(() => {
+            if (stallTimer) clearTimeout(stallTimer);
+          });
+          const { done, value } = readResult;
           if (done) break;
           if (value && value.byteLength > 0) {
             if (!reply.raw.destroyed && !reply.raw.writableEnded) {
@@ -849,6 +872,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
           'X-Title': 'Gemini Bots Studio',
         },
         body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(45_000),
       });
     } catch (err: any) {
       return reply.code(502).send({ error: `TTS upstream error: ${err?.message || err}` });
@@ -1004,6 +1028,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
             max_tokens: 1024,
             messages,
           }),
+          signal: AbortSignal.timeout(45_000),
         });
         if (resp.ok) {
           const jsonResp = (await resp.json()) as any;
@@ -1047,6 +1072,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
             max_tokens: 1024,
             messages,
           }),
+          signal: AbortSignal.timeout(45_000),
         });
         if (resp.ok) {
           const jsonResp = (await resp.json()) as any;
@@ -1414,8 +1440,8 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       (typeof headerLastId === 'string' ? headerLastId : '0');
     const afterSeq = Math.max(0, Number(afterSeqRaw || 0));
 
-    const run = await cloudRuns.getRunDetail(userId, id);
-    if (!run) {
+    const owned = await cloudRuns.userOwnsRun(userId, id);
+    if (!owned) {
       return reply.code(404).send({ error: 'Cloud run not found' });
     }
 
@@ -1595,6 +1621,64 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       .parse(req.body ?? {});
     const res = await cloudRuns.executeWorkerLlmTurn(id, body);
     return reply.send({ ok: true, ...res });
+  });
+
+  app.get('/v1/internal/worker/runs/:id/files', async (req, reply) => {
+    requireVerifiedWorker(req);
+    const { id } = req.params as { id: string };
+    const q = req.query as { prefix?: string; pattern?: string; limit?: string };
+    const out = await cloudRuns.listWorkerRunFiles(id, {
+      prefix: q.prefix,
+      pattern: q.pattern,
+      limit: q.limit ? Number(q.limit) : undefined,
+    });
+    if (!out) return reply.code(404).send({ error: 'Cloud run not found' });
+    return reply.send({ ok: true, ...out });
+  });
+
+  app.get('/v1/internal/worker/runs/:id/file', async (req, reply) => {
+    requireVerifiedWorker(req);
+    const { id } = req.params as { id: string };
+    const q = req.query as { path?: string; start_line?: string; max_lines?: string };
+    const out = await cloudRuns.readWorkerRunFile(id, String(q.path || ''), {
+      startLine: q.start_line ? Number(q.start_line) : undefined,
+      maxLines: q.max_lines ? Number(q.max_lines) : undefined,
+    });
+    if (!out) return reply.code(404).send({ error: 'File or run not found' });
+    return reply.send({ ok: true, ...out });
+  });
+
+  app.post('/v1/internal/worker/runs/:id/patches', async (req, reply) => {
+    requireVerifiedWorker(req);
+    const { id } = req.params as { id: string };
+    const body = z
+      .object({
+        action: z.enum(['write', 'edit']),
+        path: z.string().min(1),
+        content: z.string().optional(),
+        target: z.string().optional(),
+        replacement: z.string().optional(),
+      })
+      .parse(req.body ?? {});
+    const out = await cloudRuns.applyWorkerWorkspacePatch(id, body);
+    if (out.notFound) return reply.code(404).send({ error: 'Cloud run not found' });
+    if (!out.ok) return reply.code(400).send(out);
+    return reply.send(out);
+  });
+
+  app.post('/v1/internal/worker/runs/:id/verify', async (req, reply) => {
+    requireVerifiedWorker(req);
+    const { id } = req.params as { id: string };
+    const body = z
+      .object({
+        executable: z.string().min(1),
+        args: z.array(z.string()).default([]),
+        timeout_ms: z.number().int().optional(),
+      })
+      .parse(req.body ?? {});
+    const out = await cloudRuns.verifyWorkerWorkspace(id, body);
+    if (!out) return reply.code(404).send({ error: 'Cloud run not found' });
+    return reply.send(out);
   });
 
   app.post('/v1/ai/runs/:id/patches/:patchId/ack', async (req, reply) => {
@@ -1966,6 +2050,26 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
 
   // Auth PKCE endpoints
   app.post('/v1/auth/pkce/authorize', async (req, reply) => {
+    const isProdRuntime =
+      process.env.NODE_ENV === 'production' ||
+      Boolean(process.env.RENDER) ||
+      Boolean(process.env.DATABASE_URL?.trim());
+    if (isProdRuntime && process.env.ALLOW_DEV_PKCE_BYPASS !== 'true') {
+      const mintSecret = (process.env.PKCE_MINT_SECRET || '').trim();
+      const providedSecret = String(req.headers['x-pkce-mint-secret'] || '');
+      const valid =
+        mintSecret.length > 0 &&
+        providedSecret.length > 0 &&
+        crypto.timingSafeEqual(
+          crypto.createHash('sha256').update(providedSecret).digest(),
+          crypto.createHash('sha256').update(mintSecret).digest(),
+        );
+      if (!valid) {
+        return reply.code(403).send({
+          error: 'Direct PKCE authorization is disabled in production; authenticate via /v1/auth/google/verify',
+        });
+      }
+    }
     const schema = z.object({
       email: z.string().email(),
       display_name: z.string().min(1).optional(),
@@ -1973,6 +2077,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       redirect_uri: z.string().url(),
     });
     const body = schema.parse(req.body);
+    let code: string;
     let userId: string;
     const found = await db.query<{ id: string }>('SELECT id FROM users WHERE email = $1', [body.email]);
     if (found.rows.length > 0) {
@@ -1995,7 +2100,11 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
         ],
       );
     }
-    const code = await createPkceCode(db, userId, body.code_challenge, body.redirect_uri);
+    try {
+      code = await createPkceCode(db, userId, body.code_challenge, body.redirect_uri);
+    } catch (err: any) {
+      return reply.code(400).send({ error: err?.message || 'Invalid redirect_uri' });
+    }
     return reply.send({ code, user_id: userId });
   });
 
@@ -2166,13 +2275,22 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
   app.post('/v1/runs/:id/cancel', async (req, reply) => {
     const { userId } = requireUser(req);
     const { id } = req.params as { id: string };
-    const res = await db.query<{ reserved_credits_cents: number }>(
-      'SELECT reserved_credits_cents FROM runs WHERE id = $1 AND user_id = $2',
+    const updated = await db.query<{ reserved_credits_cents: number }>(
+      `UPDATE runs
+       SET status = 'canceled', ended_at = NOW(), updated_at = NOW()
+       WHERE id = $1 AND user_id = $2 AND status IN ('queued', 'running')
+       RETURNING reserved_credits_cents`,
       [id, userId],
     );
-    if (res.rows.length === 0) return reply.code(404).send({ error: 'Run not found' });
-    await db.query(`UPDATE runs SET status = 'canceled', ended_at = NOW() WHERE id = $1`, [id]);
-    await settleCreditsForRun(db, userId, id, Number(res.rows[0].reserved_credits_cents), 0);
+    if (updated.rows.length === 0) {
+      const exists = await db.query<{ status: string }>(
+        'SELECT status FROM runs WHERE id = $1 AND user_id = $2',
+        [id, userId],
+      );
+      if (exists.rows.length === 0) return reply.code(404).send({ error: 'Run not found' });
+      return reply.send({ ok: true, status: exists.rows[0].status, already_settled: true });
+    }
+    await settleCreditsForRun(db, userId, id, Number(updated.rows[0].reserved_credits_cents), 0);
     return reply.send({ ok: true, status: 'canceled' });
   });
 

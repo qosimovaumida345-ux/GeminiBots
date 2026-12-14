@@ -77,6 +77,7 @@ import {
   openExternalUrl,
   pickBotCursorColor,
   prepareSidecarForRestartOrUpdate,
+  recoverSidecarAfterFailedUpdate,
   relaunchAfterUpdate,
   RuntimeApiClient,
   setPetWindowVisible,
@@ -799,6 +800,7 @@ export function App() {
   const cloudAttachInFlightRef = useRef<Set<string>>(new Set());
   const [cloudSyncing, setCloudSyncing] = useState(false);
   const [cloudSyncNotice, setCloudSyncNotice] = useState<string | null>(null);
+  const [dismissedFailedCloudIds, setDismissedFailedCloudIds] = useState<string[]>([]);
   const [browserOffline, setBrowserOffline] = useState<boolean>(
     () => typeof navigator !== 'undefined' && navigator.onLine === false,
   );
@@ -1499,6 +1501,9 @@ export function App() {
         await relaunchAfterUpdate();
       }
     } catch (err: any) {
+      if (updateInfo?.tauri_update) {
+        await recoverSidecarAfterFailedUpdate();
+      }
       setRunStatusState('error');
       setRunStatusText(`Update error: ${err?.message || 'Failed to apply update'}`);
     } finally {
@@ -1684,17 +1689,30 @@ export function App() {
         setCloudRunsList(res.cloud_runs);
       }
       const eventsSynced = Number(res?.report?.synced_events ?? 0);
-      const completedCount = Array.isArray(res?.report?.completed_runs)
-        ? res.report.completed_runs.length
-        : 0;
+      const completedRunIds: string[] = Array.isArray(res?.report?.completed_runs)
+        ? res.report.completed_runs.map(String)
+        : [];
+      const completedCount = completedRunIds.length;
       if (eventsSynced > 0 || completedCount > 0) {
         const cid = activeConvIdRef.current;
         if (cid) {
+          const activeId = activeRunIdByConvRef.current[cid];
+          const syncedLinks = Array.isArray(res?.cloud_runs) ? res.cloud_runs : [];
+          const termCloud = activeId
+            ? syncedLinks.find(
+                (r) =>
+                  r.local_run_id === activeId &&
+                  (r.status === 'completed' || r.status === 'failed' || r.status === 'canceled'),
+              )
+            : undefined;
+          const activeCompleted = Boolean(
+            activeId && (completedRunIds.includes(activeId) || termCloud),
+          );
           const msgRes = await api
             .req<{ messages: ChatMessage[] }>(`/api/conversations/${cid}/messages`)
             .catch(() => null);
           if (msgRes?.messages && activeConvIdRef.current === cid) {
-            if (completedCount === 0 && activeRunIdByConvRef.current[cid]) {
+            if (!activeCompleted && activeId) {
               setMessagesForConv(cid, (prev) => {
                 const liveStreamMsgs = prev.filter((m) => m.streaming);
                 const dbIds = new Set(msgRes.messages.map((m) => m.id));
@@ -1705,20 +1723,20 @@ export function App() {
               setMessagesForConv(cid, msgRes.messages);
             }
           }
-          const activeId = activeRunIdByConvRef.current[cid];
           if (activeId) {
             const snap = await api.getRunEventsSnapshot(activeId).catch(() => null);
             if (snap && activeConvIdRef.current === cid) {
               if (Array.isArray(snap.events) && snap.events.length > 0) {
                 setEventsForConv(cid, snap.events.slice(-250));
               }
-              if (snap.accumulated_text || snap.accumulated_reasoning) {
+              if (snap.accumulated_text || snap.accumulated_reasoning || activeCompleted) {
                 const sMsgId = streamMsgIdByRunRef.current.get(activeId) || `a_stream_${activeId}`;
                 setMessagesForConv(cid, (prev) =>
                   prev.map((m) =>
                     m.id === sMsgId
                       ? {
                           ...m,
+                          streaming: activeCompleted ? false : m.streaming,
                           content:
                             snap.accumulated_text && snap.accumulated_text.length > m.content.length
                               ? snap.accumulated_text
@@ -1733,6 +1751,25 @@ export function App() {
                   ),
                 );
               }
+            }
+            if (activeCompleted) {
+              const termStatus: 'completed' | 'failed' | 'canceled' =
+                termCloud?.status === 'failed'
+                  ? 'failed'
+                  : termCloud?.status === 'canceled'
+                    ? 'canceled'
+                    : 'completed';
+              const previewErr = termCloud?.error_message
+                ? sanitizeDisplayError(termCloud.error_message)
+                : undefined;
+              handleTerminalRunOutcome(
+                api,
+                activeId,
+                cid,
+                termStatus,
+                workspaceRootRef.current,
+                previewErr || (termStatus === 'failed' ? 'Cloud task failed' : undefined),
+              );
             }
           }
         }
@@ -2066,41 +2103,66 @@ export function App() {
       }
       return merged;
     };
-    const pollFast = async () => {
-      if (document.hidden) return;
+    let sseHealthy = typeof EventSource !== 'undefined';
+    let inFlightFull = false;
+    let inFlightOverlay = false;
+
+    const unsubComputerStream = sseHealthy
+      ? client.subscribeComputerStream(
+          (incoming) => {
+            if (!cancelled) {
+              setBotComputerState((prev) => mergeIfChanged(prev, incoming));
+            }
+          },
+          () => {
+            sseHealthy = false;
+          },
+        )
+      : () => {};
+
+    const pollFallbackOverlay = async () => {
+      if (document.hidden || sseHealthy || inFlightOverlay) return;
+      inFlightOverlay = true;
       try {
         const res = await client.getComputerOverlayState();
-        if (cancelled || !res?.state) return;
-        setBotComputerState((prev) => mergeIfChanged(prev, res.state));
+        if (!cancelled && res?.state) {
+          setBotComputerState((prev) => mergeIfChanged(prev, res.state));
+        }
       } catch {
-        try {
-          const full = await client.getComputerState();
-          if (!cancelled && full?.state) {
-            setBotComputerState((prev) => mergeIfChanged(prev, full.state));
-          }
-        } catch {}
+        // Retry on next tick
+      } finally {
+        inFlightOverlay = false;
       }
     };
-    const fastMs = botComputerState?.active ? 140 : 3000;
-    const fastTimer = window.setInterval(() => {
-      void pollFast();
-    }, fastMs);
+
+    const pollFullState = async () => {
+      if (document.hidden || inFlightFull) return;
+      inFlightFull = true;
+      try {
+        const r = await client.getComputerState();
+        if (!cancelled && r?.state) {
+          setBotComputerState((prev) => mergeIfChanged(prev, r.state));
+        }
+      } catch {
+        // Non-fatal
+      } finally {
+        inFlightFull = false;
+      }
+    };
+
+    const fallbackOverlayTimer = window.setInterval(() => {
+      void pollFallbackOverlay();
+    }, botComputerState?.active ? 650 : 3500);
     const fullTimer = botComputerState?.active
       ? window.setInterval(() => {
-          if (document.hidden) return;
-          client
-            .getComputerState()
-            .then((r) => {
-              if (!cancelled && r?.state) {
-                setBotComputerState((prev) => mergeIfChanged(prev, r.state));
-              }
-            })
-            .catch(() => {});
+          void pollFullState();
         }, 2000)
       : null;
+
     return () => {
       cancelled = true;
-      window.clearInterval(fastTimer);
+      unsubComputerStream();
+      window.clearInterval(fallbackOverlayTimer);
       if (fullTimer !== null) window.clearInterval(fullTimer);
     };
   }, [client, botComputerState?.active, hasAnyActiveRun]);
@@ -2894,9 +2956,11 @@ export function App() {
       const isForeground = activeConvIdRef.current === targetConvId;
       const isReplayedText = replayCutoffSeq > 0 && evSeq > 0 && evSeq <= replayCutoffSeq;
 
-      setEventsForConv(targetConvId, (prev) =>
-        prev.some((x) => x.seq === ev.seq && x.run_id === ev.run_id) ? prev : [...prev, ev],
-      );
+      if (ev.kind !== 'token_delta' && ev.kind !== 'reasoning_delta') {
+        setEventsForConv(targetConvId, (prev) =>
+          prev.some((x) => x.seq === ev.seq && x.run_id === ev.run_id) ? prev : [...prev, ev],
+        );
+      }
 
       if (!['token_delta', 'reasoning_delta', 'action_frame', 'tool_output_delta'].includes(ev.kind)) {
         if (ev.kind === 'subagent_started') {
@@ -7758,6 +7822,12 @@ export function App() {
                         );
                         const reconnectingRun = convCloudRuns.find((r) => r.status === 'reconnecting');
                         const runningCloudRun = convCloudRuns.find((r) => r.status === 'running');
+                        const failedCloudRun = convCloudRuns.find(
+                          (r) =>
+                            r.status === 'failed' &&
+                            Boolean(r.error_message) &&
+                            !dismissedFailedCloudIds.includes(r.cloud_run_id),
+                        );
                         const patchRun = convCloudRuns.find((r) =>
                           r.pending_patches.some((p) => p.status === 'pending'),
                         );
@@ -7779,6 +7849,7 @@ export function App() {
                           browserOffline ||
                             reconnectingRun ||
                             runningCloudRun ||
+                            failedCloudRun ||
                             pendingPatchCount > 0 ||
                             cloudSyncNotice,
                         );
@@ -7787,14 +7858,16 @@ export function App() {
                           ? cloudSyncNotice
                           : pendingPatchCount > 0 && patchRun
                             ? `${pendingPatchCount} Cloud code edit(s) ready to apply`
-                            : browserOffline || reconnectingRun
-                              ? 'Offline — Cloud task continues on server and auto-syncs on reconnect'
-                              : appliedPatchList.length > 0
-                                ? `Running in Cloud (${appliedPatchList.length} edit(s) auto-applied)`
-                                : 'Running persistently in Cloud — safe to disconnect';
+                            : failedCloudRun && !runningCloudRun && !reconnectingRun
+                              ? `Cloud Run failed: ${sanitizeDisplayError(failedCloudRun.error_message || 'Unknown error')}`
+                              : browserOffline || reconnectingRun
+                                ? 'Offline — Cloud task continues on server and auto-syncs on reconnect'
+                                : appliedPatchList.length > 0
+                                  ? `Running in Cloud (${appliedPatchList.length} edit(s) auto-applied)`
+                                  : 'Running persistently in Cloud — safe to disconnect';
                         return (
                           <div
-                            className={`cloud-sync-banner ${browserOffline || reconnectingRun ? 'offline' : ''}`}
+                            className={`cloud-sync-banner ${browserOffline || reconnectingRun || (failedCloudRun && !runningCloudRun) ? 'offline' : ''}`}
                             data-testid="cloud-sync-banner"
                           >
                             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, minWidth: 0, flexWrap: 'wrap' }}>
@@ -7829,6 +7902,23 @@ export function App() {
                                   onClick={() => void triggerCloudSync(client, false)}
                                 >
                                   <RefreshCw size={12} /> {t('composer.cloudSync')}
+                                </button>
+                              )}
+                              {failedCloudRun && !runningCloudRun && (
+                                <button
+                                  type="button"
+                                  className="pill-btn"
+                                  style={{ minHeight: 24, fontSize: 11.5, padding: '0 8px' }}
+                                  data-testid="cloud-dismiss-failed-btn"
+                                  onClick={() =>
+                                    setDismissedFailedCloudIds((prev) =>
+                                      prev.includes(failedCloudRun.cloud_run_id)
+                                        ? prev
+                                        : [...prev, failedCloudRun.cloud_run_id],
+                                    )
+                                  }
+                                >
+                                  Dismiss
                                 </button>
                               )}
                               {patchRun && pendingPatchCount > 0 && (

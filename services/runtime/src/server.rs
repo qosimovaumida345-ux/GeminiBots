@@ -4794,8 +4794,8 @@ async fn api_computer_stream(
         }
     }
 
-    let initial = state.runs.desktop.overlay_state();
     let mut rx = state.runs.desktop.subscribe_overlay();
+    let initial = state.runs.desktop.overlay_state();
     let desktop = state.runs.desktop.clone();
     let shutdown = state.runs.shutdown_notify.clone();
     let stream = async_stream::stream! {
@@ -6573,16 +6573,22 @@ async fn api_computer_windows(
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
-    let mut windows = get_visible_windows();
-    if state.runs.desktop.get_state().desktop_name == "GeminiBotsDesktop" {
-        let mut seen: std::collections::HashSet<isize> =
-            windows.iter().map(|w| w.hwnd).collect();
-        for w in crate::computer_use::get_visible_windows_for_desktop(true) {
-            if seen.insert(w.hwnd) {
-                windows.push(w);
+    let use_iso = state.runs.desktop.get_state().desktop_name == "GeminiBotsDesktop";
+    let windows = tokio::task::spawn_blocking(move || {
+        let mut windows = get_visible_windows();
+        if use_iso {
+            let mut seen: std::collections::HashSet<isize> =
+                windows.iter().map(|w| w.hwnd).collect();
+            for w in crate::computer_use::get_visible_windows_for_desktop(true) {
+                if seen.insert(w.hwnd) {
+                    windows.push(w);
+                }
             }
         }
-    }
+        windows
+    })
+    .await
+    .map_err(|e| err_resp(e.into()))?;
     Ok(Json(json!({ "windows": windows })))
 }
 
@@ -6597,7 +6603,10 @@ async fn api_computer_apps(
     Query(q): Query<AppsQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
-    let apps = discover_installed_apps(q.q.as_deref());
+    let q_str = q.q;
+    let apps = tokio::task::spawn_blocking(move || discover_installed_apps(q_str.as_deref()))
+        .await
+        .map_err(|e| err_resp(e.into()))?;
     Ok(Json(json!({ "apps": apps })))
 }
 
@@ -6632,22 +6641,27 @@ async fn api_computer_capture(
         prompt: None,
         region: None,
     });
-    let capture = if let Some(reg) = body.region {
-        capture_desktop_region(reg).map_err(err_resp)?
-    } else {
-        let target_hwnd = if let Some(h) = parse_opt_hwnd_val(&body.hwnd) {
-            Some(h)
-        } else if let Some(ref title_q) = body.title {
-            let lower = title_q.trim().to_ascii_lowercase();
-            get_visible_windows()
-                .into_iter()
-                .find(|w| w.title.to_ascii_lowercase().contains(&lower))
-                .map(|w| w.hwnd)
+    let capture = tokio::task::spawn_blocking(move || {
+        if let Some(reg) = body.region {
+            capture_desktop_region(reg)
         } else {
-            None
-        };
-        capture_desktop_screen(target_hwnd, None).map_err(err_resp)?
-    };
+            let target_hwnd = if let Some(h) = parse_opt_hwnd_val(&body.hwnd) {
+                Some(h)
+            } else if let Some(ref title_q) = body.title {
+                let lower = title_q.trim().to_ascii_lowercase();
+                get_visible_windows()
+                    .into_iter()
+                    .find(|w| w.title.to_ascii_lowercase().contains(&lower))
+                    .map(|w| w.hwnd)
+            } else {
+                None
+            };
+            capture_desktop_screen(target_hwnd, None)
+        }
+    })
+    .await
+    .map_err(|e| err_resp(e.into()))?
+    .map_err(err_resp)?;
     let analysis = if body.analyze.unwrap_or(false) {
         let prompt = body
             .prompt
@@ -6741,7 +6755,10 @@ async fn api_clipboard_read(
     } else {
         Vec::new()
     };
-    let text = read_windows_clipboard_text(&known_secrets, redact).map_err(err_resp)?;
+    let text = tokio::task::spawn_blocking(move || read_windows_clipboard_text(&known_secrets, redact))
+        .await
+        .map_err(|e| err_resp(e.into()))?
+        .map_err(err_resp)?;
     Ok(Json(json!({ "ok": true, "text": text })))
 }
 
@@ -7702,11 +7719,13 @@ async fn api_kill_port(
     let list = tokio::task::spawn_blocking(move || list_listening_ports_os(&Default::default()))
         .await
         .map_err(|e| err_resp(e.into()))?;
-    let pname = list
-        .iter()
-        .find(|p| p.pid == pid)
-        .map(|p| p.process_name.clone())
-        .unwrap_or_default();
+    let Some(entry) = list.iter().find(|p| p.pid == pid) else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("PID {pid} is not an active listening port process") })),
+        ));
+    };
+    let pname = entry.process_name.clone();
     if let Err(msg) = is_safe_pid_to_kill(pid, runtime_pid, &pname) {
         return Err((StatusCode::FORBIDDEN, Json(json!({ "error": msg }))));
     }

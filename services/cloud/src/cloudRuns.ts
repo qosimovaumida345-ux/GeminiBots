@@ -602,12 +602,35 @@ export function compactCloudMessages(
   const preservedFirstUser =
     firstUser && firstPass.indexOf(firstUser) < tailStart ? [firstUser] : [];
 
-  return [
+  const mergedMiddle: Record<string, any> =
+    preservedFirstUser.length === 1 && typeof preservedFirstUser[0]?.content === 'string'
+      ? {
+          role: 'user',
+          content: `${preservedFirstUser[0].content}\n\n${compactionMsg.content}`,
+        }
+      : compactionMsg;
+
+  const rawCompacted = [
     ...headSystem,
-    ...preservedFirstUser,
-    compactionMsg,
+    mergedMiddle,
     ...firstPass.slice(tailStart),
   ];
+
+  // Ensure valid alternating roles after tail slicing (drop orphan leading tool messages or fuse adjacent users)
+  const sanitized: Array<Record<string, any>> = [];
+  for (const m of rawCompacted) {
+    if (!m || typeof m !== 'object') continue;
+    const prev = sanitized[sanitized.length - 1];
+    if (m.role === 'tool' && (!prev || (prev.role !== 'assistant' && prev.role !== 'tool'))) {
+      continue;
+    }
+    if (m.role === 'user' && prev?.role === 'user' && typeof prev.content === 'string' && typeof m.content === 'string') {
+      prev.content = `${prev.content}\n\n${m.content}`;
+      continue;
+    }
+    sanitized.push(m);
+  }
+  return sanitized;
 }
 
 export function isBlockedIpAddress(ip: string): boolean {
@@ -1065,6 +1088,21 @@ function checkDelimiterBalance(content: string, ext: string): string | null {
       i += 1;
       continue;
     }
+    if (ch === "'" && ext === '.rs') {
+      // Handle Rust character literals ('a', '\n', '\'', '\x7f', '\u{1F600}') without treating lifetimes ('a) as strings.
+      if (next === '\\') {
+        const tail = content.slice(i, i + 14);
+        const escMatch = /^'(?:\\['"\\nrt0]|\\x[0-9a-fA-F]{2}|\\u\{[0-9a-fA-F]{1,6}\})'/.exec(tail);
+        if (escMatch) {
+          i += escMatch[0].length - 1;
+          continue;
+        }
+      } else if (next && next !== "'" && next !== '\n' && content[i + 2] === "'") {
+        i += 2;
+        continue;
+      }
+      continue;
+    }
     if (ch === '"' || (allowSingleQuoteString && ch === "'") || (allowBacktickString && ch === '`')) {
       quote = ch;
       continue;
@@ -1323,7 +1361,7 @@ function detectCloudModeFlags(input: {
 }
 
 function isRetryableCloudError(msg: string): boolean {
-  return /(?:429|502|503|504|timeout|timed out|stalled|stall|network|econnreset|socket|terminated|gibberish|collapse)/i.test(
+  return /(?:408|429|500|502|503|504|timeout|timed out|stalled|stall|network|econnreset|econnrefused|fetch failed|body timeout|socket|terminated|gibberish|collapse)/i.test(
     msg,
   );
 }
@@ -1331,6 +1369,8 @@ function isRetryableCloudError(msg: string): boolean {
 export class CloudRunManager {
   private activeRuns = new Map<string, ActiveRunControl>();
   private completedEmitters = new Map<string, EventEmitter>();
+  private externalEmitters = new Map<string, { emitter: EventEmitter; lastActivityMs: number }>();
+  private workerBilledTokens = new Map<string, number>();
   private externalRunIds = new Set<string>();
   private lastWorkerHeartbeatAt: string | null = null;
   private lastWorkerVersion: string | null = null;
@@ -1438,6 +1478,23 @@ export class CloudRunManager {
   private getOrCreateEmitter(runId: string): EventEmitter {
     const active = this.activeRuns.get(runId);
     if (active) return active.emitter;
+    if (this.externalRunIds.has(runId)) {
+      let ext = this.externalEmitters.get(runId);
+      if (!ext) {
+        const emitter = new EventEmitter();
+        emitter.setMaxListeners(50);
+        ext = { emitter, lastActivityMs: Date.now() };
+        this.externalEmitters.set(runId, ext);
+      } else {
+        ext.lastActivityMs = Date.now();
+      }
+      return ext.emitter;
+    }
+    const existingExt = this.externalEmitters.get(runId);
+    if (existingExt) {
+      existingExt.lastActivityMs = Date.now();
+      return existingExt.emitter;
+    }
     let emitter = this.completedEmitters.get(runId);
     if (!emitter) {
       emitter = new EventEmitter();
@@ -1448,21 +1505,91 @@ export class CloudRunManager {
     return emitter;
   }
 
+  private retireExternalEmitter(runId: string): void {
+    this.externalRunIds.delete(runId);
+    this.workerBilledTokens.delete(runId);
+    const ext = this.externalEmitters.get(runId);
+    if (ext) {
+      this.externalEmitters.delete(runId);
+      if (!this.completedEmitters.has(runId)) {
+        this.completedEmitters.set(runId, ext.emitter);
+        setTimeout(() => this.completedEmitters.delete(runId), 60_000).unref();
+      }
+      ext.emitter.emit('close');
+    } else {
+      this.getOrCreateEmitter(runId).emit('close');
+    }
+  }
+
   async recoverStaleRunsOnBoot(): Promise<number> {
     const stale = await this.db.query<any>(
       `SELECT * FROM runs WHERE status = 'running' AND ended_at IS NULL`,
     );
+    const cfg = this.getWorkerConfig();
     let handledCount = 0;
     for (const row of stale.rows) {
+      const dispatchEvRes = await this.db
+        .query<{ kind: string }>(
+          `SELECT kind FROM run_events
+           WHERE run_id = $1 AND kind IN ('worker_dispatched', 'worker_fallback_local')
+           ORDER BY seq DESC LIMIT 1`,
+          [row.id],
+        )
+        .catch(() => ({ rows: [] as Array<{ kind: string }> }));
+      const isWorkerOwned =
+        row.worker_mode === 'cloudflare_workflow' ||
+        dispatchEvRes.rows[0]?.kind === 'worker_dispatched';
+
+      if (isWorkerOwned) {
+        const hbRaw = row.last_heartbeat_at || row.updated_at || row.created_at;
+        const hbMs = hbRaw ? new Date(hbRaw).getTime() : Date.now();
+        const ageMs = Date.now() - (Number.isFinite(hbMs) ? hbMs : Date.now());
+        let workflowStillAlive = ageMs < 20 * 60_000;
+        if (!workflowStillAlive && cfg.workerUrl && cfg.workerSecret) {
+          try {
+            const stPath = `/v1/worker/runs/${encodeURIComponent(row.id)}/status`;
+            const hdrs = signWorkerRequest(cfg.workerSecret, 'GET', stPath, '');
+            const stResp = await this.fetchFn(`${cfg.workerUrl}${stPath}`, {
+              method: 'GET',
+              headers: hdrs,
+              signal: AbortSignal.timeout(3500),
+            });
+            if (stResp.ok) {
+              const stJson = (await stResp.json().catch(() => ({}))) as any;
+              const wfStatus = String(stJson?.workflow?.status || '').toLowerCase();
+              if (wfStatus === 'running' || wfStatus === 'queued' || wfStatus === 'waiting' || wfStatus === 'paused') {
+                workflowStillAlive = true;
+              }
+            }
+          } catch {
+            // Keep workflowStillAlive false if worker confirms dead or unreachable past 20m
+          }
+        }
+        if (workflowStillAlive) {
+          this.externalRunIds.add(row.id);
+          this.getOrCreateEmitter(row.id);
+          await this.db
+            .query(`UPDATE runs SET last_heartbeat_at = NOW(), updated_at = NOW() WHERE id = $1 AND status = 'running'`, [
+              row.id,
+            ])
+            .catch(() => {});
+          handledCount++;
+          continue;
+        }
+      }
+
       const checkpoint = parseJsonColumn<CloudCheckpointPayload | null>(row.checkpoint_json, null);
       const prevResumes = Number(row.resume_count || 0);
+      const memNow = this.getMemoryTelemetry();
       if (
         checkpoint &&
         checkpoint.version === 1 &&
         Array.isArray(checkpoint.messages) &&
         checkpoint.messages.length > 0 &&
         prevResumes < 3 &&
-        row.execution_mode !== 'plan_only'
+        row.execution_mode !== 'plan_only' &&
+        memNow.pressure !== 'critical' &&
+        this.activeRuns.size < cfg.maxLocalConcurrentRuns
       ) {
         const nextResume = prevResumes + 1;
         await this.db.query(
@@ -1495,23 +1622,26 @@ export class CloudRunManager {
         continue;
       }
 
-      const nextSeq = Number(row.last_seq || 0) + 1;
       await this.db.withTransaction(async (tx) => {
-        await tx.query(
-          `INSERT INTO run_events(run_id, seq, kind, summary, payload_json)
-           VALUES ($1, $2, 'run_failed', 'Cloud server restarted before checkpoint could resume', $3)`,
-          [row.id, nextSeq, JSON.stringify({ error: 'Cloud server restarted before run completed' })],
-        );
-        await tx.query(
+        const seqUpd = await tx.query<{ last_seq: number }>(
           `UPDATE runs
            SET status = 'failed',
                error_message = 'Cloud server restarted before run completed',
-               last_seq = $2,
+               last_seq = last_seq + 1,
                ended_at = NOW(),
                updated_at = NOW()
-           WHERE id = $1 AND status = 'running'`,
-          [row.id, nextSeq],
+           WHERE id = $1 AND status = 'running'
+           RETURNING last_seq`,
+          [row.id],
         );
+        if (seqUpd.rows.length > 0) {
+          const nextSeq = Number(seqUpd.rows[0].last_seq);
+          await tx.query(
+            `INSERT INTO run_events(run_id, seq, kind, summary, payload_json)
+             VALUES ($1, $2, 'run_failed', 'Cloud server restarted before checkpoint could resume', $3)`,
+            [row.id, nextSeq, JSON.stringify({ error: 'Cloud server restarted before run completed' })],
+          );
+        }
       });
       handledCount++;
     }
@@ -1541,26 +1671,34 @@ export class CloudRunManager {
 
     let result!: CloudRunEventRecord;
     const job = ctrl.writeChain.then(async () => {
-      ctrl.nextSeq += 1;
-      const seq = ctrl.nextSeq;
-      const createdAt = new Date().toISOString();
-      await this.db.query(
-        `INSERT INTO run_events(run_id, seq, kind, summary, payload_json)
-         VALUES ($1, $2, $3, $4, $5)`,
-        [runId, seq, kind, summary, JSON.stringify(payload)],
-      );
-      await this.db.query(
-        `UPDATE runs SET last_seq = $2, last_heartbeat_at = NOW(), updated_at = NOW() WHERE id = $1`,
-        [runId, seq],
-      );
-      result = {
-        run_id: runId,
-        seq,
-        kind,
-        summary,
-        payload_json: payload,
-        created_at: createdAt,
-      };
+      const inserted = await this.db.withTransaction(async (tx) => {
+        const upd = await tx.query<{ last_seq: number }>(
+          `UPDATE runs
+           SET last_seq = last_seq + 1,
+               last_heartbeat_at = NOW(),
+               updated_at = NOW()
+           WHERE id = $1
+           RETURNING last_seq`,
+          [runId],
+        );
+        const seq = Number(upd.rows[0]?.last_seq ?? ctrl.nextSeq + 1);
+        ctrl.nextSeq = seq;
+        const createdAt = new Date().toISOString();
+        await tx.query(
+          `INSERT INTO run_events(run_id, seq, kind, summary, payload_json)
+           VALUES ($1, $2, $3, $4, $5)`,
+          [runId, seq, kind, summary, JSON.stringify(payload)],
+        );
+        return {
+          run_id: runId,
+          seq,
+          kind,
+          summary,
+          payload_json: payload,
+          created_at: createdAt,
+        };
+      });
+      result = inserted;
       ctrl.emitter.emit('event', result);
     });
     ctrl.writeChain = job.catch(() => {});
@@ -1575,20 +1713,21 @@ export class CloudRunManager {
     payload: Record<string, any> = {},
   ): Promise<CloudRunEventRecord> {
     const inserted = await this.db.withTransaction(async (tx) => {
-      const r = await tx.query<{ last_seq: number }>(
-        `SELECT last_seq FROM runs WHERE id = $1`,
+      const upd = await tx.query<{ last_seq: number }>(
+        `UPDATE runs
+         SET last_seq = last_seq + 1,
+             last_heartbeat_at = NOW(),
+             updated_at = NOW()
+         WHERE id = $1
+         RETURNING last_seq`,
         [runId],
       );
-      const nextSeq = Number(r.rows[0]?.last_seq || 0) + 1;
+      const nextSeq = Number(upd.rows[0]?.last_seq || 1);
       await tx.query(
         `INSERT INTO run_events(run_id, seq, kind, summary, payload_json)
          VALUES ($1, $2, $3, $4, $5)`,
         [runId, nextSeq, kind, summary, JSON.stringify(payload)],
       );
-      await tx.query(`UPDATE runs SET last_seq = $2, updated_at = NOW() WHERE id = $1`, [
-        runId,
-        nextSeq,
-      ]);
       return {
         run_id: runId,
         seq: nextSeq,
@@ -1791,9 +1930,23 @@ export class CloudRunManager {
       });
     });
 
+    let initialLocalSeq = 1;
     if (shouldUseExternalWorker) {
       const dispatchPath = '/v1/worker/runs/dispatch';
-      const dispatchPayload = JSON.stringify({
+      const builtMsgs = this.buildCloudConversationMessages(input, executionMode);
+      const builtSystemPrompt =
+        typeof builtMsgs[0]?.content === 'string' && builtMsgs[0].role === 'system'
+          ? builtMsgs[0].content
+          : input.systemPrompt || null;
+      const rawHistory = Array.isArray(input.history) ? [...input.history] : [];
+      if (
+        rawHistory.length > 0 &&
+        rawHistory[rawHistory.length - 1]?.role === 'user' &&
+        String(rawHistory[rawHistory.length - 1]?.content || '').trim() === input.userPrompt.trim()
+      ) {
+        rawHistory.pop();
+      }
+      const dispatchBase: Record<string, any> = {
         run_id: runId,
         conversation_id: created.conversation_id,
         user_id: input.userId,
@@ -1807,23 +1960,44 @@ export class CloudRunManager {
         permission_profile: permissionProfile,
         temperature: typeof input.temperature === 'number' ? input.temperature : 0.92,
         user_prompt: input.userPrompt,
-        system_prompt: input.systemPrompt || null,
+        system_prompt: builtSystemPrompt,
         goal_mode: Boolean(input.goalMode),
         boost_mode: Boolean(input.boostMode),
         teamwork_mode: Boolean(input.teamworkMode),
         swarm_mode: Boolean(input.swarmMode),
         council_mode: Boolean(input.councilMode),
-        history: input.history || [],
+        history: rawHistory,
         workspace_context: input.workspaceContext || null,
         callback_base_url: cfg.publicBaseUrl,
         sandbox_url: cfg.sandboxUrl || null,
-        sandbox_auth_token: cfg.sandboxToken || null,
         codesandbox_configured: Boolean(cfg.codesandboxApiKey),
-      });
+      };
+      let dispatchPayload = JSON.stringify(dispatchBase);
+      if (Buffer.byteLength(dispatchPayload, 'utf8') > 720 * 1024) {
+        const wsSrc = input.workspaceContext;
+        dispatchBase.workspace_context = wsSrc
+          ? {
+              workspace_name: wsSrc.workspace_name,
+              tree_lines: Array.isArray(wsSrc.tree_lines) ? wsSrc.tree_lines.slice(0, 400) : [],
+              total_files_scanned: wsSrc.total_files_scanned,
+              total_files_loaded: wsSrc.total_files_loaded ?? wsSrc.files?.length ?? 0,
+              files_external: true,
+              files: [],
+            }
+          : null;
+        dispatchPayload = JSON.stringify(dispatchBase);
+      }
+      if (Buffer.byteLength(dispatchPayload, 'utf8') > 720 * 1024) {
+        dispatchBase.history = rawHistory.slice(-6);
+        if (typeof dispatchBase.system_prompt === 'string' && dispatchBase.system_prompt.length > 40_000) {
+          dispatchBase.system_prompt = dispatchBase.system_prompt.slice(0, 40_000);
+        }
+        dispatchPayload = JSON.stringify(dispatchBase);
+      }
       const sigHeaders = signWorkerRequest(cfg.workerSecret, 'POST', dispatchPath, dispatchPayload);
       let dispatchErr: string | null = null;
       const ctrlAbort = new AbortController();
-      const timer = setTimeout(() => ctrlAbort.abort(), 10_000);
+      const timer = setTimeout(() => ctrlAbort.abort(), 12_000);
       if (typeof timer.unref === 'function') timer.unref();
       try {
         const dispResp = await this.fetchFn(`${cfg.workerUrl}${dispatchPath}`, {
@@ -1836,12 +2010,20 @@ export class CloudRunManager {
           signal: ctrlAbort.signal,
         });
         if (dispResp.ok) {
+          const dispJson = (await dispResp.json().catch(() => ({}))) as any;
+          const workflowId = String(dispJson?.workflow_id || dispJson?.id || runId);
           this.externalRunIds.add(runId);
+          await this.db
+            .query(`UPDATE runs SET worker_mode = 'cloudflare_workflow', workflow_id = $2, updated_at = NOW() WHERE id = $1`, [
+              runId,
+              workflowId,
+            ])
+            .catch(() => {});
           await this.appendEventDirect(
             runId,
             'worker_dispatched',
             'Offloaded Cloud Run to external Cloudflare Worker',
-            { worker_mode: 'cloudflare_workflow', worker_url: cfg.workerUrl, cloud_run: true },
+            { worker_mode: 'cloudflare_workflow', worker_url: cfg.workerUrl, workflow_id: workflowId, cloud_run: true },
           );
           return {
             idempotent_replay: false,
@@ -1859,12 +2041,16 @@ export class CloudRunManager {
       }
 
       if (mem.pressure === 'ok' && this.activeRuns.size < cfg.maxLocalConcurrentRuns) {
-        await this.appendEventDirect(
+        await this.db
+          .query(`UPDATE runs SET worker_mode = 'local_inline', updated_at = NOW() WHERE id = $1`, [runId])
+          .catch(() => {});
+        const fallbackEv = await this.appendEventDirect(
           runId,
           'worker_fallback_local',
           `External worker unavailable (${dispatchErr}); running locally with RAM guardrail`,
           { cloud_run: true, fallback_reason: dispatchErr },
         );
+        initialLocalSeq = fallbackEv.seq;
       } else {
         await this.failRunFromWorker(runId, {
           error: `External worker dispatch failed and API RAM/capacity guard prevented inline fallback: ${dispatchErr}`,
@@ -1881,7 +2067,7 @@ export class CloudRunManager {
     const ctrl: ActiveRunControl = {
       abortController: new AbortController(),
       emitter,
-      nextSeq: 1,
+      nextSeq: initialLocalSeq,
       writeChain: Promise.resolve(),
       terminal: false,
       steeringQueue: [],
@@ -1988,6 +2174,26 @@ export class CloudRunManager {
         }),
       ],
     );
+    if (wsCtx && Array.isArray(wsCtx.files) && wsCtx.files.length > 0) {
+      for (const fileEntry of wsCtx.files) {
+        const relPath = sanitizeCloudRelativePath(fileEntry?.path || '');
+        if (!relPath) continue;
+        const bodyStr = String(fileEntry?.content ?? '');
+        const byteLen = Buffer.byteLength(bodyStr, 'utf8');
+        if (byteLen > 512 * 1024) continue;
+        const digest = crypto.createHash('sha256').update(bodyStr, 'utf8').digest('hex');
+        await tx.query(
+          `INSERT INTO run_workspace_files(run_id, file_path, content, sha256, size_bytes, updated_at)
+           VALUES ($1, $2, $3, $4, $5, NOW())
+           ON CONFLICT (run_id, file_path) DO UPDATE SET
+             content = EXCLUDED.content,
+             sha256 = EXCLUDED.sha256,
+             size_bytes = EXCLUDED.size_bytes,
+             updated_at = NOW()`,
+          [args.runId, relPath, bodyStr, digest, byteLen],
+        );
+      }
+    }
     const res = await tx.query<any>(`SELECT * FROM runs WHERE id = $1`, [args.runId]);
     return res.rows[0];
   }
@@ -2395,7 +2601,7 @@ export class CloudRunManager {
             });
             const dispatch = await this.raceTimeout(
               dispatchPromise,
-              this.getConnectTimeoutMs(),
+              Math.max(this.getConnectTimeoutMs(), 90_000),
               () => turnAbort.abort(new Error('Upstream connect timeout')),
               'Upstream connect timeout',
             );
@@ -3167,9 +3373,38 @@ export class CloudRunManager {
     let reasonAll = '';
     let contentPending = '';
     let reasonPending = '';
+    let inInlineThink = false;
     let usage: Record<string, any> | null = null;
     let finishReason = 'stop';
     const toolMap = new Map<number, { id: string; name: string; args: string }>();
+
+    const splitStreamThinkTags = (input: string): { visible: string; think: string } => {
+      let rest = input;
+      let visible = '';
+      let think = '';
+      while (rest.length > 0) {
+        if (inInlineThink) {
+          const endIdx = rest.indexOf('</think>');
+          if (endIdx === -1) {
+            think += rest;
+            break;
+          }
+          think += rest.slice(0, endIdx);
+          rest = rest.slice(endIdx + 8);
+          inInlineThink = false;
+        } else {
+          const startIdx = rest.indexOf('<think>');
+          if (startIdx === -1) {
+            visible += rest;
+            break;
+          }
+          visible += rest.slice(0, startIdx);
+          rest = rest.slice(startIdx + 7);
+          inInlineThink = true;
+        }
+      }
+      return { visible, think };
+    };
 
     const flushBuffers = async (force: boolean) => {
       if (reasonPending && (force || reasonPending.length >= 64)) {
@@ -3187,9 +3422,11 @@ export class CloudRunManager {
             chunk.lastIndexOf('<function'),
             chunk.lastIndexOf('[TOOL_CALL'),
             chunk.lastIndexOf('<｜tool'),
+            chunk.lastIndexOf('<think'),
+            chunk.lastIndexOf('</think'),
             chunk.lastIndexOf('<!--'),
           );
-          if (partialIdx > 0) {
+          if (partialIdx >= 0) {
             contentPending = chunk.slice(partialIdx);
             chunk = chunk.slice(0, partialIdx);
           } else {
@@ -3198,12 +3435,21 @@ export class CloudRunManager {
         } else {
           contentPending = '';
         }
-        const sanitizedDelta = stripToolCallMarkup(chunk).replace(
-          /<!--\s*GOAL_(?:COMPLETE|CANCELLED)\s*-->/g,
-          '',
-        );
-        if (sanitizedDelta) {
-          await this.appendEvent(runId, 'token_delta', 'Response', { delta: sanitizedDelta });
+        if (chunk) {
+          const { visible, think } = splitStreamThinkTags(chunk);
+          if (think) {
+            reasonAll += think;
+            await this.appendEvent(runId, 'reasoning_delta', 'Reasoning', { delta: think });
+          }
+          if (visible) {
+            const sanitizedDelta = stripToolCallMarkup(visible).replace(
+              /<!--\s*GOAL_(?:COMPLETE|CANCELLED)\s*-->/g,
+              '',
+            );
+            if (sanitizedDelta) {
+              await this.appendEvent(runId, 'token_delta', 'Response', { delta: sanitizedDelta });
+            }
+          }
         }
       }
     };
@@ -3291,6 +3537,9 @@ export class CloudRunManager {
           nlIdx = lineBuf.indexOf('\n');
         }
       }
+      if (ctrl.abortController.signal.aborted) {
+        throw Object.assign(new Error('Cloud run canceled by operator'), { isCanceled: true });
+      }
       lineBuf += decoder.decode();
       if (lineBuf.trim()) {
         await handleLine(lineBuf);
@@ -3309,7 +3558,8 @@ export class CloudRunManager {
         function: { name: entry.name, arguments: entry.args || '{}' },
       }));
 
-    const { cleanText, extractedToolCalls } = extractTextualToolCallsAndSanitize(contentAll);
+    const strippedThinkContent = contentAll.replace(/<think>[\s\S]*?<\/think>/gi, '');
+    const { cleanText, extractedToolCalls } = extractTextualToolCallsAndSanitize(strippedThinkContent);
     const toolCalls =
       structuredToolCalls.length > 0 ? structuredToolCalls : extractedToolCalls;
 
@@ -3427,6 +3677,48 @@ export class CloudRunManager {
     });
 
     try {
+      const toolResult = await this.executeCloudToolInner(params, name, args);
+      await this.appendEvent(params.runId, 'tool_call_completed', `Cloud tool completed: ${name}`, {
+        tool_call_id: params.toolCall.id,
+        tool: name,
+        mutated_files: toolResult.mutatedFiles,
+        verified_ok: toolResult.verifiedOk,
+      });
+      return toolResult;
+    } catch (err: any) {
+      const msg = String(err?.message || err || 'Tool execution failed');
+      await this.appendEvent(params.runId, 'tool_call_failed', `${name}: ${msg}`, {
+        tool_call_id: params.toolCall.id,
+        tool: name,
+        error: msg,
+      });
+      return {
+        output: JSON.stringify({ ok: false, error: msg }),
+        mutatedFiles: false,
+        verifiedOk: false,
+      };
+    }
+  }
+
+  private async executeCloudToolInner(
+    params: {
+      runId: string;
+      userId: string;
+      toolCall: { id: string; function: { name: string; arguments: string } };
+      originalWorkspaceFiles: Map<string, string>;
+      workspaceFiles: Map<string, string>;
+      workspaceTreeLines: string[];
+      modifiedFiles: Record<string, string | null>;
+      pendingPatches: CloudPendingPatch[];
+      generatedImages: CloudGeneratedImageRecord[];
+      citations: CloudCitationRecord[];
+      planSteps: CloudPlanStep[];
+      signal: AbortSignal;
+    },
+    name: string,
+    args: Record<string, any>,
+  ): Promise<{ output: string; mutatedFiles: boolean; verifiedOk: boolean }> {
+    {
       if (name === 'list_workspace_files') {
         const prefix = String(args.prefix || '')
           .trim()
@@ -3749,17 +4041,43 @@ export class CloudRunManager {
       }
 
       if (name === 'web_fetch') {
-        const url = await assertSafePublicUrl(String(args.url || ''), this.customFetchUsed);
-        const resp = await this.fetchFn(url.toString(), {
-          method: 'GET',
-          headers: { 'User-Agent': 'GeminiBotsCloud/1.2.0' },
-          signal: params.signal,
-        });
-        const raw = await resp.text();
+        let currentUrl = await assertSafePublicUrl(String(args.url || ''), this.customFetchUsed);
+        let resp: Response | null = null;
+        for (let hop = 0; hop < 4; hop++) {
+          const hopCtrl = new AbortController();
+          const onOuter = () => hopCtrl.abort(params.signal.reason);
+          if (params.signal.aborted) throw new Error('Cloud run aborted');
+          params.signal.addEventListener('abort', onOuter, { once: true });
+          const hopTimer = setTimeout(() => hopCtrl.abort(new Error('web_fetch timed out after 25s')), 25_000);
+          if (typeof (hopTimer as any)?.unref === 'function') (hopTimer as any).unref();
+          try {
+            resp = await this.fetchFn(currentUrl.toString(), {
+              method: 'GET',
+              headers: { 'User-Agent': 'GeminiBotsCloud/1.4.3' },
+              redirect: 'manual',
+              signal: hopCtrl.signal,
+            });
+          } finally {
+            clearTimeout(hopTimer);
+            params.signal.removeEventListener('abort', onOuter);
+          }
+          if (resp.status >= 300 && resp.status < 400) {
+            const loc = resp.headers.get('location');
+            void resp.body?.cancel().catch(() => {});
+            if (!loc) break;
+            const resolvedNext = new URL(loc, currentUrl).toString();
+            currentUrl = await assertSafePublicUrl(resolvedNext, this.customFetchUsed);
+            continue;
+          }
+          break;
+        }
+        if (!resp) throw new Error('web_fetch failed with no response');
+        const rawFull = await resp.text();
+        const raw = rawFull.slice(0, 2 * 1024 * 1024);
         if (!resp.ok && (resp.status === 403 || resp.status === 429 || resp.status === 502 || resp.status === 503 || /<!doctype\s+html|<html/i.test(raw.slice(0, 1024)))) {
           const summary = sanitizeProviderErrorText(raw) || `HTTP ${resp.status} blocked`;
           return {
-            output: JSON.stringify({ ok: false, blocked: true, status: resp.status, url: url.toString(), summary }),
+            output: JSON.stringify({ ok: false, blocked: true, status: resp.status, url: currentUrl.toString(), summary }),
             mutatedFiles: false,
             verifiedOk: false,
           };
@@ -3772,16 +4090,16 @@ export class CloudRunManager {
           .trim()
           .slice(0, 6000);
         const cit: CloudCitationRecord = {
-          title: url.hostname,
-          canonical_url: url.toString(),
+          title: currentUrl.hostname,
+          canonical_url: currentUrl.toString(),
           snippet: plain.slice(0, 220),
         };
         params.citations.push(cit);
-        await this.appendEvent(params.runId, 'web_search_results', `Fetched ${url.hostname}`, {
+        await this.appendEvent(params.runId, 'web_search_results', `Fetched ${currentUrl.hostname}`, {
           citations: [cit],
         });
         return {
-          output: JSON.stringify({ ok: resp.ok, status: resp.status, url: url.toString(), excerpt: plain }),
+          output: JSON.stringify({ ok: resp.ok, status: resp.status, url: currentUrl.toString(), excerpt: plain }),
           mutatedFiles: false,
           verifiedOk: false,
         };
@@ -3820,7 +4138,10 @@ export class CloudRunManager {
 
       if (name === 'run_cloud_sandbox') {
         const rawExe = String(args.executable || '').trim();
-        const exeBase = path.basename(rawExe).toLowerCase().replace(/\.(exe|cmd|bat)$/, '');
+        if (!rawExe || /[\\/]/.test(rawExe)) {
+          throw new Error(`Executable '${rawExe}' must be a bare allowlisted command name`);
+        }
+        const exeBase = rawExe.toLowerCase().replace(/\.(exe|cmd|bat)$/, '');
         if (!exeBase || !CLOUD_SANDBOX_EXECUTABLES.has(exeBase)) {
           throw new Error(`Executable '${rawExe}' is not allowed in Cloud Sandbox`);
         }
@@ -3870,7 +4191,7 @@ export class CloudRunManager {
             const runResp = await this.fetchFn(`${sandboxBase}/v1/sandboxes/${created.id}/exec`, {
               method: 'POST',
               headers: authHdr,
-              body: JSON.stringify({ executable: rawExe, args: cmdArgs, timeout_ms: timeoutMs }),
+              body: JSON.stringify({ executable: exeBase, args: cmdArgs, timeout_ms: timeoutMs }),
               signal: params.signal,
             });
             const rJson = (await runResp.json()) as any;
@@ -3938,44 +4259,279 @@ export class CloudRunManager {
         mutatedFiles: false,
         verifiedOk: false,
       };
-    } catch (err: any) {
-      const msg = String(err?.message || err || 'Tool execution failed');
-      await this.appendEvent(params.runId, 'tool_call_failed', `${name}: ${msg}`, {
-        tool_call_id: params.toolCall.id,
-        tool: name,
-        error: msg,
-      });
-      return {
-        output: JSON.stringify({ ok: false, error: msg }),
-        mutatedFiles: false,
-        verifiedOk: false,
-      };
     }
   }
 
+  async userOwnsRun(userId: string, runId: string): Promise<boolean> {
+    const res = await this.db.query<{ id: string }>(
+      `SELECT id FROM runs WHERE id = $1 AND user_id = $2 LIMIT 1`,
+      [runId, userId],
+    );
+    return res.rows.length > 0;
+  }
+
   async cancelRun(userId: string, runId: string): Promise<{ ok: boolean; status: string } | null> {
-    const res = await this.db.query<{ id: string; status: string }>(
-      `SELECT id, status FROM runs WHERE id = $1 AND user_id = $2 LIMIT 1`,
+    const res = await this.db.query<{ id: string; status: string; worker_mode?: string }>(
+      `SELECT id, status, worker_mode FROM runs WHERE id = $1 AND user_id = $2 LIMIT 1`,
       [runId, userId],
     );
     if (res.rows.length === 0) return null;
     const row = res.rows[0];
     if (isTerminalRunStatus(row.status)) {
+      this.retireExternalEmitter(runId);
       return { ok: true, status: row.status };
     }
     const active = this.activeRuns.get(runId);
     if (active) {
       active.abortController.abort();
     } else {
+      await this.db.query(
+        `UPDATE runs
+         SET status = 'canceled',
+             error_message = 'Cloud run canceled by operator',
+             ended_at = NOW(),
+             updated_at = NOW()
+         WHERE id = $1 AND status IN ('queued', 'running')`,
+        [runId],
+      );
       await this.appendEventDirect(runId, 'run_canceled', 'Cloud run canceled by operator', {
         cloud_run: true,
       });
-      await this.db.query(
-        `UPDATE runs SET status = 'canceled', ended_at = NOW(), updated_at = NOW() WHERE id = $1`,
-        [runId],
-      );
+      this.retireExternalEmitter(runId);
+      const cfg = this.getWorkerConfig();
+      if (cfg.workerUrl && cfg.workerSecret) {
+        const termPath = `/v1/worker/runs/${encodeURIComponent(runId)}/terminate`;
+        const termHdrs = signWorkerRequest(cfg.workerSecret, 'POST', termPath, '{}');
+        void this.fetchFn(`${cfg.workerUrl}${termPath}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...termHdrs },
+          body: '{}',
+          signal: AbortSignal.timeout(5_000),
+        }).catch(() => {});
+      }
     }
     return { ok: true, status: 'canceled' };
+  }
+
+  async listWorkerRunFiles(
+    runId: string,
+    opts: { prefix?: string; pattern?: string; limit?: number } = {},
+  ): Promise<{ total: number; files: Array<{ path: string; size_bytes: number; sha256: string }> } | null> {
+    const exists = await this.db.query<{ id: string }>(`SELECT id FROM runs WHERE id = $1 LIMIT 1`, [runId]);
+    if (exists.rows.length === 0) return null;
+    const rows = await this.db.query<{ file_path: string; size_bytes: number; sha256: string }>(
+      `SELECT file_path, size_bytes, sha256 FROM run_workspace_files WHERE run_id = $1 ORDER BY file_path ASC`,
+      [runId],
+    );
+    const prefix = String(opts.prefix || '').trim().toLowerCase();
+    const pattern = String(opts.pattern || '').trim().toLowerCase();
+    const limit = Math.min(500, Math.max(1, Math.floor(opts.limit || 200)));
+    const filtered = rows.rows.filter((r) => {
+      const low = r.file_path.toLowerCase();
+      if (prefix && !low.startsWith(prefix)) return false;
+      if (pattern && !low.includes(pattern)) return false;
+      return true;
+    });
+    return {
+      total: filtered.length,
+      files: filtered.slice(0, limit).map((r) => ({
+        path: r.file_path,
+        size_bytes: Number(r.size_bytes),
+        sha256: String(r.sha256),
+      })),
+    };
+  }
+
+  async readWorkerRunFile(
+    runId: string,
+    relPath: string,
+    opts: { startLine?: number; maxLines?: number } = {},
+  ): Promise<{ path: string; total_lines: number; start_line: number; content: string } | null> {
+    const safePath = sanitizeCloudRelativePath(relPath);
+    if (!safePath) return null;
+    const r = await this.db.query<{ content: string }>(
+      `SELECT content FROM run_workspace_files WHERE run_id = $1 AND file_path = $2 LIMIT 1`,
+      [runId, safePath],
+    );
+    if (r.rows.length === 0) return null;
+    const lines = String(r.rows[0].content || '').split(/\r?\n/);
+    const startLine = Math.max(1, Math.floor(opts.startLine || 1));
+    const maxLines = Math.min(400, Math.max(1, Math.floor(opts.maxLines || 200)));
+    const slice = lines.slice(startLine - 1, startLine - 1 + maxLines);
+    return {
+      path: safePath,
+      total_lines: lines.length,
+      start_line: startLine,
+      content: slice.join('\n'),
+    };
+  }
+
+  async applyWorkerWorkspacePatch(
+    runId: string,
+    body: { action: 'write' | 'edit'; path: string; content?: string; target?: string; replacement?: string },
+  ): Promise<{ ok: boolean; notFound?: boolean; error?: string; patch?: CloudPendingPatch; path?: string; bytes?: number }> {
+    const safePath = sanitizeCloudRelativePath(body.path);
+    if (!safePath) return { ok: false, error: `Invalid relative path: ${body.path}` };
+    const runRes = await this.db.query<{ status: string; pending_patches_json: any }>(
+      `SELECT status, pending_patches_json FROM runs WHERE id = $1 LIMIT 1`,
+      [runId],
+    );
+    if (runRes.rows.length === 0) return { ok: false, notFound: true };
+    if (isTerminalRunStatus(String(runRes.rows[0].status || ''))) {
+      return { ok: false, error: 'Run already terminal' };
+    }
+    const existingFile = await this.db.query<{ content: string }>(
+      `SELECT content FROM run_workspace_files WHERE run_id = $1 AND file_path = $2 LIMIT 1`,
+      [runId, safePath],
+    );
+    const beforeContent = existingFile.rows[0]?.content ?? '';
+    let nextContent = '';
+    if (body.action === 'edit') {
+      const tgt = String(body.target || '');
+      const idx = tgt ? beforeContent.indexOf(tgt) : -1;
+      if (!tgt || idx === -1) {
+        return { ok: false, error: `Target snippet not found in ${safePath}` };
+      }
+      nextContent = beforeContent.slice(0, idx) + String(body.replacement ?? '') + beforeContent.slice(idx + tgt.length);
+    } else {
+      nextContent = String(body.content ?? '');
+    }
+
+    const digest = crypto.createHash('sha256').update(nextContent, 'utf8').digest('hex');
+    const byteLen = Buffer.byteLength(nextContent, 'utf8');
+    const diff = buildRealUnifiedDiff(safePath, beforeContent || undefined, nextContent, 'upsert');
+    const patch: CloudPendingPatch = {
+      id: `cpatch_${crypto.randomUUID()}`,
+      path: safePath,
+      action: 'upsert',
+      before_content: beforeContent || undefined,
+      content: nextContent,
+      unified_diff: diff.unifiedDiff,
+      added_lines: diff.addedLines,
+      removed_lines: diff.removedLines,
+      summary: `Updated ${safePath}`,
+      status: 'pending',
+      created_at: new Date().toISOString(),
+    };
+
+    const existingPatches = parseJsonColumn<CloudPendingPatch[]>(runRes.rows[0].pending_patches_json, []).filter(
+      (p) => p.path !== safePath,
+    );
+    existingPatches.push(patch);
+
+    await this.db.withTransaction(async (tx) => {
+      await tx.query(
+        `INSERT INTO run_workspace_files(run_id, file_path, content, sha256, size_bytes, updated_at)
+         VALUES ($1, $2, $3, $4, $5, NOW())
+         ON CONFLICT (run_id, file_path) DO UPDATE SET
+           content = EXCLUDED.content,
+           sha256 = EXCLUDED.sha256,
+           size_bytes = EXCLUDED.size_bytes,
+           updated_at = NOW()`,
+        [runId, safePath, nextContent, digest, byteLen],
+      );
+      await tx.query(
+        `UPDATE runs SET pending_patches_json = $2, updated_at = NOW() WHERE id = $1`,
+        [runId, JSON.stringify(existingPatches)],
+      );
+    });
+
+    await this.appendEventDirect(runId, 'file_patch', `Proposed cloud patch: ${safePath}`, {
+      patch,
+      cloud_run: true,
+    });
+    return { ok: true, patch, path: safePath, bytes: byteLen };
+  }
+
+  async verifyWorkerWorkspace(
+    runId: string,
+    body: { executable: string; args: string[]; timeout_ms?: number },
+  ): Promise<{ ok: boolean; exit_code: number | null; stdout: string; stderr: string; timed_out: boolean; mode: string } | null> {
+    const runRes = await this.db.query<{ id: string }>(`SELECT id FROM runs WHERE id = $1 LIMIT 1`, [runId]);
+    if (runRes.rows.length === 0) return null;
+    const rawExe = String(body.executable || '').trim();
+    if (!rawExe || /[\\/]/.test(rawExe)) {
+      return { ok: false, exit_code: -1, stdout: '', stderr: `Invalid executable '${rawExe}'`, timed_out: false, mode: 'rejected' };
+    }
+    const exeBase = rawExe.toLowerCase().replace(/\.(exe|cmd|bat)$/, '');
+    if (!exeBase || !CLOUD_SANDBOX_EXECUTABLES.has(exeBase)) {
+      return { ok: false, exit_code: -1, stdout: '', stderr: `Executable '${rawExe}' not allowed`, timed_out: false, mode: 'rejected' };
+    }
+    const filesRows = await this.db.query<{ file_path: string; content: string }>(
+      `SELECT file_path, content FROM run_workspace_files WHERE run_id = $1`,
+      [runId],
+    );
+    const wsMap = new Map<string, string>();
+    for (const r of filesRows.rows) wsMap.set(r.file_path, r.content);
+    const timeoutMs = Math.min(60_000, Math.max(500, Math.floor(Number(body.timeout_ms || 20_000))));
+    const cfg = this.getWorkerConfig();
+    let res: { ok: boolean; exit_code: number | null; stdout: string; stderr: string; timed_out: boolean; mode: string };
+    if (cfg.sandboxUrl) {
+      const authHdr: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (cfg.sandboxToken) authHdr.Authorization = `Bearer ${cfg.sandboxToken}`;
+      const cr = await this.fetchFn(`${cfg.sandboxUrl}/v1/sandboxes`, {
+        method: 'POST',
+        headers: authHdr,
+        body: JSON.stringify({ repo_url: `cloud://${runId}`, commit_sha: 'worker', ttl_minutes: 5 }),
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!cr.ok) {
+        return { ok: false, exit_code: -1, stdout: '', stderr: `Sandbox create HTTP ${cr.status}`, timed_out: false, mode: 'remote_sandbox' };
+      }
+      const box = (await cr.json()) as { id: string };
+      try {
+        const co = await this.fetchFn(`${cfg.sandboxUrl}/v1/sandboxes/${box.id}/checkout`, {
+          method: 'POST',
+          headers: authHdr,
+          body: JSON.stringify({ files: Object.fromEntries(wsMap.entries()) }),
+          signal: AbortSignal.timeout(20_000),
+        });
+        if (!co.ok) {
+          return { ok: false, exit_code: -1, stdout: '', stderr: `Sandbox checkout HTTP ${co.status}`, timed_out: false, mode: 'remote_sandbox' };
+        }
+        const ex = await this.fetchFn(`${cfg.sandboxUrl}/v1/sandboxes/${box.id}/exec`, {
+          method: 'POST',
+          headers: authHdr,
+          body: JSON.stringify({ executable: exeBase, args: body.args, timeout_ms: timeoutMs }),
+          signal: AbortSignal.timeout(timeoutMs + 10_000),
+        });
+        const j = (await ex.json().catch(() => ({}))) as any;
+        res = {
+          ok: j.exit_code === 0 && !j.timed_out,
+          exit_code: j.exit_code ?? null,
+          stdout: String(j.stdout || ''),
+          stderr: String(j.stderr || ''),
+          timed_out: Boolean(j.timed_out),
+          mode: 'remote_sandbox',
+        };
+      } finally {
+        await this.fetchFn(`${cfg.sandboxUrl}/v1/sandboxes/${box.id}`, {
+          method: 'DELETE',
+          headers: cfg.sandboxToken ? { Authorization: `Bearer ${cfg.sandboxToken}` } : {},
+        }).catch(() => {});
+      }
+    } else if (cfg.codesandboxApiKey) {
+      res = await executeCodeSandboxCommand({
+        apiKey: cfg.codesandboxApiKey,
+        workspaceFiles: wsMap,
+        executable: exeBase,
+        args: body.args,
+        timeoutMs,
+        fetchFn: this.fetchFn,
+      });
+    } else {
+      res = await runIsolatedLocalCloudSandbox(wsMap, exeBase, body.args, timeoutMs);
+    }
+    await this.appendEventDirect(runId, 'cloud_sandbox_executed', `Sandbox ${exeBase}: exit ${res.exit_code ?? 'null'}`, {
+      executable: exeBase,
+      args: body.args,
+      exit_code: res.exit_code,
+      timed_out: res.timed_out,
+      mode: res.mode,
+      stdout_preview: res.stdout.slice(0, 1200),
+      stderr_preview: res.stderr.slice(0, 800),
+    });
+    return res;
   }
 
   async listRuns(userId: string, conversationId?: string): Promise<Array<Record<string, any>>> {
@@ -4208,11 +4764,41 @@ export class CloudRunManager {
       return true;
     }
 
-    keepaliveTimer = setInterval(() => {
-      if (!closed) {
-        params.writeChunk(': keepalive\n\n');
+    let catchupBusy = false;
+    const pollIntervalMs = this.externalRunIds.has(params.runId) || !this.activeRuns.has(params.runId) ? 4_000 : 15_000;
+    keepaliveTimer = setInterval(async () => {
+      if (closed || catchupBusy) return;
+      catchupBusy = true;
+      try {
+        const missed = await this.db.query<any>(
+          `SELECT run_id, seq, kind, summary, payload_json, created_at
+           FROM run_events WHERE run_id = $1 AND seq > $2 ORDER BY seq ASC`,
+          [params.runId, highestSentSeq],
+        );
+        for (const r of missed.rows) {
+          sendEvent(this.formatEventRow(r));
+          if (closed) return;
+        }
+        const statusCheck = await this.db.query<{ status: string }>(
+          `SELECT status FROM runs WHERE id = $1 LIMIT 1`,
+          [params.runId],
+        );
+        if (statusCheck.rows[0] && isTerminalRunStatus(statusCheck.rows[0].status)) {
+          cleanup();
+          params.endResponse();
+          return;
+        }
+        if (!closed) {
+          params.writeChunk(': keepalive\n\n');
+        }
+      } catch {
+        if (!closed) {
+          params.writeChunk(': keepalive\n\n');
+        }
+      } finally {
+        catchupBusy = false;
       }
-    }, 15_000);
+    }, pollIntervalMs);
     if (typeof keepaliveTimer.unref === 'function') {
       keepaliveTimer.unref();
     }
@@ -4382,8 +4968,10 @@ export class CloudRunManager {
       );
     });
 
-    if (totalTokens > 0 && userId) {
-      await recordDailyTokens(this.db, userId, totalTokens).catch(() => {});
+    const alreadyBilled = this.workerBilledTokens.get(runId) ?? 0;
+    const unbilledTokens = Math.max(0, totalTokens - alreadyBilled);
+    if (unbilledTokens > 0 && userId) {
+      await recordDailyTokens(this.db, userId, unbilledTokens).catch(() => {});
     }
 
     await this.appendEventDirect(runId, 'run_completed', 'Cloud task completed', {
@@ -4421,8 +5009,7 @@ export class CloudRunManager {
       }).catch(() => {});
     }
 
-    this.externalRunIds.delete(runId);
-    this.getOrCreateEmitter(runId).emit('close');
+    this.retireExternalEmitter(runId);
     return { ok: true, status: 'completed' };
   }
 
@@ -4475,8 +5062,7 @@ export class CloudRunManager {
       cloud_run: true,
       external_worker: true,
     });
-    this.externalRunIds.delete(runId);
-    this.getOrCreateEmitter(runId).emit('close');
+    this.retireExternalEmitter(runId);
     return { ok: true, status: nextStatus };
   }
 
@@ -4499,85 +5085,233 @@ export class CloudRunManager {
   }> {
     this.lastWorkerHeartbeatAt = new Date().toISOString();
     const effort = normalizeCloudReasoningEffort(body.effort || 'low');
-    const payload: Record<string, unknown> = {
-      model: body.model_id,
-      messages: body.messages,
-      reasoning_effort: effort,
-      temperature: typeof body.temperature === 'number' ? body.temperature : 0.92,
-      stream: false,
-    };
-    if (Array.isArray(body.tools) && body.tools.length > 0) {
-      payload.tools = body.tools;
-      payload.tool_choice = 'auto';
-    }
-    const dispatch = await dispatchMultiProviderChat({
-      fetchFn: this.fetchFn,
-      body: payload,
-      requestedModel: body.model_id,
-      effectiveEffort: effort,
-      hasImages: hasImageUrlParts(body.messages),
-      breaker: this.circuitBreaker,
-      routingConfig: this.routingStore?.get(),
-    });
-    if (dispatch.noProvidersConfigured) {
-      throw Object.assign(new Error('No upstream AI providers configured on cloud backend'), {
-        statusCode: 503,
-      });
-    }
-    if (!dispatch.upstreamResp || !dispatch.upstreamResp.ok) {
-      const txt = dispatch.upstreamResp
-        ? await dispatch.upstreamResp.text().catch(() => '')
-        : String(dispatch.lastNetworkErr?.message || dispatch.lastNetworkErr || 'network error');
-      throw Object.assign(
-        new Error(`Upstream error (${dispatch.upstreamResp?.status || 'net'}): ${sanitizeProviderErrorText(txt.slice(0, 300))}`),
-        { statusCode: 502 },
-      );
-    }
-    const json = (await dispatch.upstreamResp.json().catch(() => ({}))) as any;
-    const choice0 = json?.choices?.[0] || {};
-    const msg = choice0.message || {};
-    const rawContent = typeof msg.content === 'string' ? msg.content : '';
-    const reasoning =
-      typeof msg.reasoning_content === 'string'
-        ? msg.reasoning_content
-        : typeof msg.reasoning === 'string'
-          ? msg.reasoning
-          : '';
-    const { cleanText, extractedToolCalls } = extractTextualToolCallsAndSanitize(rawContent);
-    const structuredToolCalls: CloudToolCallSpec[] = Array.isArray(msg.tool_calls)
-      ? msg.tool_calls.map((tc: any, i: number) => ({
-          id: String(tc.id || `tc_${crypto.randomUUID()}_${i}`),
-          type: 'function' as const,
-          function: {
-            name: String(tc.function?.name || ''),
-            arguments:
-              typeof tc.function?.arguments === 'string'
-                ? tc.function.arguments
-                : JSON.stringify(tc.function?.arguments || {}),
-          },
-        }))
-      : [];
-    const toolCalls = structuredToolCalls.length > 0 ? structuredToolCalls : extractedToolCalls;
-
-    const totalTok = Number(json?.usage?.total_tokens || 0);
-    if (totalTok > 0) {
-      const runRow = await this.db
-        .query<{ user_id: string }>(`SELECT user_id FROM runs WHERE id = $1 LIMIT 1`, [runId])
-        .catch(() => ({ rows: [] as Array<{ user_id: string }> }));
-      const uid = runRow.rows[0]?.user_id;
-      if (uid) {
-        await recordDailyTokens(this.db, uid, totalTok).catch(() => {});
+    const compactedMessages = compactCloudMessages(body.messages, { maxContextChars: 120_000 });
+    const buildTurnPayload = (useStream: boolean): Record<string, unknown> => {
+      const p: Record<string, unknown> = {
+        model: body.model_id,
+        messages: compactedMessages,
+        reasoning_effort: effort,
+        temperature: typeof body.temperature === 'number' ? body.temperature : 0.92,
+        max_tokens: 16_384,
+        stream: useStream,
+        ...(useStream ? { stream_options: { include_usage: true } } : {}),
+      };
+      if (Array.isArray(body.tools) && body.tools.length > 0) {
+        p.tools = body.tools;
+        p.tool_choice = 'auto';
       }
-    }
-
-    return {
-      content: cleanText || rawContent,
-      reasoning,
-      tool_calls: toolCalls,
-      usage: json?.usage || null,
-      finish_reason: typeof choice0.finish_reason === 'string' ? choice0.finish_reason : 'stop',
-      provider_tier: dispatch.providerTier || 'tier3-core',
+      return p;
     };
+
+    const startedMs = Date.now();
+    const turnTimeoutMs = 85_000;
+    const connectTimeoutMs = 20_000;
+    const stallTimeoutMs = 30_000;
+    const heartbeatTimer = setInterval(() => {
+      const elapsedSec = Math.max(1, Math.round((Date.now() - startedMs) / 1000));
+      void this.appendEventDirect(runId, 'step_heartbeat', `Working in Cloud (${elapsedSec}s)...`, {
+        cloud_run: true,
+        external_worker: true,
+        elapsed_sec: elapsedSec,
+      }).catch(() => {});
+    }, 8_000);
+    if (typeof heartbeatTimer.unref === 'function') heartbeatTimer.unref();
+
+    let lastTurnErr: Error | null = null;
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const turnAbort = new AbortController();
+        const turnDeadline = setTimeout(() => {
+          turnAbort.abort(new Error(`Worker LLM turn timed out after ${turnTimeoutMs}ms`));
+        }, turnTimeoutMs);
+        if (typeof (turnDeadline as any)?.unref === 'function') (turnDeadline as any).unref();
+
+        try {
+          const dispatch = await this.raceTimeout(
+            dispatchMultiProviderChat({
+              fetchFn: this.fetchFn,
+              body: buildTurnPayload(true),
+              requestedModel: body.model_id,
+              effectiveEffort: effort,
+              hasImages: hasImageUrlParts(compactedMessages),
+              breaker: this.circuitBreaker,
+              routingConfig: this.routingStore?.get(),
+              signal: turnAbort.signal,
+            }),
+            connectTimeoutMs + 5_000,
+            () => turnAbort.abort(new Error('Upstream connect timeout')),
+            'Upstream connect timeout',
+          );
+
+          if (dispatch.noProvidersConfigured) {
+            throw Object.assign(new Error('No upstream AI providers configured on cloud backend'), { statusCode: 503 });
+          }
+          if (!dispatch.upstreamResp || !dispatch.upstreamResp.ok) {
+            const txt = dispatch.upstreamResp
+              ? await dispatch.upstreamResp.text().catch(() => '')
+              : String(dispatch.lastNetworkErr?.message || dispatch.lastNetworkErr || 'network error');
+            throw Object.assign(
+              new Error(`Upstream error (${dispatch.upstreamResp?.status || 'net'}): ${sanitizeProviderErrorText(txt.slice(0, 300))}`),
+              { statusCode: 502 },
+            );
+          }
+
+          const ct = String(dispatch.upstreamResp.headers.get('content-type') || '').toLowerCase();
+          let rawContent = '';
+          let reasoning = '';
+          let finishReason = 'stop';
+          let usage: Record<string, any> | null = null;
+          const toolMap = new Map<number, { id: string; name: string; args: string }>();
+          let jsonStructuredTools: CloudToolCallSpec[] | null = null;
+
+          if (ct.includes('text/event-stream') && dispatch.upstreamResp.body) {
+            const reader = dispatch.upstreamResp.body.getReader();
+            const decoder = new TextDecoder('utf-8');
+            let lineBuf = '';
+            try {
+              while (true) {
+                const { done, value } = await this.raceTimeout(
+                  reader.read(),
+                  stallTimeoutMs,
+                  () => turnAbort.abort(new Error(`Worker LLM stream stalled for ${stallTimeoutMs}ms`)),
+                  `Worker LLM stream stalled for ${stallTimeoutMs}ms`,
+                );
+                if (done) break;
+                lineBuf += decoder.decode(value, { stream: true });
+                let nlIdx = lineBuf.indexOf('\n');
+                while (nlIdx !== -1) {
+                  const rawLine = lineBuf.slice(0, nlIdx).trim();
+                  lineBuf = lineBuf.slice(nlIdx + 1);
+                  if (rawLine.startsWith('data:')) {
+                    const dataStr = rawLine.slice(5).trim();
+                    if (dataStr && dataStr !== '[DONE]') {
+                      try {
+                        const parsed = JSON.parse(dataStr) as any;
+                        if (parsed?.usage) usage = parsed.usage;
+                        const fr = parsed?.choices?.[0]?.finish_reason;
+                        if (typeof fr === 'string' && fr) finishReason = fr;
+                        const delta = parsed?.choices?.[0]?.delta;
+                        if (delta && typeof delta === 'object') {
+                          const rD =
+                            typeof delta.reasoning_content === 'string'
+                              ? delta.reasoning_content
+                              : typeof delta.reasoning === 'string'
+                                ? delta.reasoning
+                                : '';
+                          if (rD) reasoning += rD;
+                          if (typeof delta.content === 'string' && delta.content.length > 0) {
+                            rawContent += delta.content;
+                          }
+                          if (Array.isArray(delta.tool_calls)) {
+                            for (const tc of delta.tool_calls) {
+                              const idx = typeof tc.index === 'number' ? tc.index : 0;
+                              const entry = toolMap.get(idx) || {
+                                id: String(tc.id || `tc_${idx}_${crypto.randomUUID().slice(0, 8)}`),
+                                name: '',
+                                args: '',
+                              };
+                              if (tc.id) entry.id = String(tc.id);
+                              if (tc.function?.name) entry.name += String(tc.function.name);
+                              if (tc.function?.arguments) entry.args += String(tc.function.arguments);
+                              toolMap.set(idx, entry);
+                            }
+                          }
+                        }
+                      } catch {}
+                    }
+                  }
+                  nlIdx = lineBuf.indexOf('\n');
+                }
+              }
+            } finally {
+              await reader.cancel().catch(() => {});
+            }
+          } else {
+            const json = (await dispatch.upstreamResp.json().catch(() => ({}))) as any;
+            const choice0 = json?.choices?.[0] || {};
+            const msg = choice0.message || {};
+            rawContent = typeof msg.content === 'string' ? msg.content : '';
+            reasoning =
+              typeof msg.reasoning_content === 'string'
+                ? msg.reasoning_content
+                : typeof msg.reasoning === 'string'
+                  ? msg.reasoning
+                  : '';
+            usage = json?.usage || null;
+            finishReason = typeof choice0.finish_reason === 'string' ? choice0.finish_reason : 'stop';
+            jsonStructuredTools = Array.isArray(msg.tool_calls)
+              ? msg.tool_calls.map((tc: any, i: number) => ({
+                  id: String(tc.id || `tc_${crypto.randomUUID()}_${i}`),
+                  type: 'function' as const,
+                  function: {
+                    name: String(tc.function?.name || ''),
+                    arguments:
+                      typeof tc.function?.arguments === 'string'
+                        ? tc.function.arguments
+                        : JSON.stringify(tc.function?.arguments || {}),
+                  },
+                }))
+              : [];
+          }
+
+          // Extract inline <think>...</think> blocks cleanly into reasoning
+          const thinkMatches: string[] = [];
+          const contentWithoutThink = rawContent.replace(/<think>([\s\S]*?)<\/think>/gi, (_m, inner) => {
+            if (inner && String(inner).trim()) thinkMatches.push(String(inner).trim());
+            return '';
+          });
+          if (thinkMatches.length > 0) {
+            const extractedThink = thinkMatches.join('\n');
+            reasoning = reasoning ? `${reasoning}\n${extractedThink}` : extractedThink;
+          }
+
+          const { cleanText, extractedToolCalls } = extractTextualToolCallsAndSanitize(contentWithoutThink);
+          const structuredToolCalls: CloudToolCallSpec[] =
+            jsonStructuredTools ??
+            Array.from(toolMap.entries())
+              .sort((a, b) => a[0] - b[0])
+              .map(([, entry]) => ({
+                id: entry.id,
+                type: 'function' as const,
+                function: { name: entry.name, arguments: entry.args || '{}' },
+              }));
+          const toolCalls = structuredToolCalls.length > 0 ? structuredToolCalls : extractedToolCalls;
+
+          const totalTok = Number(usage?.total_tokens || 0);
+          if (totalTok > 0) {
+            const runRow = await this.db
+              .query<{ user_id: string }>(`SELECT user_id FROM runs WHERE id = $1 LIMIT 1`, [runId])
+              .catch(() => ({ rows: [] as Array<{ user_id: string }> }));
+            const uid = runRow.rows[0]?.user_id;
+            if (uid) {
+              await recordDailyTokens(this.db, uid, totalTok).catch(() => {});
+              this.workerBilledTokens.set(runId, (this.workerBilledTokens.get(runId) ?? 0) + totalTok);
+            }
+          }
+
+          return {
+            content: toolCalls.length > 0 ? cleanText : cleanText || stripToolCallMarkup(contentWithoutThink).trim(),
+            reasoning,
+            tool_calls: toolCalls,
+            usage,
+            finish_reason: finishReason,
+            provider_tier: dispatch.providerTier || 'tier3-core',
+          };
+        } catch (err: any) {
+          lastTurnErr = err instanceof Error ? err : new Error(String(err));
+          const msg = lastTurnErr.message;
+          if (attempt === 0 && isRetryableCloudError(msg)) {
+            continue;
+          }
+          throw Object.assign(lastTurnErr, { statusCode: (err as any)?.statusCode || 502 });
+        } finally {
+          clearTimeout(turnDeadline);
+        }
+      }
+      throw lastTurnErr || new Error('Worker LLM turn failed');
+    } finally {
+      clearInterval(heartbeatTimer);
+    }
   }
 
   async getHealthDiagnostics(): Promise<{

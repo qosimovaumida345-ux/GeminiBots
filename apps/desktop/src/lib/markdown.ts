@@ -211,7 +211,8 @@ const md: MarkdownIt = new MarkdownIt({
   highlight(str: string, lang: string): string {
     if (lang && hljs.getLanguage(lang)) {
       try {
-        return `<pre class="hljs"><code data-lang="${lang}">${hljs.highlight(str, { language: lang }).value}</code></pre>`;
+        const safeLang = md.utils.escapeHtml(lang);
+        return `<pre class="hljs"><code data-lang="${safeLang}">${hljs.highlight(str, { language: lang }).value}</code></pre>`;
       } catch {}
     }
     return `<pre class="hljs"><code>${md.utils.escapeHtml(str)}</code></pre>`;

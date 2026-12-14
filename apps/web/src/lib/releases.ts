@@ -194,6 +194,7 @@ export function parseReleasePayload(payload: GitHubReleasePayload): ResolvedRele
 }
 
 export const DEFAULT_RELEASE_HIGHLIGHTS: string[] = [
+  'v1.4.3 Cloud Run & Computer Use Overhaul: Durable Cloud Run disconnect/reconnect recovery with Last-Event-ID SSE resume, explicit error surfacing in Mission Control & Chat, Windows 11 DPI/DWM multi-monitor Computer Use precision, bounded UIA ControlViewWalker, CDP direct viewport targeting, and SSE-driven streaming UI performance',
   'v1.4.2 Stability, Performance & Reliability Release: Condenses HTML/WAF block pages into 1-line errors, stops premature fake bot/council launches before real AI tool calls, restores disconnected Cloud run state seamlessly, trims winter UI compositor blur & SQLite artifact bloat, and adds Chrome AutomationControlled stealth flags + one-click Real Chrome Remote Debugging attach guidance',
   'Seamless Windows Auto-Update Migration & Chrome Direct AI Fix: Cleanly replaces legacy pre-rename Gemini Bots shortcuts & executables without losing data, fixes Direct AI (direct_model) Chrome FOREIGN KEY permission errors + Chrome 136+ safe-copy auto-clone, and prunes old SQLite backups',
   'Cloudflare Workflows Offload & RAM Guardrail: Heavy Cloud Runs execute durably on Cloudflare Workflows keeping Render API lightweight with cloud_run_check diagnostics & Mission Control telemetry',
@@ -205,8 +206,8 @@ export const DEFAULT_RELEASE_HIGHLIGHTS: string[] = [
 
 export const INITIAL_RELEASE_INFO: ResolvedReleaseInfo = {
   status: 'loading',
-  tagName: 'v1.4.2',
-  releaseName: 'Gemini Minis v1.4.2',
+  tagName: 'v1.4.3',
+  releaseName: 'Gemini Minis v1.4.3',
   releaseUrl: RELEASES_FALLBACK_URL,
   publishedAt: null,
   installer: null,

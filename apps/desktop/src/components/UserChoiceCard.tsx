@@ -98,7 +98,7 @@ export const UserChoiceCard: React.FC<Props> = ({ choice, busy = false, onSubmit
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10 }}>
           <HelpCircle size={16} color="var(--accent)" />
-          <strong>{choice.title || 'Clarification Required'}</strong>
+          <strong>{choice.title || t('choice.title')}</strong>
           <span className="badge" style={{ marginLeft: 'auto' }}>
             {answeredCount}/{batchQuestions.length} answered
           </span>

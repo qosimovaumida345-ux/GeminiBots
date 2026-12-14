@@ -24,6 +24,23 @@ export const ScreenGuideOverlay: React.FC<Props> = ({
   const { t } = useI18n();
   const [guide, setGuide] = useState<ScreenGuideSession | null>(initialGuide);
   const [autoTimerSec, setAutoTimerSec] = useState<number>(initialGuide?.auto_advance_sec || 0);
+  const [overlayOrigin, setOverlayOrigin] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+
+  useEffect(() => {
+    if (!isTauriEnvironment() || mode === 'hud') return;
+    let active = true;
+    import('@tauri-apps/api/window')
+      .then(({ getCurrentWindow }) => getCurrentWindow().innerPosition())
+      .then((pos) => {
+        if (active) {
+          setOverlayOrigin({ x: pos.x, y: pos.y });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [guide, mode]);
 
   useEffect(() => {
     if (initialGuide) {
@@ -139,10 +156,18 @@ export const ScreenGuideOverlay: React.FC<Props> = ({
     typeof currentStep.target_y === 'number' &&
     Number.isFinite(currentStep.target_y);
 
+  const dpr =
+    typeof window !== 'undefined' && window.devicePixelRatio > 0
+      ? window.devicePixelRatio
+      : 1;
   const tx = Number(currentStep.target_x ?? 0);
   const ty = Number(currentStep.target_y ?? 0);
   const tw = Math.max(48, Number(currentStep.target_width ?? 160));
   const th = Math.max(36, Number(currentStep.target_height ?? 64));
+  const cssLeft = Math.round((tx - overlayOrigin.x) / dpr);
+  const cssTop = Math.round((ty - overlayOrigin.y) / dpr);
+  const cssWidth = Math.max(32, Math.round(tw / dpr));
+  const cssHeight = Math.max(24, Math.round(th / dpr));
 
   const renderHighlight = (
     <div className="screen-guide-highlight-root" data-testid="screen-guide-highlight">
@@ -150,10 +175,10 @@ export const ScreenGuideOverlay: React.FC<Props> = ({
         <div
           className="screen-guide-spotlight-box"
           style={{
-            left: `${Math.max(8, tx)}px`,
-            top: `${Math.max(8, ty)}px`,
-            width: `${tw}px`,
-            height: `${th}px`,
+            left: `${Math.max(8, cssLeft)}px`,
+            top: `${Math.max(8, cssTop)}px`,
+            width: `${cssWidth}px`,
+            height: `${cssHeight}px`,
           }}
         >
           <span className="screen-guide-step-flag">

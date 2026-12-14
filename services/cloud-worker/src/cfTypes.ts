@@ -22,6 +22,7 @@ export interface WorkflowStep {
 export interface WorkflowInstance {
   id: string;
   status(): Promise<{ status: string; output?: unknown; error?: string }>;
+  terminate?: () => Promise<void>;
 }
 
 export interface Workflow<Params = unknown> {
@@ -63,6 +64,8 @@ export interface CloudRunDispatchPayload {
   workspace_context?: {
     workspace_name?: string;
     tree_lines?: string[];
+    files_external?: boolean;
+    total_files_loaded?: number;
     files?: Array<{ path: string; content: string }>;
   } | null;
   callback_base_url?: string;

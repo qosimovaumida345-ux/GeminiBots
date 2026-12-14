@@ -48,15 +48,46 @@ export async function createDatabase(databaseUrl?: string): Promise<DbAdapter> {
     const useSsl = shouldUsePostgresSsl(databaseUrl);
     const pool = new pg.Pool({
       connectionString: databaseUrl,
+      max: Number(process.env.PG_POOL_MAX || 12),
+      idleTimeoutMillis: 30_000,
+      connectionTimeoutMillis: 15_000,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 10_000,
       ...(useSsl ? { ssl: { rejectUnauthorized: false } } : {}),
     });
+    pool.on('error', (err) => {
+      console.error('[db] PostgreSQL idle pool error (recovered):', err?.message || err);
+    });
+    const migClient = await pool.connect().catch(async (err) => {
+      await pool.end().catch(() => {});
+      throw err;
+    });
     try {
+      await migClient.query('SELECT pg_advisory_lock(84291042)');
+      await migClient.query(
+        'CREATE TABLE IF NOT EXISTS schema_migrations (id TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW())',
+      );
+      const existing = await migClient.query<{ id: string }>('SELECT id FROM schema_migrations');
+      const applied = new Set(existing.rows.map((r) => r.id));
       for (const migration of migrations) {
-        await pool.query(migration.sql);
+        const migId = migration.file;
+        if (applied.has(migId)) continue;
+        await migClient.query('BEGIN');
+        try {
+          await migClient.query(migration.sql);
+          await migClient.query('INSERT INTO schema_migrations (id) VALUES ($1) ON CONFLICT DO NOTHING', [migId]);
+          await migClient.query('COMMIT');
+        } catch (err) {
+          await migClient.query('ROLLBACK').catch(() => {});
+          throw err;
+        }
       }
     } catch (err) {
       await pool.end().catch(() => {});
       throw err;
+    } finally {
+      await migClient.query('SELECT pg_advisory_unlock(84291042)').catch(() => {});
+      migClient.release();
     }
     return {
       query: (sql, params = []) => pool.query(sql, params) as any,

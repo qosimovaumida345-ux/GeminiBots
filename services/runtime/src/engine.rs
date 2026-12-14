@@ -3529,17 +3529,29 @@ impl RunManager {
                         });
                     if let Some((scope, paths_json)) = team_rule {
                         if scope.eq_ignore_ascii_case("team") {
+                            let normalize_rel = |raw: &str| -> Option<String> {
+                                let cleaned = raw.trim().replace('\\', "/");
+                                let mut parts: Vec<&str> = Vec::new();
+                                for seg in cleaned.split('/') {
+                                    let s = seg.trim();
+                                    if s.is_empty() || s == "." {
+                                        continue;
+                                    }
+                                    if s == ".." {
+                                        parts.pop()?;
+                                    } else {
+                                        parts.push(s);
+                                    }
+                                }
+                                Some(parts.join("/").to_ascii_lowercase())
+                            };
                             let allowed: Vec<String> = serde_json::from_str::<Vec<String>>(&paths_json)
                                 .unwrap_or_default()
                                 .into_iter()
-                                .map(|p| p.trim().replace('\\', "/").trim_matches('/').to_ascii_lowercase())
+                                .filter_map(|p| normalize_rel(&p))
                                 .filter(|p| !p.is_empty())
                                 .collect();
-                            let norm_rel = target_rel
-                                .replace('\\', "/")
-                                .trim_start_matches("./")
-                                .trim_start_matches('/')
-                                .to_ascii_lowercase();
+                            let norm_rel = normalize_rel(&target_rel);
                             if allowed.is_empty() {
                                 return Err(anyhow!(
                                     "Team Mini zero-access policy: share workspace folders with '{}' in Minis Studio before reading or modifying '{}'.",
@@ -3547,8 +3559,10 @@ impl RunManager {
                                     target_rel
                                 ));
                             }
-                            let is_shared = allowed.iter().any(|pref| {
-                                norm_rel == *pref || norm_rel.starts_with(&format!("{pref}/"))
+                            let is_shared = norm_rel.as_deref().is_some_and(|rel| {
+                                allowed.iter().any(|pref| {
+                                    rel == *pref || rel.starts_with(&format!("{pref}/"))
+                                })
                             });
                             if !is_shared {
                                 return Err(anyhow!(
@@ -3727,6 +3741,7 @@ impl RunManager {
                                     | "accessibility_tree"
                                     | "extract_text"
                                     | "extract_links"
+                                    | "snapshot_refs"
                                     | "scroll"
                                     | "screenshot"
                                     | "assert_text"
@@ -9015,6 +9030,12 @@ impl RunManager {
                         browser_cdp::cdp_navigate(&self.browser_cdp, u, confirmed).await?;
                     }
 
+                    let settle_wait_ms = args
+                        .get("settle_ms")
+                        .and_then(|v| v.as_u64())
+                        .filter(|&m| m > 0)
+                        .map(|m| m.min(5000));
+
                     let mut out_val = match mode {
                         "act_ref" => {
                             let rid = args
@@ -9036,6 +9057,9 @@ impl RunManager {
                                 }
                                 _ => browser_cdp::cdp_click_ref(&self.browser_cdp, rid).await?,
                             };
+                            if let Some(ms) = settle_wait_ms {
+                                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                            }
                             let mut snap = browser_cdp::cdp_snapshot_refs(&self.browser_cdp, take_shot).await?;
                             if let Some(obj) = snap.as_object_mut() {
                                 obj.insert("action_result".into(), action_res);
@@ -9052,6 +9076,9 @@ impl RunManager {
                             {
                                 browser_cdp::cdp_wait_for(&self.browser_cdp, None, Some(exp), 3500).await?;
                             }
+                            if let Some(ms) = settle_wait_ms {
+                                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                            }
                             let mut snap = browser_cdp::cdp_snapshot_refs(&self.browser_cdp, take_shot).await?;
                             let inspect = self.browser_cdp.inspect_snapshot().await;
                             let ce = inspect.get("console_errors").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
@@ -9063,18 +9090,23 @@ impl RunManager {
                             }
                             snap
                         }
-                        _ => browser_cdp::cdp_snapshot_refs(&self.browser_cdp, take_shot).await?,
+                        _ => {
+                            if let Some(ms) = settle_wait_ms {
+                                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                            }
+                            browser_cdp::cdp_snapshot_refs(&self.browser_cdp, take_shot).await?
+                        }
                     };
 
-                    if let Some(ms) = args.get("settle_ms").and_then(|v| v.as_u64()).filter(|&m| m > 0) {
-                        tokio::time::sleep(std::time::Duration::from_millis(ms.min(5000))).await;
-                    }
-
                     let mut frame_id: Option<String> = None;
-                    if take_shot {
-                        if let Some(b64) = out_val.get("screenshot_base64").and_then(|v| v.as_str()) {
+                    if let Some(b64) = out_val
+                        .get("screenshot_base64")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                    {
+                        if take_shot {
                             use base64::Engine;
-                            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&b64) {
                                 let page_u = out_val.get("url").and_then(|v| v.as_str());
                                 frame_id = self.record_action_frame(
                                     run_id,
@@ -9086,6 +9118,12 @@ impl RunManager {
                                     &bytes,
                                 );
                             }
+                        }
+                    }
+                    if let Some(obj) = out_val.as_object_mut() {
+                        obj.remove("screenshot_base64");
+                        if let Some(ref fid) = frame_id {
+                            obj.insert("screenshot_frame_id".into(), json!(fid));
                         }
                     }
 
@@ -12173,6 +12211,7 @@ impl RunManager {
                     });
                     let wave_results = futures::future::join_all(wave_futs).await;
 
+                    let mut pending_wave_interventions: Vec<(String, String, Value)> = Vec::new();
                     for ((tc, args_val, _, _), result) in prepared.into_iter().zip(wave_results.into_iter()) {
                         match result {
                             Ok((out, None)) => {
@@ -12190,23 +12229,11 @@ impl RunManager {
                                 });
                                 if let Some(intervention) = loop_hit {
                                     loop_interventions += 1;
-                                    let _ = self.emit_event(
-                                        &run_id,
-                                        "loop_breaker_triggered",
-                                        Some(&bot_name),
-                                        None,
-                                        &intervention.message,
-                                        None,
+                                    pending_wave_interventions.push((
+                                        tc.name.clone(),
+                                        intervention.message,
                                         json!({ "kind": intervention.kind, "count": intervention.count, "tool": tc.name }),
-                                    );
-                                    msgs.push(ChatMessagePayload {
-                                        role: "user".into(),
-                                        content: intervention.message,
-                                        reasoning_content: None,
-                                        content_parts: None,
-                                        tool_call_id: None,
-                                        tool_calls: None,
-                                    });
+                                    ));
                                 }
                             }
                             Ok((out, Some(_appr))) => {
@@ -12236,26 +12263,33 @@ impl RunManager {
                                 });
                                 if let Some(intervention) = loop_hit {
                                     loop_interventions += 1;
-                                    let _ = self.emit_event(
-                                        &run_id,
-                                        "loop_breaker_triggered",
-                                        Some(&bot_name),
-                                        None,
-                                        &intervention.message,
-                                        None,
+                                    pending_wave_interventions.push((
+                                        tc.name.clone(),
+                                        intervention.message,
                                         json!({ "kind": intervention.kind, "count": intervention.count, "tool": tc.name }),
-                                    );
-                                    msgs.push(ChatMessagePayload {
-                                        role: "user".into(),
-                                        content: intervention.message,
-                                        reasoning_content: None,
-                                        content_parts: None,
-                                        tool_call_id: None,
-                                        tool_calls: None,
-                                    });
+                                    ));
                                 }
                             }
                         }
+                    }
+                    for (_tool_name, msg_txt, meta) in pending_wave_interventions {
+                        let _ = self.emit_event(
+                            &run_id,
+                            "loop_breaker_triggered",
+                            Some(&bot_name),
+                            None,
+                            &msg_txt,
+                            None,
+                            meta,
+                        );
+                        msgs.push(ChatMessagePayload {
+                            role: "user".into(),
+                            content: msg_txt,
+                            reasoning_content: None,
+                            content_parts: None,
+                            tool_call_id: None,
+                            tool_calls: None,
+                        });
                     }
                     continue;
                 }
@@ -12355,7 +12389,11 @@ impl RunManager {
                         Ok((_out, Some(appr))) => {
                             let (w_tx, w_rx) = oneshot::channel::<bool>();
                             {
-                                self.approval_waiters.lock().unwrap().insert(
+                                let mut waiters = self
+                                    .approval_waiters
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                waiters.insert(
                                     appr.id.clone(),
                                     ApprovalWaiter {
                                         run_id: run_id.clone(),
@@ -12364,18 +12402,43 @@ impl RunManager {
                                     },
                                 );
                             }
-                            let mut rx_cancel = cancel_rx.clone();
-                            let approved_opt = tokio::select! {
-                                res_w = w_rx => res_w.ok(),
-                                _ = async {
-                                    while !*rx_cancel.borrow() {
-                                        if rx_cancel.changed().await.is_err() {
-                                            std::future::pending::<()>().await;
+                            let pre_resolved = self.db.conn.lock().ok().and_then(|conn| {
+                                conn.query_row(
+                                    "SELECT status FROM approvals WHERE id = ?1 LIMIT 1",
+                                    params![appr.id],
+                                    |r| r.get::<_, String>(0),
+                                )
+                                .ok()
+                                .and_then(|st| match st.as_str() {
+                                    "approved" => Some(true),
+                                    "rejected" => Some(false),
+                                    _ => None,
+                                })
+                            });
+                            let approved_opt = if let Some(decision) = pre_resolved {
+                                self.approval_waiters
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&appr.id);
+                                Some(decision)
+                            } else {
+                                let mut rx_cancel = cancel_rx.clone();
+                                let res = tokio::select! {
+                                    res_w = w_rx => res_w.ok(),
+                                    _ = async {
+                                        while !*rx_cancel.borrow() {
+                                            if rx_cancel.changed().await.is_err() {
+                                                std::future::pending::<()>().await;
+                                            }
                                         }
-                                    }
-                                } => None,
+                                    } => None,
+                                };
+                                self.approval_waiters
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&appr.id);
+                                res
                             };
-                            self.approval_waiters.lock().unwrap().remove(&appr.id);
 
                             match approved_opt {
                                 Some(true) => {

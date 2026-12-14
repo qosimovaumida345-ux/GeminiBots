@@ -471,9 +471,15 @@ export async function generateImagesViaApi(
       const targetUrl = rawUrl.startsWith('/') ? `${baseUrl}${rawUrl}` : rawUrl;
       if (/^https?:\/\//i.test(targetUrl)) {
         try {
+          let sameOrigin = false;
+          try {
+            sameOrigin = new URL(targetUrl).origin === new URL(baseUrl).origin;
+          } catch {
+            sameOrigin = false;
+          }
           const dlResp = await fetchImpl(targetUrl, {
             method: 'GET',
-            headers: { Authorization: `Bearer ${apiKey}` },
+            ...(sameOrigin && apiKey ? { headers: { Authorization: `Bearer ${apiKey}` } } : {}),
             signal,
           });
           if (dlResp.ok) {

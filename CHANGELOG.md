@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.4.3] - 2026-12-15
+
+### Cloud Run & Durable Sync
+- **Cloud Run Reliability & Visibility**: Fixed Cloud Run `WorkflowTimeoutError`, dropped SSE stream gaps via `Last-Event-ID` resume, synced failed/canceled remote runs back into local terminal completion state, and surfaced explicit `error_message` reasons with quick navigation in Mission Control and Chat.
+- **Worker & Sandbox Hardening (`v1.1.0`)**: Hardened Cloudflare Worker ownership/proof retries and sandbox execution safety.
+
+### Computer Use & Browser Automation
+- **Windows 11 Precision Overhaul**: Added DWM extended frame bounds & shadow crop alignment, virtual-desktop multi-monitor coordinate support, `Triangle` downscaling (`1600px`), bounded UIA `ControlViewWalker` (`@u1..@uN`) replacing slow full-tree scans, `SW_SHOWNOACTIVATE` + extended key / surrogate-safe `SendInput`, and capture scale preservation across `skip_screenshot` actions.
+- **CDP & Overlay Reliability**: Added direct CDP viewport targeting (`cdp_viewport`), `(sessionId, requestId)`-scoped protocol handling, JS `alert`/`confirm`/`prompt`/`beforeunload` dialog handling, React native setter clearing, DPI-accurate multi-monitor Region Snip & Screen Guide overlays, and IPv4-mapped IPv6 SSRF protection.
+
+### Performance & Localization
+- **Streaming UI & Sidecar**: Skipped redundant conversation state array cloning on token/reasoning deltas, replaced 140ms desktop computer overlay polling with SSE `/api/computer/stream`, wired missing i18n labels in approval/choice cards, and added sidecar recovery after failed updates.
+
 ## [1.4.2] - 2026-12-14
 ### HTML/WAF Error Sanitizer, Real-Time Bot Invocation, Cloud Reconnect Hydration, UI Perf & Chrome Attach Guidance
 - **Compact HTML / WAF Error Summarizer (`services/runtime/src/{providers,free_apis,api_tester,cloud_sync,engine}.rs`, `services/cloud/src/{upstreamRouter,cloudRuns,app}.ts`, `services/cloud-worker/src/workflow.ts`, `apps/desktop/src/lib/sanitize.ts`)**: Converts 200KB+ HTML WAF/403/Cloudflare block payloads into clean 1-line summaries (preserving status + Request IDs after large inline stylesheets) across runtime providers, tools, Cloud runs, and UI components.

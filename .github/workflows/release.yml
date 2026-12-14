@@ -30,6 +30,7 @@ jobs:
         run: |
           npm install
           npm run test:runtime
+          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
           npm run test:desktop
           npm run test:web
           npm run test:cloud

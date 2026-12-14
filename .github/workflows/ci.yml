@@ -19,6 +19,7 @@ jobs:
         with:
           workspaces: services/runtime
       - run: cargo test --manifest-path services/runtime/Cargo.toml
+      - run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
 
   test-node-surfaces:
     runs-on: windows-latest

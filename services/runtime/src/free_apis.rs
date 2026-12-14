@@ -99,6 +99,9 @@ fn is_forbidden_ip(ip: IpAddr) -> bool {
                 || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 0b0100_0000) // CGNAT 100.64.0.0/10
         }
         IpAddr::V6(v6) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_ip(IpAddr::V4(mapped_v4));
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
@@ -118,10 +121,11 @@ pub fn validate_public_api_url(raw_url: &str) -> Result<url::Url> {
         .host_str()
         .ok_or_else(|| anyhow!("Missing hostname in public API URL"))?
         .to_ascii_lowercase();
-    if host == "localhost" || host.ends_with(".local") || host.ends_with(".internal") {
+    let host_unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    if host_unbracketed == "localhost" || host_unbracketed.ends_with(".local") || host_unbracketed.ends_with(".internal") {
         return Err(anyhow!("Blocked internal/local hostname: {host}"));
     }
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    if let Ok(ip) = host_unbracketed.parse::<IpAddr>() {
         if is_forbidden_ip(ip) {
             return Err(anyhow!("Blocked non-public IP target: {ip}"));
         }
@@ -241,6 +245,8 @@ mod tests {
         assert!(validate_public_api_url("https://127.0.0.1/admin").is_err());
         assert!(validate_public_api_url("https://169.254.169.254/latest/meta-data").is_err());
         assert!(validate_public_api_url("https://localhost:8080/health").is_err());
+        assert!(validate_public_api_url("https://[::ffff:127.0.0.1]/admin").is_err());
+        assert!(validate_public_api_url("https://[::ffff:169.254.169.254]/latest/meta-data").is_err());
         assert!(validate_public_api_url("https://api.open-meteo.com/v1/forecast?latitude=41&longitude=69").is_ok());
     }
 }

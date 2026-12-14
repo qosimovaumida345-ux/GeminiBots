@@ -45,11 +45,28 @@ const ALLOWED_SANDBOX_EXECUTABLES = new Set([
 ]);
 
 export function assertAllowedSandboxExecutable(raw: string): string {
-  const base = path.basename(String(raw || '').trim()).toLowerCase().replace(/\.(exe|cmd|bat)$/, '');
+  const trimmed = String(raw || '').trim();
+  if (!trimmed || /[\\/]/.test(trimmed)) {
+    throw new Error(`Sandbox executable '${raw}' must be a bare allowlisted command name`);
+  }
+  const base = trimmed.toLowerCase().replace(/\.(exe|cmd|bat)$/, '');
   if (!base || !ALLOWED_SANDBOX_EXECUTABLES.has(base)) {
     throw new Error(`Sandbox executable '${raw}' is not in the safe developer tool allowlist`);
   }
-  return base === 'python3' ? 'python3' : String(raw || '').trim();
+  return base;
+}
+
+function resolveWithinWorkdir(workdir: string, rel: string): string {
+  const root = path.resolve(workdir);
+  const rawRel = String(rel || '').replace(/^[/\\]+/, '');
+  if (!rawRel || path.isAbsolute(rel)) {
+    throw new Error(`Sandbox path boundary buzilishi: ${rel}`);
+  }
+  const target = path.resolve(root, rawRel);
+  if (target !== root && !target.startsWith(root + path.sep)) {
+    throw new Error(`Sandbox path boundary buzilishi: ${rel}`);
+  }
+  return target;
 }
 
 export class SandboxManager {
@@ -91,10 +108,7 @@ export class SandboxManager {
     const box = this.mustGet(id);
     const written: string[] = [];
     for (const [rel, content] of Object.entries(files)) {
-      const target = path.resolve(box.workdir, rel);
-      if (!target.startsWith(path.resolve(box.workdir))) {
-        throw new Error(`Sandbox path boundary buzilishi: ${rel}`);
-      }
+      const target = resolveWithinWorkdir(box.workdir, rel);
       fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.writeFileSync(target, content, 'utf8');
       written.push(rel);
@@ -105,7 +119,7 @@ export class SandboxManager {
   patchPreview(id: string, localChanges: Record<string, string>) {
     const box = this.mustGet(id);
     return Object.entries(localChanges).map(([rel, nextContent]) => {
-      const target = path.resolve(box.workdir, rel);
+      const target = resolveWithinWorkdir(box.workdir, rel);
       const prev = fs.existsSync(target) ? fs.readFileSync(target, 'utf8') : '';
       return { file: rel, changed: prev !== nextContent, prev_bytes: prev.length, next_bytes: nextContent.length };
     });
@@ -232,7 +246,13 @@ export class SandboxManager {
   reapExpired(nowMs = Date.now()): number {
     let reaped = 0;
     for (const [id, box] of this.boxes.entries()) {
-      if (box.status !== 'destroyed' && box.expires_at <= nowMs) {
+      if (box.status === 'destroyed') {
+        if (nowMs - box.expires_at > 5 * 60_000) {
+          this.boxes.delete(id);
+        }
+        continue;
+      }
+      if (box.expires_at <= nowMs) {
         try {
           this.destroy(id);
           reaped++;
@@ -262,18 +282,26 @@ export class SandboxManager {
   }
 }
 
+function safeBearerEqual(provided: string, expectedToken: string): boolean {
+  const expected = `Bearer ${expectedToken}`;
+  const a = crypto.createHash('sha256').update(provided).digest();
+  const b = crypto.createHash('sha256').update(expected).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
 export function buildSandboxApp(manager = new SandboxManager(), authToken = process.env.SANDBOX_AUTH_TOKEN || '') {
   const app = Fastify({ logger: false });
+  const normalizedToken = authToken.trim();
 
   app.addHook('onRequest', async (req, reply) => {
     const urlPath = (req.url || '').split('?')[0];
     if (urlPath === '/healthz' || urlPath === '/readyz') return;
-    if (authToken && authToken.trim().length > 0) {
-      const expected = `Bearer ${authToken.trim()}`;
-      const provided = String(req.headers.authorization || '');
-      if (provided !== expected) {
-        return reply.code(401).send({ error: 'Unauthorized sandbox access' });
-      }
+    if (!normalizedToken) {
+      return reply.code(503).send({ error: 'SANDBOX_AUTH_TOKEN is not configured' });
+    }
+    const provided = String(req.headers.authorization || '');
+    if (!safeBearerEqual(provided, normalizedToken)) {
+      return reply.code(401).send({ error: 'Unauthorized sandbox access' });
     }
   });
 

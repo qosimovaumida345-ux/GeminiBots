@@ -110,6 +110,75 @@ const WORKER_TOOLS = [
   {
     type: 'function',
     function: {
+      name: 'grep_workspace',
+      description: 'Search regex/literal patterns across Cloud workspace files.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string' },
+          path_prefix: { type: 'string' },
+          limit: { type: 'integer' },
+        },
+        required: ['query'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'propose_file_patch',
+      description: 'Propose creating, updating, or deleting a file cleanly.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string' },
+          action: { type: 'string', enum: ['upsert', 'delete'] },
+          content: { type: 'string' },
+          summary: { type: 'string' },
+        },
+        required: ['path', 'action'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'update_cloud_plan',
+      description: 'Publish structured task checklist steps to the user.',
+      parameters: {
+        type: 'object',
+        properties: {
+          steps: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                title: { type: 'string' },
+                status: { type: 'string', enum: ['pending', 'in_progress', 'done', 'skipped', 'failed'] },
+              },
+              required: ['title', 'status'],
+            },
+          },
+        },
+        required: ['steps'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'update_focus',
+      description: 'Update concise live status phase shown to user.',
+      parameters: {
+        type: 'object',
+        properties: { focus: { type: 'string' } },
+        required: ['focus'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'run_cloud_sandbox',
       description: 'Run an allowlisted command inside the remote Leapcell/CodeSandbox worker.',
       parameters: {
@@ -161,7 +230,13 @@ function sanitizeWorkerErrorText(raw: string): string {
     const clean = input.replace(/\s+/g, ' ');
     return clean.length > 360 ? `${clean.slice(0, 357)}...` : clean;
   }
-  const bounded = input.slice(0, 24_000);
+  const preStripped = input
+    .slice(0, 300_000)
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, ' ');
+  const bounded = preStripped.slice(0, 24_000);
   const cleanTag = (s?: string) =>
     String(s || '')
       .replace(/<[^>]+>/g, ' ')
@@ -175,9 +250,7 @@ function sanitizeWorkerErrorText(raw: string): string {
   const title = cleanTag(/<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(bounded)?.[1]);
   const h1 = cleanTag(/<h1\b[^>]*>([\s\S]*?)<\/h1>/i.exec(bounded)?.[1]);
   const headline = title && h1 && title.toLowerCase() !== h1.toLowerCase() ? `${title}: ${h1}` : title || h1 || '';
-  const stripped = cleanTag(
-    bounded.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ').replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' '),
-  );
+  const stripped = cleanTag(bounded);
   const lower = stripped.toLowerCase();
   const idMatch = /\b(?:request|ray|incident)\s*(?:id|#)?[:#\s]+([a-z0-9_-]{6,48})\b/i.exec(stripped);
   let reason = headline || stripped.slice(0, 160) || 'Upstream returned an HTML error page';
@@ -197,6 +270,7 @@ async function signedCloudCall(
   method: string,
   pathAndQuery: string,
   bodyObj?: unknown,
+  timeoutMs = 30_000,
 ): Promise<any> {
   const rawBody = bodyObj !== undefined ? JSON.stringify(bodyObj) : '';
   const sigHeaders = await signWorkerRequestWeb(secret, method, pathAndQuery, rawBody);
@@ -207,6 +281,7 @@ async function signedCloudCall(
       ...sigHeaders,
     },
     ...(bodyObj !== undefined ? { body: rawBody } : {}),
+    signal: AbortSignal.timeout(Math.max(1000, timeoutMs)),
   });
   if (!resp.ok) {
     const errText = await resp.text().catch(() => '');
@@ -233,6 +308,7 @@ async function executeRemoteSandbox(
     method: 'POST',
     headers: hdrs,
     body: JSON.stringify({ repo_url: `cloud://${runId}`, commit_sha: 'worker', ttl_minutes: 5 }),
+    signal: AbortSignal.timeout(20_000),
   });
   if (!createResp.ok) {
     return { ok: false, exit_code: -1, stdout: '', stderr: `Sandbox create failed (${createResp.status})`, timed_out: false };
@@ -245,6 +321,7 @@ async function executeRemoteSandbox(
       method: 'POST',
       headers: hdrs,
       body: JSON.stringify({ files: filesObj }),
+      signal: AbortSignal.timeout(25_000),
     });
     if (!coResp.ok) {
       return { ok: false, exit_code: -1, stdout: '', stderr: `Sandbox checkout failed (${coResp.status})`, timed_out: false };
@@ -253,6 +330,7 @@ async function executeRemoteSandbox(
       method: 'POST',
       headers: hdrs,
       body: JSON.stringify({ executable, args, timeout_ms: timeoutMs }),
+      signal: AbortSignal.timeout(Math.max(10_000, timeoutMs + 15_000)),
     });
     const rJson = (await execResp.json().catch(() => ({}))) as any;
     return {
@@ -308,13 +386,28 @@ export async function runDurableCloudWorkflow(
   if (payload.system_prompt?.trim()) {
     messages.push({ role: 'system', content: payload.system_prompt.trim() });
   } else {
+    const treePreview = Array.isArray(payload.workspace_context?.tree_lines)
+      ? payload.workspace_context!.tree_lines!.slice(0, 200).join('\n')
+      : '';
+    const extraWs = treePreview
+      ? `\nWorkspace: ${payload.workspace_context?.workspace_name || 'project'}\nFiles:\n${treePreview}`
+      : '';
     messages.push({
       role: 'system',
       content:
-        'You are Gemini Minis Cloud Worker running on Cloudflare Workflows. Solve the user task accurately using workspace tools when files are provided.',
+        'You are Gemini Minis Cloud Worker running on Cloudflare Workflows. Solve the user task accurately using workspace tools when files are provided.' +
+        extraWs,
     });
   }
-  for (const h of payload.history || []) {
+  const histList = Array.isArray(payload.history) ? [...payload.history] : [];
+  if (
+    histList.length > 0 &&
+    histList[histList.length - 1]?.role === 'user' &&
+    String(histList[histList.length - 1]?.content || '').trim() === payload.user_prompt.trim()
+  ) {
+    histList.pop();
+  }
+  for (const h of histList) {
     if (h?.content) messages.push({ role: h.role, content: h.content });
   }
   messages.push({ role: 'user', content: payload.user_prompt });
@@ -367,7 +460,10 @@ export async function runDurableCloudWorkflow(
 
       const llmRes = await step.do(
         `turn-${turn}-llm`,
-        { retries: { limit: 2, delay: '2 seconds', backoff: 'exponential' } },
+        {
+          retries: { limit: 2, delay: '2 seconds', backoff: 'exponential' },
+          timeout: '2 minutes',
+        },
         async () => {
           return signedCloudCall(
             fetchFn,
@@ -382,6 +478,7 @@ export async function runDurableCloudWorkflow(
               effort: payload.effort,
               temperature: payload.temperature,
             },
+            95_000,
           );
         },
       );
@@ -465,81 +562,183 @@ export async function runDurableCloudWorkflow(
           let out: Record<string, any> = { ok: false, error: `Unknown tool ${toolName}` };
           let fileMutation: ToolStepResult['fileMutation'] = undefined;
           if (toolName === 'list_workspace_files') {
-            out = { ok: true, files: Array.from(workspaceFiles.keys()) };
+            if (workspaceFiles.size > 0) {
+              out = { ok: true, files: Array.from(workspaceFiles.keys()) };
+            } else if (payload.workspace_context?.files_external) {
+              const remoteFiles = await signedCloudCall(
+                fetchFn,
+                callbackBase,
+                workerSecret,
+                'GET',
+                `/v1/internal/worker/runs/${payload.run_id}/files?limit=400`,
+              ).catch(() => null);
+              out = remoteFiles?.files
+                ? { ok: true, files: remoteFiles.files.map((f: any) => f.path), total: remoteFiles.total }
+                : { ok: true, files: payload.workspace_context.tree_lines || [] };
+            } else {
+              out = { ok: true, files: Array.from(workspaceFiles.keys()) };
+            }
           } else if (toolName === 'read_workspace_file') {
             const p = sanitizeRelPath(args.path);
-            const data = workspaceFiles.get(p);
-            out = data !== undefined ? { ok: true, path: p, content: data } : { ok: false, error: `File not found: ${p}` };
-          } else if (toolName === 'search_workspace_files') {
+            let data = p ? workspaceFiles.get(p) : undefined;
+            if (data === undefined && p && payload.workspace_context?.files_external) {
+              const rf = await signedCloudCall(
+                fetchFn,
+                callbackBase,
+                workerSecret,
+                'GET',
+                `/v1/internal/worker/runs/${payload.run_id}/file?path=${encodeURIComponent(p)}`,
+              ).catch(() => null);
+              if (rf && typeof rf.content === 'string') {
+                data = rf.content;
+              }
+            }
+            out = p && data !== undefined ? { ok: true, path: p, content: data } : { ok: false, error: `File not found: ${p || args.path}` };
+          } else if (toolName === 'search_workspace_files' || toolName === 'grep_workspace') {
             const q = String(args.query || '').toLowerCase();
+            const prefix = String(args.path_prefix || '').trim().toLowerCase();
+            const limit = Math.min(80, Math.max(1, Number(args.limit || 40)));
             const hits: Array<{ path: string; line: number; text: string }> = [];
             for (const [p, data] of workspaceFiles.entries()) {
+              if (prefix && !p.toLowerCase().startsWith(prefix)) continue;
               const lines = data.split(/\r?\n/);
               for (let li = 0; li < lines.length; li++) {
                 if (lines[li].toLowerCase().includes(q)) {
                   hits.push({ path: p, line: li + 1, text: lines[li].slice(0, 180) });
-                  if (hits.length >= 40) break;
+                  if (hits.length >= limit) break;
                 }
               }
-              if (hits.length >= 40) break;
+              if (hits.length >= limit) break;
             }
             out = { ok: true, hits };
-          } else if (toolName === 'edit_workspace_file' || toolName === 'write_workspace_file') {
-            const p = sanitizeRelPath(args.path);
-            const before = originalFiles.get(p) ?? '';
-            const current = workspaceFiles.get(p) ?? '';
-            let nextContent = '';
-            let failedEdit = false;
-            if (toolName === 'edit_workspace_file') {
-              const tgt = String(args.target || '');
-              if (!tgt || !current.includes(tgt)) {
-                out = { ok: false, error: `Target snippet not found in ${p}` };
-                failedEdit = true;
-              } else {
-                nextContent = current.replace(tgt, String(args.replacement || ''));
-              }
-            } else {
-              nextContent = String(args.content ?? '');
+          } else if (toolName === 'update_cloud_plan') {
+            const steps = Array.isArray(args.steps) ? args.steps : [];
+            await signedCloudCall(fetchFn, callbackBase, workerSecret, 'POST', `/v1/internal/worker/runs/${payload.run_id}/events`, {
+              kind: 'plan_updated',
+              summary: `Updated plan (${steps.length} step(s))`,
+              payload: { steps, cloud_run: true },
+            }).catch(() => {});
+            out = { ok: true, count: steps.length };
+          } else if (toolName === 'update_focus') {
+            const focus = String(args.focus || '').trim();
+            if (focus) {
+              await signedCloudCall(fetchFn, callbackBase, workerSecret, 'POST', `/v1/internal/worker/runs/${payload.run_id}/events`, {
+                kind: 'focus_updated',
+                summary: focus,
+                payload: { focus, cloud_run: true },
+              }).catch(() => {});
             }
-            if (!failedEdit) {
+            out = { ok: true, focus };
+          } else if (toolName === 'edit_workspace_file' || toolName === 'write_workspace_file' || toolName === 'propose_file_patch') {
+            const p = sanitizeRelPath(args.path);
+            if (!p) {
+              out = { ok: false, error: `Invalid relative path: ${args.path}` };
+            } else if (toolName === 'propose_file_patch' && String(args.action || 'upsert') === 'delete') {
+              const before = originalFiles.get(p) ?? '';
               const patch: WorkerPatchRecord = {
                 id: `cpatch_${crypto.randomUUID()}`,
                 path: p,
-                action: 'upsert',
-                content: nextContent,
+                action: 'delete',
                 before_content: before,
-                unified_diff: buildSimpleDiff(p, before, nextContent),
-                summary: String(args.summary || `Updated ${p}`),
+                unified_diff: buildSimpleDiff(p, before, ''),
+                summary: String(args.summary || `Deleted ${p}`),
                 status: 'pending',
                 created_at: new Date().toISOString(),
               };
-              fileMutation = { action: 'upsert', path: p, content: nextContent, patch };
-              out = { ok: true, path: p, staged_patch: true };
+              fileMutation = { action: 'delete', path: p, patch };
+              out = { ok: true, path: p, staged_delete: true };
+            } else {
+              const before = originalFiles.get(p) ?? '';
+              let current = workspaceFiles.get(p) ?? '';
+              if (toolName === 'edit_workspace_file' && !workspaceFiles.has(p) && payload.workspace_context?.files_external) {
+                const rf = await signedCloudCall(
+                  fetchFn,
+                  callbackBase,
+                  workerSecret,
+                  'GET',
+                  `/v1/internal/worker/runs/${payload.run_id}/file?path=${encodeURIComponent(p)}`,
+                ).catch(() => null);
+                if (rf && typeof rf.content === 'string') current = rf.content;
+              }
+              let nextContent = '';
+              let failedEdit = false;
+              if (toolName === 'edit_workspace_file') {
+                const tgt = String(args.target || '');
+                const tgtIdx = tgt ? current.indexOf(tgt) : -1;
+                if (!tgt || tgtIdx === -1) {
+                  out = { ok: false, error: `Target snippet not found in ${p}` };
+                  failedEdit = true;
+                } else {
+                  nextContent =
+                    current.slice(0, tgtIdx) + String(args.replacement ?? '') + current.slice(tgtIdx + tgt.length);
+                }
+              } else {
+                nextContent = String(args.content ?? '');
+              }
+              if (!failedEdit) {
+                const patch: WorkerPatchRecord = {
+                  id: `cpatch_${crypto.randomUUID()}`,
+                  path: p,
+                  action: 'upsert',
+                  content: nextContent,
+                  before_content: before,
+                  unified_diff: buildSimpleDiff(p, before, nextContent),
+                  summary: String(args.summary || `Updated ${p}`),
+                  status: 'pending',
+                  created_at: new Date().toISOString(),
+                };
+                if (payload.workspace_context?.files_external) {
+                  await signedCloudCall(
+                    fetchFn,
+                    callbackBase,
+                    workerSecret,
+                    'POST',
+                    `/v1/internal/worker/runs/${payload.run_id}/patches`,
+                    {
+                      action: 'write',
+                      path: p,
+                      content: nextContent,
+                    },
+                  ).catch(() => {});
+                } else {
+                  await signedCloudCall(
+                    fetchFn,
+                    callbackBase,
+                    workerSecret,
+                    'POST',
+                    `/v1/internal/worker/runs/${payload.run_id}/events`,
+                    {
+                      kind: 'file_patch',
+                      summary: `Proposed cloud patch: ${p}`,
+                      payload: { patch, cloud_run: true },
+                    },
+                  ).catch(() => {});
+                }
+                fileMutation = { action: 'upsert', path: p, content: nextContent, patch };
+                out = { ok: true, path: p, staged_patch: true };
+              }
             }
           } else if (toolName === 'delete_workspace_file') {
             const p = sanitizeRelPath(args.path);
-            const before = originalFiles.get(p) ?? '';
-            const patch: WorkerPatchRecord = {
-              id: `cpatch_${crypto.randomUUID()}`,
-              path: p,
-              action: 'delete',
-              before_content: before,
-              unified_diff: buildSimpleDiff(p, before, ''),
-              summary: String(args.summary || `Deleted ${p}`),
-              status: 'pending',
-              created_at: new Date().toISOString(),
-            };
-            fileMutation = { action: 'delete', path: p, patch };
-            out = { ok: true, path: p, staged_delete: true };
-          } else if (toolName === 'run_cloud_sandbox') {
-            if (!sandboxUrl) {
-              out = {
-                ok: false,
-                exit_code: -1,
-                stdout: '',
-                stderr: 'Remote Sandbox URL is not configured (set CLOUD_SANDBOX_URL on Render / Worker).',
-              };
+            if (!p) {
+              out = { ok: false, error: `Invalid relative path: ${args.path}` };
             } else {
+              const before = originalFiles.get(p) ?? '';
+              const patch: WorkerPatchRecord = {
+                id: `cpatch_${crypto.randomUUID()}`,
+                path: p,
+                action: 'delete',
+                before_content: before,
+                unified_diff: buildSimpleDiff(p, before, ''),
+                summary: String(args.summary || `Deleted ${p}`),
+                status: 'pending',
+                created_at: new Date().toISOString(),
+              };
+              fileMutation = { action: 'delete', path: p, patch };
+              out = { ok: true, path: p, staged_delete: true };
+            }
+          } else if (toolName === 'run_cloud_sandbox') {
+            if (sandboxUrl && sandboxToken) {
               out = await executeRemoteSandbox(
                 fetchFn,
                 sandboxUrl,
@@ -550,6 +749,26 @@ export async function runDurableCloudWorkflow(
                 Array.isArray(args.args) ? args.args.map(String) : [],
                 Math.min(60_000, Math.max(500, Number(args.timeout_ms || 20_000))),
               );
+            } else {
+              out = await signedCloudCall(
+                fetchFn,
+                callbackBase,
+                workerSecret,
+                'POST',
+                `/v1/internal/worker/runs/${payload.run_id}/verify`,
+                {
+                  executable: String(args.executable || ''),
+                  args: Array.isArray(args.args) ? args.args.map(String) : [],
+                  timeout_ms: Math.min(60_000, Math.max(500, Number(args.timeout_ms || 20_000))),
+                },
+                65_000,
+              ).catch((err: any) => ({
+                ok: false,
+                exit_code: -1,
+                stdout: '',
+                stderr: sanitizeWorkerErrorText(String(err?.message || err || 'Cloud sandbox verification failed')),
+                timed_out: false,
+              }));
             }
           }
 
