@@ -2852,8 +2852,8 @@ export class CloudRunManager {
     const errMsg = canceled
       ? 'Cloud run canceled'
       : err instanceof ImageGenApiError
-        ? err.message
-        : String(err?.message || err || 'Cloud run failed');
+        ? sanitizeProviderErrorText(err.message)
+        : sanitizeProviderErrorText(String(err?.message || err || 'Cloud run failed'));
 
     if (!args.ctrl.terminal) {
       await this.db
@@ -3756,6 +3756,14 @@ export class CloudRunManager {
           signal: params.signal,
         });
         const raw = await resp.text();
+        if (!resp.ok && (resp.status === 403 || resp.status === 429 || resp.status === 502 || resp.status === 503 || /<!doctype\s+html|<html/i.test(raw.slice(0, 1024)))) {
+          const summary = sanitizeProviderErrorText(raw) || `HTTP ${resp.status} blocked`;
+          return {
+            output: JSON.stringify({ ok: false, blocked: true, status: resp.status, url: url.toString(), summary }),
+            mutatedFiles: false,
+            verifiedOk: false,
+          };
+        }
         const plain = raw
           .replace(/<script[\s\S]*?<\/script>/gi, ' ')
           .replace(/<style[\s\S]*?<\/style>/gi, ' ')

@@ -453,7 +453,12 @@ pub async fn execute_http_request(db: &Database, input: HttpRequestInput) -> Res
     }
     let resp_headers_val = Value::Object(resp_headers);
 
-    let body_text = resp.text().await.unwrap_or_default();
+    let raw_body_text = resp.text().await.unwrap_or_default();
+    let body_text = if !ok && crate::providers::is_blocked_html_or_waf_page(Some(status as u16), &raw_body_text) {
+        crate::providers::summarize_html_or_http_error(Some(status as u16), &raw_body_text)
+    } else {
+        raw_body_text
+    };
     let body_json: Option<Value> = serde_json::from_str(&body_text).ok();
     let preview: String = body_text.chars().take(12_000).collect();
 

@@ -468,7 +468,7 @@ export const SnowfallOverlay: React.FC<SnowfallOverlayProps> = ({
 
     let width = Math.max(window.innerWidth || 1280, 320);
     let height = Math.max(window.innerHeight || 720, 240);
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const dpr = Math.min(1.5, window.devicePixelRatio || 1);
     const resize = () => {
       width = Math.max(window.innerWidth || 1280, 320);
       height = Math.max(window.innerHeight || 720, 240);
@@ -483,22 +483,29 @@ export const SnowfallOverlay: React.FC<SnowfallOverlayProps> = ({
     const drift = createInitialDrift();
     const sparkles: FrostSparkle[] = [];
     let cachedComposerRect: DOMRect | null = null;
+    let cachedComposerEl: Element | null = null;
     let lastRectQueryMs = 0;
 
+    const measureComposerRect = () => {
+      if (!cachedComposerEl || !cachedComposerEl.isConnected) {
+        cachedComposerEl = document.querySelector('.composer-shell');
+      }
+      if (!cachedComposerEl) {
+        cachedComposerRect = null;
+        return null;
+      }
+      const r = cachedComposerEl.getBoundingClientRect();
+      cachedComposerRect =
+        r.width > 80 && r.bottom > 0 && r.top < height ? r : null;
+      return cachedComposerRect;
+    };
+
     const refreshComposerRect = (nowMs: number) => {
-      if (lastRectQueryMs > 0 && nowMs - lastRectQueryMs < 30) {
+      if (lastRectQueryMs > 0 && nowMs - lastRectQueryMs < 1200) {
         return cachedComposerRect;
       }
       lastRectQueryMs = nowMs;
-      const el = document.querySelector('.composer-shell');
-      if (!el) {
-        cachedComposerRect = null;
-      } else {
-        const r = el.getBoundingClientRect();
-        cachedComposerRect =
-          r.width > 80 && r.bottom > 0 && r.top < height ? r : null;
-      }
-      return cachedComposerRect;
+      return measureComposerRect();
     };
 
     const handleResize = () => {

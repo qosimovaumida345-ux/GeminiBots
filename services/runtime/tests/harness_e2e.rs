@@ -1718,30 +1718,42 @@ async fn mock_council_and_inline_sse(
     let body_str = serde_json::to_string(&body).unwrap_or_default();
     st.seen_prompts.lock().unwrap().push(body_str.clone());
 
-    let reply = if body_str.contains("inline code editor (Ctrl+K)") {
-        "```ts\n  return a + b;\n```".to_string()
+    let chunks: Vec<String> = if body_str.contains("inline code editor (Ctrl+K)") {
+        vec![
+            json!({ "choices": [{ "delta": { "content": "```ts\n  return a + b;\n```" } }] }).to_string(),
+            json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] }).to_string(),
+        ]
     } else if body_str.contains("Round 3 (Consensus Synthesis)") {
-        "Round 3 Consensus Verdict: Enable WAL mode with periodic passive checkpoints.".to_string()
+        vec![
+            json!({ "choices": [{ "delta": { "content": "Round 3 Consensus Verdict: Enable WAL mode with periodic passive checkpoints." } }] }).to_string(),
+            json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] }).to_string(),
+        ]
     } else if body_str.contains("Round 2 (Peer Critique)") {
-        format!("Round 2 peer critique #{idx}: Agree on WAL, watch out for long-lived readers blocking checkpoints.")
+        vec![
+            json!({ "choices": [{ "delta": { "content": format!("Round 2 peer critique #{idx}: Agree on WAL, watch out for long-lived readers blocking checkpoints.") } }] }).to_string(),
+            json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] }).to_string(),
+        ]
     } else if body_str.contains("Round 1 of a multi-bot Council") {
-        format!("Round 1 independent draft #{idx}: SQLite WAL improves concurrent reads while keeping crash durability.")
+        vec![
+            json!({ "choices": [{ "delta": { "content": format!("Round 1 independent draft #{idx}: SQLite WAL improves concurrent reads while keeping crash durability.") } }] }).to_string(),
+            json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] }).to_string(),
+        ]
+    } else if body_str.contains("start_council_debate") && !body_str.contains("Studio Council Deliberation Transcript") {
+        vec![
+            json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "call_council_1", "function": { "name": "start_council_debate", "arguments": "{\"topic\":\"Compare SQLite WAL vs rollback journal\"}" } }] } }] }).to_string(),
+            json!({ "choices": [{ "delta": {}, "finish_reason": "tool_calls" }] }).to_string(),
+        ]
     } else {
-        "Completed cleanly with Blue edge glow.".to_string()
+        vec![
+            json!({ "choices": [{ "delta": { "content": "Consensus Verdict: Enable WAL mode with periodic passive checkpoints (Blue edge glow)." } }] }).to_string(),
+            json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] }).to_string(),
+        ]
     };
 
-    let chunk = json!({
-        "choices": [{ "delta": { "content": reply } }]
-    })
-    .to_string();
-    let stop = json!({
-        "choices": [{ "delta": {}, "finish_reason": "stop" }]
-    })
-    .to_string();
-
     let s = async_stream::stream! {
-        yield Ok(Event::default().data(chunk));
-        yield Ok(Event::default().data(stop));
+        for c in chunks {
+            yield Ok(Event::default().data(c));
+        }
         yield Ok(Event::default().data("[DONE]"));
     };
     Sse::new(s)

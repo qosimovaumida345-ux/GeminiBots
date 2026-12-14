@@ -84,6 +84,12 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
   const [pendingAllowProfile, setPendingAllowProfile] = useState<BrowserProfileRecord | null>(null);
   const [sessionAllowedIds, setSessionAllowedIds] = useState<Record<string, boolean>>({});
   const [smartConnectNotice, setSmartConnectNotice] = useState('');
+  const [clonedChromeNotice, setClonedChromeNotice] = useState<{
+    note: string;
+    cdpUrl: string;
+    hint: string;
+  } | null>(null);
+  const [copiedCdpUrl, setCopiedCdpUrl] = useState(false);
 
   const [internalAutoVerify, setInternalAutoVerify] = useState(true);
   const autoVerify =
@@ -314,6 +320,7 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
     setBusy(true);
     setErrorMsg('');
     setSmartConnectNotice('');
+    setClonedChromeNotice(null);
     try {
       const targetProf = overrideProfileId !== undefined ? overrideProfileId : activeProfileId || undefined;
       const res = await client.smartConnectBrowser({
@@ -340,6 +347,17 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
       if (res.connected) {
         setAccountPickerProfiles([]);
         setPendingAllowProfile(null);
+        if (res.mode === 'cloned_chrome_profile' && res.cookie_encryption_note) {
+          setClonedChromeNotice({
+            note: res.cookie_encryption_note,
+            cdpUrl: res.real_chrome_cdp_url || 'chrome://inspect/#remote-debugging',
+            hint:
+              res.real_chrome_hint ||
+              'Open chrome://inspect/#remote-debugging in your real Chrome browser, enable Remote Debugging, then click Attach Real Chrome.',
+          });
+        } else {
+          setClonedChromeNotice(null);
+        }
         const usedPid = res.profile?.id || res.session?.profile_id;
         if (usedPid) {
           selectProfile(usedPid);
@@ -1403,6 +1421,58 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
                 <X size={12} />
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {clonedChromeNotice && (
+        <div
+          className="browser-account-picker"
+          data-testid="browser-cloned-chrome-notice"
+          style={{ gap: 6 }}
+        >
+          <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 8 }}>
+            <div style={{ fontSize: 11.5, lineHeight: 1.45, color: 'var(--text)' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 3 }}>
+                <AlertTriangle size={13} color="var(--warn)" />
+                <strong>Studio Copy Isolated Session</strong>
+              </div>
+              <div style={{ color: 'var(--text-muted)' }}>{clonedChromeNotice.note}</div>
+              <div style={{ marginTop: 4 }}>{clonedChromeNotice.hint}</div>
+            </div>
+            <button
+              type="button"
+              className="pill-btn"
+              style={{ minHeight: 22, padding: '0 6px' }}
+              title="Dismiss"
+              onClick={() => setClonedChromeNotice(null)}
+            >
+              <X size={11} />
+            </button>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="pill-btn"
+              data-testid="browser-copy-chrome-debug-url-btn"
+              onClick={() => {
+                void navigator.clipboard?.writeText(clonedChromeNotice.cdpUrl);
+                setCopiedCdpUrl(true);
+                window.setTimeout(() => setCopiedCdpUrl(false), 1800);
+              }}
+            >
+              {copiedCdpUrl ? <CheckCircle2 size={12} /> : <Copy size={12} />}{' '}
+              {copiedCdpUrl ? 'Copied!' : `Copy ${clonedChromeNotice.cdpUrl}`}
+            </button>
+            <button
+              type="button"
+              className="pill-btn primary"
+              data-testid="browser-attach-real-chrome-btn"
+              disabled={busy}
+              onClick={() => void handleSmartConnect('', false)}
+            >
+              <Globe size={12} /> Attach Real Chrome
+            </button>
           </div>
         </div>
       )}

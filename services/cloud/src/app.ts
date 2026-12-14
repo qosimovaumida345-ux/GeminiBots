@@ -249,7 +249,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     return {
       ok: true,
       service: 'gemini-bots-cloud',
-      version: '1.4.1',
+      version: '1.4.2',
       cloud_runs_enabled: true,
       memory_rss_mb: mem.rss_mb,
       memory_pressure: mem.pressure,
@@ -858,7 +858,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       const errTxt = await upstreamResp.text().catch(() => '');
       return reply
         .code(upstreamResp.status)
-        .send({ error: errTxt || `TTS upstream returned ${upstreamResp.status}` });
+        .send({ error: sanitizeProviderErrorText(errTxt) || `TTS upstream returned ${upstreamResp.status}` });
     }
 
     const rawCt = upstreamResp.headers.get('content-type')?.trim();
@@ -1020,7 +1020,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
           lastErr = 'Voice STT returned empty transcript';
         } else {
           const errTxt = await resp.text().catch(() => '');
-          lastErr = `Voice STT HTTP ${resp.status}: ${errTxt}`;
+          lastErr = `Voice STT HTTP ${resp.status}: ${sanitizeProviderErrorText(errTxt)}`;
         }
       } catch (err: any) {
         lastErr = `Voice STT network error: ${err?.message || err}`;
@@ -1063,7 +1063,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
           lastErr = 'Studio STT returned empty transcript';
         } else {
           const errTxt = await resp.text().catch(() => '');
-          lastErr = `Studio STT HTTP ${resp.status}: ${errTxt}`;
+          lastErr = `Studio STT HTTP ${resp.status}: ${sanitizeProviderErrorText(errTxt)}`;
         }
       } catch (err: any) {
         lastErr = `Studio STT network error: ${err?.message || err}`;

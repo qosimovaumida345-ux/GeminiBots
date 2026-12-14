@@ -16,6 +16,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import type { RunEvent } from '../lib/runtime';
+import { sanitizeDisplayError } from '../lib/sanitize';
 import type { PlanStepItem } from './LivePlanAndSubagents';
 
 export const StudioStatusIcon: React.FC<{ active?: boolean; size?: number }> = ({
@@ -74,7 +75,10 @@ export function extractLiveToolTrace(recentEvents: RunEvent[]): ToolTraceStep[] 
       }
       continue;
     }
-    if (ev.kind !== 'tool_started' && ev.kind !== 'tool_completed' && ev.kind !== 'tool_failed') {
+    const isToolStart = ev.kind === 'tool_started' || ev.kind === 'tool_call_started';
+    const isToolDone = ev.kind === 'tool_completed' || ev.kind === 'tool_call_completed';
+    const isToolFail = ev.kind === 'tool_failed' || ev.kind === 'tool_call_failed';
+    if (!isToolStart && !isToolDone && !isToolFail) {
       continue;
     }
     const p = (ev.payload || {}) as Record<string, any>;
@@ -83,15 +87,17 @@ export function extractLiveToolTrace(recentEvents: RunEvent[]): ToolTraceStep[] 
     const category = String(p.category || classifyToolCategory(tool));
     const command = p.command ? String(p.command) : undefined;
     const target = p.target ? String(p.target) : undefined;
-    const detail = String(
+    const detail = sanitizeDisplayError(
       p.detail ||
         (command ? `$ ${command}` : '') ||
         target ||
         ev.summary ||
         tool,
-    ).trim();
+    )
+      .replace(/\s+/g, ' ')
+      .trim();
 
-    if (ev.kind === 'tool_started') {
+    if (isToolStart) {
       const idx = steps.length;
       if (callId) byCallId.set(callId, idx);
       steps.push({
@@ -105,16 +111,15 @@ export function extractLiveToolTrace(recentEvents: RunEvent[]): ToolTraceStep[] 
       });
     } else {
       const exitCode = typeof p.exit_code === 'number' ? p.exit_code : null;
-      const okFlag =
-        ev.kind === 'tool_failed'
-          ? false
-          : typeof p.ok === 'boolean'
-            ? p.ok
-            : exitCode !== null
-              ? exitCode === 0
-              : true;
-      const outputPreview = String(
-        p.output_preview || (typeof p.output === 'string' ? p.output : '') || '',
+      const okFlag = isToolFail
+        ? false
+        : typeof p.ok === 'boolean'
+          ? p.ok
+          : exitCode !== null
+            ? exitCode === 0
+            : true;
+      const outputPreview = sanitizeDisplayError(
+        p.output_preview || (typeof p.output === 'string' ? p.output : '') || p.error || '',
       )
         .trim()
         .slice(0, 360);
@@ -328,7 +333,7 @@ export const ActivityVisualizer: React.FC<{
           ? CheckCircle2
           : phase.Icon;
 
-  const compactStatus = String(statusText || '').replace(/\s+/g, ' ').trim();
+  const compactStatus = sanitizeDisplayError(statusText || '').replace(/\s+/g, ' ').trim();
   const displayStatus =
     compactStatus.length > 140 ? `${compactStatus.slice(0, 137)}...` : compactStatus;
 

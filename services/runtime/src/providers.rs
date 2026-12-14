@@ -41,8 +41,175 @@ pub struct ChatMessagePayload {
     pub tool_calls: Option<Vec<ToolCallSpec>>,
 }
 
+static HTML_STRIP_SCRIPT_STYLE_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(?is)<script\b[^>]*>[\s\S]*?</script>|<style\b[^>]*>[\s\S]*?</style>")
+        .expect("script/style regex")
+});
+static HTML_TAG_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"(?s)<[^>]+>").expect("tag regex"));
+static HTML_TITLE_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"(?is)<title\b[^>]*>(.*?)</title>").expect("title regex"));
+static HTML_H1_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"(?is)<h1\b[^>]*>(.*?)</h1>").expect("h1 regex"));
+static HTML_REQ_ID_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(?i)\b(?:request|ray|incident)\s*(?:id|#)?[:#\s]+([a-z0-9_-]{6,48})\b")
+        .expect("req id regex")
+});
+
+fn decode_html_entities_compact(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", " ")
+}
+
+pub fn looks_like_html_document(raw: &str) -> bool {
+    let sample: String = raw.chars().take(4096).collect();
+    let lower = sample.to_ascii_lowercase();
+    lower.contains("<!doctype html")
+        || lower.contains("<html")
+        || lower.contains("</html>")
+        || (lower.contains("<head") && lower.contains("<title"))
+        || (lower.contains("<body") && lower.contains("<h1"))
+        || (lower.contains("<style")
+            && (lower.contains("blocked")
+                || lower.contains("forbidden")
+                || lower.contains("cloudflare")
+                || lower.contains("access denied")))
+}
+
+pub fn is_blocked_html_or_waf_page(status: Option<u16>, raw: &str) -> bool {
+    if !looks_like_html_document(raw) {
+        return false;
+    }
+    if matches!(status, Some(401 | 403 | 406 | 429 | 502 | 503 | 504)) {
+        return true;
+    }
+    let sample: String = raw.chars().take(12_000).collect();
+    let lower = sample.to_ascii_lowercase();
+    lower.contains("you have been blocked")
+        || lower.contains("web application firewall")
+        || lower.contains("attention required")
+        || lower.contains("access denied")
+        || lower.contains("sorry, you have been blocked")
+        || lower.contains("verify you are human")
+        || lower.contains("cf-error-details")
+        || lower.contains("<title>blocked")
+        || lower.contains("403 - forbidden")
+        || lower.contains("403 forbidden")
+}
+
+pub fn summarize_html_or_http_error(status: Option<u16>, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return match status {
+            Some(code) => format!("HTTP {code} request failed"),
+            None => "Request failed (empty error response)".to_string(),
+        };
+    }
+    if !looks_like_html_document(trimmed) {
+        let collapsed: String = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.chars().count() <= 480 {
+            return collapsed;
+        }
+        let head: String = collapsed.chars().take(440).collect();
+        return format!("{head}...");
+    }
+
+    // Bound scanning so huge 200KB+ HTML WAF error pages condense instantaneously without losing body/Request ID after large <style>/<script> blocks.
+    let raw_window: String = trimmed.chars().take(300_000).collect();
+    let bounded_cow = HTML_STRIP_SCRIPT_STYLE_RE.replace_all(&raw_window, " ");
+    let bounded = bounded_cow.as_ref();
+    let title = HTML_TITLE_RE
+        .captures(bounded)
+        .and_then(|c| c.get(1))
+        .map(|m| {
+            decode_html_entities_compact(&HTML_TAG_RE.replace_all(m.as_str(), " "))
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|s| !s.is_empty());
+    let h1 = HTML_H1_RE
+        .captures(bounded)
+        .and_then(|c| c.get(1))
+        .map(|m| {
+            decode_html_entities_compact(&HTML_TAG_RE.replace_all(m.as_str(), " "))
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|s| !s.is_empty());
+
+    let plain = decode_html_entities_compact(&HTML_TAG_RE.replace_all(bounded, " "))
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let lower = plain.to_ascii_lowercase();
+    let req_id = HTML_REQ_ID_RE
+        .captures(&plain)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string());
+
+    let headline = match (title.as_deref(), h1.as_deref()) {
+        (Some(t), Some(h)) if !t.eq_ignore_ascii_case(h) => format!("{t}: {h}"),
+        (Some(t), _) => t.to_string(),
+        (None, Some(h)) => h.to_string(),
+        (None, None) => String::new(),
+    };
+
+    let reason = if lower.contains("web application firewall") || lower.contains("waf") {
+        "Blocked by website firewall (WAF)".to_string()
+    } else if lower.contains("cloudflare")
+        && (lower.contains("blocked") || lower.contains("attention required"))
+    {
+        "Blocked by Cloudflare security policy".to_string()
+    } else if lower.contains("verify you are human") || lower.contains("turnstile") {
+        "Blocked by anti-bot verification gate".to_string()
+    } else if lower.contains("access denied") || lower.contains("you have been blocked") {
+        "Blocked by target server access policy".to_string()
+    } else if !headline.is_empty() {
+        headline.clone()
+    } else if !plain.is_empty() {
+        plain.chars().take(160).collect()
+    } else {
+        "Target returned an HTML error page".to_string()
+    };
+
+    let mut out = String::new();
+    if let Some(code) = status {
+        if !reason.contains(&code.to_string()) && !headline.contains(&code.to_string()) {
+            out.push_str(&format!("HTTP {code} — "));
+        }
+    }
+    if !headline.is_empty() && !reason.to_ascii_lowercase().contains(&headline.to_ascii_lowercase()) {
+        out.push_str(&format!("{headline} — {reason}"));
+    } else {
+        out.push_str(&reason);
+    }
+    if let Some(id) = req_id {
+        if !out.contains(&id) {
+            out.push_str(&format!(" (ID: {id})"));
+        }
+    }
+
+    if out.chars().count() > 280 {
+        let trunc: String = out.chars().take(277).collect();
+        format!("{trunc}...")
+    } else {
+        out
+    }
+}
+
 pub fn sanitize_studio_error(raw: &str) -> String {
-    let mut out = raw.to_string();
+    let mut out = if looks_like_html_document(raw) {
+        summarize_html_or_http_error(None, raw)
+    } else {
+        raw.to_string()
+    };
     for route in GEMINI_4_ROUTES {
         out = out.replace(route.nim_upstream_model, route.display_id);
         out = out.replace(route.openrouter_upstream_model, route.display_id);
@@ -148,7 +315,8 @@ pub fn extract_cloud_error_message(raw_body: &str) -> String {
             }
         }
     }
-    sanitize_studio_error(raw_body.trim())
+    let clean = summarize_html_or_http_error(None, raw_body);
+    sanitize_studio_error(clean.trim())
 }
 
 pub fn model_supports_vision(model_id: &str) -> bool {
@@ -837,7 +1005,8 @@ pub async fn refresh_provider_models(db: &Database, provider_id: &str) -> Result
             if !resp.status().is_success() {
                 let st = resp.status();
                 let txt = resp.text().await.unwrap_or_default();
-                return Err(anyhow!("Anthropic catalog error ({st}): {txt}"));
+                let clean = summarize_html_or_http_error(Some(st.as_u16()), &txt);
+                return Err(anyhow!("Anthropic catalog error ({st}): {clean}"));
             }
             let body: Value = resp.json().await?;
             if let Some(arr) = body.get("data").and_then(|v| v.as_array()) {
@@ -887,7 +1056,8 @@ pub async fn refresh_provider_models(db: &Database, provider_id: &str) -> Result
             if !resp.status().is_success() {
                 let st = resp.status();
                 let txt = resp.text().await.unwrap_or_default();
-                return Err(anyhow!("Gemini native catalog error ({st}): {txt}"));
+                let clean = summarize_html_or_http_error(Some(st.as_u16()), &txt);
+                return Err(anyhow!("Gemini native catalog error ({st}): {clean}"));
             }
             let body: Value = resp.json().await?;
             if let Some(arr) = body.get("models").and_then(|v| v.as_array()) {
@@ -978,7 +1148,8 @@ pub async fn refresh_provider_models(db: &Database, provider_id: &str) -> Result
             if !resp.status().is_success() {
                 let st = resp.status();
                 let txt = resp.text().await.unwrap_or_default();
-                return Err(anyhow!("{} catalog error ({st}): {txt}", provider.name));
+                let clean = summarize_html_or_http_error(Some(st.as_u16()), &txt);
+                return Err(anyhow!("{} catalog error ({st}): {clean}", provider.name));
             }
             let body: Value = resp.json().await?;
             if let Some(arr) = body.get("data").and_then(|v| v.as_array()) {
@@ -2353,7 +2524,8 @@ where
 
             if !status.is_success() {
                 let txt = resp.text().await.unwrap_or_default();
-                return Err(anyhow!("Anthropic error ({status}) model={model_id}: {txt}"));
+                let clean = summarize_html_or_http_error(Some(status.as_u16()), &txt);
+                return Err(anyhow!("Anthropic error ({status}) model={model_id}: {clean}"));
             }
 
             if !ct.contains("text/event-stream") {
@@ -2634,7 +2806,8 @@ where
                 .to_string();
             if !status.is_success() {
                 let txt = resp.text().await.unwrap_or_default();
-                return Err(anyhow!("Gemini Native error ({status}) model={model_id}: {txt}"));
+                let clean = summarize_html_or_http_error(Some(status.as_u16()), &txt);
+                return Err(anyhow!("Gemini Native error ({status}) model={model_id}: {clean}"));
             }
 
             let mut text = String::new();
@@ -2971,15 +3144,21 @@ where
                         };
                         return Err(anyhow!("{msg}"));
                     }
+                    let clean_parsed = if parsed.is_empty() {
+                        summarize_html_or_http_error(Some(status.as_u16()), &txt)
+                    } else {
+                        parsed
+                    };
                     return Err(anyhow!(
                         "provider=Gemini 4 Studio model={model_id} status={} retry_after={:?} response={}",
                         status.as_u16(),
                         retry_after,
-                        parsed
+                        clean_parsed
                     ));
                 }
+                let clean = summarize_html_or_http_error(Some(status.as_u16()), &txt);
                 return Err(anyhow!(
-                    "endpoint={url} model={effective_model_id} status={} retry_after={:?} response={txt}",
+                    "endpoint={url} model={effective_model_id} status={} retry_after={:?} response={clean}",
                     status.as_u16(),
                     retry_after
                 ));
@@ -3439,5 +3618,23 @@ mod tests {
             "x ".repeat(160)
         );
         assert!(detect_multilingual_gibberish(&gibberish, 0));
+    }
+
+    #[test]
+    fn summarizes_blocked_html_waf_pages_without_dumping_raw_html() {
+        let huge_waf_html = format!(
+            "<!DOCTYPE html>\n<html lang=\"en\">\n  <head>\n    <title>Blocked</title>\n    <style>body {{ color: red; {} }}</style>\n  </head>\n  <body>\n    <h1>403 - Forbidden</h1>\n    <p>Your request was blocked by this site's web application firewall (WAF). Request ID: a69c17e05db99852</p>\n  </body>\n</html>",
+            "margin: 0; ".repeat(15_000)
+        );
+        let summary = summarize_html_or_http_error(Some(403), &huge_waf_html);
+        assert!(summary.len() <= 280, "Expected compact summary, got {} chars: {summary}", summary.len());
+        assert!(!summary.contains("<!DOCTYPE") && !summary.contains("<style"), "Must strip HTML tags: {summary}");
+        assert!(summary.contains("Blocked") && summary.contains("403"), "Must keep meaning: {summary}");
+        assert!(summary.contains("a69c17e05db99852"), "Must preserve request id: {summary}");
+
+        let extracted = extract_cloud_error_message(&huge_waf_html);
+        assert!(extracted.len() <= 280 && !extracted.contains("<html"));
+        let err_sanitized = sanitize_studio_error(&huge_waf_html);
+        assert!(err_sanitized.len() <= 280 && !err_sanitized.contains("<style"));
     }
 }

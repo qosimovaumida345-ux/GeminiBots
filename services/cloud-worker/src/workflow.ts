@@ -147,6 +147,49 @@ function buildSimpleDiff(relPath: string, beforeStr: string, afterStr: string): 
   ].join('\n');
 }
 
+function sanitizeWorkerErrorText(raw: string): string {
+  const input = String(raw || '').trim();
+  if (!input) return 'Request failed';
+  const sample = input.slice(0, 4096).toLowerCase();
+  const isHtml =
+    sample.includes('<!doctype html') ||
+    sample.includes('<html') ||
+    sample.includes('</html>') ||
+    (sample.includes('<head') && sample.includes('<title')) ||
+    (sample.includes('<style') && (sample.includes('blocked') || sample.includes('forbidden') || sample.includes('cloudflare')));
+  if (!isHtml) {
+    const clean = input.replace(/\s+/g, ' ');
+    return clean.length > 360 ? `${clean.slice(0, 357)}...` : clean;
+  }
+  const bounded = input.slice(0, 24_000);
+  const cleanTag = (s?: string) =>
+    String(s || '')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/\s+/g, ' ')
+      .trim();
+  const title = cleanTag(/<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(bounded)?.[1]);
+  const h1 = cleanTag(/<h1\b[^>]*>([\s\S]*?)<\/h1>/i.exec(bounded)?.[1]);
+  const headline = title && h1 && title.toLowerCase() !== h1.toLowerCase() ? `${title}: ${h1}` : title || h1 || '';
+  const stripped = cleanTag(
+    bounded.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ').replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' '),
+  );
+  const lower = stripped.toLowerCase();
+  const idMatch = /\b(?:request|ray|incident)\s*(?:id|#)?[:#\s]+([a-z0-9_-]{6,48})\b/i.exec(stripped);
+  let reason = headline || stripped.slice(0, 160) || 'Upstream returned an HTML error page';
+  if (lower.includes('web application firewall') || /\bwaf\b/.test(lower)) {
+    reason = headline ? `${headline} — Blocked by website firewall (WAF)` : 'Blocked by website firewall (WAF)';
+  } else if (lower.includes('cloudflare') && (lower.includes('blocked') || lower.includes('attention required'))) {
+    reason = headline ? `${headline} — Blocked by Cloudflare protection` : 'Blocked by Cloudflare protection';
+  }
+  const full = idMatch?.[1] && !reason.includes(idMatch[1]) ? `${reason} (ID: ${idMatch[1]})` : reason;
+  return full.length > 280 ? `${full.slice(0, 277)}...` : full;
+}
+
 async function signedCloudCall(
   fetchFn: typeof fetch,
   baseUrl: string,
@@ -167,7 +210,7 @@ async function signedCloudCall(
   });
   if (!resp.ok) {
     const errText = await resp.text().catch(() => '');
-    throw new Error(`Cloud callback ${method} ${pathAndQuery} failed (${resp.status}): ${errText.slice(0, 200)}`);
+    throw new Error(`Cloud callback ${method} ${pathAndQuery} failed (${resp.status}): ${sanitizeWorkerErrorText(errText)}`);
   }
   return resp.json().catch(() => ({}));
 }
@@ -362,12 +405,12 @@ export async function runDurableCloudWorkflow(
 
       const visibleContent = content.replace(/<!--\s*GOAL_(?:COMPLETE|CANCELLED)\s*-->/g, '');
       if (visibleContent) {
-        fullText = visibleContent;
+        fullText = fullText ? `${fullText}\n\n${visibleContent}` : visibleContent;
         await step.do(`turn-${turn}-token-ev`, async () => {
           await signedCloudCall(fetchFn, callbackBase, workerSecret, 'POST', `/v1/internal/worker/runs/${payload.run_id}/events`, {
             kind: 'token_delta',
             summary: 'Response chunk',
-            payload: { delta: visibleContent },
+            payload: { delta: fullText === visibleContent ? visibleContent : `\n\n${visibleContent}` },
           });
         });
       }
@@ -405,10 +448,18 @@ export async function runDurableCloudWorkflow(
         }
 
         const stepRes = await step.do<ToolStepResult>(`turn-${turn}-tool-${i}`, async () => {
+          const toolTarget = String(args.path || args.query || args.executable || '').trim();
+          const startDetail = toolTarget ? `${toolName}: ${toolTarget}` : `Worker running ${toolName}`;
           await signedCloudCall(fetchFn, callbackBase, workerSecret, 'POST', `/v1/internal/worker/runs/${payload.run_id}/events`, {
-            kind: 'tool_call_started',
-            summary: `Worker running ${toolName}`,
-            payload: { tool: toolName, tool_call_id: tc.id },
+            kind: 'tool_started',
+            summary: startDetail,
+            payload: {
+              tool: toolName,
+              tool_call_id: tc.id,
+              target: toolTarget || undefined,
+              detail: startDetail,
+              cloud_run: true,
+            },
           });
 
           let out: Record<string, any> = { ok: false, error: `Unknown tool ${toolName}` };
@@ -502,10 +553,17 @@ export async function runDurableCloudWorkflow(
             }
           }
 
+          const previewStr = JSON.stringify(out).slice(0, 320);
           await signedCloudCall(fetchFn, callbackBase, workerSecret, 'POST', `/v1/internal/worker/runs/${payload.run_id}/events`, {
-            kind: 'tool_call_completed',
+            kind: 'tool_completed',
             summary: `Worker finished ${toolName}`,
-            payload: { tool: toolName, tool_call_id: tc.id, ok: Boolean(out?.ok) },
+            payload: {
+              tool: toolName,
+              tool_call_id: tc.id,
+              ok: Boolean(out?.ok),
+              output_preview: previewStr,
+              cloud_run: true,
+            },
           });
           return { out, ...(fileMutation ? { fileMutation } : {}) };
         });
@@ -546,7 +604,7 @@ export async function runDurableCloudWorkflow(
       patches: finalPatches.length,
     };
   } catch (err: any) {
-    const errMsg = String(err?.message || err || 'Cloudflare Workflow failed');
+    const errMsg = sanitizeWorkerErrorText(String(err?.message || err || 'Cloudflare Workflow failed'));
     await step
       .do('worker-fail', async () => {
         await signedCloudCall(fetchFn, callbackBase, workerSecret, 'POST', `/v1/internal/worker/runs/${payload.run_id}/fail`, {

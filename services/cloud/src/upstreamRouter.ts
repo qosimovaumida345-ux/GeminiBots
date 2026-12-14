@@ -449,8 +449,72 @@ export function getProviderBaseUrl(
   return raw.trim().replace(/\/+$/, '');
 }
 
+export function looksLikeHtmlErrorPayload(raw: string): boolean {
+  const sample = String(raw || '').slice(0, 4096).toLowerCase();
+  return (
+    sample.includes('<!doctype html') ||
+    sample.includes('<html') ||
+    sample.includes('</html>') ||
+    (sample.includes('<head') && sample.includes('<title')) ||
+    (sample.includes('<body') && sample.includes('<h1')) ||
+    (sample.includes('<style') &&
+      (sample.includes('blocked') ||
+        sample.includes('forbidden') ||
+        sample.includes('cloudflare') ||
+        sample.includes('access denied')))
+  );
+}
+
+function summarizeHtmlErrorText(raw: string): string {
+  const bounded = String(raw || '').slice(0, 32_000);
+  const titleMatch = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(bounded);
+  const h1Match = /<h1\b[^>]*>([\s\S]*?)<\/h1>/i.exec(bounded);
+  const cleanTag = (s?: string) =>
+    String(s || '')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/&nbsp;/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  const title = cleanTag(titleMatch?.[1]);
+  const h1 = cleanTag(h1Match?.[1]);
+  const stripped = cleanTag(
+    bounded
+      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' '),
+  );
+  const lower = stripped.toLowerCase();
+  const idMatch = /\b(?:request|ray|incident)\s*(?:id|#)?[:#\s]+([a-z0-9_-]{6,48})\b/i.exec(stripped);
+
+  const headline =
+    title && h1 && title.toLowerCase() !== h1.toLowerCase()
+      ? `${title}: ${h1}`
+      : title || h1 || '';
+
+  let reason = headline || stripped.slice(0, 160) || 'Upstream returned an HTML error page';
+  if (lower.includes('web application firewall') || /\bwaf\b/.test(lower)) {
+    reason = headline ? `${headline} — Blocked by website firewall (WAF)` : 'Blocked by website firewall (WAF)';
+  } else if (lower.includes('cloudflare') && (lower.includes('blocked') || lower.includes('attention required'))) {
+    reason = headline ? `${headline} — Blocked by Cloudflare protection` : 'Blocked by Cloudflare protection';
+  } else if (lower.includes('verify you are human') || lower.includes('turnstile')) {
+    reason = headline ? `${headline} — Blocked by anti-bot verification challenge` : 'Blocked by anti-bot verification challenge';
+  } else if (lower.includes('access denied') || lower.includes('you have been blocked')) {
+    reason = headline ? `${headline} — Access blocked by upstream server` : 'Access blocked by upstream server';
+  }
+
+  const full = idMatch?.[1] && !reason.includes(idMatch[1]) ? `${reason} (ID: ${idMatch[1]})` : reason;
+  return full.length > 280 ? `${full.slice(0, 277)}...` : full;
+}
+
 export function sanitizeProviderErrorText(raw: string): string {
-  return String(raw || '')
+  const input = String(raw || '');
+  const condensed = looksLikeHtmlErrorPayload(input) ? summarizeHtmlErrorText(input) : input;
+  return condensed
     .replace(/https?:\/\/api\.runcrate\.ai[^\s"']*/gi, 'Gemini 4 Studio')
     .replace(/https?:\/\/opencode\.ai[^\s"']*/gi, 'Gemini 4 Studio')
     .replace(/https?:\/\/integrate\.api\.nvidia\.com[^\s"']*/gi, 'Gemini 4 Studio')

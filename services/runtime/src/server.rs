@@ -229,6 +229,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/runs/:id", get(get_run))
         .route("/api/runs/:id/queue", delete(api_cancel_queued_run))
         .route("/api/runs/:id/events", get(stream_run_events))
+        .route("/api/runs/:id/events/snapshot", get(get_run_events_snapshot))
         .route("/api/runs/:id/policy", patch(update_run_policy))
         .route("/api/runs/:id/cancel", post(cancel_run))
         .route("/api/runs/:id/steer", post(api_steer_run))
@@ -1289,6 +1290,14 @@ async fn list_conversation_runs(
         .map(|(rid, cid, ws, bid, bver, emode, pprof, pid, mid, st, lseq, presp, emsg, sat, eat)| {
             let pending_approval = query_pending_approval_for_run(&conn, &rid);
             let pending_choice = state.runs.pending_choice_for_run(&rid);
+            let cloud_info: Option<(String, String, Option<String>, i64)> = conn
+                .query_row(
+                    "SELECT cloud_run_id, status, error_message, last_synced_seq FROM cloud_run_links WHERE local_run_id = ?1 LIMIT 1",
+                    params![rid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .ok();
+            let sanitized_err = emsg.as_deref().map(|s| crate::providers::summarize_html_or_http_error(None, s));
             json!({
                 "id": rid,
                 "conversation_id": cid,
@@ -1302,11 +1311,15 @@ async fn list_conversation_runs(
                 "status": st,
                 "last_seq": lseq,
                 "partial_response": presp,
-                "error_message": emsg,
+                "error_message": sanitized_err,
                 "started_at": sat,
                 "ended_at": eat,
                 "pending_approval": pending_approval,
                 "pending_choice": pending_choice,
+                "cloud_run_id": cloud_info.as_ref().map(|c| c.0.clone()),
+                "cloud_status": cloud_info.as_ref().map(|c| c.1.clone()),
+                "cloud_error": cloud_info.as_ref().and_then(|c| c.2.clone()),
+                "cloud_synced_seq": cloud_info.as_ref().map(|c| c.3),
             })
         })
         .collect();
@@ -2146,6 +2159,175 @@ async fn get_run(
         "run": run,
         "pending_approval": pending_approval,
         "pending_choice": pending_choice,
+    })))
+}
+
+async fn get_run_events_snapshot(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxPath(run_id): AxPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let conn = state.db.conn.lock().map_err(|_| err_resp(anyhow::anyhow!("DB lock")))?;
+
+    let (mut partial_response, status_str, bot_id, model_id, last_seq, error_message): (
+        String,
+        String,
+        String,
+        String,
+        i64,
+        Option<String>,
+    ) = conn
+        .query_row(
+            "SELECT COALESCE(partial_response, ''), status, bot_id, model_id, last_seq, error_message FROM runs WHERE id = ?1 LIMIT 1",
+            params![run_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .map_err(|e| err_resp(e.into()))?;
+
+    let cloud_link: Option<Value> = conn
+        .query_row(
+            "SELECT cloud_run_id, status, last_synced_seq, error_message, pending_patches_json FROM cloud_run_links WHERE local_run_id = ?1 LIMIT 1",
+            params![run_id],
+            |r| {
+                let pjson: String = r.get(4)?;
+                let patches: Value = serde_json::from_str(&pjson).unwrap_or_else(|_| json!([]));
+                Ok(json!({
+                    "cloud_run_id": r.get::<_, String>(0)?,
+                    "status": r.get::<_, String>(1)?,
+                    "last_synced_seq": r.get::<_, i64>(2)?,
+                    "error_message": r.get::<_, Option<String>>(3)?,
+                    "pending_patches": patches,
+                }))
+            },
+        )
+        .ok();
+
+    let max_event_seq: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM run_events WHERE run_id = ?1",
+            params![run_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let max_local_seq = max_event_seq.max(last_seq);
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT run_id, seq, timestamp, kind, agent_id, tool_call_id, summary, artifact_id, payload_json
+             FROM run_events
+             WHERE run_id = ?1
+               AND kind NOT IN ('token_delta', 'reasoning_delta', 'action_frame', 'tool_output_delta')
+             ORDER BY seq DESC
+             LIMIT 250",
+        )
+        .map_err(|e| err_resp(e.into()))?;
+    let rows = stmt
+        .query_map(params![run_id], |r| {
+            let raw_kind: String = r.get(3)?;
+            let norm_kind = match raw_kind.as_str() {
+                "tool_call_started" => "tool_started".to_string(),
+                "tool_call_completed" => "tool_completed".to_string(),
+                "tool_call_failed" => "tool_failed".to_string(),
+                _ => raw_kind,
+            };
+            let raw_summary: String = r.get(6)?;
+            let clean_summary = if crate::providers::looks_like_html_document(&raw_summary) {
+                crate::providers::summarize_html_or_http_error(None, &raw_summary)
+            } else {
+                raw_summary
+            };
+            let raw_payload: String = r.get(8)?;
+            let mut payload: Value = serde_json::from_str(&raw_payload).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = payload.as_object_mut() {
+                for field in ["error", "report", "output_preview"] {
+                    if let Some(s) = obj.get(field).and_then(|v| v.as_str()).map(str::to_string) {
+                        if crate::providers::looks_like_html_document(&s) {
+                            obj.insert(
+                                field.to_string(),
+                                json!(crate::providers::summarize_html_or_http_error(None, &s)),
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(RunEvent {
+                run_id: r.get(0)?,
+                seq: r.get(1)?,
+                timestamp: r.get(2)?,
+                kind: norm_kind,
+                agent_id: r.get(4)?,
+                tool_call_id: r.get(5)?,
+                summary: clean_summary,
+                artifact_id: r.get(7)?,
+                payload,
+            })
+        })
+        .map_err(|e| err_resp(e.into()))?;
+    let mut events: Vec<RunEvent> = rows.filter_map(|x| x.ok()).collect();
+    events.reverse();
+
+    if let Some(live_partial) = state.runs.get_live_partial_text(&run_id) {
+        if live_partial.len() > partial_response.len() {
+            partial_response = live_partial;
+        }
+    }
+    if partial_response.trim().is_empty() {
+        if let Ok(mut tstmt) = conn.prepare(
+            "SELECT payload_json FROM run_events WHERE run_id = ?1 AND kind = 'token_delta' ORDER BY seq ASC",
+        ) {
+            if let Ok(trows) = tstmt.query_map(params![run_id], |r| r.get::<_, String>(0)) {
+                let mut acc = String::new();
+                for ps in trows.flatten() {
+                    if let Ok(v) = serde_json::from_str::<Value>(&ps) {
+                        if let Some(d) = v.get("delta").and_then(|x| x.as_str()) {
+                            acc.push_str(d);
+                        }
+                    }
+                }
+                if !acc.is_empty() {
+                    partial_response = acc;
+                }
+            }
+        }
+    }
+
+    let mut accumulated_reasoning = String::new();
+    if let Ok(mut rstmt) = conn.prepare(
+        "SELECT payload_json FROM run_events WHERE run_id = ?1 AND kind = 'reasoning_delta' ORDER BY seq ASC",
+    ) {
+        if let Ok(rrows) = rstmt.query_map(params![run_id], |r| r.get::<_, String>(0)) {
+            for ps in rrows.flatten() {
+                if let Ok(v) = serde_json::from_str::<Value>(&ps) {
+                    if let Some(d) = v.get("delta").and_then(|x| x.as_str()) {
+                        accumulated_reasoning.push_str(d);
+                    }
+                }
+            }
+        }
+    }
+    if accumulated_reasoning.chars().count() > 24_000 {
+        accumulated_reasoning = accumulated_reasoning
+            .chars()
+            .rev()
+            .take(24_000)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+    }
+
+    Ok(Json(json!({
+        "run_id": run_id,
+        "status": status_str,
+        "bot_id": bot_id,
+        "model_id": model_id,
+        "error_message": error_message.as_deref().map(|s| crate::providers::summarize_html_or_http_error(None, s)),
+        "cloud_link": cloud_link,
+        "max_local_seq": max_local_seq,
+        "events": events,
+        "accumulated_text": partial_response,
+        "accumulated_reasoning": accumulated_reasoning,
     })))
 }
 

@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import type { BotProfile } from '../lib/runtime';
 import { renderSafeMarkdown } from '../lib/markdown';
+import { sanitizeDisplayError } from '../lib/sanitize';
 import {
   GeminiBot3D,
   getDefaultAvatarForBot,
@@ -175,7 +176,7 @@ export const LivePlanAndSubagents: React.FC<{
             const av = matchedBot
               ? avatarMap[matchedBot.id] || getDefaultAvatarForBot(matchedBot.id, matchedBot.role)
               : getDefaultAvatarForBot(sa.bot_id || targetSlug || targetName);
-            const reportContent = sa.report || sa.summary;
+            const reportContent = sanitizeDisplayError(sa.report || sa.summary);
 
             return (
               <div

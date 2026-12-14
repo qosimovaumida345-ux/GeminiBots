@@ -1,4 +1,4 @@
-export const APP_VERSION = '1.4.1';
+export const APP_VERSION = '1.4.2';
 
 export type ExecutionMode = 'plan_only' | 'execute';
 export type PermissionProfile = 'ask_every_time' | 'auto_approve' | 'full_access';
@@ -1212,6 +1212,10 @@ export class RuntimeApiClient {
     return this.req(`/api/runs/${encodeURIComponent(runId)}`);
   }
 
+  async getRunEventsSnapshot(runId: string): Promise<RunEventsSnapshot> {
+    return this.req(`/api/runs/${encodeURIComponent(runId)}/events/snapshot`);
+  }
+
   async checkUpdates(): Promise<UpdateCheckInfo> {
     return this.req('/api/updates/check');
   }
@@ -2017,6 +2021,9 @@ export class RuntimeApiClient {
     session?: BrowserCdpSession | null;
     inspect?: BrowserInspectSnapshot;
     message?: string;
+    cookie_encryption_note?: string;
+    real_chrome_cdp_url?: string;
+    real_chrome_hint?: string;
   }> {
     return this.req('/api/browser/smart-connect', {
       method: 'POST',
@@ -4435,6 +4442,25 @@ export interface CloudSyncReport {
   synced_events: number;
   completed_runs: string[];
   offline_errors: string[];
+}
+
+export interface RunEventsSnapshot {
+  run_id: string;
+  status: string;
+  bot_id?: string | null;
+  model_id?: string | null;
+  error_message?: string | null;
+  cloud_link?: {
+    cloud_run_id: string;
+    status: string;
+    last_synced_seq: number;
+    error_message?: string | null;
+    pending_patches: CloudPendingPatch[];
+  } | null;
+  max_local_seq: number;
+  events: RunEvent[];
+  accumulated_text: string;
+  accumulated_reasoning: string;
 }
 
 export interface HarnessHookRule {

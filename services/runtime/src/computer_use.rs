@@ -2148,7 +2148,7 @@ pub fn build_browser_launch_args(
         .map(|pd| format!(" --profile-directory=\"{}\"", pd.replace('"', "")))
         .unwrap_or_default();
     format!(
-        "\"{}\" --new-window --no-first-run --no-default-browser-check --remote-debugging-port={} --user-data-dir=\"{}\"{} \"{}\"",
+        "\"{}\" --new-window --no-first-run --no-default-browser-check --disable-blink-features=AutomationControlled --remote-debugging-port={} --user-data-dir=\"{}\"{} \"{}\"",
         exe.to_string_lossy(),
         cdp_port,
         profile_dir.to_string_lossy(),
@@ -7648,6 +7648,8 @@ mod tests {
         assert!(cmd.contains(r#""C:\Custom\chrome.exe""#));
         assert!(cmd.contains(r#"--profile-directory="Profile 2""#));
         assert!(cmd.contains("--remote-debugging-port=9222"));
+        assert!(cmd.contains("--disable-blink-features=AutomationControlled"));
+        assert!(!cmd.contains("--enable-automation"));
     }
 
     #[tokio::test]

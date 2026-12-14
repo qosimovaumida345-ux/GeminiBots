@@ -194,8 +194,22 @@ pub async fn call_public_api(
         .to_string();
 
     let raw = resp.text().await.unwrap_or_default();
-    let preview: String = raw.chars().take(12_000).collect();
-    let parsed_body = serde_json::from_str::<Value>(&preview).unwrap_or_else(|_| json!(preview));
+    let (preview, parsed_body) =
+        if !ok && crate::providers::is_blocked_html_or_waf_page(Some(status), &raw) {
+            let summary = crate::providers::summarize_html_or_http_error(Some(status), &raw);
+            (
+                summary.clone(),
+                json!({
+                    "blocked": true,
+                    "status": status,
+                    "summary": summary,
+                }),
+            )
+        } else {
+            let preview: String = raw.chars().take(12_000).collect();
+            let parsed_body = serde_json::from_str::<Value>(&preview).unwrap_or_else(|_| json!(preview));
+            (preview, parsed_body)
+        };
 
     Ok(FreeApiCallResult {
         ok,

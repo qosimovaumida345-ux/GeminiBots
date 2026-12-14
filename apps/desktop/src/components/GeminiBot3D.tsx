@@ -1289,30 +1289,64 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
     const svg = svgRef.current;
     if (!svg) return;
 
+    let rafId = 0;
+    let prevMs = performance.now();
+    const startMs = prevMs;
+
+    let tick: (nowMs: number) => void = () => {};
+    const startLoop = () => {
+      if (rafId || document.hidden || !animRef.current.visible || animRef.current.reducedMotion) {
+        return;
+      }
+      prevMs = performance.now();
+      rafId = requestAnimationFrame(tick);
+    };
+    const stopLoop = () => {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    };
+
     const io = new IntersectionObserver(
       (entries) => {
-        animRef.current.visible = entries[0]?.isIntersecting ?? true;
+        const isVis = entries[0]?.isIntersecting ?? true;
+        animRef.current.visible = isVis;
+        if (isVis) {
+          startLoop();
+        } else {
+          stopLoop();
+        }
       },
       { threshold: 0.05 },
     );
     io.observe(svg);
 
-    let rafId = 0;
-    let prevMs = performance.now();
-    const startMs = prevMs;
+    const onVisibility = () => {
+      if (document.hidden) {
+        stopLoop();
+      } else {
+        startLoop();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
 
-    const tick = (nowMs: number) => {
-      const dt = Math.min(0.05, Math.max(0.001, (nowMs - prevMs) / 1000));
-      prevMs = nowMs;
-      const t = (nowMs - startMs) / 1000;
+    tick = (nowMs: number) => {
+      rafId = 0;
       const st = animRef.current;
-      const m = moodRef.current;
-      const isCelebrating = celebratingRef.current;
-
-      if (!st.visible) {
+      if (!st.visible || document.hidden) {
+        return;
+      }
+      const elapsedMs = nowMs - prevMs;
+      if (!interactive && elapsedMs < 36) {
         rafId = requestAnimationFrame(tick);
         return;
       }
+      const dt = Math.min(0.05, Math.max(0.001, elapsedMs / 1000));
+      prevMs = nowMs;
+      const t = (nowMs - startMs) / 1000;
+      const m = moodRef.current;
+      const isCelebrating = celebratingRef.current;
 
       const curPalette = paletteRef.current;
 
@@ -1618,12 +1652,15 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
         }
       }
 
-      rafId = requestAnimationFrame(tick);
+      if (!st.reducedMotion && st.visible && !document.hidden) {
+        rafId = requestAnimationFrame(tick);
+      }
     };
 
-    rafId = requestAnimationFrame(tick);
+    startLoop();
     return () => {
-      cancelAnimationFrame(rafId);
+      stopLoop();
+      document.removeEventListener('visibilitychange', onVisibility);
       io.disconnect();
     };
   }, [eyeBaseY, leftEyeX, rightEyeX]);
@@ -1998,7 +2035,7 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
         <clipPath id={visorClipId}>
           <rect x="34" y={eyeBaseY - 12} width="52" height="24" rx="12" />
         </clipPath>
-        {size >= 48 && (
+        {size > 56 && (
           <filter id={shadowFilterId} x="-18%" y="-18%" width="136%" height="142%">
             <feDropShadow dx="0" dy="3.5" stdDeviation="2.8" floodColor="#020617" floodOpacity="0.34" />
           </filter>
@@ -2084,7 +2121,7 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
         </g>
       )}
 
-      <g ref={bodyGroupRef} filter={size >= 48 ? `url(#${shadowFilterId})` : undefined}>
+      <g ref={bodyGroupRef} filter={size > 56 ? `url(#${shadowFilterId})` : undefined}>
         <path d={shapePath} fill={`url(#${gradId})`} />
 
         {/* 4-layer depth stack clipped to silhouette */}

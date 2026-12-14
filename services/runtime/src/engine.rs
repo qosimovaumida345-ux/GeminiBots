@@ -766,6 +766,7 @@ pub struct RunTelemetry {
     pub auto_verify: bool,
     pub saw_post_edit_verify: bool,
     pub saw_verify_ui_after_edit: bool,
+    pub saw_council_debate: bool,
 }
 
 pub struct ApprovalWaiter {
@@ -915,8 +916,34 @@ pub fn emit_run_event_raw(
     tool_call_id: Option<&str>,
     summary: &str,
     artifact_id: Option<&str>,
-    payload: Value,
+    mut payload: Value,
 ) -> Result<RunEvent> {
+    let clean_summary = if crate::providers::looks_like_html_document(summary)
+        || (matches!(kind, "run_failed" | "tool_failed") && summary.chars().count() > 800)
+    {
+        crate::providers::summarize_html_or_http_error(None, summary)
+    } else if summary.chars().count() > 1000 {
+        let trunc: String = summary.chars().take(997).collect();
+        format!("{trunc}...")
+    } else {
+        summary.to_string()
+    };
+
+    if let Some(obj) = payload.as_object_mut() {
+        for field in ["error", "report", "output_preview"] {
+            if let Some(val_str) = obj.get(field).and_then(|v| v.as_str()).map(str::to_string) {
+                if crate::providers::is_blocked_html_or_waf_page(None, &val_str)
+                    || (field == "error" && crate::providers::looks_like_html_document(&val_str))
+                {
+                    obj.insert(
+                        field.to_string(),
+                        json!(crate::providers::summarize_html_or_http_error(None, &val_str)),
+                    );
+                }
+            }
+        }
+    }
+
     let now = Utc::now().to_rfc3339();
     let seq: i64 = {
         let mem_floor = RUN_SEQ_COUNTERS
@@ -940,7 +967,7 @@ pub fn emit_run_event_raw(
                 kind,
                 agent_id,
                 tool_call_id,
-                summary,
+                clean_summary,
                 artifact_id,
                 payload.to_string()
             ],
@@ -957,7 +984,7 @@ pub fn emit_run_event_raw(
         kind: kind.to_string(),
         agent_id: agent_id.map(String::from),
         tool_call_id: tool_call_id.map(String::from),
-        summary: summary.to_string(),
+        summary: clean_summary,
         artifact_id: artifact_id.map(String::from),
         payload,
     };
@@ -2092,10 +2119,76 @@ impl RunManager {
         Ok(canceled_ids)
     }
 
+    /// Stops only the local execution loop & pending waiters when handing a run off to durable Cloud
+    /// execution, preserving `status = 'running'` and never emitting `run_canceled`.
+    pub fn stop_local_loop_for_cloud_handoff(&self, run_id: &str) -> Result<Vec<String>> {
+        let mut target_ids = vec![run_id.to_string()];
+        if let Ok(conn) = self.db.conn.lock() {
+            if let Ok(mut stmt) = conn.prepare("SELECT id FROM runs WHERE parent_run_id = ?1") {
+                if let Ok(children) = stmt.query_map(params![run_id], |r| r.get::<_, String>(0)) {
+                    for c in children.flatten() {
+                        target_ids.push(c);
+                    }
+                }
+            }
+        }
+        if let Ok(map) = self.cancel_flags.lock() {
+            for id in &target_ids {
+                if let Some(tx) = map.get(id) {
+                    let _ = tx.send(true);
+                }
+            }
+        }
+        if let Ok(mut sq) = self.steering_queues.lock() {
+            for id in &target_ids {
+                sq.remove(id);
+            }
+        }
+        if let Ok(mut hw) = self.handover_waiters.lock() {
+            for id in &target_ids {
+                if let Some(tx) = hw.remove(id) {
+                    let _ = tx.send(false);
+                }
+            }
+        }
+        if let Ok(mut cw) = self.choice_waiters.lock() {
+            let matching_keys: Vec<String> = cw
+                .iter()
+                .filter(|(_, w)| target_ids.contains(&w.run_id))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in matching_keys {
+                if let Some(w) = cw.remove(&key) {
+                    let _ = w.tx.send(None);
+                }
+            }
+        }
+        if let Ok(mut aw) = self.artifact_review_waiters.lock() {
+            let matching_keys: Vec<String> = aw
+                .iter()
+                .filter(|(_, w)| target_ids.contains(&w.run_id))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in matching_keys {
+                if let Some(w) = aw.remove(&key) {
+                    let _ = w.tx.send(None);
+                }
+            }
+        }
+        Ok(target_ids)
+    }
+
     /// Reconciles interrupted runs & in-flight tool_calls on startup so disk writes are NEVER double-applied.
     pub fn reconcile_interrupted_runs(&self) -> Result<Vec<CrashRecoveryItem>> {
         let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
         let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE runs
+             SET status = 'running', ended_at = NULL, error_message = NULL
+             WHERE status IN ('canceled', 'interrupted')
+               AND id IN (SELECT local_run_id FROM cloud_run_links WHERE status IN ('running', 'reconnecting'))",
+            [],
+        )?;
         conn.execute(
             "UPDATE runs
              SET status = 'interrupted', ended_at = COALESCE(ended_at, ?1)
@@ -3302,6 +3395,17 @@ impl RunManager {
                 }),
             },
             ToolDefinition {
+                name: "start_council_debate".into(),
+                description: "Convene a real-time multi-bot Council deliberation (Round 1 independent drafts + Round 2 peer critiques) for architectural decisions, tradeoffs, or reviews, and return the debate transcript for synthesis.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "topic": { "type": "string", "description": "Clear question, architecture decision, or proposal to debate" }
+                    },
+                    "required": ["topic"]
+                }),
+            },
+            ToolDefinition {
                 name: "browser_console_errors".into(),
                 description: "Read live Chrome JavaScript console errors, uncaught exceptions, and failed HTTP/network/CORS requests captured automatically over Chrome Remote Debugging.".into(),
                 parameters: json!({
@@ -3824,7 +3928,7 @@ impl RunManager {
             | "web_search" | "free_api_search" | "search_skills" | "load_skill" | "update_plan"
             | "update_focus" | "update_steps" | "create_artifact" | "update_artifact"
             | "ask_questions_batch" | "inspect_media" | "ci_watch_and_fix"
-            | "memory_read" | "memory_save" | "delegate_subagents" | "mcp_list_tools"
+            | "memory_read" | "memory_save" | "delegate_subagents" | "start_council_debate" | "mcp_list_tools"
             | "github_workspace_status" | "connector_read"
             | "workspace_diagnostics" | "code_outline" | "env_audit" | "ask_user_choice"
             | "show_screen_guide" | "chrome_extension_inspect" | "cloud_run_check"
@@ -8164,6 +8268,89 @@ impl RunManager {
                     );
                     (serde_json::to_string_pretty(&worker_out)?, None, None)
                 }
+                "start_council_debate" => {
+                    let topic = args
+                        .get("topic")
+                        .or_else(|| args.get("goal"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            self.db
+                                .conn
+                                .lock()
+                                .ok()
+                                .and_then(|conn| {
+                                    conn.query_row(
+                                        "SELECT content FROM messages
+                                         WHERE conversation_id = (SELECT conversation_id FROM runs WHERE id = ?1)
+                                           AND role = 'user'
+                                         ORDER BY created_at DESC LIMIT 1",
+                                        params![run_id],
+                                        |r| r.get::<_, String>(0),
+                                    )
+                                    .ok()
+                                })
+                                .unwrap_or_else(|| "Current user request".to_string())
+                        });
+                    let (provider_id, model_id, caller_bot_id, caller_bot_name) = self
+                        .run_telemetry
+                        .lock()
+                        .ok()
+                        .and_then(|m| {
+                            m.get(run_id).map(|t| {
+                                (
+                                    t.provider_id.clone(),
+                                    t.model_id.clone(),
+                                    t.bot_id.clone(),
+                                    if t.bot_name.trim().is_empty() {
+                                        bot_name.to_string()
+                                    } else {
+                                        t.bot_name.clone()
+                                    },
+                                )
+                            })
+                        })
+                        .unwrap_or_else(|| {
+                            ("gemini_studio".into(), "gemini-4-neon".into(), "direct_model".into(), bot_name.into())
+                        });
+                    let ws_opt = workspace_root.to_str();
+                    if let Some((transcript, reports)) = self
+                        .run_council_debate_rounds(
+                            run_id,
+                            &provider_id,
+                            &model_id,
+                            &caller_bot_id,
+                            &caller_bot_name,
+                            &topic,
+                            ws_opt,
+                            &cancel_rx,
+                        )
+                        .await
+                    {
+                        let rep_count = reports.len();
+                        if let Ok(mut map) = self.run_telemetry.lock() {
+                            if let Some(t) = map.get_mut(run_id) {
+                                t.worker_reports.extend(reports);
+                                t.saw_council_debate = true;
+                            }
+                        }
+                        let out = json!({
+                            "ok": true,
+                            "rounds_completed": 2,
+                            "reports_count": rep_count,
+                            "transcript": transcript,
+                        });
+                        (serde_json::to_string_pretty(&out)?, None, None)
+                    } else {
+                        let out = json!({
+                            "ok": false,
+                            "error": "Council debate canceled or no members produced drafts",
+                        });
+                        (serde_json::to_string_pretty(&out)?, None, None)
+                    }
+                }
                 "browser_console_errors" => {
                     let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50).clamp(1, 200) as usize;
                     let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -9214,16 +9401,9 @@ impl RunManager {
             &format!("Council Round 1: {} members drafting independent positions", members.len()),
             None,
             json!({
-                "task_id": "council_round_1",
-                "bot_id": coordinator_bot_id,
-                "bot_slug": "council",
-                "bot_name": "Council Round 1 · Position Drafts",
-                "caller_bot_name": coordinator_name,
-                "goal": clean_goal,
                 "round": 1,
-                "stance": "Drafting",
                 "phase": "draft",
-                "report": format!("Initiated Round 1 across {} members.", members.len()),
+                "goal": clean_goal,
                 "members": members.iter().map(|m| m.name.clone()).collect::<Vec<_>>(),
             }),
         );
@@ -9247,32 +9427,12 @@ impl RunManager {
         let mut round1_set = tokio::task::JoinSet::new();
         for m in &members {
             let tid = format!("council_r1_{}", m.idx);
-            let _ = self.emit_event(
-                run_id,
-                "subagent_started",
-                Some(&m.name),
-                None,
-                &format!("Council Round 1 draft started by {}", m.name),
-                None,
-                json!({
-                    "task_id": tid,
-                    "round": 1,
-                    "stance": "Position Draft",
-                    "member": m.name,
-                    "bot_id": m.id,
-                    "bot_slug": m.slug,
-                    "bot_name": m.name,
-                    "caller_bot_id": coordinator_bot_id,
-                    "caller_bot_name": coordinator_name,
-                    "delegated_goal": clean_goal,
-                    "goal": clean_goal,
-                    "joined_notice": format!("{} joined Council Round 1", m.name),
-                }),
-            );
             let db_c = self.db.clone();
             let bus_c = self.event_bus.clone();
             let run_id_c = run_id.to_string();
             let tid_r1 = tid.clone();
+            let coord_id_c = coordinator_bot_id.to_string();
+            let coord_name_c = coordinator_name.to_string();
             let (prov_c, mod_c) = resolve_member_route(
                 m.preferred_provider_id.as_deref(),
                 m.preferred_model_id.as_deref(),
@@ -9284,6 +9444,30 @@ impl RunManager {
                 .unwrap_or_default();
             let m_clone = m.clone();
             round1_set.spawn(async move {
+                let _ = emit_run_event_raw(
+                    &db_c,
+                    &bus_c,
+                    &run_id_c,
+                    "subagent_started",
+                    Some(&m_clone.name),
+                    None,
+                    &format!("Council Round 1 draft started by {}", m_clone.name),
+                    None,
+                    json!({
+                        "task_id": tid_r1,
+                        "round": 1,
+                        "stance": "Position Draft",
+                        "member": m_clone.name,
+                        "bot_id": m_clone.id,
+                        "bot_slug": m_clone.slug,
+                        "bot_name": m_clone.name,
+                        "caller_bot_id": coord_id_c,
+                        "caller_bot_name": coord_name_c,
+                        "delegated_goal": goal_c,
+                        "goal": goal_c,
+                        "joined_notice": format!("{} joined Council Round 1", m_clone.name),
+                    }),
+                );
                 let sys = format!(
                     "{}\nYou are participating in Round 1 of a multi-bot Council deliberation. Give a sharp, concise independent position (under 350 words) without tool calls.{ws_c}{rules_c}",
                     m_clone.persona_prompt
@@ -9389,12 +9573,13 @@ impl RunManager {
                         }
                         Some(Ok((m, Err(e)))) => {
                             let tid = format!("council_r1_{}", m.idx);
+                            let clean_e = crate::providers::summarize_html_or_http_error(None, &e.to_string());
                             let _ = self.emit_event(
                                 run_id,
                                 "subagent_completed",
                                 Some(&m.name),
                                 None,
-                                &format!("{} Round 1 skipped: {}", m.name, e),
+                                &format!("{} Round 1 skipped: {}", m.name, clean_e),
                                 None,
                                 json!({
                                     "task_id": tid,
@@ -9408,8 +9593,8 @@ impl RunManager {
                                     "caller_bot_name": coordinator_name,
                                     "delegated_goal": clean_goal,
                                     "goal": clean_goal,
-                                    "report": format!("Round 1 skipped: {e}"),
-                                    "error": e.to_string(),
+                                    "report": format!("Round 1 skipped: {clean_e}"),
+                                    "error": clean_e,
                                 }),
                             );
                         }
@@ -9485,44 +9670,15 @@ impl RunManager {
                 &format!("Council Round 2: Peer critique across {} drafts", drafts.len()),
                 None,
                 json!({
-                    "task_id": "council_round_2",
-                    "bot_id": coordinator_bot_id,
-                    "bot_slug": "council",
-                    "bot_name": "Council Round 2 · Peer Critique",
-                    "caller_bot_name": coordinator_name,
-                    "goal": clean_goal,
                     "round": 2,
-                    "stance": "Peer Critique",
                     "phase": "critique",
-                    "report": format!("Cross-examining {} Round 1 positions.", drafts.len()),
+                    "goal": clean_goal,
                 }),
             );
 
             let mut round2_set = tokio::task::JoinSet::new();
             for (idx, bot_id, slug, name, _self_draft) in &drafts {
                 let tid = format!("council_r2_{idx}");
-                let _ = self.emit_event(
-                    run_id,
-                    "subagent_started",
-                    Some(name),
-                    None,
-                    &format!("Council Round 2 peer critique started by {name}"),
-                    None,
-                    json!({
-                        "task_id": tid,
-                        "round": 2,
-                        "stance": "Peer Critique",
-                        "member": name,
-                        "bot_id": bot_id,
-                        "bot_slug": slug,
-                        "bot_name": format!("{name} · Critique"),
-                        "caller_bot_id": coordinator_bot_id,
-                        "caller_bot_name": coordinator_name,
-                        "delegated_goal": clean_goal,
-                        "goal": clean_goal,
-                        "joined_notice": format!("{name} entered Round 2 Peer Critique"),
-                    }),
-                );
                 let peers_summary = drafts
                     .iter()
                     .filter(|(p_idx, _, _, _, _)| p_idx != idx)
@@ -9546,6 +9702,8 @@ impl RunManager {
                 let bus_c = self.event_bus.clone();
                 let run_id_c = run_id.to_string();
                 let tid_r2 = tid.clone();
+                let coord_id_c = coordinator_bot_id.to_string();
+                let coord_name_c = coordinator_name.to_string();
                 let goal_c = clean_goal.to_string();
                 let rules_r2 = load_workspace_rules_markdown(workspace_root)
                     .map(|(p, r)| format!("\n\nWorkspace Project Rules ({p}):\n{r}"))
@@ -9555,6 +9713,30 @@ impl RunManager {
                 let m_slug = slug.clone();
                 let m_name = name.clone();
                 round2_set.spawn(async move {
+                    let _ = emit_run_event_raw(
+                        &db_c,
+                        &bus_c,
+                        &run_id_c,
+                        "subagent_started",
+                        Some(&m_name),
+                        None,
+                        &format!("Council Round 2 peer critique started by {m_name}"),
+                        None,
+                        json!({
+                            "task_id": tid_r2,
+                            "round": 2,
+                            "stance": "Peer Critique",
+                            "member": m_name,
+                            "bot_id": m_id,
+                            "bot_slug": m_slug,
+                            "bot_name": format!("{m_name} · Critique"),
+                            "caller_bot_id": coord_id_c,
+                            "caller_bot_name": coord_name_c,
+                            "delegated_goal": goal_c,
+                            "goal": goal_c,
+                            "joined_notice": format!("{m_name} entered Round 2 Peer Critique"),
+                        }),
+                    );
                     let sys = format!(
                         "{persona}\nYou are in Round 2 (Peer Critique) of the Studio Council. Briefly point out strengths, blind spots, risks, or disagreements in your peers' drafts (under 250 words).{rules_r2}"
                     );
@@ -9658,12 +9840,13 @@ impl RunManager {
                             }
                             Some(Ok((m_idx, m_id, m_slug, m_name, Err(e)))) => {
                                 let tid = format!("council_r2_{m_idx}");
+                                let clean_e = crate::providers::summarize_html_or_http_error(None, &e.to_string());
                                 let _ = self.emit_event(
                                     run_id,
                                     "subagent_completed",
                                     Some(&m_name),
                                     None,
-                                    &format!("{m_name} Round 2 critique skipped: {e}"),
+                                    &format!("{m_name} Round 2 critique skipped: {clean_e}"),
                                     None,
                                     json!({
                                         "task_id": tid,
@@ -9677,8 +9860,8 @@ impl RunManager {
                                         "caller_bot_name": coordinator_name,
                                         "delegated_goal": clean_goal,
                                         "goal": clean_goal,
-                                        "report": format!("Round 2 skipped: {e}"),
-                                        "error": e.to_string(),
+                                        "report": format!("Round 2 skipped: {clean_e}"),
+                                        "error": clean_e,
                                     }),
                                 );
                             }
@@ -9720,16 +9903,9 @@ impl RunManager {
             "Council Round 3: Synthesizing consensus verdict",
             None,
             json!({
-                "task_id": "council_round_3",
-                "bot_id": coordinator_bot_id,
-                "bot_slug": "council",
-                "bot_name": format!("{coordinator_name} · Synthesis"),
-                "caller_bot_name": coordinator_name,
-                "goal": clean_goal,
                 "round": 3,
-                "stance": "Consensus Synthesis",
                 "phase": "synthesis",
-                "report": "Drafts and critiques ready; synthesizing final consensus verdict.",
+                "goal": clean_goal,
             }),
         );
 
@@ -10192,19 +10368,19 @@ impl RunManager {
 
         if boost_active {
             harness_context_parts.push(
-                "BOOST MODE ACTIVE (/boost): Be extra thorough, inspect edge cases, validate every change with real tests/readbacks before concluding."
+                "BOOST MODE ACTIVE (/boost): Be extra thorough, inspect edge cases, validate every change with real tests/readbacks before concluding. Only claim or display teammate launches if you actually invoke a bot/team tool."
                     .into(),
             );
         }
         if teamwork_active {
             harness_context_parts.push(
-                "TEAMWORK MODE ACTIVE (/teamwork): Act as Coordinator & Reviewer. Use `agent_team_spawn` (for parallel implementers with disjoint `owned_paths` + optional read-only `mode='review'` auditor) or `delegate_subagents`, stay open with `agent_team_wait(wait_for='any')` to review every completed teammate's report & diff carefully, send fixups via `agent_team_send` if bugs exist, verify build/tests, and synthesize every teammate's findings."
+                "TEAMWORK MODE ACTIVE (/teamwork): Act as Coordinator & Reviewer. Only invoke `agent_team_spawn`, `delegate_subagents`, or `ping_bot` in real time when specialist teammates genuinely add value — NEVER claim bots were launched before actually calling the tool. When teammates run, wait via `agent_team_wait(wait_for='any')`, inspect diffs, send fixups via `agent_team_send`, verify build/tests, and synthesize real results."
                     .into(),
             );
         }
         if swarm_active {
             harness_context_parts.push(
-                "SWARM MODE ACTIVE (/swarm): Act as Lead Planner/Coordinator. Spawn parallel workers cleanly (`agent_team_spawn` with clear module boundaries & `owned_paths`, plus read-only `mode='review'` verifier), poll reactively with `agent_team_wait(wait_for='any')` so whichever worker finishes first is reviewed immediately while others continue, iterate via `agent_team_send` on any defect, verify full integration, and summarize."
+                "SWARM MODE ACTIVE (/swarm): Act as Lead Planner/Coordinator. Spawn parallel workers in real time via `agent_team_spawn` (with clear module boundaries & disjoint `owned_paths`, plus optional read-only `mode='review'` verifier) ONLY when ready to run them — NEVER pretend workers were launched upfront before the tool call. Poll reactively with `agent_team_wait(wait_for='any')`, review outputs, iterate via `agent_team_send`, verify full integration, and summarize."
                     .into(),
             );
         }
@@ -10216,7 +10392,7 @@ impl RunManager {
         }
         if council_active {
             harness_context_parts.push(
-                "MULTI-BOT COUNCIL MODE (/council): You are synthesizing peer drafts and critiques from the Studio Council bots. Weigh disagreements objectively, verify concrete facts, and deliver a clear consensus verdict."
+                "MULTI-BOT COUNCIL MODE (/council): When ready to convene peer bots for independent drafts and critique, call `start_council_debate(topic=...)` in real time (or `delegate_subagents`/`ping_bot`), weigh disagreements objectively, verify concrete facts, and deliver a clear consensus verdict. Never claim council bots were launched unless you invoke `start_council_debate`."
                     .into(),
             );
         }
@@ -10755,38 +10931,6 @@ impl RunManager {
             tool_call_id: None,
             tool_calls: None,
         });
-
-        if council_active && !matches!(init_live_mode, ExecutionMode::PlanOnly) {
-            if let Some((transcript, reports)) = self
-                .run_council_debate_rounds(
-                    &run_id,
-                    &req.provider_id,
-                    &req.model_id,
-                    &resolved_bot_id,
-                    &bot_name,
-                    &req.user_prompt,
-                    req.workspace_root.as_deref(),
-                    &cancel_rx,
-                )
-                .await
-            {
-                if let Ok(mut map) = self.run_telemetry.lock() {
-                    if let Some(t) = map.get_mut(&run_id) {
-                        t.worker_reports.extend(reports);
-                    }
-                }
-                msgs.push(ChatMessagePayload {
-                    role: "system".into(),
-                    content: format!(
-                        "{transcript}\n\nNow act as Council Chair ({bot_name}) in Round 3 (Consensus Synthesis): resolve any conflicts, inspect/verify code or tools if needed, and present the clearest final verdict & implementation."
-                    ),
-                    reasoning_content: None,
-                    content_parts: None,
-                    tool_call_id: None,
-                    tool_calls: None,
-                });
-            }
-        }
 
         let trimmed_lower = req.user_prompt.trim().to_lowercase();
         let is_trivial_greeting = matches!(
@@ -11388,7 +11532,7 @@ impl RunManager {
             let res = match comp {
                 Ok(r) => r,
                 Err(e) => {
-                    let err_str = e.to_string();
+                    let err_str = crate::providers::summarize_html_or_http_error(None, &e.to_string());
                     let err_l = err_str.to_ascii_lowercase();
                     let is_transient = err_l.contains("timeout")
                         || err_l.contains("timed out")
@@ -12348,7 +12492,7 @@ impl RunManager {
                         }
                         Err(err) => {
                             total_failed_tools += 1;
-                            let err_str = err.to_string();
+                            let err_str = crate::providers::summarize_html_or_http_error(None, &err.to_string());
                             if !failed_tool_names.contains(&tc.name) {
                                 failed_tool_names.push(tc.name.clone());
                             }
@@ -12734,7 +12878,7 @@ impl RunManager {
             if updated_rows == 0 {
                 was_canceled = true;
             } else {
-                if council_active && !final_text.trim().is_empty() {
+                if council_active && telemetry_final.saw_council_debate && !final_text.trim().is_empty() {
                     let _ = self.emit_event(
                         &run_id,
                         "council_verdict",
@@ -15551,6 +15695,13 @@ process.stdout.write(JSON.stringify({{
             )
             .await;
         assert!(escaped.is_err());
+    }
+
+    #[test]
+    fn start_council_debate_is_explicit_tool_and_never_prelaunched() {
+        let defs = RunManager::coding_tool_definitions_full(true);
+        let council_tool = defs.iter().find(|t| t.name == "start_council_debate");
+        assert!(council_tool.is_some(), "start_council_debate tool must be registered so Council runs only when AI invokes it");
     }
 }
 

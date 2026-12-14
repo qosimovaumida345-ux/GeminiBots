@@ -9,10 +9,10 @@ import {
 } from '../src/lib/runtime';
 
 describe('v1.0.7+ Durable Cloud Runs, Updater Polish & Offline Reconnect Auto-Sync', () => {
-  it('bumps APP_VERSION to 1.4.1 and provides Cloud i18n labels in EN/UZ/RU', () => {
-    expect(APP_VERSION).toBe('1.4.1');
+  it('bumps APP_VERSION to 1.4.2 and provides Cloud i18n labels in EN/UZ/RU', () => {
+    expect(APP_VERSION).toBe('1.4.2');
     expect(
-      formatUpdateNotesSummary('# Changelog\n\n## [1.4.1] - 2026-12-11\n### Seamless Update\n- **Fixed**: Clean notes `here`.'),
+      formatUpdateNotesSummary('# Changelog\n\n## [1.4.2] - 2026-12-14\n### Seamless Update\n- **Fixed**: Clean notes `here`.'),
     ).toBe('Seamless Update · Fixed: Clean notes here.');
     expect(shouldRelaunchAfterTauriInstall('Mozilla/5.0 (Windows NT 10.0; Win64; x64)')).toBe(false);
     expect(shouldRelaunchAfterTauriInstall('Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)')).toBe(true);

@@ -133,7 +133,11 @@ async function run() {
   const inputRaw = await readStdin();
   const req = JSON.parse(inputRaw);
   const exe = findInstalledBrowser(req.executable_path);
-  const baseArgs = ['--no-first-run', '--no-default-browser-check'];
+  const baseArgs = [
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-blink-features=AutomationControlled',
+  ];
   const profileDirName = req.profile_directory && String(req.profile_directory).trim();
   const persistentArgs = profileDirName
     ? [...baseArgs, `--profile-directory=${profileDirName}`]
@@ -167,6 +171,7 @@ async function run() {
       browser = await chromium.launch({
         headless: wantsHeadless,
         executablePath: exe,
+        ignoreDefaultArgs: ['--enable-automation'],
         args: baseArgs,
       });
       context = await browser.newContext({ viewport });
@@ -177,6 +182,7 @@ async function run() {
     context = await chromium.launchPersistentContext(String(req.profile_dir), {
       headless: wantsHeadless,
       executablePath: exe,
+      ignoreDefaultArgs: ['--enable-automation'],
       viewport,
       args: persistentArgs,
     });
@@ -185,6 +191,7 @@ async function run() {
     browser = await chromium.launch({
       headless: wantsHeadless,
       executablePath: exe,
+      ignoreDefaultArgs: ['--enable-automation'],
       args: baseArgs,
     });
     context = await browser.newContext({ viewport });

@@ -845,7 +845,8 @@ pub fn start_cloud_run_from_local(
         if !resp.status().is_success() {
             let status = resp.status();
             let err_txt = resp.text().await.unwrap_or_default();
-            let msg = format!("Cloud run error ({status}): {err_txt}");
+            let clean_err = crate::providers::summarize_html_or_http_error(Some(status.as_u16()), &err_txt);
+            let msg = format!("Cloud run error ({status}): {clean_err}");
             mark_local_run_failed(&db, &runs, &local_run_id, &bot_name, &msg);
             return;
         }
@@ -1431,7 +1432,8 @@ pub async fn steer_cloud_run_with_base(
     if !resp.status().is_success() {
         let st = resp.status();
         let err_txt = resp.text().await.unwrap_or_default();
-        return Err(anyhow!("HTTP {st}: {err_txt}"));
+        let clean_err = crate::providers::summarize_html_or_http_error(Some(st.as_u16()), &err_txt);
+        return Err(anyhow!("HTTP {st}: {clean_err}"));
     }
 
     if let Some(runs) = runs_opt {
@@ -1458,6 +1460,15 @@ pub async fn steer_cloud_run(
     steer_cloud_run_with_base(db, runs_opt, &base, None, local_run_id, message).await
 }
 
+fn normalize_cloud_event_kind(raw: &str) -> &str {
+    match raw {
+        "tool_call_started" => "tool_started",
+        "tool_call_completed" => "tool_completed",
+        "tool_call_failed" => "tool_failed",
+        other => other,
+    }
+}
+
 pub fn process_cloud_event(
     db: &Database,
     runs_opt: Option<&RunManager>,
@@ -1469,7 +1480,8 @@ pub fn process_cloud_event(
     ev: &Value,
 ) -> Result<bool> {
     let seq = ev.get("seq").and_then(|v| v.as_i64()).unwrap_or(0);
-    let kind = ev.get("kind").and_then(|v| v.as_str()).unwrap_or("info");
+    let raw_kind = ev.get("kind").and_then(|v| v.as_str()).unwrap_or("info");
+    let kind = normalize_cloud_event_kind(raw_kind);
     let summary = ev.get("summary").and_then(|v| v.as_str()).unwrap_or("");
     let payload_raw = ev
         .get("payload")
@@ -1483,8 +1495,25 @@ pub fn process_cloud_event(
         .unwrap_or_else(|| Path::new("."));
 
     let mut payload = payload_raw.clone();
+    let tool_call_id_opt = payload
+        .get("tool_call_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
     let mut is_terminal = false;
     let now = Utc::now().to_rfc3339();
+
+    if !matches!(kind, "run_completed" | "run_failed" | "run_canceled") {
+        if let Ok(conn) = db.conn.lock() {
+            let _ = conn.execute(
+                "UPDATE runs SET status = 'running', ended_at = NULL, error_message = NULL WHERE id = ?1 AND status IN ('canceled', 'interrupted')",
+                params![local_run_id],
+            );
+            let _ = conn.execute(
+                "UPDATE cloud_run_links SET status = 'running', error_message = NULL, updated_at = ?2 WHERE cloud_run_id = ?1 AND status = 'reconnecting'",
+                params![cloud_run_id, now],
+            );
+        }
+    }
 
     match kind {
         "image_generation_completed" => {
@@ -1549,7 +1578,7 @@ pub fn process_cloud_event(
                     obj.insert("generated_images".to_string(), Value::Array(materialized));
                 }
             }
-            let content = payload
+            let raw_content = payload
                 .get("content")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
@@ -1576,15 +1605,35 @@ pub fn process_cloud_event(
             let mut ack_pids: Vec<String> = Vec::new();
             let merged_patches: Option<Vec<CloudPendingPatch>> = {
                 let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+                let content = if !raw_content.trim().is_empty() {
+                    raw_content
+                } else {
+                    conn.query_row(
+                        "SELECT partial_response FROM runs WHERE id = ?1 LIMIT 1",
+                        params![local_run_id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .unwrap_or_default()
+                };
+                if let Some(obj) = payload.as_object_mut() {
+                    if obj.get("content").and_then(|v| v.as_str()).unwrap_or("").trim().is_empty() && !content.trim().is_empty() {
+                        obj.insert("content".to_string(), json!(content));
+                    }
+                }
                 conn.execute(
-                    "UPDATE runs SET status = 'completed', partial_response = ?2, ended_at = ?3 WHERE id = ?1",
+                    "UPDATE runs SET status = 'completed', partial_response = ?2, error_message = NULL, ended_at = ?3 WHERE id = ?1",
                     params![local_run_id, content, now],
                 )?;
                 conn.execute(
-                    "INSERT OR IGNORE INTO messages(
+                    "INSERT INTO messages(
                         id, conversation_id, role, content, reasoning_summary, usage_json,
                         bot_id, bot_name, citations_json, generated_images_json, created_at
-                     ) VALUES (?1,?2,'assistant',?3,?4,?5,?6,?7,?8,?9,?10)",
+                     ) VALUES (?1,?2,'assistant',?3,?4,?5,?6,?7,?8,?9,?10)
+                     ON CONFLICT(id) DO UPDATE SET
+                        content = CASE WHEN LENGTH(TRIM(excluded.content)) > 0 THEN excluded.content ELSE messages.content END,
+                        reasoning_summary = COALESCE(excluded.reasoning_summary, messages.reasoning_summary),
+                        citations_json = COALESCE(excluded.citations_json, messages.citations_json),
+                        generated_images_json = COALESCE(excluded.generated_images_json, messages.generated_images_json)",
                     params![
                         msg_id,
                         conv_id,
@@ -1647,10 +1696,11 @@ pub fn process_cloud_event(
         "run_failed" | "run_canceled" => {
             is_terminal = true;
             let status_str = if kind == "run_canceled" { "canceled" } else { "failed" };
-            let err_str = payload
+            let raw_err = payload
                 .get("error")
                 .and_then(|v| v.as_str())
                 .unwrap_or(summary);
+            let err_str = crate::providers::summarize_html_or_http_error(None, raw_err);
             let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
             conn.execute(
                 "UPDATE runs SET status = ?2, error_message = ?3, ended_at = ?4 WHERE id = ?1",
@@ -1677,13 +1727,13 @@ pub fn process_cloud_event(
             local_run_id,
             kind,
             Some(bot_name),
-            None,
+            tool_call_id_opt.as_deref(),
             summary,
             None,
             payload,
         );
     } else {
-        let _ = emit_cloud_event_direct_db(db, local_run_id, kind, bot_name, summary, payload);
+        let _ = emit_cloud_event_direct_db(db, local_run_id, kind, bot_name, tool_call_id_opt.as_deref(), summary, payload);
     }
 
     Ok(is_terminal)
@@ -1694,6 +1744,7 @@ fn emit_cloud_event_direct_db(
     local_run_id: &str,
     kind: &str,
     bot_name: &str,
+    tool_call_id: Option<&str>,
     summary: &str,
     payload: Value,
 ) -> Result<()> {
@@ -1708,13 +1759,14 @@ fn emit_cloud_event_direct_db(
     let now = Utc::now().to_rfc3339();
     conn.execute(
         "INSERT OR IGNORE INTO run_events(run_id, seq, timestamp, kind, agent_id, tool_call_id, summary, artifact_id, payload_json)
-         VALUES (?1,?2,?3,?4,?5,NULL,?6,NULL,?7)",
+         VALUES (?1,?2,?3,?4,?5,?6,?7,NULL,?8)",
         params![
             local_run_id,
             next_seq,
             now,
             kind,
             bot_name,
+            tool_call_id,
             summary,
             serde_json::to_string(&payload)?
         ],
@@ -1930,6 +1982,17 @@ pub async fn sync_pending_cloud_runs_with_base(
                     &synth,
                 );
             } else if !saw_term && remote_status == "running" {
+                if let Ok(conn) = db.conn.lock() {
+                    let now_ok = Utc::now().to_rfc3339();
+                    let _ = conn.execute(
+                        "UPDATE cloud_run_links SET status = 'running', error_message = NULL, updated_at = ?2 WHERE cloud_run_id = ?1 AND status = 'reconnecting'",
+                        params![link.cloud_run_id, now_ok],
+                    );
+                    let _ = conn.execute(
+                        "UPDATE runs SET status = 'running', ended_at = NULL, error_message = NULL WHERE id = ?1 AND status IN ('canceled', 'interrupted')",
+                        params![link.local_run_id],
+                    );
+                }
                 if let Some(runs_arc) = runs_opt {
                     let db_bg = db.clone();
                     let runs_bg = runs_arc.clone();
@@ -2127,8 +2190,12 @@ pub async fn handoff_active_local_runs_to_cloud(db: &Arc<Database>, runs: &Arc<R
                                     now
                                 ],
                             );
+                            let _ = conn.execute(
+                                "UPDATE runs SET status = 'running', ended_at = NULL, error_message = NULL WHERE id = ?1",
+                                params![local_run_id],
+                            );
                         }
-                        let _ = runs.cancel_run(&local_run_id);
+                        let _ = runs.stop_local_loop_for_cloud_handoff(&local_run_id);
                         let _ = runs.emit_event(
                             &local_run_id,
                             "cloud_run_linked",

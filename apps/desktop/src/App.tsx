@@ -130,6 +130,7 @@ import { BrowserDockBar, type PendingBrowserHandover } from './components/Browse
 import { ActionFilmstripDrawer, mergeFilmstripFrames } from './components/ActionFilmstripDrawer';
 import { ChatMinimapRail } from './components/ChatMinimapRail';
 import { renderSafeMarkdown, splitContextAndBotMentions } from './lib/markdown';
+import { sanitizeDisplayError } from './lib/sanitize';
 import { ApprovalCard } from './components/ApprovalCard';
 import { UserChoiceCard } from './components/UserChoiceCard';
 import { FolderTreeViewer } from './components/FolderTreeViewer';
@@ -792,6 +793,10 @@ export function App() {
   const [imageMode, setImageMode] = useState(false);
   const [cloudMode, setCloudMode] = useState(false);
   const [cloudRunsList, setCloudRunsList] = useState<CloudRunLink[]>([]);
+  const cloudRunsListRef = useRef<CloudRunLink[]>([]);
+  cloudRunsListRef.current = cloudRunsList;
+  const cloudLinkedRunIdsRef = useRef<Set<string>>(new Set());
+  const cloudAttachInFlightRef = useRef<Set<string>>(new Set());
   const [cloudSyncing, setCloudSyncing] = useState(false);
   const [cloudSyncNotice, setCloudSyncNotice] = useState<string | null>(null);
   const [browserOffline, setBrowserOffline] = useState<boolean>(
@@ -1138,7 +1143,7 @@ export function App() {
       window.removeEventListener('pagehide', handleBeforeUnload);
       window.removeEventListener('beforeunload', handleBeforeUnload);
       if (streamDeltaRafRef.current !== null) {
-        window.cancelAnimationFrame(streamDeltaRafRef.current);
+        window.clearTimeout(streamDeltaRafRef.current);
         streamDeltaRafRef.current = null;
       }
     };
@@ -1182,7 +1187,9 @@ export function App() {
   ) => {
     setEventsByConv((prev) => {
       const cur = prev[convId] ?? [];
-      const next = typeof updater === 'function' ? updater(cur) : updater;
+      const nextRaw = typeof updater === 'function' ? updater(cur) : updater;
+      const next = nextRaw.length > 250 ? nextRaw.slice(-250) : nextRaw;
+      if (next === cur) return prev;
       return { ...prev, [convId]: next };
     });
   };
@@ -1270,7 +1277,9 @@ export function App() {
   ) => {
     setFilmstripByConv((prev) => {
       const cur = prev[convId] ?? [];
-      const next = typeof updater === 'function' ? updater(cur) : updater;
+      const nextRaw = typeof updater === 'function' ? updater(cur) : updater;
+      const next = nextRaw.length > 40 ? nextRaw.slice(-40) : nextRaw;
+      if (next === cur) return prev;
       return { ...prev, [convId]: next };
     });
   };
@@ -1685,7 +1694,46 @@ export function App() {
             .req<{ messages: ChatMessage[] }>(`/api/conversations/${cid}/messages`)
             .catch(() => null);
           if (msgRes?.messages && activeConvIdRef.current === cid) {
-            setMessagesForConv(cid, msgRes.messages);
+            if (completedCount === 0 && activeRunIdByConvRef.current[cid]) {
+              setMessagesForConv(cid, (prev) => {
+                const liveStreamMsgs = prev.filter((m) => m.streaming);
+                const dbIds = new Set(msgRes.messages.map((m) => m.id));
+                const keptLive = liveStreamMsgs.filter((m) => !dbIds.has(m.id));
+                return [...msgRes.messages, ...keptLive];
+              });
+            } else {
+              setMessagesForConv(cid, msgRes.messages);
+            }
+          }
+          const activeId = activeRunIdByConvRef.current[cid];
+          if (activeId) {
+            const snap = await api.getRunEventsSnapshot(activeId).catch(() => null);
+            if (snap && activeConvIdRef.current === cid) {
+              if (Array.isArray(snap.events) && snap.events.length > 0) {
+                setEventsForConv(cid, snap.events.slice(-250));
+              }
+              if (snap.accumulated_text || snap.accumulated_reasoning) {
+                const sMsgId = streamMsgIdByRunRef.current.get(activeId) || `a_stream_${activeId}`;
+                setMessagesForConv(cid, (prev) =>
+                  prev.map((m) =>
+                    m.id === sMsgId
+                      ? {
+                          ...m,
+                          content:
+                            snap.accumulated_text && snap.accumulated_text.length > m.content.length
+                              ? snap.accumulated_text
+                              : m.content,
+                          reasoning_summary:
+                            snap.accumulated_reasoning &&
+                            snap.accumulated_reasoning.length > (m.reasoning_summary?.length ?? 0)
+                              ? snap.accumulated_reasoning
+                              : m.reasoning_summary,
+                        }
+                      : m,
+                  ),
+                );
+              }
+            }
           }
         }
         void refreshConversations(api);
@@ -1765,10 +1813,11 @@ export function App() {
     );
     if (!hasPendingCloud) return;
     const timer = window.setInterval(() => {
+      if (document.hidden) return;
       if (typeof navigator === 'undefined' || navigator.onLine !== false) {
         void triggerCloudSync(client, true);
       }
-    }, 9000);
+    }, 12000);
     return () => window.clearInterval(timer);
   }, [client, cloudRunsList]);
 
@@ -1780,6 +1829,7 @@ export function App() {
         (r.status === 'running' || r.status === 'reconnecting'),
     );
     if (!activeCloudLink) return;
+    cloudLinkedRunIdsRef.current.add(activeCloudLink.local_run_id);
     if (!activeRunIdByConvRef.current[activeConvId]) {
       setActiveRunIdForConv(activeConvId, activeCloudLink.local_run_id);
       setRunStatusForConv(activeConvId, {
@@ -1790,19 +1840,77 @@ export function App() {
             : 'Running persistently in Cloud — safe to disconnect',
       });
     }
-    if (sseRunIdByConvRef.current.get(activeConvId) !== activeCloudLink.local_run_id) {
-      const streamMsgId =
-        streamMsgIdByRunRef.current.get(activeCloudLink.local_run_id) ||
-        `stream_${activeCloudLink.local_run_id}`;
-      attachRunStream(
-        client,
-        activeCloudLink.local_run_id,
-        activeConvId,
-        streamMsgId,
-        Math.max(0, Number(activeCloudLink.last_synced_seq || 0)),
-        workspaceRootRef.current,
-        0,
-      );
+    const attachKey = `${activeConvId}:${activeCloudLink.local_run_id}`;
+    if (
+      sseRunIdByConvRef.current.get(activeConvId) !== activeCloudLink.local_run_id &&
+      !cloudAttachInFlightRef.current.has(attachKey)
+    ) {
+      cloudAttachInFlightRef.current.add(attachKey);
+      let cancelled = false;
+      void client
+        .getRunEventsSnapshot(activeCloudLink.local_run_id)
+        .then((snap) => {
+          if (cancelled || activeConvIdRef.current !== activeConvId) return;
+          if (sseRunIdByConvRef.current.get(activeConvId) === activeCloudLink.local_run_id) return;
+          const streamMsgId =
+            streamMsgIdByRunRef.current.get(activeCloudLink.local_run_id) ||
+            `a_stream_${activeCloudLink.local_run_id}`;
+          if (Array.isArray(snap?.events) && snap.events.length > 0) {
+            setEventsForConv(activeConvId, snap.events.slice(-250));
+          }
+          setMessagesForConv(activeConvId, (prev) => {
+            const exists = prev.some((m) => m.id === streamMsgId);
+            if (exists) {
+              return prev.map((m) =>
+                m.id === streamMsgId
+                  ? {
+                      ...m,
+                      content:
+                        snap?.accumulated_text && snap.accumulated_text.length > m.content.length
+                          ? snap.accumulated_text
+                          : m.content,
+                      reasoning_summary:
+                        snap?.accumulated_reasoning &&
+                        snap.accumulated_reasoning.length > (m.reasoning_summary?.length ?? 0)
+                          ? snap.accumulated_reasoning
+                          : m.reasoning_summary,
+                      streaming: true,
+                    }
+                  : m,
+              );
+            }
+            return [
+              ...prev,
+              {
+                id: streamMsgId,
+                role: 'assistant',
+                content: snap?.accumulated_text || '',
+                reasoning_summary: snap?.accumulated_reasoning || '',
+                streaming: true,
+                bot_id: activeCloudLink.bot_id || selectedBotId || 'direct_model',
+                bot_name: activeCloudLink.bot_name || 'Gemini',
+                worker_reports: [],
+                citations: [],
+              },
+            ];
+          });
+          attachRunStream(
+            client,
+            activeCloudLink.local_run_id,
+            activeConvId,
+            streamMsgId,
+            Math.max(0, Number(snap?.max_local_seq || 0)),
+            workspaceRootRef.current,
+            0,
+          );
+        })
+        .catch(() => {})
+        .finally(() => {
+          cloudAttachInFlightRef.current.delete(attachKey);
+        });
+      return () => {
+        cancelled = true;
+      };
     }
   }, [client, activeConvId, cloudRunsList]);
 
@@ -1835,8 +1943,10 @@ export function App() {
     void refreshWorktrees(client, workspaceRoot);
     void refreshExternalEdits(client, workspaceRoot);
     const timer = window.setInterval(() => {
-      void refreshExternalEdits(client, workspaceRoot);
-    }, 4500);
+      if (!document.hidden) {
+        void refreshExternalEdits(client, workspaceRoot);
+      }
+    }, 12000);
     const onFocus = () => {
       void refreshExternalEdits(client, workspaceRoot);
     };
@@ -1931,38 +2041,67 @@ export function App() {
   useEffect(() => {
     if (!client || (!botComputerState?.active && !hasAnyActiveRun)) return;
     let cancelled = false;
+    const mergeIfChanged = (
+      prev: BotComputerState | null,
+      incoming: Partial<BotComputerState>,
+    ): BotComputerState | null => {
+      if (!prev) return incoming as BotComputerState;
+      const merged = { ...prev, ...incoming };
+      if (
+        prev.active === merged.active &&
+        prev.mode === merged.mode &&
+        prev.phase === merged.phase &&
+        prev.glow_mode === merged.glow_mode &&
+        prev.visible_in_ui === merged.visible_in_ui &&
+        prev.active_window_title === merged.active_window_title &&
+        prev.active_url === merged.active_url &&
+        prev.cursor_x === merged.cursor_x &&
+        prev.cursor_y === merged.cursor_y &&
+        prev.cursor_action === merged.cursor_action &&
+        prev.action_badge === merged.action_badge &&
+        prev.screenshot_data_url === merged.screenshot_data_url &&
+        prev.updated_at === merged.updated_at
+      ) {
+        return prev;
+      }
+      return merged;
+    };
     const pollFast = async () => {
+      if (document.hidden) return;
       try {
         const res = await client.getComputerOverlayState();
         if (cancelled || !res?.state) return;
-        setBotComputerState((prev) =>
-          prev
-            ? { ...prev, ...res.state }
-            : (res.state as BotComputerState),
-        );
+        setBotComputerState((prev) => mergeIfChanged(prev, res.state));
       } catch {
         try {
           const full = await client.getComputerState();
-          if (!cancelled && full?.state) setBotComputerState(full.state);
+          if (!cancelled && full?.state) {
+            setBotComputerState((prev) => mergeIfChanged(prev, full.state));
+          }
         } catch {}
       }
     };
-    const fastMs = botComputerState?.active ? 90 : 500;
+    const fastMs = botComputerState?.active ? 140 : 3000;
     const fastTimer = window.setInterval(() => {
       void pollFast();
     }, fastMs);
-    const fullTimer = window.setInterval(() => {
-      client
-        .getComputerState()
-        .then((r) => {
-          if (!cancelled && r?.state) setBotComputerState(r.state);
-        })
-        .catch(() => {});
-    }, 1500);
+    const fullTimer = botComputerState?.active
+      ? window.setInterval(() => {
+          if (document.hidden) return;
+          client
+            .getComputerState()
+            .then((r) => {
+              if (!cancelled && r?.state) {
+                setBotComputerState((prev) => mergeIfChanged(prev, r.state));
+              }
+            })
+            .catch(() => {});
+        }, 2000)
+      : null;
     return () => {
       cancelled = true;
       window.clearInterval(fastTimer);
-      window.clearInterval(fullTimer);
+      if (fullTimer !== null) window.clearInterval(fullTimer);
     };
   }, [client, botComputerState?.active, hasAnyActiveRun]);
 
@@ -2668,7 +2807,7 @@ export function App() {
         statusKind === 'completed'
           ? 'Task completed'
           : statusKind === 'failed'
-            ? previewText || 'Task failed'
+            ? sanitizeDisplayError(previewText) || 'Task failed'
             : 'Task stopped',
     });
 
@@ -2769,7 +2908,7 @@ export function App() {
             text: `Working with @${activeTarget}...`,
           }));
         } else {
-          const singleLine = String(ev.summary || '').replace(/\s+/g, ' ').trim();
+          const singleLine = sanitizeDisplayError(ev.summary || '').replace(/\s+/g, ' ').trim();
           if (singleLine) {
             setRunStatusForConv(targetConvId, (cur) => ({
               ...cur,
@@ -2820,10 +2959,10 @@ export function App() {
         existingBuf.content += delta;
         pendingStreamDeltasRef.current.set(bufKey, existingBuf);
         if (streamDeltaRafRef.current === null) {
-          streamDeltaRafRef.current = window.requestAnimationFrame(() => {
+          streamDeltaRafRef.current = window.setTimeout(() => {
             streamDeltaRafRef.current = null;
             flushPendingStreamDeltas();
-          });
+          }, 48);
         }
       } else if (ev.kind === 'reasoning_delta') {
         if (isReplayedText) return;
@@ -2839,10 +2978,10 @@ export function App() {
         existingBuf.reasoning += delta;
         pendingStreamDeltasRef.current.set(bufKey, existingBuf);
         if (streamDeltaRafRef.current === null) {
-          streamDeltaRafRef.current = window.requestAnimationFrame(() => {
+          streamDeltaRafRef.current = window.setTimeout(() => {
             streamDeltaRafRef.current = null;
             flushPendingStreamDeltas();
-          });
+          }, 48);
         }
       } else if (ev.kind === 'folder_tree_artifact' && ev.payload?.tree) {
         if (isForeground) {
@@ -3001,6 +3140,7 @@ export function App() {
           });
         }
       } else if (ev.kind === 'cloud_run_linked') {
+        cloudLinkedRunIdsRef.current.add(runId);
         setRunStatusForConv(targetConvId, (cur) => ({
           ...cur,
           state: 'running',
@@ -3086,46 +3226,12 @@ export function App() {
       } else if (ev.kind === 'council_round') {
         const roundNum = typeof ev.payload?.round === 'number' ? ev.payload.round : undefined;
         const phaseStr = ev.payload?.phase ? String(ev.payload.phase) : '';
-        const hasMemberCard = Boolean(
-          ev.payload?.task_id ||
-            ev.payload?.bot_name ||
-            ev.payload?.bot_slug ||
-            ev.payload?.report ||
-            ev.payload?.argument,
-        );
         setCouncilModeForConv(targetConvId, true);
         if (phaseStr) {
           setRunStatusForConv(targetConvId, (cur) => ({
             ...cur,
             text: `Council Round ${roundNum ?? ''}: ${phaseStr}`.trim(),
           }));
-        }
-        if (hasMemberCard) {
-          const tid = String(ev.payload?.task_id || `council_${ev.seq}`);
-          const bSlug = String(ev.payload?.bot_slug || ev.agent_id || 'council');
-          const bName = String(ev.payload?.bot_name || ev.agent_id || bSlug);
-          const goalStr = String(ev.payload?.goal || ev.payload?.topic || ev.summary || '');
-          const repText =
-            ev.payload?.report || ev.payload?.argument
-              ? String(ev.payload?.report || ev.payload?.argument)
-              : undefined;
-          setSubagentsForConv(targetConvId, (prev) => [
-            ...prev.filter((s) => s.task_id !== tid),
-            {
-              task_id: tid,
-              bot_id: ev.payload?.bot_id ? String(ev.payload.bot_id) : null,
-              bot_slug: bSlug,
-              bot_name: bName,
-              caller_bot_name: ev.payload?.caller_bot_name ? String(ev.payload.caller_bot_name) : 'Council',
-              delegated_goal: goalStr,
-              goal: goalStr,
-              joined_notice: `${bName} joined Council Debate`,
-              status: repText ? 'completed' : 'running',
-              round: roundNum,
-              stance: ev.payload?.stance ? String(ev.payload.stance) : phaseStr || undefined,
-              report: repText,
-            },
-          ]);
         }
       } else if (ev.kind === 'council_verdict') {
         const verdictText = String(ev.payload?.verdict || ev.payload?.content || ev.summary || '');
@@ -3958,12 +4064,29 @@ export function App() {
           finalContent || 'Task completed',
         );
       } else if (ev.kind === 'run_failed' || ev.kind === 'run_canceled') {
+        const activeCloudForRun =
+          ev.kind === 'run_canceled' &&
+          !ev.payload?.cloud_run &&
+          (cloudLinkedRunIdsRef.current.has(runId) ||
+            cloudRunsListRef.current.some(
+              (r) => r.local_run_id === runId && (r.status === 'running' || r.status === 'reconnecting'),
+            ));
+        if (activeCloudForRun) {
+          setRunStatusForConv(targetConvId, (cur) => ({
+            ...cur,
+            state: 'running',
+            text: cur.text || 'Continuing persistently in Cloud...',
+          }));
+          return;
+        }
         flushPendingStreamDeltas(targetConvId);
         setAgentCodeCursorsByConv((prev) => {
           if (!prev[targetConvId] || Object.keys(prev[targetConvId]).length === 0) return prev;
           return { ...prev, [targetConvId]: {} };
         });
-        const errMsg = ev.summary || (ev.kind === 'run_failed' ? 'Task failed' : 'Task stopped');
+        const errMsg =
+          sanitizeDisplayError(ev.payload?.error || ev.summary || '') ||
+          (ev.kind === 'run_failed' ? 'Task failed' : 'Task stopped');
         setImageJobsForConv(targetConvId, (prev) => {
           const next: Record<string, ActiveImageGenerationJob> = {};
           for (const [k, v] of Object.entries(prev)) {
@@ -4319,11 +4442,9 @@ export function App() {
             : 'Starting persistent Cloud run...'
           : parsed.imageMode
             ? 'Generating image with Nano Banana...'
-            : parsed.councilMode
-              ? 'Council Debate started...'
-              : parsed.goalMode
-                ? 'Goal Mode started...'
-                : 'Sending request...',
+            : parsed.goalMode
+              ? 'Goal Mode started...'
+              : 'Sending request...',
       });
     } else {
       setRunStatusForConv(sendingConvId, (cur) => ({
@@ -4552,6 +4673,7 @@ export function App() {
     const convId = activeConvIdRef.current;
     const stoppingRunId = activeRunIdByConvRef.current[convId] || activeRunId;
     if (!client || !stoppingRunId) return;
+    cloudLinkedRunIdsRef.current.delete(stoppingRunId);
     await client.req(`/api/runs/${stoppingRunId}/cancel`, { method: 'POST' }).catch(() => {});
     setImageJobsForConv(convId, (prev) => {
       const next: Record<string, ActiveImageGenerationJob> = {};
@@ -4918,7 +5040,7 @@ export function App() {
               liveSt === 'completed'
                 ? 'Task completed'
                 : liveSt === 'failed'
-                  ? String(liveSnap?.run?.error_message || 'Task failed')
+                  ? sanitizeDisplayError(liveSnap?.run?.error_message || '') || 'Task failed'
                   : 'Task stopped',
           });
         } else {
@@ -4986,21 +5108,43 @@ export function App() {
         setLastRunIdForConv(c.id, sortedRuns[0].id);
       }
 
+      const activeCloudForConv = cloudRunsListRef.current.find(
+        (r) =>
+          r.conversation_id === c.id &&
+          (r.status === 'running' || r.status === 'reconnecting'),
+      );
       const runningRun =
-        allRuns.find((r: any) =>
-          ['running', 'waiting', 'waiting_approval', 'waiting_handover', 'waiting_choice', 'retrying'].includes(
-            String(r.status || '').toLowerCase(),
-          ),
-        ) ||
+        allRuns.find((r: any) => {
+          const st = String(r.status || '').toLowerCase();
+          const cst = String(r.cloud_status || '').toLowerCase();
+          return (
+            ['running', 'waiting', 'waiting_approval', 'waiting_handover', 'waiting_choice', 'retrying'].includes(st) ||
+            cst === 'running' ||
+            cst === 'reconnecting' ||
+            (activeCloudForConv && r.id === activeCloudForConv.local_run_id)
+          );
+        }) ||
         allRuns.find((r: any) => String(r.status || '').toLowerCase() === 'queued');
 
       const lastLoadedMsg = loadedMessages[loadedMessages.length - 1];
       if (runningRun) {
-        const runSnap = await client.getRun(runningRun.id).catch(() => null);
+        const isCloudActive =
+          String(runningRun.cloud_status || '').toLowerCase() === 'running' ||
+          String(runningRun.cloud_status || '').toLowerCase() === 'reconnecting' ||
+          Boolean(activeCloudForConv && activeCloudForConv.local_run_id === runningRun.id);
+        const [runSnap, evSnap] = await Promise.all([
+          client.getRun(runningRun.id).catch(() => null),
+          client.getRunEventsSnapshot(runningRun.id).catch(() => null),
+        ]);
         if (convSelectionSeqRef.current !== selectSeq || activeConvIdRef.current !== c.id) return;
 
+        if (Array.isArray(evSnap?.events) && evSnap.events.length > 0) {
+          setEventsForConv(c.id, evSnap.events.slice(-250));
+        }
         const runObj = runSnap?.run || runningRun;
-        const runSt = String(runObj?.status || runningRun.status || '').toLowerCase();
+        const runSt = isCloudActive
+          ? 'running'
+          : String(runObj?.status || runningRun.status || '').toLowerCase();
         const snapApproval =
           runSnap?.pending_approval ||
           runObj?.pending_approval ||
@@ -5031,17 +5175,31 @@ export function App() {
         const activeBotObj = isDirectRun
           ? null
           : bots.find((b) => b.id === effectiveBotId) || bots[0];
+        const hydratedPartial = evSnap?.accumulated_text || String(runObj?.partial_response || '');
+        const hydratedReasoning = evSnap?.accumulated_reasoning || '';
         const hasStreamingAlready = loadedMessages.some((m) => m.id === streamMsgId);
         const withPlaceholder: ChatMessage[] =
           reuseTrailingAssistant || hasStreamingAlready
-            ? loadedMessages
+            ? loadedMessages.map((m) =>
+                m.id === streamMsgId
+                  ? {
+                      ...m,
+                      content: hydratedPartial.length > m.content.length ? hydratedPartial : m.content,
+                      reasoning_summary:
+                        hydratedReasoning.length > (m.reasoning_summary?.length ?? 0)
+                          ? hydratedReasoning
+                          : m.reasoning_summary,
+                      streaming: true,
+                    }
+                  : m,
+              )
             : [
                 ...loadedMessages,
                 {
                   id: streamMsgId,
                   role: 'assistant',
-                  content: '',
-                  reasoning_summary: '',
+                  content: hydratedPartial,
+                  reasoning_summary: hydratedReasoning,
                   streaming: true,
                   bot_id: isDirectRun ? 'direct_model' : activeBotObj?.id || selectedBotId,
                   bot_name: isDirectRun
@@ -5080,17 +5238,26 @@ export function App() {
         } else if (runSt === 'queued') {
           setRunStatusForConv(c.id, { state: 'queued', text: 'Queued behind active run...' });
         } else {
-          setRunStatusForConv(c.id, { state: 'running', text: 'Reattached to running task...' });
+          setRunStatusForConv(c.id, {
+            state: 'running',
+            text: isCloudActive
+              ? 'Running persistently in Cloud — synced live activity'
+              : 'Reattached to running task...',
+          });
         }
 
+        const startAfterSeq = isCloudActive
+          ? Math.max(0, Number(evSnap?.max_local_seq || 0))
+          : 0;
+        const effectiveReplayCutoff = isCloudActive ? 0 : replayCutoffSeq;
         attachRunStream(
           client,
           runningRun.id,
           c.id,
           streamMsgId,
-          0,
+          startAfterSeq,
           nextWs,
-          replayCutoffSeq,
+          effectiveReplayCutoff,
         );
       } else {
         if (
@@ -5104,7 +5271,27 @@ export function App() {
         setPendingApprovalForConv(c.id, null);
         setPendingHandoverForConv(c.id, null);
         setPendingChoiceForConv(c.id, null);
-        setRunStatusForConv(c.id, { state: 'idle', text: '' });
+        if (sortedRuns[0]?.id) {
+          const evSnap = await client.getRunEventsSnapshot(sortedRuns[0].id).catch(() => null);
+          if (convSelectionSeqRef.current !== selectSeq || activeConvIdRef.current !== c.id) return;
+          if (Array.isArray(evSnap?.events) && evSnap.events.length > 0) {
+            setEventsForConv(c.id, evSnap.events.slice(-250));
+          }
+          const latestRun = sortedRuns[0];
+          const latestSt = String(latestRun.status || '').toLowerCase();
+          if (latestSt === 'failed' || (evSnap?.status && evSnap.status === 'failed')) {
+            setRunStatusForConv(c.id, {
+              state: 'error',
+              text:
+                sanitizeDisplayError(evSnap?.error_message || latestRun.error_message || '') ||
+                'Task failed',
+            });
+          } else {
+            setRunStatusForConv(c.id, { state: 'idle', text: '' });
+          }
+        } else {
+          setRunStatusForConv(c.id, { state: 'idle', text: '' });
+        }
         setMessagesForConv(c.id, loadedMessages);
       }
       const filmTargetRunId = runningRun?.id || sortedRuns[0]?.id;
@@ -7225,7 +7412,7 @@ export function App() {
                                         const askedGoal =
                                           rawAskedGoal.length > 160 ? `${rawAskedGoal.slice(0, 157)}...` : rawAskedGoal;
                                         const joinText = rep.joined_notice || `${targetName} joined the conversation`;
-                                        const reportBody = rep.report || rep.summary || '';
+                                        const reportBody = sanitizeDisplayError(rep.report || rep.summary || '');
                                         const matchedBot = bots.find(
                                           (b) =>
                                             (rep.bot_id && b.id === rep.bot_id) ||

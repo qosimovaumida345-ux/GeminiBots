@@ -5305,11 +5305,18 @@ pub fn resolve_or_create_safe_clone_for_detected(
             && p.browser_family == profile.browser_family
             && Path::new(&p.user_data_dir).is_dir()
             && (p.name == expected_name
-                || (profile.account_email.is_some() && p.account_email == profile.account_email)
+                || profile.account_email.as_deref().is_some_and(|e1| {
+                    p.account_email
+                        .as_deref()
+                        .is_some_and(|e2| e1.trim().eq_ignore_ascii_case(e2.trim()))
+                })
                 || (profile.account_email.is_none()
-                    && profile.profile_directory.as_deref() == Some("Default")
-                    && p.profile_directory.as_deref() == Some("Default")
-                    && p.account_email.is_none()))
+                    && p.account_email.is_none()
+                    && profile.profile_directory.as_deref().is_some_and(|pd1| {
+                        p.profile_directory
+                            .as_deref()
+                            .is_some_and(|pd2| pd1.eq_ignore_ascii_case(pd2))
+                    })))
     });
     let safe_prof = if let Some(c) = existing_clone {
         c
@@ -5777,6 +5784,44 @@ pub async fn smart_connect_browser(
                 }
             }
         }
+        if let Some((native_family, native_dir, port, ws_path)) =
+            discover_active_native_devtools().await
+        {
+            if check_tcp_port_alive_async(port).await && probe_cdp_endpoint(port, Some(&ws_path)).await {
+                let norm_native = normalize_path_cmp(&native_dir);
+                if let Some(p) = profiles
+                    .iter()
+                    .find(|p| normalize_path_cmp(Path::new(&p.user_data_dir)) == norm_native)
+                    .or_else(|| {
+                        profiles.iter().find(|p| {
+                            p.is_detected
+                                && p.browser_family.as_deref() == Some(native_family.as_str())
+                        })
+                    })
+                {
+                    mgr.allow_profile_for_session(&p.id);
+                    let opened = open_browser_session(
+                        db,
+                        mgr,
+                        Some(&p.id),
+                        target_url_opt,
+                        side_by_side,
+                        true,
+                    )
+                    .await?;
+                    let inspect = mgr.inspect_snapshot().await;
+                    return Ok(json!({
+                        "ok": true,
+                        "connected": true,
+                        "mode": "live_chrome_attached",
+                        "session_allowed": true,
+                        "profile": p.to_summary(),
+                        "session": opened.get("session").cloned().unwrap_or(Value::Null),
+                        "inspect": inspect,
+                    }));
+                }
+            }
+        }
     }
 
     let all_profiles = list_browser_profiles(db)?;
@@ -5856,15 +5901,34 @@ pub async fn smart_connect_browser(
         }
     }
     let inspect = mgr.inspect_snapshot().await;
-    Ok(json!({
+    let is_cloned_mode =
+        launch_profile.id != profile.id || launch_profile.kind == "user_chrome_clone";
+    let mut payload = json!({
         "ok": true,
         "connected": true,
-        "mode": if launch_profile.id != profile.id { "cloned_chrome_profile" } else { "attached_chrome" },
+        "mode": if is_cloned_mode { "cloned_chrome_profile" } else { "attached_chrome" },
         "session_allowed": true,
         "profile": launch_profile.to_summary(),
         "session": opened.get("session").cloned().unwrap_or(Value::Null),
         "inspect": inspect,
-    }))
+    });
+    if is_cloned_mode {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert(
+                "cookie_encryption_note".into(),
+                json!("Chrome 127+ encrypts signed-in cookies on Windows using App-Bound DPAPI (v20), so cloned copies cannot decrypt your active Google session — causing Google to show 'Sign in to verify it's you'. Sign in once in this persistent Studio Copy (AutomationControlled disabled) or attach your running real Chrome."),
+            );
+            obj.insert(
+                "real_chrome_cdp_url".into(),
+                json!("chrome://inspect/#remote-debugging"),
+            );
+            obj.insert(
+                "real_chrome_hint".into(),
+                json!("Open chrome://inspect/#remote-debugging in your real Chrome browser, enable Remote Debugging, then click Attach Real Chrome."),
+            );
+        }
+    }
+    Ok(payload)
 }
 
 pub fn detect_handover_needed(
@@ -7164,5 +7228,73 @@ mod tests {
         assert!(!mgr2.is_profile_session_allowed("det_123"));
         mgr2.allow_profile_for_session("det_123");
         assert!(mgr2.is_profile_session_allowed("det_123"));
+    }
+
+    #[test]
+    fn studio_clone_reuses_case_insensitive_email_and_profile_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_migrations(&dir.path().join("studio.db")).unwrap();
+        let mgr = BrowserCdpManager::new();
+
+        let clone_dir_email = dir.path().join("clone_email");
+        let clone_dir_subdir = dir.path().join("clone_subdir");
+        std::fs::create_dir_all(&clone_dir_email).unwrap();
+        std::fs::create_dir_all(&clone_dir_subdir).unwrap();
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO browser_profiles (id, name, kind, user_data_dir, browser_family, profile_directory, account_email, is_detected, created_at, updated_at)
+                 VALUES ('prof_clone_email', 'Renamed Studio Copy', 'user_chrome_clone', ?1, 'chrome', 'Default', 'Kai.User@Gmail.com', 0, ?2, ?2)",
+                params![clone_dir_email.to_string_lossy(), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO browser_profiles (id, name, kind, user_data_dir, browser_family, profile_directory, account_email, is_detected, created_at, updated_at)
+                 VALUES ('prof_clone_sub', 'Alt Copy', 'user_chrome_clone', ?1, 'chrome', 'Profile 3', NULL, 0, ?2, ?2)",
+                params![clone_dir_subdir.to_string_lossy(), now],
+            )
+            .unwrap();
+        }
+
+        let detected_email = BrowserProfileRecord {
+            id: "det_email".into(),
+            name: "Personal Chrome".into(),
+            kind: "detected".into(),
+            user_data_dir: dir.path().join("orig_1").to_string_lossy().into_owned(),
+            browser_family: Some("chrome".into()),
+            profile_directory: Some("Profile 1".into()),
+            account_email: Some("kai.user@gmail.com".into()),
+            avatar_url: None,
+            executable_path: None,
+            last_url: None,
+            is_detected: true,
+            lock_status: None,
+            last_detected_at: None,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        let resolved_email = resolve_or_create_safe_clone_for_detected(&db, &mgr, &detected_email).unwrap();
+        assert_eq!(resolved_email.id, "prof_clone_email");
+
+        let detected_subdir = BrowserProfileRecord {
+            id: "det_subdir".into(),
+            name: "Unnamed Profile 3".into(),
+            kind: "detected".into(),
+            user_data_dir: dir.path().join("orig_2").to_string_lossy().into_owned(),
+            browser_family: Some("chrome".into()),
+            profile_directory: Some("profile 3".into()),
+            account_email: None,
+            avatar_url: None,
+            executable_path: None,
+            last_url: None,
+            is_detected: true,
+            lock_status: None,
+            last_detected_at: None,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        let resolved_subdir = resolve_or_create_safe_clone_for_detected(&db, &mgr, &detected_subdir).unwrap();
+        assert_eq!(resolved_subdir.id, "prof_clone_sub");
     }
 }

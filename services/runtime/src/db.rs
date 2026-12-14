@@ -666,7 +666,7 @@ impl Database {
         }
 
         let conn = Connection::open(db_path)?;
-        conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16000;")?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16000; PRAGMA journal_size_limit = 16777216;")?;
 
         if let Err(err) = Self::apply_migrations(&conn, simulate_migration_failure) {
             drop(conn);
@@ -695,7 +695,25 @@ impl Database {
         };
         db.seed_defaults()?;
         Self::prune_old_backups(db_path, 5, backup_path.as_deref());
+        if let Ok(conn_guard) = db.conn.lock() {
+            Self::prune_old_artifacts(&conn_guard, 400);
+        }
         Ok(db)
+    }
+
+    /// Prunes ancient artifact payloads while keeping the newest entries and returning free WAL pages.
+    fn prune_old_artifacts(conn: &Connection, keep_latest: usize) {
+        let keep = i64::try_from(keep_latest).unwrap_or(400);
+        let _ = conn.execute(
+            "DELETE FROM artifacts
+             WHERE id NOT IN (
+                 SELECT id FROM artifacts
+                 ORDER BY created_at DESC
+                 LIMIT ?1
+             )",
+            rusqlite::params![keep],
+        );
+        let _ = conn.execute_batch("PRAGMA incremental_vacuum(64);");
     }
 
     fn prune_old_backups(db_path: &Path, keep_latest: usize, protected: Option<&Path>) {
