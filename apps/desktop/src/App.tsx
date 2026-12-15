@@ -50,6 +50,7 @@ import {
   Shield,
   ShieldOff,
   SlidersHorizontal,
+  Smartphone,
   Sparkles,
   Square,
   Target,
@@ -59,6 +60,7 @@ import {
   Users,
   Volume2,
   VolumeX,
+  Waves,
   X,
   Zap,
 } from 'lucide-react';
@@ -102,6 +104,7 @@ import {
   type GeneratedImageItem,
   type ModelMetadata,
   type PermissionProfile,
+  type PhoneStatusSnapshot,
   type ProviderConfig,
   type QueuedRunInfo,
   type RunEvent,
@@ -128,6 +131,8 @@ import {
 } from './lib/voiceRecorder';
 import { BotDesktopPanel } from './components/BotDesktopPanel';
 import { BrowserDockBar, type PendingBrowserHandover } from './components/BrowserDockBar';
+import { PhoneDockBar } from './components/PhoneDockBar';
+import { VoiceLivePanel } from './components/VoiceLivePanel';
 import { ActionFilmstripDrawer, mergeFilmstripFrames } from './components/ActionFilmstripDrawer';
 import { ChatMinimapRail } from './components/ChatMinimapRail';
 import { renderSafeMarkdown, splitContextAndBotMentions } from './lib/markdown';
@@ -823,6 +828,9 @@ export function App() {
 
   // Wave 2: Browser Dock, Auto-Verify, Action Filmstrip, Resizable Split Workbench
   const [browserDockOpen, setBrowserDockOpen] = useState(false);
+  const [phoneDockOpen, setPhoneDockOpen] = useState(false);
+  const [phoneStatus, setPhoneStatus] = useState<PhoneStatusSnapshot | null>(null);
+  const [voiceLiveOpen, setVoiceLiveOpen] = useState(false);
   const [selectedBrowserProfileId, setSelectedBrowserProfileId] = useState<string>('');
   const [autoVerify, setAutoVerify] = useState<boolean>(false);
   const [filmstripOpen, setFilmstripOpen] = useState<boolean>(false);
@@ -2070,10 +2078,54 @@ export function App() {
     }
   }, [commandPaletteOpen]);
 
+  useEffect(() => {
+    if (!client) return;
+    let cancelled = false;
+    const syncPhone = () => {
+      void client
+        .getPhoneStatus()
+        .then((snap) => {
+          if (!cancelled) setPhoneStatus(snap);
+        })
+        .catch(() => {});
+    };
+    syncPhone();
+    if (!phoneDockOpen) {
+      return () => {
+        cancelled = true;
+      };
+    }
+    const timer = window.setInterval(syncPhone, 12_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [client, phoneDockOpen]);
+
   const hasAnyActiveRun = useMemo(
     () => Boolean(activeRunId) || Object.values(activeRunIdByConv).some(Boolean),
     [activeRunId, activeRunIdByConv],
   );
+
+  const lastEscAbortRef = useRef<number>(0);
+  useEffect(() => {
+    if (!client || (!hasAnyActiveRun && !botComputerState?.active)) return;
+    const onDoubleEsc = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      const now = Date.now();
+      if (now - lastEscAbortRef.current <= 450) {
+        lastEscAbortRef.current = 0;
+        stopActiveAudio();
+        setVoiceLiveOpen(false);
+        void client.abortActiveRuns('double_escape').catch(() => {});
+        setRunStatusText('Emergency aborted (Esc × 2)');
+      } else {
+        lastEscAbortRef.current = now;
+      }
+    };
+    window.addEventListener('keydown', onDoubleEsc);
+    return () => window.removeEventListener('keydown', onDoubleEsc);
+  }, [client, hasAnyActiveRun, botComputerState?.active]);
 
   useEffect(() => {
     if (!client || (!botComputerState?.active && !hasAnyActiveRun)) return;
@@ -2353,16 +2405,26 @@ export function App() {
           const uGuideClosed = await listen('screen-guide-closed', () => {
             setActiveScreenGuide(null);
           });
+          const uGlobalAbort = await listen('global-computer-abort', () => {
+            stopActiveAudio();
+            setVoiceLiveOpen(false);
+          });
           if (unmounted) {
             uPet();
             uAnnotate();
             uGuideUp();
             uGuideClosed();
+            uGlobalAbort();
           } else {
             unlistenPet = uPet;
             unlistenAnnotate = uAnnotate;
             unlistenGuideUpdate = uGuideUp;
             unlistenGuideClosed = uGuideClosed;
+            const prevCleanup = unlistenGuideClosed;
+            unlistenGuideClosed = () => {
+              prevCleanup();
+              uGlobalAbort();
+            };
           }
         })
         .catch(() => {});
@@ -6922,6 +6984,34 @@ export function App() {
               <span>{t('topbar.browser')}</span>
               {pendingHandover && <span className="bot-dot" />}
             </button>
+
+            <button
+              type="button"
+              className={`pill-btn ${phoneDockOpen ? 'primary' : ''}`}
+              data-testid="toggle-phone-dock-btn"
+              aria-pressed={phoneDockOpen}
+              title="Android Phone Bridge (USB ADB Auto-Install, Wi-Fi PIN, Cloud Relay)"
+              onClick={() => {
+                setView('chat');
+                setPhoneDockOpen((prev) => {
+                  const next = !prev;
+                  if (next && client) {
+                    void client.getPhoneStatus().then(setPhoneStatus).catch(() => {});
+                  }
+                  return next;
+                });
+              }}
+            >
+              <Smartphone size={14} />
+              <span>{t('topbar.phone')}</span>
+              {phoneStatus && phoneStatus.devices.some((d) => d.preferred_transport !== 'offline') && (
+                <span className="badge ok num-tabular" style={{ marginLeft: 2 }}>
+                  {phoneStatus.devices.find((d) => typeof d.battery_pct === 'number')?.battery_pct != null
+                    ? `${phoneStatus.devices.find((d) => typeof d.battery_pct === 'number')?.battery_pct}%`
+                    : phoneStatus.devices.length}
+                </span>
+              )}
+            </button>
           </div>
 
           <div className="topbar-group">
@@ -7209,8 +7299,73 @@ export function App() {
                   state={botComputerState}
                   busy={botDesktopBusy}
                   fallbackBotName={activeBot?.name || 'Gemini'}
+                  onToggleSpeed={
+                    client
+                      ? async (next) => {
+                          const r = await client.setComputerCursorSpeed(next);
+                          if (r?.state) setBotComputerState(r.state);
+                        }
+                      : undefined
+                  }
+                  onResumeTakeover={
+                    client
+                      ? async () => {
+                          const r = await client.resumeComputerTakeover();
+                          if (r?.state) setBotComputerState(r.state);
+                        }
+                      : undefined
+                  }
                   onClose={handleCloseBotComputer}
                 />
+                {client && phoneDockOpen && (
+                  <div className="browser-dock-wrap" data-testid="phone-dock-host">
+                    <PhoneDockBar
+                      client={client}
+                      status={phoneStatus}
+                      onStatusChange={setPhoneStatus}
+                      onScreenCaptured={(dataUrl, summary) => {
+                        setCurrentAttachments((prev) => [
+                          ...prev,
+                          {
+                            name: 'phone-screen.jpg',
+                            size: dataUrl.length,
+                            kind: 'image' as const,
+                            mime_type: 'image/jpeg',
+                            content: dataUrl,
+                          },
+                        ]);
+                        setRunStatusText(summary);
+                      }}
+                      onClose={() => setPhoneDockOpen(false)}
+                    />
+                  </div>
+                )}
+                {voiceLiveOpen && (
+                  <div className="browser-dock-wrap" data-testid="voice-live-host">
+                    <VoiceLivePanel
+                      open={voiceLiveOpen}
+                      client={client}
+                      activeRunId={activeRunId}
+                      latestAssistantId={
+                        [...messages].reverse().find((m) => m.role === 'assistant')?.id || null
+                      }
+                      latestAssistantText={
+                        [...messages].reverse().find((m) => m.role === 'assistant')?.content || null
+                      }
+                      voiceModel={voiceModelRef.current}
+                      voiceName={voiceNameRef.current}
+                      onTranscriptSend={async (spokenText) => {
+                        await handleSendRef.current(undefined, spokenText);
+                      }}
+                      onBargeInStop={() => {
+                        if (activeRunId && client) {
+                          void client.req(`/api/runs/${activeRunId}/cancel`, { method: 'POST' }).catch(() => {});
+                        }
+                      }}
+                      onClose={() => setVoiceLiveOpen(false)}
+                    />
+                  </div>
+                )}
                 {client && showBrowserDock && (
                   <div className="browser-dock-wrap" data-testid="browser-dock-host">
                     <BrowserDockBar
@@ -8443,6 +8598,18 @@ export function App() {
                         </div>
 
                         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                          <button
+                            type="button"
+                            className={`pill-btn ${voiceLiveOpen ? 'primary' : ''}`}
+                            style={{ minHeight: 28, padding: '0 9px', fontSize: 11.5 }}
+                            data-testid="voice-live-toggle-btn"
+                            title="Full-Duplex Live Voice Conversation (Auto VAD & Barge-in)"
+                            onClick={() => setVoiceLiveOpen((v) => !v)}
+                          >
+                            <Waves size={13} />
+                            <span>{t('composer.liveVoice')}</span>
+                          </button>
+
                           <button
                             type="button"
                             className={`mic-btn ${isRecordingVoice ? 'recording' : ''}`}

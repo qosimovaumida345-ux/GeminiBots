@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Gemini Minis</string>
+    <string name="accessibility_service_label">Gemini Minis Phone Automation</string>
+    <string name="accessibility_service_description">Allows Gemini Minis on your paired Windows PC to inspect screen elements and perform gestures when you command it.</string>
+    <string name="notification_listener_label">Gemini Minis Notification Reader</string>
+    <string name="bridge_notification_channel">Gemini Minis Bridge</string>
+</resources>

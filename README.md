@@ -15,7 +15,8 @@ Windows uchun o'zbek tilidagi agentli dasturlash va Spark & Minis studiyasi.
 ```powershell
 npm run build:installer
 ```
-Chiqish fayli: `apps/desktop/src-tauri/target/release/bundle/nsis/Gemini Minis_1.4.3_x64-setup.exe`
+Chiqish fayli: `apps/desktop/src-tauri/target/release/bundle/nsis/Gemini Minis_1.4.4_x64-setup.exe`
+Android Companion APK: `apps/android/app/build/outputs/apk/release/app-release.apk` (`Gemini.Minis.Companion_1.4.4.apk`)
 
 ## Tezkor Testlar
 ```powershell

@@ -3468,5 +3468,183 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       await db.close();
     }
   });
+
+  it('coordinates bidirectional Device Mesh relay (PC <-> Android), telemetry heartbeats, wait_ms resolution, and cross-user isolation', async () => {
+    const db = await createDatabase();
+    const app = await buildCloudApp(db, {
+      verifyGoogleToken: async ({ id_token }) => ({
+        email: id_token === 'user_b' ? 'other.user@gmail.com' : 'mesh.owner@gmail.com',
+        name: id_token === 'user_b' ? 'User B' : 'Mesh Owner',
+      }),
+    });
+
+    try {
+      const authA = (
+        await app.inject({
+          method: 'POST',
+          url: '/v1/auth/google',
+          payload: { id_token: 'user_a', client_app: 'gemini-bots-desktop', client_version: '1.4.4' },
+        })
+      ).json();
+      const authB = (
+        await app.inject({
+          method: 'POST',
+          url: '/v1/auth/google',
+          payload: { id_token: 'user_b', client_app: 'gemini-bots-desktop', client_version: '1.4.4' },
+        })
+      ).json();
+
+      // Register PC & Android under User A
+      const pcRes = await app.inject({
+        method: 'POST',
+        url: '/v1/devices/register',
+        headers: { Authorization: `Bearer ${authA.access_token}` },
+        payload: {
+          id: 'dev_pc_mesh_1',
+          device_type: 'desktop',
+          name: 'Kai-Windows11',
+          model: 'Windows 11 x64',
+          app_version: '1.4.4',
+          local_ip: '192.168.1.40',
+          telemetry: { active_window: 'Visual Studio Code' },
+        },
+      });
+      expect(pcRes.statusCode).toBe(200);
+
+      const andRes = await app.inject({
+        method: 'POST',
+        url: '/v1/devices/register',
+        headers: { Authorization: `Bearer ${authA.access_token}` },
+        payload: {
+          id: 'dev_and_mesh_1',
+          device_type: 'android',
+          name: 'Pixel 9 Pro',
+          model: 'Pixel 9 Pro',
+          app_version: '1.4.4',
+          local_ip: '192.168.1.88',
+          lan_port: 43219,
+          telemetry: { battery_pct: 64, charging: true, torch_on: false },
+        },
+      });
+      expect(andRes.statusCode).toBe(200);
+
+      // Android updates battery telemetry via heartbeat
+      const hbRes = await app.inject({
+        method: 'POST',
+        url: '/v1/devices/dev_and_mesh_1/heartbeat',
+        headers: { Authorization: `Bearer ${authA.access_token}` },
+        payload: { telemetry: { battery_pct: 78, charging: false, foreground_app: 'Telegram' } },
+      });
+      expect(hbRes.statusCode).toBe(200);
+      expect(hbRes.json().device.telemetry.battery_pct).toBe(78);
+
+      const listA = await app.inject({
+        method: 'GET',
+        url: '/v1/devices',
+        headers: { Authorization: `Bearer ${authA.access_token}` },
+      });
+      expect(listA.statusCode).toBe(200);
+      expect(listA.json().devices).toHaveLength(2);
+
+      // PC sends command to Phone with wait_ms, Phone completes concurrently
+      const pcToPhonePromise = app.inject({
+        method: 'POST',
+        url: '/v1/devices/dev_and_mesh_1/commands',
+        headers: { Authorization: `Bearer ${authA.access_token}` },
+        payload: {
+          from_device_id: 'dev_pc_mesh_1',
+          command_type: 'phone_tool',
+          payload: { tool: 'phone_device_control', args: { action: 'torch', enabled: true } },
+          wait_ms: 4000,
+        },
+      });
+
+      let pendingCmdId = '';
+      for (let i = 0; i < 20; i++) {
+        const pend = await app.inject({
+          method: 'GET',
+          url: '/v1/devices/dev_and_mesh_1/commands/pending',
+          headers: { Authorization: `Bearer ${authA.access_token}` },
+        });
+        const items = pend.json().commands || [];
+        if (items.length > 0) {
+          pendingCmdId = items[0].id;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(pendingCmdId).toMatch(/^dcmd_/);
+
+      const submitPhone = await app.inject({
+        method: 'POST',
+        url: `/v1/devices/commands/${pendingCmdId}/result`,
+        headers: { Authorization: `Bearer ${authA.access_token}` },
+        payload: { status: 'completed', result: { ok: true, torch_on: true } },
+      });
+      expect(submitPhone.statusCode).toBe(200);
+
+      const waitedResp = await pcToPhonePromise;
+      expect(waitedResp.statusCode).toBe(200);
+      expect(waitedResp.json().command.status).toBe('completed');
+      expect(waitedResp.json().command.result.torch_on).toBe(true);
+
+      // Phone sends remote desktop_prompt to PC
+      const phoneToPc = await app.inject({
+        method: 'POST',
+        url: '/v1/devices/dev_pc_mesh_1/commands',
+        headers: { Authorization: `Bearer ${authA.access_token}` },
+        payload: {
+          from_device_id: 'dev_and_mesh_1',
+          command_type: 'desktop_prompt',
+          payload: { prompt: 'Open Antigravity IDE on PC' },
+        },
+      });
+      expect(phoneToPc.statusCode).toBe(202);
+      const desktopCmdId = phoneToPc.json().command.id;
+
+      await app.inject({
+        method: 'POST',
+        url: `/v1/devices/commands/${desktopCmdId}/result`,
+        headers: { Authorization: `Bearer ${authA.access_token}` },
+        payload: { status: 'completed', result: { summary: 'Antigravity opened and ready' } },
+      });
+
+      const fetchedCmd = await app.inject({
+        method: 'GET',
+        url: `/v1/devices/commands/${desktopCmdId}`,
+        headers: { Authorization: `Bearer ${authA.access_token}` },
+      });
+      expect(fetchedCmd.statusCode).toBe(200);
+      expect(fetchedCmd.json().command.result.summary).toBe('Antigravity opened and ready');
+
+      // Cross-user isolation checks (User B)
+      const listB = await app.inject({
+        method: 'GET',
+        url: '/v1/devices',
+        headers: { Authorization: `Bearer ${authB.access_token}` },
+      });
+      expect(listB.statusCode).toBe(200);
+      expect(listB.json().devices).toHaveLength(0);
+
+      const hijackRegister = await app.inject({
+        method: 'POST',
+        url: '/v1/devices/register',
+        headers: { Authorization: `Bearer ${authB.access_token}` },
+        payload: { id: 'dev_and_mesh_1', device_type: 'android', name: 'Evil' },
+      });
+      expect(hijackRegister.statusCode).toBe(403);
+
+      const crossCmd = await app.inject({
+        method: 'POST',
+        url: '/v1/devices/dev_pc_mesh_1/commands',
+        headers: { Authorization: `Bearer ${authB.access_token}` },
+        payload: { command_type: 'desktop_prompt', payload: { prompt: 'whoami' } },
+      });
+      expect(crossCmd.statusCode).toBe(403);
+    } finally {
+      await app.close();
+      await db.close();
+    }
+  });
 });
 

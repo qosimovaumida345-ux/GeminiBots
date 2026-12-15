@@ -343,3 +343,177 @@ export async function playVoiceDataUrl(
     throw new Error(err?.message || 'Failed to play synthesized voice audio.');
   }
 }
+
+export function splitVoiceSentences(text: string): string[] {
+  const cleaned = text
+    .replace(/```[\s\S]*?```/g, ' code snippet omitted ')
+    .replace(/[#>*_`]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return [];
+  const rawParts = cleaned.split(/(?<=[.!?])\s+/);
+  const chunks: string[] = [];
+  let buf = '';
+  for (const part of rawParts) {
+    const p = part.trim();
+    if (!p) continue;
+    if (!buf) {
+      buf = p;
+    } else if (buf.length + p.length + 1 <= 240) {
+      buf = `${buf} ${p}`;
+    } else {
+      chunks.push(buf);
+      buf = p;
+    }
+    if (buf.length >= 240) {
+      chunks.push(buf);
+      buf = '';
+    }
+  }
+  if (buf) chunks.push(buf);
+  return chunks;
+}
+
+export interface LiveVadOptions {
+  silenceThreshold?: number;
+  silenceDurationMs?: number;
+  minSpeechMs?: number;
+  onLevel?: (rms: number) => void;
+  onSpeechStart?: () => void;
+  onSpeechCommit?: (capture: RecordedVoiceClip) => void | Promise<void>;
+  onError?: (err: Error) => void;
+}
+
+export interface LiveVadController {
+  stop: () => Promise<void>;
+  isListening: () => boolean;
+  getLevel: () => number;
+}
+
+export async function startLiveVadCapture(options: LiveVadOptions): Promise<LiveVadController> {
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+    throw new Error('Microphone recording is unavailable in this environment.');
+  }
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+      channelCount: 1,
+    },
+  });
+
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) {
+    stream.getTracks().forEach((t) => t.stop());
+    throw new Error('Web Audio API is unavailable.');
+  }
+
+  const audioCtx = new AudioCtx();
+  if (audioCtx.state === 'suspended') {
+    await audioCtx.resume().catch(() => {});
+  }
+  const source = audioCtx.createMediaStreamSource(stream);
+  const analyser = audioCtx.createAnalyser();
+  analyser.fftSize = 1024;
+  const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+
+  const silenceThreshold = options.silenceThreshold ?? 0.016;
+  const silenceDurationMs = options.silenceDurationMs ?? 950;
+  const minSpeechMs = options.minSpeechMs ?? 320;
+  const sampleRate = audioCtx.sampleRate || 48000;
+
+  let active = true;
+  let currentLevel = 0;
+  let inSpeech = false;
+  let speechStartedAt = 0;
+  let lastVoiceAt = 0;
+  let chunks: Float32Array[] = [];
+
+  const flushUtterance = (endedAt: number) => {
+    const durationMs = endedAt - speechStartedAt;
+    const captured = chunks;
+    inSpeech = false;
+    chunks = [];
+    if (durationMs < minSpeechMs || captured.length === 0) return;
+
+    const totalLen = captured.reduce((acc, c) => acc + c.length, 0);
+    const merged = new Float32Array(totalLen);
+    let offset = 0;
+    for (const c of captured) {
+      merged.set(c, offset);
+      offset += c.length;
+    }
+    const peak = computePeakAmplitude(merged);
+    if (peak < 0.0002) return;
+    const normalized = normalizeSoftVoiceSamples(merged);
+    const pcm16 = downsampleTo16kPcm16(normalized, sampleRate);
+    const wavBase64 = encodeWavBase64(pcm16, 16000);
+    try {
+      void options.onSpeechCommit?.({
+        wavBase64,
+        audioBase64: wavBase64,
+        format: 'wav',
+        durationMs: Math.max(1, durationMs),
+        peakLevel: peak,
+      });
+    } catch (err: any) {
+      options.onError?.(err instanceof Error ? err : new Error(String(err)));
+    }
+  };
+
+  processor.onaudioprocess = (ev) => {
+    if (!active) return;
+    const input = ev.inputBuffer.getChannelData(0);
+    let sumSq = 0;
+    for (let i = 0; i < input.length; i += 1) {
+      const s = input[i];
+      sumSq += s * s;
+    }
+    const rms = Math.sqrt(sumSq / Math.max(1, input.length));
+    currentLevel = rms;
+    options.onLevel?.(rms);
+
+    const now = Date.now();
+    if (rms >= silenceThreshold) {
+      if (!inSpeech) {
+        inSpeech = true;
+        speechStartedAt = now;
+        chunks = [];
+        stopActiveAudio();
+        options.onSpeechStart?.();
+      }
+      lastVoiceAt = now;
+      chunks.push(new Float32Array(input));
+    } else if (inSpeech) {
+      chunks.push(new Float32Array(input));
+      if (now - lastVoiceAt >= silenceDurationMs || now - speechStartedAt >= 18_000) {
+        flushUtterance(lastVoiceAt);
+      }
+    }
+  };
+
+  source.connect(analyser);
+  analyser.connect(processor);
+  processor.connect(audioCtx.destination);
+
+  return {
+    isListening: () => active,
+    getLevel: () => currentLevel,
+    stop: async () => {
+      if (!active) return;
+      active = false;
+      try {
+        processor.disconnect();
+        analyser.disconnect();
+        source.disconnect();
+      } catch {}
+      stream.getTracks().forEach((t) => t.stop());
+      try {
+        await audioCtx.close();
+      } catch {}
+    },
+  };
+}

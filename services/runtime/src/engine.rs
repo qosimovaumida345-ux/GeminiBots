@@ -1242,6 +1242,7 @@ pub struct RunManager {
     pub runtime_dir: PathBuf,
     pub global_skills_dir: PathBuf,
     pub desktop: Arc<BotDesktopManager>,
+    pub phone_bridge: Arc<crate::phone_bridge::PhoneBridge>,
     pub screen_guide: Arc<Mutex<Option<Value>>>,
     pub chrome_bridge: Arc<crate::chrome_ext::ChromeExtensionBridge>,
     pub harness: Arc<crate::harness::HarnessManager>,
@@ -1265,6 +1266,15 @@ impl RunManager {
         ensure_starter_skills(&global_skills_dir);
         let (tx, _) = broadcast::channel(4096);
         let desktop = Arc::new(BotDesktopManager::new(runtime_dir.clone()));
+        let phone_data_dir = global_skills_dir
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| runtime_dir.clone());
+        let phone_bridge = Arc::new(crate::phone_bridge::PhoneBridge::new(
+            db.clone(),
+            phone_data_dir,
+            runtime_dir.clone(),
+        ));
         Self {
             db,
             event_bus: tx,
@@ -1286,6 +1296,7 @@ impl RunManager {
             runtime_dir,
             global_skills_dir,
             desktop,
+            phone_bridge,
             screen_guide: Arc::new(Mutex::new(None)),
             chrome_bridge: Arc::new(crate::chrome_ext::ChromeExtensionBridge::new()),
             harness: Arc::new(crate::harness::HarnessManager::default()),
@@ -2119,6 +2130,24 @@ impl RunManager {
         Ok(canceled_ids)
     }
 
+    /// Cancels all currently running runs and closes any active computer overlay (used by Double-Escape abort).
+    pub async fn abort_active_runs(&self, reason: &str) -> Vec<String> {
+        let active_ids: Vec<String> = self
+            .cancel_flags
+            .lock()
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        let mut all_canceled = Vec::new();
+        for rid in active_ids {
+            if let Ok(mut list) = self.cancel_run(&rid) {
+                all_canceled.append(&mut list);
+            }
+        }
+        let _ = self.desktop.close_session().await;
+        let _ = self.desktop.set_error(&format!("Aborted ({reason})"));
+        all_canceled
+    }
+
     /// Stops only the local execution loop & pending waiters when handing a run off to durable Cloud
     /// execution, preserving `status = 'running'` and never emitting `run_canceled`.
     pub fn stop_local_loop_for_cloud_handoff(&self, run_id: &str) -> Result<Vec<String>> {
@@ -2433,7 +2462,12 @@ impl RunManager {
                     let mut props = serde_json::Map::new();
                     let base = json!({
                         "mode": { "type": "string", "enum": ["win32_desktop", "browser"] },
-                        "action": { "type": "string", "enum": ["discover_apps", "capture_screen", "launch_app", "wait_window", "attach_window", "list_windows", "open_url", "search_web", "snapshot", "move_cursor", "click", "double_click", "right_click", "drag", "type_text", "set_text", "press_key", "hotkey", "scroll", "clipboard", "handover", "close"] },
+                        "action": { "type": "string", "enum": ["discover_apps", "capture_screen", "launch_app", "wait_window", "attach_window", "list_windows", "open_url", "search_web", "snapshot", "move_cursor", "click", "double_click", "right_click", "drag", "type_text", "set_text", "press_key", "hotkey", "scroll", "clipboard", "annotate", "clear_annotations", "handover", "close"] },
+                        "annotations": { "type": "array", "items": { "type": "object" } },
+                        "cursor_speed": { "type": "string", "enum": ["instant", "guided"] },
+                        "label": { "type": "string" },
+                        "color": { "type": "string" },
+                        "ttl_ms": { "type": "integer" },
                         "actions": {
                             "type": "array",
                             "description": "Sequential batch of computer_use steps to execute in one tool call",
@@ -3440,6 +3474,129 @@ impl RunManager {
                     }
                 }),
             },
+            ToolDefinition {
+                name: "phone_status".into(),
+                description: "Inspect paired Android phone(s) across USB ADB, Wireless ADB, Wi-Fi LAN, and Cloud Relay: battery %, charging state, flashlight state, foreground app, Companion APK status, and Accessibility readiness.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "device_id": { "type": "string" }
+                    }
+                }),
+            },
+            ToolDefinition {
+                name: "phone_screen".into(),
+                description: "Capture the live Android phone screen and compact @p1..@pN interactive UI element refs (buttons, inputs, labels with center coordinates).".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "device_id": { "type": "string" },
+                        "tree_only": { "type": "boolean", "default": false }
+                    }
+                }),
+            },
+            ToolDefinition {
+                name: "phone_action".into(),
+                description: "Operate the Android phone UI: tap (@p ref or x,y), long_press, swipe/scroll, type_text, back, home, recents, notifications, open_app (by name or package), open_url.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "device_id": { "type": "string" },
+                        "action": { "type": "string", "enum": ["tap", "click", "long_press", "swipe", "scroll", "type_text", "back", "home", "recents", "notifications", "open_app", "open_url"] },
+                        "ref_id": { "type": "string", "description": "@p1..@pN ref from phone_screen" },
+                        "x": { "type": "integer" },
+                        "y": { "type": "integer" },
+                        "x1": { "type": "integer" },
+                        "y1": { "type": "integer" },
+                        "x2": { "type": "integer" },
+                        "y2": { "type": "integer" },
+                        "text": { "type": "string" },
+                        "package": { "type": "string" },
+                        "app": { "type": "string" },
+                        "url": { "type": "string" }
+                    },
+                    "required": ["action"]
+                }),
+            },
+            ToolDefinition {
+                name: "phone_contacts".into(),
+                description: "Search contacts in the paired Android phonebook by name or phone number.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "device_id": { "type": "string" },
+                        "query": { "type": "string" },
+                        "limit": { "type": "integer", "default": 20 }
+                    }
+                }),
+            },
+            ToolDefinition {
+                name: "phone_call".into(),
+                description: "Place a phone call or open dialer to an exact phone number on the paired Android phone (requires user approval).".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "device_id": { "type": "string" },
+                        "number": { "type": "string" },
+                        "direct": { "type": "boolean", "default": true }
+                    },
+                    "required": ["number"]
+                }),
+            },
+            ToolDefinition {
+                name: "phone_sms".into(),
+                description: "Read recent SMS messages (action='list') or send an SMS (action='send', requires explicit user approval) via the paired Android phone.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "device_id": { "type": "string" },
+                        "action": { "type": "string", "enum": ["list", "send"], "default": "list" },
+                        "to": { "type": "string" },
+                        "body": { "type": "string" },
+                        "limit": { "type": "integer", "default": 15 }
+                    }
+                }),
+            },
+            ToolDefinition {
+                name: "phone_device_control".into(),
+                description: "Control Android hardware & system states: flashlight torch (on/off/toggle), media volume, clipboard get/set, alarms/timers, or open Android Settings screens.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "device_id": { "type": "string" },
+                        "action": { "type": "string", "enum": ["torch", "flashlight", "volume", "clipboard_get", "clipboard_set", "alarm", "open_settings"] },
+                        "enabled": { "type": "boolean" },
+                        "level": { "type": "integer" },
+                        "text": { "type": "string" },
+                        "hour": { "type": "integer" },
+                        "minute": { "type": "integer" },
+                        "label": { "type": "string" },
+                        "target": { "type": "string" }
+                    },
+                    "required": ["action"]
+                }),
+            },
+            ToolDefinition {
+                name: "phone_apps".into(),
+                description: "List installed launchable apps on the paired Android phone (name and package ID).".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "device_id": { "type": "string" },
+                        "query": { "type": "string" }
+                    }
+                }),
+            },
+            ToolDefinition {
+                name: "phone_install_apk".into(),
+                description: "Install or update the Gemini Minis Companion APK directly onto an attached Android phone over USB ADB (requires user approval).".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "serial": { "type": "string" }
+                    }
+                }),
+            },
         ]);
         tools.extend(crate::team::team_tool_definitions());
         tools
@@ -3947,6 +4104,7 @@ impl RunManager {
             | "github_workspace_status" | "connector_read"
             | "workspace_diagnostics" | "code_outline" | "env_audit" | "ask_user_choice"
             | "show_screen_guide" | "chrome_extension_inspect" | "cloud_run_check"
+            | "phone_status" | "phone_screen" | "phone_contacts" | "phone_apps"
             | "tool_search" | "progress_ledger" | "scratchpad" | "self_reflect" | "repo_map" | "symbol_search"
             | "semantic_code_search" | "affected_tests" | "agent_team_verify"
             | "agent_team_spawn" | "agent_team_wait" | "agent_team_send" | "agent_team_status" => {
@@ -3988,6 +4146,19 @@ impl RunManager {
             "free_api_request" if is_read_only_api => ToolActionClass::WorkspaceRead,
             "browser_run" | "browser_step" if is_read_only_browser => ToolActionClass::WorkspaceRead,
             "computer_use" if is_read_only_computer => ToolActionClass::WorkspaceRead,
+            "phone_sms"
+                if args
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("list")
+                    .eq_ignore_ascii_case("list") =>
+            {
+                ToolActionClass::WorkspaceRead
+            }
+            "phone_sms" | "phone_call" | "phone_install_apk" => {
+                ToolActionClass::ExternalPaidOrRelease
+            }
+            "phone_action" | "phone_device_control" => ToolActionClass::BrowserLocalTest,
             "verify_ui" if force_plain_http_confirm => ToolActionClass::ExternalPaidOrRelease,
             "verify_ui" => ToolActionClass::BrowserLocalTest,
             "apply_patch"
@@ -9230,6 +9401,73 @@ impl RunManager {
                         serde_json::to_value(&rec)?,
                     );
                     (serde_json::to_string_pretty(&rec)?, None, None)
+                }
+                "phone_status" => {
+                    let out = self.phone_bridge.execute_phone_tool("status", args).await?;
+                    (serde_json::to_string_pretty(&out)?, None, None)
+                }
+                "phone_screen" => {
+                    let tree_only = args.get("tree_only").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let op = if tree_only { "ui_tree" } else { "screen" };
+                    let mut out = self.phone_bridge.execute_phone_tool(op, args).await?;
+                    let mut frame_art: Option<String> = None;
+                    if let Some(data_url) = out
+                        .get("screenshot_data_url")
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
+                    {
+                        if let Some(b64_raw) = data_url.split_once(";base64,").map(|(_, b)| b) {
+                            use base64::Engine as _;
+                            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64_raw) {
+                                frame_art = self.record_action_frame(
+                                    run_id,
+                                    bot_name,
+                                    None,
+                                    "phone_screen",
+                                    None,
+                                    None,
+                                    &bytes,
+                                );
+                            }
+                        }
+                        if let Some(obj) = out.as_object_mut() {
+                            obj.remove("screenshot_data_url");
+                            obj.insert("has_screenshot".into(), json!(true));
+                            obj.insert("frame_artifact_id".into(), json!(frame_art));
+                        }
+                    }
+                    (serde_json::to_string_pretty(&out)?, frame_art, None)
+                }
+                "phone_action" => {
+                    let out = self.phone_bridge.execute_phone_tool("action", args).await?;
+                    (serde_json::to_string_pretty(&out)?, None, None)
+                }
+                "phone_contacts" => {
+                    let out = self.phone_bridge.execute_phone_tool("contacts", args).await?;
+                    (serde_json::to_string_pretty(&out)?, None, None)
+                }
+                "phone_call" => {
+                    let out = self.phone_bridge.execute_phone_tool("call", args).await?;
+                    (serde_json::to_string_pretty(&out)?, None, None)
+                }
+                "phone_sms" => {
+                    let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
+                    let op = if act.eq_ignore_ascii_case("send") { "sms_send" } else { "sms_list" };
+                    let out = self.phone_bridge.execute_phone_tool(op, args).await?;
+                    (serde_json::to_string_pretty(&out)?, None, None)
+                }
+                "phone_device_control" => {
+                    let out = self.phone_bridge.execute_phone_tool("device_control", args).await?;
+                    (serde_json::to_string_pretty(&out)?, None, None)
+                }
+                "phone_apps" => {
+                    let out = self.phone_bridge.execute_phone_tool("apps", args).await?;
+                    (serde_json::to_string_pretty(&out)?, None, None)
+                }
+                "phone_install_apk" => {
+                    let serial = args.get("serial").and_then(|v| v.as_str());
+                    let out = self.phone_bridge.install_companion_apk(serial, true).await?;
+                    (serde_json::to_string_pretty(&out)?, None, None)
                 }
                 other => return Err(anyhow!("Closed tool registry: unknown tool '{other}'")),
             };

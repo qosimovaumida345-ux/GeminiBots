@@ -55,6 +55,7 @@ import {
   measureInputChars,
 } from './nim.js';
 import { CloudRunManager, type CloudRunManagerOptions } from './cloudRuns.js';
+import { DeviceMeshService } from './deviceMesh.js';
 import {
   NonceReplayGuard,
   isClientProofRequired,
@@ -146,7 +147,9 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     deps.cloudRunOptions,
   );
   await cloudRuns.recoverStaleRunsOnBoot();
+  const deviceMesh = new DeviceMeshService(db);
   app.addHook('onClose', async () => {
+    await deviceMesh.shutdownAll();
     await cloudRuns.shutdownAll();
   });
 
@@ -258,7 +261,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     return {
       ok: true,
       service: 'gemini-bots-cloud',
-      version: '1.4.3',
+      version: '1.4.4',
       cloud_runs_enabled: true,
       memory_rss_mb: mem.rss_mb,
       memory_pressure: mem.pressure,
@@ -2393,6 +2396,128 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       [id, userId, body.repo_url, body.commit_sha],
     );
     return reply.code(201).send({ id, status: 'ready', sandbox_minutes_remaining: mins });
+  });
+
+  // Bidirectional Device Mesh Relay (Windows Desktop <-> Android Companion APK)
+  app.post('/v1/devices/register', async (req, reply) => {
+    const { userId } = requireUser(req);
+    const body = z
+      .object({
+        id: z.string().min(1).max(120).optional(),
+        device_type: z.enum(['desktop', 'android']),
+        name: z.string().min(1).max(120),
+        model: z.string().max(160).nullable().optional(),
+        app_version: z.string().max(40).nullable().optional(),
+        local_ip: z.string().max(80).nullable().optional(),
+        lan_port: z.number().int().min(1).max(65535).nullable().optional(),
+        telemetry: z.record(z.any()).optional(),
+      })
+      .parse(req.body);
+    const device = await deviceMesh.registerDevice(userId, body);
+    return reply.send({ ok: true, device });
+  });
+
+  app.post('/v1/devices/:id/heartbeat', async (req, reply) => {
+    const { userId } = requireUser(req);
+    const { id } = req.params as { id: string };
+    const body = z
+      .object({
+        app_version: z.string().max(40).nullable().optional(),
+        local_ip: z.string().max(80).nullable().optional(),
+        lan_port: z.number().int().min(1).max(65535).nullable().optional(),
+        status: z.enum(['online', 'busy', 'offline']).nullable().optional(),
+        telemetry: z.record(z.any()).optional(),
+      })
+      .parse(req.body ?? {});
+    const device = await deviceMesh.heartbeatDevice(userId, id, body);
+    return reply.send({ ok: true, device });
+  });
+
+  app.get('/v1/devices', async (req, reply) => {
+    const { userId } = requireUser(req);
+    const devices = await deviceMesh.listUserDevices(userId);
+    return reply.send({ devices });
+  });
+
+  app.get('/v1/devices/:id/stream', async (req, reply) => {
+    const { userId } = requireUser(req);
+    const { id } = req.params as { id: string };
+    await deviceMesh.assertOwnedDevice(userId, id);
+
+    const passthroughHeaders: Record<string, string | string[] | number> = {};
+    for (const [k, v] of Object.entries(reply.getHeaders())) {
+      if (v !== undefined) passthroughHeaders[k] = v;
+    }
+
+    reply.hijack();
+    reply.raw.writeHead(200, {
+      ...passthroughHeaders,
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+    });
+
+    let closeCb = () => {};
+    reply.raw.on('close', () => closeCb());
+
+    await deviceMesh.subscribeDeviceStream({
+      userId,
+      deviceId: id,
+      writeChunk: (chunk) => {
+        if (!reply.raw.destroyed && !reply.raw.writableEnded) {
+          reply.raw.write(chunk);
+        }
+      },
+      endResponse: () => {
+        if (!reply.raw.writableEnded) reply.raw.end();
+      },
+      onCloseRegister: (cb) => {
+        closeCb = cb;
+      },
+    });
+  });
+
+  app.get('/v1/devices/:id/commands/pending', async (req, reply) => {
+    const { userId } = requireUser(req);
+    const { id } = req.params as { id: string };
+    const commands = await deviceMesh.listPendingCommands(userId, id);
+    return reply.send({ commands });
+  });
+
+  app.post('/v1/devices/:id/commands', async (req, reply) => {
+    const { userId } = requireUser(req);
+    const { id } = req.params as { id: string };
+    const body = z
+      .object({
+        from_device_id: z.string().max(120).nullable().optional(),
+        command_type: z.string().min(1).max(80),
+        payload: z.record(z.any()).optional(),
+        wait_ms: z.number().int().min(0).max(25_000).optional(),
+      })
+      .parse(req.body);
+    const out = await deviceMesh.enqueueCommand(userId, id, body);
+    return reply.code(out.waited_completed ? 200 : 202).send({ ok: true, command: out.command });
+  });
+
+  app.get('/v1/devices/commands/:cmdId', async (req, reply) => {
+    const { userId } = requireUser(req);
+    const { cmdId } = req.params as { cmdId: string };
+    const command = await deviceMesh.getCommand(userId, cmdId);
+    return reply.send({ command });
+  });
+
+  app.post('/v1/devices/commands/:cmdId/result', async (req, reply) => {
+    const { userId } = requireUser(req);
+    const { cmdId } = req.params as { cmdId: string };
+    const body = z
+      .object({
+        status: z.enum(['running', 'completed', 'failed']),
+        result: z.record(z.any()).nullable().optional(),
+        error_message: z.string().max(2000).nullable().optional(),
+      })
+      .parse(req.body);
+    const command = await deviceMesh.submitCommandResult(userId, cmdId, body);
+    return reply.send({ ok: true, command });
   });
 
   return app;

@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.4.4] - 2026-12-16
+
+### Skydive Computer Use & Live Voice Conversation
+- **Skydive-Grade Desktop Control (`services/runtime/src/computer_use.rs`, `apps/desktop/src-tauri/src/lib.rs`, `ComputerOverlay.tsx`, `BotDesktopPanel.tsx`)**: Added ephemeral RAM-only perceptual 16×16 luma frame diffing, automatic physical mouse takeover detection (`>48px` pointer drift pauses AI until resumed), global Double-Escape (`Esc × 2`) emergency abort hook, adjustable cursor speed (`instant` / `guided`), and on-screen Skydive SVG annotations (circles, boxes, arrows, captions).
+- **Full-Duplex Live Voice (`voiceRecorder.ts`, `VoiceLivePanel.tsx`, `voice.rs`)**: Added Web Audio `AnalyserNode` RMS Voice Activity Detection (auto-send on natural pause), instant barge-in interruption stopping TTS playback cleanly on user speech, sentence-chunked TTS playback (`split_tts_sentences`), and EN/UZ/RU localization.
+
+### Android Companion APK, USB ADB Auto-Bridge & Cloud Device Mesh
+- **Official Android Companion App (`apps/android/`, `uz.geminibots.companion`)**: Native Kotlin Android 8–15 Companion APK with Contacts search, direct/dialer calling, SMS inbox read & multipart send, Camera Flashlight (`CameraManager.setTorchMode`), battery/charging telemetry, audio volume/clipboard/alarms/app launcher, optional notifications ring buffer, production `AccessibilityService` (`@p1..@pN`, synchronized `dispatchGesture`, API 30+ `takeScreenshot`), and Remote Windows PC Control over Cloud Relay with Android `SpeechRecognizer` + `TextToSpeech`.
+- **Automatic USB / Wireless ADB Bridge (`phone_bridge.rs`, `PhoneDockBar.tsx`)**: Auto-detects or installs official Google Android Platform Tools (`adb`), auto-forwards `tcp:43219` with zero-PIN Scoped Storage USB pairing, supports 1-click & opt-in USB auto APK install, Android 13–15 restricted accessibility setup helper, and `USB ADB -> Wi-Fi LAN -> Cloud Relay` failover routing.
+- **Bidirectional Cloud Device Mesh (`services/cloud/src/deviceMesh.ts`, `009_device_mesh.sql`, `device_mesh_sync.rs`)**: Added `user_id`-scoped `/v1/devices/*` registration, SSE command streaming, and bidirectional Phone <-> Windows PC execution.
+- **CI & Dual Release Pipeline (`.github/workflows/{ci,release}.yml`, `apps/web/`)**: Fixed `ci.yml` Node dependency install, added `test-android` & `build-android-apk` jobs, embedded `gemini-minis-companion.apk` in the Windows installer resources, and published `Gemini.Minis.Companion_1.4.4.apk` alongside `SHA256SUMS.txt` on GitHub Releases and the web landing page.
+
 ## [1.4.3] - 2026-12-15
 
 ### Cloud Run & Durable Sync

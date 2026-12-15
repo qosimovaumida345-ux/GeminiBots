@@ -1,4 +1,4 @@
-name: Release Windows Installer
+name: Release Windows Installer & Android APK
 
 on:
   push:
@@ -6,12 +6,53 @@ on:
       - "v*"
 
 jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: gradle
+
+      - name: Run Android tests and build Companion APK
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ secrets.ANDROID_KEYSTORE_PATH }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${VERSION#V}"
+          chmod +x apps/android/gradlew
+          cd apps/android
+          ./gradlew --no-daemon testDebugUnitTest assembleRelease
+          cd ../..
+          mkdir -p android-release-apk
+          APK_SRC=$(find apps/android/app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          test -n "$APK_SRC"
+          cp "$APK_SRC" "android-release-apk/Gemini.Minis.Companion_${VERSION}.apk"
+          ls -lh android-release-apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-companion-apk
+          path: android-release-apk/*.apk
+
   release-windows:
+    needs: [build-android-apk]
     permissions:
       contents: write
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-companion-apk
+          path: downloaded-apk
 
       - uses: actions/setup-node@v4
         with:
@@ -37,7 +78,7 @@ jobs:
           npm run test:cloud-worker
           npm run test:sandbox
 
-      - name: Build sidecar and NSIS Windows installer
+      - name: Build sidecar and NSIS Windows installer (with bundled Companion APK)
         shell: pwsh
         env:
           GEMINI_BOTS_GOOGLE_CLIENT_ID: ${{ secrets.GEMINI_BOTS_GOOGLE_CLIENT_ID }}
@@ -46,36 +87,38 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
-          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+          $apkSource = Get-ChildItem "downloaded-apk" -Filter "*.apk" | Select-Object -First 1
+          if (-not $apkSource) { throw "Downloaded Android Companion APK artifact missing" }
+          New-Item -ItemType Directory -Force "apps/desktop/src-tauri/resources" | Out-Null
+          Copy-Item $apkSource.FullName "apps/desktop/src-tauri/resources/gemini-minis-companion.apk" -Force
+
+          $useUpdater = -not [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)
+          if (-not $useUpdater) {
             Write-Warning "TAURI_SIGNING_PRIVATE_KEY secret is not configured; building NSIS installer without Tauri v2 updater .sig / latest.json artifacts."
             Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY -ErrorAction SilentlyContinue
             Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
-            $overridePath = Join-Path $env:TEMP "tauri-no-updater.json"
-            [System.IO.File]::WriteAllText($overridePath, '{"bundle":{"createUpdaterArtifacts":false}}', [System.Text.UTF8Encoding]::new($false))
-            npm run build:sidecar
-            if ($LASTEXITCODE -ne 0) { throw "build:sidecar failed with exit code $LASTEXITCODE" }
-            npm --prefix apps/desktop run tauri:build -- --config "$overridePath"
-            if ($LASTEXITCODE -ne 0) { throw "tauri:build failed with exit code $LASTEXITCODE" }
           } else {
             Write-Output "TAURI_SIGNING_PRIVATE_KEY detected; building NSIS installer with signed Tauri v2 updater artifacts."
             if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD)) {
               Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
             }
-            $tauriConf = Get-Content "apps/desktop/src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
-            if (-not $tauriConf.bundle.createUpdaterArtifacts) {
-              $overridePath = Join-Path $env:TEMP "tauri-enable-updater.json"
-              [System.IO.File]::WriteAllText($overridePath, '{"bundle":{"createUpdaterArtifacts":true}}', [System.Text.UTF8Encoding]::new($false))
-              npm run build:sidecar
-              if ($LASTEXITCODE -ne 0) { throw "build:sidecar failed with exit code $LASTEXITCODE" }
-              npm --prefix apps/desktop run tauri:build -- --config "$overridePath"
-              if ($LASTEXITCODE -ne 0) { throw "tauri:build failed with exit code $LASTEXITCODE" }
-            } else {
-              npm run build:installer
-              if ($LASTEXITCODE -ne 0) { throw "build:installer failed with exit code $LASTEXITCODE" }
-            }
           }
 
-      - name: Prepare SHA256SUMS, updater signature, and signing status
+          $overrideObj = [ordered]@{
+            bundle = [ordered]@{
+              createUpdaterArtifacts = $useUpdater
+              resources = @("resources/gemini-minis-companion.apk")
+            }
+          }
+          $overridePath = Join-Path $env:TEMP "tauri-release-override.json"
+          [System.IO.File]::WriteAllText($overridePath, ($overrideObj | ConvertTo-Json -Depth 5), [System.Text.UTF8Encoding]::new($false))
+
+          npm run build:sidecar
+          if ($LASTEXITCODE -ne 0) { throw "build:sidecar failed with exit code $LASTEXITCODE" }
+          npm --prefix apps/desktop run tauri:build -- --config "$overridePath"
+          if ($LASTEXITCODE -ne 0) { throw "tauri:build failed with exit code $LASTEXITCODE" }
+
+      - name: Prepare SHA256SUMS, APK asset, updater signature, and signing status
         shell: pwsh
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -83,19 +126,26 @@ jobs:
           $nsisDir = "apps/desktop/src-tauri/target/release/bundle/nsis"
           $exe = Get-ChildItem $nsisDir -Filter "*-setup.exe" | Select-Object -First 1
           if (-not $exe) { throw "NSIS setup EXE topilmadi" }
+          $apk = Get-ChildItem "downloaded-apk" -Filter "*.apk" | Select-Object -First 1
+          if (-not $apk) { throw "Android Companion APK topilmadi" }
+
           New-Item -ItemType Directory -Force release-assets | Out-Null
-          Copy-Item $exe.FullName "release-assets/$($exe.Name)"
-          Copy-Item "THIRD_PARTY_LICENSES.txt" "release-assets/THIRD_PARTY_LICENSES.txt"
-          Copy-Item "CHANGELOG.md" "release-assets/CHANGELOG.md"
-          $hash = (Get-FileHash "release-assets/$($exe.Name)" -Algorithm SHA256).Hash.ToLower()
-          "$hash  $($exe.Name)" | Out-File -Encoding ascii "release-assets/SHA256SUMS.txt"
+          Copy-Item $exe.FullName "release-assets/$($exe.Name)" -Force
+          Copy-Item $apk.FullName "release-assets/$($apk.Name)" -Force
+          Copy-Item "THIRD_PARTY_LICENSES.txt" "release-assets/THIRD_PARTY_LICENSES.txt" -Force
+          Copy-Item "CHANGELOG.md" "release-assets/CHANGELOG.md" -Force
+
+          $exeHash = (Get-FileHash "release-assets/$($exe.Name)" -Algorithm SHA256).Hash.ToLower()
+          $apkHash = (Get-FileHash "release-assets/$($apk.Name)" -Algorithm SHA256).Hash.ToLower()
+          $sumsContent = "$exeHash  $($exe.Name)`n$apkHash  $($apk.Name)`n"
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path "release-assets").Path "SHA256SUMS.txt"), $sumsContent, [System.Text.UTF8Encoding]::new($false))
 
           $sig = Get-ChildItem $nsisDir -Filter "*-setup.exe.sig" | Select-Object -First 1
           if (-not [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
             if (-not $sig) {
               throw "TAURI_SIGNING_PRIVATE_KEY was provided, but no *-setup.exe.sig artifact was produced in $nsisDir"
             }
-            Copy-Item $sig.FullName "release-assets/$($sig.Name)"
+            Copy-Item $sig.FullName "release-assets/$($sig.Name)" -Force
             Write-Output "Tauri v2 updater signature prepared: $($sig.Name)"
           } else {
             Write-Output "Tauri v2 updater status: skipped (.sig and latest.json omitted because TAURI_SIGNING_PRIVATE_KEY is empty)"
@@ -111,10 +161,11 @@ jobs:
           body_path: CHANGELOG.md
           files: |
             release-assets/*-setup.exe
+            release-assets/*.apk
             release-assets/SHA256SUMS.txt
             release-assets/THIRD_PARTY_LICENSES.txt
 
-      - name: Upload Tauri updater latest.json, verify SHA-256, and publish
+      - name: Upload Tauri updater latest.json, verify SHA-256 (EXE + APK), and publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh
@@ -185,12 +236,22 @@ jobs:
             Write-Warning "Skipping .sig and latest.json upload: TAURI_SIGNING_PRIVATE_KEY was not configured."
           }
 
-          gh release download $tag -p "*-setup.exe" -D verify-dl
+          New-Item -ItemType Directory -Force verify-dl | Out-Null
+          gh release download $tag -p "*-setup.exe" -p "*.apk" -D verify-dl
           if ($LASTEXITCODE -ne 0) { throw "gh release download failed with exit code $LASTEXITCODE" }
-          $dl = Get-ChildItem verify-dl -Filter "*-setup.exe" | Select-Object -First 1
-          $expected = (Get-Content release-assets/SHA256SUMS.txt).Split(' ')[0]
-          $actual = (Get-FileHash $dl.FullName -Algorithm SHA256).Hash.ToLower()
-          if ($expected -ne $actual) { throw "SHA-256 mismatch: $expected != $actual" }
+
+          $sumLines = Get-Content release-assets/SHA256SUMS.txt | Where-Object { $_.Trim() }
+          foreach ($assetPattern in @("*-setup.exe", "*.apk")) {
+            $dlFile = Get-ChildItem verify-dl -Filter $assetPattern | Select-Object -First 1
+            if (-not $dlFile) { throw "Verified download missing asset matching $assetPattern" }
+            $matchLine = $sumLines | Where-Object { $_ -match ([regex]::Escape($dlFile.Name) + '$') } | Select-Object -First 1
+            if (-not $matchLine) { throw "SHA256SUMS.txt missing entry for $($dlFile.Name)" }
+            $expected = ($matchLine -split '\s+')[0].Trim().ToLower()
+            $actual = (Get-FileHash $dlFile.FullName -Algorithm SHA256).Hash.ToLower()
+            if ($expected -ne $actual) { throw "SHA-256 mismatch for $($dlFile.Name): $expected != $actual" }
+            Write-Output "SHA-256 verified OK for $($dlFile.Name): $actual"
+          }
+
           gh release edit $tag --draft=false
           if ($LASTEXITCODE -ne 0) { throw "gh release edit --draft=false failed with exit code $LASTEXITCODE" }
 

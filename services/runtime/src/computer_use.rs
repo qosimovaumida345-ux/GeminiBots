@@ -8,6 +8,90 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AnnotationShape {
+    pub kind: String, // "circle" | "arrow" | "box" | "caption" | "step_badge"
+    #[serde(default)]
+    pub x: i32,
+    #[serde(default)]
+    pub y: i32,
+    #[serde(default)]
+    pub width: i32,
+    #[serde(default)]
+    pub height: i32,
+    #[serde(default)]
+    pub x2: i32,
+    #[serde(default)]
+    pub y2: i32,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub color: String,
+    #[serde(default = "default_annotation_ttl_ms")]
+    pub ttl_ms: u64,
+}
+
+fn default_annotation_ttl_ms() -> u64 {
+    3500
+}
+
+fn default_cursor_speed() -> String {
+    "instant".into()
+}
+
+/// Computes normalized mean absolute luma difference (0.0..=1.0) between two 16x16 grids.
+pub fn compute_frame_luma_diff(a: &[u8; 256], b: &[u8; 256]) -> f32 {
+    let total: u32 = a
+        .iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| (x as i32 - y as i32).unsigned_abs())
+        .sum();
+    (total as f32) / (256.0 * 255.0)
+}
+
+/// Samples a 16x16 BT.601 luma fingerprint from RGBA pixel data for fast change detection.
+pub fn compute_luma_grid_16x16_rgba(rgba: &[u8], width: u32, height: u32) -> [u8; 256] {
+    let mut grid = [0u8; 256];
+    if width == 0 || height == 0 || rgba.len() < 4 {
+        return grid;
+    }
+    for gy in 0..16u32 {
+        let py = ((gy * 2 + 1) * height) / 32;
+        for gx in 0..16u32 {
+            let px = ((gx * 2 + 1) * width) / 32;
+            let idx = ((py.min(height - 1) * width + px.min(width - 1)) as usize) * 4;
+            if idx + 2 < rgba.len() {
+                let r = rgba[idx] as u32;
+                let g = rgba[idx + 1] as u32;
+                let b = rgba[idx + 2] as u32;
+                grid[(gy * 16 + gx) as usize] = ((77 * r + 150 * g + 29 * b) >> 8) as u8;
+            }
+        }
+    }
+    grid
+}
+
+/// Returns true when physical cursor drifted further than `threshold_px` from expected agent cursor.
+pub fn detect_physical_mouse_takeover(
+    expected: (i32, i32),
+    actual: (i32, i32),
+    threshold_px: i32,
+) -> bool {
+    let dx = (actual.0 - expected.0) as i64;
+    let dy = (actual.1 - expected.1) as i64;
+    let thresh = threshold_px.max(8) as i64;
+    (dx * dx + dy * dy) > (thresh * thresh)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LiveFrameCache {
+    pub luma_grid: Option<[u8; 256]>,
+    pub data_url: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub captured_at: Option<std::time::Instant>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BotComputerState {
     pub active: bool,
@@ -53,6 +137,12 @@ pub struct BotComputerState {
     pub last_error: Option<String>,
     pub recent_actions: Vec<String>,
     pub updated_at: String,
+    #[serde(default = "default_cursor_speed")]
+    pub cursor_speed: String,
+    #[serde(default)]
+    pub paused_by_user_takeover: bool,
+    #[serde(default)]
+    pub annotations: Vec<AnnotationShape>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -75,6 +165,12 @@ pub struct BotComputerOverlayState {
     pub active_bot: String,
     pub last_error: Option<String>,
     pub verification_ok: Option<bool>,
+    #[serde(default = "default_cursor_speed")]
+    pub cursor_speed: String,
+    #[serde(default)]
+    pub paused_by_user_takeover: bool,
+    #[serde(default)]
+    pub annotations: Vec<AnnotationShape>,
 }
 
 impl From<&BotComputerState> for BotComputerOverlayState {
@@ -102,6 +198,9 @@ impl From<&BotComputerState> for BotComputerOverlayState {
             active_bot: s.active_bot_name.clone(),
             last_error: s.last_error.clone(),
             verification_ok: s.verification_ok,
+            cursor_speed: s.cursor_speed.clone(),
+            paused_by_user_takeover: s.paused_by_user_takeover,
+            annotations: s.annotations.clone(),
         }
     }
 }
@@ -360,6 +459,9 @@ impl Default for BotComputerState {
             last_error: None,
             recent_actions: Vec::new(),
             updated_at: Utc::now().to_rfc3339(),
+            cursor_speed: "instant".into(),
+            paused_by_user_takeover: false,
+            annotations: Vec::new(),
         }
     }
 }
@@ -505,6 +607,8 @@ pub struct BotDesktopManager {
     target_hwnd: Arc<Mutex<Option<isize>>>,
     target_meta: Arc<Mutex<Option<(u32, String)>>>,
     uia_cache: Arc<Mutex<UiaCoordCache>>,
+    last_agent_cursor: Arc<Mutex<Option<(i32, i32, std::time::Instant)>>>,
+    frame_cache: Arc<Mutex<LiveFrameCache>>,
 }
 
 impl BotDesktopManager {
@@ -522,6 +626,106 @@ impl BotDesktopManager {
             target_hwnd: Arc::new(Mutex::new(None)),
             target_meta: Arc::new(Mutex::new(None)),
             uia_cache: Arc::new(Mutex::new(UiaCoordCache::new())),
+            last_agent_cursor: Arc::new(Mutex::new(None)),
+            frame_cache: Arc::new(Mutex::new(LiveFrameCache::default())),
+        }
+    }
+
+    pub fn set_annotations(&self, annotations: Vec<AnnotationShape>) -> BotComputerState {
+        self.update_state(|s| {
+            s.annotations = annotations.into_iter().take(24).collect();
+        })
+    }
+
+    pub fn clear_annotations(&self) -> BotComputerState {
+        self.update_state(|s| {
+            s.annotations.clear();
+        })
+    }
+
+    pub fn set_cursor_speed(&self, speed: &str) -> BotComputerState {
+        let norm = if speed.eq_ignore_ascii_case("guided") {
+            "guided"
+        } else {
+            "instant"
+        };
+        self.update_state(|s| {
+            s.cursor_speed = norm.to_string();
+        })
+    }
+
+    pub fn record_agent_cursor_pos(&self, sx: i32, sy: i32) {
+        if let Ok(mut guard) = self.last_agent_cursor.lock() {
+            *guard = Some((sx, sy, std::time::Instant::now()));
+        }
+    }
+
+    pub fn clear_agent_cursor_tracking(&self) {
+        if let Ok(mut guard) = self.last_agent_cursor.lock() {
+            *guard = None;
+        }
+    }
+
+    pub fn check_physical_takeover(&self) -> Option<(i32, i32, i32, i32)> {
+        #[cfg(windows)]
+        {
+            let expected = {
+                let Ok(guard) = self.last_agent_cursor.lock() else {
+                    return None;
+                };
+                match *guard {
+                    Some((ex, ey, ts)) if ts.elapsed() <= std::time::Duration::from_millis(2500) => {
+                        (ex, ey)
+                    }
+                    _ => return None,
+                }
+            };
+            let st_active = self.state.lock().map(|s| s.active && !s.paused_by_user_takeover).unwrap_or(false);
+            if !st_active {
+                return None;
+            }
+            let mut pt = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+            let ok = unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt)
+            } != 0;
+            if ok && detect_physical_mouse_takeover(expected, (pt.x, pt.y), 48) {
+                self.clear_agent_cursor_tracking();
+                self.update_state(|s| {
+                    s.paused_by_user_takeover = true;
+                    s.phase = "paused".into();
+                    s.cursor_action = "idle".into();
+                    s.action_badge = "Paused: mouse moved manually".into();
+                });
+                return Some((expected.0, expected.1, pt.x, pt.y));
+            }
+        }
+        None
+    }
+
+    pub fn resume_from_takeover(&self) -> BotComputerState {
+        self.clear_agent_cursor_tracking();
+        self.update_state(|s| {
+            s.paused_by_user_takeover = false;
+            if s.phase == "paused" {
+                s.phase = "executing".into();
+            }
+            s.action_badge = "Resumed automation".into();
+        })
+    }
+
+    pub fn cache_ephemeral_frame(&self, data_url: String, width: u32, height: u32, luma_grid: [u8; 256]) {
+        if let Ok(mut fc) = self.frame_cache.lock() {
+            fc.data_url = Some(data_url);
+            fc.width = width;
+            fc.height = height;
+            fc.luma_grid = Some(luma_grid);
+            fc.captured_at = Some(std::time::Instant::now());
+        }
+    }
+
+    pub fn clear_ephemeral_frame(&self) {
+        if let Ok(mut fc) = self.frame_cache.lock() {
+            *fc = LiveFrameCache::default();
         }
     }
 
@@ -722,7 +926,51 @@ impl BotDesktopManager {
             .to_ascii_lowercase();
 
         if action == "close" {
+            self.clear_ephemeral_frame();
+            self.clear_agent_cursor_tracking();
+            self.clear_annotations();
             return self.close_session().await;
+        }
+
+        if action == "annotate" {
+            let shapes = args
+                .get("annotations")
+                .and_then(|v| serde_json::from_value::<Vec<AnnotationShape>>(v.clone()).ok())
+                .unwrap_or_else(|| {
+                    let single_kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("box").to_string();
+                    let label = args.get("label").or_else(|| args.get("text")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    vec![AnnotationShape {
+                        kind: single_kind,
+                        x: args.get("x").or_else(|| args.get("screen_x")).and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                        y: args.get("y").or_else(|| args.get("screen_y")).and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                        width: args.get("width").and_then(|v| v.as_i64()).unwrap_or(140) as i32,
+                        height: args.get("height").and_then(|v| v.as_i64()).unwrap_or(48) as i32,
+                        x2: args.get("x2").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                        y2: args.get("y2").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                        label,
+                        color: args.get("color").and_then(|v| v.as_str()).unwrap_or("#00f0ff").to_string(),
+                        ttl_ms: args.get("ttl_ms").and_then(|v| v.as_u64()).unwrap_or(3500),
+                    }]
+                });
+            let count = shapes.len();
+            let st = self.set_annotations(shapes);
+            self.push_action_log(format!("Overlay annotation ({count} shape(s))"));
+            return Ok(st);
+        }
+
+        if action == "clear_annotations" {
+            return Ok(self.clear_annotations());
+        }
+
+        if matches!(
+            action.as_str(),
+            "click" | "double_click" | "right_click" | "drag" | "type_text" | "set_text"
+        ) {
+            if let Some((ex, ey, ax, ay)) = self.check_physical_takeover() {
+                return Err(anyhow!(
+                    "Paused: user moved physical mouse manually from ({ex}, {ey}) to ({ax}, {ay}). Resume or confirm before continuing."
+                ));
+            }
         }
 
         if action == "wait_window" {
@@ -2011,6 +2259,12 @@ impl BotDesktopManager {
                 st.verified_text = outcome.verified_text;
                 st.verification_ok = outcome.verification_ok;
             });
+            if matches!(
+                action,
+                "click" | "double_click" | "right_click" | "move_cursor" | "drag" | "type_text" | "set_text"
+            ) {
+                self.record_agent_cursor_pos(next_st.screen_cursor_x, next_st.screen_cursor_y);
+            }
             Ok(next_st)
         }
     }
@@ -8561,5 +8815,49 @@ mod tests {
             assert_ne!(arrow_in.Anonymous.ki.dwFlags & 0x0001, 0);
             assert_eq!(letter_in.Anonymous.ki.dwFlags & 0x0001, 0);
         }
+    }
+
+    #[test]
+    fn skydive_luma_diff_takeover_and_annotations_work() {
+        let mut img_a = vec![0u8; 64 * 64 * 4];
+        for px in img_a.chunks_exact_mut(4) {
+            px[0] = 40;
+            px[1] = 80;
+            px[2] = 120;
+            px[3] = 255;
+        }
+        let grid_a = compute_luma_grid_16x16_rgba(&img_a, 64, 64);
+        assert!(compute_frame_luma_diff(&grid_a, &grid_a) < 1e-6);
+
+        let mut img_b = img_a.clone();
+        for px in img_b.chunks_exact_mut(4) {
+            px[0] = 240;
+            px[1] = 240;
+            px[2] = 240;
+        }
+        let grid_b = compute_luma_grid_16x16_rgba(&img_b, 64, 64);
+        assert!(compute_frame_luma_diff(&grid_a, &grid_b) > 0.5);
+
+        assert!(!detect_physical_mouse_takeover((500, 500), (520, 520), 48));
+        assert!(detect_physical_mouse_takeover((500, 500), (620, 500), 48));
+
+        let mgr = BotDesktopManager::new(PathBuf::from("."));
+        let st = mgr.set_annotations(vec![AnnotationShape {
+            kind: "circle".into(),
+            x: 120,
+            y: 220,
+            width: 80,
+            height: 80,
+            x2: 0,
+            y2: 0,
+            label: "Click Save".into(),
+            color: "#00f0ff".into(),
+            ttl_ms: 3000,
+        }]);
+        assert_eq!(st.annotations.len(), 1);
+        assert_eq!(mgr.overlay_state().annotations[0].label, "Click Save");
+        let st2 = mgr.set_cursor_speed("guided");
+        assert_eq!(st2.cursor_speed, "guided");
+        assert_eq!(mgr.clear_annotations().annotations.len(), 0);
     }
 }

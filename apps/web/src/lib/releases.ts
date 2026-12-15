@@ -31,6 +31,7 @@ export interface ResolvedReleaseInfo {
   releaseUrl: string;
   publishedAt: string | null;
   installer: GitHubReleaseAsset | null;
+  androidApk: GitHubReleaseAsset | null;
   checksumAsset: GitHubReleaseAsset | null;
   updaterManifest: GitHubReleaseAsset | null;
   signatureAsset: GitHubReleaseAsset | null;
@@ -69,6 +70,16 @@ export function selectWindowsInstallerAsset(
   if (setupExe) return setupExe;
   const fallbackExe = valid.find((a) => /\.exe$/i.test(a.name.trim()));
   return fallbackExe ?? null;
+}
+
+export function selectAndroidApkAsset(
+  assets: readonly GitHubReleaseAsset[] | undefined | null,
+): GitHubReleaseAsset | null {
+  if (!Array.isArray(assets) || assets.length === 0) return null;
+  const valid = assets.filter(
+    (a) => Boolean(a && typeof a.name === 'string' && isSafeHttpsUrl(a.browser_download_url)),
+  );
+  return valid.find((a) => /\.apk$/i.test(a.name.trim())) ?? null;
 }
 
 export function selectChecksumAsset(
@@ -170,6 +181,7 @@ export function extractReleaseHighlights(body: string | null | undefined, maxIte
 export function parseReleasePayload(payload: GitHubReleasePayload): ResolvedReleaseInfo {
   const assets = Array.isArray(payload.assets) ? payload.assets : [];
   const installer = selectWindowsInstallerAsset(assets);
+  const androidApk = selectAndroidApkAsset(assets);
   const checksumAsset = selectChecksumAsset(assets);
   const updaterManifest = selectUpdaterManifestAsset(assets);
   const signatureAsset = selectSignatureAsset(assets);
@@ -185,6 +197,7 @@ export function parseReleasePayload(payload: GitHubReleasePayload): ResolvedRele
     releaseUrl,
     publishedAt: payload.published_at ?? null,
     installer,
+    androidApk,
     checksumAsset,
     updaterManifest,
     signatureAsset,
@@ -194,6 +207,7 @@ export function parseReleasePayload(payload: GitHubReleasePayload): ResolvedRele
 }
 
 export const DEFAULT_RELEASE_HIGHLIGHTS: string[] = [
+  'v1.4.4 Skydive Computer Use, Live Voice & Android Companion APK: Ephemeral perceptual frame-diff + physical mouse takeover detection + Double-Escape abort, hands-free VAD voice with barge-in, official Android Companion APK (Contacts, Calling, SMS, Flashlight, Accessibility UI automation), auto USB ADB installer, and bidirectional Phone <-> Windows PC Cloud Device Mesh',
   'v1.4.3 Cloud Run & Computer Use Overhaul: Durable Cloud Run disconnect/reconnect recovery with Last-Event-ID SSE resume, explicit error surfacing in Mission Control & Chat, Windows 11 DPI/DWM multi-monitor Computer Use precision, bounded UIA ControlViewWalker, CDP direct viewport targeting, and SSE-driven streaming UI performance',
   'v1.4.2 Stability, Performance & Reliability Release: Condenses HTML/WAF block pages into 1-line errors, stops premature fake bot/council launches before real AI tool calls, restores disconnected Cloud run state seamlessly, trims winter UI compositor blur & SQLite artifact bloat, and adds Chrome AutomationControlled stealth flags + one-click Real Chrome Remote Debugging attach guidance',
   'Seamless Windows Auto-Update Migration & Chrome Direct AI Fix: Cleanly replaces legacy pre-rename Gemini Bots shortcuts & executables without losing data, fixes Direct AI (direct_model) Chrome FOREIGN KEY permission errors + Chrome 136+ safe-copy auto-clone, and prunes old SQLite backups',
@@ -206,11 +220,12 @@ export const DEFAULT_RELEASE_HIGHLIGHTS: string[] = [
 
 export const INITIAL_RELEASE_INFO: ResolvedReleaseInfo = {
   status: 'loading',
-  tagName: 'v1.4.3',
-  releaseName: 'Gemini Minis v1.4.3',
+  tagName: 'v1.4.4',
+  releaseName: 'Gemini Minis v1.4.4',
   releaseUrl: RELEASES_FALLBACK_URL,
   publishedAt: null,
   installer: null,
+  androidApk: null,
   checksumAsset: null,
   updaterManifest: null,
   signatureAsset: null,

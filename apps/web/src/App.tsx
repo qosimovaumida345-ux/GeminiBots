@@ -16,6 +16,7 @@ import {
   PlugZap,
   RefreshCw,
   ShieldCheck,
+  Smartphone,
   Terminal,
   X,
 } from 'lucide-react';
@@ -187,6 +188,21 @@ export function App() {
               >
                 <Download size={17} />
                 <span>Download for Windows (.exe)</span>
+              </a>
+
+              <a
+                href={release.androidApk?.browser_download_url || release.releaseUrl}
+                target={release.androidApk ? undefined : '_blank'}
+                rel={release.androidApk ? undefined : 'noreferrer'}
+                className="agy-btn agy-btn-tonal hero-cta-btn"
+                data-testid="hero-apk-btn"
+              >
+                <Smartphone size={16} />
+                <span>
+                  {release.androidApk
+                    ? `Android APK (${formatBytes(release.androidApk.size)})`
+                    : 'Android Companion (.apk)'}
+                </span>
               </a>
 
               <a href="#showcase-video" className="agy-btn agy-btn-tonal hero-cta-btn">

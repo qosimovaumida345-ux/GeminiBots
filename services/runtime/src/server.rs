@@ -221,6 +221,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/exports/html", post(api_export_conversation_html))
         .route("/api/updates/check", get(api_check_updates))
         .route("/api/runs", post(start_run))
+        .route("/api/runs/abort-active", post(api_abort_active_runs))
         .route("/api/runs/compare", post(api_runs_compare))
         .route("/api/runs/compare/:id/apply-winner", post(api_runs_compare_apply_winner))
         .route("/api/runs/queue", get(api_list_runs_queue))
@@ -343,6 +344,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/computer/action", post(api_computer_action))
         .route("/api/computer/visibility", post(api_computer_visibility))
         .route("/api/computer/close", post(api_computer_close))
+        .route("/api/computer/annotations", post(api_computer_set_annotations).delete(api_computer_clear_annotations))
+        .route("/api/computer/cursor-speed", post(api_computer_set_cursor_speed))
+        .route("/api/computer/resume-takeover", post(api_computer_resume_takeover))
         .route("/api/computer/windows", get(api_computer_windows))
         .route("/api/computer/apps", get(api_computer_apps))
         .route("/api/computer/capture", post(api_computer_capture))
@@ -438,6 +442,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/workflows/run", post(api_run_workflow))
         .route("/api/media/inspect", post(api_inspect_media))
         .route("/api/ci/watch", get(api_list_ci_watch).post(api_run_ci_watch))
+        .route("/api/phone/status", get(api_phone_status))
+        .route("/api/phone/settings", post(api_phone_settings))
+        .route("/api/phone/adb/install", post(api_phone_install_adb))
+        .route("/api/phone/adb/pair-wireless", post(api_phone_pair_wireless))
+        .route("/api/phone/adb/connect-wireless", post(api_phone_connect_wireless))
+        .route("/api/phone/apk/install", post(api_phone_install_apk))
+        .route("/api/phone/adb/setup-accessibility", post(api_phone_setup_accessibility))
+        .route("/api/phone/wifi/pair", post(api_phone_wifi_pair))
+        .route("/api/phone/action", post(api_phone_action))
         .layer(cors)
         .with_state(state)
 }
@@ -4983,6 +4996,204 @@ async fn api_computer_close(
     check_auth(&state, &headers)?;
     let st = state.runs.desktop.close_session().await.map_err(err_resp)?;
     Ok(Json(json!({ "state": st })))
+}
+
+async fn api_abort_active_runs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let reason = body
+        .as_ref()
+        .and_then(|Json(v)| v.get("reason").and_then(|r| r.as_str()))
+        .unwrap_or("operator_abort")
+        .to_string();
+    let canceled = state.runs.abort_active_runs(&reason).await;
+    Ok(Json(json!({ "ok": true, "reason": reason, "canceled_run_ids": canceled })))
+}
+
+async fn api_computer_set_annotations(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let shapes: Vec<crate::computer_use::AnnotationShape> = body
+        .get("annotations")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    let st = state.runs.desktop.set_annotations(shapes);
+    Ok(Json(json!({ "state": st })))
+}
+
+async fn api_computer_clear_annotations(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let st = state.runs.desktop.clear_annotations();
+    Ok(Json(json!({ "state": st })))
+}
+
+async fn api_computer_set_cursor_speed(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let speed = body.get("cursor_speed").and_then(|v| v.as_str()).unwrap_or("instant");
+    let st = state.runs.desktop.set_cursor_speed(speed);
+    Ok(Json(json!({ "state": st })))
+}
+
+async fn api_computer_resume_takeover(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let st = state.runs.desktop.resume_from_takeover();
+    Ok(Json(json!({ "state": st })))
+}
+
+async fn api_phone_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    Ok(Json(state.runs.phone_bridge.refresh_status().await))
+}
+
+async fn api_phone_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    if let Some(auto) = body.get("auto_install_apk").and_then(|v| v.as_bool()) {
+        state.runs.phone_bridge.set_auto_install_apk(auto).map_err(err_resp)?;
+    }
+    Ok(Json(state.runs.phone_bridge.refresh_status().await))
+}
+
+async fn api_phone_install_adb(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let out = state.runs.phone_bridge.install_adb_tools().await.map_err(err_resp)?;
+    Ok(Json(out))
+}
+
+async fn api_phone_pair_wireless(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let host_port = body.get("host_port").and_then(|v| v.as_str()).unwrap_or("");
+    let code = body.get("code").and_then(|v| v.as_str()).unwrap_or("");
+    let out = state
+        .runs
+        .phone_bridge
+        .pair_wireless_adb(host_port, code)
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(out))
+}
+
+async fn api_phone_connect_wireless(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let host_port = body.get("host_port").and_then(|v| v.as_str()).unwrap_or("");
+    let out = state
+        .runs
+        .phone_bridge
+        .connect_wireless_adb(host_port)
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(out))
+}
+
+async fn api_phone_install_apk(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let val = body.map(|Json(v)| v).unwrap_or(json!({}));
+    let serial = val.get("serial").and_then(|v| v.as_str());
+    let allow_dl = val.get("allow_download").and_then(|v| v.as_bool()).unwrap_or(true);
+    let out = state
+        .runs
+        .phone_bridge
+        .install_companion_apk(serial, allow_dl)
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(out))
+}
+
+async fn api_phone_setup_accessibility(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let val = body.map(|Json(v)| v).unwrap_or(json!({}));
+    let serial = val.get("serial").and_then(|v| v.as_str());
+    let grant = val
+        .get("grant_permissions")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let out = state
+        .runs
+        .phone_bridge
+        .setup_accessibility_via_adb(serial, grant)
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(out))
+}
+
+async fn api_phone_wifi_pair(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let ip = body.get("ip").and_then(|v| v.as_str()).unwrap_or("");
+    let port = body
+        .get("port")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u16::try_from(n).ok())
+        .unwrap_or(crate::phone_bridge::COMPANION_BRIDGE_PORT);
+    let pin = body.get("pin").and_then(|v| v.as_str()).unwrap_or("");
+    let name = body.get("name").and_then(|v| v.as_str());
+    let out = state
+        .runs
+        .phone_bridge
+        .pair_wifi_companion(ip, port, pin, name)
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(out))
+}
+
+async fn api_phone_action(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let op = body.get("op").and_then(|v| v.as_str()).unwrap_or("action");
+    let out = state
+        .runs
+        .phone_bridge
+        .execute_phone_tool(op, &body)
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(out))
 }
 
 async fn api_pet_status(

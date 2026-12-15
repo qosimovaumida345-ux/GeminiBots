@@ -11,6 +11,14 @@ services/runtime/target/
 apps/desktop/src-tauri/target/
 apps/desktop/src-tauri/gen/
 apps/desktop/src-tauri/binaries/*.exe
+apps/desktop/src-tauri/resources/*.apk
+
+# Android / Gradle
+apps/android/.gradle/
+apps/android/local.properties
+apps/android/**/build/
+*.keystore
+*.jks
 
 # Databases & backups
 *.db

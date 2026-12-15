@@ -1,10 +1,14 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
+import type { ComputerAnnotation } from '../lib/runtime';
 
 export interface ComputerOverlayState {
   active?: boolean;
   phase?: 'idle' | 'planning' | 'executing' | 'verifying' | 'error' | string;
   glow_mode?: 'none' | 'blue' | string;
+  cursor_speed?: 'instant' | 'guided' | string;
+  paused_by_user_takeover?: boolean;
+  annotations?: ComputerAnnotation[];
   cursor_x?: number;
   cursor_y?: number;
   screen_cursor_x?: number;
@@ -492,6 +496,16 @@ export const ComputerOverlay: React.FC<{ initialState?: ComputerOverlayState }> 
       : initialTransformRef.current || `translate3d(${cssX}px, ${cssY}px, 0)`,
   };
 
+  const annotDpr =
+    overlay.mon_scale && overlay.mon_scale > 0
+      ? overlay.mon_scale
+      : typeof window !== 'undefined'
+        ? window.devicePixelRatio || 1
+        : 1;
+  const annotOriginX = overlay.mon_x ?? overlay.monitor_origin_x ?? overlay.origin_x ?? 0;
+  const annotOriginY = overlay.mon_y ?? overlay.monitor_origin_y ?? overlay.origin_y ?? 0;
+  const annotations = Array.isArray(overlay.annotations) ? overlay.annotations : [];
+
   return (
     <div
       className="computer-overlay-root glow-blue"
@@ -504,12 +518,87 @@ export const ComputerOverlay: React.FC<{ initialState?: ComputerOverlayState }> 
         data-testid="computer-overlay-edge-frame"
       />
 
+      {annotations.length > 0 && (
+        <svg className="skydive-annotations-layer" data-testid="skydive-annotations-layer" aria-hidden="true">
+          <defs>
+            <marker id={`skydiveArrow_${uid}`} markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+              <path d="M0,0 L8,4 L0,8 Z" fill="#00F0FF" />
+            </marker>
+          </defs>
+          {annotations.map((ann, idx) => {
+            const x = Math.round((ann.x - annotOriginX) / annotDpr);
+            const y = Math.round((ann.y - annotOriginY) / annotDpr);
+            const stroke = ann.color || '#00F0FF';
+            const shape = (ann.shape || 'box').toLowerCase();
+            if (shape === 'circle') {
+              const r = Math.max(16, Math.round((ann.width || 48) / (2 * annotDpr)));
+              return (
+                <g key={ann.id || idx}>
+                  <circle cx={x} cy={y} r={r} fill="rgba(0, 240, 255, 0.1)" stroke={stroke} strokeWidth={2.5} />
+                  {ann.label && (
+                    <text x={x} y={y - r - 8} fill="#F8FAFC" fontSize="12" fontWeight="600" textAnchor="middle">
+                      {ann.label}
+                    </text>
+                  )}
+                </g>
+              );
+            }
+            if (shape === 'arrow') {
+              const x2 = Math.round(((ann.to_x ?? ann.x + 80) - annotOriginX) / annotDpr);
+              const y2 = Math.round(((ann.to_y ?? ann.y) - annotOriginY) / annotDpr);
+              return (
+                <g key={ann.id || idx}>
+                  <line
+                    x1={x}
+                    y1={y}
+                    x2={x2}
+                    y2={y2}
+                    stroke={stroke}
+                    strokeWidth={2.5}
+                    markerEnd={`url(#skydiveArrow_${uid})`}
+                  />
+                  {ann.label && (
+                    <text x={x} y={y - 8} fill="#F8FAFC" fontSize="12" fontWeight="600">
+                      {ann.label}
+                    </text>
+                  )}
+                </g>
+              );
+            }
+            if (shape === 'caption') {
+              return (
+                <text key={ann.id || idx} x={x} y={y} fill={stroke} fontSize="13" fontWeight="700">
+                  {ann.label || ''}
+                </text>
+              );
+            }
+            const w = Math.max(24, Math.round((ann.width || 120) / annotDpr));
+            const h = Math.max(20, Math.round((ann.height || 44) / annotDpr));
+            return (
+              <g key={ann.id || idx}>
+                <rect x={x} y={y} width={w} height={h} rx={8} fill="rgba(0, 240, 255, 0.08)" stroke={stroke} strokeWidth={2.5} />
+                {ann.label && (
+                  <text x={x} y={y - 6} fill="#F8FAFC" fontSize="12" fontWeight="600">
+                    {ann.label}
+                  </text>
+                )}
+              </g>
+            );
+          })}
+        </svg>
+      )}
+
       <div className="computer-overlay-hud" data-testid="computer-overlay-hud">
         <span className="overlay-status-dot blue" />
         <strong>{botLabel || 'Gemini'}</strong>
         <span className="overlay-phase-tag" data-testid="computer-overlay-phase-label">
           {phaseLabel}
         </span>
+        {overlay.paused_by_user_takeover && (
+          <span className="overlay-verify-fail" data-testid="overlay-takeover-badge">
+            Paused — Mouse Takeover
+          </span>
+        )}
         {overlay.phase === 'verifying' && overlay.verification_ok !== true && (
           <span className="overlay-action-pill">Verifying</span>
         )}
@@ -523,6 +612,7 @@ export const ComputerOverlay: React.FC<{ initialState?: ComputerOverlayState }> 
         {overlay.verification_ok === false && (
           <span className="overlay-verify-fail">Verification Retry</span>
         )}
+        <span className="overlay-action-pill">Esc × 2 to abort</span>
       </div>
 
       {showCursor && (

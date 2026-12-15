@@ -6820,3 +6820,186 @@ html[data-reduced-motion='true'] [data-winter-theme='true'] .modal-card {
   background: var(--chrome);
   border: 1px solid var(--border);
 }
+
+.skydive-annotations-layer {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.phone-dock-card {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(16, 21, 34, 0.92);
+  border: 1px solid rgba(0, 240, 255, 0.24);
+  font-size: 12px;
+}
+
+.phone-dock-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.phone-dock-title-group,
+.phone-dock-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.phone-auto-install-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.phone-dock-empty {
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.phone-device-list {
+  display: grid;
+  gap: 6px;
+}
+
+.phone-device-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+
+.phone-device-meta,
+.phone-device-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.phone-pair-drawer {
+  display: grid;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.phone-pair-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.phone-pair-input {
+  flex: 1 1 180px;
+  min-width: 140px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface, #0b0e16);
+  color: var(--text);
+  font-size: 11.5px;
+}
+
+.phone-pair-input.short {
+  flex: 0 0 132px;
+  min-width: 118px;
+}
+
+.phone-dock-notice {
+  font-size: 11.5px;
+  color: #38bdf8;
+}
+
+.voice-live-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 12px;
+  margin-bottom: 6px;
+  border-radius: 11px;
+  background: rgba(14, 21, 36, 0.94);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  font-size: 12px;
+  flex-wrap: wrap;
+}
+
+.voice-live-main,
+.voice-live-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.voice-live-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: #64748b;
+}
+
+.voice-live-dot.live {
+  background: #10b981;
+}
+
+.voice-live-dot.speaking {
+  background: #00f0ff;
+}
+
+.voice-rms-meter {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 12px;
+}
+
+.voice-rms-bar {
+  width: 3px;
+  height: 4px;
+  border-radius: 2px;
+  background: rgba(148, 163, 184, 0.35);
+  transition: height 80ms ease, background 80ms ease;
+}
+
+.voice-rms-bar.lit {
+  height: 12px;
+  background: #00f0ff;
+}
+
+.voice-live-status {
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
+.voice-live-transcript {
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #e2e8f0;
+  font-style: italic;
+}

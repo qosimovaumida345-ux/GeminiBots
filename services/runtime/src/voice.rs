@@ -148,6 +148,43 @@ fn build_offline_stt_transcript(raw_bytes: &[u8], fmt: &str, hint_lang: Option<&
     }
 }
 
+pub fn split_tts_sentences(text: &str) -> Vec<String> {
+    let normalized = text.replace("\r\n", "\n");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut chunks: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = trimmed.chars().collect();
+    let n = chars.len();
+    for i in 0..n {
+        let ch = chars[i];
+        current.push(ch);
+        let is_newline = ch == '\n';
+        let is_term = ch == '!' || ch == '?' || ch == '。' || ch == '！' || ch == '？';
+        let is_period = ch == '.' && {
+            let prev_digit = i > 0 && chars[i - 1].is_ascii_digit();
+            let next_digit = i + 1 < n && chars[i + 1].is_ascii_digit();
+            let next_space_or_end = i + 1 >= n || chars[i + 1].is_whitespace();
+            !(prev_digit && next_digit) && next_space_or_end
+        };
+        let char_count = current.chars().count();
+        if is_newline || is_term || is_period || (char_count >= 220 && ch.is_whitespace()) {
+            let piece = current.trim().to_string();
+            if !piece.is_empty() {
+                chunks.push(piece);
+            }
+            current.clear();
+        }
+    }
+    let tail = current.trim().to_string();
+    if !tail.is_empty() {
+        chunks.push(tail);
+    }
+    chunks
+}
+
 pub async fn synthesize_speech(
     db: &Database,
     model_id: Option<&str>,
@@ -745,5 +782,22 @@ mod tests {
             .is_err());
         let bad_wav = B64.encode(b"not a riff wav header payload");
         assert!(transcribe_audio(&db, &bad_wav, Some("wav"), None).await.is_err());
+    }
+
+    #[test]
+    fn splits_tts_sentences_preserving_version_decimals_and_long_clauses() {
+        let out = split_tts_sentences("Gemini Minis v1.4.4 tayyor! Telefon ulandi. Endi davom etamizmi?");
+        assert_eq!(
+            out,
+            vec![
+                "Gemini Minis v1.4.4 tayyor!".to_string(),
+                "Telefon ulandi.".to_string(),
+                "Endi davom etamizmi?".to_string(),
+            ]
+        );
+        let long_input = "soz ".repeat(75);
+        let chunked = split_tts_sentences(&long_input);
+        assert!(chunked.len() >= 2);
+        assert!(chunked.iter().all(|c| c.chars().count() <= 240));
     }
 }

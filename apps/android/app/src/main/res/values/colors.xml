@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="canvas_bg">#090A0F</color>
+    <color name="surface_bg">#12151E</color>
+    <color name="surface_border">#252B3B</color>
+    <color name="accent_cyan">#00F0FF</color>
+    <color name="accent_violet">#8B5CF6</color>
+    <color name="accent_emerald">#10B981</color>
+    <color name="accent_amber">#F59E0B</color>
+    <color name="accent_red">#EF4444</color>
+    <color name="text_primary">#F8FAFC</color>
+    <color name="text_muted">#94A3B8</color>
+</resources>

@@ -14,12 +14,31 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: npm
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: services/runtime
-      - run: cargo test --manifest-path services/runtime/Cargo.toml
+          workspaces: |
+            services/runtime
+            apps/desktop/src-tauri
+      - run: npm install
+      - run: npm run test:runtime
       - run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+
+  test-android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: gradle
+      - name: Run Android Companion JVM unit tests and build debug APK
+        run: |
+          chmod +x apps/android/gradlew
+          cd apps/android
+          ./gradlew --no-daemon testDebugUnitTest assembleDebug
 
   test-node-surfaces:
     runs-on: windows-latest

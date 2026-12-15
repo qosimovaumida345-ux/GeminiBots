@@ -1,4 +1,4 @@
-export const APP_VERSION = '1.4.3';
+export const APP_VERSION = '1.4.4';
 
 export type ExecutionMode = 'plan_only' | 'execute';
 export type PermissionProfile = 'ask_every_time' | 'auto_approve' | 'full_access';
@@ -1205,6 +1205,107 @@ export class RuntimeApiClient {
 
   async closeComputer(): Promise<{ state: BotComputerState }> {
     return this.req('/api/computer/close', { method: 'POST' });
+  }
+
+  async abortActiveRuns(reason = 'double_escape'): Promise<{ aborted_runs: number }> {
+    return this.req('/api/runs/abort-active', {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    });
+  }
+
+  async setComputerCursorSpeed(
+    cursorSpeed: 'instant' | 'guided',
+  ): Promise<{ ok: boolean; state: BotComputerState }> {
+    return this.req('/api/computer/cursor-speed', {
+      method: 'POST',
+      body: JSON.stringify({ cursor_speed: cursorSpeed }),
+    });
+  }
+
+  async resumeComputerTakeover(): Promise<{ ok: boolean; state: BotComputerState }> {
+    return this.req('/api/computer/resume-takeover', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  }
+
+  async setComputerAnnotations(
+    annotations: ComputerAnnotation[],
+  ): Promise<{ ok: boolean; state: BotComputerState }> {
+    return this.req('/api/computer/annotations', {
+      method: 'POST',
+      body: JSON.stringify({ annotations }),
+    });
+  }
+
+  async clearComputerAnnotations(): Promise<{ ok: boolean; state: BotComputerState }> {
+    return this.req('/api/computer/annotations', { method: 'DELETE' });
+  }
+
+  async getPhoneStatus(): Promise<PhoneStatusSnapshot> {
+    return this.req('/api/phone/status');
+  }
+
+  async updatePhoneSettings(
+    autoInstallApk: boolean,
+  ): Promise<{ ok: boolean; auto_install_apk: boolean; status: PhoneStatusSnapshot }> {
+    return this.req('/api/phone/settings', {
+      method: 'POST',
+      body: JSON.stringify({ auto_install_apk: autoInstallApk }),
+    });
+  }
+
+  async installAdb(): Promise<{ ok: boolean; adb_path: string; status: PhoneStatusSnapshot }> {
+    return this.req('/api/phone/adb/install', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  }
+
+  async pairWirelessAdb(hostPort: string, code: string): Promise<any> {
+    return this.req('/api/phone/adb/pair-wireless', {
+      method: 'POST',
+      body: JSON.stringify({ host_port: hostPort, code }),
+    });
+  }
+
+  async connectWirelessAdb(hostPort: string): Promise<any> {
+    return this.req('/api/phone/adb/connect-wireless', {
+      method: 'POST',
+      body: JSON.stringify({ host_port: hostPort }),
+    });
+  }
+
+  async installPhoneApk(serial?: string, allowDownload = true): Promise<any> {
+    return this.req('/api/phone/apk/install', {
+      method: 'POST',
+      body: JSON.stringify({ serial: serial || undefined, allow_download: allowDownload }),
+    });
+  }
+
+  async setupPhoneAccessibility(serial?: string, grantPermissions = true): Promise<any> {
+    return this.req('/api/phone/adb/setup-accessibility', {
+      method: 'POST',
+      body: JSON.stringify({
+        serial: serial || undefined,
+        grant_permissions: grantPermissions,
+      }),
+    });
+  }
+
+  async pairWifiPhone(ip: string, pin: string, port = 43219, name?: string): Promise<any> {
+    return this.req('/api/phone/wifi/pair', {
+      method: 'POST',
+      body: JSON.stringify({ ip, port, pin, name: name || undefined }),
+    });
+  }
+
+  async runPhoneAction(payload: Record<string, any>): Promise<any> {
+    return this.req('/api/phone/action', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
   }
 
   async getPetStatus(): Promise<PetStatusInfo> {
@@ -3334,11 +3435,60 @@ export interface VoiceTranscriptResult {
   upstream: string;
 }
 
+export interface ComputerAnnotation {
+  id?: string;
+  shape: 'circle' | 'box' | 'arrow' | 'caption' | string;
+  x: number;
+  y: number;
+  width?: number;
+  height?: number;
+  to_x?: number;
+  to_y?: number;
+  label?: string;
+  color?: string;
+}
+
+export interface PhoneDeviceInfo {
+  id: string;
+  serial?: string | null;
+  name: string;
+  model: string;
+  android_version?: string | null;
+  adb_state?: string | null;
+  battery_pct?: number | null;
+  charging: boolean;
+  torch_on?: boolean | null;
+  local_ip?: string | null;
+  lan_port: number;
+  companion_installed: boolean;
+  companion_version?: string | null;
+  companion_reachable: boolean;
+  accessibility_enabled: boolean;
+  cloud_device_id?: string | null;
+  cloud_online: boolean;
+  preferred_transport: 'usb_adb' | 'wifi_lan' | 'cloud_relay' | 'offline' | string;
+  available_transports: string[];
+  foreground_app?: string | null;
+  last_seen_at: string;
+}
+
+export interface PhoneStatusSnapshot {
+  adb_installed: boolean;
+  adb_path?: string | null;
+  apk_available: boolean;
+  apk_path?: string | null;
+  auto_install_apk: boolean;
+  devices: PhoneDeviceInfo[];
+}
+
 export interface BotComputerState {
   active: boolean;
   mode: 'browser' | 'win32_desktop' | string;
   phase?: 'idle' | 'planning' | 'executing' | 'verifying' | 'error' | string;
   glow_mode?: 'none' | 'blue' | string;
+  cursor_speed?: 'instant' | 'guided' | string;
+  paused_by_user_takeover?: boolean;
+  annotations?: ComputerAnnotation[];
   desktop_name: string;
   visible_in_ui: boolean;
   active_window_title: string;

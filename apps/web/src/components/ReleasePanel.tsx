@@ -13,6 +13,7 @@ import {
   PlugZap,
   RefreshCw,
   ShieldCheck,
+  Smartphone,
   Terminal,
 } from 'lucide-react';
 import {
@@ -28,7 +29,7 @@ interface Props {
   release: ResolvedReleaseInfo;
 }
 
-type DownloadChannelTab = 'windows' | 'verify' | 'updater' | 'source';
+type DownloadChannelTab = 'windows' | 'android' | 'verify' | 'updater' | 'source';
 
 const BUNDLE_MODULES = [
   {
@@ -160,6 +161,16 @@ export const ReleasePanel: React.FC<Props> = ({ release }) => {
         <button
           type="button"
           role="tab"
+          aria-selected={activeTab === 'android'}
+          className={`os-nav-pill ${activeTab === 'android' ? 'is-active' : ''}`}
+          onClick={() => setActiveTab('android')}
+        >
+          <Smartphone size={15} />
+          <span>Android APK</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
           aria-selected={activeTab === 'verify'}
           className={`os-nav-pill ${activeTab === 'verify' ? 'is-active' : ''}`}
           onClick={() => setActiveTab('verify')}
@@ -228,6 +239,21 @@ export const ReleasePanel: React.FC<Props> = ({ release }) => {
             </span>
           </a>
 
+          <a
+            href={release.androidApk?.browser_download_url || release.releaseUrl}
+            target={release.androidApk ? undefined : '_blank'}
+            rel={release.androidApk ? undefined : 'noreferrer'}
+            className="agy-btn agy-btn-tonal"
+            data-testid="release-apk-btn"
+          >
+            <Smartphone size={16} />
+            <span>
+              {release.androidApk
+                ? `Android Companion APK (${formatBytes(release.androidApk.size)})`
+                : 'Android Companion (.apk)'}
+            </span>
+          </a>
+
           {release.checksumAsset && (
             <a
               href={release.checksumAsset.browser_download_url}
@@ -280,14 +306,18 @@ export const ReleasePanel: React.FC<Props> = ({ release }) => {
                 ? 'Build from Source'
                 : activeTab === 'updater'
                   ? 'Signed Tauri v2 Auto-Updater'
-                  : 'Verify Installer Checksum (SHA256)'}
+                  : activeTab === 'android'
+                    ? 'Android Companion APK & USB Auto-Install'
+                    : 'Verify Installer Checksum (SHA256)'}
             </h3>
             <span className="nav-version-chip num-tabular">
               {activeTab === 'source'
-                ? 'Rust + Node 22'
+                ? 'Rust + Node 22 + Kotlin'
                 : activeTab === 'updater'
                   ? '.sig + latest.json'
-                  : 'PowerShell / CMD'}
+                  : activeTab === 'android'
+                    ? 'Android 8–15 · USB/Wi-Fi/Cloud'
+                    : 'PowerShell / CMD'}
             </span>
           </div>
         </div>
@@ -305,6 +335,27 @@ export const ReleasePanel: React.FC<Props> = ({ release }) => {
               >
                 {copiedKey === 'git' ? <Check size={14} /> : <Copy size={14} />}
                 <span>{copiedKey === 'git' ? 'Copied' : 'Copy'}</span>
+              </button>
+            </div>
+          </div>
+        ) : activeTab === 'android' ? (
+          <div className="code-snippet-stack">
+            <div className="code-snippet-label">Automatic USB ADB Install or Direct APK Sideload</div>
+            <div className="code-snippet-box">
+              <code>{`adb install -r "${release.androidApk?.name || 'Gemini.Minis.Companion_1.4.4.apk'}"`}</code>
+              <button
+                type="button"
+                className="code-copy-btn"
+                onClick={() =>
+                  void copyCommand(
+                    'apk-adb',
+                    `adb install -r "${release.androidApk?.name || 'Gemini.Minis.Companion_1.4.4.apk'}"`,
+                  )
+                }
+                aria-label="Copy ADB install command"
+              >
+                {copiedKey === 'apk-adb' ? <Check size={14} /> : <Copy size={14} />}
+                <span>{copiedKey === 'apk-adb' ? 'Copied' : 'Copy'}</span>
               </button>
             </div>
           </div>

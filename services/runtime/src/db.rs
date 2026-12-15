@@ -642,6 +642,26 @@ CREATE TABLE IF NOT EXISTS ci_watch_sessions (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_ci_watch_scope ON ci_watch_sessions(workspace_scope, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS phone_devices (
+    id TEXT PRIMARY KEY,
+    serial TEXT,
+    name TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    android_version TEXT,
+    battery_pct INTEGER,
+    charging INTEGER NOT NULL DEFAULT 0,
+    local_ip TEXT,
+    lan_port INTEGER NOT NULL DEFAULT 43219,
+    pair_token TEXT NOT NULL DEFAULT '',
+    cloud_device_id TEXT,
+    companion_installed INTEGER NOT NULL DEFAULT 0,
+    companion_version TEXT,
+    accessibility_enabled INTEGER NOT NULL DEFAULT 0,
+    last_transport TEXT NOT NULL DEFAULT 'usb_adb',
+    last_seen_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_phone_devices_seen ON phone_devices(last_seen_at DESC);
 "#;
 
 impl Database {

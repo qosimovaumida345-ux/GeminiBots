@@ -12,6 +12,38 @@ use tauri_plugin_shell::ShellExt;
 
 pub const HANDS_FREE_HOTKEY_LABEL: &str = "Ctrl+Shift+Space";
 pub const SCREEN_GUIDE_HOTKEY_LABEL: &str = "Alt+X";
+pub static OVERLAY_ACTIVE_GLOBAL: AtomicBool = AtomicBool::new(false);
+
+/// Detects rapid double-Escape presses within a configurable window (Skydive-style emergency abort).
+#[derive(Debug, Default)]
+pub struct DoubleEscapeDetector {
+    first_press_ms: Option<u64>,
+    window_ms: u64,
+}
+
+impl DoubleEscapeDetector {
+    pub fn new(window_ms: u64) -> Self {
+        Self {
+            first_press_ms: None,
+            window_ms: window_ms.max(150),
+        }
+    }
+
+    pub fn record_press_at(&mut self, now_ms: u64) -> bool {
+        if let Some(prev) = self.first_press_ms {
+            if now_ms.saturating_sub(prev) <= self.window_ms {
+                self.first_press_ms = None;
+                return true;
+            }
+        }
+        self.first_press_ms = Some(now_ms);
+        false
+    }
+
+    pub fn reset(&mut self) {
+        self.first_press_ms = None;
+    }
+}
 
 pub fn build_handsfree_hotkey_payload() -> serde_json::Value {
     serde_json::json!({
@@ -772,6 +804,7 @@ fn process_overlay_state_value(
         });
 
         let payload = enrich_overlay_payload(st, mon_bounds, false);
+        OVERLAY_ACTIVE_GLOBAL.store(true, Ordering::SeqCst);
 
         if !*was_visible {
             exclude_window_from_capture(&overlay);
@@ -784,6 +817,7 @@ fn process_overlay_state_value(
             let _ = overlay.emit("computer-overlay-state", payload);
         }
     } else if *was_visible {
+        OVERLAY_ACTIVE_GLOBAL.store(false, Ordering::SeqCst);
         let payload = enrich_overlay_payload(st, None, true);
         let _ = overlay.emit("computer-overlay-state", payload);
         let _ = overlay.hide();
@@ -838,6 +872,7 @@ fn is_pet_visible(app: tauri::AppHandle) -> bool {
 
 #[tauri::command]
 fn set_computer_overlay_visible(app: tauri::AppHandle, visible: bool) -> Result<bool, String> {
+    OVERLAY_ACTIVE_GLOBAL.store(visible, Ordering::SeqCst);
     if let Some(overlay) = app.get_webview_window("computer-overlay") {
         let _ = overlay.set_ignore_cursor_events(true);
         if visible {
@@ -1106,6 +1141,66 @@ pub fn run() {
 
             // 1. Spawn the bundled Rust runtime sidecar + attach Windows Job Object + pass parent PID
             let _ = spawn_sidecar_process(handle, &conn_state);
+
+            // 1b. Background Skydive-style Double-Escape emergency abort watcher while overlay is active
+            #[cfg(windows)]
+            {
+                let esc_app = handle.clone();
+                let esc_conn = conn_state.clone();
+                std::thread::spawn(move || {
+                    use std::time::{SystemTime, UNIX_EPOCH};
+                    let mut detector = DoubleEscapeDetector::new(450);
+                    let mut was_down = false;
+                    loop {
+                        if esc_conn.quitting.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        if !OVERLAY_ACTIVE_GLOBAL.load(Ordering::Relaxed) {
+                            detector.reset();
+                            was_down = false;
+                            std::thread::sleep(std::time::Duration::from_millis(220));
+                            continue;
+                        }
+                        let is_down = unsafe {
+                            (windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x1B)
+                                & (0x8000u16 as i16))
+                                != 0
+                        };
+                        if is_down && !was_down {
+                            let now_ms = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_millis() as u64)
+                                .unwrap_or(0);
+                            if detector.record_press_at(now_ms) {
+                                OVERLAY_ACTIVE_GLOBAL.store(false, Ordering::SeqCst);
+                                let _ = esc_app.emit(
+                                    "computer-double-escape-abort",
+                                    serde_json::json!({ "reason": "double_escape" }),
+                                );
+                                let abort_base = esc_conn.base_url.trim_end_matches('/').to_string();
+                                let abort_tok = esc_conn.token.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    if let Ok(c) = reqwest::Client::builder()
+                                        .timeout(std::time::Duration::from_secs(3))
+                                        .build()
+                                    {
+                                        let url = format!("{abort_base}/api/runs/abort-active");
+                                        let _ = c
+                                            .post(&url)
+                                            .header("Authorization", format!("Bearer {abort_tok}"))
+                                            .header("Content-Type", "application/json")
+                                            .body("{\"reason\":\"double_escape\"}")
+                                            .send()
+                                            .await;
+                                    }
+                                });
+                            }
+                        }
+                        was_down = is_down;
+                        std::thread::sleep(std::time::Duration::from_millis(40));
+                    }
+                });
+            }
 
             // 2. Create floating transparent frameless always-on-top Desktop Pet Companion window
             let pet_w = 260.0f64;
@@ -1553,5 +1648,17 @@ mod tests {
         let payload = build_handsfree_hotkey_payload();
         assert_eq!(payload["hotkey"], "Ctrl+Shift+Space");
         assert_eq!(payload["source"], "global_hotkey");
+    }
+
+    #[test]
+    fn double_escape_detector_triggers_within_window_and_resets() {
+        let mut det = DoubleEscapeDetector::new(450);
+        assert!(!det.record_press_at(1000));
+        assert!(det.record_press_at(1320));
+        // Resets immediately after firing so a 3rd key doesn't spuriously re-trigger
+        assert!(!det.record_press_at(1450));
+        // Expired gap (>450ms) starts fresh window
+        assert!(!det.record_press_at(2100));
+        assert!(det.record_press_at(2400));
     }
 }

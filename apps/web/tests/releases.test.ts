@@ -6,6 +6,7 @@ import {
   formatReleaseDate,
   parseReleasePayload,
   RELEASES_FALLBACK_URL,
+  selectAndroidApkAsset,
   selectChecksumAsset,
   selectSignatureAsset,
   selectUpdaterManifestAsset,
@@ -89,6 +90,20 @@ describe('GitHub Release asset selection', () => {
       },
     ];
     expect(selectWindowsInstallerAsset(minisAssets)?.name).toBe('Gemini.Minis_1.3.0_x64-setup.exe');
+
+    const dualAssets: GitHubReleaseAsset[] = [
+      {
+        name: 'Gemini.Minis_1.4.4_x64-setup.exe',
+        size: 50_000_000,
+        browser_download_url: 'https://github.com/qosimovaumida345-ux/GeminiBots/releases/download/v1.4.4/Gemini.Minis_1.4.4_x64-setup.exe',
+      },
+      {
+        name: 'Gemini.Minis.Companion_1.4.4.apk',
+        size: 4_700_000,
+        browser_download_url: 'https://github.com/qosimovaumida345-ux/GeminiBots/releases/download/v1.4.4/Gemini.Minis.Companion_1.4.4.apk',
+      },
+    ];
+    expect(selectAndroidApkAsset(dualAssets)?.name).toBe('Gemini.Minis.Companion_1.4.4.apk');
   });
 });
 
@@ -115,20 +130,26 @@ describe('Formatting & payload parsing', () => {
 
   it('parses full release payloads and handles missing installer fallback', () => {
     const parsed = parseReleasePayload({
-      tag_name: 'v0.9.0',
-      name: 'Gemini Bots v0.9.0',
-      html_url: 'https://github.com/qosimovaumida345-ux/GeminiBots/releases/tag/v0.9.0',
-      published_at: '2026-11-30T00:00:00Z',
+      tag_name: 'v1.4.4',
+      name: 'Gemini Minis v1.4.4',
+      html_url: 'https://github.com/qosimovaumida345-ux/GeminiBots/releases/tag/v1.4.4',
+      published_at: '2026-12-16T00:00:00Z',
       assets: [
         {
-          name: 'Gemini.Bots_0.9.0_x64-setup.exe',
+          name: 'Gemini.Minis_1.4.4_x64-setup.exe',
           size: 45_000_000,
-          browser_download_url: 'https://github.com/qosimovaumida345-ux/GeminiBots/releases/download/v0.9.0/Gemini.Bots_0.9.0_x64-setup.exe',
+          browser_download_url: 'https://github.com/qosimovaumida345-ux/GeminiBots/releases/download/v1.4.4/Gemini.Minis_1.4.4_x64-setup.exe',
+        },
+        {
+          name: 'Gemini.Minis.Companion_1.4.4.apk',
+          size: 4_700_000,
+          browser_download_url: 'https://github.com/qosimovaumida345-ux/GeminiBots/releases/download/v1.4.4/Gemini.Minis.Companion_1.4.4.apk',
         },
       ],
     });
     expect(parsed.status).toBe('ready');
-    expect(parsed.tagName).toBe('v0.9.0');
+    expect(parsed.tagName).toBe('v1.4.4');
+    expect(parsed.androidApk?.name).toBe('Gemini.Minis.Companion_1.4.4.apk');
 
     const missingExe = parseReleasePayload({
       tag_name: 'v0.9.0',
