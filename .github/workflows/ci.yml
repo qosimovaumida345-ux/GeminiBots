@@ -23,6 +23,11 @@ jobs:
             apps/desktop/src-tauri
       - run: npm install
       - run: cargo test --manifest-path services/runtime/Cargo.toml -- --test-threads=1
+      - name: Stage test placeholders for Tauri build script
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force apps/desktop/src-tauri/binaries, apps/desktop/dist | Out-Null
+          New-Item -ItemType File -Force apps/desktop/src-tauri/binaries/gemini-bots-runtime-x86_64-pc-windows-msvc.exe, apps/desktop/dist/index.html | Out-Null
       - run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
 
   test-android:
