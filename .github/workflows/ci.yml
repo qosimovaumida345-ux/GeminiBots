@@ -22,7 +22,7 @@ jobs:
             services/runtime
             apps/desktop/src-tauri
       - run: npm install
-      - run: npm run test:runtime
+      - run: cargo test --manifest-path services/runtime/Cargo.toml -- --test-threads=1
       - run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
 
   test-android:

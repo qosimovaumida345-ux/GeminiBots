@@ -130,14 +130,15 @@ jobs:
           if (-not $apk) { throw "Android Companion APK topilmadi" }
 
           New-Item -ItemType Directory -Force release-assets | Out-Null
-          Copy-Item $exe.FullName "release-assets/$($exe.Name)" -Force
+          $exeAssetName = $exe.Name -replace ' ', '.'
+          Copy-Item $exe.FullName "release-assets/$exeAssetName" -Force
           Copy-Item $apk.FullName "release-assets/$($apk.Name)" -Force
           Copy-Item "THIRD_PARTY_LICENSES.txt" "release-assets/THIRD_PARTY_LICENSES.txt" -Force
           Copy-Item "CHANGELOG.md" "release-assets/CHANGELOG.md" -Force
 
-          $exeHash = (Get-FileHash "release-assets/$($exe.Name)" -Algorithm SHA256).Hash.ToLower()
+          $exeHash = (Get-FileHash "release-assets/$exeAssetName" -Algorithm SHA256).Hash.ToLower()
           $apkHash = (Get-FileHash "release-assets/$($apk.Name)" -Algorithm SHA256).Hash.ToLower()
-          $sumsContent = "$exeHash  $($exe.Name)`n$apkHash  $($apk.Name)`n"
+          $sumsContent = "$exeHash  $exeAssetName`n$apkHash  $($apk.Name)`n"
           [System.IO.File]::WriteAllText((Join-Path (Resolve-Path "release-assets").Path "SHA256SUMS.txt"), $sumsContent, [System.Text.UTF8Encoding]::new($false))
 
           $sig = Get-ChildItem $nsisDir -Filter "*-setup.exe.sig" | Select-Object -First 1
@@ -145,8 +146,9 @@ jobs:
             if (-not $sig) {
               throw "TAURI_SIGNING_PRIVATE_KEY was provided, but no *-setup.exe.sig artifact was produced in $nsisDir"
             }
-            Copy-Item $sig.FullName "release-assets/$($sig.Name)" -Force
-            Write-Output "Tauri v2 updater signature prepared: $($sig.Name)"
+            $sigAssetName = $sig.Name -replace ' ', '.'
+            Copy-Item $sig.FullName "release-assets/$sigAssetName" -Force
+            Write-Output "Tauri v2 updater signature prepared: $sigAssetName"
           } else {
             Write-Output "Tauri v2 updater status: skipped (.sig and latest.json omitted because TAURI_SIGNING_PRIVATE_KEY is empty)"
           }
@@ -237,14 +239,15 @@ jobs:
           }
 
           New-Item -ItemType Directory -Force verify-dl | Out-Null
-          gh release download $tag -p "*-setup.exe" -p "*.apk" -D verify-dl
+          gh release download $tag -p "*-setup.exe" -p "*.apk" -D verify-dl --clobber
           if ($LASTEXITCODE -ne 0) { throw "gh release download failed with exit code $LASTEXITCODE" }
 
           $sumLines = Get-Content release-assets/SHA256SUMS.txt | Where-Object { $_.Trim() }
           foreach ($assetPattern in @("*-setup.exe", "*.apk")) {
             $dlFile = Get-ChildItem verify-dl -Filter $assetPattern | Select-Object -First 1
             if (-not $dlFile) { throw "Verified download missing asset matching $assetPattern" }
-            $matchLine = $sumLines | Where-Object { $_ -match ([regex]::Escape($dlFile.Name) + '$') } | Select-Object -First 1
+            $normName = $dlFile.Name -replace ' ', '.'
+            $matchLine = $sumLines | Where-Object { ($_.Trim() -replace ' ', '.') -match ([regex]::Escape($normName) + '$') } | Select-Object -First 1
             if (-not $matchLine) { throw "SHA256SUMS.txt missing entry for $($dlFile.Name)" }
             $expected = ($matchLine -split '\s+')[0].Trim().ToLower()
             $actual = (Get-FileHash $dlFile.FullName -Algorithm SHA256).Hash.ToLower()

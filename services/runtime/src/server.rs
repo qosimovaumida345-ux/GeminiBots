@@ -7927,6 +7927,9 @@ async fn api_kill_port(
     check_auth(&state, &headers)?;
     let pid = b.pid;
     let runtime_pid = std::process::id();
+    if let Err(msg) = is_safe_pid_to_kill(pid, runtime_pid, "") {
+        return Err((StatusCode::FORBIDDEN, Json(json!({ "error": msg }))));
+    }
     let list = tokio::task::spawn_blocking(move || list_listening_ports_os(&Default::default()))
         .await
         .map_err(|e| err_resp(e.into()))?;
@@ -14109,6 +14112,7 @@ rl.on('line', (line) => {
 
     #[tokio::test]
     async fn v105_workspace_removal_chrome_ext_and_screen_guide_roundtrip() {
+        let _clip_guard = crate::computer_use::CLIPBOARD_TEST_LOCK.lock().await;
         let dir = tempdir().unwrap();
         let mut st = test_app_state(dir.path());
         st.auth_token = Some("tok_v105".into());

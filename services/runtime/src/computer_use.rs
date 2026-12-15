@@ -2785,6 +2785,10 @@ pub fn write_windows_clipboard_text(text: &str) -> Result<()> {
     }
 }
 
+#[cfg(test)]
+pub(crate) static CLIPBOARD_TEST_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
 fn pick_free_local_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|l| l.local_addr())
@@ -8686,10 +8690,9 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[test]
-    fn clipboard_write_and_read_roundtrip() {
-        static CLIPBOARD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = CLIPBOARD_LOCK.lock().unwrap();
+    #[tokio::test]
+    async fn clipboard_write_and_read_roundtrip() {
+        let _guard = crate::computer_use::CLIPBOARD_TEST_LOCK.lock().await;
         let sentinel = "GeminiBots_M1_Clipboard_Test_12345";
         write_windows_clipboard_text(sentinel).unwrap();
         let read_back = read_windows_clipboard_text(&[], true).unwrap();
