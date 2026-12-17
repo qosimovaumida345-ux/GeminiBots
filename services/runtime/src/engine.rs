@@ -23,9 +23,10 @@ use crate::models::{
 };
 use crate::orchestrator::{list_all_bots, resolve_bot_for_target, TaskScheduler, WorkerTaskSpec};
 use crate::providers::{
-    chat_completion_stream, chat_completion_stream_with_reasoning,
-    explain_images_with_vision_model, model_supports_vision, resolve_studio_model_route,
-    ChatMessagePayload, StreamDelta, ToolCallSpec, ToolDefinition,
+    chat_completion_stream, chat_completion_stream_with_options,
+    chat_completion_stream_with_reasoning, explain_images_with_vision_model,
+    model_supports_vision, resolve_studio_model_route, ChatMessagePayload,
+    CompletionRequestOptions, StreamDelta, ToolCallSpec, ToolDefinition,
 };
 use crate::search::search_and_verify;
 use crate::security::{dunce_canonicalize, resolve_within_workspace, sha256_bytes, sha256_file};
@@ -767,6 +768,7 @@ pub struct RunTelemetry {
     pub saw_post_edit_verify: bool,
     pub saw_verify_ui_after_edit: bool,
     pub saw_council_debate: bool,
+    pub pending_skydive_frame: Option<(String, String)>,
 }
 
 pub struct ApprovalWaiter {
@@ -2462,7 +2464,7 @@ impl RunManager {
                     let mut props = serde_json::Map::new();
                     let base = json!({
                         "mode": { "type": "string", "enum": ["win32_desktop", "browser"] },
-                        "action": { "type": "string", "enum": ["discover_apps", "capture_screen", "launch_app", "wait_window", "attach_window", "list_windows", "open_url", "search_web", "snapshot", "move_cursor", "click", "double_click", "right_click", "drag", "type_text", "set_text", "press_key", "hotkey", "scroll", "clipboard", "annotate", "clear_annotations", "handover", "close"] },
+                        "action": { "type": "string", "enum": ["discover_apps", "capture_screen", "launch_app", "wait_window", "attach_window", "list_windows", "open_url", "search_web", "snapshot", "move_cursor", "click", "double_click", "right_click", "drag", "type_text", "set_text", "press_key", "hotkey", "scroll", "glide_scroll", "stop_glide", "clipboard", "annotate", "clear_annotations", "handover", "close"] },
                         "annotations": { "type": "array", "items": { "type": "object" } },
                         "cursor_speed": { "type": "string", "enum": ["instant", "guided"] },
                         "label": { "type": "string" },
@@ -3917,7 +3919,7 @@ impl RunManager {
             match act.as_str() {
                 "discover_apps" | "capture_screen" | "snapshot" | "list_windows"
                 | "attach_window" | "wait_window" | "move_cursor"
-                | "scroll" | "handover" | "close" => true,
+                | "scroll" | "glide_scroll" | "stop_glide" | "handover" | "close" => true,
                 "clipboard" => step
                     .get("op")
                     .and_then(|v| v.as_str())
@@ -6423,9 +6425,13 @@ impl RunManager {
                         let mut batch_misses = 0u64;
                         let mut batch_invalidations = 0u64;
                         let mut stopped_on_error = false;
+                        let mut batch_jumped = false;
+                        let mut jump_reason: Option<String> = None;
                         let mut batch_ok = true;
                         let mut segment: Vec<Value> = Vec::new();
                         let mut step_offset = 0usize;
+                        let _ = provider_id;
+                        self.desktop.start_skydive_live_feed();
 
                         for (idx, step) in raw_actions.iter().enumerate() {
                             let act = step
@@ -6506,6 +6512,10 @@ impl RunManager {
                             batch_hits += seg_out.batch_cache_hits;
                             batch_misses += seg_out.batch_cache_misses;
                             batch_invalidations += seg_out.batch_cache_invalidations;
+                            if seg_out.batch_jumped {
+                                batch_jumped = true;
+                                jump_reason = seg_out.jump_reason.clone();
+                            }
                             if !seg_out.ok {
                                 batch_ok = false;
                                 stopped_on_error = seg_out.stopped_on_error;
@@ -6519,7 +6529,32 @@ impl RunManager {
                         let st = self.desktop.get_state();
                         let uia_cache = self.desktop.uia_cache_stats();
                         let mut frame_artifact_id: Option<String> = None;
-                        let mut visual_analysis: Option<String> = None;
+                        let explicit_skip_vision = cu_args
+                            .get("skip_vision")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                            || cu_args
+                                .get("skip_screenshot")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                        if !explicit_skip_vision {
+                            if let Ok(snap) = self.desktop.latest_skydive_frame(batch_jumped).await {
+                                let note = format!(
+                                    "window='{}' cursor=({},{}) size={}x{} diff={:.3} changed={}",
+                                    st.active_window_title.replace('"', ""),
+                                    st.screen_cursor_x,
+                                    st.screen_cursor_y,
+                                    snap.width,
+                                    snap.height,
+                                    snap.luma_diff,
+                                    snap.frame_changed
+                                );
+                                if let Ok(mut tm) = self.run_telemetry.lock() {
+                                    let t = tm.entry(run_id.to_string()).or_default();
+                                    t.pending_skydive_frame = Some((snap.data_url, note));
+                                }
+                            }
+                        }
                         if let Some(ref data_url) = st.screenshot_data_url {
                             let b64_opt = data_url
                                 .split_once(";base64,")
@@ -6542,33 +6577,6 @@ impl RunManager {
                                         Some(st.screen_cursor_y),
                                         &png_bytes,
                                     );
-                                }
-                            }
-                            let explicit_skip_vision = cu_args
-                                .get("skip_vision")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false)
-                                || cu_args
-                                    .get("skip_screenshot")
-                                    .and_then(|v| v.as_bool())
-                                    .unwrap_or(false);
-                            let verified_text_ok = st.verification_ok == Some(true)
-                                && st.verified_text.as_deref().is_some_and(|t| !t.trim().is_empty());
-                            if !explicit_skip_vision
-                                && !verified_text_ok
-                                && (provider_id == "gemini_studio" || crate::google_auth::has_cloud_or_google_auth(&self.db))
-                            {
-                                if let Ok(Ok(desc)) = tokio::time::timeout(
-                                    std::time::Duration::from_secs(12),
-                                    explain_images_with_vision_model(
-                                        &self.db,
-                                        &[("computer_screen.png".to_string(), data_url.clone())],
-                                        "Describe the active window, focused UI control, readable text, and outcome after the computer_use batch. Be brief and factual.",
-                                    ),
-                                )
-                                .await
-                                {
-                                    visual_analysis = Some(desc);
                                 }
                             }
                         }
@@ -6632,13 +6640,15 @@ impl RunManager {
                             "total_steps": total_steps,
                             "completed_steps": all_steps.len(),
                             "stopped_on_error": stopped_on_error,
+                            "batch_jumped": batch_jumped,
+                            "jump_reason": jump_reason,
                             "steps": all_steps,
                             "uia_cache": uia_cache,
                             "batch_cache_hits": batch_hits,
                             "batch_cache_misses": batch_misses,
                             "batch_cache_invalidations": batch_invalidations,
                             "frame_artifact_id": frame_artifact_id,
-                            "visual_analysis": visual_analysis,
+                            "skydive": self.desktop.skydive_telemetry_snapshot(),
                             "final_state": final_state_json,
                         });
                         (serde_json::to_string_pretty(&payload)?, frame_artifact_id, None)
@@ -6725,6 +6735,7 @@ impl RunManager {
                         if action_name == "close" {
                             let _ = self.desktop.set_phase("idle", "none", "Closing desktop overlay", Some(bot_name));
                         } else {
+                            self.desktop.start_skydive_live_feed();
                             let req_phase = cu_args
                                 .get("phase")
                                 .and_then(|v| v.as_str())
@@ -6747,8 +6758,36 @@ impl RunManager {
                             );
                         }
                         let st = self.desktop.execute_action(&cu_args).await?;
-                        let mut visual_analysis: Option<String> = None;
                         let mut frame_artifact_id: Option<String> = None;
+                        let explicit_skip_vision = cu_args
+                            .get("skip_vision")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                            || cu_args
+                                .get("skip_screenshot")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                        let _ = provider_id;
+                        if !explicit_skip_vision && action_name != "close" {
+                            let force_snap = matches!(action_name, "capture_screen" | "snapshot" | "launch_app" | "open_url" | "search_web");
+                            if let Ok(snap) = self.desktop.latest_skydive_frame(force_snap).await {
+                                if snap.frame_changed || force_snap {
+                                    let note = format!(
+                                        "window='{}' cursor=({},{}) size={}x{} diff={:.3}",
+                                        st.active_window_title.replace('"', ""),
+                                        st.screen_cursor_x,
+                                        st.screen_cursor_y,
+                                        snap.width,
+                                        snap.height,
+                                        snap.luma_diff
+                                    );
+                                    if let Ok(mut tm) = self.run_telemetry.lock() {
+                                        let t = tm.entry(run_id.to_string()).or_default();
+                                        t.pending_skydive_frame = Some((snap.data_url, note));
+                                    }
+                                }
+                            }
+                        }
                         if let Some(ref data_url) = st.screenshot_data_url {
                             let b64_opt = data_url
                                 .split_once(";base64,")
@@ -6771,46 +6810,6 @@ impl RunManager {
                                         Some(st.screen_cursor_y),
                                         &png_bytes,
                                     );
-                                }
-                            }
-                            let explicit_skip_vision = cu_args
-                                .get("skip_vision")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false)
-                                || cu_args
-                                    .get("skip_screenshot")
-                                    .and_then(|v| v.as_bool())
-                                    .unwrap_or(false);
-                            let verified_text_ok = st.verification_ok == Some(true)
-                                && st.verified_text.as_deref().is_some_and(|t| !t.trim().is_empty());
-                            let has_rich_accessibility = st.mode == "browser"
-                                && st.accessibility_summary.trim().len() >= 80;
-                            let wants_vision = !explicit_skip_vision
-                                && match action_name {
-                                    "capture_screen" | "snapshot" | "launch_app" | "open_url" | "search_web" => true,
-                                    "type_text" | "set_text" => !verified_text_ok && !has_rich_accessibility,
-                                    "attach_window" | "click" | "double_click" => {
-                                        !verified_text_ok && !has_rich_accessibility
-                                    }
-                                    _ => false,
-                                };
-                            if wants_vision
-                                && (provider_id == "gemini_studio" || crate::google_auth::has_cloud_or_google_auth(&self.db))
-                            {
-                                if let Ok(Ok(desc)) = tokio::time::timeout(
-                                    std::time::Duration::from_secs(12),
-                                    explain_images_with_vision_model(
-                                        &self.db,
-                                        &[("computer_screen.png".to_string(), data_url.clone())],
-                                        &format!(
-                                            "Describe the active window, focused UI control, readable text inside editor/boxes, and clickable controls after action '{}'. Be brief and factual.",
-                                            action_name
-                                        ),
-                                    ),
-                                )
-                                .await
-                                {
-                                    visual_analysis = Some(desc);
                                 }
                             }
                         }
@@ -6875,9 +6874,7 @@ impl RunManager {
                             if let Some(fid) = &frame_artifact_id {
                                 map.insert("frame_artifact_id".into(), json!(fid));
                             }
-                            if let Some(va) = visual_analysis {
-                                map.insert("visual_analysis".into(), json!(va));
-                            }
+                            map.insert("skydive".into(), self.desktop.skydive_telemetry_snapshot());
                         }
                         (serde_json::to_string_pretty(&concise)?, frame_artifact_id, None)
                     }
@@ -10691,7 +10688,8 @@ impl RunManager {
         );
         if computer_active {
             harness_context_parts.push(
-                "COMPUTER USE REAL WINDOWS DESKTOP RULE (/computer): Execute directly with `computer_use` on Step 1 without pausing for a long prose plan (only call `update_plan` on complex 4+ step flows while ALSO invoking the first `computer_use` call in the same turn). To open an app, call computer_use(action='discover_apps', query=...) or computer_use(action='launch_app', app=...). To interact with web elements inside Chrome/Edge, prefer passing a CSS `selector` (which uses CDP DOM without stealing focus) rather than fragile pixel coordinates. To inspect the screen, call capture_screen or snapshot. Pass skip_vision=true when UIA/DOM state already confirms the action.".into(),
+                "SKYDIVE REAL-TIME COMPUTER USE (/computer): Operate at high speed using zero-thinking action batches. Emit multi-step `computer_use(action='batch', actions=[...])` chains directly on Step 1 without long prose or hesitation. Prefer UIA `@e` refs, Chrome CDP CSS `selector`, `launch_app`, and `glide_scroll` / `stop_glide`. You receive a warm `<skydive_live_frame>` after state changes automatically (pass `skip_screenshot=true` on intermediate clicks/typing). Never pause unnecessarily between steps; react directly when `batch_jumped=true`."
+                    .into(),
             );
         }
         if ws_path_opt.is_some() {
@@ -11522,7 +11520,18 @@ impl RunManager {
                 );
             }
 
-            let step_reasoning_effort: String = if adaptive_mode {
+            let in_computer_fast_gear = !matches!(init_live_mode, ExecutionMode::PlanOnly)
+                && (computer_active
+                    || self
+                        .run_telemetry
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&run_id).map(|t| t.saw_computer_use))
+                        .unwrap_or(false));
+
+            let step_reasoning_effort: String = if in_computer_fast_gear {
+                "off".to_string()
+            } else if adaptive_mode {
                 let has_uninspected_prompt_files = !prompt_file_refs.is_empty()
                     && prompt_file_refs.iter().any(|f| {
                         !inspected_paths
@@ -11570,9 +11579,13 @@ impl RunManager {
             let _pruned_tool_outputs = prune_aged_tool_outputs(&mut msgs, model_ctx_limit, 6, 0.45);
 
             let step_max_tokens = req.max_tokens.map(|m| m as u64).unwrap_or_else(|| {
-                resolve_studio_model_route(&step_model_id)
-                    .max_output_tokens
-                    .max(16_384)
+                if in_computer_fast_gear {
+                    2048
+                } else {
+                    resolve_studio_model_route(&step_model_id)
+                        .max_output_tokens
+                        .max(16_384)
+                }
             });
 
             let _ = self.emit_event(
@@ -11610,7 +11623,7 @@ impl RunManager {
                 self.harness
                     .active_tools_for_run(&run_id, &tools, defer_tools_enabled)
             };
-            let stream_fut = chat_completion_stream_with_reasoning(
+            let stream_fut = chat_completion_stream_with_options(
                 &self.db,
                 &req.provider_id,
                 &step_model_id,
@@ -11618,7 +11631,10 @@ impl RunManager {
                 &step_tools,
                 step_max_tokens,
                 req.temperature,
-                Some(step_reasoning_effort.as_str()),
+                CompletionRequestOptions {
+                    reasoning_effort: Some(step_reasoning_effort.as_str()),
+                    disable_thinking: in_computer_fast_gear,
+                },
                 |delta| {
                     let elapsed = step_llm_start.elapsed().as_millis() as u64;
                     if let Ok(mut g) = ttft_c1.lock() {
@@ -12827,6 +12843,43 @@ impl RunManager {
                                 });
                             }
                         }
+                    }
+                }
+            }
+            let pending_frame_opt = self
+                .run_telemetry
+                .lock()
+                .ok()
+                .and_then(|mut m| m.get_mut(&run_id).and_then(|t| t.pending_skydive_frame.take()));
+            if !canceled_mid_turn {
+                if let Some((frame_url, frame_note)) = pending_frame_opt {
+                    for prev_m in msgs.iter_mut() {
+                        if prev_m.role == "user" && prev_m.content.starts_with("<skydive_live_frame") {
+                            prev_m.content_parts = None;
+                        }
+                    }
+                    let xml_note = format!("<skydive_live_frame {frame_note}/>");
+                    if model_supports_vision(&step_model_id) {
+                        msgs.push(ChatMessagePayload {
+                            role: "user".into(),
+                            content: xml_note.clone(),
+                            reasoning_content: None,
+                            content_parts: Some(vec![
+                                json!({ "type": "text", "text": xml_note }),
+                                json!({ "type": "image_url", "image_url": { "url": frame_url } }),
+                            ]),
+                            tool_call_id: None,
+                            tool_calls: None,
+                        });
+                    } else {
+                        msgs.push(ChatMessagePayload {
+                            role: "user".into(),
+                            content: xml_note,
+                            reasoning_content: None,
+                            content_parts: None,
+                            tool_call_id: None,
+                            tool_calls: None,
+                        });
                     }
                 }
             }

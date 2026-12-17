@@ -3071,7 +3071,8 @@ select {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px 10px;
   padding: 6px 14px;
   border-bottom: 1px solid rgba(59, 130, 246, 0.28);
   background: rgba(17, 22, 34, 0.92);
@@ -3083,9 +3084,15 @@ select {
 .live-os-status-main {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
   min-width: 0;
-  flex: 1;
+  flex: 1 1 280px;
+}
+
+.live-os-status-main .badge {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .live-os-status-text {
@@ -6930,6 +6937,86 @@ html[data-reduced-motion='true'] [data-winter-theme='true'] .modal-card {
 .phone-dock-notice {
   font-size: 11.5px;
   color: #38bdf8;
+}
+
+.phone-qr-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px;
+  border-radius: 10px;
+  background: rgba(9, 10, 15, 0.72);
+  border: 1px solid rgba(0, 240, 255, 0.22);
+  flex-wrap: wrap;
+}
+
+.phone-qr-svg-box {
+  width: 138px;
+  height: 138px;
+  padding: 6px;
+  border-radius: 10px;
+  background: #ffffff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.phone-qr-img {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.phone-qr-loading {
+  background: rgba(15, 23, 42, 0.8);
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.phone-qr-meta {
+  display: grid;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.phone-qr-meta strong {
+  color: var(--text);
+  font-size: 12.5px;
+}
+
+.phone-qr-endpoints {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--accent-blue);
+}
+
+.phone-offline-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--text-muted);
+  padding-top: 4px;
+  border-top: 1px dashed var(--border);
+}
+
+.live-os-steer-form {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.live-os-steer-input {
+  width: 138px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 7px;
+  border: 1px solid rgba(0, 240, 255, 0.28);
+  background: rgba(9, 10, 15, 0.85);
+  color: var(--text);
+  font-size: 11px;
 }
 
 .voice-live-bar {

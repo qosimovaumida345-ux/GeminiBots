@@ -347,6 +347,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/computer/annotations", post(api_computer_set_annotations).delete(api_computer_clear_annotations))
         .route("/api/computer/cursor-speed", post(api_computer_set_cursor_speed))
         .route("/api/computer/resume-takeover", post(api_computer_resume_takeover))
+        .route("/api/computer/skydive/start", post(api_computer_skydive_start))
+        .route("/api/computer/skydive/stop", post(api_computer_skydive_stop))
+        .route("/api/computer/live-frame", get(api_computer_live_frame))
+        .route("/api/computer/voice-onset", post(api_computer_voice_onset))
         .route("/api/computer/windows", get(api_computer_windows))
         .route("/api/computer/apps", get(api_computer_apps))
         .route("/api/computer/capture", post(api_computer_capture))
@@ -450,6 +454,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/phone/apk/install", post(api_phone_install_apk))
         .route("/api/phone/adb/setup-accessibility", post(api_phone_setup_accessibility))
         .route("/api/phone/wifi/pair", post(api_phone_wifi_pair))
+        .route("/api/phone/wifi/discover", post(api_phone_wifi_discover))
+        .route("/api/phone/qr-session", get(api_phone_qr_session))
+        .route("/api/phone/devices/forget", post(api_phone_devices_forget))
         .route("/api/phone/action", post(api_phone_action))
         .layer(cors)
         .with_state(state)
@@ -4962,11 +4969,14 @@ async fn api_computer_action(
             "total_steps": batch.total_steps,
             "completed_steps": batch.completed_steps,
             "stopped_on_error": batch.stopped_on_error,
+            "batch_jumped": batch.batch_jumped,
+            "jump_reason": batch.jump_reason,
             "steps": batch.steps,
             "uia_cache": batch.uia_cache,
             "batch_cache_hits": batch.batch_cache_hits,
             "batch_cache_misses": batch.batch_cache_misses,
             "batch_cache_invalidations": batch.batch_cache_invalidations,
+            "skydive": state.runs.desktop.skydive_telemetry_snapshot(),
             "state": batch.final_state,
         })));
     }
@@ -5054,6 +5064,83 @@ async fn api_computer_resume_takeover(
     check_auth(&state, &headers)?;
     let st = state.runs.desktop.resume_from_takeover();
     Ok(Json(json!({ "state": st })))
+}
+
+async fn api_computer_skydive_start(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let st = state.runs.desktop.start_skydive_live_feed();
+    Ok(Json(json!({
+        "ok": true,
+        "state": st,
+        "skydive": state.runs.desktop.skydive_telemetry_snapshot(),
+    })))
+}
+
+async fn api_computer_skydive_stop(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let st = state.runs.desktop.stop_skydive_live_feed();
+    Ok(Json(json!({
+        "ok": true,
+        "state": st,
+        "skydive": state.runs.desktop.skydive_telemetry_snapshot(),
+    })))
+}
+
+async fn api_computer_live_frame(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let snap = state
+        .runs
+        .desktop
+        .latest_skydive_frame(false)
+        .await
+        .map_err(err_resp)?;
+    let telem = state.runs.desktop.skydive_telemetry_snapshot();
+    let st = state.runs.desktop.get_state();
+    Ok(Json(json!({
+        "ok": true,
+        "active": st.active,
+        "skydive_live": st.skydive_live,
+        "fps": st.stream_fps,
+        "width": snap.width,
+        "height": snap.height,
+        "jpeg_bytes": snap.jpeg_bytes,
+        "jpeg_kb": (snap.jpeg_bytes + 1023) / 1024,
+        "luma_diff": snap.luma_diff,
+        "frame_changed": snap.frame_changed,
+        "window_title": snap.window_title,
+        "cursor_x": st.screen_cursor_x,
+        "cursor_y": st.screen_cursor_y,
+        "captured_at": snap.captured_at,
+        "skydive": telem,
+        "data_url": snap.data_url,
+    })))
+}
+
+async fn api_computer_voice_onset(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let hold_ms = body
+        .as_ref()
+        .and_then(|Json(v)| v.get("hold_ms").and_then(|m| m.as_u64()))
+        .unwrap_or(1500);
+    let st = state.runs.desktop.notify_voice_onset(hold_ms);
+    Ok(Json(json!({
+        "ok": true,
+        "state": st,
+        "skydive": state.runs.desktop.skydive_telemetry_snapshot(),
+    })))
 }
 
 async fn api_phone_status(
@@ -5191,6 +5278,56 @@ async fn api_phone_action(
         .runs
         .phone_bridge
         .execute_phone_tool(op, &body)
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(out))
+}
+
+async fn api_phone_qr_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let out = state
+        .runs
+        .phone_bridge
+        .create_qr_pairing_session(crate::phone_bridge::DESKTOP_LAN_MESH_PORT)
+        .map_err(err_resp)?;
+    Ok(Json(out))
+}
+
+async fn api_phone_devices_forget(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let device_id = body
+        .as_ref()
+        .and_then(|Json(v)| v.get("device_id").and_then(|s| s.as_str()))
+        .map(String::from);
+    let all_offline = body
+        .as_ref()
+        .and_then(|Json(v)| v.get("all_offline").and_then(|b| b.as_bool()))
+        .unwrap_or(false);
+    let out = state
+        .runs
+        .phone_bridge
+        .forget_device(device_id.as_deref(), all_offline)
+        .await
+        .map_err(err_resp)?;
+    Ok(Json(out))
+}
+
+async fn api_phone_wifi_discover(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let out = state
+        .runs
+        .phone_bridge
+        .discover_wifi_phones()
         .await
         .map_err(err_resp)?;
     Ok(Json(out))
@@ -14372,5 +14509,111 @@ rl.on('line', (line) => {
         assert_eq!(acc_res["price_label"], "Free");
         let acc_raw = acc_res.to_string();
         assert!(!acc_raw.contains("Tekin"), "Cloud account response leaked Uzbek 'Tekin': {acc_raw}");
+    }
+
+    #[tokio::test]
+    async fn skydive_live_frame_voice_onset_and_qr_lan_claim_endpoints_work() {
+        let dir = tempdir().unwrap();
+        let state = test_app_state(dir.path());
+        let app = build_router(state.clone());
+
+        // 1. Skydive live start / stop / voice onset / live-frame
+        let (st_start, start_res) = json_req(&app, "POST", "/api/computer/skydive/start", None).await;
+        assert_eq!(st_start, StatusCode::OK);
+        assert_eq!(start_res["ok"], true);
+        assert_eq!(start_res["skydive"]["skydive_live"], true);
+
+        let (st_voice, voice_res) = json_req(&app, "POST", "/api/computer/voice-onset", Some(json!({ "hold_ms": 1100 }))).await;
+        assert_eq!(st_voice, StatusCode::OK);
+        assert_eq!(voice_res["skydive"]["voice_hold_active"], true);
+
+        let (st_lf, lf_res) = json_req(&app, "GET", "/api/computer/live-frame", None).await;
+        if cfg!(windows) {
+            assert_eq!(st_lf, StatusCode::OK);
+            assert_eq!(lf_res["ok"], true);
+            assert!(lf_res["data_url"].as_str().unwrap_or("").starts_with("data:image/jpeg;base64,"));
+        }
+
+        let (st_stop, stop_res) = json_req(&app, "POST", "/api/computer/skydive/stop", None).await;
+        assert_eq!(st_stop, StatusCode::OK);
+        assert_eq!(stop_res["skydive"]["skydive_live"], false);
+
+        // 2. QR Session + real TCP LAN Mesh server /v1/lan/qr-claim + /v1/lan/desktop-command
+        let (st_qr, qr_res) = json_req(&app, "GET", "/api/phone/qr-session", None).await;
+        assert_eq!(st_qr, StatusCode::OK);
+        let uri = qr_res["qr_uri"].as_str().unwrap();
+        assert!(uri.starts_with("gminis://pair?"));
+        let otk = uri.split("otk=").nth(1).unwrap().split('&').next().unwrap();
+
+        let lan_router = crate::device_mesh_sync::build_desktop_lan_router(
+            state.db.clone(),
+            state.runs.clone(),
+            state.runs.phone_bridge.clone(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lan_addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                lan_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{lan_addr}");
+        let ping_res: Value = client.get(format!("{base}/v1/lan/ping")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(ping_res["ok"], true);
+
+        let bad_claim = client
+            .post(format!("{base}/v1/lan/qr-claim"))
+            .json(&json!({ "otk": "bad_token", "phone_id": "android_1" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_claim.status(), reqwest::StatusCode::FORBIDDEN);
+
+        let claim_resp = client
+            .post(format!("{base}/v1/lan/qr-claim"))
+            .json(&json!({
+                "otk": otk,
+                "phone_id": "android_lan_1",
+                "model": "Pixel 9",
+                "phone_token": "gmbp_test_tok",
+                "battery_pct": 85
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(claim_resp.status(), reqwest::StatusCode::OK);
+        let claim_json: Value = claim_resp.json().await.unwrap();
+        let lan_tok = claim_json["desktop_lan_token"].as_str().unwrap().to_string();
+
+        // Unauthorized command rejected
+        let unauth_cmd = client
+            .post(format!("{base}/v1/lan/desktop-command"))
+            .json(&json!({ "command_type": "desktop_status" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_cmd.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Authorized status & live screenshot command succeeds
+        let ok_status: Value = client
+            .post(format!("{base}/v1/lan/desktop-command"))
+            .bearer_auth(&lan_tok)
+            .json(&json!({ "command_type": "desktop_status" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ok_status["ok"], true);
+
+        let (st_forget, forget_res) = json_req(&app, "POST", "/api/phone/devices/forget", Some(json!({ "device_id": "android_lan_1" }))).await;
+        assert_eq!(st_forget, StatusCode::OK);
+        assert_eq!(forget_res["deleted"], 1);
+        server_task.abort();
     }
 }

@@ -25,7 +25,7 @@ object CloudMeshCommandRouter {
             .put("device_type", "android")
             .put("name", model.ifBlank { "Android Phone" })
             .put("model", model)
-            .put("app_version", telemetry.optString("app_version", "1.4.4"))
+            .put("app_version", telemetry.optString("app_version", "1.4.5"))
             .put("local_ip", telemetry.optString("local_ip", JSONObject.NULL.toString()).let { if (telemetry.has("local_ip")) telemetry.getString("local_ip") else JSONObject.NULL })
             .put("lan_port", LocalBridgeServer.DEFAULT_PORT)
             .put("telemetry", telemetry.put("android_version", androidVersion))

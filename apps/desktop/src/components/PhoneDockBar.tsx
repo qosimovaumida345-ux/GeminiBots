@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   BatteryCharging,
   BatteryMedium,
@@ -6,13 +6,16 @@ import {
   Download,
   Flashlight,
   Link2,
+  QrCode,
+  Radar,
   RefreshCw,
   ShieldCheck,
   Smartphone,
+  Trash2,
   Wifi,
   X,
 } from 'lucide-react';
-import type { PhoneDeviceInfo, PhoneStatusSnapshot, RuntimeApiClient } from '../lib/runtime';
+import type { PhoneDeviceInfo, PhoneQrSession, PhoneStatusSnapshot, RuntimeApiClient } from '../lib/runtime';
 import { useI18n } from '../lib/i18n';
 
 interface Props {
@@ -33,7 +36,9 @@ export const PhoneDockBar: React.FC<Props> = ({
   const { t } = useI18n();
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [showPairDrawer, setShowPairDrawer] = useState(false);
+  const [showQrDrawer, setShowQrDrawer] = useState(false);
+  const [showManualDrawer, setShowManualDrawer] = useState(false);
+  const [qrSession, setQrSession] = useState<PhoneQrSession | null>(null);
 
   const [wifiIp, setWifiIp] = useState('');
   const [wifiPin, setWifiPin] = useState('');
@@ -49,6 +54,84 @@ export const PhoneDockBar: React.FC<Props> = ({
       setNotice(null);
     } catch (err: any) {
       setNotice(err?.message || 'Phone refresh failed');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const openOrRefreshQr = async () => {
+    if (!client) return;
+    setBusyAction('qr');
+    try {
+      const sess = await client.getPhoneQrSession();
+      setQrSession(sess);
+      setShowQrDrawer(true);
+      setNotice(null);
+    } catch (err: any) {
+      setNotice(err?.message || 'Failed creating QR pairing code');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  useEffect(() => {
+    if (!showQrDrawer || !client) return;
+    let active = true;
+    const prevCount = status?.devices?.length || 0;
+    const poll = setInterval(() => {
+      void client
+        .getPhoneStatus()
+        .then((next) => {
+          if (!active) return;
+          onStatusChange(next);
+          if (next.devices && next.devices.length > prevCount) {
+            const newest = next.devices[0];
+            setShowQrDrawer(false);
+            setNotice(`Connected via QR: ${newest?.name || 'Android Phone'}`);
+          }
+        })
+        .catch(() => {});
+    }, 2000);
+    return () => {
+      active = false;
+      clearInterval(poll);
+    };
+  }, [showQrDrawer, client, onStatusChange]);
+
+  const handleDiscoverWifi = async () => {
+    if (!client) return;
+    setBusyAction('discover');
+    setNotice('Scanning local Wi-Fi subnet for Gemini Minis Android...');
+    try {
+      const res = await client.discoverWifiPhones();
+      if (res?.status) onStatusChange(res.status);
+      const count = res?.discovered?.length || 0;
+      if (count > 0 && res.reconnected === 0 && res.discovered[0]?.ip) {
+        setWifiIp(res.discovered[0].ip);
+        setShowQrDrawer(true);
+        setShowManualDrawer(true);
+        setNotice(`Found ${res.discovered[0].model || 'phone'} at ${res.discovered[0].ip} — scan QR or enter 6-digit PIN.`);
+      } else {
+        setNotice(count > 0 ? `Reconnected ${res.reconnected} Wi-Fi phone(s).` : 'No unpaired Android Companion found on Wi-Fi :43219.');
+      }
+    } catch (err: any) {
+      setNotice(err?.message || 'Wi-Fi scan failed');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleForgetDevice = async (deviceId?: string, allOffline = false) => {
+    if (!client) return;
+    setBusyAction(allOffline ? 'clear-offline' : `forget:${deviceId}`);
+    try {
+      const res = await client.forgetPhoneDevices(
+        allOffline ? { all_offline: true } : { device_id: deviceId },
+      );
+      if (res?.status) onStatusChange(res.status);
+      setNotice(allOffline ? 'Cleared offline phone history.' : 'Phone disconnected & removed.');
+    } catch (err: any) {
+      setNotice(err?.message || 'Failed removing phone');
     } finally {
       setBusyAction(null);
     }
@@ -152,7 +235,7 @@ export const PhoneDockBar: React.FC<Props> = ({
     try {
       const res = await client.pairWifiPhone(wifiIp.trim(), wifiPin.trim());
       await refresh();
-      setShowPairDrawer(false);
+      setShowQrDrawer(false);
       setWifiPin('');
       setNotice(`Paired via Wi-Fi LAN: ${res?.device?.name || wifiIp}`);
     } catch (err: any) {
@@ -181,7 +264,8 @@ export const PhoneDockBar: React.FC<Props> = ({
     }
   };
 
-  const devices = status?.devices || [];
+  const liveDevices = (status?.devices || []).filter((d) => d.preferred_transport !== 'offline');
+  const offlineCount = status?.saved_offline_devices?.length || 0;
 
   return (
     <div className="phone-dock-card" data-testid="phone-dock-bar" role="region" aria-label={t('phone.dockTitle')}>
@@ -217,12 +301,29 @@ export const PhoneDockBar: React.FC<Props> = ({
           </label>
           <button
             type="button"
-            className={`pill-btn ${showPairDrawer ? 'primary' : ''}`}
+            className={`pill-btn ${showQrDrawer ? 'primary' : ''}`}
             style={{ minHeight: 24, padding: '0 8px', fontSize: 11 }}
             data-testid="phone-pair-toggle-btn"
-            onClick={() => setShowPairDrawer((v) => !v)}
+            disabled={busyAction !== null}
+            onClick={() => {
+              if (showQrDrawer) {
+                setShowQrDrawer(false);
+              } else {
+                void openOrRefreshQr();
+              }
+            }}
           >
-            <Wifi size={11} /> {t('phone.pairWifiBtn')}
+            <QrCode size={11} /> {t('phone.pairQrBtn')}
+          </button>
+          <button
+            type="button"
+            className="pill-btn"
+            style={{ minHeight: 24, padding: '0 8px', fontSize: 11 }}
+            data-testid="phone-wifi-discover-btn"
+            disabled={busyAction !== null}
+            onClick={() => void handleDiscoverWifi()}
+          >
+            <Radar size={11} /> {t('phone.discoverWifiBtn')}
           </button>
           <button
             type="button"
@@ -247,25 +348,25 @@ export const PhoneDockBar: React.FC<Props> = ({
         </div>
       </div>
 
-      {devices.length === 0 ? (
+      {liveDevices.length === 0 ? (
         <div className="phone-dock-empty" data-testid="phone-dock-empty">
           <span>{t('phone.emptyHint')}</span>
         </div>
       ) : (
-        <div className="phone-device-list">
-          {devices.map((dev) => (
+        <div className="phone-device-list" data-testid="phone-device-list">
+          {liveDevices.map((dev) => (
             <div key={dev.id} className="phone-device-row" data-testid={`phone-device-${dev.id}`}>
               <div className="phone-device-meta">
                 <strong>{dev.name}</strong>
                 {dev.android_version && <span className="badge">Android {dev.android_version}</span>}
-                <span className={`badge ${dev.preferred_transport !== 'offline' ? 'blue' : ''}`}>
+                <span className={`badge ${dev.preferred_transport !== 'unauthorized' ? 'blue' : ''}`}>
                   {dev.preferred_transport === 'usb_adb'
                     ? 'USB ADB'
                     : dev.preferred_transport === 'wifi_lan'
                       ? 'Wi-Fi LAN'
                       : dev.preferred_transport === 'cloud_relay'
                         ? 'Cloud Relay'
-                        : dev.adb_state || 'Offline'}
+                        : dev.adb_state || 'USB Connecting'}
                 </span>
                 {typeof dev.battery_pct === 'number' && (
                   <span className="badge num-tabular">
@@ -310,7 +411,7 @@ export const PhoneDockBar: React.FC<Props> = ({
                   type="button"
                   className={`pill-btn ${dev.torch_on ? 'primary' : ''}`}
                   style={{ minHeight: 24, padding: '0 8px', fontSize: 11 }}
-                  disabled={busyAction !== null || dev.preferred_transport === 'offline'}
+                  disabled={busyAction !== null}
                   onClick={() => void handleToggleTorch(dev)}
                 >
                   <Flashlight size={11} /> {t('phone.torch')}
@@ -319,10 +420,21 @@ export const PhoneDockBar: React.FC<Props> = ({
                   type="button"
                   className="pill-btn"
                   style={{ minHeight: 24, padding: '0 8px', fontSize: 11 }}
-                  disabled={busyAction !== null || dev.preferred_transport === 'offline'}
+                  disabled={busyAction !== null}
                   onClick={() => void handleCaptureScreen(dev)}
                 >
                   <Link2 size={11} /> {t('phone.screen')}
+                </button>
+                <button
+                  type="button"
+                  className="pill-btn"
+                  style={{ minHeight: 24, padding: '0 7px', fontSize: 11 }}
+                  disabled={busyAction !== null}
+                  data-testid={`phone-forget-${dev.id}`}
+                  title={t('phone.forgetDevice')}
+                  onClick={() => void handleForgetDevice(dev.id, false)}
+                >
+                  <Trash2 size={11} />
                 </button>
               </div>
             </div>
@@ -330,58 +442,121 @@ export const PhoneDockBar: React.FC<Props> = ({
         </div>
       )}
 
-      {showPairDrawer && (
+      {showQrDrawer && (
         <div className="phone-pair-drawer" data-testid="phone-pair-drawer">
-          <form className="phone-pair-row" onSubmit={(e) => void handlePairWifi(e)}>
-            <input
-              type="text"
-              className="phone-pair-input"
-              placeholder="Phone Wi-Fi IP (e.g. 192.168.1.42)"
-              value={wifiIp}
-              onChange={(e) => setWifiIp(e.target.value)}
-            />
-            <input
-              type="text"
-              className="phone-pair-input short"
-              placeholder="6-digit PIN"
-              value={wifiPin}
-              onChange={(e) => setWifiPin(e.target.value)}
-            />
-            <button
-              type="submit"
-              className="pill-btn primary"
-              style={{ minHeight: 26, padding: '0 10px', fontSize: 11 }}
-              disabled={busyAction !== null}
-            >
-              {t('phone.pairWifiSubmit')}
-            </button>
-          </form>
-
-          <div className="phone-pair-row">
-            <input
-              type="text"
-              className="phone-pair-input"
-              placeholder="Wireless ADB IP:Port (e.g. 192.168.1.42:37891)"
-              value={adbPairHost}
-              onChange={(e) => setAdbPairHost(e.target.value)}
-            />
-            <input
-              type="text"
-              className="phone-pair-input short"
-              placeholder="ADB Pair Code"
-              value={adbPairCode}
-              onChange={(e) => setAdbPairCode(e.target.value)}
-            />
-            <button
-              type="button"
-              className="pill-btn"
-              style={{ minHeight: 26, padding: '0 10px', fontSize: 11 }}
-              disabled={busyAction !== null}
-              onClick={() => void handlePairWirelessAdb()}
-            >
-              {adbPairCode.trim() ? 'Pair ADB' : 'Connect ADB'}
-            </button>
+          <div className="phone-qr-card">
+            {qrSession?.qr_svg ? (
+              <div className="phone-qr-svg-box">
+                <img
+                  data-testid="phone-qr-svg"
+                  className="phone-qr-img"
+                  src={`data:image/svg+xml;utf8,${encodeURIComponent(qrSession.qr_svg)}`}
+                  alt="Gemini Minis Phone Pair QR Code"
+                />
+              </div>
+            ) : (
+              <div className="phone-qr-svg-box phone-qr-loading">Generating QR...</div>
+            )}
+            <div className="phone-qr-meta">
+              <strong>{t('phone.qrTitle')}</strong>
+              <span>{t('phone.qrHint')}</span>
+              {qrSession && (
+                <span className="phone-qr-endpoints">
+                  LAN: {qrSession.ips?.length ? qrSession.ips.join(', ') : 'Cloud only'} : {qrSession.lan_port}
+                </span>
+              )}
+              <div className="phone-pair-row">
+                <button
+                  type="button"
+                  className="pill-btn"
+                  style={{ minHeight: 24, padding: '0 8px', fontSize: 11 }}
+                  onClick={() => void openOrRefreshQr()}
+                >
+                  <RefreshCw size={11} /> Refresh QR
+                </button>
+                <button
+                  type="button"
+                  className="pill-btn"
+                  style={{ minHeight: 24, padding: '0 8px', fontSize: 11 }}
+                  data-testid="phone-manual-toggle-btn"
+                  onClick={() => setShowManualDrawer((v) => !v)}
+                >
+                  <Wifi size={11} /> {t('phone.manualPairBtn')}
+                </button>
+              </div>
+            </div>
           </div>
+
+          {showManualDrawer && (
+            <>
+              <form className="phone-pair-row" onSubmit={(e) => void handlePairWifi(e)}>
+                <input
+                  type="text"
+                  className="phone-pair-input"
+                  placeholder="Phone Wi-Fi IP (e.g. 192.168.1.42)"
+                  value={wifiIp}
+                  onChange={(e) => setWifiIp(e.target.value)}
+                />
+                <input
+                  type="text"
+                  className="phone-pair-input short"
+                  placeholder="6-digit PIN"
+                  value={wifiPin}
+                  onChange={(e) => setWifiPin(e.target.value)}
+                />
+                <button
+                  type="submit"
+                  className="pill-btn primary"
+                  style={{ minHeight: 26, padding: '0 10px', fontSize: 11 }}
+                  disabled={busyAction !== null}
+                >
+                  {t('phone.pairWifiSubmit')}
+                </button>
+              </form>
+
+              <div className="phone-pair-row">
+                <input
+                  type="text"
+                  className="phone-pair-input"
+                  placeholder="Wireless ADB IP:Port (e.g. 192.168.1.42:37891)"
+                  value={adbPairHost}
+                  onChange={(e) => setAdbPairHost(e.target.value)}
+                />
+                <input
+                  type="text"
+                  className="phone-pair-input short"
+                  placeholder="ADB Pair Code"
+                  value={adbPairCode}
+                  onChange={(e) => setAdbPairCode(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="pill-btn"
+                  style={{ minHeight: 26, padding: '0 10px', fontSize: 11 }}
+                  disabled={busyAction !== null}
+                  onClick={() => void handlePairWirelessAdb()}
+                >
+                  {adbPairCode.trim() ? 'Pair ADB' : 'Connect ADB'}
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {offlineCount > 0 && (
+        <div className="phone-offline-footer" data-testid="phone-offline-footer">
+          <span>Saved offline ({offlineCount})</span>
+          <button
+            type="button"
+            className="pill-btn"
+            style={{ minHeight: 20, padding: '0 7px', fontSize: 10.5 }}
+            disabled={busyAction !== null}
+            data-testid="phone-clear-offline-btn"
+            onClick={() => void handleForgetDevice(undefined, true)}
+          >
+            {t('phone.clearOffline')}
+          </button>
         </div>
       )}
 

@@ -207,6 +207,7 @@ export function parseReleasePayload(payload: GitHubReleasePayload): ResolvedRele
 }
 
 export const DEFAULT_RELEASE_HIGHLIGHTS: string[] = [
+  'v1.4.5 Real-Time Skydive Computer Use, Full Android Studio APK & Instant QR Pairing: 10 FPS RAM JPEG LiveFeed with 48x30 perceptual diff & still-frame suppression, zero-thinking fast action gear, blind-batch jump safety, CameraX QR Wi-Fi+Cloud pairing, zero ghost offline devices, and full Gemini Minis Android Studio app',
   'v1.4.4 Skydive Computer Use, Live Voice & Android Companion APK: Ephemeral perceptual frame-diff + physical mouse takeover detection + Double-Escape abort, hands-free VAD voice with barge-in, official Android Companion APK (Contacts, Calling, SMS, Flashlight, Accessibility UI automation), auto USB ADB installer, and bidirectional Phone <-> Windows PC Cloud Device Mesh',
   'v1.4.3 Cloud Run & Computer Use Overhaul: Durable Cloud Run disconnect/reconnect recovery with Last-Event-ID SSE resume, explicit error surfacing in Mission Control & Chat, Windows 11 DPI/DWM multi-monitor Computer Use precision, bounded UIA ControlViewWalker, CDP direct viewport targeting, and SSE-driven streaming UI performance',
   'v1.4.2 Stability, Performance & Reliability Release: Condenses HTML/WAF block pages into 1-line errors, stops premature fake bot/council launches before real AI tool calls, restores disconnected Cloud run state seamlessly, trims winter UI compositor blur & SQLite artifact bloat, and adds Chrome AutomationControlled stealth flags + one-click Real Chrome Remote Debugging attach guidance',
@@ -220,8 +221,8 @@ export const DEFAULT_RELEASE_HIGHLIGHTS: string[] = [
 
 export const INITIAL_RELEASE_INFO: ResolvedReleaseInfo = {
   status: 'loading',
-  tagName: 'v1.4.4',
-  releaseName: 'Gemini Minis v1.4.4',
+  tagName: 'v1.4.5',
+  releaseName: 'Gemini Minis v1.4.5',
   releaseUrl: RELEASES_FALLBACK_URL,
   publishedAt: null,
   installer: null,

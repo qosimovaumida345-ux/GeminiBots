@@ -19,12 +19,59 @@ pub const COMPANION_PACKAGE: &str = "uz.geminibots.companion";
 pub const COMPANION_ACCESSIBILITY_COMPONENT: &str =
     "uz.geminibots.companion/uz.geminibots.companion.GeminiMinisAccessibilityService";
 pub const COMPANION_BRIDGE_PORT: u16 = 43219;
+pub const DESKTOP_LAN_MESH_PORT: u16 = 43220;
 pub const PLATFORM_TOOLS_WIN_URL: &str =
     "https://dl.google.com/android/repository/platform-tools-latest-windows.zip";
 pub const DEFAULT_RELEASE_APK_URL: &str =
-    "https://github.com/qosimovaumida345-ux/GeminiBots/releases/download/v1.4.4/Gemini.Minis.Companion_1.4.4.apk";
+    "https://github.com/qosimovaumida345-ux/GeminiBots/releases/download/v1.4.5/Gemini.Minis.Companion_1.4.5.apk";
 const USB_PAIR_REL_PATH: &str = "/sdcard/Android/data/uz.geminibots.companion/files/usb_pair.token";
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.is_empty() || ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Enumerates local private IPv4 addresses bound to active network interfaces on this host.
+pub fn list_local_lan_ipv4s() -> Vec<String> {
+    let mut ips: Vec<String> = Vec::new();
+    for target in ["8.8.8.8:80", "192.168.1.1:80", "192.168.0.1:80", "10.0.0.1:80", "172.16.0.1:80"] {
+        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect(target).is_ok() {
+                if let Ok(addr) = sock.local_addr() {
+                    let ip = addr.ip().to_string();
+                    if !ip.starts_with("127.") && ip != "0.0.0.0" && !ips.contains(&ip) {
+                        ips.push(ip);
+                    }
+                }
+            }
+        }
+    }
+    ips
+}
+
+#[derive(Debug, Clone)]
+pub struct QrPairingSession {
+    pub otk: String,
+    pub qr_uri: String,
+    pub qr_svg: String,
+    pub desktop_id: String,
+    pub desktop_name: String,
+    pub ips: Vec<String>,
+    pub lan_port: u16,
+    pub expires_at: String,
+    pub expires_epoch_s: i64,
+    pub claimed_device_id: Option<String>,
+    pub claimed_at_epoch_s: Option<i64>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -447,7 +494,7 @@ pub fn locate_companion_apk(data_dir: &Path, runtime_dir: &Path) -> Option<PathB
     candidates.push(
         data_dir
             .join("apks")
-            .join("gemini-minis-companion-1.4.4.apk"),
+            .join("gemini-minis-companion-1.4.5.apk"),
     );
     candidates.push(
         data_dir
@@ -486,6 +533,8 @@ pub struct PhoneBridge {
     pub runtime_dir: PathBuf,
     pub devices: Arc<Mutex<Vec<PhoneDeviceInfo>>>,
     pub http: reqwest::Client,
+    lan_probe_http: reqwest::Client,
+    qr_session: Arc<Mutex<Option<QrPairingSession>>>,
     install_lock: Arc<tokio::sync::Mutex<()>>,
     adb_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -497,12 +546,19 @@ impl PhoneBridge {
             .timeout(std::time::Duration::from_secs(18))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        let lan_probe_http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_millis(850))
+            .timeout(std::time::Duration::from_millis(1600))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             db,
             data_dir,
             runtime_dir,
             devices: Arc::new(Mutex::new(Vec::new())),
             http,
+            lan_probe_http,
+            qr_session: Arc::new(Mutex::new(None)),
             install_lock: Arc::new(tokio::sync::Mutex::new(())),
             adb_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
@@ -788,8 +844,14 @@ impl PhoneBridge {
 
         let mut merged: HashMap<String, PhoneDeviceInfo> = HashMap::new();
         for mut saved in self.load_persisted_devices() {
+            // Clear all volatile telemetry until an active live transport verifies it
             saved.adb_state = None;
+            saved.battery_pct = None;
+            saved.charging = false;
+            saved.torch_on = None;
+            saved.foreground_app = None;
             saved.companion_reachable = false;
+            saved.accessibility_enabled = false;
             saved.cloud_online = false;
             saved.available_transports.clear();
             saved.preferred_transport = "offline".into();
@@ -933,7 +995,7 @@ impl PhoneBridge {
             if let Some(dev) = merged.get(&k).cloned() {
                 if let Some(ref ip) = dev.local_ip {
                     let url = format!("http://{}:{}/health", ip, dev.lan_port);
-                    if let Ok(resp) = self.http.get(&url).send().await {
+                    if let Ok(resp) = self.lan_probe_http.get(&url).send().await {
                         if resp.status().is_success() {
                             if let Ok(v) = resp.json::<Value>().await {
                                 if let Some(entry) = merged.get_mut(&k) {
@@ -1031,36 +1093,32 @@ impl PhoneBridge {
                 });
                 info.cloud_device_id = Some(cid.to_string());
                 info.cloud_online = online;
-                if online && !info.available_transports.contains(&"cloud_relay".to_string()) {
-                    info.available_transports.push("cloud_relay".into());
-                }
-                if info.battery_pct.is_none() {
-                    info.battery_pct = telem
-                        .get("battery_pct")
-                        .and_then(|v| v.as_i64())
-                        .map(|n| n as i32);
-                } else if online {
+                if online {
+                    if !info.available_transports.contains(&"cloud_relay".to_string()) {
+                        info.available_transports.push("cloud_relay".into());
+                    }
                     if let Some(bp) = telem.get("battery_pct").and_then(|v| v.as_i64()) {
                         info.battery_pct = Some(bp as i32);
                     }
-                }
-                if let Some(ch) = telem.get("charging").and_then(|v| v.as_bool()) {
-                    info.charging = ch;
-                }
-                if let Some(t) = telem.get("torch_on").and_then(|v| v.as_bool()) {
-                    info.torch_on = Some(t);
-                }
-                if let Some(fg) = telem.get("foreground_app").and_then(|v| v.as_str()) {
-                    info.foreground_app = Some(fg.to_string());
-                }
-                if let Some(acc) = telem.get("accessibility_enabled").and_then(|v| v.as_bool()) {
-                    info.accessibility_enabled = acc;
+                    if let Some(ch) = telem.get("charging").and_then(|v| v.as_bool()) {
+                        info.charging = ch;
+                    }
+                    if let Some(t) = telem.get("torch_on").and_then(|v| v.as_bool()) {
+                        info.torch_on = Some(t);
+                    }
+                    if let Some(fg) = telem.get("foreground_app").and_then(|v| v.as_str()) {
+                        info.foreground_app = Some(fg.to_string());
+                    }
+                    if let Some(acc) = telem.get("accessibility_enabled").and_then(|v| v.as_bool()) {
+                        info.accessibility_enabled = acc;
+                    }
+                    info.last_seen_at = Utc::now().to_rfc3339();
                 }
                 merged.insert(info.id.clone(), info);
             }
         }
 
-        let mut list: Vec<PhoneDeviceInfo> = merged
+        let mut all_list: Vec<PhoneDeviceInfo> = merged
             .into_values()
             .map(|mut d| {
                 let best = select_best_transport(
@@ -1080,10 +1138,28 @@ impl PhoneBridge {
                 d
             })
             .collect();
-        list.sort_by(|a, b| b.last_seen_at.cmp(&a.last_seen_at));
+        all_list.sort_by(|a, b| b.last_seen_at.cmp(&a.last_seen_at));
+
+        // Only surface actively connected or plugged-in devices in `devices`; keep offline paired history cleanly separated.
+        let mut live_list: Vec<PhoneDeviceInfo> = Vec::new();
+        let mut saved_offline: Vec<Value> = Vec::new();
+        for d in all_list {
+            if d.preferred_transport == "offline" {
+                saved_offline.push(json!({
+                    "id": d.id,
+                    "name": d.name,
+                    "model": d.model,
+                    "local_ip": d.local_ip,
+                    "last_seen_at": d.last_seen_at,
+                    "preferred_transport": "offline",
+                }));
+            } else {
+                live_list.push(d);
+            }
+        }
 
         if let Ok(mut guard) = self.devices.lock() {
-            *guard = list.clone();
+            *guard = live_list.clone();
         }
 
         json!({
@@ -1092,8 +1168,355 @@ impl PhoneBridge {
             "apk_available": apk_path.is_some(),
             "apk_path": apk_path.map(|p| p.to_string_lossy().to_string()),
             "auto_install_apk": auto_install,
-            "devices": list,
+            "devices": live_list,
+            "saved_offline_devices": saved_offline,
         })
+    }
+
+    pub async fn forget_device(&self, device_id: Option<&str>, all_offline: bool) -> Result<Value> {
+        let mut deleted = 0usize;
+        if let Some(did) = device_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+            deleted = conn.execute("DELETE FROM phone_devices WHERE id = ?1", params![did])?;
+        } else if all_offline {
+            let _ = self.refresh_status().await;
+            let live_ids: HashSet<String> = self
+                .devices
+                .lock()
+                .map(|g| g.iter().map(|d| d.id.clone()).collect())
+                .unwrap_or_default();
+            let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+            let all_saved = {
+                let mut stmt = conn.prepare("SELECT id FROM phone_devices")?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                rows.filter_map(|x| x.ok()).collect::<Vec<_>>()
+            };
+            for id in all_saved {
+                if !live_ids.contains(&id) {
+                    deleted += conn.execute("DELETE FROM phone_devices WHERE id = ?1", params![id])?;
+                }
+            }
+        }
+        let status = self.refresh_status().await;
+        Ok(json!({ "ok": true, "deleted": deleted, "status": status }))
+    }
+
+    pub fn get_or_create_desktop_lan_token(&self) -> String {
+        if let Ok(conn) = self.db.conn.lock() {
+            if let Ok(tok) = conn.query_row(
+                "SELECT value FROM settings WHERE scope = 'global' AND key = 'mesh_desktop_lan_token' LIMIT 1",
+                [],
+                |r| r.get::<_, String>(0),
+            ) {
+                if tok.trim().len() >= 16 {
+                    return tok.trim().to_string();
+                }
+            }
+            let generated = format!(
+                "gmdl_{}{}",
+                uuid::Uuid::new_v4().simple(),
+                &uuid::Uuid::new_v4().simple().to_string()[..8]
+            );
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO settings(scope, key, value, updated_at) VALUES ('global', 'mesh_desktop_lan_token', ?1, ?2)",
+                params![generated, Utc::now().to_rfc3339()],
+            );
+            return generated;
+        }
+        format!("gmdl_{}", uuid::Uuid::new_v4().simple())
+    }
+
+    pub fn verify_desktop_lan_bearer(&self, auth_header: Option<&str>) -> bool {
+        let Some(raw) = auth_header else {
+            return false;
+        };
+        let trimmed = raw.trim();
+        let supplied = if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("Bearer ") {
+            trimmed[7..].trim()
+        } else {
+            return false;
+        };
+        let expected = self.get_or_create_desktop_lan_token();
+        constant_time_str_eq(supplied, &expected)
+    }
+
+    /// Creates a short-lived QR pairing session URI (`gminis://pair?...`) + crisp SVG QR matrix.
+    pub fn create_qr_pairing_session(&self, lan_port: u16) -> Result<Value> {
+        let otk = format!("gmotk_{}", uuid::Uuid::new_v4().simple());
+        let ips = list_local_lan_ipv4s();
+        let desktop_id = crate::device_mesh_sync::resolve_desktop_device_id(&self.db);
+        let desktop_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows-PC".into());
+        let cloud_url = crate::providers::cloud_base_url().trim_end_matches('/').to_string();
+        let enc = |s: &str| -> String { url::form_urlencoded::byte_serialize(s.as_bytes()).collect() };
+        let qr_uri = format!(
+            "gminis://pair?v=1&ips={}&port={}&otk={}&pc_id={}&pc_name={}&cloud={}",
+            enc(&ips.join(",")),
+            lan_port,
+            enc(&otk),
+            enc(&desktop_id),
+            enc(&desktop_name),
+            enc(&cloud_url),
+        );
+        let code = qrcode::QrCode::new(qr_uri.as_bytes())
+            .map_err(|e| anyhow!("QR encode failed: {e}"))?;
+        let qr_svg = code
+            .render::<qrcode::render::svg::Color>()
+            .min_dimensions(220, 220)
+            .dark_color(qrcode::render::svg::Color("#090A0F"))
+            .light_color(qrcode::render::svg::Color("#FFFFFF"))
+            .build();
+
+        let now_epoch = Utc::now().timestamp();
+        let expires_epoch = now_epoch + 300;
+        let expires_at = (Utc::now() + chrono::Duration::seconds(300)).to_rfc3339();
+        let sess = QrPairingSession {
+            otk,
+            qr_uri: qr_uri.clone(),
+            qr_svg: qr_svg.clone(),
+            desktop_id: desktop_id.clone(),
+            desktop_name: desktop_name.clone(),
+            ips: ips.clone(),
+            lan_port,
+            expires_at: expires_at.clone(),
+            expires_epoch_s: expires_epoch,
+            claimed_device_id: None,
+            claimed_at_epoch_s: None,
+        };
+        if let Ok(mut guard) = self.qr_session.lock() {
+            *guard = Some(sess);
+        }
+        Ok(json!({
+            "ok": true,
+            "qr_uri": qr_uri,
+            "qr_svg": qr_svg,
+            "ips": ips,
+            "lan_port": lan_port,
+            "desktop_id": desktop_id,
+            "desktop_name": desktop_name,
+            "expires_at": expires_at,
+            "expires_in_secs": 300,
+            "claimed_device_id": Value::Null,
+        }))
+    }
+
+    pub fn validate_and_claim_qr(
+        &self,
+        body: &Value,
+        peer_ip: Option<&str>,
+    ) -> Result<(PhoneDeviceInfo, String)> {
+        let supplied_otk = body
+            .get("otk")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if supplied_otk.is_empty() {
+            return Err(anyhow!("Missing one-time QR token (otk)"));
+        }
+
+        let phone_id_raw = body
+            .get("phone_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let fallback_id = format!("phone_qr_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        let dev_id = if !phone_id_raw.is_empty() {
+            phone_id_raw.to_string()
+        } else {
+            fallback_id
+        };
+
+        let now_epoch = Utc::now().timestamp();
+        {
+            let mut guard = self.qr_session.lock().map_err(|_| anyhow!("QR lock poisoned"))?;
+            let Some(ref mut sess) = *guard else {
+                return Err(anyhow!("No active QR pairing session on desktop; refresh QR code and retry."));
+            };
+            if now_epoch > sess.expires_epoch_s {
+                return Err(anyhow!("QR pairing session expired; generate a fresh QR code."));
+            }
+            if !constant_time_str_eq(supplied_otk, &sess.otk) {
+                return Err(anyhow!("Invalid QR pairing token"));
+            }
+            if let Some(ref prev_dev) = sess.claimed_device_id {
+                let recently_claimed = sess
+                    .claimed_at_epoch_s
+                    .is_some_and(|t| now_epoch.saturating_sub(t) <= 12);
+                if prev_dev != &dev_id || !recently_claimed {
+                    return Err(anyhow!("QR pairing code already used; generate a new QR code."));
+                }
+            }
+            sess.claimed_device_id = Some(dev_id.clone());
+            sess.claimed_at_epoch_s = Some(now_epoch);
+        }
+
+        let model = body
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Android Phone")
+            .to_string();
+        let name = body
+            .get("name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&model)
+            .to_string();
+        let local_ip = body
+            .get("local_ip")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| {
+                peer_ip
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "127.0.0.1")
+                    .map(String::from)
+            });
+        let lan_port = body
+            .get("lan_port")
+            .and_then(|v| v.as_u64())
+            .and_then(|p| u16::try_from(p).ok())
+            .unwrap_or(COMPANION_BRIDGE_PORT);
+        let phone_token = body
+            .get("phone_token")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+
+        let dev = PhoneDeviceInfo {
+            id: dev_id,
+            serial: None,
+            name,
+            model,
+            android_version: body
+                .get("android_version")
+                .and_then(|v| v.as_str())
+                .map(String::from),
+            adb_state: None,
+            battery_pct: body.get("battery_pct").and_then(|v| v.as_i64()).map(|n| n as i32),
+            charging: body.get("charging").and_then(|v| v.as_bool()).unwrap_or(false),
+            torch_on: body.get("torch_on").and_then(|v| v.as_bool()),
+            local_ip,
+            lan_port,
+            companion_installed: true,
+            companion_version: body.get("app_version").and_then(|v| v.as_str()).map(String::from),
+            companion_reachable: true,
+            accessibility_enabled: body
+                .get("accessibility_enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            cloud_device_id: body
+                .get("cloud_device_id")
+                .and_then(|v| v.as_str())
+                .map(String::from),
+            cloud_online: false,
+            preferred_transport: "wifi_lan".into(),
+            available_transports: vec!["wifi_lan".into()],
+            foreground_app: None,
+            last_seen_at: Utc::now().to_rfc3339(),
+            pair_token: phone_token,
+        };
+        self.save_device(&dev);
+        if let Ok(mut guard) = self.devices.lock() {
+            if let Some(slot) = guard.iter_mut().find(|d| d.id == dev.id) {
+                *slot = dev.clone();
+            } else {
+                guard.insert(0, dev.clone());
+            }
+        }
+        let lan_tok = self.get_or_create_desktop_lan_token();
+        Ok((dev, lan_tok))
+    }
+
+    /// Scans local /24 subnet concurrently (~900ms) for Gemini Minis Android bridges on port 43219.
+    pub async fn discover_wifi_phones(&self) -> Result<Value> {
+        let local_ips = list_local_lan_ipv4s();
+        let saved = self.load_persisted_devices();
+        let probe_client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_millis(450))
+            .timeout(std::time::Duration::from_millis(750))
+            .build()
+            .unwrap_or_else(|_| self.lan_probe_http.clone());
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(40));
+        let mut tasks = Vec::new();
+        let mut probed_hosts = HashSet::new();
+
+        for lip in &local_ips {
+            let parts: Vec<&str> = lip.split('.').collect();
+            if parts.len() != 4 {
+                continue;
+            }
+            let prefix = format!("{}.{}.{}", parts[0], parts[1], parts[2]);
+            for last in 1..=254u8 {
+                let candidate = format!("{prefix}.{last}");
+                if &candidate == lip || !probed_hosts.insert(candidate.clone()) {
+                    continue;
+                }
+                let cl = probe_client.clone();
+                let permit_sem = sem.clone();
+                tasks.push(tokio::spawn(async move {
+                    let _permit = permit_sem.acquire().await.ok()?;
+                    let url = format!("http://{candidate}:{COMPANION_BRIDGE_PORT}/health");
+                    let resp = cl.get(&url).send().await.ok()?;
+                    if !resp.status().is_success() {
+                        return None;
+                    }
+                    let val: Value = resp.json().await.ok()?;
+                    if val.get("ok").and_then(|v| v.as_bool()) == Some(true)
+                        && val.get("cloud_device_id").is_some()
+                    {
+                        Some((candidate, val))
+                    } else {
+                        None
+                    }
+                }));
+            }
+        }
+
+        let results = futures::future::join_all(tasks).await;
+        let mut discovered: Vec<Value> = Vec::new();
+        let mut reconnected = 0usize;
+
+        for item in results.into_iter().flatten().flatten() {
+            let (ip, info) = item;
+            let cid = info.get("cloud_device_id").and_then(|v| v.as_str()).unwrap_or("");
+            let model = info.get("model").and_then(|v| v.as_str()).unwrap_or("Android Phone");
+            let mut auto_paired = false;
+            if let Some(mut matched) = saved.iter().find(|s| {
+                (!cid.is_empty() && s.cloud_device_id.as_deref() == Some(cid))
+                    || s.local_ip.as_deref() == Some(ip.as_str())
+            }).cloned() {
+                if !matched.pair_token.is_empty() {
+                    matched.local_ip = Some(ip.clone());
+                    matched.last_seen_at = Utc::now().to_rfc3339();
+                    matched.companion_reachable = true;
+                    matched.preferred_transport = "wifi_lan".into();
+                    self.save_device(&matched);
+                    auto_paired = true;
+                    reconnected += 1;
+                }
+            }
+            discovered.push(json!({
+                "ip": ip,
+                "port": COMPANION_BRIDGE_PORT,
+                "model": model,
+                "android_version": info.get("android_version"),
+                "battery_pct": info.get("battery_pct"),
+                "cloud_device_id": cid,
+                "auto_reconnected": auto_paired,
+            }));
+        }
+
+        let status = self.refresh_status().await;
+        Ok(json!({
+            "ok": true,
+            "scanned_subnets": local_ips,
+            "discovered": discovered,
+            "reconnected": reconnected,
+            "status": status,
+        }))
     }
 
     async fn resolve_target_usb_serial(&self, explicit_serial: Option<&str>) -> Result<(PathBuf, String)> {
@@ -1143,7 +1566,7 @@ impl PhoneBridge {
                 .unwrap_or_else(|| DEFAULT_RELEASE_APK_URL.to_string());
             let dl_dir = self.data_dir.join("apks");
             std::fs::create_dir_all(&dl_dir)?;
-            let target = dl_dir.join("gemini-minis-companion-1.4.4.apk");
+            let target = dl_dir.join("gemini-minis-companion-1.4.5.apk");
             let resp = self.http.get(&url).send().await?;
             if !resp.status().is_success() {
                 return Err(anyhow!(
@@ -1370,22 +1793,17 @@ impl PhoneBridge {
 
     fn pick_device(&self, explicit_id: Option<&str>) -> Option<PhoneDeviceInfo> {
         let guard = self.devices.lock().ok()?;
-        if guard.is_empty() {
-            return None;
-        }
-        if let Some(want) = explicit_id.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(d) = guard
+        let live_iter = || {
+            guard
                 .iter()
-                .find(|d| d.id == want || d.serial.as_deref() == Some(want))
-            {
+                .filter(|d| d.preferred_transport != "offline" && d.preferred_transport != "unauthorized")
+        };
+        if let Some(want) = explicit_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(d) = live_iter().find(|d| d.id == want || d.serial.as_deref() == Some(want)) {
                 return Some(d.clone());
             }
         }
-        guard
-            .iter()
-            .find(|d| d.preferred_transport != "offline" && d.preferred_transport != "unauthorized")
-            .or_else(|| guard.first())
-            .cloned()
+        live_iter().next().cloned()
     }
 
     async fn call_companion_http(
@@ -1762,5 +2180,71 @@ mod tests {
         assert_eq!(select_best_transport(false, true, true), Some(PhoneTransport::WifiLan));
         assert_eq!(select_best_transport(false, false, true), Some(PhoneTransport::CloudRelay));
         assert_eq!(select_best_transport(false, false, false), None);
+    }
+
+    #[tokio::test]
+    async fn qr_session_claim_and_zero_ghost_offline_devices_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open_with_migrations(&dir.path().join("test.db")).unwrap());
+        let bridge = PhoneBridge::new(db.clone(), dir.path().to_path_buf(), dir.path().to_path_buf());
+
+        // Seed a stale offline device with fake cached battery in SQLite
+        bridge.save_device(&PhoneDeviceInfo {
+            id: "phone_ghost_1".into(),
+            serial: None,
+            name: "Stale Pixel".into(),
+            model: "Pixel 8".into(),
+            android_version: Some("14".into()),
+            adb_state: None,
+            battery_pct: Some(88),
+            charging: true,
+            torch_on: Some(true),
+            local_ip: Some("10.255.255.250".into()),
+            lan_port: 43219,
+            companion_installed: true,
+            companion_version: Some("1.4.4".into()),
+            companion_reachable: true,
+            accessibility_enabled: true,
+            cloud_device_id: None,
+            cloud_online: false,
+            preferred_transport: "wifi_lan".into(),
+            available_transports: vec!["wifi_lan".into()],
+            foreground_app: None,
+            last_seen_at: Utc::now().to_rfc3339(),
+            pair_token: "gmbp_stale".into(),
+        });
+
+        let snap = bridge.refresh_status().await;
+        assert_eq!(snap["devices"].as_array().unwrap().len(), 0, "Offline persisted phones must NEVER appear in active devices list");
+        let off = snap["saved_offline_devices"].as_array().unwrap();
+        assert_eq!(off.len(), 1);
+        assert!(off[0].get("battery_pct").is_none(), "Stale offline entry must not leak old battery_pct");
+
+        // QR creation + validation + rejection on wrong otk
+        let qr = bridge.create_qr_pairing_session(43220).unwrap();
+        let uri = qr["qr_uri"].as_str().unwrap();
+        assert!(uri.starts_with("gminis://pair?"));
+        assert!(qr["qr_svg"].as_str().unwrap().contains("<svg"));
+        let otk = uri.split("otk=").nth(1).unwrap().split('&').next().unwrap();
+        assert!(bridge.validate_and_claim_qr(&json!({ "otk": "gmotk_wrong", "phone_id": "android_test_1" }), None).is_err());
+
+        let (claimed, lan_tok) = bridge
+            .validate_and_claim_qr(
+                &json!({
+                    "otk": otk,
+                    "phone_id": "android_test_1",
+                    "model": "Galaxy S24",
+                    "phone_token": "gmbp_phone_tok_1234",
+                    "battery_pct": 91
+                }),
+                Some("192.168.1.99"),
+            )
+            .unwrap();
+        assert_eq!(claimed.id, "android_test_1");
+        assert!(lan_tok.starts_with("gmdl_"));
+
+        let forget = bridge.forget_device(None, true).await.unwrap();
+        assert_eq!(forget["deleted"].as_u64().unwrap(), 2);
+        assert_eq!(forget["status"]["saved_offline_devices"].as_array().unwrap().len(), 0);
     }
 }

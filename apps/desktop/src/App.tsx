@@ -7307,6 +7307,21 @@ export function App() {
                         }
                       : undefined
                   }
+                  onToggleSkydiveLive={
+                    client
+                      ? async (enable) => {
+                          const r = enable ? await client.startSkydiveLive() : await client.stopSkydiveLive();
+                          if (r?.state) setBotComputerState(r.state);
+                        }
+                      : undefined
+                  }
+                  onLiveSteer={
+                    client && activeRunId
+                      ? async (note) => {
+                          await client.steerRun(activeRunId, note);
+                        }
+                      : undefined
+                  }
                   onResumeTakeover={
                     client
                       ? async () => {

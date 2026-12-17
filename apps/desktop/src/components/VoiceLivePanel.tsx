@@ -75,6 +75,9 @@ export const VoiceLivePanel: React.FC<Props> = ({
         stopActiveAudio();
         setSpeakingNow(false);
         setStatusNote(t('voice.hearingSpeech'));
+        if (client) {
+          void client.notifyComputerVoiceOnset(1600).catch(() => {});
+        }
         onBargeInStop?.();
       },
       onSpeechCommit: async (capture) => {

@@ -3,9 +3,9 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -51,24 +51,252 @@ pub fn compute_frame_luma_diff(a: &[u8; 256], b: &[u8; 256]) -> f32 {
 
 /// Samples a 16x16 BT.601 luma fingerprint from RGBA pixel data for fast change detection.
 pub fn compute_luma_grid_16x16_rgba(rgba: &[u8], width: u32, height: u32) -> [u8; 256] {
-    let mut grid = [0u8; 256];
-    if width == 0 || height == 0 || rgba.len() < 4 {
+    let grid = compute_luma_grid_rgba(rgba, width, height, 16, 16);
+    let mut fixed = [0u8; 256];
+    for (dst, src) in fixed.iter_mut().zip(grid.iter()) {
+        *dst = *src;
+    }
+    fixed
+}
+
+/// Samples a WxH BT.601 luma fingerprint from RGBA pixel data for perceptual frame diffing.
+pub fn compute_luma_grid_rgba(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    grid_w: usize,
+    grid_h: usize,
+) -> Vec<u8> {
+    let total_cells = grid_w.max(1) * grid_h.max(1);
+    let mut grid = vec![0u8; total_cells];
+    if width == 0 || height == 0 || rgba.len() < 4 || grid_w == 0 || grid_h == 0 {
         return grid;
     }
-    for gy in 0..16u32 {
-        let py = ((gy * 2 + 1) * height) / 32;
-        for gx in 0..16u32 {
-            let px = ((gx * 2 + 1) * width) / 32;
+    let gw = grid_w as u32;
+    let gh = grid_h as u32;
+    for gy in 0..gh {
+        let py = ((gy * 2 + 1) * height) / (gh * 2);
+        for gx in 0..gw {
+            let px = ((gx * 2 + 1) * width) / (gw * 2);
             let idx = ((py.min(height - 1) * width + px.min(width - 1)) as usize) * 4;
             if idx + 2 < rgba.len() {
                 let r = rgba[idx] as u32;
                 let g = rgba[idx + 1] as u32;
                 let b = rgba[idx + 2] as u32;
-                grid[(gy * 16 + gx) as usize] = ((77 * r + 150 * g + 29 * b) >> 8) as u8;
+                grid[(gy * gw + gx) as usize] = ((77 * r + 150 * g + 29 * b) >> 8) as u8;
             }
         }
     }
     grid
+}
+
+/// Samples a crisp 48x30 (1,440-cell) Skydive perceptual luma signature from RGBA pixels.
+pub fn compute_luma_grid_48x30_rgba(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    compute_luma_grid_rgba(rgba, width, height, 48, 30)
+}
+
+/// Computes normalized mean absolute luma difference (0.0..=1.0) across equal-sized luma grids.
+pub fn compute_grid_diff(a: &[u8], b: &[u8]) -> f32 {
+    let n = a.len().min(b.len());
+    if n == 0 {
+        return 1.0;
+    }
+    let total: u32 = a[..n]
+        .iter()
+        .zip(b[..n].iter())
+        .map(|(&x, &y)| (x as i32 - y as i32).unsigned_abs())
+        .sum();
+    (total as f32) / ((n as f32) * 255.0)
+}
+
+/// Computes localized luma diff around a normalized `(norm_x, norm_y)` point, ignoring outer UI noise.
+pub fn compute_localized_target_diff(
+    a: &[u8],
+    b: &[u8],
+    grid_w: usize,
+    grid_h: usize,
+    norm_x: f32,
+    norm_y: f32,
+    radius_cells: usize,
+) -> f32 {
+    if grid_w == 0 || grid_h == 0 || a.len() < grid_w * grid_h || b.len() < grid_w * grid_h {
+        return compute_grid_diff(a, b);
+    }
+    let cx = (norm_x.clamp(0.0, 1.0) * (grid_w.saturating_sub(1) as f32)).round() as isize;
+    let cy = (norm_y.clamp(0.0, 1.0) * (grid_h.saturating_sub(1) as f32)).round() as isize;
+    let r = radius_cells.max(1) as isize;
+    let mut sum = 0u32;
+    let mut count = 0u32;
+    for dy in -r..=r {
+        let yy = cy + dy;
+        if yy < 0 || yy >= grid_h as isize {
+            continue;
+        }
+        for dx in -r..=r {
+            let xx = cx + dx;
+            if xx < 0 || xx >= grid_w as isize {
+                continue;
+            }
+            let idx = (yy as usize) * grid_w + (xx as usize);
+            sum += (a[idx] as i32 - b[idx] as i32).unsigned_abs();
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return 0.0;
+    }
+    (sum as f32) / ((count as f32) * 255.0)
+}
+
+/// Encodes an RGBA frame into a compact, vision-ready JPEG data URI (downscaled to `max_width`).
+pub fn encode_rgba_to_skydive_jpeg_data_url(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    max_width: u32,
+    quality: u8,
+) -> Result<(String, u32, u32, usize)> {
+    if width == 0 || height == 0 || rgba.len() < (width as usize) * (height as usize) * 4 {
+        return Err(anyhow!("Invalid RGBA buffer dimensions {width}x{height}"));
+    }
+    let (rgb, out_w, out_h) = if max_width > 0 && width > max_width {
+        let scale = max_width as f64 / (width as f64);
+        let new_h = ((height as f64) * scale).round().max(1.0) as u32;
+        let out_w = max_width;
+        let out_h = new_h;
+        let mut rgb = Vec::with_capacity((out_w as usize) * (out_h as usize) * 3);
+        let max_x = (width - 1) as usize;
+        let max_y = (height - 1) as usize;
+        let stride = (width as usize) * 4;
+        let mut x_tab = Vec::with_capacity(out_w as usize);
+        for ox in 0..(out_w as usize) {
+            let fx = if out_w > 1 {
+                (ox as u64) * ((max_x as u64) * 256) / ((out_w as u64) - 1)
+            } else {
+                0
+            };
+            let x0 = ((fx >> 8) as usize).min(max_x);
+            let x1 = (x0 + 1).min(max_x);
+            let wx = (fx & 0xFF) as u32;
+            let inv_wx = 256 - wx;
+            x_tab.push((x0 * 4, x1 * 4, inv_wx, wx));
+        }
+        for oy in 0..(out_h as usize) {
+            let fy = if out_h > 1 {
+                (oy as u64) * ((max_y as u64) * 256) / ((out_h as u64) - 1)
+            } else {
+                0
+            };
+            let y0 = ((fy >> 8) as usize).min(max_y);
+            let y1 = (y0 + 1).min(max_y);
+            let wy = (fy & 0xFF) as u32;
+            let inv_wy = 256 - wy;
+            let row0 = y0 * stride;
+            let row1 = y1 * stride;
+            for &(ox0, ox1, inv_wx, wx) in &x_tab {
+                let w00 = inv_wx * inv_wy;
+                let w10 = wx * inv_wy;
+                let w01 = inv_wx * wy;
+                let w11 = wx * wy;
+                let i00 = row0 + ox0;
+                let i10 = row0 + ox1;
+                let i01 = row1 + ox0;
+                let i11 = row1 + ox1;
+                for c in 0..3 {
+                    let val = (rgba[i00 + c] as u32) * w00
+                        + (rgba[i10 + c] as u32) * w10
+                        + (rgba[i01 + c] as u32) * w01
+                        + (rgba[i11 + c] as u32) * w11;
+                    rgb.push(((val + 32768) >> 16) as u8);
+                }
+            }
+        }
+        (rgb, out_w, out_h)
+    } else {
+        let pixel_count = (width as usize) * (height as usize);
+        let mut rgb = Vec::with_capacity(pixel_count * 3);
+        for px in rgba[..(pixel_count * 4)].chunks_exact(4) {
+            rgb.push(px[0]);
+            rgb.push(px[1]);
+            rgb.push(px[2]);
+        }
+        (rgb, width, height)
+    };
+    let mut jpeg_bytes = Vec::with_capacity(32_768);
+    {
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
+            &mut jpeg_bytes,
+            quality.clamp(35, 95),
+        );
+        encoder.encode(&rgb, out_w, out_h, image::ExtendedColorType::Rgb8)?;
+    }
+    let len = jpeg_bytes.len();
+    let data_url = format!("data:image/jpeg;base64,{}", B64.encode(&jpeg_bytes));
+    Ok((data_url, out_w, out_h, len))
+}
+
+/// Deterministic zero-LLM local reflex parser for instant Skydive voice/text imperatives.
+pub fn parse_local_skydive_reflex_command(raw: &str) -> Option<Value> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.len() > 72 {
+        return None;
+    }
+    // Never short-circuit multi-clause / complex requests
+    if lower.contains(" and ") || lower.contains(" then ") || lower.contains(';') || lower.contains(',') {
+        return None;
+    }
+    match lower.as_str() {
+        "stop scrolling" | "stop glide" | "freeze" | "hold on" => {
+            return Some(json!({ "action": "stop_glide" }));
+        }
+        "keep scrolling" | "keep scrolling down" | "scroll continuously" => {
+            return Some(json!({ "action": "glide_scroll", "direction": "down", "step_clicks": 260, "interval_ms": 110 }));
+        }
+        "keep scrolling up" => {
+            return Some(json!({ "action": "glide_scroll", "direction": "up", "step_clicks": 260, "interval_ms": 110 }));
+        }
+        "scroll down" | "page down" => {
+            return Some(json!({ "action": "scroll", "delta_y": 480, "skip_screenshot": true }));
+        }
+        "scroll up" | "page up" => {
+            return Some(json!({ "action": "scroll", "delta_y": -480, "skip_screenshot": true }));
+        }
+        "press enter" | "hit enter" | "enter" => {
+            return Some(json!({ "action": "press_key", "key": "Enter", "skip_screenshot": true }));
+        }
+        "press escape" | "press esc" | "escape" => {
+            return Some(json!({ "action": "press_key", "key": "Escape", "skip_screenshot": true }));
+        }
+        _ => {}
+    }
+    if let Some(app_q) = lower.strip_prefix("open ").or_else(|| lower.strip_prefix("launch ")) {
+        let clean_app = app_q.trim();
+        if !clean_app.is_empty() && !clean_app.contains("http") && !clean_app.contains('.') && clean_app.split_whitespace().count() <= 3 {
+            return Some(json!({ "action": "launch_app", "app": clean_app }));
+        }
+    }
+    None
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkydiveFrameSnapshot {
+    pub data_url: String,
+    pub width: u32,
+    pub height: u32,
+    pub jpeg_bytes: usize,
+    pub luma_diff: f32,
+    pub frame_changed: bool,
+    pub window_title: String,
+    pub hwnd: isize,
+    pub captured_at: String,
 }
 
 /// Returns true when physical cursor drifted further than `threshold_px` from expected agent cursor.
@@ -143,6 +371,18 @@ pub struct BotComputerState {
     pub paused_by_user_takeover: bool,
     #[serde(default)]
     pub annotations: Vec<AnnotationShape>,
+    #[serde(default)]
+    pub skydive_live: bool,
+    #[serde(default)]
+    pub stream_fps: f32,
+    #[serde(default)]
+    pub last_frame_kb: u32,
+    #[serde(default)]
+    pub frames_suppressed: u64,
+    #[serde(default)]
+    pub voice_hold_active: bool,
+    #[serde(default)]
+    pub gliding: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -171,6 +411,18 @@ pub struct BotComputerOverlayState {
     pub paused_by_user_takeover: bool,
     #[serde(default)]
     pub annotations: Vec<AnnotationShape>,
+    #[serde(default)]
+    pub skydive_live: bool,
+    #[serde(default)]
+    pub stream_fps: f32,
+    #[serde(default)]
+    pub last_frame_kb: u32,
+    #[serde(default)]
+    pub frames_suppressed: u64,
+    #[serde(default)]
+    pub voice_hold_active: bool,
+    #[serde(default)]
+    pub gliding: bool,
 }
 
 impl From<&BotComputerState> for BotComputerOverlayState {
@@ -201,6 +453,12 @@ impl From<&BotComputerState> for BotComputerOverlayState {
             cursor_speed: s.cursor_speed.clone(),
             paused_by_user_takeover: s.paused_by_user_takeover,
             annotations: s.annotations.clone(),
+            skydive_live: s.skydive_live,
+            stream_fps: s.stream_fps,
+            last_frame_kb: s.last_frame_kb,
+            frames_suppressed: s.frames_suppressed,
+            voice_hold_active: s.voice_hold_active,
+            gliding: s.gliding,
         }
     }
 }
@@ -415,6 +673,10 @@ pub struct ComputerBatchOutcome {
     pub total_steps: usize,
     pub completed_steps: usize,
     pub stopped_on_error: bool,
+    #[serde(default)]
+    pub batch_jumped: bool,
+    #[serde(default)]
+    pub jump_reason: Option<String>,
     pub steps: Vec<BatchStepResult>,
     pub final_state: BotComputerState,
     pub uia_cache: UiaCacheStats,
@@ -462,6 +724,12 @@ impl Default for BotComputerState {
             cursor_speed: "instant".into(),
             paused_by_user_takeover: false,
             annotations: Vec::new(),
+            skydive_live: false,
+            stream_fps: 0.0,
+            last_frame_kb: 0,
+            frames_suppressed: 0,
+            voice_hold_active: false,
+            gliding: false,
         }
     }
 }
@@ -596,6 +864,34 @@ impl PreActionNotifier {
     }
 }
 
+struct SkydiveFeedRuntime {
+    ring: Mutex<VecDeque<SkydiveFrameSnapshot>>,
+    last_luma: Mutex<Option<(isize, Vec<u8>, std::time::Instant)>>,
+    streaming: AtomicBool,
+    frames_captured: AtomicU64,
+    frames_suppressed: AtomicU64,
+    last_activity_ms: AtomicU64,
+    voice_hold_until_ms: AtomicU64,
+    glide_cancel: AtomicBool,
+    gliding: AtomicBool,
+}
+
+impl Default for SkydiveFeedRuntime {
+    fn default() -> Self {
+        Self {
+            ring: Mutex::new(VecDeque::with_capacity(8)),
+            last_luma: Mutex::new(None),
+            streaming: AtomicBool::new(false),
+            frames_captured: AtomicU64::new(0),
+            frames_suppressed: AtomicU64::new(0),
+            last_activity_ms: AtomicU64::new(now_epoch_ms()),
+            voice_hold_until_ms: AtomicU64::new(0),
+            glide_cancel: AtomicBool::new(false),
+            gliding: AtomicBool::new(false),
+        }
+    }
+}
+
 pub struct BotDesktopManager {
     _runtime_dir: PathBuf,
     state: Arc<Mutex<BotComputerState>>,
@@ -609,6 +905,7 @@ pub struct BotDesktopManager {
     uia_cache: Arc<Mutex<UiaCoordCache>>,
     last_agent_cursor: Arc<Mutex<Option<(i32, i32, std::time::Instant)>>>,
     frame_cache: Arc<Mutex<LiveFrameCache>>,
+    skydive: Arc<SkydiveFeedRuntime>,
 }
 
 impl BotDesktopManager {
@@ -628,6 +925,343 @@ impl BotDesktopManager {
             uia_cache: Arc::new(Mutex::new(UiaCoordCache::new())),
             last_agent_cursor: Arc::new(Mutex::new(None)),
             frame_cache: Arc::new(Mutex::new(LiveFrameCache::default())),
+            skydive: Arc::new(SkydiveFeedRuntime::default()),
+        }
+    }
+
+    pub fn touch_skydive_activity(&self) {
+        self.skydive
+            .last_activity_ms
+            .store(now_epoch_ms(), Ordering::Relaxed);
+    }
+
+    pub fn is_voice_hold_active(&self) -> bool {
+        now_epoch_ms() < self.skydive.voice_hold_until_ms.load(Ordering::Relaxed)
+    }
+
+    /// Freezes queued clicks & stops active glide immediately when user microphone speech begins.
+    pub fn notify_voice_onset(&self, hold_ms: u64) -> BotComputerState {
+        let clamped = hold_ms.clamp(200, 3000);
+        self.skydive
+            .voice_hold_until_ms
+            .store(now_epoch_ms().saturating_add(clamped), Ordering::SeqCst);
+        self.skydive.glide_cancel.store(true, Ordering::SeqCst);
+        self.skydive.gliding.store(false, Ordering::SeqCst);
+        self.touch_skydive_activity();
+        self.update_state(|s| {
+            s.voice_hold_active = true;
+            s.gliding = false;
+            if s.active {
+                s.action_badge = "Voice onset — pausing clicks".into();
+            }
+        })
+    }
+
+    /// Stops any active smooth background scroll glide immediately.
+    pub fn stop_glide(&self) -> BotComputerState {
+        self.skydive.glide_cancel.store(true, Ordering::SeqCst);
+        self.skydive.gliding.store(false, Ordering::SeqCst);
+        self.update_state(|s| {
+            s.gliding = false;
+        })
+    }
+
+    /// Starts the continuous 10 FPS RAM JPEG LiveFeed with 48x30 still-screen suppression.
+    pub fn start_skydive_live_feed(&self) -> BotComputerState {
+        self.touch_skydive_activity();
+        if self
+            .skydive
+            .streaming
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            let skydive = Arc::clone(&self.skydive);
+            let target_hwnd_arc = Arc::clone(&self.target_hwnd);
+            let state_arc = Arc::clone(&self.state);
+            let state_seq = Arc::clone(&self.state_seq);
+            let watch_tx = self.overlay_watch_tx.clone();
+            let bcast_tx = self.overlay_bcast_tx.clone();
+
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut window_started = std::time::Instant::now();
+                let mut window_ticks: u32 = 0;
+
+                while skydive.streaming.load(Ordering::Relaxed) {
+                    tick.tick().await;
+                    let idle_ms = now_epoch_ms()
+                        .saturating_sub(skydive.last_activity_ms.load(Ordering::Relaxed));
+                    if idle_ms > 600_000 {
+                        skydive.streaming.store(false, Ordering::SeqCst);
+                        break;
+                    }
+
+                    let hwnd_opt = target_hwnd_arc.lock().ok().and_then(|g| *g);
+                    let cursor_opt = state_arc
+                        .lock()
+                        .ok()
+                        .map(|s| (s.screen_cursor_x, s.screen_cursor_y));
+
+                    let raw_res = tokio::task::spawn_blocking(move || {
+                        capture_fast_raw_rgba_cross_platform(hwnd_opt, cursor_opt)
+                    })
+                    .await;
+
+                    let Ok(Ok((rgba, w, h, cur_hwnd, win_title))) = raw_res else {
+                        continue;
+                    };
+
+                    window_ticks += 1;
+                    let grid = compute_luma_grid_48x30_rgba(&rgba, w, h);
+                    let (changed, diff) = {
+                        let mut guard = skydive.last_luma.lock().unwrap_or_else(|e| e.into_inner());
+                        let (chg, d) = match guard.as_ref() {
+                            Some((prev_hwnd, prev_grid, _)) => {
+                                let d = compute_grid_diff(prev_grid, &grid);
+                                (*prev_hwnd != cur_hwnd || d >= 0.009, d)
+                            }
+                            None => (true, 1.0),
+                        };
+                        if chg {
+                            *guard = Some((cur_hwnd, grid, std::time::Instant::now()));
+                        }
+                        (chg, d)
+                    };
+
+                    let ring_empty = skydive
+                        .ring
+                        .lock()
+                        .map(|r| r.is_empty())
+                        .unwrap_or(true);
+
+                    if changed || ring_empty {
+                        if let Ok((data_url, out_w, out_h, byte_len)) =
+                            encode_rgba_to_skydive_jpeg_data_url(&rgba, w, h, 1280, 68)
+                        {
+                            let snap = SkydiveFrameSnapshot {
+                                data_url,
+                                width: out_w,
+                                height: out_h,
+                                jpeg_bytes: byte_len,
+                                luma_diff: diff,
+                                frame_changed: changed,
+                                window_title: win_title.clone(),
+                                hwnd: cur_hwnd,
+                                captured_at: Utc::now().to_rfc3339(),
+                            };
+                            if let Ok(mut ring) = skydive.ring.lock() {
+                                if ring.len() >= 8 {
+                                    ring.pop_front();
+                                }
+                                ring.push_back(snap);
+                            }
+                            skydive.frames_captured.fetch_add(1, Ordering::Relaxed);
+                            let elapsed_s = window_started.elapsed().as_secs_f32().max(0.2);
+                            let fps = (window_ticks as f32 / elapsed_s).min(15.0);
+                            if elapsed_s >= 2.0 {
+                                window_started = std::time::Instant::now();
+                                window_ticks = 0;
+                            }
+                            let suppressed = skydive.frames_suppressed.load(Ordering::Relaxed);
+                            let voice_hold =
+                                now_epoch_ms() < skydive.voice_hold_until_ms.load(Ordering::Relaxed);
+                            let gliding_now = skydive.gliding.load(Ordering::Relaxed);
+
+                            let cloned = if let Ok(mut s) = state_arc.lock() {
+                                s.skydive_live = true;
+                                s.stream_fps = (fps * 10.0).round() / 10.0;
+                                s.last_frame_kb = ((byte_len + 1023) / 1024) as u32;
+                                s.frames_suppressed = suppressed;
+                                s.voice_hold_active = voice_hold;
+                                s.gliding = gliding_now;
+                                if !win_title.is_empty() && !s.active {
+                                    s.active_window_title = win_title;
+                                }
+                                s.updated_at = Utc::now().to_rfc3339();
+                                Some(s.clone())
+                            } else {
+                                None
+                            };
+                            if let Some(ref st) = cloned {
+                                let seq = state_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                                let _ = watch_tx.send(seq);
+                                let _ = bcast_tx.send(BotComputerOverlayState::from(st));
+                            }
+                        }
+                    } else {
+                        let suppressed = skydive.frames_suppressed.fetch_add(1, Ordering::Relaxed) + 1;
+                        if let Ok(mut s) = state_arc.lock() {
+                            s.skydive_live = true;
+                            s.frames_suppressed = suppressed;
+                            s.voice_hold_active =
+                                now_epoch_ms() < skydive.voice_hold_until_ms.load(Ordering::Relaxed);
+                        }
+                    }
+                }
+            });
+        }
+        self.update_state(|s| {
+            s.skydive_live = true;
+            if s.stream_fps <= 0.0 {
+                s.stream_fps = 10.0;
+            }
+        })
+    }
+
+    pub fn stop_skydive_live_feed(&self) -> BotComputerState {
+        self.skydive.streaming.store(false, Ordering::SeqCst);
+        self.skydive.glide_cancel.store(true, Ordering::SeqCst);
+        self.skydive.gliding.store(false, Ordering::SeqCst);
+        self.update_state(|s| {
+            s.skydive_live = false;
+            s.stream_fps = 0.0;
+            s.gliding = false;
+            s.voice_hold_active = false;
+        })
+    }
+
+    /// Returns a warm cached Skydive JPEG frame (<1ms) or captures a fresh downscaled JPEG frame (~12ms).
+    pub async fn latest_skydive_frame(&self, force_fresh: bool) -> Result<SkydiveFrameSnapshot> {
+        self.touch_skydive_activity();
+        if !force_fresh && self.skydive.streaming.load(Ordering::Relaxed) {
+            let warm_recent = self
+                .skydive
+                .last_luma
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|(_, _, ts)| ts.elapsed().as_millis() <= 350))
+                .unwrap_or(false);
+            if warm_recent {
+                if let Ok(ring) = self.skydive.ring.lock() {
+                    if let Some(last) = ring.back() {
+                        return Ok(last.clone());
+                    }
+                }
+            }
+        }
+
+        let hwnd_opt = self.target_hwnd.lock().ok().and_then(|g| *g);
+        let cursor_opt = self
+            .state
+            .lock()
+            .ok()
+            .map(|s| (s.screen_cursor_x, s.screen_cursor_y));
+        let (rgba, w, h, cur_hwnd, win_title) = tokio::task::spawn_blocking(move || {
+            capture_fast_raw_rgba_cross_platform(hwnd_opt, cursor_opt)
+        })
+        .await
+        .map_err(|e| anyhow!("Skydive frame join error: {e}"))??;
+
+        let grid = compute_luma_grid_48x30_rgba(&rgba, w, h);
+        let (changed, diff) = {
+            let mut guard = self
+                .skydive
+                .last_luma
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let (chg, d) = match guard.as_ref() {
+                Some((prev_hwnd, prev_grid, _)) => {
+                    let d = compute_grid_diff(prev_grid, &grid);
+                    (*prev_hwnd != cur_hwnd || d >= 0.009, d)
+                }
+                None => (true, 1.0),
+            };
+            if chg || force_fresh {
+                *guard = Some((cur_hwnd, grid, std::time::Instant::now()));
+            }
+            (chg, d)
+        };
+
+        let (data_url, out_w, out_h, byte_len) =
+            encode_rgba_to_skydive_jpeg_data_url(&rgba, w, h, 1280, 68)?;
+        let snap = SkydiveFrameSnapshot {
+            data_url,
+            width: out_w,
+            height: out_h,
+            jpeg_bytes: byte_len,
+            luma_diff: diff,
+            frame_changed: changed,
+            window_title: win_title,
+            hwnd: cur_hwnd,
+            captured_at: Utc::now().to_rfc3339(),
+        };
+        if let Ok(mut ring) = self.skydive.ring.lock() {
+            if ring.len() >= 8 {
+                ring.pop_front();
+            }
+            ring.push_back(snap.clone());
+        }
+        self.skydive.frames_captured.fetch_add(1, Ordering::Relaxed);
+        self.update_state(|s| {
+            s.last_frame_kb = ((byte_len + 1023) / 1024) as u32;
+            s.frames_suppressed = self.skydive.frames_suppressed.load(Ordering::Relaxed);
+            s.skydive_live = self.skydive.streaming.load(Ordering::Relaxed);
+            s.gliding = self.skydive.gliding.load(Ordering::Relaxed);
+            s.voice_hold_active = self.is_voice_hold_active();
+        });
+        Ok(snap)
+    }
+
+    pub fn skydive_telemetry_snapshot(&self) -> Value {
+        let st = self.get_state();
+        json!({
+            "skydive_live": self.skydive.streaming.load(Ordering::Relaxed),
+            "fps": st.stream_fps,
+            "last_frame_kb": st.last_frame_kb,
+            "frames_captured": self.skydive.frames_captured.load(Ordering::Relaxed),
+            "frames_suppressed": self.skydive.frames_suppressed.load(Ordering::Relaxed),
+            "voice_hold_active": self.is_voice_hold_active(),
+            "gliding": self.skydive.gliding.load(Ordering::Relaxed),
+        })
+    }
+
+    /// Event-driven perceptual settle helper replacing blind static sleeps after UI input.
+    pub async fn wait_reaction_or_settle(
+        &self,
+        target_norm: Option<(f32, f32)>,
+        settle_quiet_ms: u64,
+        max_ms: u64,
+    ) -> u64 {
+        let started = std::time::Instant::now();
+        let cap_ms = max_ms.clamp(40, 1200);
+        let quiet_ms = settle_quiet_ms.clamp(35, 300);
+        let mut prev_grid: Option<Vec<u8>> = None;
+        let mut saw_reaction = false;
+        let mut last_change_ms = 0u64;
+
+        loop {
+            let elapsed = started.elapsed().as_millis() as u64;
+            if elapsed >= cap_ms {
+                return elapsed;
+            }
+            let hwnd_opt = self.target_hwnd.lock().ok().and_then(|g| *g);
+            if let Ok(Ok((rgba, w, h, _, _))) = tokio::task::spawn_blocking(move || {
+                capture_fast_raw_rgba_cross_platform(hwnd_opt, None)
+            })
+            .await
+            {
+                let grid = compute_luma_grid_48x30_rgba(&rgba, w, h);
+                if let Some(ref pg) = prev_grid {
+                    let d = if let Some((nx, ny)) = target_norm {
+                        compute_localized_target_diff(pg, &grid, 48, 30, nx, ny, 3)
+                    } else {
+                        compute_grid_diff(pg, &grid)
+                    };
+                    if d >= 0.012 {
+                        saw_reaction = true;
+                        last_change_ms = elapsed;
+                    } else if saw_reaction && elapsed.saturating_sub(last_change_ms) >= quiet_ms {
+                        return elapsed;
+                    }
+                }
+                prev_grid = Some(grid);
+            } else {
+                // Non-GUI / headless CI fallback: fast minimal settle
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                return started.elapsed().as_millis() as u64;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(35)).await;
         }
     }
 
@@ -918,6 +1552,7 @@ impl BotDesktopManager {
     }
 
     pub async fn execute_action(&self, args: &Value) -> Result<BotComputerState> {
+        self.touch_skydive_activity();
         let action = args
             .get("action")
             .and_then(|v| v.as_str())
@@ -926,10 +1561,94 @@ impl BotDesktopManager {
             .to_ascii_lowercase();
 
         if action == "close" {
+            self.stop_skydive_live_feed();
             self.clear_ephemeral_frame();
             self.clear_agent_cursor_tracking();
             self.clear_annotations();
             return self.close_session().await;
+        }
+
+        if action == "stop_glide" {
+            self.push_action_log("Stopped scroll glide".into());
+            return Ok(self.stop_glide());
+        }
+
+        if action == "glide_scroll" {
+            let dir = args
+                .get("direction")
+                .and_then(|v| v.as_str())
+                .unwrap_or("down")
+                .trim()
+                .to_ascii_lowercase();
+            let raw_clicks = args
+                .get("step_clicks")
+                .or_else(|| args.get("delta_y"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(240)
+                .unsigned_abs()
+                .clamp(60, 1200) as i32;
+            let signed_delta = if dir == "up" { -raw_clicks } else { raw_clicks };
+            let interval_ms = args
+                .get("interval_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(110)
+                .clamp(50, 500);
+            let max_ms = args
+                .get("max_duration_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(25_000)
+                .clamp(500, 90_000);
+
+            self.skydive.glide_cancel.store(false, Ordering::SeqCst);
+            self.skydive.gliding.store(true, Ordering::SeqCst);
+            let skydive = Arc::clone(&self.skydive);
+            let state_arc = Arc::clone(&self.state);
+            let last_cursor = Arc::clone(&self.last_agent_cursor);
+
+            tokio::spawn(async move {
+                let started = std::time::Instant::now();
+                let mut tick = tokio::time::interval(std::time::Duration::from_millis(interval_ms));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                while !skydive.glide_cancel.load(Ordering::Relaxed)
+                    && (started.elapsed().as_millis() as u64) < max_ms
+                {
+                    tick.tick().await;
+                    if skydive.glide_cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if now_epoch_ms() < skydive.voice_hold_until_ms.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let (sx, sy, st_active) = state_arc
+                        .lock()
+                        .map(|s| (s.screen_cursor_x, s.screen_cursor_y, s.active && !s.paused_by_user_takeover))
+                        .unwrap_or((640, 380, false));
+                    if !st_active {
+                        break;
+                    }
+                    let _ = tokio::task::spawn_blocking(move || {
+                        send_wheel_delta_cross_platform(sx, sy, signed_delta)
+                    })
+                    .await;
+                    if let Ok(mut lc) = last_cursor.lock() {
+                        *lc = Some((sx, sy, std::time::Instant::now()));
+                    }
+                }
+                skydive.gliding.store(false, Ordering::SeqCst);
+                if let Ok(mut s) = state_arc.lock() {
+                    s.gliding = false;
+                }
+            });
+
+            self.push_action_log(format!("Glide scrolling {dir}"));
+            return Ok(self.update_state(|s| {
+                s.active = true;
+                s.phase = "executing".into();
+                s.glow_mode = "blue".into();
+                s.cursor_action = "scroll".into();
+                s.gliding = true;
+                s.action_badge = format!("Gliding {dir}");
+            }));
         }
 
         if action == "annotate" {
@@ -966,6 +1685,18 @@ impl BotDesktopManager {
             action.as_str(),
             "click" | "double_click" | "right_click" | "drag" | "type_text" | "set_text"
         ) {
+            if self.is_voice_hold_active() {
+                let mut slept = 0u64;
+                while self.is_voice_hold_active() && slept < 900 {
+                    tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+                    slept += 45;
+                }
+                if self.is_voice_hold_active() {
+                    return Err(anyhow!(
+                        "Paused briefly due to live voice onset — finish speaking or send steering instruction."
+                    ));
+                }
+            }
             if let Some((ex, ey, ax, ay)) = self.check_physical_takeover() {
                 return Err(anyhow!(
                     "Paused: user moved physical mouse manually from ({ex}, {ey}) to ({ax}, {ay}). Resume or confirm before continuing."
@@ -1077,7 +1808,15 @@ impl BotDesktopManager {
         let before_stats = self.uia_cache_stats();
         let mut steps_out: Vec<BatchStepResult> = Vec::with_capacity(total_steps);
         let mut stopped_on_error = false;
+        let mut batch_jumped = false;
+        let mut jump_reason: Option<String> = None;
         let mut all_ok = true;
+        let mut prev_window_sig: Option<(Option<isize>, String)> = {
+            let cur_hwnd = self.target_hwnd.lock().ok().and_then(|g| *g);
+            let cur_title = self.get_state().active_window_title;
+            Some((cur_hwnd, cur_title))
+        };
+        let mut prev_intentional_transition = true;
 
         let inherited_keys = [
             "mode",
@@ -1125,8 +1864,35 @@ impl BotDesktopManager {
                 .trim()
                 .to_ascii_lowercase();
 
+            if idx > 0 && !prev_intentional_transition {
+                let cur_hwnd = self.target_hwnd.lock().ok().and_then(|g| *g);
+                let cur_title = self.get_state().active_window_title;
+                if let Some((prev_h, ref prev_t)) = prev_window_sig {
+                    let hwnd_jumped = prev_h.is_some() && cur_hwnd.is_some() && prev_h != cur_hwnd;
+                    let title_jumped = !prev_t.trim().is_empty()
+                        && !cur_title.trim().is_empty()
+                        && !prev_t.eq_ignore_ascii_case("Windows Desktop (Ready)")
+                        && prev_t != &cur_title;
+                    if hwnd_jumped || title_jumped {
+                        batch_jumped = true;
+                        jump_reason = Some(format!(
+                            "Window changed unexpectedly from '{}' to '{}' before step '{}' — halting queued blind actions so fresh frame is observed.",
+                            prev_t, cur_title, step_action
+                        ));
+                        break;
+                    }
+                }
+            }
+
+            let is_intentional_transition = matches!(
+                step_action.as_str(),
+                "launch_app" | "open_url" | "search_web" | "attach_window" | "wait_window" | "hotkey" | "press_key" | "close"
+            );
+
             match self.execute_action(&step).await {
                 Ok(st) => {
+                    prev_window_sig = Some((self.target_hwnd.lock().ok().and_then(|g| *g), st.active_window_title.clone()));
+                    prev_intentional_transition = is_intentional_transition;
                     let summary = if !st.action_badge.trim().is_empty() {
                         st.action_badge.clone()
                     } else {
@@ -1169,6 +1935,8 @@ impl BotDesktopManager {
             total_steps,
             completed_steps: steps_out.len(),
             stopped_on_error,
+            batch_jumped,
+            jump_reason,
             steps: steps_out,
             final_state,
             batch_cache_hits: after_stats.hits.saturating_sub(before_stats.hits),
@@ -2265,11 +3033,29 @@ impl BotDesktopManager {
             ) {
                 self.record_agent_cursor_pos(next_st.screen_cursor_x, next_st.screen_cursor_y);
             }
+            if !skip_screenshot
+                && matches!(
+                    action,
+                    "click" | "double_click" | "right_click" | "type_text" | "set_text" | "press_key" | "scroll"
+                )
+            {
+                let norm_target = if next_st.width > 0 && next_st.height > 0 {
+                    Some((
+                        (next_st.cursor_x as f32 / next_st.width as f32).clamp(0.0, 1.0),
+                        (next_st.cursor_y as f32 / next_st.height as f32).clamp(0.0, 1.0),
+                    ))
+                } else {
+                    None
+                };
+                let _ = self.wait_reaction_or_settle(norm_target, 65, 220).await;
+            }
             Ok(next_st)
         }
     }
 
     pub async fn close_session(&self) -> Result<BotComputerState> {
+        self.stop_skydive_live_feed();
+        self.clear_ephemeral_frame();
         let old_cdp = {
             let mut guard = self.cdp_session.lock().await;
             guard.take()
@@ -3215,6 +4001,33 @@ fn draw_virtual_cursor(rgba: &mut [u8], w: i32, h: i32, cx: i32, cy: i32) {
 pub fn ensure_dpi_aware() {
     #[cfg(windows)]
     win32_desktop::ensure_per_monitor_dpi_aware();
+}
+
+pub fn capture_fast_raw_rgba_cross_platform(
+    hwnd_opt: Option<isize>,
+    cursor_pos: Option<(i32, i32)>,
+) -> Result<(Vec<u8>, u32, u32, isize, String)> {
+    #[cfg(windows)]
+    {
+        return win32_desktop::capture_fast_raw_rgba_impl(hwnd_opt, cursor_pos);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd_opt, cursor_pos);
+        Err(anyhow!("Fast live desktop capture requires Windows"))
+    }
+}
+
+pub fn send_wheel_delta_cross_platform(screen_x: i32, screen_y: i32, delta_y: i32) -> Result<()> {
+    #[cfg(windows)]
+    {
+        return win32_desktop::send_wheel_delta_at(screen_x, screen_y, delta_y);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (screen_x, screen_y, delta_y);
+        Err(anyhow!("Mouse wheel injection requires Windows"))
+    }
 }
 
 #[cfg(windows)]
@@ -7970,6 +8783,112 @@ mod win32_desktop {
         Ok((url, out_w, out_h, scx, scy, cap_scale))
     }
 
+    pub(super) fn capture_fast_raw_rgba_impl(
+        hwnd_opt: Option<isize>,
+        cursor_pos: Option<(i32, i32)>,
+    ) -> Result<(Vec<u8>, u32, u32, isize, String)> {
+        ensure_per_monitor_dpi_aware();
+        unsafe {
+            let hdc_screen = GetDC(ptr::null_mut());
+            if hdc_screen.is_null() {
+                return Err(anyhow!("GetDC failed"));
+            }
+
+            if let Some(raw_h) = hwnd_opt {
+                let hwnd = raw_h as HWND;
+                if IsWindow(hwnd) != 0 && IsWindowVisible(hwnd) != 0 {
+                    let mut rect: RECT = std::mem::zeroed();
+                    if get_accurate_window_rect(hwnd, &mut rect) {
+                        let w = (rect.right - rect.left).max(160) as u32;
+                        let h = (rect.bottom - rect.top).max(120) as u32;
+                        let title = window_title_text(hwnd);
+                        let mem_dc = CreateCompatibleDC(hdc_screen);
+                        let bmp = CreateCompatibleBitmap(hdc_screen, w as i32, h as i32);
+                        let old = SelectObject(mem_dc, bmp);
+                        let _ = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT);
+                        let mut bmi: BITMAPINFO = std::mem::zeroed();
+                        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                        bmi.bmiHeader.biWidth = w as i32;
+                        bmi.bmiHeader.biHeight = -(h as i32);
+                        bmi.bmiHeader.biPlanes = 1;
+                        bmi.bmiHeader.biBitCount = 32;
+                        bmi.bmiHeader.biCompression = BI_RGB;
+                        let mut rgba = vec![0u8; (w * h * 4) as usize];
+                        GetDIBits(mem_dc, bmp, 0, h, rgba.as_mut_ptr() as *mut _, &mut bmi, DIB_RGB_COLORS);
+                        if is_frame_all_black_grid(&rgba, w, h) {
+                            let _ = BitBlt(mem_dc, 0, 0, w as i32, h as i32, hdc_screen, rect.left, rect.top, SRCCOPY);
+                            GetDIBits(mem_dc, bmp, 0, h, rgba.as_mut_ptr() as *mut _, &mut bmi, DIB_RGB_COLORS);
+                        }
+                        for px in rgba.chunks_exact_mut(4) {
+                            px.swap(0, 2);
+                            px[3] = 255;
+                        }
+                        SelectObject(mem_dc, old);
+                        DeleteObject(bmp);
+                        DeleteDC(mem_dc);
+                        ReleaseDC(ptr::null_mut(), hdc_screen);
+                        return Ok((rgba, w, h, raw_h, title));
+                    }
+                }
+            }
+
+            let fg = GetForegroundWindow();
+            let (mx, my, mw, mh, _) = match cursor_pos {
+                Some((cx, cy)) => get_monitor_for_point(cx, cy),
+                None => {
+                    if !fg.is_null() {
+                        get_monitor_for_hwnd(fg)
+                    } else {
+                        get_monitor_for_point(0, 0)
+                    }
+                }
+            };
+            let title = if !fg.is_null() {
+                window_title_text(fg)
+            } else {
+                "Windows Desktop".into()
+            };
+            let src_w = mw.max(1);
+            let src_h = mh.max(1);
+            let mem_dc = CreateCompatibleDC(hdc_screen);
+            let bmp = CreateCompatibleBitmap(hdc_screen, src_w as i32, src_h as i32);
+            let old = SelectObject(mem_dc, bmp);
+            let _ = BitBlt(
+                mem_dc,
+                0,
+                0,
+                src_w as i32,
+                src_h as i32,
+                hdc_screen,
+                mx,
+                my,
+                SRCCOPY | CAPTUREBLT,
+            );
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = src_w as i32;
+            bmi.bmiHeader.biHeight = -(src_h as i32);
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            let mut rgba = vec![0u8; (src_w * src_h * 4) as usize];
+            GetDIBits(mem_dc, bmp, 0, src_h, rgba.as_mut_ptr() as *mut _, &mut bmi, DIB_RGB_COLORS);
+            for px in rgba.chunks_exact_mut(4) {
+                px.swap(0, 2);
+                px[3] = 255;
+            }
+            SelectObject(mem_dc, old);
+            DeleteObject(bmp);
+            DeleteDC(mem_dc);
+            ReleaseDC(ptr::null_mut(), hdc_screen);
+            Ok((rgba, src_w, src_h, fg as isize, title))
+        }
+    }
+
+    pub(super) fn send_wheel_delta_at(screen_x: i32, screen_y: i32, delta_y: i32) -> Result<()> {
+        send_real_mouse_move_and_action(screen_x, screen_y, "scroll", delta_y, true)
+    }
+
     #[cfg(test)]
     pub fn test_in_proc_edit_write_and_readback(text: &str) -> Result<String> {
         use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_CHILD, WS_OVERLAPPEDWINDOW};
@@ -8862,5 +9781,49 @@ mod tests {
         let st2 = mgr.set_cursor_speed("guided");
         assert_eq!(st2.cursor_speed, "guided");
         assert_eq!(mgr.clear_annotations().annotations.len(), 0);
+    }
+
+    #[test]
+    fn skydive_48x30_luma_jpeg_reflex_and_voice_onset_work() {
+        let mut rgba = vec![0u8; 1600 * 900 * 4];
+        for y in 0..900usize {
+            for x in 0..1600usize {
+                let idx = (y * 1600 + x) * 4;
+                rgba[idx] = ((x * 255) / 1600) as u8;
+                rgba[idx + 1] = ((y * 255) / 900) as u8;
+                rgba[idx + 2] = (((x + y) * 127) / 2500) as u8;
+                rgba[idx + 3] = 255;
+            }
+        }
+        let g1 = compute_luma_grid_48x30_rgba(&rgba, 1600, 900);
+        assert_eq!(g1.len(), 48 * 30);
+        assert!(compute_grid_diff(&g1, &g1) < 1e-6);
+
+        // Localized paint around center
+        let mut g2 = g1.clone();
+        g2[15 * 48 + 24] = 255;
+        assert!(compute_localized_target_diff(&g1, &g2, 48, 30, 0.5, 0.5, 2) > 0.01);
+        assert!(compute_localized_target_diff(&g1, &g2, 48, 30, 0.02, 0.02, 2) < 1e-6);
+
+        let started = std::time::Instant::now();
+        let (jpeg_url, ow, oh, jpeg_len) = encode_rgba_to_skydive_jpeg_data_url(&rgba, 1600, 900, 1280, 68).unwrap();
+        let elapsed_ms = started.elapsed().as_millis();
+        assert!(jpeg_url.starts_with("data:image/jpeg;base64,"));
+        assert_eq!((ow, oh), (1280, 720));
+        assert!(jpeg_len < 100_000, "Skydive JPEG must stay compact, got {jpeg_len}");
+        let max_ms = if cfg!(debug_assertions) { 1200 } else { 150 };
+        assert!(elapsed_ms < max_ms, "JPEG encode unexpectedly slow: {elapsed_ms}ms (limit {max_ms}ms)");
+
+        assert!(parse_local_skydive_reflex_command("keep scrolling").is_some());
+        assert!(parse_local_skydive_reflex_command("stop scrolling").is_some());
+        assert!(parse_local_skydive_reflex_command("press enter").is_some());
+        assert!(parse_local_skydive_reflex_command("open calculator").is_some());
+        assert!(parse_local_skydive_reflex_command("open chrome and search weather").is_none());
+
+        let mgr = BotDesktopManager::new(PathBuf::from("."));
+        let st_hold = mgr.notify_voice_onset(1200);
+        assert!(st_hold.voice_hold_active);
+        assert!(mgr.is_voice_hold_active());
+        assert!(!st_hold.gliding);
     }
 }

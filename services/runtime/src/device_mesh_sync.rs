@@ -1,8 +1,15 @@
 use anyhow::{anyhow, Result};
+use axum::{
+    extract::{ConnectInfo, State},
+    http::{HeaderMap, StatusCode},
+    routing::{get, post},
+    Json, Router,
+};
 use chrono::Utc;
 use futures::StreamExt;
 use rusqlite::params;
 use serde_json::{json, Value};
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use crate::cloud_sync::compress_data_url_for_cloud;
@@ -163,95 +170,51 @@ async fn submit_cloud_command_result(
         .await;
 }
 
-async fn handle_incoming_desktop_command(
-    db: Arc<Database>,
-    runs: Arc<RunManager>,
-    phone_bridge: Arc<PhoneBridge>,
-    base: String,
-    token: String,
-    cmd: Value,
-) {
-    let Some(cmd_id) = cmd.get("id").and_then(|v| v.as_str()).map(String::from) else {
-        return;
-    };
-    let status_now = cmd.get("status").and_then(|v| v.as_str()).unwrap_or("");
-    if matches!(status_now, "completed" | "failed") {
-        return;
-    }
-    let command_type = cmd
-        .get("command_type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("desktop_prompt");
-    let payload = cmd.get("payload").cloned().unwrap_or(json!({}));
-
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-
-    submit_cloud_command_result(&client, &base, &token, &cmd_id, "running", None, None).await;
-
+/// Shared executor for desktop control commands arriving over Cloud Device Mesh OR 1ms Wi-Fi LAN Mesh.
+pub async fn execute_desktop_command_payload(
+    db: &Arc<Database>,
+    runs: &Arc<RunManager>,
+    phone_bridge: &Arc<PhoneBridge>,
+    command_type: &str,
+    payload: &Value,
+) -> Result<Value> {
     match command_type {
         "desktop_status" => {
             let desktop_st = runs.desktop.get_state();
             let phone_st = phone_bridge.refresh_status().await;
-            submit_cloud_command_result(
-                &client,
-                &base,
-                &token,
-                &cmd_id,
-                "completed",
-                Some(json!({
-                    "ok": true,
-                    "hostname": std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".into()),
-                    "active_window": desktop_st.active_window_title,
-                    "computer_active": desktop_st.active,
-                    "phone_summary": phone_st,
-                })),
-                None,
-            )
-            .await;
+            Ok(json!({
+                "ok": true,
+                "hostname": std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".into()),
+                "active_window": desktop_st.active_window_title,
+                "computer_active": desktop_st.active,
+                "skydive": runs.desktop.skydive_telemetry_snapshot(),
+                "phone_summary": phone_st,
+            }))
         }
         "desktop_screenshot" => {
-            match runs
+            if let Ok(snap) = runs.desktop.latest_skydive_frame(true).await {
+                return Ok(json!({
+                    "ok": true,
+                    "active_window": snap.window_title,
+                    "width": snap.width,
+                    "height": snap.height,
+                    "screenshot_data_url": snap.data_url,
+                }));
+            }
+            let st = runs
                 .desktop
                 .execute_action(&json!({ "action": "capture_screen", "desktop": true }))
-                .await
-            {
-                Ok(st) => {
-                    let preview = st
-                        .screenshot_data_url
-                        .as_deref()
-                        .and_then(compress_data_url_for_cloud)
-                        .map(|(_, url)| url);
-                    submit_cloud_command_result(
-                        &client,
-                        &base,
-                        &token,
-                        &cmd_id,
-                        "completed",
-                        Some(json!({
-                            "ok": true,
-                            "active_window": st.active_window_title,
-                            "screenshot_data_url": preview,
-                        })),
-                        None,
-                    )
-                    .await;
-                }
-                Err(e) => {
-                    submit_cloud_command_result(
-                        &client,
-                        &base,
-                        &token,
-                        &cmd_id,
-                        "failed",
-                        None,
-                        Some(&e.to_string()),
-                    )
-                    .await;
-                }
-            }
+                .await?;
+            let preview = st
+                .screenshot_data_url
+                .as_deref()
+                .and_then(compress_data_url_for_cloud)
+                .map(|(_, url)| url);
+            Ok(json!({
+                "ok": true,
+                "active_window": st.active_window_title,
+                "screenshot_data_url": preview,
+            }))
         }
         "desktop_prompt" => {
             let prompt = payload
@@ -261,17 +224,7 @@ async fn handle_incoming_desktop_command(
                 .trim()
                 .to_string();
             if prompt.is_empty() {
-                submit_cloud_command_result(
-                    &client,
-                    &base,
-                    &token,
-                    &cmd_id,
-                    "failed",
-                    None,
-                    Some("Empty prompt received from phone"),
-                )
-                .await;
-                return;
+                return Err(anyhow!("Empty prompt received from phone"));
             }
             let model_id = payload
                 .get("model_id")
@@ -330,58 +283,76 @@ async fn handle_incoming_desktop_command(
                 cloud_mode: false,
             };
 
-            let res = match runs.run_semaphore.clone().acquire_owned().await {
-                Ok(_permit) => runs.run_prompt_with_id(run_id.clone(), req).await,
-                Err(e) => Err(anyhow!("Failed acquiring run slot: {e}")),
+            let _permit = runs
+                .run_semaphore
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|e| anyhow!("Failed acquiring run slot: {e}"))?;
+            let val = runs.run_prompt_with_id(run_id.clone(), req).await?;
+            let final_txt = val
+                .get("final_text")
+                .or_else(|| val.get("assistant_message").and_then(|m| m.get("content")))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Completed on Windows PC")
+                .to_string();
+            let desktop_st = runs.desktop.get_state();
+            let screenshot = if let Ok(snap) = runs.desktop.latest_skydive_frame(false).await {
+                Some(snap.data_url)
+            } else {
+                desktop_st
+                    .screenshot_data_url
+                    .as_deref()
+                    .and_then(compress_data_url_for_cloud)
+                    .map(|(_, url)| url)
             };
-
-            match res {
-                Ok(val) => {
-                    let final_txt = val
-                        .get("final_text")
-                        .or_else(|| val.get("assistant_message").and_then(|m| m.get("content")))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Completed on Windows PC")
-                        .to_string();
-                    let desktop_st = runs.desktop.get_state();
-                    let screenshot = desktop_st
-                        .screenshot_data_url
-                        .as_deref()
-                        .and_then(compress_data_url_for_cloud)
-                        .map(|(_, url)| url);
-                    submit_cloud_command_result(
-                        &client,
-                        &base,
-                        &token,
-                        &cmd_id,
-                        "completed",
-                        Some(json!({
-                            "ok": true,
-                            "summary": final_txt,
-                            "conversation_id": conv_id,
-                            "run_id": run_id,
-                            "active_window": desktop_st.active_window_title,
-                            "screenshot_data_url": screenshot,
-                        })),
-                        None,
-                    )
-                    .await;
-                }
-                Err(e) => {
-                    submit_cloud_command_result(
-                        &client,
-                        &base,
-                        &token,
-                        &cmd_id,
-                        "failed",
-                        None,
-                        Some(&e.to_string()),
-                    )
-                    .await;
-                }
-            }
+            Ok(json!({
+                "ok": true,
+                "summary": final_txt,
+                "reply": final_txt,
+                "conversation_id": conv_id,
+                "run_id": run_id,
+                "active_window": desktop_st.active_window_title,
+                "screenshot_data_url": screenshot,
+            }))
         }
-        other => {
+        other => Err(anyhow!("Unsupported desktop command '{other}'")),
+    }
+}
+
+async fn handle_incoming_desktop_command(
+    db: Arc<Database>,
+    runs: Arc<RunManager>,
+    phone_bridge: Arc<PhoneBridge>,
+    base: String,
+    token: String,
+    cmd: Value,
+) {
+    let Some(cmd_id) = cmd.get("id").and_then(|v| v.as_str()).map(String::from) else {
+        return;
+    };
+    let status_now = cmd.get("status").and_then(|v| v.as_str()).unwrap_or("");
+    if matches!(status_now, "completed" | "failed") {
+        return;
+    }
+    let command_type = cmd
+        .get("command_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("desktop_prompt");
+    let payload = cmd.get("payload").cloned().unwrap_or(json!({}));
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    submit_cloud_command_result(&client, &base, &token, &cmd_id, "running", None, None).await;
+
+    match execute_desktop_command_payload(&db, &runs, &phone_bridge, command_type, &payload).await {
+        Ok(res) => {
+            submit_cloud_command_result(&client, &base, &token, &cmd_id, "completed", Some(res), None).await;
+        }
+        Err(e) => {
             submit_cloud_command_result(
                 &client,
                 &base,
@@ -389,11 +360,135 @@ async fn handle_incoming_desktop_command(
                 &cmd_id,
                 "failed",
                 None,
-                Some(&format!("Unsupported desktop command '{other}'")),
+                Some(&e.to_string()),
             )
             .await;
         }
     }
+}
+
+#[derive(Clone)]
+pub struct DesktopLanState {
+    pub db: Arc<Database>,
+    pub runs: Arc<RunManager>,
+    pub phone_bridge: Arc<PhoneBridge>,
+}
+
+async fn lan_ping(State(st): State<DesktopLanState>) -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "pc_id": resolve_desktop_device_id(&st.db),
+        "pc_name": std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows-PC".into()),
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+async fn lan_qr_claim(
+    State(st): State<DesktopLanState>,
+    peer_opt: Option<ConnectInfo<SocketAddr>>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let peer_ip = peer_opt.map(|ConnectInfo(addr)| addr.ip().to_string());
+    let (dev, desktop_lan_token) = st
+        .phone_bridge
+        .validate_and_claim_qr(&body, peer_ip.as_deref())
+        .map_err(|e| (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": e.to_string() }))))?;
+
+    let cloud_jwt = ensure_cloud_access_token(&st.db).await.ok();
+    let mut provider_keys_map = serde_json::Map::new();
+    for pid in ["nvidia_nim", "openrouter", "gemini"] {
+        if let Ok(Some(k)) = crate::providers::load_provider_key(&st.db, pid) {
+            if !k.trim().is_empty() {
+                provider_keys_map.insert(pid.to_string(), json!(k.trim()));
+            }
+        }
+    }
+
+    let (default_provider, default_model) = st
+        .db
+        .conn
+        .lock()
+        .ok()
+        .map(|conn| {
+            let dp: String = conn
+                .query_row(
+                    "SELECT value FROM settings WHERE scope='global' AND key='default_provider' LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or_else(|_| "gemini_studio".into());
+            let dm: String = conn
+                .query_row(
+                    "SELECT value FROM settings WHERE scope='global' AND key='default_model' LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or_else(|_| "gemini-4-kripton".into());
+            (dp, dm)
+        })
+        .unwrap_or_else(|| ("gemini_studio".into(), "gemini-4-kripton".into()));
+
+    let pc_id = resolve_desktop_device_id(&st.db);
+    let pc_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows-PC".into());
+    Ok(Json(json!({
+        "ok": true,
+        "desktop_id": pc_id,
+        "desktop_name": pc_name,
+        "desktop_lan_port": crate::phone_bridge::DESKTOP_LAN_MESH_PORT,
+        "desktop_lan_token": desktop_lan_token,
+        "desktop_cloud_device_id": pc_id,
+        "cloud_base_url": cloud_base_url().trim_end_matches('/'),
+        "cloud_jwt": cloud_jwt,
+        "ai_bootstrap": {
+            "provider_id": default_provider,
+            "model_id": default_model,
+            "provider_keys": Value::Object(provider_keys_map),
+        },
+        "paired_device": dev,
+    })))
+}
+
+async fn lan_desktop_command(
+    State(st): State<DesktopLanState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
+    if !st.phone_bridge.verify_desktop_lan_bearer(auth) {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "Unauthorized LAN device token" })),
+        ));
+    }
+    let cmd_type = body
+        .get("command_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("desktop_prompt");
+    let payload = body.get("payload").cloned().unwrap_or_else(|| body.clone());
+    match execute_desktop_command_payload(&st.db, &st.runs, &st.phone_bridge, cmd_type, &payload).await {
+        Ok(res) => Ok(Json(res)),
+        Err(e) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )),
+    }
+}
+
+pub fn build_desktop_lan_router(
+    db: Arc<Database>,
+    runs: Arc<RunManager>,
+    phone_bridge: Arc<PhoneBridge>,
+) -> Router {
+    let st = DesktopLanState {
+        db,
+        runs,
+        phone_bridge,
+    };
+    Router::new()
+        .route("/v1/lan/ping", get(lan_ping))
+        .route("/v1/lan/qr-claim", post(lan_qr_claim))
+        .route("/v1/lan/desktop-command", post(lan_desktop_command))
+        .with_state(st)
 }
 
 /// Spawns lightweight USB ADB watcher + Internet Cloud Device Mesh listener for bidirectional PC <-> Phone control.
@@ -411,6 +506,32 @@ pub fn spawn_device_mesh_and_phone_watcher(
             tokio::select! {
                 _ = shutdown_watch.notified() => break,
                 _ = tokio::time::sleep(std::time::Duration::from_secs(6)) => {}
+            }
+        }
+    });
+
+    // 1.5 LAN QR & Direct Wi-Fi Device Mesh Listener (0.0.0.0:43220)
+    let lan_db = db.clone();
+    let lan_runs = runs.clone();
+    let lan_bridge = phone_bridge.clone();
+    let lan_shutdown = runs.shutdown_notify.clone();
+    tokio::spawn(async move {
+        let addr = SocketAddr::from(([0, 0, 0, 0], crate::phone_bridge::DESKTOP_LAN_MESH_PORT));
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(listener) => {
+                tracing::info!("Desktop LAN QR & Device Mesh server listening on http://{addr}");
+                let app = build_desktop_lan_router(lan_db, lan_runs, lan_bridge);
+                let _ = axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(async move {
+                    lan_shutdown.notified().await;
+                })
+                .await;
+            }
+            Err(e) => {
+                tracing::warn!("Could not bind Desktop LAN Mesh on {addr}: {e}");
             }
         }
     });

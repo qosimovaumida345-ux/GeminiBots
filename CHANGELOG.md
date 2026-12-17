@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.4.5] - 2026-12-17
+- **Real-Time Skydive Computer Use (`services/runtime`, `apps/desktop`)**: Replaced sequential `screenshot -> thinking -> screenshot` waits with background `10 FPS` `LiveFeed` capture, `48x30` perceptual luma diffing (`0.009` still-screen suppression + localized target verification), direct single-pass fixed-point bilinear `1280px` JPEG `q=68` encoding, zero-thinking fast action gear (`reasoning_effort: "off"`, `disable_thinking`), `wait_reaction_or_settle`, `glide_scroll`/`stop_glide`, blind-batch window-jump halt (`batch_jumped`), mouse takeover pause, voice-onset click freeze (`POST /api/computer/voice-onset`), and Desktop live FPS / inline steering controls.
+- **Instant QR Wi-Fi Pairing & Zero Ghost Phones (`services/runtime`, `apps/desktop`, `apps/android`)**: Added single-use `gminis://pair?...` SVG QR session generation (`GET /api/phone/qr-session`), `0.0.0.0:43220` Desktop LAN listener (`/v1/lan/{ping,qr-claim,desktop-command}`), `/24` Wi-Fi auto-discovery (`POST /api/phone/wifi/discover`), and strict filtering moving disconnected phones out of live `devices` into `saved_offline_devices` without stale cached battery/status.
+- **Full Studio Android Companion APK (`apps/android`)**: Replaced the minimalist `ScrollView` screen with a `#090A0F` winter-frost glassmorphism `WebView` Studio (`MainActivity.kt`, `assets/studio/`), 4-color Spark & animated Mini Pet SVGs, `gemini_minis_studio.db` SQLite persistence (chats, 5 built-in & custom Minis, paired PCs), CameraX + ZXing QR pairing scanner (`QrScannerDialog.kt`), 14-tool autonomous on-device agent (`AndroidAgentEngine.kt`) for phone hardware + Windows Skydive PC control, `Auto Mesh` / `This Phone` / `Windows PC` target switching, Models & Keys settings, EN/UZ/RU localization, and Full-Duplex Voice Live.
+
 ## [1.4.4] - 2026-12-16
 
 ### Skydive Computer Use & Live Voice Conversation

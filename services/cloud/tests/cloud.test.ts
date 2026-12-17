@@ -3483,14 +3483,14 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
         await app.inject({
           method: 'POST',
           url: '/v1/auth/google',
-          payload: { id_token: 'user_a', client_app: 'gemini-bots-desktop', client_version: '1.4.4' },
+          payload: { id_token: 'user_a', client_app: 'gemini-bots-desktop', client_version: '1.4.5' },
         })
       ).json();
       const authB = (
         await app.inject({
           method: 'POST',
           url: '/v1/auth/google',
-          payload: { id_token: 'user_b', client_app: 'gemini-bots-desktop', client_version: '1.4.4' },
+          payload: { id_token: 'user_b', client_app: 'gemini-bots-desktop', client_version: '1.4.5' },
         })
       ).json();
 
@@ -3504,7 +3504,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
           device_type: 'desktop',
           name: 'Kai-Windows11',
           model: 'Windows 11 x64',
-          app_version: '1.4.4',
+          app_version: '1.4.5',
           local_ip: '192.168.1.40',
           telemetry: { active_window: 'Visual Studio Code' },
         },
@@ -3520,7 +3520,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
           device_type: 'android',
           name: 'Pixel 9 Pro',
           model: 'Pixel 9 Pro',
-          app_version: '1.4.4',
+          app_version: '1.4.5',
           local_ip: '192.168.1.88',
           lan_port: 43219,
           telemetry: { battery_pct: 64, charging: true, torch_on: false },

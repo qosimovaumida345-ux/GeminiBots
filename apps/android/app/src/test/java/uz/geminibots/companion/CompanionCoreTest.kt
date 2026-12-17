@@ -147,4 +147,39 @@ class CompanionCoreTest {
         assertEquals("192.168.1.55", reg.getString("local_ip"))
         assertEquals(43219, reg.getInt("lan_port"))
     }
+
+    @Test
+    fun qrPairingCodecParsesAndRoundTripsMatrixAndAgentToolSchema() {
+        val sampleUri = "gminis://pair?v=1&ips=192.168.1.25%2C10.0.0.5&port=43220&otk=gmotk_abc123def456&pc_id=dev_pc_001&pc_name=Kai-PC&cloud=https%3A%2F%2Fgemini-bots-api.onrender.com"
+        val parsed = QrPairingCodec.parseDesktopQrUri(sampleUri)
+        assertNotNull(parsed)
+        assertEquals(listOf("192.168.1.25", "10.0.0.5"), parsed!!.ips)
+        assertEquals(43220, parsed.lanPort)
+        assertEquals("gmotk_abc123def456", parsed.otk)
+        assertEquals("dev_pc_001", parsed.pcId)
+        assertEquals("Kai-PC", parsed.pcName)
+        assertEquals("https://gemini-bots-api.onrender.com", parsed.cloudUrl)
+
+        // Encode QR matrix via ZXing -> convert to grayscale Y-plane -> decode via ZXing PlanarYUV
+        val size = 192
+        val (dim, matrix) = QrPairingCodec.encodeQrMatrix(sampleUri, size)
+        val yPlane = ByteArray(dim * dim) { idx -> if (matrix[idx]) 16 else 240.toByte() }
+        val decoded = QrPairingCodec.decodeLuminance(yPlane, dim, dim)
+        assertEquals(sampleUri, decoded)
+
+        assertNull(QrPairingCodec.parseDesktopQrUri("https://example.com/not-gminis"))
+
+        // Verify all 14 Phone + PC Skydive agent tools exist in schema
+        val schema = AndroidAgentToolSchema.buildToolsJsonArray()
+        assertEquals(14, schema.length())
+        val names = (0 until schema.length()).map {
+            schema.getJSONObject(it).getJSONObject("function").getString("name")
+        }
+        assertTrue(names.contains("phone_screen"))
+        assertTrue(names.contains("phone_call"))
+        assertTrue(names.contains("phone_sms_send"))
+        assertTrue(names.contains("pc_status"))
+        assertTrue(names.contains("pc_live_screen"))
+        assertTrue(names.contains("pc_skydive_run"))
+    }
 }

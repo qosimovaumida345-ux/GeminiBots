@@ -22,6 +22,9 @@ describe('v1.4.4 Skydive Computer Use, Live Voice & Android Phone Bridge', () =>
     expect(translate('en', 'phone.installApk')).toBe('Install Companion APK');
     expect(translate('uz', 'phone.installApk')).toBe('Companion APK Oʻrnatish');
     expect(translate('ru', 'phone.installApk')).toBe('Установить Companion APK');
+    expect(translate('en', 'phone.pairQrBtn')).toBe('Pair via QR');
+    expect(translate('uz', 'phone.pairQrBtn')).toBe('QR orqali ulash');
+    expect(translate('ru', 'phone.pairQrBtn')).toBe('Подключить по QR');
   });
 
   it('splits multi-sentence voice replies into bounded TTS chunks', () => {
@@ -43,6 +46,15 @@ describe('v1.4.4 Skydive Computer Use, Live Voice & Android Phone Bridge', () =>
           apk_path: 'resources/gemini-minis-companion.apk',
           auto_install_apk: true,
           devices: [],
+          saved_offline_devices: [
+            {
+              id: 'phone_old_1',
+              name: 'Old Pixel',
+              model: 'Pixel 7',
+              last_seen_at: '2026-12-10T00:00:00Z',
+              preferred_transport: 'offline',
+            },
+          ],
         }}
         onStatusChange={vi.fn()}
         onClose={vi.fn()}
@@ -50,6 +62,10 @@ describe('v1.4.4 Skydive Computer Use, Live Voice & Android Phone Bridge', () =>
     );
     expect(emptyHtml).toContain('phone-dock-bar');
     expect(emptyHtml).toContain('Install ADB');
+    expect(emptyHtml).toContain('Pair via QR');
+    expect(emptyHtml).toContain('Auto-Find Wi-Fi');
+    expect(emptyHtml).not.toContain('Old Pixel');
+    expect(emptyHtml).toContain('phone-clear-offline-btn');
 
     const connectedStatus: PhoneStatusSnapshot = {
       adb_installed: true,
@@ -128,6 +144,9 @@ describe('v1.4.4 Skydive Computer Use, Live Voice & Android Phone Bridge', () =>
           phase: 'executing',
           cursor_speed: 'guided',
           paused_by_user_takeover: true,
+          skydive_live: true,
+          stream_fps: 10,
+          gliding: true,
           desktop_name: 'Windows',
           visible_in_ui: true,
           active_window_title: 'Antigravity',
@@ -142,11 +161,15 @@ describe('v1.4.4 Skydive Computer Use, Live Voice & Android Phone Bridge', () =>
           updated_at: '2026-12-16T00:00:00Z',
         }}
         onToggleSpeed={vi.fn()}
+        onToggleSkydiveLive={vi.fn()}
+        onLiveSteer={vi.fn()}
         onResumeTakeover={vi.fn()}
         onClose={vi.fn()}
       />,
     );
     expect(panelHtml).toContain('live-os-resume-btn');
+    expect(panelHtml).toContain('skydive-live-badge');
+    expect(panelHtml).toContain('skydive-live-steer-input');
     expect(panelHtml).toContain('Guided');
     expect(panelHtml).toContain('Esc×2');
   });
@@ -172,15 +195,29 @@ describe('v1.4.4 Skydive Computer Use, Live Voice & Android Phone Bridge', () =>
       return { ok: true, aborted_runs: 1, adb_installed: true, devices: [] };
     };
     await client.getPhoneStatus();
+    await client.getPhoneQrSession();
+    await client.discoverWifiPhones();
+    await client.forgetPhoneDevices({ all_offline: true });
     await client.installPhoneApk('SERIAL1', true);
     await client.setupPhoneAccessibility('SERIAL1', true);
+    await client.startSkydiveLive();
+    await client.getComputerLiveFrame();
+    await client.notifyComputerVoiceOnset(1400);
+    await client.stopSkydiveLive();
     await client.setComputerCursorSpeed('guided');
     await client.resumeComputerTakeover();
     await client.abortActiveRuns('double_escape');
     expect(calls).toEqual([
       '/api/phone/status',
+      '/api/phone/qr-session',
+      '/api/phone/wifi/discover',
+      '/api/phone/devices/forget',
       '/api/phone/apk/install',
       '/api/phone/adb/setup-accessibility',
+      '/api/computer/skydive/start',
+      '/api/computer/live-frame',
+      '/api/computer/voice-onset',
+      '/api/computer/skydive/stop',
       '/api/computer/cursor-speed',
       '/api/computer/resume-takeover',
       '/api/runs/abort-active',

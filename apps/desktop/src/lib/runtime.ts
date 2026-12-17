@@ -1,4 +1,4 @@
-export const APP_VERSION = '1.4.4';
+export const APP_VERSION = '1.4.5';
 
 export type ExecutionMode = 'plan_only' | 'execute';
 export type PermissionProfile = 'ask_every_time' | 'auto_approve' | 'full_access';
@@ -1243,8 +1243,60 @@ export class RuntimeApiClient {
     return this.req('/api/computer/annotations', { method: 'DELETE' });
   }
 
+  async startSkydiveLive(): Promise<{ ok: boolean; state: BotComputerState; skydive: any }> {
+    return this.req('/api/computer/skydive/start', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  }
+
+  async stopSkydiveLive(): Promise<{ ok: boolean; state: BotComputerState; skydive: any }> {
+    return this.req('/api/computer/skydive/stop', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  }
+
+  async getComputerLiveFrame(): Promise<any> {
+    return this.req('/api/computer/live-frame');
+  }
+
+  async notifyComputerVoiceOnset(holdMs = 1500): Promise<any> {
+    return this.req('/api/computer/voice-onset', {
+      method: 'POST',
+      body: JSON.stringify({ hold_ms: holdMs }),
+    });
+  }
+
   async getPhoneStatus(): Promise<PhoneStatusSnapshot> {
     return this.req('/api/phone/status');
+  }
+
+  async getPhoneQrSession(): Promise<PhoneQrSession> {
+    return this.req('/api/phone/qr-session');
+  }
+
+  async forgetPhoneDevices(payload: { device_id?: string; all_offline?: boolean }): Promise<{
+    ok: boolean;
+    deleted: number;
+    status: PhoneStatusSnapshot;
+  }> {
+    return this.req('/api/phone/devices/forget', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async discoverWifiPhones(): Promise<{
+    ok: boolean;
+    discovered: Array<Record<string, any>>;
+    reconnected: number;
+    status: PhoneStatusSnapshot;
+  }> {
+    return this.req('/api/phone/wifi/discover', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
   }
 
   async updatePhoneSettings(
@@ -3472,6 +3524,28 @@ export interface PhoneDeviceInfo {
   last_seen_at: string;
 }
 
+export interface PhoneSavedOfflineDevice {
+  id: string;
+  name: string;
+  model: string;
+  local_ip?: string | null;
+  last_seen_at: string;
+  preferred_transport: string;
+}
+
+export interface PhoneQrSession {
+  ok: boolean;
+  qr_uri: string;
+  qr_svg: string;
+  ips: string[];
+  lan_port: number;
+  desktop_id: string;
+  desktop_name: string;
+  expires_at: string;
+  expires_in_secs: number;
+  claimed_device_id?: string | null;
+}
+
 export interface PhoneStatusSnapshot {
   adb_installed: boolean;
   adb_path?: string | null;
@@ -3479,6 +3553,7 @@ export interface PhoneStatusSnapshot {
   apk_path?: string | null;
   auto_install_apk: boolean;
   devices: PhoneDeviceInfo[];
+  saved_offline_devices?: PhoneSavedOfflineDevice[];
 }
 
 export interface BotComputerState {
@@ -3489,6 +3564,12 @@ export interface BotComputerState {
   cursor_speed?: 'instant' | 'guided' | string;
   paused_by_user_takeover?: boolean;
   annotations?: ComputerAnnotation[];
+  skydive_live?: boolean;
+  stream_fps?: number;
+  last_frame_kb?: number;
+  frames_suppressed?: number;
+  voice_hold_active?: boolean;
+  gliding?: boolean;
   desktop_name: string;
   visible_in_ui: boolean;
   active_window_title: string;

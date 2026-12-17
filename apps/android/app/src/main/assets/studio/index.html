@@ -1,0 +1,321 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#090A0F" />
+  <title>Gemini Minis Studio</title>
+  <link rel="stylesheet" href="./studio.css" />
+</head>
+<body>
+  <canvas id="snow-canvas" aria-hidden="true"></canvas>
+
+  <div id="drawer-backdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
+
+  <aside id="studio-drawer" class="studio-drawer" aria-label="Studio Navigation">
+    <div class="drawer-brand">
+      <div class="drawer-brand-left">
+        <span class="mini-spark-badge" id="drawer-spark-logo"></span>
+        <div>
+          <div class="brand-name">Gemini Minis</div>
+          <div class="brand-ver" id="brand-version-label">Android Studio v1.4.5</div>
+        </div>
+      </div>
+      <button type="button" class="icon-btn" id="drawer-close-btn" aria-label="Close Sidebar">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+
+    <button type="button" class="new-chat-btn" id="drawer-new-chat-btn">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
+      <span data-i18n="newChat">New Chat</span>
+    </button>
+
+    <div class="drawer-section-header">
+      <span data-i18n="myMinis">MY MINIS</span>
+      <button type="button" class="micro-btn" id="open-create-mini-btn" aria-label="Create Mini">+</button>
+    </div>
+    <div id="minis-list" class="minis-list"></div>
+    <button type="button" class="toggle-more-btn hidden" id="toggle-all-minis-btn"></button>
+
+    <div class="nav-grid" id="nav-grid">
+      <button type="button" class="nav-tile active" data-view="chat">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+        <span data-i18n="navChat">Chat</span>
+      </button>
+      <button type="button" class="nav-tile" data-view="pc">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>
+        <span data-i18n="navPcQr">PC &amp; QR</span>
+      </button>
+      <button type="button" class="nav-tile" data-view="models">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/></svg>
+        <span data-i18n="navModels">Models</span>
+      </button>
+      <button type="button" class="nav-tile" data-view="phone">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="2" width="12" height="20" rx="2"/><path d="M12 18h.01"/></svg>
+        <span data-i18n="navPhone">Phone</span>
+      </button>
+      <button type="button" class="nav-tile nav-tile-wide" data-view="settings">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1 1.4 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        <span data-i18n="navSettings">Settings &amp; Languages</span>
+      </button>
+    </div>
+
+    <div class="drawer-section-header chats-head">
+      <span data-i18n="chats">Chats</span>
+      <div class="tab-pills">
+        <button type="button" class="tab-pill active" id="tab-active-chats" data-i18n="active">Active</button>
+        <button type="button" class="tab-pill" id="tab-archived-chats" data-i18n="archived">Archived</button>
+      </div>
+    </div>
+    <div id="conversations-list" class="conversations-list"></div>
+  </aside>
+
+  <div class="studio-shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button type="button" class="icon-btn" id="menu-open-btn" aria-label="Open Studio Drawer">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
+        </button>
+        <div class="topbar-title-wrap">
+          <span id="topbar-mini-avatar" class="topbar-mini-dot"></span>
+          <div>
+            <div class="topbar-title" id="topbar-mini-name">Spark</div>
+            <div class="topbar-sub" id="topbar-status-line">Phone Ready &middot; No PC Paired</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button type="button" class="pill-action cyan" id="topbar-qr-btn" title="Scan Desktop QR">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><path d="M14 14h3v3h-3zM18 18h3v3h-3zM18 14h3M14 18h3"/></svg>
+          <span>QR</span>
+        </button>
+        <button type="button" class="pill-action purple" id="topbar-voice-btn" title="Live Voice">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v3"/></svg>
+          <span data-i18n="live">Live</span>
+        </button>
+      </div>
+    </header>
+
+    <main class="main-stage">
+      <!-- VIEW 1: CHAT STUDIO -->
+      <section id="view-chat" class="view-pane active">
+        <div id="chat-scroll" class="chat-scroll">
+          <div id="hero-empty" class="hero-empty">
+            <div id="hero-pet-stage" class="hero-pet-stage"></div>
+            <div class="hero-model-badge" id="hero-model-badge">Direct AI &middot; Gemini 4 Kripton</div>
+            <h1 class="hero-heading" data-i18n="heroHeading">What are we building?</h1>
+            <p class="hero-sub" data-i18n="heroSub">Control this Android phone, run Windows PC Skydive tasks over 1ms Wi-Fi QR Mesh, or chat with full AI models.</p>
+            <div class="quick-prompts">
+              <button type="button" class="quick-chip" data-prompt="Check my phone battery %, notifications, and turn on flashlight for 3 seconds then tell me">Check Phone Status</button>
+              <button type="button" class="quick-chip" data-prompt="Open Antigravity on my Windows PC and take a live screenshot">Open Antigravity on PC</button>
+              <button type="button" class="quick-chip" data-prompt="Check what Windows PC apps are currently open on my desktop">Check Desktop Window</button>
+            </div>
+          </div>
+          <div id="messages-container" class="messages-container"></div>
+        </div>
+
+        <div class="composer-dock">
+          <div class="composer-card frost-glass">
+            <div class="mode-strip" id="mode-strip">
+              <button type="button" class="mode-pill" data-mode="goal">Goal</button>
+              <button type="button" class="mode-pill" data-mode="boost">Boost</button>
+              <button type="button" class="mode-pill" data-mode="teamwork">Teamwork</button>
+              <button type="button" class="mode-pill" data-mode="council">Council</button>
+            </div>
+            <textarea id="composer-input" class="composer-input" rows="2" placeholder="Ask anything, /goal, or command Phone / Windows PC..."></textarea>
+            <div class="composer-bottom">
+              <div class="composer-selectors">
+                <select id="target-select" class="mini-select" aria-label="Execution Target">
+                  <option value="auto">Auto Mesh</option>
+                  <option value="phone">This Phone</option>
+                  <option value="pc">Windows PC</option>
+                </select>
+                <button type="button" class="mini-select model-trigger" id="composer-model-btn">
+                  <span id="composer-model-label">Gemini 4 Kripton</span>
+                </button>
+              </div>
+              <div class="composer-send-group">
+                <button type="button" class="icon-btn" id="composer-mic-btn" aria-label="Live Voice">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/></svg>
+                </button>
+                <button type="button" class="send-btn" id="composer-send-btn" aria-label="Send Message">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 2: PC & QR PAIRING -->
+      <section id="view-pc" class="view-pane">
+        <div class="panel-scroll">
+          <div class="glass-card hero-qr-card">
+            <div class="card-title-row">
+              <div>
+                <h2 data-i18n="qrPairHeading">Instant QR PC Pairing</h2>
+                <p class="muted" data-i18n="qrPairSub">Point camera at Desktop Studio -> Phone -> Pair via QR. Links 1ms Wi-Fi LAN, Cloud Relay &amp; AI keys.</p>
+              </div>
+            </div>
+            <button type="button" class="primary-glow-btn" id="scan-qr-btn">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><path d="M14 14h3v3h-3zM18 18h3v3h-3z"/></svg>
+              <span data-i18n="scanDesktopQr">Scan Desktop QR Code</span>
+            </button>
+            <div class="inline-row">
+              <input id="manual-qr-uri" class="studio-input" placeholder="Or paste gminis://pair?... URI" />
+              <button type="button" class="secondary-btn" id="claim-manual-qr-btn" data-i18n="connectBtn">Connect</button>
+            </div>
+          </div>
+
+          <div class="section-row">
+            <h3 data-i18n="pairedPcs">Paired Windows PCs</h3>
+            <button type="button" class="mini-pill" id="refresh-desktops-btn" data-i18n="refreshBtn">Refresh</button>
+          </div>
+          <div id="desktops-list" class="stack-list"></div>
+
+          <div id="pc-screen-preview-card" class="glass-card hidden">
+            <div class="card-title-row">
+              <strong id="pc-screen-title">Live Windows Desktop</strong>
+              <button type="button" class="mini-pill" id="close-pc-screen-btn">Hide</button>
+            </div>
+            <img id="pc-screen-img" class="pc-screen-img" alt="Windows PC Screen" />
+            <div id="pc-quick-reply" class="muted"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 3: MODELS & API KEYS -->
+      <section id="view-models" class="view-pane">
+        <div class="panel-scroll">
+          <div class="glass-card">
+            <h2 data-i18n="modelsHeading">AI Provider, Model &amp; Thinking</h2>
+            <label class="field-label">Active Provider</label>
+            <select id="settings-provider" class="studio-input">
+              <option value="gemini_studio">Gemini Cloud (Auto / Google Sign-In)</option>
+              <option value="nvidia_nim">NVIDIA NIM (Fast Direct)</option>
+              <option value="openrouter">OpenRouter</option>
+              <option value="gemini">Google Gemini Direct API</option>
+            </select>
+
+            <label class="field-label">Default Model</label>
+            <select id="settings-model" class="studio-input">
+              <option value="gemini-4-kripton">Gemini 4 Kripton</option>
+              <option value="gemini-4-carbon">Gemini 4 Carbon</option>
+              <option value="gemini-4-neon">Gemini 4 Neon</option>
+              <option value="gemini-4-argon">Gemini 4 Argon</option>
+              <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (Vision)</option>
+              <option value="claude-opus-5-5">Claude Opus 5.5 (Vision)</option>
+              <option value="claude-fable-5-2">Claude Fable 5.2 (Vision)</option>
+            </select>
+
+            <label class="field-label">Reasoning Effort</label>
+            <select id="settings-effort" class="studio-input">
+              <option value="off">Off (Skydive Instant)</option>
+              <option value="low">Low</option>
+              <option value="medium">Medium</option>
+              <option value="high">High</option>
+            </select>
+
+            <label class="field-label">NVIDIA NIM API Key <span id="key-badge-nim" class="key-badge"></span></label>
+            <input id="input-key-nim" type="password" class="studio-input" placeholder="nvapi-..." />
+
+            <label class="field-label">OpenRouter API Key <span id="key-badge-or" class="key-badge"></span></label>
+            <input id="input-key-or" type="password" class="studio-input" placeholder="sk-or-v1-..." />
+
+            <label class="field-label">Google Gemini API Key <span id="key-badge-gem" class="key-badge"></span></label>
+            <input id="input-key-gem" type="password" class="studio-input" placeholder="AIza..." />
+
+            <label class="field-label">Cloud Relay JWT (optional if QR paired) <span id="key-badge-jwt" class="key-badge"></span></label>
+            <input id="input-key-jwt" type="password" class="studio-input" placeholder="Synced automatically on QR scan" />
+
+            <button type="button" class="primary-glow-btn" id="save-models-btn" data-i18n="saveModelsBtn">Save Provider &amp; Keys</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 4: PHONE CONTROLS & PERMISSIONS -->
+      <section id="view-phone" class="view-pane">
+        <div class="panel-scroll">
+          <div class="glass-card">
+            <h2 data-i18n="phoneControlsHeading">Phone Hardware &amp; Accessibility</h2>
+            <div id="phone-telemetry-grid" class="telemetry-grid"></div>
+            <div class="action-grid">
+              <button type="button" class="secondary-btn" id="btn-torch" data-i18n="torchBtn">Flashlight</button>
+              <button type="button" class="secondary-btn" id="btn-perms" data-i18n="permsBtn">Grant Permissions</button>
+              <button type="button" class="secondary-btn" id="btn-accessibility" data-i18n="a11yBtn">Accessibility Settings</button>
+              <button type="button" class="secondary-btn" id="btn-notifications" data-i18n="notifBtn">Notification Access</button>
+              <button type="button" class="secondary-btn" id="btn-rotate-pin" data-i18n="rotatePinBtn">Rotate LAN PIN</button>
+              <button type="button" class="danger-btn" id="btn-emergency-stop" data-i18n="eStopBtn">Emergency Stop</button>
+            </div>
+            <div id="phone-lan-fallback-note" class="muted" style="margin-top:10px;"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 5: SETTINGS & LANGUAGES -->
+      <section id="view-settings" class="view-pane">
+        <div class="panel-scroll">
+          <div class="glass-card">
+            <h2 data-i18n="settingsHeading">Studio Preferences</h2>
+            <label class="field-label" data-i18n="langLabel">Language</label>
+            <div class="lang-row">
+              <button type="button" class="lang-btn" data-lang="en">English</button>
+              <button type="button" class="lang-btn" data-lang="uz">Oʻzbek</button>
+              <button type="button" class="lang-btn" data-lang="ru">Русский</button>
+            </div>
+            <label class="switch-row">
+              <span data-i18n="snowLabel">Winter Frost Snowfall</span>
+              <input type="checkbox" id="toggle-snow" checked />
+            </label>
+            <label class="switch-row">
+              <span data-i18n="autoSpeakLabel">Auto-Speak Live Voice Replies</span>
+              <input type="checkbox" id="toggle-autospeak" checked />
+            </label>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- LIVE VOICE SHEET -->
+  <div id="voice-sheet" class="modal-sheet hidden">
+    <div class="voice-card glass-card">
+      <div class="voice-orb" id="voice-orb"></div>
+      <h3 data-i18n="voiceTitle">Full-Duplex Live Voice</h3>
+      <p id="voice-status-text" class="muted">Tap Start to speak commands to your Phone or Windows PC.</p>
+      <div id="voice-partial-text" class="voice-partial"></div>
+      <div class="inline-row">
+        <button type="button" class="primary-glow-btn" id="voice-start-btn" data-i18n="voiceStart">Start Listening</button>
+        <button type="button" class="danger-btn" id="voice-stop-btn" data-i18n="voiceClose">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- CREATE MINI MODAL -->
+  <div id="create-mini-modal" class="modal-sheet hidden">
+    <div class="glass-card modal-card">
+      <h3 data-i18n="createMiniTitle">Create New Gemini Mini</h3>
+      <label class="field-label">Name</label>
+      <input id="new-mini-name" class="studio-input" placeholder="e.g. Deploy Helper" />
+      <label class="field-label">Form &amp; Palette</label>
+      <select id="new-mini-shape" class="studio-input">
+        <option value="blob">Frost Blob</option>
+        <option value="star">Skydive Star</option>
+        <option value="cat">Companion Cat</option>
+        <option value="gear">Engineer Gear</option>
+        <option value="spark">Gemini Spark</option>
+      </select>
+      <label class="field-label">Standing Instructions</label>
+      <textarea id="new-mini-prompt" class="studio-input" rows="3" placeholder="What does this Mini specialize in?"></textarea>
+      <div class="inline-row" style="margin-top:12px;">
+        <button type="button" class="primary-glow-btn" id="save-new-mini-btn" data-i18n="createMiniSave">Create Mini</button>
+        <button type="button" class="secondary-btn" id="cancel-new-mini-btn" data-i18n="cancelBtn">Cancel</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="./studio.js"></script>
+</body>
+</html>
