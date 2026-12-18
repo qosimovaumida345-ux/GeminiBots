@@ -207,6 +207,7 @@ export function parseReleasePayload(payload: GitHubReleasePayload): ResolvedRele
 }
 
 export const DEFAULT_RELEASE_HIGHLIGHTS: string[] = [
+  'v1.5.1 Unified Real-Time Computer Use & Auto-Vision Fix: Unified topbar Computer Use control powered by the Skydive DXGI+WIC GPU engine & scalloped cloud-cursor emblem, fixed non-vision Studio models (Argon, Kripton, Carbon, Neon) + Cloud SSE multimodal failover routing automatically to fast native VL vision, and prevented capability questions from triggering screenshot loops',
   'v1.5.0 True Real-Time Skydive/Freefall Computer Use, Identical 1:1 Android Studio APK & Always-On Phone Mesh: Tier-0 <15ms local reflex router, DXGI+WIC GPU capture, single-RPC STA UIA + WH_MOUSE_LL takeover guard, Gemini Live API WebSocket mode, fixed Cloud zero-thinking & Step-0 auto-vision, Skydive Cloud-Cursor Emblem + Co-Pilot HUD + Live PiP, and 100% shared Desktop Studio React UI running inside Android APK on 127.0.0.1:43111',
   'v1.4.5 Real-Time Skydive Computer Use, Full Android Studio APK & Instant QR Pairing: 10 FPS RAM JPEG LiveFeed with 48x30 perceptual diff & still-frame suppression, zero-thinking fast action gear, blind-batch jump safety, CameraX QR Wi-Fi+Cloud pairing, zero ghost offline devices, and full Gemini Minis Android Studio app',
   'v1.4.4 Skydive Computer Use, Live Voice & Android Companion APK: Ephemeral perceptual frame-diff + physical mouse takeover detection + Double-Escape abort, hands-free VAD voice with barge-in, official Android Companion APK (Contacts, Calling, SMS, Flashlight, Accessibility UI automation), auto USB ADB installer, and bidirectional Phone <-> Windows PC Cloud Device Mesh',
@@ -222,8 +223,8 @@ export const DEFAULT_RELEASE_HIGHLIGHTS: string[] = [
 
 export const INITIAL_RELEASE_INFO: ResolvedReleaseInfo = {
   status: 'loading',
-  tagName: 'v1.5.0',
-  releaseName: 'Gemini Minis v1.5.0',
+  tagName: 'v1.5.1',
+  releaseName: 'Gemini Minis v1.5.1',
   releaseUrl: RELEASES_FALLBACK_URL,
   publishedAt: null,
   installer: null,

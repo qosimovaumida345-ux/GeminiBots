@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.5.1] - 2026-12-18
+
+### Live Multimodal Routing Fix, HTTP-200 SSE Failover & Unified Computer Use Control
+- **Cloud Vision & HTTP-200 SSE Failover (`services/cloud/src/{nim,upstreamRouter,app}.ts`, `services/cloud/tests/cloud.test.ts`)**: Filtered non-vision models (`poolside/laguna-xs-2.1`, `nvidia/nemotron-3-ultra-550b-a55b`, `stepfun-ai/step-5-preview`) out of `resolveNimFallbackModels(..., true)` (`NIM_VISION_CAPABLE_MODELS` / `NIM_VISION_FAILOVER_CHAIN`), bypassed text-only Admin model overrides on multimodal payloads, and added `peekSseStreamForImmediateError` so HTTP `200` `text/event-stream` JSON errors (`Received multimodal data but multimodal processing is not enabled`) automatically fail over to `nvidia/nemotron-3.5-super-vl-120b-a12b`.
+- **Runtime Intent Guard, Fast VL Route & Frame Merging (`services/runtime/src/{engine,providers}.rs`)**: Stopped capability questions such as `"Sendagi computer use bomi tool ?"` from triggering screen-capture mode unless screen inspection/control or `/computer` is requested, merged Step-0 `<skydive_live_frame>` context into the active user turn instead of pushing duplicate user messages, routed multimodal/Computer Use Studio steps directly to fast `claude-fable-5-2` (`nvidia/nemotron-3.5-super-vl-120b-a12b`), and enforced automatic VL routing inside `providers.rs` for direct local NIM keys as well.
+- **Unified `Computer Use` Control (`apps/desktop/src/{App,components/BotDesktopPanel,lib/i18n}.tsx`)**: Removed the redundant separate `Skydive` button and unified Desktop topbar + Tools sidebar around one `Computer Use` button carrying the Skydive scalloped cloud-cursor emblem, Live PiP feed, `Dual-Escape` abort, and `computerMode` synchronization; bumped Desktop, Android (`versionCode = 10501`), Web, Cloud, and Runtime to `1.5.1`.
+
 ## [1.5.0] - 2026-12-18
 
 ### Native OpenAI-Skydive Computer Use & Sub-15ms Tier-0 Reflexes
@@ -54,6 +61,13 @@
 ### Seamless Windows Auto-Update Migration, Clean Release Notes, Tray Rebrand & DB Backup Pruning
 - **Windows NSIS Legacy `Gemini Bots` -> `Gemini Minis` Migration Hook (`apps/desktop/src-tauri/windows/hooks.nsh`, `tauri.conf.json`)**: Fixes the update loop where pre-rename Desktop/Start Menu/Taskbar `Gemini Bots.lnk` shortcuts continued launching old `v1.2.2` binaries under `%LOCALAPPDATA%\Gemini Bots` after updating to `Gemini Minis`. Preinstall gracefully closes any legacy `Gemini Bots` processes via Restart Manager; postinstall always refreshes `Gemini Minis.lnk` shortcuts even during `/UPDATE` runs, retargets pinned taskbar links, cleans up duplicate `Gemini Bots` binaries and Uninstall registry entries without deleting user folders, and bumps `version` to `1.4.1`.
 - **Updater Relaunch Guard & Clean Release Notes (`apps/desktop/src/lib/runtime.ts`, `App.tsx`, `SettingsView.tsx`, `release.yml`)**: Prevents the Windows premature JS `relaunchAfterUpdate()` race (`shouldRelaunchAfterTauriInstall`), strips raw `# Changelog
+
+## [1.5.1] - 2026-12-18
+
+### Live Multimodal Routing Fix, HTTP-200 SSE Failover & Unified Computer Use Control
+- **Cloud Vision & HTTP-200 SSE Failover (`services/cloud/src/{nim,upstreamRouter,app}.ts`, `services/cloud/tests/cloud.test.ts`)**: Filtered non-vision models (`poolside/laguna-xs-2.1`, `nvidia/nemotron-3-ultra-550b-a55b`, `stepfun-ai/step-5-preview`) out of `resolveNimFallbackModels(..., true)` (`NIM_VISION_CAPABLE_MODELS` / `NIM_VISION_FAILOVER_CHAIN`), bypassed text-only Admin model overrides on multimodal payloads, and added `peekSseStreamForImmediateError` so HTTP `200` `text/event-stream` JSON errors (`Received multimodal data but multimodal processing is not enabled`) automatically fail over to `nvidia/nemotron-3.5-super-vl-120b-a12b`.
+- **Runtime Intent Guard, Fast VL Route & Frame Merging (`services/runtime/src/{engine,providers}.rs`)**: Stopped capability questions such as `"Sendagi computer use bomi tool ?"` from triggering screen-capture mode unless screen inspection/control or `/computer` is requested, merged Step-0 `<skydive_live_frame>` context into the active user turn instead of pushing duplicate user messages, routed multimodal/Computer Use Studio steps directly to fast `claude-fable-5-2` (`nvidia/nemotron-3.5-super-vl-120b-a12b`), and enforced automatic VL routing inside `providers.rs` for direct local NIM keys as well.
+- **Unified `Computer Use` Control (`apps/desktop/src/{App,components/BotDesktopPanel,lib/i18n}.tsx`)**: Removed the redundant separate `Skydive` button and unified Desktop topbar + Tools sidebar around one `Computer Use` button carrying the Skydive scalloped cloud-cursor emblem, Live PiP feed, `Dual-Escape` abort, and `computerMode` synchronization; bumped Desktop, Android (`versionCode = 10501`), Web, Cloud, and Runtime to `1.5.1`.
 
 ## [1.5.0] - 2026-12-18
 

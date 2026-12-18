@@ -125,9 +125,9 @@ export const BotDesktopPanel: React.FC<Props> = ({
         </span>
         <span className="badge blue">{phaseLabel}</span>
         {isSkydiveLive && (
-          <span className="badge ok num-tabular" data-testid="skydive-live-badge" title="Real-time DXGI/WIC JPEG feed + Zero-Thinking Fast Gear">
-            <Activity size={10} /> Skydive {fps} FPS &middot; {activeGear}
-            {latencyMs > 0 ? ` · ${latencyMs}ms` : ' · 0ms Think'}
+          <span className="badge ok num-tabular" data-testid="skydive-live-badge" title="Real-time DXGI/WIC JPEG feed + Zero-Thinking Computer Use">
+            <Activity size={10} /> Computer Use &middot; {fps} FPS &middot; {activeGear}
+            {latencyMs > 0 ? ` · ${latencyMs}ms` : ''}
           </span>
         )}
         {reflexNotice && (
@@ -201,7 +201,7 @@ export const BotDesktopPanel: React.FC<Props> = ({
             data-testid="skydive-live-toggle-btn"
             onClick={() => void onToggleSkydiveLive(!isSkydiveLive)}
           >
-            <Activity size={11} /> {isSkydiveLive ? 'Live On' : 'Skydive Live'}
+            <Activity size={11} /> {isSkydiveLive ? 'Live On' : 'Live Feed'}
           </button>
         )}
         {onToggleSpeed && (

@@ -2403,6 +2403,18 @@ where
         effective_model_id,
     ) = if provider.kind == "gemini_studio" {
         let route = resolve_studio_model_route(model_id);
+        let has_image_parts = messages.iter().any(|m| {
+            m.content_parts.as_ref().is_some_and(|parts| {
+                parts
+                    .iter()
+                    .any(|p| p.get("type").and_then(|v| v.as_str()) == Some("image_url"))
+            })
+        });
+        let effective_route = if has_image_parts && !route.supports_vision {
+            resolve_studio_model_route("claude-fable-5-2")
+        } else {
+            route
+        };
         if let Some(nk) = key.clone() {
             (
                 "nvidia_nim".to_string(),
@@ -2410,7 +2422,7 @@ where
                 None,
                 None,
                 Some(nk),
-                route.nim_upstream_model.to_string(),
+                effective_route.nim_upstream_model.to_string(),
             )
         } else {
             let cloud_jwt = crate::google_auth::ensure_cloud_access_token(db).await?;
@@ -2420,7 +2432,7 @@ where
                 None,
                 None,
                 Some(cloud_jwt),
-                route.display_id.to_string(),
+                effective_route.display_id.to_string(),
             )
         }
     } else {

@@ -4,6 +4,7 @@ import {
   buildNimUpstreamPayload,
   GEMINI_4_NIM_MODEL_MAP,
   NIM_FAILOVER_CHAIN,
+  NIM_VISION_CAPABLE_MODELS,
   NIM_VISION_FALLBACK_MODEL,
   resolveNimFallbackModels,
   resolveNimUpstreamModel,
@@ -590,6 +591,113 @@ function shouldFailoverStatus(
   return false;
 }
 
+async function peekSseStreamForImmediateError(
+  resp: Response,
+  peekTimeoutMs = 250,
+): Promise<{ ok: true; response: Response } | { ok: false; errorText: string }> {
+  const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+  if (!resp.body || !contentType.includes('text/event-stream')) {
+    return { ok: true, response: resp };
+  }
+  const reader = resp.body.getReader();
+  let pendingRead: Promise<ReadableStreamReadResult<Uint8Array>> | null = reader.read();
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const raceResult = await Promise.race<
+    | { kind: 'read'; res: ReadableStreamReadResult<Uint8Array> }
+    | { kind: 'timeout' }
+    | { kind: 'err' }
+  >([
+    pendingRead.then(
+      (res) => ({ kind: 'read' as const, res }),
+      () => ({ kind: 'err' as const }),
+    ),
+    new Promise<{ kind: 'timeout' }>((resolve) => {
+      timer = setTimeout(() => resolve({ kind: 'timeout' as const }), peekTimeoutMs);
+      if (typeof (timer as any)?.unref === 'function') (timer as any).unref();
+    }),
+  ]);
+  if (timer) clearTimeout(timer);
+
+  if (raceResult.kind === 'read') {
+    pendingRead = null;
+    const first = raceResult.res;
+    const firstChunk = first.value;
+    const decoded = firstChunk ? new TextDecoder().decode(firstChunk, { stream: false }) : '';
+    const hasJsonError =
+      /"error"\s*:\s*\{/i.test(decoded) &&
+      !/"choices"\s*:\s*\[/i.test(decoded);
+    if (hasJsonError) {
+      await reader.cancel().catch(() => {});
+      return { ok: false, errorText: decoded };
+    }
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        if (firstChunk && firstChunk.byteLength > 0) {
+          controller.enqueue(firstChunk);
+        }
+        if (first.done) {
+          controller.close();
+        }
+      },
+      async pull(controller) {
+        const next = await reader.read();
+        if (next.done) {
+          controller.close();
+          return;
+        }
+        if (next.value && next.value.byteLength > 0) {
+          controller.enqueue(next.value);
+        }
+      },
+      async cancel(reason) {
+        await reader.cancel(reason).catch(() => {});
+      },
+    });
+    return {
+      ok: true,
+      response: new Response(stream, {
+        status: resp.status,
+        statusText: resp.statusText,
+        headers: resp.headers,
+      }),
+    };
+  }
+
+  if (raceResult.kind === 'err') {
+    pendingRead = null;
+    await reader.cancel().catch(() => {});
+    return { ok: true, response: resp };
+  }
+
+  // Timeout before first chunk arrived: preserve the still-pending first read for downstream consumer / stall watchdog
+  const passthroughStream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const next = pendingRead ? await pendingRead : await reader.read();
+      pendingRead = null;
+      if (next.done) {
+        controller.close();
+        return;
+      }
+      if (next.value && next.value.byteLength > 0) {
+        controller.enqueue(next.value);
+      }
+    },
+    async cancel(reason) {
+      pendingRead = null;
+      await reader.cancel(reason).catch(() => {});
+    },
+  });
+  return {
+    ok: true,
+    response: new Response(passthroughStream, {
+      status: resp.status,
+      statusText: resp.statusText,
+      headers: resp.headers,
+    }),
+  };
+}
+
 export async function dispatchMultiProviderChat(params: {
   fetchFn: typeof fetch;
   body: Record<string, unknown>;
@@ -673,10 +781,17 @@ export async function dispatchMultiProviderChat(params: {
     const otherCatalog = new Set(
       ALL_UPSTREAM_PROVIDERS.filter((p) => p !== provider).flatMap((p) => catalog[p]),
     );
-    const usableOverride =
+    const rawUsableOverride =
       overrideModel && (!otherCatalog.has(overrideModel) || ownCatalog.has(overrideModel))
         ? overrideModel
         : '';
+    const usableOverride =
+      provider === 'nvidia_nim' &&
+      params.hasImages &&
+      rawUsableOverride &&
+      !NIM_VISION_CAPABLE_MODELS.has(rawUsableOverride)
+        ? ''
+        : rawUsableOverride;
     const models = usableOverride
       ? isPinned
         ? [usableOverride]
@@ -722,10 +837,25 @@ export async function dispatchMultiProviderChat(params: {
 
         const latencyMs = Date.now() - started;
         if (resp.ok) {
+          const sseCheck = await peekSseStreamForImmediateError(resp, params.hasImages ? 500 : 50);
+          if (!sseCheck.ok) {
+            const errPreview = sseCheck.errorText;
+            const bufferedResp = new Response(errPreview, {
+              status: 400,
+              statusText: 'Bad Request',
+              headers: resp.headers,
+            });
+            lastResp = bufferedResp;
+            lastProvider = provider;
+            lastModel = modelId;
+            providerErroredStatus = 400;
+            providerErrSummary = errPreview || 'Upstream SSE error';
+            continue;
+          }
           keepAbortWired = true;
           params.breaker.recordSuccess(provider, latencyMs);
           return {
-            upstreamResp: resp,
+            upstreamResp: sseCheck.response,
             lastNetworkErr: null,
             provider,
             providerTier: PROVIDER_PUBLIC_TIER[provider],

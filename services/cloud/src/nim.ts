@@ -181,6 +181,20 @@ export const NIM_FAILOVER_CHAIN = [
 
 export const NIM_VISION_FALLBACK_MODEL = 'nvidia/nemotron-3.5-super-vl-120b-a12b';
 
+export const NIM_VISION_CAPABLE_MODELS = new Set<string>([
+  'nvidia/nemotron-3.5-super-vl-120b-a12b',
+  'minimaxai/minimax-m3.1-flash',
+  'z-ai/glm-5.3-flash',
+  'moonshotai/kimi-k3.1-pro',
+]);
+
+export const NIM_VISION_FAILOVER_CHAIN = [
+  'nvidia/nemotron-3.5-super-vl-120b-a12b',
+  'minimaxai/minimax-m3.1-flash',
+  'z-ai/glm-5.3-flash',
+  'moonshotai/kimi-k3.1-pro',
+];
+
 export function resolveNimUpstreamModel(requestedModel: string): string {
   const trimmed = requestedModel.trim();
   const lower = trimmed.toLowerCase();
@@ -243,10 +257,16 @@ export function hasImageUrlParts(messages: unknown[]): boolean {
 }
 
 export function resolveNimFallbackModels(primaryModel: string, hasImages: boolean): string[] {
-  const candidates: string[] = [primaryModel];
-  if (hasImages && primaryModel !== NIM_VISION_FALLBACK_MODEL) {
-    candidates.push(NIM_VISION_FALLBACK_MODEL);
+  if (hasImages) {
+    const candidates: string[] = NIM_VISION_CAPABLE_MODELS.has(primaryModel) ? [primaryModel] : [];
+    for (const visionModel of NIM_VISION_FAILOVER_CHAIN) {
+      if (!candidates.includes(visionModel)) {
+        candidates.push(visionModel);
+      }
+    }
+    return candidates.slice(0, 3);
   }
+  const candidates: string[] = [primaryModel];
   for (const fallback of NIM_FAILOVER_CHAIN) {
     if (!candidates.includes(fallback)) {
       candidates.push(fallback);

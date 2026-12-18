@@ -285,6 +285,7 @@ describe('v1.4.4 Skydive Computer Use, Live Voice & Android Phone Bridge', () =>
     );
     expect(panelHtml).toContain('skydive-pip-toggle-btn');
     expect(panelHtml).toContain('skydive-live-pip');
+    expect(panelHtml).toContain('Computer Use');
     expect(panelHtml).toContain('FAST');
     expect(panelHtml).toContain('9ms');
 

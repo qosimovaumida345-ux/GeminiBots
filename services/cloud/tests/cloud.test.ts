@@ -1642,9 +1642,14 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       expect(hasImageUrlParts([{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:...' } }] }])).toBe(
         true,
       );
-      expect(resolveNimFallbackModels('stepfun-ai/step-5-preview', true)[1]).toBe(
+      expect(resolveNimFallbackModels('stepfun-ai/step-5-preview', true)[0]).toBe(
         'nvidia/nemotron-3.5-super-vl-120b-a12b',
       );
+      expect(resolveNimFallbackModels('poolside/laguna-xs-2.1', true)).toEqual([
+        'nvidia/nemotron-3.5-super-vl-120b-a12b',
+        'minimaxai/minimax-m3.1-flash',
+        'z-ai/glm-5.3-flash',
+      ]);
       const failoverChatPayload = {
         model: 'gemini-4-ultra',
         stream: false,
@@ -3483,14 +3488,14 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
         await app.inject({
           method: 'POST',
           url: '/v1/auth/google',
-          payload: { id_token: 'user_a', client_app: 'gemini-bots-desktop', client_version: '1.5.0' },
+          payload: { id_token: 'user_a', client_app: 'gemini-bots-desktop', client_version: '1.5.1' },
         })
       ).json();
       const authB = (
         await app.inject({
           method: 'POST',
           url: '/v1/auth/google',
-          payload: { id_token: 'user_b', client_app: 'gemini-bots-desktop', client_version: '1.5.0' },
+          payload: { id_token: 'user_b', client_app: 'gemini-bots-desktop', client_version: '1.5.1' },
         })
       ).json();
 
@@ -3504,7 +3509,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
           device_type: 'desktop',
           name: 'Kai-Windows11',
           model: 'Windows 11 x64',
-          app_version: '1.5.0',
+          app_version: '1.5.1',
           local_ip: '192.168.1.40',
           telemetry: { active_window: 'Visual Studio Code' },
         },
@@ -3520,7 +3525,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
           device_type: 'android',
           name: 'Pixel 9 Pro',
           model: 'Pixel 9 Pro',
-          app_version: '1.5.0',
+          app_version: '1.5.1',
           local_ip: '192.168.1.88',
           lan_port: 43219,
           telemetry: { battery_pct: 64, charging: true, torch_on: false },
@@ -3657,8 +3662,8 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       return { ...cp, ...nimMod };
     });
 
-    expect(isOfficialClientHeader('gemini-bots-android/1.5.0')).toBe(true);
-    expect(isOfficialClientHeader('gemini-bots-desktop/1.5.0')).toBe(true);
+    expect(isOfficialClientHeader('gemini-bots-android/1.5.1')).toBe(true);
+    expect(isOfficialClientHeader('gemini-bots-desktop/1.5.1')).toBe(true);
     expect(normalizeCloudReasoningEffort('off')).toBe('off');
     expect(normalizeCloudReasoningEffort(undefined, { enable_thinking: false })).toBe('off');
 
@@ -3678,6 +3683,78 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       enable_thinking: false,
       clear_thinking: true,
     });
+  });
+
+  it('fails over on HTTP 200 SSE multimodal error streams and bypasses text-only overrides when hasImages=true', async () => {
+    const seenModels: string[] = [];
+    const mockFetch = (async (_url: string, init?: any) => {
+      const parsed = JSON.parse(String(init?.body || '{}'));
+      seenModels.push(String(parsed.model));
+      if (parsed.model === 'z-ai/glm-5.3-flash') {
+        const enc = new TextEncoder();
+        const errStream = new ReadableStream<Uint8Array>({
+          start(c) {
+            c.enqueue(
+              enc.encode(
+                'data: {"error":{"message":"Received multimodal data but multimodal processing is not enabled.","type":"invalid_request_error","code":400}}\n\ndata: [DONE]\n\n',
+              ),
+            );
+            c.close();
+          },
+        });
+        return new Response(errStream, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+        });
+      }
+      const enc = new TextEncoder();
+      const okStream = new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(
+            enc.encode(
+              'data: {"id":"1","choices":[{"index":0,"delta":{"content":"OK_VISION"}}]}\n\ndata: [DONE]\n\n',
+            ),
+          );
+          c.close();
+        },
+      });
+      return new Response(okStream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+      });
+    }) as unknown as typeof fetch;
+
+    const res = await dispatchMultiProviderChat({
+      fetchFn: mockFetch,
+      body: {
+        model: 'gemini-4-hydrogen',
+        stream: true,
+        messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/jpeg;base64,AAA' } }] }],
+      },
+      requestedModel: 'gemini-4-hydrogen',
+      effectiveEffort: 'off',
+      hasImages: true,
+      breaker: new ProviderCircuitBreaker(),
+      routingConfig: {
+        mode: 'auto',
+        pinned_provider: null,
+        provider_order: ['nvidia_nim', 'opencode'],
+        disabled_providers: [],
+        global_model_override: 'poolside/laguna-xs-2.1',
+        model_overrides: {},
+        updated_by: 'admin@example.com',
+        updated_at: null,
+      },
+      env: {
+        NVIDIA_NIM_API_KEY: 'nim_test_key',
+      },
+    });
+
+    expect(res.upstreamResp?.status).toBe(200);
+    expect(res.upstreamModel).toBe('nvidia/nemotron-3.5-super-vl-120b-a12b');
+    expect(seenModels).toEqual(['z-ai/glm-5.3-flash', 'nvidia/nemotron-3.5-super-vl-120b-a12b']);
+    const streamedText = await res.upstreamResp!.text();
+    expect(streamedText).toContain('OK_VISION');
   });
 });
 

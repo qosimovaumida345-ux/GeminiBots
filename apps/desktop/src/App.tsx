@@ -283,7 +283,7 @@ const SLASH_COMMANDS = [
   { cmd: '/council', title: 'Council Debate', desc: 'Multi-bot peer debate rounds with synthesized final verdict' },
   { cmd: '/nightshift', title: 'Nightshift Mode', desc: 'Extended autonomous unattended verification sweep' },
   { cmd: '/browser', title: 'Browser Mode', desc: 'Launch Playwright web automation & DOM inspection workflow' },
-  { cmd: '/computer', title: 'Bot Computer', desc: 'Enable real-desktop Computer Use (Blue glow & real OS cursor)' },
+  { cmd: '/computer', title: 'Computer Use', desc: 'Enable real-time desktop vision & OS cursor control (Esc × 2 to abort)' },
   { cmd: '/compare', title: 'Compare Models A/B', desc: 'Run prompt side-by-side across two models in A/B Arena' },
   { cmd: '/learn', title: 'Learn Memory', desc: 'Save a persistent rule to Memory Brain (e.g. /learn Always run tests)' },
   { cmd: '/execute', title: 'Execute Mode', desc: 'Switch execution mode back to Execute' },
@@ -4389,9 +4389,11 @@ export function App() {
       setComputerMode(true);
       setExecutionMode('execute');
       if (client) {
-        void client.getComputerState().then((r) => setBotComputerState(r.state)).catch(() => {});
+        void client.startSkydiveLive().then((r) => {
+          if (r?.state) setBotComputerState(r.state);
+        }).catch(() => {});
       }
-      setRunStatusText('Bot Computer Use (Blue Screen) active — enter a goal to control');
+      setRunStatusText('Computer Use active — enter a goal to control your desktop');
       window.setTimeout(() => composerInputRef.current?.focus(), 20);
       return;
     }
@@ -5699,28 +5701,41 @@ export function App() {
 
   const handleToggleBotComputer = async () => {
     setView('chat');
-    setComputerMode((prev) => {
-      const next = !prev;
-      setRunStatusText(
-        next
-          ? 'Computer Use Mode active — bot will control your real Windows desktop (Blue glow & OS cursor)'
-          : 'Computer Use Mode cleared',
-      );
-      return next;
-    });
+    const activeNow = Boolean(computerMode || botComputerState?.skydive_live || botComputerState?.active);
+    const next = !activeNow;
+    setComputerMode(next);
+    setRunStatusText(
+      next
+        ? 'Computer Use active — real-time desktop vision & OS control'
+        : 'Computer Use stopped',
+    );
     if (client) {
-      void client.getComputerState().then((r) => setBotComputerState(r.state)).catch(() => {});
+      try {
+        if (next) {
+          const res = await client.startSkydiveLive();
+          if (res?.state) setBotComputerState(res.state);
+        } else {
+          await client.stopSkydiveLive().catch(() => {});
+          const res = await client.closeComputer();
+          if (res?.state) setBotComputerState(res.state);
+        }
+      } catch {
+        // Ignore transient runtime IPC errors on quick toggles
+      }
     }
-    composerInputRef.current?.focus();
+    if (next) {
+      composerInputRef.current?.focus();
+    }
   };
 
   const handleCloseBotComputer = async () => {
+    setComputerMode(false);
     if (!client) return;
     setBotDesktopBusy(true);
     try {
+      await client.stopSkydiveLive().catch(() => {});
       const res = await client.closeComputer();
       setBotComputerState(res.state);
-      setComputerMode(false);
     } finally {
       setBotDesktopBusy(false);
     }
@@ -7027,26 +7042,17 @@ export function App() {
 
             <button
               type="button"
-              className={`pill-btn ${botComputerState?.skydive_live || botComputerState?.active ? 'primary' : ''}`}
-              data-testid="topbar-skydive-btn"
-              aria-pressed={Boolean(botComputerState?.skydive_live || botComputerState?.active)}
-              title="Toggle Skydive Real-Time Computer Use & Live Co-Pilot HUD"
-              onClick={() => {
-                setView('chat');
-                if (!client) return;
-                const liveNow = Boolean(botComputerState?.skydive_live);
-                void (liveNow ? client.stopSkydiveLive() : client.startSkydiveLive())
-                  .then((r) => {
-                    if (r?.state) setBotComputerState(r.state);
-                  })
-                  .catch(() => {});
-              }}
+              className={`pill-btn ${computerMode || botComputerState?.skydive_live || botComputerState?.active ? 'primary' : ''}`}
+              data-testid="topbar-computer-btn"
+              aria-pressed={Boolean(computerMode || botComputerState?.skydive_live || botComputerState?.active)}
+              title="Toggle Real-Time Computer Use (Live desktop vision, instant OS cursor & Esc×2 abort)"
+              onClick={() => void handleToggleBotComputer()}
             >
               <SkydiveEmblem
                 size={15}
-                active={Boolean(botComputerState?.skydive_live || botComputerState?.active)}
+                active={Boolean(computerMode || botComputerState?.skydive_live || botComputerState?.active)}
               />
-              <span>{t('topbar.skydive')}</span>
+              <span>{t('topbar.computerUse')}</span>
             </button>
           </div>
 
@@ -9123,14 +9129,17 @@ export function App() {
           <div className="right-tools-section-label">Desktop &amp; Capture</div>
           <button
             type="button"
-            className={`nav-btn ${computerMode || botComputerState?.active ? 'active' : ''}`}
-            data-testid="topbar-computer-btn"
+            className={`nav-btn ${computerMode || botComputerState?.active || botComputerState?.skydive_live ? 'active' : ''}`}
+            data-testid="tools-computer-btn"
             onClick={() => void handleToggleBotComputer()}
-            title="Enable real-desktop Computer Use (Blue glow & real OS cursor)"
+            title="Toggle Real-Time Computer Use (Live desktop vision, instant OS cursor & Esc×2 abort)"
           >
-            <Monitor size={14} />
-            <span style={{ flex: 1 }}>Bot Computer</span>
-            {botComputerState?.active && <span className="bot-dot" />}
+            <SkydiveEmblem
+              size={14}
+              active={Boolean(computerMode || botComputerState?.active || botComputerState?.skydive_live)}
+            />
+            <span style={{ flex: 1 }}>{t('topbar.computerUse')}</span>
+            {(computerMode || botComputerState?.active || botComputerState?.skydive_live) && <span className="bot-dot" />}
           </button>
 
           <button

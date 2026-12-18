@@ -312,6 +312,62 @@ pub fn detect_computer_use_intent(prompt: &str, explicit_computer_mode: bool) ->
         return false;
     }
 
+    let question_markers = [
+        "bormi",
+        "bomi",
+        "bormidi",
+        "do you have",
+        "have a ",
+        "have the ",
+        "can you",
+        "what tools",
+        "which tools",
+        "qanday tool",
+        "qanaqa tool",
+        "tool bormi",
+        "tool bomi",
+        "есть ли",
+        "какие инструменты",
+        "умеешь ли",
+    ];
+    let has_question_syntax =
+        trimmed.contains('?') || question_markers.iter().any(|m| trimmed.contains(m));
+    let asks_live_screen_or_action = [
+        "on my screen",
+        "look at my screen",
+        "see my screen",
+        "take a screenshot",
+        "take screenshot",
+        "capture screen",
+        "capture my screen",
+        "ekranimda",
+        "ekranimga",
+        "ekranimni",
+        "ekranni",
+        "ekranga",
+        "screenshot",
+        "skrinshot",
+        "на экране",
+        "посмотри на экран",
+        "скриншот",
+        "click ",
+        "ochib",
+        "ishga tushir",
+        "yurgiz",
+        "запусти",
+        "открой",
+    ]
+    .iter()
+    .any(|p| trimmed.contains(p))
+        || has_word_token(&trimmed, "och")
+        || has_word_token(&trimmed, "bos")
+        || has_word_token(&trimmed, "open")
+        || has_word_token(&trimmed, "launch")
+        || has_word_token(&trimmed, "run");
+    if has_question_syntax && !asks_live_screen_or_action {
+        return false;
+    }
+
     let explicit_phrases = [
         "computer use",
         "use computer",
@@ -11588,17 +11644,57 @@ impl RunManager {
                         snap.window_title, snap.width, snap.height, uia_note
                     )
                 };
-                msgs.push(ChatMessagePayload {
-                    role: "user".into(),
-                    content: xml_note.clone(),
-                    reasoning_content: None,
-                    content_parts: Some(vec![
-                        json!({ "type": "text", "text": xml_note }),
-                        json!({ "type": "image_url", "image_url": { "url": snap.data_url } }),
-                    ]),
-                    tool_call_id: None,
-                    tool_calls: None,
-                });
+                let can_send_step0_image =
+                    req.provider_id == "gemini_studio" || model_supports_vision(&req.model_id);
+                if let Some(last_user) = msgs.last_mut().filter(|m| m.role == "user") {
+                    if can_send_step0_image {
+                        if let Some(ref mut parts) = last_user.content_parts {
+                            parts.push(json!({ "type": "text", "text": xml_note }));
+                            parts.push(json!({ "type": "image_url", "image_url": { "url": snap.data_url } }));
+                            if !last_user.content.is_empty() {
+                                last_user.content.push_str("\n\n");
+                            }
+                            last_user.content.push_str(&xml_note);
+                        } else {
+                            let merged_text = if last_user.content.trim().is_empty() {
+                                xml_note.clone()
+                            } else {
+                                format!("{}\n\n{}", last_user.content, xml_note)
+                            };
+                            last_user.content = merged_text.clone();
+                            last_user.content_parts = Some(vec![
+                                json!({ "type": "text", "text": merged_text }),
+                                json!({ "type": "image_url", "image_url": { "url": snap.data_url } }),
+                            ]);
+                        }
+                    } else {
+                        if !last_user.content.is_empty() {
+                            last_user.content.push_str("\n\n");
+                        }
+                        last_user.content.push_str(&xml_note);
+                    }
+                } else if can_send_step0_image {
+                    msgs.push(ChatMessagePayload {
+                        role: "user".into(),
+                        content: xml_note.clone(),
+                        reasoning_content: None,
+                        content_parts: Some(vec![
+                            json!({ "type": "text", "text": xml_note }),
+                            json!({ "type": "image_url", "image_url": { "url": snap.data_url } }),
+                        ]),
+                        tool_call_id: None,
+                        tool_calls: None,
+                    });
+                } else {
+                    msgs.push(ChatMessagePayload {
+                        role: "user".into(),
+                        content: xml_note,
+                        reasoning_content: None,
+                        content_parts: None,
+                        tool_call_id: None,
+                        tool_calls: None,
+                    });
+                }
             }
         }
 
@@ -11751,11 +11847,14 @@ impl RunManager {
             let has_attached_images_in_turn =
                 step == 0 && !image_atts.is_empty() && msgs.last().is_some_and(|m| m.content_parts.is_some());
             let has_multimodal_msgs = msgs.iter().any(|m| m.content_parts.is_some());
-            let step_model_id = if (has_attached_images_in_turn || has_multimodal_msgs || in_computer_fast_gear)
-                && req.provider_id == "gemini_studio"
-                && !model_supports_vision(&req.model_id)
-            {
-                "gemini-4-hydrogen".to_string()
+            let needs_fast_vl_route = req.provider_id == "gemini_studio"
+                && (((has_attached_images_in_turn || has_multimodal_msgs)
+                    && !model_supports_vision(&req.model_id))
+                    || (in_computer_fast_gear
+                        && (!model_supports_vision(&req.model_id)
+                            || req.model_id.eq_ignore_ascii_case("gemini-4-hydrogen"))));
+            let step_model_id = if needs_fast_vl_route {
+                "claude-fable-5-2".to_string()
             } else {
                 req.model_id.clone()
             };
@@ -14541,6 +14640,10 @@ mod tests {
         assert!(!detect_computer_use_intent("githubga yangi repo ochib push qil", false));
         assert!(!detect_computer_use_intent("render da yangi web service va postgres database yarat", false));
         assert!(!detect_computer_use_intent("init git and push project to github", false));
+        assert!(!detect_computer_use_intent("Sendagi computer use bomi tool ?", false));
+        assert!(!detect_computer_use_intent("Do you have a computer use tool?", false));
+        assert!(!detect_computer_use_intent("Senda computer use bormi?", false));
+        assert!(detect_computer_use_intent("Sendagi computer use bomi tool ?", true));
 
         assert!(has_slash_cmd("/plan fix auth", "/plan"));
         assert!(!has_slash_cmd("/plan_extra fix auth", "/plan"));
