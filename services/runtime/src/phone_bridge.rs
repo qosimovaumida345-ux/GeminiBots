@@ -537,6 +537,7 @@ pub struct PhoneBridge {
     qr_session: Arc<Mutex<Option<QrPairingSession>>>,
     install_lock: Arc<tokio::sync::Mutex<()>>,
     adb_lock: Arc<tokio::sync::Mutex<()>>,
+    adb_forward_ports: Arc<Mutex<HashMap<String, u16>>>,
 }
 
 impl PhoneBridge {
@@ -561,7 +562,25 @@ impl PhoneBridge {
             qr_session: Arc::new(Mutex::new(None)),
             install_lock: Arc::new(tokio::sync::Mutex::new(())),
             adb_lock: Arc::new(tokio::sync::Mutex::new(())),
+            adb_forward_ports: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn allocate_usb_forward_port(&self, serial: &str) -> u16 {
+        let key = serial.trim();
+        if key.is_empty() {
+            return COMPANION_BRIDGE_PORT;
+        }
+        let Ok(mut map) = self.adb_forward_ports.lock() else {
+            return COMPANION_BRIDGE_PORT;
+        };
+        if let Some(&port) = map.get(key) {
+            return port;
+        }
+        let slot = (map.len() as u16) % 32;
+        let port = COMPANION_BRIDGE_PORT.saturating_add(slot);
+        map.insert(key.to_string(), port);
+        port
     }
 
     pub fn get_auto_install_apk(&self) -> bool {
@@ -724,9 +743,11 @@ impl PhoneBridge {
     }
 
     async fn ensure_usb_pair_and_forward(&self, adb: &Path, serial: &str, token: &str) -> bool {
-        let forward_spec = format!("tcp:{COMPANION_BRIDGE_PORT}");
+        let local_port = self.allocate_usb_forward_port(serial);
+        let local_spec = format!("tcp:{local_port}");
+        let remote_spec = format!("tcp:{COMPANION_BRIDGE_PORT}");
         if self
-            .run_adb(adb, &["-s", serial, "forward", &forward_spec, &forward_spec], 8)
+            .run_adb(adb, &["-s", serial, "forward", &local_spec, &remote_spec], 8)
             .await
             .is_err()
         {
@@ -740,7 +761,7 @@ impl PhoneBridge {
             .run_adb(adb, &["-s", serial, "shell", &sh_cmd], 8)
             .await;
 
-        let health_url = format!("http://127.0.0.1:{COMPANION_BRIDGE_PORT}/health");
+        let health_url = format!("http://127.0.0.1:{local_port}/health");
         if let Ok(resp) = self.http.get(&health_url).send().await {
             return resp.status().is_success();
         }
@@ -835,6 +856,26 @@ impl PhoneBridge {
                 ],
             );
         }
+    }
+
+    pub fn cached_status_snapshot(&self) -> Value {
+        let adb_path = find_adb_binary(&self.data_dir);
+        let apk_path = locate_companion_apk(&self.data_dir, &self.runtime_dir);
+        let auto_install = self.get_auto_install_apk();
+        let live_list: Vec<PhoneDeviceInfo> = self
+            .devices
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        json!({
+            "adb_installed": adb_path.is_some(),
+            "adb_path": adb_path.map(|p| p.to_string_lossy().to_string()),
+            "apk_available": apk_path.is_some(),
+            "apk_path": apk_path.map(|p| p.to_string_lossy().to_string()),
+            "auto_install_apk": auto_install,
+            "devices": live_list,
+            "cached": true,
+        })
     }
 
     pub async fn refresh_status(&self) -> Value {
@@ -2015,16 +2056,30 @@ impl PhoneBridge {
     }
 
     pub async fn execute_phone_tool(&self, op: &str, args: &Value) -> Result<Value> {
-        let status_snap = self.refresh_status().await;
-        if op == "status" {
-            return Ok(status_snap);
+        let force_refresh = args
+            .get("force_refresh")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if matches!(op, "status" | "list_devices") {
+            let has_cached = self.devices.lock().map(|g| !g.is_empty()).unwrap_or(false);
+            if !force_refresh && has_cached {
+                return Ok(self.cached_status_snapshot());
+            }
+            return Ok(self.refresh_status().await);
         }
+
         let dev_id = args.get("device_id").and_then(|v| v.as_str());
-        let dev = self.pick_device(dev_id).ok_or_else(|| {
-            anyhow!(
-                "No Android phone paired or connected. Connect phone via USB Debugging, Wireless ADB, Wi-Fi PIN, or sign in to Cloud Relay on the Android Companion APK."
-            )
-        })?;
+        let dev = match self.pick_device(dev_id) {
+            Some(d) => d,
+            None => {
+                let _ = self.refresh_status().await;
+                self.pick_device(dev_id).ok_or_else(|| {
+                    anyhow!(
+                        "No Android phone paired or connected. Connect phone via USB Debugging, Wireless ADB, Wi-Fi PIN, or sign in to Cloud Relay on the Android Companion APK."
+                    )
+                })?
+            }
+        };
 
         let endpoint_spec: (reqwest::Method, &str, Option<Value>) = match op {
             "screen" => (reqwest::Method::GET, "/v1/screen", None),
@@ -2043,7 +2098,12 @@ impl PhoneBridge {
         // 1. USB ADB (companion HTTP over adb forward first, native ADB fallback second)
         if dev.adb_state.as_deref() == Some("device") {
             if dev.companion_reachable {
-                let local_url = format!("http://127.0.0.1:{COMPANION_BRIDGE_PORT}");
+                let local_port = dev
+                    .serial
+                    .as_deref()
+                    .map(|s| self.allocate_usb_forward_port(s))
+                    .unwrap_or(COMPANION_BRIDGE_PORT);
+                let local_url = format!("http://127.0.0.1:{local_port}");
                 if let Ok(res) = self
                     .call_companion_http(
                         &local_url,

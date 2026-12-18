@@ -266,6 +266,11 @@ export const PhoneDockBar: React.FC<Props> = ({
 
   const liveDevices = (status?.devices || []).filter((d) => d.preferred_transport !== 'offline');
   const offlineCount = status?.saved_offline_devices?.length || 0;
+  const androidBridge =
+    typeof window !== 'undefined'
+      ? ((window as any).GeminiMinisAndroid ?? (window as any).GeminiMinisNative)
+      : undefined;
+  const canScanDesktopQr = typeof androidBridge?.openQrScanner === 'function';
 
   return (
     <div className="phone-dock-card" data-testid="phone-dock-bar" role="region" aria-label={t('phone.dockTitle')}>
@@ -276,7 +281,7 @@ export const PhoneDockBar: React.FC<Props> = ({
           <span className={`badge ${status?.adb_installed ? 'ok' : ''}`} data-testid="phone-adb-badge">
             {status?.adb_installed ? t('phone.adbReady') : t('phone.adbMissing')}
           </span>
-          {!status?.adb_installed && (
+          {!status?.adb_installed && !canScanDesktopQr && (
             <button
               type="button"
               className="pill-btn primary"
@@ -291,6 +296,17 @@ export const PhoneDockBar: React.FC<Props> = ({
         </div>
 
         <div className="phone-dock-actions">
+          {canScanDesktopQr && (
+            <button
+              type="button"
+              className="pill-btn primary"
+              style={{ minHeight: 24, padding: '0 9px', fontSize: 11 }}
+              data-testid="phone-android-scan-qr-btn"
+              onClick={() => androidBridge.openQrScanner()}
+            >
+              <QrCode size={11} /> {t('phone.scanDesktopQr')}
+            </button>
+          )}
           <label className="phone-auto-install-toggle">
             <input
               type="checkbox"

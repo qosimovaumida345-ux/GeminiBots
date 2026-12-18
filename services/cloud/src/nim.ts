@@ -202,7 +202,10 @@ export function resolveModelDefaultMaxOutput(requestedModel: string): number {
   return MODEL_MAX_OUTPUT_BY_DISPLAY_ID[stripped] ?? 32_768;
 }
 
-export function normalizeCloudReasoningEffort(raw?: unknown): StudioReasoningEffort {
+export function normalizeCloudReasoningEffort(
+  raw?: unknown,
+  chatTemplateKwargs?: unknown,
+): StudioReasoningEffort {
   const val = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
   if (
     val === 'off' ||
@@ -214,6 +217,13 @@ export function normalizeCloudReasoningEffort(raw?: unknown): StudioReasoningEff
     val === 'adaptive'
   ) {
     return val;
+  }
+  if (
+    chatTemplateKwargs &&
+    typeof chatTemplateKwargs === 'object' &&
+    (chatTemplateKwargs as Record<string, unknown>).enable_thinking === false
+  ) {
+    return 'off';
   }
   return 'low';
 }
@@ -321,18 +331,22 @@ export function buildNimUpstreamPayload(
   } else {
     delete upstreamPayload.reasoning_effort;
   }
-  if (body.chat_template_kwargs === undefined) {
+  if (effectiveEffort === 'off') {
+    if (MINIMAX_THINKING_TEMPLATE_MODELS.has(upstreamModel)) {
+      upstreamPayload.chat_template_kwargs = { enable_thinking: false };
+    } else {
+      upstreamPayload.chat_template_kwargs = {
+        enable_thinking: false,
+        clear_thinking: true,
+      };
+    }
+  } else if (body.chat_template_kwargs === undefined) {
     if (MINIMAX_THINKING_TEMPLATE_MODELS.has(upstreamModel)) {
       upstreamPayload.chat_template_kwargs = { enable_thinking: enableThinking };
     } else if (GLM_OR_NEMOTRON_TEMPLATE_MODELS.has(upstreamModel)) {
       upstreamPayload.chat_template_kwargs = {
         enable_thinking: enableThinking,
         clear_thinking: !enableThinking,
-      };
-    } else if (effectiveEffort === 'off') {
-      upstreamPayload.chat_template_kwargs = {
-        enable_thinking: false,
-        clear_thinking: true,
       };
     } else {
       delete upstreamPayload.chat_template_kwargs;

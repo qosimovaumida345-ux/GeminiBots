@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import type { ComputerAnnotation } from '../lib/runtime';
+import { SkydiveEmblem } from './SkydiveEmblem';
 
 export interface ComputerOverlayState {
   active?: boolean;
@@ -8,6 +9,15 @@ export interface ComputerOverlayState {
   glow_mode?: 'none' | 'blue' | string;
   cursor_speed?: 'instant' | 'guided' | string;
   paused_by_user_takeover?: boolean;
+  skydive_live?: boolean;
+  stream_fps?: number;
+  last_capture_ms?: number;
+  last_action_ms?: number;
+  active_gear?: string;
+  speculative_target_x?: number | null;
+  speculative_target_y?: number | null;
+  live_transcript?: string | null;
+  voice_hold_active?: boolean;
   annotations?: ComputerAnnotation[];
   cursor_x?: number;
   cursor_y?: number;
@@ -589,11 +599,40 @@ export const ComputerOverlay: React.FC<{ initialState?: ComputerOverlayState }> 
       )}
 
       <div className="computer-overlay-hud" data-testid="computer-overlay-hud">
+        <SkydiveEmblem
+          size={22}
+          active
+          animated={!isReducedMotionPreferred()}
+          className="overlay-skydive-emblem"
+        />
         <span className="overlay-status-dot blue" />
         <strong>{botLabel || 'Gemini'}</strong>
         <span className="overlay-phase-tag" data-testid="computer-overlay-phase-label">
           {phaseLabel}
         </span>
+        {(overlay.skydive_live || overlay.voice_hold_active) && (
+          <span className="skydive-voice-wave" aria-hidden="true">
+            <span />
+            <span />
+            <span />
+          </span>
+        )}
+        {(overlay.skydive_live || overlay.active_gear || overlay.last_action_ms || overlay.last_capture_ms) && (
+          <span className="overlay-action-pill num-tabular" data-testid="overlay-skydive-telemetry">
+            {overlay.stream_fps && overlay.stream_fps > 0
+              ? `${Math.round(overlay.stream_fps)} FPS`
+              : 'Live'}
+            {(overlay.last_action_ms || overlay.last_capture_ms)
+              ? ` · ${overlay.last_action_ms || overlay.last_capture_ms}ms`
+              : ''}
+            {overlay.active_gear ? ` · ${overlay.active_gear}` : ''}
+          </span>
+        )}
+        {overlay.live_transcript && (
+          <span className="overlay-window-pill" data-testid="overlay-live-transcript">
+            {overlay.live_transcript}
+          </span>
+        )}
         {overlay.paused_by_user_takeover && (
           <span className="overlay-verify-fail" data-testid="overlay-takeover-badge">
             Paused — Mouse Takeover
@@ -614,6 +653,22 @@ export const ComputerOverlay: React.FC<{ initialState?: ComputerOverlayState }> 
         )}
         <span className="overlay-action-pill">Esc × 2 to abort</span>
       </div>
+
+      {typeof overlay.speculative_target_x === 'number' &&
+        typeof overlay.speculative_target_y === 'number' && (
+          <div
+            className="skydive-speculative-ring"
+            data-testid="skydive-speculative-ring"
+            aria-hidden="true"
+            style={{
+              transform: `translate3d(${Math.round(
+                (overlay.speculative_target_x - (overlay.mon_x || 0)) / (overlay.mon_scale || 1),
+              )}px, ${Math.round(
+                (overlay.speculative_target_y - (overlay.mon_y || 0)) / (overlay.mon_scale || 1),
+              )}px, 0)`,
+            }}
+          />
+        )}
 
       {showCursor && (
         <div className="cursor-comet-layer" aria-hidden="true">
@@ -637,6 +692,7 @@ export const ComputerOverlay: React.FC<{ initialState?: ComputerOverlayState }> 
           data-testid="computer-overlay-cursor"
           style={cursorStyle}
         >
+          <span className="skydive-cursor-halo" aria-hidden="true" />
           {clickBurst && (
             <>
               <span

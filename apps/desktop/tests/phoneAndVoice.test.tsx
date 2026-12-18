@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { BotDesktopPanel } from '../src/components/BotDesktopPanel';
 import { ComputerOverlay } from '../src/components/ComputerOverlay';
 import { PhoneDockBar } from '../src/components/PhoneDockBar';
+import { SkydiveEmblem } from '../src/components/SkydiveEmblem';
 import { VoiceLivePanel } from '../src/components/VoiceLivePanel';
 import { translate } from '../src/lib/i18n';
 import { RuntimeApiClient, type PhoneStatusSnapshot } from '../src/lib/runtime';
@@ -221,6 +222,102 @@ describe('v1.4.4 Skydive Computer Use, Live Voice & Android Phone Bridge', () =>
       '/api/computer/cursor-speed',
       '/api/computer/resume-takeover',
       '/api/runs/abort-active',
+    ]);
+  });
+
+  it('renders v1.5.0 SkydiveEmblem, Co-Pilot HUD telemetry, speculative ring, Live PiP & Skydive endpoints', async () => {
+    const emblemHtml = renderToStaticMarkup(<SkydiveEmblem size={28} active animated />);
+    expect(emblemHtml).toContain('skydive-emblem');
+    expect(emblemHtml).toContain('<svg');
+
+    const overlayHtml = renderToStaticMarkup(
+      <ComputerOverlay
+        initialState={{
+          active: true,
+          phase: 'executing',
+          glow_mode: 'blue',
+          skydive_live: true,
+          stream_fps: 12,
+          last_action_ms: 14,
+          active_gear: 'reflex',
+          live_transcript: 'stop scrolling',
+          speculative_target_x: 420,
+          speculative_target_y: 300,
+          cursor_x: 300,
+          cursor_y: 220,
+        }}
+      />,
+    );
+    expect(overlayHtml).toContain('overlay-skydive-emblem');
+    expect(overlayHtml).toContain('overlay-skydive-telemetry');
+    expect(overlayHtml).toContain('12 FPS');
+    expect(overlayHtml).toContain('14ms');
+    expect(overlayHtml).toContain('reflex');
+    expect(overlayHtml).toContain('skydive-speculative-ring');
+    expect(overlayHtml).toContain('skydive-cursor-halo');
+
+    const panelHtml = renderToStaticMarkup(
+      <BotDesktopPanel
+        state={{
+          active: true,
+          mode: 'win32_desktop',
+          phase: 'executing',
+          cursor_speed: 'instant',
+          skydive_live: true,
+          stream_fps: 10,
+          last_action_ms: 9,
+          active_gear: 'fast',
+          desktop_name: 'Windows',
+          visible_in_ui: true,
+          active_window_title: 'Calculator',
+          active_url: '',
+          cursor_x: 50,
+          cursor_y: 50,
+          width: 1280,
+          height: 720,
+          screenshot_data_url: 'data:image/jpeg;base64,/9j/4AAQ',
+          accessibility_summary: '',
+          recent_actions: [],
+          updated_at: '2026-12-18T00:00:00Z',
+        }}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(panelHtml).toContain('skydive-pip-toggle-btn');
+    expect(panelHtml).toContain('skydive-live-pip');
+    expect(panelHtml).toContain('FAST');
+    expect(panelHtml).toContain('9ms');
+
+    (globalThis as any).window = {
+      GeminiMinisAndroid: { openQrScanner: vi.fn() },
+    };
+    try {
+      const androidDockHtml = renderToStaticMarkup(
+        <PhoneDockBar client={null} status={null} onStatusChange={vi.fn()} onClose={vi.fn()} />,
+      );
+      expect(androidDockHtml).toContain('phone-android-scan-qr-btn');
+      expect(androidDockHtml).toContain('Scan Desktop QR');
+    } finally {
+      delete (globalThis as any).window;
+    }
+
+    const calls: Array<[string, string | undefined]> = [];
+    const client = new RuntimeApiClient({ baseUrl: 'http://127.0.0.1:43111', token: 'tok' });
+    (client as any).req = async (path: string, init?: RequestInit) => {
+      calls.push([path, init?.body as string | undefined]);
+      return { ok: true, supported: true, matched: true, models: ['gemini-live-1'] };
+    };
+    await client.getComputerLiveFrame(true);
+    await client.sendComputerReflex('stop scrolling');
+    await client.getSkydiveLiveCapabilities();
+    await client.startSkydiveLiveSession();
+    await client.stopSkydiveLiveSession();
+    expect(calls).toEqual([
+      ['/api/computer/live-frame?include_image=1', undefined],
+      ['/api/computer/reflex', JSON.stringify({ command: 'stop scrolling' })],
+      ['/api/skydive/live-capabilities', undefined],
+      ['/api/skydive/live-session/start', JSON.stringify({})],
+      ['/api/skydive/live-session/stop', JSON.stringify({})],
     ]);
   });
 });

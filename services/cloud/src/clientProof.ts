@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import type { DbAdapter } from './db.js';
 
 export const OFFICIAL_CLIENT_HEADER_RE =
-  /^gemini-bots-(desktop|runtime)\/\d+\.\d+\.\d+(?:[-.+a-zA-Z0-9]+)?$/;
+  /^gemini-bots-(desktop|runtime|android)\/\d+\.\d+\.\d+(?:[-.+a-zA-Z0-9]+)?$/;
 
 export const PROOF_TIMESTAMP_WINDOW_SEC = 120;
 export const NONCE_REPLAY_TTL_MS = 180_000;

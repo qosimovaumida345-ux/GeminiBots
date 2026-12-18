@@ -132,6 +132,7 @@ import {
 import { BotDesktopPanel } from './components/BotDesktopPanel';
 import { BrowserDockBar, type PendingBrowserHandover } from './components/BrowserDockBar';
 import { PhoneDockBar } from './components/PhoneDockBar';
+import { SkydiveEmblem } from './components/SkydiveEmblem';
 import { VoiceLivePanel } from './components/VoiceLivePanel';
 import { ActionFilmstripDrawer, mergeFilmstripFrames } from './components/ActionFilmstripDrawer';
 import { ChatMinimapRail } from './components/ChatMinimapRail';
@@ -680,7 +681,14 @@ export function App() {
   const [view, setView] = useState<ActiveView>('chat');
   const [requestedAdminTab, setRequestedAdminTab] = useState<'plan' | 'users' | 'providers'>('providers');
   const [adminFocusNonce, setAdminFocusNonce] = useState(0);
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 900 : true,
+  );
+  const closeSidebarOnMobile = () => {
+    if (typeof window !== 'undefined' && window.innerWidth < 900) {
+      setSidebarOpen(false);
+    }
+  };
   const [rightToolsOpen, setRightToolsOpen] = useState(false);
   const [fontMode, setFontMode] = useState<'sans' | 'serif' | 'mono'>('sans');
   const [fontSize, setFontSize] = useState<string>('14px');
@@ -4977,6 +4985,7 @@ export function App() {
 
   const handleNewChat = async () => {
     if (!client || newChatInFlightRef.current) return;
+    closeSidebarOnMobile();
     convSelectionSeqRef.current += 1;
     const prevConvId = activeConvIdRef.current;
     moveActiveRunToBackground(prevConvId);
@@ -5079,6 +5088,7 @@ export function App() {
   };
 
   const handleSelectConversation = async (c: any) => {
+    closeSidebarOnMobile();
     const selectSeq = ++convSelectionSeqRef.current;
     const prevConvId = activeConvIdRef.current;
     if (prevConvId && prevConvId !== c.id) {
@@ -5890,6 +5900,7 @@ export function App() {
 
   const handleSelectBot = (botId: string) => {
     setSelectedBotId(botId);
+    closeSidebarOnMobile();
     const bot = bots.find((b) => b.id === botId);
     if (bot?.reasoning_effort) {
       handleChangeReasoningEffort(bot.reasoning_effort as ReasoningEffort);
@@ -6678,6 +6689,7 @@ export function App() {
               onClick={() => {
                 setSelectedBotId('direct_model');
                 setView('chat');
+                closeSidebarOnMobile();
               }}
             >
               <GeminiBot3D shape="spark" finish="gemini_spark" mood="idle" size={26} />
@@ -6743,19 +6755,19 @@ export function App() {
         </div>
 
         <div className={sidebarOpen ? 'sidebar-nav-grid' : 'sidebar-nav-collapsed'}>
-          <button type="button" className={`nav-btn ${view === 'bots' ? 'active' : ''}`} onClick={() => setView('bots')}>
+          <button type="button" className={`nav-btn ${view === 'bots' ? 'active' : ''}`} onClick={() => { setView('bots'); closeSidebarOnMobile(); }}>
             <SlidersHorizontal size={15} />
             {sidebarOpen && <span>{t('nav.botStudio')}</span>}
           </button>
-          <button type="button" className={`nav-btn ${view === 'models' ? 'active' : ''}`} onClick={() => setView('models')}>
+          <button type="button" className={`nav-btn ${view === 'models' ? 'active' : ''}`} onClick={() => { setView('models'); closeSidebarOnMobile(); }}>
             <Cpu size={15} />
             {sidebarOpen && <span>{t('nav.models')}</span>}
           </button>
-          <button type="button" className={`nav-btn ${view === 'extensions' ? 'active' : ''}`} onClick={() => setView('extensions')}>
+          <button type="button" className={`nav-btn ${view === 'extensions' ? 'active' : ''}`} onClick={() => { setView('extensions'); closeSidebarOnMobile(); }}>
             <Puzzle size={15} />
             {sidebarOpen && <span>{t('nav.skillsMcp')}</span>}
           </button>
-          <button type="button" className={`nav-btn ${view === 'schedules' ? 'active' : ''}`} onClick={() => setView('schedules')}>
+          <button type="button" className={`nav-btn ${view === 'schedules' ? 'active' : ''}`} onClick={() => { setView('schedules'); closeSidebarOnMobile(); }}>
             <CalendarClock size={15} />
             {sidebarOpen && <span>{t('nav.schedules')}</span>}
           </button>
@@ -6763,7 +6775,7 @@ export function App() {
             type="button"
             className={`nav-btn ${view === 'analytics' ? 'active' : ''}`}
             data-testid="nav-analytics-btn"
-            onClick={() => setView('analytics')}
+            onClick={() => { setView('analytics'); closeSidebarOnMobile(); }}
           >
             <BarChart3 size={15} />
             {sidebarOpen && <span>{t('nav.analytics')}</span>}
@@ -6772,7 +6784,7 @@ export function App() {
             type="button"
             className={`nav-btn ${view === 'mission' ? 'active' : ''}`}
             data-testid="nav-mission-control-btn"
-            onClick={() => setView('mission')}
+            onClick={() => { setView('mission'); closeSidebarOnMobile(); }}
           >
             <Radar size={15} />
             {sidebarOpen && <span>{t('nav.missionControl')}</span>}
@@ -7011,6 +7023,30 @@ export function App() {
                     : phoneStatus.devices.length}
                 </span>
               )}
+            </button>
+
+            <button
+              type="button"
+              className={`pill-btn ${botComputerState?.skydive_live || botComputerState?.active ? 'primary' : ''}`}
+              data-testid="topbar-skydive-btn"
+              aria-pressed={Boolean(botComputerState?.skydive_live || botComputerState?.active)}
+              title="Toggle Skydive Real-Time Computer Use & Live Co-Pilot HUD"
+              onClick={() => {
+                setView('chat');
+                if (!client) return;
+                const liveNow = Boolean(botComputerState?.skydive_live);
+                void (liveNow ? client.stopSkydiveLive() : client.startSkydiveLive())
+                  .then((r) => {
+                    if (r?.state) setBotComputerState(r.state);
+                  })
+                  .catch(() => {});
+              }}
+            >
+              <SkydiveEmblem
+                size={15}
+                active={Boolean(botComputerState?.skydive_live || botComputerState?.active)}
+              />
+              <span>{t('topbar.skydive')}</span>
             </button>
           </div>
 
@@ -7296,6 +7332,7 @@ export function App() {
             {view === 'chat' && (
               <>
                 <BotDesktopPanel
+                  client={client}
                   state={botComputerState}
                   busy={botDesktopBusy}
                   fallbackBotName={activeBot?.name || 'Gemini'}

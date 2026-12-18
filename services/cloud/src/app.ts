@@ -261,7 +261,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     return {
       ok: true,
       service: 'gemini-bots-cloud',
-      version: '1.4.5',
+      version: '1.5.0',
       cloud_runs_enabled: true,
       memory_rss_mb: mem.rss_mb,
       memory_pressure: mem.pressure,
@@ -525,7 +525,10 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
 
     const inputChars = measureInputChars(body.messages);
     const lastUserPrompt = extractLastUserPrompt(body.messages);
-    const effectiveEffort = normalizeCloudReasoningEffort((body as any).reasoning_effort);
+    const effectiveEffort = normalizeCloudReasoningEffort(
+      (body as any).reasoning_effort,
+      (body as any).chat_template_kwargs,
+    );
     const hasImages = hasImageUrlParts(body.messages);
     const reqStartedMs = Date.now();
 

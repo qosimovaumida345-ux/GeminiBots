@@ -1,4 +1,4 @@
-export const APP_VERSION = '1.4.5';
+export const APP_VERSION = '1.5.0';
 
 export type ExecutionMode = 'plan_only' | 'execute';
 export type PermissionProfile = 'ask_every_time' | 'auto_approve' | 'full_access';
@@ -1257,8 +1257,47 @@ export class RuntimeApiClient {
     });
   }
 
-  async getComputerLiveFrame(): Promise<any> {
-    return this.req('/api/computer/live-frame');
+  async getComputerLiveFrame(includeImage?: boolean): Promise<any> {
+    const qs =
+      includeImage === true
+        ? '?include_image=1'
+        : includeImage === false
+          ? '?include_image=0'
+          : '';
+    return this.req(`/api/computer/live-frame${qs}`);
+  }
+
+  async sendComputerReflex(command: string): Promise<any> {
+    return this.req('/api/computer/reflex', {
+      method: 'POST',
+      body: JSON.stringify({ command }),
+    });
+  }
+
+  async getSkydiveLiveCapabilities(): Promise<{
+    supported: boolean;
+    active: boolean;
+    models: string[];
+    has_gemini_key: boolean;
+    transport: string;
+  }> {
+    return this.req('/api/skydive/live-capabilities');
+  }
+
+  async startSkydiveLiveSession(systemInstruction?: string): Promise<any> {
+    return this.req('/api/skydive/live-session/start', {
+      method: 'POST',
+      body: JSON.stringify(
+        systemInstruction ? { system_instruction: systemInstruction } : {},
+      ),
+    });
+  }
+
+  async stopSkydiveLiveSession(): Promise<any> {
+    return this.req('/api/skydive/live-session/stop', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
   }
 
   async notifyComputerVoiceOnset(holdMs = 1500): Promise<any> {
@@ -3567,6 +3606,12 @@ export interface BotComputerState {
   skydive_live?: boolean;
   stream_fps?: number;
   last_frame_kb?: number;
+  last_capture_ms?: number;
+  last_action_ms?: number;
+  active_gear?: 'reflex' | 'fast' | 'live' | string;
+  speculative_target_x?: number | null;
+  speculative_target_y?: number | null;
+  live_transcript?: string | null;
   frames_suppressed?: number;
   voice_hold_active?: boolean;
   gliding?: boolean;

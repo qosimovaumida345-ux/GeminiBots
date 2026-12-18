@@ -15,24 +15,42 @@ import androidx.core.app.NotificationCompat
 class BridgeForegroundService : Service() {
     private lateinit var tokenStore: BridgeTokenStore
     private lateinit var controller: PhoneController
+    private lateinit var store: AndroidStudioStore
     private lateinit var localServer: LocalBridgeServer
     private lateinit var cloudClient: CloudMeshClient
+    private lateinit var agentEngine: AndroidAgentEngine
+    private lateinit var runtimeServer: AndroidLocalRuntimeServer
 
     override fun onCreate() {
         super.onCreate()
         tokenStore = BridgeTokenStore(this)
         controller = PhoneController(this, tokenStore)
+        store = AndroidStudioStore(this, tokenStore)
         localServer = LocalBridgeServer(tokenStore, controller)
         cloudClient = CloudMeshClient(tokenStore, controller)
+        agentEngine = AndroidAgentEngine(store, tokenStore, controller, cloudClient)
+        runtimeServer = AndroidLocalRuntimeServer(
+            context = this,
+            store = store,
+            tokenStore = tokenStore,
+            controller = controller,
+            agentEngine = agentEngine,
+            cloudClient = cloudClient,
+            ttsCallback = { text, lang -> ttsSpeakerCallback?.invoke(text, lang) },
+        )
 
         activeController = controller
         activeCloudClient = cloudClient
         activeTokenStore = tokenStore
+        activeStore = store
+        activeAgentEngine = agentEngine
+        activeRuntimeServer = runtimeServer
 
         createNotificationChannel()
         startForegroundCompat()
 
         localServer.start()
+        runtimeServer.start()
         cloudClient.start()
     }
 
@@ -53,8 +71,13 @@ class BridgeForegroundService : Service() {
         if (activeController === controller) activeController = null
         if (activeCloudClient === cloudClient) activeCloudClient = null
         if (activeTokenStore === tokenStore) activeTokenStore = null
+        if (activeStore === store) activeStore = null
+        if (activeAgentEngine === agentEngine) activeAgentEngine = null
+        if (activeRuntimeServer === runtimeServer) activeRuntimeServer = null
         localServer.stop()
+        runtimeServer.stop()
         cloudClient.stop()
+        store.close()
         controller.shutdown()
         super.onDestroy()
     }
@@ -62,7 +85,9 @@ class BridgeForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun startForegroundCompat() {
-        val notif = buildNotification("Phone & PC Bridge active on :${LocalBridgeServer.DEFAULT_PORT}")
+        val notif = buildNotification(
+            "Studio :${AndroidLocalRuntimeHelpers.RUNTIME_PORT} & Phone :${LocalBridgeServer.DEFAULT_PORT}",
+        )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
@@ -132,6 +157,18 @@ class BridgeForegroundService : Service() {
 
         @Volatile
         var activeTokenStore: BridgeTokenStore? = null
+
+        @Volatile
+        var activeStore: AndroidStudioStore? = null
+
+        @Volatile
+        var activeAgentEngine: AndroidAgentEngine? = null
+
+        @Volatile
+        var activeRuntimeServer: AndroidLocalRuntimeServer? = null
+
+        @Volatile
+        var ttsSpeakerCallback: ((String, String) -> Unit)? = null
 
         fun start(context: Context) {
             val intent = Intent(context, BridgeForegroundService::class.java)

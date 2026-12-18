@@ -169,17 +169,64 @@ class CompanionCoreTest {
 
         assertNull(QrPairingCodec.parseDesktopQrUri("https://example.com/not-gminis"))
 
-        // Verify all 14 Phone + PC Skydive agent tools exist in schema
+        // Verify all 15 Phone + PC Skydive agent tools exist in schema
         val schema = AndroidAgentToolSchema.buildToolsJsonArray()
-        assertEquals(14, schema.length())
+        assertEquals(15, schema.length())
         val names = (0 until schema.length()).map {
             schema.getJSONObject(it).getJSONObject("function").getString("name")
         }
         assertTrue(names.contains("phone_screen"))
         assertTrue(names.contains("phone_call"))
         assertTrue(names.contains("phone_sms_send"))
+        assertTrue(names.contains("phone_list_devices"))
         assertTrue(names.contains("pc_status"))
         assertTrue(names.contains("pc_live_screen"))
         assertTrue(names.contains("pc_skydive_run"))
+    }
+
+    @Test
+    fun androidLocalRuntimeHelpersAndCloudProofSignerMatchDesktopAndCloudSpecs() {
+        assertEquals("text/html; charset=utf-8", AndroidLocalRuntimeHelpers.mimeTypeForPath("/index.html"))
+        assertEquals("application/javascript; charset=utf-8", AndroidLocalRuntimeHelpers.mimeTypeForPath("/assets/index-abc.js"))
+        assertEquals("text/css; charset=utf-8", AndroidLocalRuntimeHelpers.mimeTypeForPath("/assets/style.css"))
+        assertEquals("font/woff2", AndroidLocalRuntimeHelpers.mimeTypeForPath("/assets/inter.woff2"))
+
+        assertEquals("index.html", AndroidLocalRuntimeHelpers.resolveStudioAssetRelPath("/"))
+        assertEquals("assets/index.js", AndroidLocalRuntimeHelpers.resolveStudioAssetRelPath("/assets/index.js?v=1"))
+        assertNull(AndroidLocalRuntimeHelpers.resolveStudioAssetRelPath("/api/conversations"))
+        assertNull(AndroidLocalRuntimeHelpers.resolveStudioAssetRelPath("/health"))
+        assertNull(AndroidLocalRuntimeHelpers.resolveStudioAssetRelPath("/../secret.txt"))
+
+        assertTrue(AndroidLocalRuntimeHelpers.shouldProxyToPairedPc("/api/computer/state"))
+        assertTrue(AndroidLocalRuntimeHelpers.shouldProxyToPairedPc("/api/workspaces?q=1"))
+        assertFalse(AndroidLocalRuntimeHelpers.shouldProxyToPairedPc("/api/conversations"))
+
+        val fallbackState = AndroidLocalRuntimeHelpers.offlineFallbackJson("/api/computer/state")
+        assertFalse(fallbackState.getJSONObject("state").getBoolean("active"))
+        val fallbackCaps = AndroidLocalRuntimeHelpers.offlineFallbackJson("/api/skydive/live-capabilities")
+        assertTrue(fallbackCaps.getBoolean("supported"))
+
+        val chunk = String(AndroidLocalRuntimeHelpers.buildChunkedSseFrame("7", null, """{"kind":"run_completed"}"""))
+        assertTrue(chunk.contains("id: 7\ndata: {\"kind\":\"run_completed\"}\n\n"))
+
+        val q = AndroidLocalRuntimeHelpers.parseQueryParams("last_seq=12&token=abc%20def")
+        assertEquals("12", q["last_seq"])
+        assertEquals("abc def", q["token"])
+
+        val hdrs = CloudProofSigner.buildProofHeaders(
+            method = "POST",
+            pathAndQuery = "/v1/chat/completions",
+            bodyBytes = """{"hello":1}""".toByteArray(),
+            deviceId = "dev_123",
+            secret = "sec_xyz",
+            timestampSec = 1700000000L,
+            nonce = "nonce01",
+            clientHeader = "gemini-bots-android/1.5.0",
+        )
+        assertEquals("gemini-bots-android/1.5.0", hdrs["X-Studio-Client"])
+        assertEquals("dev_123", hdrs["X-Studio-Device"])
+        assertEquals("1700000000", hdrs["X-Studio-Timestamp"])
+        assertEquals("nonce01", hdrs["X-Studio-Nonce"])
+        assertEquals(64, hdrs["X-Studio-Proof"]?.length)
     }
 }

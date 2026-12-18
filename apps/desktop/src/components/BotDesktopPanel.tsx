@@ -1,8 +1,10 @@
-import React, { useState } from 'react';
-import { Activity, Monitor, Play, Send, Square, Zap } from 'lucide-react';
-import type { BotComputerState } from '../lib/runtime';
+import React, { useEffect, useState } from 'react';
+import { Activity, Eye, EyeOff, Monitor, Play, Send, Square, Zap } from 'lucide-react';
+import type { BotComputerState, RuntimeApiClient } from '../lib/runtime';
+import { SkydiveEmblem } from './SkydiveEmblem';
 
 interface Props {
+  client?: RuntimeApiClient | null;
   state: BotComputerState | null;
   busy?: boolean;
   fallbackBotName?: string;
@@ -14,6 +16,7 @@ interface Props {
 }
 
 export const BotDesktopPanel: React.FC<Props> = ({
+  client,
   state,
   busy = false,
   fallbackBotName = 'Gemini',
@@ -24,6 +27,35 @@ export const BotDesktopPanel: React.FC<Props> = ({
   onClose,
 }) => {
   const [steerNote, setSteerNote] = useState('');
+  const [showPip, setShowPip] = useState(true);
+  const [pipFrameUrl, setPipFrameUrl] = useState<string | null>(null);
+  const [reflexNotice, setReflexNotice] = useState<string | null>(null);
+
+  const isSkydiveLive = Boolean(state?.skydive_live);
+
+  useEffect(() => {
+    if (!client || !isSkydiveLive || !showPip) {
+      return;
+    }
+    let alive = true;
+    const pullFrame = async () => {
+      try {
+        const res = await client.getComputerLiveFrame(true);
+        if (alive && typeof res?.data_url === 'string' && res.data_url.startsWith('data:image/')) {
+          setPipFrameUrl(res.data_url);
+        }
+      } catch {
+        // Ignore transient frame poll errors
+      }
+    };
+    void pullFrame();
+    const timer = window.setInterval(() => void pullFrame(), 650);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [client, isSkydiveLive, showPip]);
+
   if (!state || (!state.active && !state.skydive_live)) return null;
 
   const botName = state.active_bot_name || fallbackBotName;
@@ -32,9 +64,15 @@ export const BotDesktopPanel: React.FC<Props> = ({
   const phase = (state.phase || 'executing').toLowerCase();
   const isGuided = (state.cursor_speed || 'instant').toLowerCase() === 'guided';
   const isTakeoverPaused = Boolean(state.paused_by_user_takeover);
-  const isSkydiveLive = Boolean(state.skydive_live);
   const rawFps = typeof state.stream_fps === 'number' && state.stream_fps > 0 ? state.stream_fps : 10;
   const fps = Number.isInteger(rawFps) ? String(rawFps) : rawFps.toFixed(1);
+  const latencyMs =
+    typeof state.last_action_ms === 'number' && state.last_action_ms > 0
+      ? state.last_action_ms
+      : typeof state.last_capture_ms === 'number' && state.last_capture_ms > 0
+        ? state.last_capture_ms
+        : 0;
+  const activeGear = (state.active_gear || 'fast').toUpperCase();
   const phaseLabel =
     phase === 'planning'
       ? 'Reasoning Plan'
@@ -49,15 +87,31 @@ export const BotDesktopPanel: React.FC<Props> = ({
   const submitSteer = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleaned = steerNote.trim();
-    if (!cleaned || !onLiveSteer) return;
+    if (!cleaned) return;
     setSteerNote('');
-    await onLiveSteer(cleaned);
+    if (client) {
+      try {
+        const res = await client.sendComputerReflex(cleaned);
+        if (res?.matched) {
+          setReflexNotice(`Reflex · ${res.elapsed_ms ?? 0}ms`);
+          window.setTimeout(() => setReflexNotice(null), 2600);
+          return;
+        }
+      } catch {
+        // Fall through to live steer note
+      }
+    }
+    if (onLiveSteer) {
+      await onLiveSteer(cleaned);
+    }
   };
+
+  const previewSrc = pipFrameUrl || state.screenshot_data_url || null;
 
   return (
     <div className="live-os-status-bar" data-testid="live-os-status-pill" role="status">
       <div className="live-os-status-main">
-        <span className="overlay-status-dot blue" aria-hidden="true" />
+        <SkydiveEmblem size={18} active={isSkydiveLive || state.active} animated={isSkydiveLive} />
         <Monitor size={13} color="var(--accent-blue)" />
         <span className="live-os-status-text">
           <strong>{botName}</strong> controlling real Windows desktop:{' '}
@@ -71,8 +125,14 @@ export const BotDesktopPanel: React.FC<Props> = ({
         </span>
         <span className="badge blue">{phaseLabel}</span>
         {isSkydiveLive && (
-          <span className="badge ok" data-testid="skydive-live-badge" title="Real-time JPEG feed + Zero-Thinking Fast Gear">
-            <Activity size={10} /> Skydive {fps} FPS &middot; 0ms Think
+          <span className="badge ok num-tabular" data-testid="skydive-live-badge" title="Real-time DXGI/WIC JPEG feed + Zero-Thinking Fast Gear">
+            <Activity size={10} /> Skydive {fps} FPS &middot; {activeGear}
+            {latencyMs > 0 ? ` · ${latencyMs}ms` : ' · 0ms Think'}
+          </span>
+        )}
+        {reflexNotice && (
+          <span className="badge blue num-tabular" data-testid="skydive-reflex-badge">
+            {reflexNotice}
           </span>
         )}
         {state.gliding && (
@@ -88,12 +148,12 @@ export const BotDesktopPanel: React.FC<Props> = ({
       </div>
 
       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-        {onLiveSteer && state.active && (
+        {(onLiveSteer || client) && (state.active || isSkydiveLive) && (
           <form className="live-os-steer-form" onSubmit={(e) => void submitSteer(e)}>
             <input
               type="text"
               className="live-os-steer-input"
-              placeholder="Redirect live..."
+              placeholder="Redirect or reflex (e.g. stop scrolling)..."
               data-testid="skydive-live-steer-input"
               value={steerNote}
               onChange={(e) => setSteerNote(e.target.value)}
@@ -108,6 +168,17 @@ export const BotDesktopPanel: React.FC<Props> = ({
               <Send size={10} />
             </button>
           </form>
+        )}
+        {isSkydiveLive && (
+          <button
+            type="button"
+            className="pill-btn"
+            style={{ minHeight: 24, padding: '0 8px', fontSize: 11 }}
+            data-testid="skydive-pip-toggle-btn"
+            onClick={() => setShowPip((v) => !v)}
+          >
+            {showPip ? <EyeOff size={11} /> : <Eye size={11} />} {showPip ? 'Hide PiP' : 'Live PiP'}
+          </button>
         )}
         {isTakeoverPaused && onResumeTakeover && (
           <button
@@ -158,6 +229,16 @@ export const BotDesktopPanel: React.FC<Props> = ({
           <Square size={11} /> Stop · Esc×2
         </button>
       </div>
+
+      {isSkydiveLive && showPip && previewSrc && (
+        <div className="skydive-pip-wrap" data-testid="skydive-live-pip">
+          <img
+            src={previewSrc}
+            alt="Skydive live desktop preview"
+            className="skydive-pip-img"
+          />
+        </div>
+      )}
     </div>
   );
 };

@@ -11,6 +11,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Build Desktop UI and sync into Android assets/studio
+        run: |
+          npm install
+          npm --prefix apps/desktop run build
+          node tools/sync-android-studio-ui.mjs
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -71,12 +82,21 @@ jobs:
         run: |
           npm install
           npm run test:runtime
-          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
           npm run test:desktop
           npm run test:web
           npm run test:cloud
           npm run test:cloud-worker
           npm run test:sandbox
+
+      - name: Stage sidecar placeholder and run Tauri tests
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force apps/desktop/src-tauri/binaries | Out-Null
+          if (-not (Test-Path apps/desktop/src-tauri/binaries/gemini-bots-runtime-x86_64-pc-windows-msvc.exe)) {
+            New-Item -ItemType File -Force apps/desktop/src-tauri/binaries/gemini-bots-runtime-x86_64-pc-windows-msvc.exe | Out-Null
+          }
+          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build sidecar and NSIS Windows installer (with bundled Companion APK)
         shell: pwsh

@@ -5,6 +5,63 @@ import java.io.File
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.SecureRandom
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
+
+object CloudProofSigner {
+    const val CLIENT_HEADER = "gemini-bots-android/${BuildConfig.VERSION_NAME}"
+
+    fun sha256Hex(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        val sb = StringBuilder(digest.size * 2)
+        for (b in digest) {
+            sb.append(String.format("%02x", b.toInt() and 0xff))
+        }
+        return sb.toString()
+    }
+
+    fun hmacSha256Hex(secret: String, data: String): String {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(secret.toByteArray(StandardCharsets.UTF_8), "HmacSHA256"))
+        val raw = mac.doFinal(data.toByteArray(StandardCharsets.UTF_8))
+        val sb = StringBuilder(raw.size * 2)
+        for (b in raw) {
+            sb.append(String.format("%02x", b.toInt() and 0xff))
+        }
+        return sb.toString()
+    }
+
+    fun buildProofHeaders(
+        method: String,
+        pathAndQuery: String,
+        bodyBytes: ByteArray,
+        deviceId: String,
+        secret: String,
+        timestampSec: Long,
+        nonce: String,
+        clientHeader: String = CLIENT_HEADER,
+    ): Map<String, String> {
+        val headers = LinkedHashMap<String, String>()
+        headers["X-Studio-Client"] = clientHeader
+        if (deviceId.isBlank() || secret.isBlank()) return headers
+        val bodySha = sha256Hex(bodyBytes)
+        val canonical = listOf(
+            method.uppercase(),
+            pathAndQuery,
+            timestampSec.toString(),
+            nonce,
+            bodySha,
+            clientHeader,
+            deviceId,
+        ).joinToString("\n")
+        val sig = hmacSha256Hex(secret, canonical)
+        headers["X-Studio-Device"] = deviceId
+        headers["X-Studio-Timestamp"] = timestampSec.toString()
+        headers["X-Studio-Nonce"] = nonce
+        headers["X-Studio-Proof"] = sig
+        return headers
+    }
+}
 
 object BridgeTokenVerifier {
     const val MAX_FAILED_PIN_ATTEMPTS = 5
@@ -133,6 +190,37 @@ class BridgeTokenStore(context: Context) {
         prefs.edit().putString(KEY_CLOUD_BASE_URL, sanitizeCloudUrl(url)).apply()
     }
 
+    fun getCloudProofDeviceId(): String =
+        prefs.getString(KEY_CLOUD_PROOF_DEVICE_ID, null)?.trim().orEmpty()
+
+    fun getCloudClientSecret(): String =
+        prefs.getString(KEY_CLOUD_CLIENT_SECRET, null)?.trim().orEmpty()
+
+    fun setCloudProof(deviceId: String?, secret: String?) {
+        val ed = prefs.edit()
+        deviceId?.trim()?.takeIf { it.isNotEmpty() }?.let { ed.putString(KEY_CLOUD_PROOF_DEVICE_ID, it) }
+        secret?.trim()?.takeIf { it.isNotEmpty() }?.let { ed.putString(KEY_CLOUD_CLIENT_SECRET, it) }
+        ed.apply()
+    }
+
+    fun buildCloudProofHeaders(
+        method: String,
+        pathAndQuery: String,
+        bodyBytes: ByteArray = ByteArray(0),
+    ): Map<String, String> {
+        val devId = getCloudProofDeviceId()
+        val secret = getCloudClientSecret()
+        return CloudProofSigner.buildProofHeaders(
+            method = method,
+            pathAndQuery = pathAndQuery,
+            bodyBytes = bodyBytes,
+            deviceId = devId,
+            secret = secret,
+            timestampSec = System.currentTimeMillis() / 1000L,
+            nonce = randomHex(16),
+        )
+    }
+
     fun readUsbPairToken(): String? {
         return try {
             val baseDir = appContext.getExternalFilesDir(null) ?: return null
@@ -175,6 +263,8 @@ class BridgeTokenStore(context: Context) {
         private const val KEY_CLOUD_DEVICE_ID = "cloud_device_id"
         private const val KEY_CLOUD_JWT = "cloud_jwt"
         private const val KEY_CLOUD_BASE_URL = "cloud_base_url"
+        private const val KEY_CLOUD_PROOF_DEVICE_ID = "cloud_proof_device_id"
+        private const val KEY_CLOUD_CLIENT_SECRET = "cloud_client_secret"
         private const val USB_PAIR_FILENAME = "usb_pair.token"
         const val DEFAULT_CLOUD_URL = "https://gemini-bots-api.onrender.com"
 

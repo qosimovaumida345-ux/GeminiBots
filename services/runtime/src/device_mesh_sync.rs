@@ -20,6 +20,85 @@ use crate::models::{ExecutionMode, PermissionProfile};
 use crate::phone_bridge::PhoneBridge;
 use crate::providers::cloud_base_url;
 
+pub fn is_allowed_lan_proxy_path(raw_path: &str) -> bool {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty()
+        || !trimmed.starts_with("/api/")
+        || trimmed.contains("..")
+        || trimmed.contains('\\')
+        || trimmed.contains('@')
+        || trimmed.contains('\r')
+        || trimmed.contains('\n')
+    {
+        return false;
+    }
+    let clean = trimmed.split('?').next().unwrap_or(trimmed);
+    const ALLOWED_PREFIXES: &[&str] = &[
+        "/api/computer/",
+        "/api/workspaces",
+        "/api/browser/",
+        "/api/chrome-extension/",
+        "/api/mission-control",
+        "/api/analytics",
+        "/api/schedules",
+        "/api/workflows",
+        "/api/harness/",
+        "/api/cloud-runs",
+        "/api/preview/",
+        "/api/http/",
+        "/api/db/",
+        "/api/vault/",
+        "/api/ci/",
+        "/api/workspace-artifacts",
+        "/api/tools/terminal",
+    ];
+    ALLOWED_PREFIXES.iter().any(|p| clean.starts_with(p))
+}
+
+async fn forward_local_runtime_proxy(
+    local_runtime_port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> Result<(u16, Value)> {
+    let clean_path = path.trim();
+    if !is_allowed_lan_proxy_path(clean_path) {
+        return Err(anyhow!("Proxy path '{clean_path}' is not allowlisted"));
+    }
+    let parsed_method = match method.trim().to_ascii_uppercase().as_str() {
+        "GET" | "" => reqwest::Method::GET,
+        "POST" => reqwest::Method::POST,
+        "PUT" => reqwest::Method::PUT,
+        "PATCH" => reqwest::Method::PATCH,
+        "DELETE" => reqwest::Method::DELETE,
+        other => return Err(anyhow!("Unsupported proxy HTTP method '{other}'")),
+    };
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(3))
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let target = format!("http://127.0.0.1:{local_runtime_port}{clean_path}");
+    let mut req = client.request(parsed_method.clone(), target);
+    if let Ok(tok) = std::env::var("GEMINI_BOTS_RUNTIME_TOKEN") {
+        if !tok.trim().is_empty() {
+            req = req.bearer_auth(tok.trim());
+        }
+    }
+    if parsed_method != reqwest::Method::GET {
+        if let Some(b) = body {
+            req = req.json(b);
+        } else {
+            req = req.header("Content-Type", "application/json").body("{}");
+        }
+    }
+    let resp = req.send().await?;
+    let status = resp.status().as_u16();
+    let txt = resp.text().await.unwrap_or_default();
+    let val = serde_json::from_str::<Value>(&txt).unwrap_or_else(|_| json!({ "raw": txt }));
+    Ok((status, val))
+}
+
 pub fn resolve_desktop_device_id(db: &Database) -> String {
     if let Ok(conn) = db.conn.lock() {
         if let Ok(id) = conn.query_row(
@@ -291,7 +370,8 @@ pub async fn execute_desktop_command_payload(
                 .map_err(|e| anyhow!("Failed acquiring run slot: {e}"))?;
             let val = runs.run_prompt_with_id(run_id.clone(), req).await?;
             let final_txt = val
-                .get("final_text")
+                .get("content")
+                .or_else(|| val.get("final_text"))
                 .or_else(|| val.get("assistant_message").and_then(|m| m.get("content")))
                 .and_then(|v| v.as_str())
                 .unwrap_or("Completed on Windows PC")
@@ -314,6 +394,23 @@ pub async fn execute_desktop_command_payload(
                 "run_id": run_id,
                 "active_window": desktop_st.active_window_title,
                 "screenshot_data_url": screenshot,
+            }))
+        }
+        "desktop_proxy" => {
+            let method = payload.get("method").and_then(|v| v.as_str()).unwrap_or("GET");
+            let path = payload.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let req_body = payload.get("body");
+            let local_port = payload
+                .get("local_runtime_port")
+                .and_then(|v| v.as_u64())
+                .and_then(|p| u16::try_from(p).ok())
+                .unwrap_or(43111);
+            let (status, resp_body) =
+                forward_local_runtime_proxy(local_port, method, path, req_body).await?;
+            Ok(json!({
+                "ok": (200..400).contains(&status),
+                "status": status,
+                "body": resp_body,
             }))
         }
         other => Err(anyhow!("Unsupported desktop command '{other}'")),
@@ -372,6 +469,7 @@ pub struct DesktopLanState {
     pub db: Arc<Database>,
     pub runs: Arc<RunManager>,
     pub phone_bridge: Arc<PhoneBridge>,
+    pub local_runtime_port: u16,
 }
 
 async fn lan_ping(State(st): State<DesktopLanState>) -> Json<Value> {
@@ -394,7 +492,14 @@ async fn lan_qr_claim(
         .validate_and_claim_qr(&body, peer_ip.as_deref())
         .map_err(|e| (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": e.to_string() }))))?;
 
+    let cloud_tokens = crate::google_auth::load_stored_tokens(&st.db).ok().flatten();
     let cloud_jwt = ensure_cloud_access_token(&st.db).await.ok();
+    let cloud_device_id = cloud_tokens
+        .as_ref()
+        .and_then(|t| t.cloud_device_id.clone());
+    let cloud_client_secret = cloud_tokens
+        .as_ref()
+        .and_then(|t| t.cloud_client_secret.clone());
     let mut provider_keys_map = serde_json::Map::new();
     for pid in ["nvidia_nim", "openrouter", "gemini"] {
         if let Ok(Some(k)) = crate::providers::load_provider_key(&st.db, pid) {
@@ -439,6 +544,8 @@ async fn lan_qr_claim(
         "desktop_cloud_device_id": pc_id,
         "cloud_base_url": cloud_base_url().trim_end_matches('/'),
         "cloud_jwt": cloud_jwt,
+        "cloud_device_id": cloud_device_id,
+        "cloud_client_secret": cloud_client_secret,
         "ai_bootstrap": {
             "provider_id": default_provider,
             "model_id": default_model,
@@ -474,20 +581,59 @@ async fn lan_desktop_command(
     }
 }
 
+async fn lan_proxy(
+    State(st): State<DesktopLanState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
+    if !st.phone_bridge.verify_desktop_lan_bearer(auth) {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "Unauthorized LAN device token" })),
+        ));
+    }
+    let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("GET");
+    let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let req_body = body.get("body");
+    match forward_local_runtime_proxy(st.local_runtime_port, method, path, req_body).await {
+        Ok((status, resp_body)) => Ok(Json(json!({
+            "ok": (200..400).contains(&status),
+            "status": status,
+            "body": resp_body,
+        }))),
+        Err(e) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )),
+    }
+}
+
 pub fn build_desktop_lan_router(
     db: Arc<Database>,
     runs: Arc<RunManager>,
     phone_bridge: Arc<PhoneBridge>,
 ) -> Router {
+    build_desktop_lan_router_with_port(db, runs, phone_bridge, 43111)
+}
+
+pub fn build_desktop_lan_router_with_port(
+    db: Arc<Database>,
+    runs: Arc<RunManager>,
+    phone_bridge: Arc<PhoneBridge>,
+    local_runtime_port: u16,
+) -> Router {
     let st = DesktopLanState {
         db,
         runs,
         phone_bridge,
+        local_runtime_port,
     };
     Router::new()
         .route("/v1/lan/ping", get(lan_ping))
         .route("/v1/lan/qr-claim", post(lan_qr_claim))
         .route("/v1/lan/desktop-command", post(lan_desktop_command))
+        .route("/v1/lan/proxy", post(lan_proxy))
         .with_state(st)
 }
 
@@ -496,6 +642,15 @@ pub fn spawn_device_mesh_and_phone_watcher(
     db: Arc<Database>,
     runs: Arc<RunManager>,
     phone_bridge: Arc<PhoneBridge>,
+) {
+    spawn_device_mesh_and_phone_watcher_on_port(db, runs, phone_bridge, 43111);
+}
+
+pub fn spawn_device_mesh_and_phone_watcher_on_port(
+    db: Arc<Database>,
+    runs: Arc<RunManager>,
+    phone_bridge: Arc<PhoneBridge>,
+    local_runtime_port: u16,
 ) {
     // 1. Lightweight USB ADB & Wi-Fi Phone watcher
     let bridge_watch = phone_bridge.clone();
@@ -520,7 +675,12 @@ pub fn spawn_device_mesh_and_phone_watcher(
         match tokio::net::TcpListener::bind(addr).await {
             Ok(listener) => {
                 tracing::info!("Desktop LAN QR & Device Mesh server listening on http://{addr}");
-                let app = build_desktop_lan_router(lan_db, lan_runs, lan_bridge);
+                let app = build_desktop_lan_router_with_port(
+                    lan_db,
+                    lan_runs,
+                    lan_bridge,
+                    local_runtime_port,
+                );
                 let _ = axum::serve(
                     listener,
                     app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -539,9 +699,13 @@ pub fn spawn_device_mesh_and_phone_watcher(
     // 2. Cloud Device Mesh Relay SSE + Heartbeat listener
     let shutdown_mesh = runs.shutdown_notify.clone();
     tokio::spawn(async move {
-        let client = reqwest::Client::builder()
+        let api_client = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(45))
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let sse_client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
@@ -563,7 +727,7 @@ pub fn spawn_device_mesh_and_phone_watcher(
             let lan_ip = detect_local_lan_ip();
             let desktop_st = runs.desktop.get_state();
 
-            let reg_res = client
+            let reg_res = api_client
                 .post(format!("{base}/v1/devices/register"))
                 .bearer_auth(&token)
                 .json(&json!({
@@ -588,7 +752,7 @@ pub fn spawn_device_mesh_and_phone_watcher(
                 }
             }
 
-            if let Ok(resp) = client
+            if let Ok(resp) = sse_client
                 .get(format!("{base}/v1/devices/{desktop_id}/stream"))
                 .bearer_auth(&token)
                 .send()
@@ -605,7 +769,7 @@ pub fn spawn_device_mesh_and_phone_watcher(
                             _ = hb.tick() => {
                                 let fresh_tok = ensure_cloud_access_token(&db).await.unwrap_or_else(|_| token.clone());
                                 let st = runs.desktop.get_state();
-                                let _ = client
+                                let _ = api_client
                                     .post(format!("{base}/v1/devices/{desktop_id}/heartbeat"))
                                     .bearer_auth(&fresh_tok)
                                     .json(&json!({

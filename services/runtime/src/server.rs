@@ -87,6 +87,7 @@ pub struct AppState {
     pub global_skills_dir: PathBuf,
     pub scope_nonce: Arc<std::sync::Mutex<String>>,
     pub preview: Arc<tokio::sync::Mutex<PreviewManager>>,
+    pub gemini_live: Arc<crate::gemini_live::GeminiLiveSessionManager>,
 }
 
 fn check_auth(state: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
@@ -350,7 +351,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/computer/skydive/start", post(api_computer_skydive_start))
         .route("/api/computer/skydive/stop", post(api_computer_skydive_stop))
         .route("/api/computer/live-frame", get(api_computer_live_frame))
+        .route("/api/computer/reflex", post(api_computer_reflex))
         .route("/api/computer/voice-onset", post(api_computer_voice_onset))
+        .route("/api/skydive/live-capabilities", get(api_skydive_live_capabilities))
+        .route("/api/skydive/live-session/start", post(api_skydive_live_start))
+        .route("/api/skydive/live-session/stop", post(api_skydive_live_stop))
+        .route("/api/skydive/live-ws", get(api_skydive_live_ws))
         .route("/api/computer/windows", get(api_computer_windows))
         .route("/api/computer/apps", get(api_computer_apps))
         .route("/api/computer/capture", post(api_computer_capture))
@@ -5095,8 +5101,13 @@ async fn api_computer_skydive_stop(
 async fn api_computer_live_frame(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(q): Query<BTreeMap<String, String>>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
+    let include_image = q
+        .get("include_image")
+        .map(|s| s != "0" && s != "false")
+        .unwrap_or(true);
     let snap = state
         .runs
         .desktop
@@ -5105,7 +5116,7 @@ async fn api_computer_live_frame(
         .map_err(err_resp)?;
     let telem = state.runs.desktop.skydive_telemetry_snapshot();
     let st = state.runs.desktop.get_state();
-    Ok(Json(json!({
+    let mut payload = json!({
         "ok": true,
         "active": st.active,
         "skydive_live": st.skydive_live,
@@ -5121,8 +5132,180 @@ async fn api_computer_live_frame(
         "cursor_y": st.screen_cursor_y,
         "captured_at": snap.captured_at,
         "skydive": telem,
-        "data_url": snap.data_url,
+    });
+    if include_image {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("data_url".into(), json!(snap.data_url));
+        }
+    }
+    Ok(Json(payload))
+}
+
+async fn api_computer_reflex(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let cmd = body
+        .get("command")
+        .or_else(|| body.get("prompt"))
+        .or_else(|| body.get("text"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if cmd.is_empty() {
+        return Err(err_resp(anyhow::anyhow!("command is required")));
+    }
+    match state
+        .runs
+        .desktop
+        .execute_local_reflex(&state.runs.phone_bridge, cmd)
+        .await
+    {
+        None => Ok(Json(json!({
+            "ok": true,
+            "matched": false,
+            "gear": "fast",
+        }))),
+        Some(Ok(mut val)) => {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("matched".into(), json!(true));
+            }
+            Ok(Json(val))
+        }
+        Some(Err(e)) => Err(err_resp(e)),
+    }
+}
+
+async fn api_skydive_live_capabilities(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let has_gemini_key = load_provider_key(&state.db, "gemini")
+        .ok()
+        .flatten()
+        .is_some_and(|k| !k.trim().is_empty())
+        || std::env::var("GEMINI_API_KEY").is_ok_and(|k| !k.trim().is_empty());
+    Ok(Json(json!({
+        "supported": true,
+        "active": state.gemini_live.is_active(),
+        "models": ["gemini-live-1", "gemini-4-live"],
+        "has_gemini_key": has_gemini_key,
+        "transport": "bidi_ws",
     })))
+}
+
+async fn api_skydive_live_start(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let key_opt = load_provider_key(&state.db, "gemini")
+        .ok()
+        .flatten()
+        .filter(|k| !k.trim().is_empty())
+        .or_else(|| {
+            std::env::var("GEMINI_API_KEY")
+                .ok()
+                .filter(|k| !k.trim().is_empty())
+        });
+    let Some(api_key) = key_opt else {
+        return Ok(Json(json!({
+            "ok": false,
+            "active": false,
+            "reason": "gemini_api_key_missing",
+        })));
+    };
+    let sys_inst = body
+        .as_ref()
+        .and_then(|Json(v)| v.get("system_instruction").and_then(|s| s.as_str()))
+        .unwrap_or("You are Gemini Minis Skydive live desktop & phone co-pilot. Act crisply via tools without filler.")
+        .to_string();
+    match state
+        .gemini_live
+        .start_with_key(
+            api_key,
+            state.runs.desktop.clone(),
+            state.runs.phone_bridge.clone(),
+            sys_inst,
+        )
+        .await
+    {
+        Ok((_tx, model)) => {
+            state.runs.desktop.start_skydive_live_feed();
+            Ok(Json(json!({
+                "ok": true,
+                "active": true,
+                "model": model,
+            })))
+        }
+        Err(e) => Ok(Json(json!({
+            "ok": false,
+            "active": false,
+            "error": e.to_string(),
+        }))),
+    }
+}
+
+async fn api_skydive_live_stop(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    state.gemini_live.stop().await;
+    Ok(Json(json!({
+        "ok": true,
+        "active": false,
+    })))
+}
+
+async fn api_skydive_live_ws(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<BTreeMap<String, String>>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, Json<Value>)> {
+    if let Some(expected) = &state.auth_token {
+        let q_tok = q.get("token").map(String::as_str).unwrap_or("");
+        let h_tok = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .unwrap_or("");
+        if q_tok != expected && h_tok != expected {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "Unauthorized request (runtime token mismatch)" })),
+            ));
+        }
+    }
+    let mut rx = state.gemini_live.subscribe();
+    let active_now = state.gemini_live.is_active();
+    let shutdown = state.runs.shutdown_notify.clone();
+    let stream = async_stream::stream! {
+        if let Ok(ev) = Event::default().event("live_status").json_data(json!({ "active": active_now })) {
+            yield Ok(ev);
+        }
+        loop {
+            tokio::select! {
+                _ = shutdown.notified() => break,
+                res = rx.recv() => {
+                    match res {
+                        Ok(msg) => {
+                            if let Ok(ev) = Event::default().event("live_event").json_data(&msg) {
+                                yield Ok(ev);
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    };
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
 async fn api_computer_voice_onset(
@@ -12047,6 +12230,7 @@ mod tests {
             global_skills_dir: skills_dir,
             scope_nonce: Arc::new(std::sync::Mutex::new("test_nonce".into())),
             preview,
+            gemini_live: Arc::new(crate::gemini_live::GeminiLiveSessionManager::new()),
         }
     }
 
@@ -14615,5 +14799,92 @@ rl.on('line', (line) => {
         assert_eq!(st_forget, StatusCode::OK);
         assert_eq!(forget_res["deleted"], 1);
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn skydive_reflex_live_capabilities_engine_schema_and_proxy_security_work() {
+        let dir = tempdir().unwrap();
+        let st = test_app_state(dir.path());
+        let db = st.db.clone();
+        let runs = st.runs.clone();
+        let app = build_router(st);
+
+        // 1. /api/computer/reflex: deterministic match & non-match
+        let (st_hit, hit_res) = json_req(
+            &app,
+            "POST",
+            "/api/computer/reflex",
+            Some(json!({ "command": "stop scrolling" })),
+        )
+        .await;
+        assert_eq!(st_hit, StatusCode::OK);
+        assert_eq!(hit_res["ok"], true);
+        assert_eq!(hit_res["matched"], true);
+        assert_eq!(hit_res["gear"], "reflex");
+
+        let (st_miss, miss_res) = json_req(
+            &app,
+            "POST",
+            "/api/computer/reflex",
+            Some(json!({ "command": "open chrome and search weather" })),
+        )
+        .await;
+        assert_eq!(st_miss, StatusCode::OK);
+        assert_eq!(miss_res["matched"], false);
+
+        // 2. /api/skydive/live-capabilities
+        let (st_cap, cap_res) = json_req(&app, "GET", "/api/skydive/live-capabilities", None).await;
+        assert_eq!(st_cap, StatusCode::OK);
+        assert_eq!(cap_res["supported"], true);
+        assert_eq!(cap_res["transport"], "bidi_ws");
+
+        // 3. coding_tool_definitions_full exposes batch, glide props, ref_id & phone_notifications/list_devices
+        let tools = RunManager::coding_tool_definitions_full(true);
+        let cu = tools.iter().find(|t| t.name == "computer_use").unwrap();
+        let cu_enums = cu.parameters["properties"]["action"]["enum"].as_array().unwrap();
+        assert!(cu_enums.iter().any(|v| v == "batch"));
+        assert!(cu.parameters["properties"].get("direction").is_some());
+        assert!(cu.parameters["properties"].get("ref_id").is_some());
+        assert!(tools.iter().any(|t| t.name == "phone_notifications"));
+        assert!(tools.iter().any(|t| t.name == "phone_list_devices"));
+
+        // 4. phone_list_devices classified as WorkspaceRead (no approval block under AskEveryTime)
+        {
+            let now = Utc::now().to_rfc3339();
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO conversations(id, title, created_at, updated_at) VALUES ('conv_phone_test', 'Phone Test', ?1, ?1)",
+                params![now],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO runs(id, conversation_id, bot_id, bot_version, execution_mode, permission_profile, provider_id, model_id, goal, success_criteria, max_steps, status, started_at)
+                 VALUES ('run_phone_read_test', 'conv_phone_test', 'none', 1, 'execute', 'ask_every_time', 'gemini_studio', 'gemini-4-kripton', 'list connected phones', 'ok', 10, 'running', ?1)",
+                params![now],
+            ).unwrap();
+        }
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let (_out, appr) = runs
+            .execute_tool_call_gated(
+                "run_phone_read_test",
+                "Gemini",
+                "list connected phones",
+                dir.path(),
+                &crate::models::ExecutionMode::Execute,
+                &crate::models::PermissionProfile::AskEveryTime,
+                "nonce-phone",
+                "phone_list_devices",
+                &json!({}),
+                rx,
+            )
+            .await
+            .unwrap();
+        assert!(appr.is_none());
+
+        // 5. LAN proxy path allowlist & rejection
+        assert!(crate::device_mesh_sync::is_allowed_lan_proxy_path("/api/computer/state"));
+        assert!(crate::device_mesh_sync::is_allowed_lan_proxy_path("/api/workspaces?q=1"));
+        assert!(!crate::device_mesh_sync::is_allowed_lan_proxy_path("/api/providers"));
+        assert!(!crate::device_mesh_sync::is_allowed_lan_proxy_path("/api/computer/../providers"));
+        assert!(!crate::device_mesh_sync::is_allowed_lan_proxy_path("https://evil.test/api/computer/state"));
     }
 }

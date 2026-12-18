@@ -69,6 +69,7 @@ async fn main() -> anyhow::Result<()> {
         global_skills_dir,
         scope_nonce: Arc::new(Mutex::new(uuid::Uuid::new_v4().to_string())),
         preview: runs.preview.clone(),
+        gemini_live: Arc::new(gemini_bots_runtime::gemini_live::GeminiLiveSessionManager::new()),
     };
 
     {
@@ -84,10 +85,11 @@ async fn main() -> anyhow::Result<()> {
 
     spawn_background_scheduler(state.clone());
     gemini_bots_runtime::cloud_sync::spawn_cloud_sync_loop(db.clone(), runs.clone());
-    gemini_bots_runtime::device_mesh_sync::spawn_device_mesh_and_phone_watcher(
+    gemini_bots_runtime::device_mesh_sync::spawn_device_mesh_and_phone_watcher_on_port(
         db.clone(),
         runs.clone(),
         runs.phone_bridge.clone(),
+        port,
     );
     let app = build_router(state.clone());
     let addr = SocketAddr::from(([127, 0, 0, 1], port));

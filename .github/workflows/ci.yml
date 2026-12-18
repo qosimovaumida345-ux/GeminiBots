@@ -34,6 +34,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Build Desktop UI and sync into Android assets/studio
+        run: |
+          npm install
+          npm --prefix apps/desktop run build
+          node tools/sync-android-studio-ui.mjs
       - uses: actions/setup-java@v4
         with:
           distribution: temurin

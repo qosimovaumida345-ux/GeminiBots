@@ -235,45 +235,101 @@ pub fn encode_rgba_to_skydive_jpeg_data_url(
     Ok((data_url, out_w, out_h, len))
 }
 
-/// Deterministic zero-LLM local reflex parser for instant Skydive voice/text imperatives.
+/// Deterministic zero-LLM local reflex parser for instant Skydive voice/text imperatives (EN/UZ/RU).
 pub fn parse_local_skydive_reflex_command(raw: &str) -> Option<Value> {
     let trimmed = raw.trim();
     let lower = trimmed.to_ascii_lowercase();
-    if trimmed.is_empty() || trimmed.len() > 72 {
+    let lower_clean = lower.trim_end_matches(&['.', '!', '?'][..]).trim();
+    if trimmed.is_empty() || trimmed.len() > 80 {
         return None;
     }
     // Never short-circuit multi-clause / complex requests
-    if lower.contains(" and ") || lower.contains(" then ") || lower.contains(';') || lower.contains(',') {
+    if lower_clean.contains(" and ")
+        || lower_clean.contains(" then ")
+        || lower_clean.contains(" va ")
+        || lower_clean.contains(" keyin ")
+        || lower_clean.contains(" и ")
+        || lower_clean.contains(';')
+        || lower_clean.contains(',')
+    {
         return None;
     }
-    match lower.as_str() {
-        "stop scrolling" | "stop glide" | "freeze" | "hold on" => {
+    match lower_clean {
+        "stop scrolling" | "stop glide" | "freeze" | "hold on" | "stop" | "to'xta" | "toxta" | "stop!" | "стоп" => {
             return Some(json!({ "action": "stop_glide" }));
         }
-        "keep scrolling" | "keep scrolling down" | "scroll continuously" => {
+        "keep scrolling" | "keep scrolling down" | "scroll continuously" | "pastga tushishda davom et" => {
             return Some(json!({ "action": "glide_scroll", "direction": "down", "step_clicks": 260, "interval_ms": 110 }));
         }
-        "keep scrolling up" => {
+        "keep scrolling up" | "tepaga chiqishda davom et" => {
             return Some(json!({ "action": "glide_scroll", "direction": "up", "step_clicks": 260, "interval_ms": 110 }));
         }
-        "scroll down" | "page down" => {
-            return Some(json!({ "action": "scroll", "delta_y": 480, "skip_screenshot": true }));
+        "scroll down" | "page down" | "pastga tush" | "pastga aylantir" | "вниз" | "прокрути вниз" => {
+            return Some(json!({ "action": "scroll", "desktop": true, "delta_y": 540, "skip_screenshot": true }));
         }
-        "scroll up" | "page up" => {
-            return Some(json!({ "action": "scroll", "delta_y": -480, "skip_screenshot": true }));
+        "scroll up" | "page up" | "tepaga chiq" | "tepaga aylantir" | "вверх" | "прокрути вверх" => {
+            return Some(json!({ "action": "scroll", "desktop": true, "delta_y": -540, "skip_screenshot": true }));
         }
-        "press enter" | "hit enter" | "enter" => {
+        "press enter" | "hit enter" | "enter" | "enter bos" | "нажми enter" => {
             return Some(json!({ "action": "press_key", "key": "Enter", "skip_screenshot": true }));
         }
-        "press escape" | "press esc" | "escape" => {
+        "press escape" | "press esc" | "escape" | "esc" | "escape bos" => {
             return Some(json!({ "action": "press_key", "key": "Escape", "skip_screenshot": true }));
+        }
+        "next tab" | "keyingi tab" | "следующая вкладка" => {
+            return Some(json!({ "action": "hotkey", "keys": ["ctrl", "Tab"], "skip_screenshot": true }));
+        }
+        "prev tab" | "previous tab" | "oldingi tab" | "предыдущая вкладка" => {
+            return Some(json!({ "action": "hotkey", "keys": ["ctrl", "shift", "Tab"], "skip_screenshot": true }));
+        }
+        "go back" | "back" | "orqaga" | "назад" => {
+            return Some(json!({ "action": "hotkey", "keys": ["alt", "Left"], "skip_screenshot": true }));
+        }
+        "reload page" | "refresh page" | "reload" | "yangila" | "обнови" => {
+            return Some(json!({ "action": "hotkey", "keys": ["ctrl", "r"], "skip_screenshot": true }));
+        }
+        "copy" | "nusxa ol" | "скопируй" => {
+            return Some(json!({ "action": "hotkey", "keys": ["ctrl", "c"], "skip_screenshot": true }));
+        }
+        "paste" | "joylashtir" | "вставь" => {
+            return Some(json!({ "action": "hotkey", "keys": ["ctrl", "v"], "skip_screenshot": true }));
+        }
+        "minimize" | "minimize window" | "oynani kichraytir" | "сверни окно" => {
+            return Some(json!({ "action": "hotkey", "keys": ["win", "Down"], "skip_screenshot": true }));
+        }
+        "close window" | "close tab" | "yop" | "закрыть" => {
+            return Some(json!({ "action": "hotkey", "keys": ["ctrl", "w"], "skip_screenshot": true }));
+        }
+        "flashlight on" | "turn on flashlight" | "fonarni yoq" | "fonar yoq" | "включи фонарик" => {
+            return Some(json!({ "reflex_target": "phone", "op": "device_control", "action": "torch", "enabled": true }));
+        }
+        "flashlight off" | "turn off flashlight" | "fonarni ochir" | "fonarni o'chir" | "fonar o'chir" | "выключи фонарик" => {
+            return Some(json!({ "reflex_target": "phone", "op": "device_control", "action": "torch", "enabled": false }));
+        }
+        "phone battery" | "check phone battery" | "telefon zaryadi" | "zaryadka necha foiz" | "заряд телефона" => {
+            return Some(json!({ "reflex_target": "phone", "op": "status" }));
         }
         _ => {}
     }
-    if let Some(app_q) = lower.strip_prefix("open ").or_else(|| lower.strip_prefix("launch ")) {
+    if let Some(app_q) = lower_clean
+        .strip_prefix("open ")
+        .or_else(|| lower_clean.strip_prefix("launch "))
+        .or_else(|| lower_clean.strip_prefix("start "))
+        .or_else(|| lower_clean.strip_prefix("открой "))
+        .or_else(|| lower_clean.strip_suffix(" ni och"))
+        .or_else(|| lower_clean.strip_suffix("ni och"))
+    {
         let clean_app = app_q.trim();
-        if !clean_app.is_empty() && !clean_app.contains("http") && !clean_app.contains('.') && clean_app.split_whitespace().count() <= 3 {
-            return Some(json!({ "action": "launch_app", "app": clean_app }));
+        let word_cnt = clean_app.split_whitespace().count();
+        if !clean_app.is_empty()
+            && !clean_app.contains("http")
+            && !clean_app.contains('.')
+            && !clean_app.contains("tab")
+            && !clean_app.contains("url")
+            && word_cnt <= 2
+            && !matches!(clean_app, "it" | "this" | "that" | "phone" | "screen" | "telefon")
+        {
+            return Some(json!({ "action": "launch_app", "app": clean_app, "skip_screenshot": true }));
         }
     }
     None
@@ -383,6 +439,18 @@ pub struct BotComputerState {
     pub voice_hold_active: bool,
     #[serde(default)]
     pub gliding: bool,
+    #[serde(default)]
+    pub last_capture_ms: u64,
+    #[serde(default)]
+    pub last_action_ms: u64,
+    #[serde(default)]
+    pub active_gear: String,
+    #[serde(default)]
+    pub speculative_target_x: Option<i32>,
+    #[serde(default)]
+    pub speculative_target_y: Option<i32>,
+    #[serde(default)]
+    pub live_transcript: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -423,6 +491,18 @@ pub struct BotComputerOverlayState {
     pub voice_hold_active: bool,
     #[serde(default)]
     pub gliding: bool,
+    #[serde(default)]
+    pub last_capture_ms: u64,
+    #[serde(default)]
+    pub last_action_ms: u64,
+    #[serde(default)]
+    pub active_gear: String,
+    #[serde(default)]
+    pub speculative_target_x: Option<i32>,
+    #[serde(default)]
+    pub speculative_target_y: Option<i32>,
+    #[serde(default)]
+    pub live_transcript: Option<String>,
 }
 
 impl From<&BotComputerState> for BotComputerOverlayState {
@@ -459,6 +539,12 @@ impl From<&BotComputerState> for BotComputerOverlayState {
             frames_suppressed: s.frames_suppressed,
             voice_hold_active: s.voice_hold_active,
             gliding: s.gliding,
+            last_capture_ms: s.last_capture_ms,
+            last_action_ms: s.last_action_ms,
+            active_gear: s.active_gear.clone(),
+            speculative_target_x: s.speculative_target_x,
+            speculative_target_y: s.speculative_target_y,
+            live_transcript: s.live_transcript.clone(),
         }
     }
 }
@@ -730,6 +816,12 @@ impl Default for BotComputerState {
             frames_suppressed: 0,
             voice_hold_active: false,
             gliding: false,
+            last_capture_ms: 0,
+            last_action_ms: 0,
+            active_gear: "fast".into(),
+            speculative_target_x: None,
+            speculative_target_y: None,
+            live_transcript: None,
         }
     }
 }
@@ -906,6 +998,8 @@ pub struct BotDesktopManager {
     last_agent_cursor: Arc<Mutex<Option<(i32, i32, std::time::Instant)>>>,
     frame_cache: Arc<Mutex<LiveFrameCache>>,
     skydive: Arc<SkydiveFeedRuntime>,
+    last_uia_refs: Arc<Mutex<Vec<crate::skydive_native::UiaElementRef>>>,
+    last_uia_markdown: Arc<Mutex<String>>,
 }
 
 impl BotDesktopManager {
@@ -926,6 +1020,8 @@ impl BotDesktopManager {
             last_agent_cursor: Arc::new(Mutex::new(None)),
             frame_cache: Arc::new(Mutex::new(LiveFrameCache::default())),
             skydive: Arc::new(SkydiveFeedRuntime::default()),
+            last_uia_refs: Arc::new(Mutex::new(Vec::new())),
+            last_uia_markdown: Arc::new(Mutex::new(String::new())),
         }
     }
 
@@ -966,7 +1062,7 @@ impl BotDesktopManager {
         })
     }
 
-    /// Starts the continuous 10 FPS RAM JPEG LiveFeed with 48x30 still-screen suppression.
+    /// Starts the continuous 10 FPS RAM JPEG LiveFeed on a dedicated OS thread (DXGI+WIC fast path -> GDI fallback, 0 Tokio block).
     pub fn start_skydive_live_feed(&self) -> BotComputerState {
         self.touch_skydive_activity();
         if self
@@ -975,6 +1071,7 @@ impl BotDesktopManager {
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
         {
+            crate::skydive_native::set_takeover_watch_enabled(true);
             let skydive = Arc::clone(&self.skydive);
             let target_hwnd_arc = Arc::clone(&self.target_hwnd);
             let state_arc = Arc::clone(&self.state);
@@ -982,124 +1079,219 @@ impl BotDesktopManager {
             let watch_tx = self.overlay_watch_tx.clone();
             let bcast_tx = self.overlay_bcast_tx.clone();
 
-            tokio::spawn(async move {
-                let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
-                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                let mut window_started = std::time::Instant::now();
-                let mut window_ticks: u32 = 0;
+            let _ = std::thread::Builder::new()
+                .name("skydive-capture-loop".into())
+                .spawn(move || {
+                    let mut native_cap = crate::skydive_native::PersistentNativeCapture::new();
+                    let mut window_started = std::time::Instant::now();
+                    let mut window_ticks: u32 = 0;
 
-                while skydive.streaming.load(Ordering::Relaxed) {
-                    tick.tick().await;
-                    let idle_ms = now_epoch_ms()
-                        .saturating_sub(skydive.last_activity_ms.load(Ordering::Relaxed));
-                    if idle_ms > 600_000 {
-                        skydive.streaming.store(false, Ordering::SeqCst);
-                        break;
-                    }
+                    while skydive.streaming.load(Ordering::Relaxed) {
+                        let tick_start = std::time::Instant::now();
+                        let idle_ms = now_epoch_ms()
+                            .saturating_sub(skydive.last_activity_ms.load(Ordering::Relaxed));
+                        if idle_ms > 600_000 {
+                            skydive.streaming.store(false, Ordering::SeqCst);
+                            break;
+                        }
 
-                    let hwnd_opt = target_hwnd_arc.lock().ok().and_then(|g| *g);
-                    let cursor_opt = state_arc
-                        .lock()
-                        .ok()
-                        .map(|s| (s.screen_cursor_x, s.screen_cursor_y));
+                        let hwnd_opt = target_hwnd_arc.lock().ok().and_then(|g| *g);
+                        let cursor_opt = state_arc
+                            .lock()
+                            .ok()
+                            .map(|s| (s.screen_cursor_x, s.screen_cursor_y));
 
-                    let raw_res = tokio::task::spawn_blocking(move || {
-                        capture_fast_raw_rgba_cross_platform(hwnd_opt, cursor_opt)
-                    })
-                    .await;
+                        let ring_empty = skydive
+                            .ring
+                            .lock()
+                            .map(|r| r.is_empty())
+                            .unwrap_or(true);
 
-                    let Ok(Ok((rgba, w, h, cur_hwnd, win_title))) = raw_res else {
-                        continue;
-                    };
-
-                    window_ticks += 1;
-                    let grid = compute_luma_grid_48x30_rgba(&rgba, w, h);
-                    let (changed, diff) = {
-                        let mut guard = skydive.last_luma.lock().unwrap_or_else(|e| e.into_inner());
-                        let (chg, d) = match guard.as_ref() {
-                            Some((prev_hwnd, prev_grid, _)) => {
-                                let d = compute_grid_diff(prev_grid, &grid);
-                                (*prev_hwnd != cur_hwnd || d >= 0.009, d)
-                            }
-                            None => (true, 1.0),
+                        let fast_dxgi = if hwnd_opt.is_none() {
+                            native_cap.try_fast_screen_grab_jpeg(1280, 68)
+                        } else {
+                            None
                         };
-                        if chg {
-                            *guard = Some((cur_hwnd, grid, std::time::Instant::now()));
-                        }
-                        (chg, d)
-                    };
 
-                    let ring_empty = skydive
-                        .ring
-                        .lock()
-                        .map(|r| r.is_empty())
-                        .unwrap_or(true);
-
-                    if changed || ring_empty {
-                        if let Ok((data_url, out_w, out_h, byte_len)) =
-                            encode_rgba_to_skydive_jpeg_data_url(&rgba, w, h, 1280, 68)
-                        {
-                            let snap = SkydiveFrameSnapshot {
-                                data_url,
-                                width: out_w,
-                                height: out_h,
-                                jpeg_bytes: byte_len,
-                                luma_diff: diff,
-                                frame_changed: changed,
-                                window_title: win_title.clone(),
-                                hwnd: cur_hwnd,
-                                captured_at: Utc::now().to_rfc3339(),
+                        if let Some((rgba, w, h, data_url, out_w, out_h, byte_len, metrics)) = fast_dxgi {
+                            window_ticks += 1;
+                            let grid = compute_luma_grid_48x30_rgba(&rgba, w, h);
+                            let (changed, diff) = {
+                                let mut guard = skydive.last_luma.lock().unwrap_or_else(|e| e.into_inner());
+                                let (chg, d) = match guard.as_ref() {
+                                    Some((prev_hwnd, prev_grid, _)) => {
+                                        let d = compute_grid_diff(prev_grid, &grid);
+                                        (*prev_hwnd != 0 || d >= 0.009, d)
+                                    }
+                                    None => (true, 1.0),
+                                };
+                                if chg || ring_empty {
+                                    *guard = Some((0, grid, std::time::Instant::now()));
+                                }
+                                (chg, d)
                             };
-                            if let Ok(mut ring) = skydive.ring.lock() {
-                                if ring.len() >= 8 {
-                                    ring.pop_front();
+                            if changed || ring_empty {
+                                let win_title = state_arc
+                                    .lock()
+                                    .map(|s| s.active_window_title.clone())
+                                    .unwrap_or_else(|_| "Windows Desktop".into());
+                                let snap = SkydiveFrameSnapshot {
+                                    data_url,
+                                    width: out_w,
+                                    height: out_h,
+                                    jpeg_bytes: byte_len,
+                                    luma_diff: diff,
+                                    frame_changed: changed,
+                                    window_title: win_title,
+                                    hwnd: 0,
+                                    captured_at: Utc::now().to_rfc3339(),
+                                };
+                                if let Ok(mut ring) = skydive.ring.lock() {
+                                    if ring.len() >= 8 {
+                                        ring.pop_front();
+                                    }
+                                    ring.push_back(snap);
                                 }
-                                ring.push_back(snap);
-                            }
-                            skydive.frames_captured.fetch_add(1, Ordering::Relaxed);
-                            let elapsed_s = window_started.elapsed().as_secs_f32().max(0.2);
-                            let fps = (window_ticks as f32 / elapsed_s).min(15.0);
-                            if elapsed_s >= 2.0 {
-                                window_started = std::time::Instant::now();
-                                window_ticks = 0;
-                            }
-                            let suppressed = skydive.frames_suppressed.load(Ordering::Relaxed);
-                            let voice_hold =
-                                now_epoch_ms() < skydive.voice_hold_until_ms.load(Ordering::Relaxed);
-                            let gliding_now = skydive.gliding.load(Ordering::Relaxed);
-
-                            let cloned = if let Ok(mut s) = state_arc.lock() {
-                                s.skydive_live = true;
-                                s.stream_fps = (fps * 10.0).round() / 10.0;
-                                s.last_frame_kb = ((byte_len + 1023) / 1024) as u32;
-                                s.frames_suppressed = suppressed;
-                                s.voice_hold_active = voice_hold;
-                                s.gliding = gliding_now;
-                                if !win_title.is_empty() && !s.active {
-                                    s.active_window_title = win_title;
+                                skydive.frames_captured.fetch_add(1, Ordering::Relaxed);
+                                let elapsed_s = window_started.elapsed().as_secs_f32().max(0.2);
+                                let fps = ((window_ticks as f32 / elapsed_s).min(15.0) * 10.0).round() / 10.0;
+                                if elapsed_s >= 2.0 {
+                                    window_started = std::time::Instant::now();
+                                    window_ticks = 0;
                                 }
-                                s.updated_at = Utc::now().to_rfc3339();
-                                Some(s.clone())
+                                let suppressed = skydive.frames_suppressed.load(Ordering::Relaxed);
+                                let voice_hold = now_epoch_ms() < skydive.voice_hold_until_ms.load(Ordering::Relaxed);
+                                let gliding_now = skydive.gliding.load(Ordering::Relaxed);
+                                let cloned = if let Ok(mut s) = state_arc.lock() {
+                                    s.skydive_live = true;
+                                    s.stream_fps = fps;
+                                    s.last_frame_kb = ((byte_len + 1023) / 1024) as u32;
+                                    s.last_capture_ms = metrics.capture_ms.saturating_add(metrics.encode_ms);
+                                    if s.active_gear.is_empty() || s.active_gear == "idle" {
+                                        s.active_gear = "dxgi_wic".into();
+                                    }
+                                    s.frames_suppressed = suppressed;
+                                    s.voice_hold_active = voice_hold;
+                                    s.gliding = gliding_now;
+                                    s.updated_at = Utc::now().to_rfc3339();
+                                    Some(s.clone())
+                                } else {
+                                    None
+                                };
+                                if let Some(ref st) = cloned {
+                                    let seq = state_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                                    let _ = watch_tx.send(seq);
+                                    let _ = bcast_tx.send(BotComputerOverlayState::from(st));
+                                }
                             } else {
-                                None
+                                let suppressed = skydive.frames_suppressed.fetch_add(1, Ordering::Relaxed) + 1;
+                                if let Ok(mut s) = state_arc.lock() {
+                                    s.skydive_live = true;
+                                    s.frames_suppressed = suppressed;
+                                    s.voice_hold_active = now_epoch_ms() < skydive.voice_hold_until_ms.load(Ordering::Relaxed);
+                                }
+                            }
+                        } else if let Ok((rgba, w, h, cur_hwnd, win_title)) =
+                            capture_fast_raw_rgba_cross_platform(hwnd_opt, cursor_opt)
+                        {
+                            let cap_ms = tick_start.elapsed().as_millis() as u64;
+                            window_ticks += 1;
+                            let grid = compute_luma_grid_48x30_rgba(&rgba, w, h);
+                            let (changed, diff) = {
+                                let mut guard = skydive.last_luma.lock().unwrap_or_else(|e| e.into_inner());
+                                let (chg, d) = match guard.as_ref() {
+                                    Some((prev_hwnd, prev_grid, _)) => {
+                                        let d = compute_grid_diff(prev_grid, &grid);
+                                        (*prev_hwnd != cur_hwnd || d >= 0.009, d)
+                                    }
+                                    None => (true, 1.0),
+                                };
+                                if chg || ring_empty {
+                                    *guard = Some((cur_hwnd, grid, std::time::Instant::now()));
+                                }
+                                (chg, d)
                             };
-                            if let Some(ref st) = cloned {
-                                let seq = state_seq.fetch_add(1, Ordering::SeqCst) + 1;
-                                let _ = watch_tx.send(seq);
-                                let _ = bcast_tx.send(BotComputerOverlayState::from(st));
+                            if changed || ring_empty {
+                                let enc_res = if let Some((url, ow, oh, byte_len, enc_ms, _)) =
+                                    native_cap.encode_rgba_fast(&rgba, w, h, 1280, 68)
+                                {
+                                    Ok((url, ow, oh, byte_len, enc_ms))
+                                } else {
+                                    let t0 = std::time::Instant::now();
+                                    encode_rgba_to_skydive_jpeg_data_url(&rgba, w, h, 1280, 68)
+                                        .map(|(u, ow, oh, l)| (u, ow, oh, l, t0.elapsed().as_millis() as u64))
+                                };
+                                if let Ok((data_url, out_w, out_h, byte_len, enc_ms)) = enc_res {
+                                    let snap = SkydiveFrameSnapshot {
+                                        data_url,
+                                        width: out_w,
+                                        height: out_h,
+                                        jpeg_bytes: byte_len,
+                                        luma_diff: diff,
+                                        frame_changed: changed,
+                                        window_title: win_title.clone(),
+                                        hwnd: cur_hwnd,
+                                        captured_at: Utc::now().to_rfc3339(),
+                                    };
+                                    if let Ok(mut ring) = skydive.ring.lock() {
+                                        if ring.len() >= 8 {
+                                            ring.pop_front();
+                                        }
+                                        ring.push_back(snap);
+                                    }
+                                    skydive.frames_captured.fetch_add(1, Ordering::Relaxed);
+                                    let elapsed_s = window_started.elapsed().as_secs_f32().max(0.2);
+                                    let fps = ((window_ticks as f32 / elapsed_s).min(15.0) * 10.0).round() / 10.0;
+                                    if elapsed_s >= 2.0 {
+                                        window_started = std::time::Instant::now();
+                                        window_ticks = 0;
+                                    }
+                                    let suppressed = skydive.frames_suppressed.load(Ordering::Relaxed);
+                                    let voice_hold = now_epoch_ms() < skydive.voice_hold_until_ms.load(Ordering::Relaxed);
+                                    let gliding_now = skydive.gliding.load(Ordering::Relaxed);
+                                    let cloned = if let Ok(mut s) = state_arc.lock() {
+                                        s.skydive_live = true;
+                                        s.stream_fps = fps;
+                                        s.last_frame_kb = ((byte_len + 1023) / 1024) as u32;
+                                        s.last_capture_ms = cap_ms.saturating_add(enc_ms);
+                                        if s.active_gear.is_empty() || s.active_gear == "idle" {
+                                            s.active_gear = "gdi_wic".into();
+                                        }
+                                        s.frames_suppressed = suppressed;
+                                        s.voice_hold_active = voice_hold;
+                                        s.gliding = gliding_now;
+                                        if !win_title.is_empty() && !s.active {
+                                            s.active_window_title = win_title;
+                                        }
+                                        s.updated_at = Utc::now().to_rfc3339();
+                                        Some(s.clone())
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(ref st) = cloned {
+                                        let seq = state_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                                        let _ = watch_tx.send(seq);
+                                        let _ = bcast_tx.send(BotComputerOverlayState::from(st));
+                                    }
+                                }
+                            } else {
+                                let suppressed = skydive.frames_suppressed.fetch_add(1, Ordering::Relaxed) + 1;
+                                if let Ok(mut s) = state_arc.lock() {
+                                    s.skydive_live = true;
+                                    s.frames_suppressed = suppressed;
+                                    s.voice_hold_active = now_epoch_ms() < skydive.voice_hold_until_ms.load(Ordering::Relaxed);
+                                }
                             }
                         }
-                    } else {
-                        let suppressed = skydive.frames_suppressed.fetch_add(1, Ordering::Relaxed) + 1;
-                        if let Ok(mut s) = state_arc.lock() {
-                            s.skydive_live = true;
-                            s.frames_suppressed = suppressed;
-                            s.voice_hold_active =
-                                now_epoch_ms() < skydive.voice_hold_until_ms.load(Ordering::Relaxed);
+
+                        let spent = tick_start.elapsed();
+                        let target = std::time::Duration::from_millis(95);
+                        if spent < target {
+                            std::thread::sleep(target - spent);
                         }
                     }
-                }
-            });
+                    crate::skydive_native::set_takeover_watch_enabled(false);
+                });
         }
         self.update_state(|s| {
             s.skydive_live = true;
@@ -1110,7 +1302,10 @@ impl BotDesktopManager {
     }
 
     pub fn stop_skydive_live_feed(&self) -> BotComputerState {
-        self.skydive.streaming.store(false, Ordering::SeqCst);
+        let was_streaming = self.skydive.streaming.swap(false, Ordering::SeqCst);
+        if was_streaming {
+            crate::skydive_native::set_takeover_watch_enabled(false);
+        }
         self.skydive.glide_cancel.store(true, Ordering::SeqCst);
         self.skydive.gliding.store(false, Ordering::SeqCst);
         self.update_state(|s| {
@@ -1118,6 +1313,7 @@ impl BotDesktopManager {
             s.stream_fps = 0.0;
             s.gliding = false;
             s.voice_hold_active = false;
+            s.active_gear = "idle".into();
         })
     }
 
@@ -1147,8 +1343,18 @@ impl BotDesktopManager {
             .lock()
             .ok()
             .map(|s| (s.screen_cursor_x, s.screen_cursor_y));
-        let (rgba, w, h, cur_hwnd, win_title) = tokio::task::spawn_blocking(move || {
-            capture_fast_raw_rgba_cross_platform(hwnd_opt, cursor_opt)
+        let (rgba, w, h, cur_hwnd, win_title, pre_encoded) = tokio::task::spawn_blocking(move || {
+            let mut cap = crate::skydive_native::PersistentNativeCapture::new();
+            if hwnd_opt.is_none() {
+                if let Some((rgba, w, h, data_url, ow, oh, byte_len, metrics)) = cap.try_fast_screen_grab_jpeg(1280, 68) {
+                    return Ok::<_, anyhow::Error>((rgba, w, h, 0isize, String::new(), Some((data_url, ow, oh, byte_len, metrics))));
+                }
+            }
+            let (rgba, w, h, ch, wt) = capture_fast_raw_rgba_cross_platform(hwnd_opt, cursor_opt)?;
+            let fast_enc = cap.encode_rgba_fast(&rgba, w, h, 1280, 68).map(|(u, ow, oh, len, ems, bk)| {
+                (u, ow, oh, len, crate::skydive_native::NativeCaptureMetrics { capture_ms: 0, encode_ms: ems, backend: bk.into() })
+            });
+            Ok((rgba, w, h, ch, wt, fast_enc))
         })
         .await
         .map_err(|e| anyhow!("Skydive frame join error: {e}"))??;
@@ -1173,8 +1379,15 @@ impl BotDesktopManager {
             (chg, d)
         };
 
-        let (data_url, out_w, out_h, byte_len) =
-            encode_rgba_to_skydive_jpeg_data_url(&rgba, w, h, 1280, 68)?;
+        let (data_url, out_w, out_h, byte_len, capture_ms_metric) =
+            if let Some((u, ow, oh, len, metrics)) = pre_encoded {
+                (u, ow, oh, len, metrics.capture_ms.max(metrics.encode_ms))
+            } else {
+                let t_enc = std::time::Instant::now();
+                let (u, ow, oh, len) =
+                    encode_rgba_to_skydive_jpeg_data_url(&rgba, w, h, 1280, 68)?;
+                (u, ow, oh, len, t_enc.elapsed().as_millis() as u64)
+            };
         let snap = SkydiveFrameSnapshot {
             data_url,
             width: out_w,
@@ -1195,6 +1408,7 @@ impl BotDesktopManager {
         self.skydive.frames_captured.fetch_add(1, Ordering::Relaxed);
         self.update_state(|s| {
             s.last_frame_kb = ((byte_len + 1023) / 1024) as u32;
+            s.last_capture_ms = capture_ms_metric;
             s.frames_suppressed = self.skydive.frames_suppressed.load(Ordering::Relaxed);
             s.skydive_live = self.skydive.streaming.load(Ordering::Relaxed);
             s.gliding = self.skydive.gliding.load(Ordering::Relaxed);
@@ -1209,11 +1423,74 @@ impl BotDesktopManager {
             "skydive_live": self.skydive.streaming.load(Ordering::Relaxed),
             "fps": st.stream_fps,
             "last_frame_kb": st.last_frame_kb,
+            "last_capture_ms": st.last_capture_ms,
+            "last_action_ms": st.last_action_ms,
+            "active_gear": st.active_gear,
             "frames_captured": self.skydive.frames_captured.load(Ordering::Relaxed),
             "frames_suppressed": self.skydive.frames_suppressed.load(Ordering::Relaxed),
             "voice_hold_active": self.is_voice_hold_active(),
             "gliding": self.skydive.gliding.load(Ordering::Relaxed),
         })
+    }
+
+    pub async fn execute_local_reflex(
+        &self,
+        phone_bridge: &crate::phone_bridge::PhoneBridge,
+        raw_cmd: &str,
+    ) -> Option<Result<Value>> {
+        let cmd = parse_local_skydive_reflex_command(raw_cmd)?;
+        let t0 = std::time::Instant::now();
+        if cmd.get("reflex_target").and_then(|v| v.as_str()) == Some("phone") {
+            let op = cmd.get("op").and_then(|v| v.as_str()).unwrap_or("status");
+            let res = match op {
+                "device_control" => {
+                    let mut args = serde_json::Map::new();
+                    if let Some(a) = cmd.get("action") {
+                        args.insert("action".into(), a.clone());
+                    }
+                    if let Some(e) = cmd.get("enabled") {
+                        args.insert("enabled".into(), e.clone());
+                    }
+                    phone_bridge
+                        .execute_phone_tool("phone_device_control", &Value::Object(args))
+                        .await
+                }
+                _ => phone_bridge.execute_phone_tool("phone_status", &json!({})).await,
+            };
+            let elapsed = t0.elapsed().as_millis() as u64;
+            self.update_state(|s| {
+                s.active_gear = "reflex".into();
+                s.last_action_ms = elapsed;
+                s.action_badge = format!("Phone reflex ({elapsed}ms)");
+            });
+            return Some(res.map(|v| {
+                json!({
+                    "ok": true,
+                    "gear": "reflex",
+                    "target": "phone",
+                    "elapsed_ms": elapsed,
+                    "action": cmd,
+                    "result": v,
+                })
+            }));
+        }
+
+        let act_res = self.execute_action(&cmd).await;
+        let elapsed = t0.elapsed().as_millis() as u64;
+        Some(act_res.map(|_st| {
+            let updated = self.update_state(|s| {
+                s.active_gear = "reflex".into();
+                s.last_action_ms = elapsed;
+            });
+            json!({
+                "ok": true,
+                "gear": "reflex",
+                "target": "desktop",
+                "elapsed_ms": elapsed,
+                "action": cmd,
+                "state": updated,
+            })
+        }))
     }
 
     /// Event-driven perceptual settle helper replacing blind static sleeps after UI input.
@@ -1303,6 +1580,25 @@ impl BotDesktopManager {
     pub fn check_physical_takeover(&self) -> Option<(i32, i32, i32, i32)> {
         #[cfg(windows)]
         {
+            let st_active = self.state.lock().map(|s| s.active && !s.paused_by_user_takeover).unwrap_or(false);
+            if !st_active {
+                return None;
+            }
+            if crate::skydive_native::poll_ll_takeover_triggered() {
+                crate::skydive_native::clear_ll_takeover();
+                self.clear_agent_cursor_tracking();
+                let mut pt = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+                unsafe {
+                    let _ = windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
+                }
+                self.update_state(|s| {
+                    s.paused_by_user_takeover = true;
+                    s.phase = "paused".into();
+                    s.cursor_action = "idle".into();
+                    s.action_badge = "Paused: manual mouse/keyboard input".into();
+                });
+                return Some((pt.x, pt.y, pt.x, pt.y));
+            }
             let expected = {
                 let Ok(guard) = self.last_agent_cursor.lock() else {
                     return None;
@@ -1314,10 +1610,6 @@ impl BotDesktopManager {
                     _ => return None,
                 }
             };
-            let st_active = self.state.lock().map(|s| s.active && !s.paused_by_user_takeover).unwrap_or(false);
-            if !st_active {
-                return None;
-            }
             let mut pt = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
             let ok = unsafe {
                 windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt)
@@ -1337,6 +1629,7 @@ impl BotDesktopManager {
     }
 
     pub fn resume_from_takeover(&self) -> BotComputerState {
+        crate::skydive_native::clear_ll_takeover();
         self.clear_agent_cursor_tracking();
         self.update_state(|s| {
             s.paused_by_user_takeover = false;
@@ -1601,6 +1894,15 @@ impl BotDesktopManager {
 
             self.skydive.glide_cancel.store(false, Ordering::SeqCst);
             self.skydive.gliding.store(true, Ordering::SeqCst);
+            let glide_state = self.update_state(|s| {
+                s.active = true;
+                s.phase = "executing".into();
+                s.glow_mode = "blue".into();
+                s.cursor_action = "scroll".into();
+                s.gliding = true;
+                s.active_gear = "fast".into();
+                s.action_badge = format!("Gliding {dir}");
+            });
             let skydive = Arc::clone(&self.skydive);
             let state_arc = Arc::clone(&self.state);
             let last_cursor = Arc::clone(&self.last_agent_cursor);
@@ -1641,14 +1943,7 @@ impl BotDesktopManager {
             });
 
             self.push_action_log(format!("Glide scrolling {dir}"));
-            return Ok(self.update_state(|s| {
-                s.active = true;
-                s.phase = "executing".into();
-                s.glow_mode = "blue".into();
-                s.cursor_action = "scroll".into();
-                s.gliding = true;
-                s.action_badge = format!("Gliding {dir}");
-            }));
+            return Ok(glide_state);
         }
 
         if action == "annotate" {
@@ -1854,6 +2149,9 @@ impl BotDesktopManager {
                     if let Some(top_skip) = top_obj.get("skip_screenshot") {
                         step_obj.insert("skip_screenshot".into(), top_skip.clone());
                     }
+                }
+                if !is_last && !step_obj.contains_key("keep_focus") {
+                    step_obj.insert("keep_focus".into(), json!(true));
                 }
             }
 
@@ -2965,16 +3263,117 @@ impl BotDesktopManager {
 
         #[cfg(windows)]
         {
+            let t0 = std::time::Instant::now();
             let action_owned = action.to_string();
-            let args_owned = args.clone();
+            let mut args_owned = args.clone();
             let skip_screenshot = args
                 .get("skip_screenshot")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let mut spec_x: Option<i32> = None;
+            let mut spec_y: Option<i32> = None;
+
+            let ref_candidate = args_owned
+                .get("ref_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .or_else(|| {
+                    args_owned
+                        .get("selector")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| s.starts_with("@e"))
+                        .map(|s| s.to_string())
+                });
+            let mut bg_invoked_msg: Option<String> = None;
+            let mut resolved_ref_meta: Option<crate::skydive_native::UiaElementRef> = None;
+            if let Some(ref rid) = ref_candidate {
+                if let Ok(refs) = self.last_uia_refs.lock() {
+                    if let Some(r) = crate::skydive_native::lookup_uia_ref(&refs, rid) {
+                        resolved_ref_meta = Some(r.clone());
+                        spec_x = Some(r.center_x);
+                        spec_y = Some(r.center_y);
+                    }
+                }
+            }
+            if let Some(ref r) = resolved_ref_meta {
+                if let Some(obj) = args_owned.as_object_mut() {
+                    obj.insert("screen_x".into(), json!(r.center_x));
+                    obj.insert("screen_y".into(), json!(r.center_y));
+                    if obj.get("selector").and_then(|v| v.as_str()).is_some_and(|s| s.starts_with("@e")) {
+                        obj.remove("selector");
+                    }
+                }
+                let isolated_hint = args_owned.get("isolated").and_then(|v| v.as_bool()).unwrap_or(false);
+                if !isolated_hint && matches!(action, "click" | "type_text" | "set_text") {
+                    if let Some(h) = self.target_hwnd.lock().ok().and_then(|g| *g) {
+                        let txt_arg = args_owned.get("text").and_then(|v| v.as_str()).map(|s| s.to_string());
+                        let r_rect = (r.left, r.top, r.right, r.bottom);
+                        let act_bg = action_owned.clone();
+                        if let Ok(Ok(msg)) = tokio::task::spawn_blocking(move || {
+                            crate::skydive_native::try_uia_background_invoke(
+                                h,
+                                r_rect,
+                                &act_bg,
+                                txt_arg,
+                            )
+                        })
+                        .await
+                        {
+                            bg_invoked_msg = Some(msg);
+                        }
+                    }
+                }
+            }
+
+            if let Some((sx, sy)) = spec_x.zip(spec_y) {
+                self.update_state(|s| {
+                    s.speculative_target_x = Some(sx);
+                    s.speculative_target_y = Some(sy);
+                });
+            } else if let (Some(px), Some(py)) = (
+                args_owned.get("x").and_then(|v| v.as_i64()),
+                args_owned.get("y").and_then(|v| v.as_i64()),
+            ) {
+                let prev = self.get_state();
+                let sc = if prev.capture_scale > 0.0 { prev.capture_scale } else { 1.0 };
+                let sx = prev.capture_origin_x + ((px as f64 / sc).round() as i32);
+                let sy = prev.capture_origin_y + ((py as f64 / sc).round() as i32);
+                self.update_state(|s| {
+                    s.speculative_target_x = Some(sx);
+                    s.speculative_target_y = Some(sy);
+                });
+            }
+
+            if let Some(bg_msg) = bg_invoked_msg {
+                let elapsed_ms = t0.elapsed().as_millis() as u64;
+                let msg_badge = format!("{bg_msg} (UIA bg)");
+                self.push_action_log(msg_badge.clone());
+                let next_st = self.update_state(|st| {
+                    st.active = true;
+                    st.mode = "win32_desktop".into();
+                    apply_phase_and_glow_override(st, &args_owned, true);
+                    st.active_gear = "fast".into();
+                    st.last_action_ms = elapsed_ms;
+                    st.screen_cursor_x = spec_x.unwrap_or(st.screen_cursor_x);
+                    st.screen_cursor_y = spec_y.unwrap_or(st.screen_cursor_y);
+                    st.cursor_action = if action == "click" { "click".into() } else { "type".into() };
+                    st.action_badge = msg_badge;
+                    st.speculative_target_x = None;
+                    st.speculative_target_y = None;
+                    st.verification_ok = Some(true);
+                });
+                return Ok(next_st);
+            }
+
             let pids_arc = self.win32_pids.clone();
             let hwnd_arc = self.target_hwnd.clone();
             let meta_arc = self.target_meta.clone();
             let cache_arc = self.uia_cache.clone();
+            let uia_refs_arc = self.last_uia_refs.clone();
+            let uia_md_arc = self.last_uia_markdown.clone();
             let prev_state = self.get_state();
             let notifier = self.pre_action_notifier();
 
@@ -2988,16 +3387,22 @@ impl BotDesktopManager {
                     &meta_arc,
                     Some(&cache_arc),
                     Some(&notifier),
+                    Some((&uia_refs_arc, &uia_md_arc)),
                 )
             })
             .await
             .map_err(|e| anyhow!("Win32 desktop worker join error: {e}"))??;
 
+            let elapsed_ms = t0.elapsed().as_millis() as u64;
             self.push_action_log(outcome.log_summary.clone());
             let next_st = self.update_state(|st| {
                 st.active = outcome.active;
                 st.mode = "win32_desktop".into();
                 apply_phase_and_glow_override(st, args, outcome.active);
+                st.active_gear = "fast".into();
+                st.last_action_ms = elapsed_ms;
+                st.speculative_target_x = None;
+                st.speculative_target_y = None;
                 st.desktop_name = outcome.desktop_name;
                 st.active_window_title = outcome.window_title;
                 st.active_url = String::new();
@@ -5767,7 +6172,7 @@ mod win32_desktop {
                         mouseData: 0,
                         dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                         time: 0,
-                        dwExtraInfo: 0,
+                        dwExtraInfo: crate::skydive_native::SKYDIVE_INPUT_EVENT_TAG,
                     },
                 },
             };
@@ -5795,7 +6200,7 @@ mod win32_desktop {
                         mouseData: data,
                         dwFlags: flags | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                         time: 0,
-                        dwExtraInfo: 0,
+                        dwExtraInfo: crate::skydive_native::SKYDIVE_INPUT_EVENT_TAG,
                     },
                 },
             };
@@ -5867,7 +6272,7 @@ mod win32_desktop {
                             mouseData: 0,
                             dwFlags: flags | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                             time: 0,
-                            dwExtraInfo: 0,
+                            dwExtraInfo: crate::skydive_native::SKYDIVE_INPUT_EVENT_TAG,
                         },
                     },
                 }
@@ -6563,7 +6968,7 @@ mod win32_desktop {
                     wScan: 0,
                     dwFlags: flags,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: crate::skydive_native::SKYDIVE_INPUT_EVENT_TAG,
                 },
             },
         }
@@ -6578,7 +6983,7 @@ mod win32_desktop {
                     wScan: scan,
                     dwFlags: KEYEVENTF_UNICODE | if key_up { KEYEVENTF_KEYUP } else { 0 },
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: crate::skydive_native::SKYDIVE_INPUT_EVENT_TAG,
                 },
             },
         }
@@ -6617,6 +7022,7 @@ mod win32_desktop {
         editor_hwnd: HWND,
         vk: u16,
         with_shift: bool,
+        keep_focus: bool,
     ) -> Result<()> {
         unsafe {
             ensure_thread_message_queue();
@@ -6686,7 +7092,7 @@ mod win32_desktop {
                 Err(anyhow!("Target window refused foreground activation for key input"))
             };
 
-            if !prev_fg.is_null() && prev_fg != target_hwnd && IsWindow(prev_fg) != 0 {
+            if !keep_focus && !prev_fg.is_null() && prev_fg != target_hwnd && IsWindow(prev_fg) != 0 {
                 let _ = SetForegroundWindow(prev_fg);
             }
             if ed_tid != 0 && ed_tid != cur_tid && ed_tid != tgt_tid {
@@ -6862,6 +7268,10 @@ mod win32_desktop {
         meta_arc: &Arc<Mutex<Option<(u32, String)>>>,
         uia_cache: Option<&Arc<Mutex<UiaCoordCache>>>,
         notifier: Option<&PreActionNotifier>,
+        uia_fast_cache: Option<(
+            &Arc<Mutex<Vec<crate::skydive_native::UiaElementRef>>>,
+            &Arc<Mutex<String>>,
+        )>,
     ) -> Result<Win32Outcome> {
         ensure_per_monitor_dpi_aware();
         ensure_thread_message_queue();
@@ -7656,6 +8066,13 @@ mod win32_desktop {
             let win_h = (tw.rect.bottom - tw.rect.top).max(100);
             let use_real_mouse = !isolated
                 && args.get("real_mouse").and_then(|v| v.as_bool()) != Some(false);
+            if let (Some(sx), Some(sy)) = (
+                args.get("screen_x").and_then(|v| v.as_i64()),
+                args.get("screen_y").and_then(|v| v.as_i64()),
+            ) {
+                cursor_x = ((sx as i32) - tw.rect.left).clamp(0, win_w - 1);
+                cursor_y = ((sy as i32) - tw.rect.top).clamp(0, win_h - 1);
+            }
 
             match action {
                 "move_cursor" => {
@@ -8041,11 +8458,13 @@ mod win32_desktop {
                                     );
                                 }
                                 let r = send_unicode_text_via_sendinput(txt, replace);
-                                for wait_ms in [25u64, 45, 75, 100] {
-                                    std::thread::sleep(Duration::from_millis(wait_ms));
-                                    after_text = read_control_text(automation.as_ref(), hwnd, eff_editor_hwnd);
-                                    if verify_written_text(&after_text, txt, replace) {
-                                        break;
+                                if !(is_modern_gpu_or_browser_window(tw) && action == "type_text") {
+                                    for wait_ms in [25u64, 45, 75, 100] {
+                                        std::thread::sleep(Duration::from_millis(wait_ms));
+                                        after_text = read_control_text(automation.as_ref(), hwnd, eff_editor_hwnd);
+                                        if verify_written_text(&after_text, txt, replace) {
+                                            break;
+                                        }
                                     }
                                 }
                                 r
@@ -8064,7 +8483,11 @@ mod win32_desktop {
                                 ))
                             };
 
-                            if !prev_fg.is_null() && prev_fg != hwnd && IsWindow(prev_fg) != 0 {
+                            let keep_focus = args
+                                .get("keep_focus")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            if !keep_focus && !prev_fg.is_null() && prev_fg != hwnd && IsWindow(prev_fg) != 0 {
                                 let _ = SetForegroundWindow(prev_fg);
                             }
                             if ed_tid != 0 && ed_tid != cur_tid && ed_tid != tgt_tid {
@@ -8117,7 +8540,8 @@ mod win32_desktop {
                     let key_name = args.get("key").and_then(|v| v.as_str()).unwrap_or("");
                     let (vk, with_shift) = map_press_key_vk_with_shift(key_name)?;
                     if !isolated && (with_shift || editor_cls.eq_ignore_ascii_case("RichEditD2DPT") || is_modern_gpu_or_browser_window(tw)) {
-                        if let Err(fg_err) = send_vk_with_focus_restore(automation.as_ref(), hwnd, editor_hwnd, vk, with_shift) {
+                        let keep_focus = args.get("keep_focus").and_then(|v| v.as_bool()).unwrap_or(false);
+                        if let Err(fg_err) = send_vk_with_focus_restore(automation.as_ref(), hwnd, editor_hwnd, vk, with_shift, keep_focus) {
                             let mut bg_applied = false;
                             if matches!(vk, 0x0D | 0x09 | 0x20 | 0x08) {
                                 if let Some(ref auto) = automation {
@@ -8517,9 +8941,35 @@ mod win32_desktop {
 
         let mut summary_parts = Vec::new();
         if let (Some(ref auto), Some(ref tw)) = (&automation, &target_win) {
-            let uia = collect_uia_summary(auto, tw.hwnd);
-            if !uia.is_empty() {
-                summary_parts.push(format!("Controls in '{}':\n{}", tw.title, uia));
+            if !skip_screenshot
+                || matches!(action, "snapshot" | "capture_screen" | "launch_app" | "attach_window")
+            {
+                let mut uia = String::new();
+                if let Ok(fast_snap) = crate::skydive_native::snapshot_uia_tree_fast(tw.hwnd as isize, 60) {
+                    if !fast_snap.markdown.trim().is_empty() {
+                        uia = fast_snap.markdown.clone();
+                        if let Some((refs_arc, md_arc)) = uia_fast_cache {
+                            if let Ok(mut rg) = refs_arc.lock() {
+                                *rg = fast_snap.elements;
+                            }
+                            if let Ok(mut mg) = md_arc.lock() {
+                                *mg = fast_snap.markdown;
+                            }
+                        }
+                    }
+                }
+                if uia.is_empty() {
+                    uia = collect_uia_summary(auto, tw.hwnd);
+                }
+                if !uia.is_empty() {
+                    summary_parts.push(format!("Controls in '{}':\n{}", tw.title, uia));
+                }
+            } else if let Some((_, md_arc)) = uia_fast_cache {
+                if let Ok(cached_md) = md_arc.lock() {
+                    if !cached_md.is_empty() {
+                        summary_parts.push(format!("Cached controls in '{}':\n{}", tw.title, *cached_md));
+                    }
+                }
             }
         }
         if !wins.is_empty() {
@@ -9736,6 +10186,14 @@ mod tests {
         unsafe {
             assert_ne!(arrow_in.Anonymous.ki.dwFlags & 0x0001, 0);
             assert_eq!(letter_in.Anonymous.ki.dwFlags & 0x0001, 0);
+            assert_eq!(
+                arrow_in.Anonymous.ki.dwExtraInfo,
+                crate::skydive_native::SKYDIVE_INPUT_EVENT_TAG
+            );
+            assert_eq!(
+                letter_in.Anonymous.ki.dwExtraInfo,
+                crate::skydive_native::SKYDIVE_INPUT_EVENT_TAG
+            );
         }
     }
 
@@ -9816,8 +10274,18 @@ mod tests {
 
         assert!(parse_local_skydive_reflex_command("keep scrolling").is_some());
         assert!(parse_local_skydive_reflex_command("stop scrolling").is_some());
+        assert!(parse_local_skydive_reflex_command("to'xta").is_some());
+        assert!(parse_local_skydive_reflex_command("pastga tush").is_some());
+        assert!(parse_local_skydive_reflex_command("вниз").is_some());
         assert!(parse_local_skydive_reflex_command("press enter").is_some());
         assert!(parse_local_skydive_reflex_command("open calculator").is_some());
+        let torch = parse_local_skydive_reflex_command("fonarni yoq").unwrap();
+        assert_eq!(torch["reflex_target"], "phone");
+        assert_eq!(torch["action"], "torch");
+        assert_eq!(torch["enabled"], true);
+        let bat = parse_local_skydive_reflex_command("telefon zaryadi").unwrap();
+        assert_eq!(bat["reflex_target"], "phone");
+        assert_eq!(bat["op"], "status");
         assert!(parse_local_skydive_reflex_command("open chrome and search weather").is_none());
 
         let mgr = BotDesktopManager::new(PathBuf::from("."));

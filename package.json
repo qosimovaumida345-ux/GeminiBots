@@ -1,6 +1,6 @@
 {
   "name": "gemini-bots-monorepo",
-  "version": "1.4.5",
+  "version": "1.5.0",
   "private": true,
   "description": "Gemini Minis — Agentic Spark & Minis Studio for Windows",
   "workspaces": [
@@ -31,6 +31,7 @@
     "test:e2e": "npm --prefix tests/e2e run test",
     "build:web": "npm --prefix apps/web run build",
     "build:sidecar": "node tools/build-sidecar.mjs",
+    "sync:android-ui": "node tools/sync-android-studio-ui.mjs",
     "build:installer": "npm run build:sidecar && npm --prefix apps/desktop run tauri:build"
   },
   "overrides": {

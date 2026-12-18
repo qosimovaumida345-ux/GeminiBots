@@ -142,6 +142,7 @@ async fn full_agent_harness_streams_pauses_resumes_and_enforces_safety_hooks() {
         global_skills_dir,
         scope_nonce: Arc::new(Mutex::new("nonce-harness".into())),
         preview: runs.preview.clone(),
+        gemini_live: Arc::new(gemini_bots_runtime::gemini_live::GeminiLiveSessionManager::new()),
     };
     let app = build_router(state);
     let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -515,6 +516,7 @@ async fn v070_lazy_skills_multibot_rename_dedup_chat_and_clean_providers() {
         global_skills_dir: skills_dir,
         scope_nonce: Arc::new(Mutex::new("nonce-v070".into())),
         preview: runs.preview.clone(),
+        gemini_live: Arc::new(gemini_bots_runtime::gemini_live::GeminiLiveSessionManager::new()),
     };
     let app = build_router(state);
     let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -758,6 +760,7 @@ async fn v070_workspace_plan_stall_nudges_and_completes_write() {
         global_skills_dir: skills_dir,
         scope_nonce: Arc::new(Mutex::new("nonce-stall".into())),
         preview: runs.preview.clone(),
+        gemini_live: Arc::new(gemini_bots_runtime::gemini_live::GeminiLiveSessionManager::new()),
     };
     let app = build_router(state);
     let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -918,6 +921,7 @@ async fn sync_user_message_persistence_and_worker_caller_metadata() {
         global_skills_dir: skills_dir,
         scope_nonce: Arc::new(Mutex::new("nonce-sync".into())),
         preview: runs.preview.clone(),
+        gemini_live: Arc::new(gemini_bots_runtime::gemini_live::GeminiLiveSessionManager::new()),
     };
     let app = build_router(state);
     let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1347,6 +1351,7 @@ async fn cloud_proxy_auth_retry_quota_voice_account_admin_and_zero_keys() {
         global_skills_dir: skills_dir,
         scope_nonce: Arc::new(Mutex::new("nonce-cloud".into())),
         preview: runs.preview.clone(),
+        gemini_live: Arc::new(gemini_bots_runtime::gemini_live::GeminiLiveSessionManager::new()),
     };
     let app = build_router(state);
     let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1809,6 +1814,7 @@ async fn v090_council_three_round_debate_and_ctrl_k_inline_patch() {
         global_skills_dir: skills_dir,
         scope_nonce: Arc::new(Mutex::new("nonce-v090".into())),
         preview: runs.preview.clone(),
+        gemini_live: Arc::new(gemini_bots_runtime::gemini_live::GeminiLiveSessionManager::new()),
     };
     let app = build_router(state);
     let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2089,6 +2095,7 @@ async fn test_delegate_subagents_dedup_self_ping_and_concise_status() {
         global_skills_dir: dir.path().join("skills"),
         scope_nonce: Arc::new(Mutex::new("nonce-dedup".into())),
         preview: runs.preview.clone(),
+        gemini_live: Arc::new(gemini_bots_runtime::gemini_live::GeminiLiveSessionManager::new()),
     };
     let app = build_router(state);
     let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2308,6 +2315,7 @@ async fn test_wave1_parallel_chats_fifo_queue_nonces_and_sse_lag_catchup() {
         global_skills_dir: dir.path().join("skills"),
         scope_nonce: Arc::new(Mutex::new("global-nonce".into())),
         preview: runs.preview.clone(),
+        gemini_live: Arc::new(gemini_bots_runtime::gemini_live::GeminiLiveSessionManager::new()),
     };
     let app = build_router(state);
     let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2641,6 +2649,7 @@ async fn test_wave1_multi_slash_rules_diff_safe_undo_and_preview_scrub() {
         global_skills_dir: dir.path().join("skills"),
         scope_nonce: Arc::new(Mutex::new("nonce-undo".into())),
         preview: runs.preview.clone(),
+        gemini_live: Arc::new(gemini_bots_runtime::gemini_live::GeminiLiveSessionManager::new()),
     };
     let app = build_router(state);
     let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2922,6 +2931,7 @@ async fn test_wave1_external_browser_gating_handover_filmstrip_ci_and_git_push_g
         global_skills_dir: dir.path().join("skills"),
         scope_nonce: Arc::new(Mutex::new("nonce-gate".into())),
         preview: runs.preview.clone(),
+        gemini_live: Arc::new(gemini_bots_runtime::gemini_live::GeminiLiveSessionManager::new()),
     };
     let app = build_router(state);
     let rt_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3243,6 +3253,7 @@ async fn test_wave2_prep_api_start_run_wiring_auto_verify_queue_bypass_and_block
         global_skills_dir: dir.path().join("skills"),
         scope_nonce: Arc::new(Mutex::new("nonce-w2".into())),
         preview: runs.preview.clone(),
+        gemini_live: Arc::new(gemini_bots_runtime::gemini_live::GeminiLiveSessionManager::new()),
     };
     let app = build_router(state);
     let rt_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3517,6 +3528,7 @@ async fn test_m1_ask_user_choice_roundtrip_and_cancel_unblock() {
         global_skills_dir,
         scope_nonce: Arc::new(Mutex::new("nonce-choice".into())),
         preview: runs.preview.clone(),
+        gemini_live: Arc::new(gemini_bots_runtime::gemini_live::GeminiLiveSessionManager::new()),
     };
     let app = build_router(state);
     let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3745,6 +3757,7 @@ async fn test_m1_custom_slash_prompts_load_and_expand_in_run() {
         global_skills_dir,
         scope_nonce: Arc::new(Mutex::new("nonce-prompt".into())),
         preview: runs.preview.clone(),
+        gemini_live: Arc::new(gemini_bots_runtime::gemini_live::GeminiLiveSessionManager::new()),
     };
     let app = build_router(state);
     let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3876,6 +3889,7 @@ async fn goal_mode_enforces_continuation_when_model_pauses_without_completion_ma
         global_skills_dir,
         scope_nonce: Arc::new(Mutex::new("nonce-goal".into())),
         preview: runs.preview.clone(),
+        gemini_live: Arc::new(gemini_bots_runtime::gemini_live::GeminiLiveSessionManager::new()),
     };
     let app = build_router(state);
     let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4092,6 +4106,7 @@ async fn agent_team_spawn_wait_review_and_reopen_e2e() {
         global_skills_dir,
         scope_nonce: Arc::new(Mutex::new("nonce-team".into())),
         preview: runs.preview.clone(),
+        gemini_live: Arc::new(gemini_bots_runtime::gemini_live::GeminiLiveSessionManager::new()),
     };
     let app = build_router(state);
     let rt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

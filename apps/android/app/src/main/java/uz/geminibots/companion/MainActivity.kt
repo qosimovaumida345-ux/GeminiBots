@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -14,8 +15,11 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.view.ViewGroup
+import android.webkit.JavascriptInterface
+import android.webkit.PermissionRequest
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -25,7 +29,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
-import androidx.webkit.WebViewAssetLoader
 import org.json.JSONObject
 import java.util.Locale
 import java.util.concurrent.Executors
@@ -36,6 +39,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var store: AndroidStudioStore
     private lateinit var agentEngine: AndroidAgentEngine
     private lateinit var bridge: AndroidStudioBridge
+    private var fallbackRuntimeServer: AndroidLocalRuntimeServer? = null
     private lateinit var webView: WebView
 
     private val bgExecutor = Executors.newCachedThreadPool()
@@ -43,11 +47,32 @@ class MainActivity : AppCompatActivity() {
 
     private var speechRecognizer: SpeechRecognizer? = null
     private var voiceLoopActive = false
+    private var activeSpeechLang = "en-US"
     private var tts: TextToSpeech? = null
     private var ttsReady = false
+    private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
+
+    private val fileChooserLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val cb = fileChooserCallback
+        fileChooserCallback = null
+        if (cb == null) return@registerForActivityResult
+        val data = result.data
+        val uris: Array<Uri>? = when {
+            result.resultCode != RESULT_OK || data == null -> null
+            data.clipData != null -> {
+                val clip = data.clipData!!
+                Array(clip.itemCount) { i -> clip.getItemAt(i).uri }
+            }
+            data.data != null -> arrayOf(data.data!!)
+            else -> null
+        }
+        cb.onReceiveValue(uris)
+    }
 
     private val permLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions()
+        ActivityResultContracts.RequestMultiplePermissions(),
     ) { grants ->
         val camOk = grants[Manifest.permission.CAMERA] == true
         if (camOk && pendingOpenQrAfterPerm) {
@@ -69,6 +94,52 @@ class MainActivity : AppCompatActivity() {
     private fun currentController(): PhoneController =
         BridgeForegroundService.activeController ?: localController
 
+    inner class AndroidWebBridge {
+        @JavascriptInterface
+        fun openQrScanner() {
+            openCameraQrScanner()
+        }
+
+        @JavascriptInterface
+        fun startVoiceInput(lang: String?) {
+            startVoiceSessionWithLocale(lang)
+        }
+
+        @JavascriptInterface
+        fun stopVoiceInput() {
+            stopVoiceSession()
+        }
+
+        @JavascriptInterface
+        fun speakText(text: String, lang: String?) {
+            speakTextBargeSafeWithLocale(text, lang)
+        }
+
+        @JavascriptInterface
+        fun openExternalUrl(rawUrl: String) {
+            val clean = rawUrl.trim()
+            if (!clean.startsWith("https://", ignoreCase = true) && !clean.startsWith("http://", ignoreCase = true)) {
+                return
+            }
+            mainHandler.post {
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(clean)))
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun getPlatformInfo(): String {
+            return JSONObject()
+                .put("platform", "android")
+                .put("version", BuildConfig.VERSION_NAME)
+                .put("runtime_url", "http://127.0.0.1:${AndroidLocalRuntimeHelpers.RUNTIME_PORT}")
+                .put("accessibility_enabled", GeminiMinisAccessibilityService.instance != null)
+                .toString()
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -80,12 +151,12 @@ class MainActivity : AppCompatActivity() {
             isAppearanceLightNavigationBars = false
         }
 
-        tokenStore = BridgeTokenStore(this)
+        tokenStore = BridgeForegroundService.activeTokenStore ?: BridgeTokenStore(this)
         localController = PhoneController(this, tokenStore)
         BridgeForegroundService.start(this)
 
-        store = AndroidStudioStore(this, tokenStore)
-        agentEngine = AndroidAgentEngine(
+        store = BridgeForegroundService.activeStore ?: AndroidStudioStore(this, tokenStore)
+        agentEngine = BridgeForegroundService.activeAgentEngine ?: AndroidAgentEngine(
             store,
             tokenStore,
             currentController(),
@@ -101,13 +172,14 @@ class MainActivity : AppCompatActivity() {
                 ttsReady = true
             }
         }
+        BridgeForegroundService.ttsSpeakerCallback = { txt, lang ->
+            speakTextBargeSafeWithLocale(txt, lang)
+        }
 
-        val assetLoader = WebViewAssetLoader.Builder()
-            .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
-            .build()
+        ensureLoopbackServerListening()
 
         webView = WebView(this).apply {
-            setBackgroundColor(Color.parseColor("#090A0F"))
+            setBackgroundColor(Color.parseColor("#161618"))
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -115,26 +187,132 @@ class MainActivity : AppCompatActivity() {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.databaseEnabled = true
+            settings.allowFileAccess = false
+            settings.allowContentAccess = true
             settings.cacheMode = WebSettings.LOAD_DEFAULT
             settings.mediaPlaybackRequiresUserGesture = false
             addJavascriptInterface(bridge, "GeminiMinisNative")
+            addJavascriptInterface(AndroidWebBridge(), "GeminiMinisAndroid")
             webViewClient = object : WebViewClient() {
-                override fun shouldInterceptRequest(
-                    view: WebView,
-                    request: WebResourceRequest,
-                ): WebResourceResponse? {
-                    return assetLoader.shouldInterceptRequest(request.url)
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                ): Boolean {
+                    val uri = request?.url ?: return false
+                    val host = uri.host?.lowercase(Locale.US).orEmpty()
+                    if (host == "127.0.0.1" || host == "localhost") {
+                        return false
+                    }
+                    if (uri.scheme == "geminiminis") {
+                        handleOAuthDeepLink(uri)
+                        return true
+                    }
+                    try {
+                        startActivity(Intent(Intent.ACTION_VIEW, uri))
+                    } catch (_: Throwable) {
+                    }
+                    return true
+                }
+            }
+            webChromeClient = object : WebChromeClient() {
+                override fun onPermissionRequest(request: PermissionRequest?) {
+                    request?.let { req ->
+                        runOnUiThread { req.grant(req.resources) }
+                    }
+                }
+
+                override fun onShowFileChooser(
+                    webView: WebView?,
+                    filePathCallback: ValueCallback<Array<Uri>>?,
+                    fileChooserParams: FileChooserParams?,
+                ): Boolean {
+                    fileChooserCallback?.onReceiveValue(null)
+                    fileChooserCallback = filePathCallback
+                    return try {
+                        val intent = fileChooserParams?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "*/*"
+                        }
+                        fileChooserLauncher.launch(intent)
+                        true
+                    } catch (_: Throwable) {
+                        fileChooserCallback = null
+                        false
+                    }
                 }
             }
         }
         setContentView(webView)
-        webView.loadUrl("https://appassets.androidplatform.net/assets/studio/index.html")
+        webView.loadUrl("http://127.0.0.1:${AndroidLocalRuntimeHelpers.RUNTIME_PORT}/")
+
+        handleOAuthIntentIfPresent(intent)
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                emitToJs("hardware_back", JSONObject())
+                if (::webView.isInitialized && webView.canGoBack()) {
+                    webView.goBack()
+                } else {
+                    moveTaskToBack(true)
+                }
             }
         })
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleOAuthIntentIfPresent(intent)
+    }
+
+    private fun handleOAuthIntentIfPresent(intent: Intent?) {
+        val uri = intent?.data ?: return
+        if (uri.scheme == "geminiminis" && uri.host == "oauth") {
+            handleOAuthDeepLink(uri)
+        }
+    }
+
+    private fun handleOAuthDeepLink(uri: Uri) {
+        val jwt = uri.getQueryParameter("access_token")
+            ?: uri.getQueryParameter("cloud_jwt")
+            ?: uri.getQueryParameter("token")
+            ?: ""
+        if (jwt.isNotBlank()) {
+            tokenStore.setCloudJwt(jwt.trim())
+            val devId = uri.getQueryParameter("device_id").orEmpty().trim()
+            val secret = uri.getQueryParameter("client_binding_secret").orEmpty().trim()
+            if (devId.isNotEmpty() && secret.isNotEmpty()) {
+                tokenStore.setCloudProof(devId, secret)
+            }
+            BridgeForegroundService.reconnectCloud(this)
+            emitToJs("oauth_completed", JSONObject().put("ok", true))
+            mainHandler.post { webView.reload() }
+        }
+    }
+
+    private fun ensureLoopbackServerListening() {
+        val svcSrv = BridgeForegroundService.activeRuntimeServer
+        if (svcSrv != null && svcSrv.isListening()) return
+        for (i in 0 until 8) {
+            if (BridgeForegroundService.activeRuntimeServer?.isListening() == true) return
+            try {
+                Thread.sleep(60L)
+            } catch (_: Throwable) {
+                break
+            }
+        }
+        if (BridgeForegroundService.activeRuntimeServer?.isListening() != true) {
+            val srv = AndroidLocalRuntimeServer(
+                context = this,
+                store = store,
+                tokenStore = tokenStore,
+                controller = currentController(),
+                agentEngine = agentEngine,
+                cloudClient = BridgeForegroundService.activeCloudClient,
+                ttsCallback = { text, lang -> speakTextBargeSafeWithLocale(text, lang) },
+            )
+            srv.start()
+            fallbackRuntimeServer = srv
+        }
     }
 
     override fun onResume() {
@@ -149,10 +327,16 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(statusTick)
+        if (BridgeForegroundService.ttsSpeakerCallback != null) {
+            BridgeForegroundService.ttsSpeakerCallback = null
+        }
         voiceLoopActive = false
         speechRecognizer?.destroy()
         tts?.shutdown()
-        store.close()
+        fallbackRuntimeServer?.stop()
+        if (BridgeForegroundService.activeStore == null) {
+            store.close()
+        }
         localController.shutdown()
         bgExecutor.shutdownNow()
         super.onDestroy()
@@ -199,6 +383,8 @@ class MainActivity : AppCompatActivity() {
                 if (!json.optBoolean("ok", false)) {
                     emitToJs("qr_claim_error", json)
                     mainHandler.post { Toast.makeText(this, json.optString("error", "QR error"), Toast.LENGTH_LONG).show() }
+                } else {
+                    mainHandler.post { webView.evaluateJavascript("window.location.reload();", null) }
                 }
             }
         }.show()
@@ -221,7 +407,10 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    fun startVoiceSession() {
+    fun startVoiceSession() = startVoiceSessionWithLocale(store.getLocale())
+
+    fun startVoiceSessionWithLocale(localeCode: String?) {
+        activeSpeechLang = resolveBcp47Locale(localeCode)
         mainHandler.post {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                 permLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
@@ -250,12 +439,49 @@ class MainActivity : AppCompatActivity() {
         mainHandler.post { tts?.stop() }
     }
 
-    fun speakTextBargeSafe(text: String) {
+    fun speakTextBargeSafe(text: String) = speakTextBargeSafeWithLocale(text, store.getLocale())
+
+    fun speakTextBargeSafeWithLocale(text: String, localeCode: String?) {
         mainHandler.post {
             if (!ttsReady) return@post
             val clean = text.replace(Regex("```[\\s\\S]*?```"), " code block ").trim()
             if (clean.isEmpty()) return@post
-            tts?.speak(clean.take(450), TextToSpeech.QUEUE_FLUSH, null, "minis_tts")
+            tts?.language = resolveJavaLocale(localeCode)
+            val chunks = chunkTtsText(clean, 2400)
+            for ((idx, chunk) in chunks.withIndex()) {
+                val mode = if (idx == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+                tts?.speak(chunk, mode, null, "minis_tts_$idx")
+            }
+        }
+    }
+
+    private fun chunkTtsText(text: String, maxLen: Int): List<String> {
+        if (text.length <= maxLen) return listOf(text)
+        val out = mutableListOf<String>()
+        var idx = 0
+        while (idx < text.length) {
+            val end = (idx + maxLen).coerceAtMost(text.length)
+            out.add(text.substring(idx, end))
+            idx = end
+        }
+        return out
+    }
+
+    private fun resolveBcp47Locale(code: String?): String {
+        val norm = code?.trim()?.lowercase(Locale.US).orEmpty()
+        return when {
+            norm.startsWith("uz") -> "uz-UZ"
+            norm.startsWith("ru") -> "ru-RU"
+            else -> "en-US"
+        }
+    }
+
+    private fun resolveJavaLocale(code: String?): Locale {
+        val norm = code?.trim()?.lowercase(Locale.US).orEmpty()
+        return when {
+            norm.startsWith("uz") -> Locale("uz", "UZ")
+            norm.startsWith("ru") -> Locale("ru", "RU")
+            else -> Locale.US
         }
     }
 
@@ -312,6 +538,7 @@ class MainActivity : AppCompatActivity() {
 
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, activeSpeechLang)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
         }
         sr.startListening(intent)

@@ -17,6 +17,7 @@ apps/desktop/src-tauri/resources/*.apk
 apps/android/.gradle/
 apps/android/local.properties
 apps/android/**/build/
+apps/android/app/src/main/assets/studio/
 *.keystore
 *.jks
 

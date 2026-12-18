@@ -769,6 +769,7 @@ pub struct RunTelemetry {
     pub saw_verify_ui_after_edit: bool,
     pub saw_council_debate: bool,
     pub pending_skydive_frame: Option<(String, String)>,
+    pub explicit_external_grant: bool,
 }
 
 pub struct ApprovalWaiter {
@@ -2464,12 +2465,17 @@ impl RunManager {
                     let mut props = serde_json::Map::new();
                     let base = json!({
                         "mode": { "type": "string", "enum": ["win32_desktop", "browser"] },
-                        "action": { "type": "string", "enum": ["discover_apps", "capture_screen", "launch_app", "wait_window", "attach_window", "list_windows", "open_url", "search_web", "snapshot", "move_cursor", "click", "double_click", "right_click", "drag", "type_text", "set_text", "press_key", "hotkey", "scroll", "glide_scroll", "stop_glide", "clipboard", "annotate", "clear_annotations", "handover", "close"] },
+                        "action": { "type": "string", "enum": ["batch", "discover_apps", "capture_screen", "launch_app", "wait_window", "attach_window", "list_windows", "open_url", "search_web", "snapshot", "move_cursor", "click", "double_click", "right_click", "drag", "type_text", "set_text", "press_key", "hotkey", "scroll", "glide_scroll", "stop_glide", "clipboard", "annotate", "clear_annotations", "handover", "close"] },
                         "annotations": { "type": "array", "items": { "type": "object" } },
                         "cursor_speed": { "type": "string", "enum": ["instant", "guided"] },
                         "label": { "type": "string" },
                         "color": { "type": "string" },
                         "ttl_ms": { "type": "integer" },
+                        "direction": { "type": "string", "enum": ["up", "down"] },
+                        "step_clicks": { "type": "integer" },
+                        "interval_ms": { "type": "integer" },
+                        "max_duration_ms": { "type": "integer" },
+                        "ref_id": { "type": "string", "description": "Fast UIA @e ref (e.g. '@e3') from live frame summary" },
                         "actions": {
                             "type": "array",
                             "description": "Sequential batch of computer_use steps to execute in one tool call",
@@ -3590,6 +3596,26 @@ impl RunManager {
                 }),
             },
             ToolDefinition {
+                name: "phone_notifications".into(),
+                description: "Read recent unread/active notifications from the paired Android phone (requires Companion notification listener access).".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "device_id": { "type": "string" }
+                    }
+                }),
+            },
+            ToolDefinition {
+                name: "phone_list_devices".into(),
+                description: "List all paired or USB/Wi-Fi/Cloud-connected Android phones with battery, model, and transport status.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "force_refresh": { "type": "boolean" }
+                    }
+                }),
+            },
+            ToolDefinition {
                 name: "phone_install_apk".into(),
                 description: "Install or update the Gemini Minis Companion APK directly onto an attached Android phone over USB ADB (requires user approval).".into(),
                 parameters: json!({
@@ -3857,13 +3883,31 @@ impl RunManager {
                 }
             }
             if candidate_urls.is_empty() && tool_name == "computer_use" {
-                let snap = self.browser_cdp.inspect_snapshot().await;
-                if let Some(u) = snap
-                    .get("url")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.trim().is_empty())
-                {
-                    candidate_urls.push(u.to_string());
+                let cu_mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+                let cu_act = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                let batch_has_browser = args
+                    .get("actions")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|arr| {
+                        arr.iter().any(|s| {
+                            let sm = s.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+                            let sa = s.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                            sm.eq_ignore_ascii_case("browser")
+                                || matches!(sa, "open_url" | "search_web" | "read_dom" | "browser_eval")
+                        })
+                    });
+                let targets_browser = cu_mode.eq_ignore_ascii_case("browser")
+                    || matches!(cu_act, "open_url" | "search_web" | "read_dom" | "browser_eval")
+                    || batch_has_browser;
+                if targets_browser {
+                    let snap = self.browser_cdp.inspect_snapshot().await;
+                    if let Some(u) = snap
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        candidate_urls.push(u.to_string());
+                    }
                 }
             }
             let url_refs: Vec<&str> = candidate_urls.iter().map(|s| s.as_str()).collect();
@@ -4106,7 +4150,8 @@ impl RunManager {
             | "github_workspace_status" | "connector_read"
             | "workspace_diagnostics" | "code_outline" | "env_audit" | "ask_user_choice"
             | "show_screen_guide" | "chrome_extension_inspect" | "cloud_run_check"
-            | "phone_status" | "phone_screen" | "phone_contacts" | "phone_apps"
+            | "phone_status" | "phone_list_devices" | "phone_screen" | "phone_contacts" | "phone_apps" | "phone_notifications"
+            | "ping_bot" | "browser_console_errors"
             | "tool_search" | "progress_ledger" | "scratchpad" | "self_reflect" | "repo_map" | "symbol_search"
             | "semantic_code_search" | "affected_tests" | "agent_team_verify"
             | "agent_team_spawn" | "agent_team_wait" | "agent_team_send" | "agent_team_status" => {
@@ -4406,6 +4451,12 @@ impl RunManager {
             false
         };
 
+        let run_explicit_grant = self
+            .run_telemetry
+            .lock()
+            .ok()
+            .and_then(|m| m.get(run_id).map(|t| t.explicit_external_grant))
+            .unwrap_or(false);
         let mut decision = evaluate_permission_matrix(
             mode,
             profile,
@@ -4413,7 +4464,7 @@ impl RunManager {
             true,
             is_allowlisted_test,
             approved_test_origin,
-            false,
+            run_explicit_grant,
         );
         if force_profile_permission_prompt && *mode != ExecutionMode::PlanOnly {
             decision = GateDecision::RequireApproval;
@@ -6456,6 +6507,11 @@ impl RunManager {
                                     }
                                     step_offset += segment.len();
                                     segment.clear();
+                                    if seg_out.batch_jumped {
+                                        batch_jumped = true;
+                                        jump_reason = seg_out.jump_reason.clone();
+                                        break;
+                                    }
                                     if !seg_out.ok {
                                         batch_ok = false;
                                         if stop_on_error {
@@ -9413,6 +9469,19 @@ impl RunManager {
                         .and_then(|v| v.as_str())
                         .map(String::from)
                     {
+                        if let Ok(mut tm) = self.run_telemetry.lock() {
+                            if let Some(t) = tm.get_mut(run_id) {
+                                let dev_lbl = out
+                                    .get("device")
+                                    .or_else(|| out.get("device_id"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("android");
+                                t.pending_skydive_frame = Some((
+                                    data_url.clone(),
+                                    format!("source=\"phone_screen\" device=\"{dev_lbl}\""),
+                                ));
+                            }
+                        }
                         if let Some(b64_raw) = data_url.split_once(";base64,").map(|(_, b)| b) {
                             use base64::Engine as _;
                             if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64_raw) {
@@ -9459,6 +9528,14 @@ impl RunManager {
                 }
                 "phone_apps" => {
                     let out = self.phone_bridge.execute_phone_tool("apps", args).await?;
+                    (serde_json::to_string_pretty(&out)?, None, None)
+                }
+                "phone_notifications" => {
+                    let out = self.phone_bridge.execute_phone_tool("notifications", args).await?;
+                    (serde_json::to_string_pretty(&out)?, None, None)
+                }
+                "phone_list_devices" => {
+                    let out = self.phone_bridge.execute_phone_tool("list_devices", args).await?;
                     (serde_json::to_string_pretty(&out)?, None, None)
                 }
                 "phone_install_apk" => {
@@ -10460,6 +10537,7 @@ impl RunManager {
                     saw_computer_use: computer_active,
                     browser_profile_id: normalized_browser_profile_id.clone(),
                     auto_verify: auto_verify_active,
+                    explicit_external_grant: req.explicit_external_grant == Some(true),
                     ..Default::default()
                 },
             );
@@ -10691,6 +10769,32 @@ impl RunManager {
                 "SKYDIVE REAL-TIME COMPUTER USE (/computer): Operate at high speed using zero-thinking action batches. Emit multi-step `computer_use(action='batch', actions=[...])` chains directly on Step 1 without long prose or hesitation. Prefer UIA `@e` refs, Chrome CDP CSS `selector`, `launch_app`, and `glide_scroll` / `stop_glide`. You receive a warm `<skydive_live_frame>` after state changes automatically (pass `skip_screenshot=true` on intermediate clicks/typing). Never pause unnecessarily between steps; react directly when `batch_jumped=true`."
                     .into(),
             );
+        }
+        let cached_phones = self.phone_bridge.cached_status_snapshot();
+        if let Some(devs) = cached_phones.get("devices").and_then(|v| v.as_array()) {
+            if !devs.is_empty() {
+                let phone_lines: Vec<String> = devs
+                    .iter()
+                    .take(4)
+                    .map(|d| {
+                        let name = d.get("name").and_then(|v| v.as_str()).unwrap_or("Android");
+                        let id = d.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                        let tr = d.get("preferred_transport").and_then(|v| v.as_str()).unwrap_or("unknown");
+                        let bat = d
+                            .get("battery_pct")
+                            .and_then(|v| v.as_i64())
+                            .map(|b| format!("{b}%"))
+                            .unwrap_or_else(|| "unknown".into());
+                        let chg = d.get("charging").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let acc = d.get("accessibility_enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+                        format!("- {name} (id={id}, transport={tr}, battery={bat}, charging={chg}, accessibility={acc})")
+                    })
+                    .collect();
+                harness_context_parts.push(format!(
+                    "<connected_phones>\n{}\nDirect phone control tools are immediately available: phone_list_devices, phone_status, phone_screen, phone_action, phone_contacts, phone_call, phone_sms, phone_notifications, phone_device_control, phone_apps.\n</connected_phones>",
+                    phone_lines.join("\n")
+                ));
+            }
         }
         if ws_path_opt.is_some() {
             harness_context_parts.push(
@@ -11333,6 +11437,171 @@ impl RunManager {
                         && !pl.contains("write "))
             };
 
+        let has_live_phone = self
+            .phone_bridge
+            .cached_status_snapshot()
+            .get("devices")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty());
+        if !matches!(init_live_mode, ExecutionMode::PlanOnly)
+            && (computer_active || self.desktop.get_state().skydive_live || has_live_phone)
+            && crate::computer_use::parse_local_skydive_reflex_command(&effective_user_prompt).is_some()
+        {
+            if let Some(reflex_res) = self
+                .desktop
+                .execute_local_reflex(&self.phone_bridge, &effective_user_prompt)
+                .await
+            {
+                if let Ok(reflex_val) = reflex_res {
+                    let tc_id = format!("tc_reflex_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+                    let _ = self.emit_event(
+                        &run_id,
+                        "tool_call_started",
+                        Some(&bot_name),
+                        Some(&tc_id),
+                        "skydive_reflex",
+                        None,
+                        json!({ "command": effective_user_prompt }),
+                    );
+                    let _ = self.emit_event(
+                        &run_id,
+                        "tool_call_finished",
+                        Some(&bot_name),
+                        Some(&tc_id),
+                        "skydive_reflex",
+                        None,
+                        reflex_val.clone(),
+                    );
+                    let elapsed_ms = reflex_val.get("elapsed_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let tgt = reflex_val.get("target").and_then(|v| v.as_str()).unwrap_or("desktop");
+                    let reply_text = format!("Executed {tgt} reflex cleanly in {elapsed_ms}ms.");
+                    let _ = self.emit_event(
+                        &run_id,
+                        "assistant_delta",
+                        Some(&bot_name),
+                        None,
+                        &reply_text,
+                        None,
+                        json!({ "delta": reply_text }),
+                    );
+                    let end = Utc::now().to_rfc3339();
+                    self.harness.clear_run_tool_registry(&run_id);
+                    self.run_telemetry.lock().unwrap().remove(&run_id);
+                    self.live_policies.lock().unwrap().remove(&run_id);
+                    self.cancel_flags.lock().unwrap().remove(&run_id);
+                    {
+                        let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+                        conn.execute(
+                            "INSERT INTO messages(id, conversation_id, role, content, bot_id, bot_name, created_at) VALUES (?1,?2,'assistant',?3,?4,?5,?6)",
+                            params![
+                                format!("msg_{}", uuid::Uuid::new_v4().simple()),
+                                req.conversation_id,
+                                reply_text,
+                                resolved_bot_id,
+                                bot_name,
+                                end
+                            ],
+                        )?;
+                        conn.execute(
+                            "UPDATE runs SET status='completed', partial_response=?2, ended_at=?3 WHERE id=?1",
+                            params![run_id, reply_text, end],
+                        )?;
+                    }
+                    let _ = self.emit_event(
+                        &run_id,
+                        "run_completed",
+                        Some(&bot_name),
+                        None,
+                        "Skydive reflex completed",
+                        None,
+                        json!({
+                            "content": reply_text,
+                            "bot_id": resolved_bot_id,
+                            "bot_name": bot_name,
+                            "gear": "reflex",
+                            "reflex": reflex_val,
+                            "reasoning_effort": "off",
+                            "adaptive_mode": false,
+                            "tokens_per_sec": 0.0,
+                            "ttft_ms": elapsed_ms,
+                            "thinking_ms": 0,
+                            "llm_ms": 0,
+                            "tool_ms": elapsed_ms,
+                            "total_ms": run_started_instant.elapsed().as_millis() as u64,
+                        }),
+                    );
+                    let _ = crate::analytics::record_run_metric(
+                        &self.db,
+                        &crate::analytics::RunMetricInput {
+                            run_id: run_id.clone(),
+                            conversation_id: Some(req.conversation_id.clone()),
+                            workspace_root: original_workspace_root.clone(),
+                            provider_id: req.provider_id.clone(),
+                            model_id: req.model_id.clone(),
+                            reasoning_effort: "off".to_string(),
+                            status: "completed".to_string(),
+                            prompt_tokens: 0,
+                            completion_tokens: 0,
+                            total_tokens: 0,
+                            cost_usd: 0.0,
+                            tokens_per_sec: 0.0,
+                            ttft_ms: elapsed_ms,
+                            thinking_ms: 0,
+                            llm_ms: 0,
+                            tool_ms: elapsed_ms,
+                            total_ms: run_started_instant.elapsed().as_millis() as u64,
+                            error_message: None,
+                        },
+                    );
+                    return Ok(json!({
+                        "run_id": run_id,
+                        "status": "completed",
+                        "content": reply_text,
+                        "bot_id": resolved_bot_id,
+                        "bot_name": bot_name,
+                        "gear": "reflex",
+                        "elapsed_ms": elapsed_ms,
+                    }));
+                }
+            }
+        }
+
+        if computer_active && !matches!(init_live_mode, ExecutionMode::PlanOnly) {
+            self.desktop.start_skydive_live_feed();
+            if let Ok(snap) = self.desktop.latest_skydive_frame(true).await {
+                let uia_note = if snap.hwnd != 0 {
+                    crate::skydive_native::snapshot_uia_tree_fast(snap.hwnd, 45)
+                        .ok()
+                        .map(|u| crate::skydive_native::summarize_uia_for_prompt(&u))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let xml_note = if uia_note.is_empty() {
+                    format!(
+                        "<skydive_live_frame window=\"{}\" width=\"{}\" height=\"{}\" step=\"0\"/>",
+                        snap.window_title, snap.width, snap.height
+                    )
+                } else {
+                    format!(
+                        "<skydive_live_frame window=\"{}\" width=\"{}\" height=\"{}\" step=\"0\"/>\nControls:\n{}",
+                        snap.window_title, snap.width, snap.height, uia_note
+                    )
+                };
+                msgs.push(ChatMessagePayload {
+                    role: "user".into(),
+                    content: xml_note.clone(),
+                    reasoning_content: None,
+                    content_parts: Some(vec![
+                        json!({ "type": "text", "text": xml_note }),
+                        json!({ "type": "image_url", "image_url": { "url": snap.data_url } }),
+                    ]),
+                    tool_call_id: None,
+                    tool_calls: None,
+                });
+            }
+        }
+
         for step in 0..max_steps {
             steps_executed += 1;
             if *cancel_rx.borrow() {
@@ -11470,14 +11739,23 @@ impl RunManager {
                 }
             }
 
-            // Preserve user's explicitly selected model; only switch to a vision model on turns carrying raw image attachments when the selected model lacks vision.
+            let in_computer_fast_gear = !matches!(init_live_mode, ExecutionMode::PlanOnly)
+                && (computer_active
+                    || self
+                        .run_telemetry
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&run_id).map(|t| t.saw_computer_use))
+                        .unwrap_or(false));
+
             let has_attached_images_in_turn =
                 step == 0 && !image_atts.is_empty() && msgs.last().is_some_and(|m| m.content_parts.is_some());
-            let step_model_id = if has_attached_images_in_turn
+            let has_multimodal_msgs = msgs.iter().any(|m| m.content_parts.is_some());
+            let step_model_id = if (has_attached_images_in_turn || has_multimodal_msgs || in_computer_fast_gear)
                 && req.provider_id == "gemini_studio"
                 && !model_supports_vision(&req.model_id)
             {
-                "claude-fable-5-2".to_string()
+                "gemini-4-hydrogen".to_string()
             } else {
                 req.model_id.clone()
             };
@@ -11519,15 +11797,6 @@ impl RunManager {
                     }),
                 );
             }
-
-            let in_computer_fast_gear = !matches!(init_live_mode, ExecutionMode::PlanOnly)
-                && (computer_active
-                    || self
-                        .run_telemetry
-                        .lock()
-                        .ok()
-                        .and_then(|m| m.get(&run_id).map(|t| t.saw_computer_use))
-                        .unwrap_or(false));
 
             let step_reasoning_effort: String = if in_computer_fast_gear {
                 "off".to_string()
@@ -11623,6 +11892,7 @@ impl RunManager {
                 self.harness
                     .active_tools_for_run(&run_id, &tools, defer_tools_enabled)
             };
+            let step_temperature = if in_computer_fast_gear { Some(0.1) } else { req.temperature };
             let stream_fut = chat_completion_stream_with_options(
                 &self.db,
                 &req.provider_id,
@@ -11630,7 +11900,7 @@ impl RunManager {
                 &msgs,
                 &step_tools,
                 step_max_tokens,
-                req.temperature,
+                step_temperature,
                 CompletionRequestOptions {
                     reasoning_effort: Some(step_reasoning_effort.as_str()),
                     disable_thinking: in_computer_fast_gear,
@@ -12859,7 +13129,7 @@ impl RunManager {
                         }
                     }
                     let xml_note = format!("<skydive_live_frame {frame_note}/>");
-                    if model_supports_vision(&step_model_id) {
+                    if model_supports_vision(&step_model_id) || req.provider_id == "gemini_studio" {
                         msgs.push(ChatMessagePayload {
                             role: "user".into(),
                             content: xml_note.clone(),

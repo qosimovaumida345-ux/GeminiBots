@@ -1966,9 +1966,7 @@ fn apply_studio_reasoning_params(
 
     if effective_kind == "gemini_cloud" {
         if effective_eff == "off" {
-            if let Some(map) = body.as_object_mut() {
-                map.remove("reasoning_effort");
-            }
+            body["reasoning_effort"] = json!("off");
             body["chat_template_kwargs"] = json!({
                 "enable_thinking": false,
                 "clear_thinking": true
@@ -3697,7 +3695,7 @@ mod tests {
             "gemini-4-hydrogen",
             &CompletionRequestOptions { reasoning_effort: Some("high"), disable_thinking: true },
         );
-        assert!(vision_body.get("reasoning_effort").is_none());
+        assert_eq!(vision_body["reasoning_effort"], "off");
         assert_eq!(vision_body["chat_template_kwargs"], json!({ "enable_thinking": false, "clear_thinking": true }));
     }
 

@@ -22,6 +22,7 @@ object AndroidAgentToolSchema {
         "phone_device_control",
         "phone_apps",
         "phone_notifications",
+        "phone_list_devices",
         "pc_status",
         "pc_live_screen",
         "pc_skydive_run",
@@ -135,6 +136,13 @@ object AndroidAgentToolSchema {
                 "Send an autonomous Skydive task to execute directly on the paired Windows PC (e.g., Open Antigravity and check workspace, open Chrome, run build).",
                 JSONObject().put("prompt", JSONObject().put("type", "string")).put("pc_id", JSONObject().put("type", "string")),
                 listOf("prompt"),
+            ),
+        )
+        arr.put(
+            fn(
+                "phone_list_devices",
+                "List this Android phone and all paired Windows PCs with battery and connection transports.",
+                JSONObject(),
             ),
         )
         return arr
@@ -401,6 +409,10 @@ class AndroidAgentEngine(
                     .put("ok", true)
                     .put("listener_connected", CompanionNotificationListener.isConnected())
                     .put("notifications", NotificationRingBuffer.snapshotJson(20))
+                "phone_list_devices" -> JSONObject()
+                    .put("ok", true)
+                    .put("phone", controller.getTelemetryJson())
+                    .put("desktops", store.resolveAllDesktopStates(cloudClient))
                 "pc_status" -> store.sendToPairedPc(args.optString("pc_id", "").ifBlank { null }, "desktop_status", JSONObject(), cloudClient)
                 "pc_live_screen" -> store.sendToPairedPc(args.optString("pc_id", "").ifBlank { null }, "desktop_screenshot", JSONObject(), cloudClient)
                 "pc_skydive_run" -> store.sendToPairedPc(
@@ -417,17 +429,30 @@ class AndroidAgentEngine(
     }
 
     private fun streamCompletion(url: String, apiKey: String, body: JSONObject, onDelta: (String) -> Unit): JSONObject {
+        val bodyBytes = body.toString().toByteArray(StandardCharsets.UTF_8)
+        val cloudBase = tokenStore.getCloudBaseUrl()
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             setRequestProperty("Authorization", "Bearer $apiKey")
             setRequestProperty("Content-Type", "application/json; charset=utf-8")
             setRequestProperty("Accept", "text/event-stream")
+            if (url.startsWith(cloudBase)) {
+                val pathAndQuery = try {
+                    val u = URL(url)
+                    u.path + if (!u.query.isNullOrEmpty()) "?${u.query}" else ""
+                } catch (_: Throwable) {
+                    "/v1/chat/completions"
+                }
+                for ((k, v) in tokenStore.buildCloudProofHeaders("POST", pathAndQuery, bodyBytes)) {
+                    setRequestProperty(k, v)
+                }
+            }
             connectTimeout = 15_000
             readTimeout = 90_000
             doOutput = true
         }
         try {
-            conn.outputStream.use { it.write(body.toString().toByteArray(StandardCharsets.UTF_8)) }
+            conn.outputStream.use { it.write(bodyBytes) }
             val code = conn.responseCode
             if (code !in 200..299) {
                 val errTxt = conn.errorStream?.let { BufferedReader(InputStreamReader(it, StandardCharsets.UTF_8)).readText() }.orEmpty()

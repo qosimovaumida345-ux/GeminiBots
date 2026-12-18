@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { lazy, Suspense } from 'react';
 import ReactDOM from 'react-dom/client';
 import '@fontsource/inter/400.css';
 import '@fontsource/inter/500.css';
@@ -8,10 +8,19 @@ import '@fontsource/source-serif-4/400.css';
 import './styles/studio.css';
 import { I18nProvider } from './lib/i18n';
 import { App } from './App';
-import { PetCompanion } from './components/PetCompanion';
-import { ComputerOverlay } from './components/ComputerOverlay';
-import { ScreenAnnotateOverlay } from './components/ScreenAnnotateOverlay';
-import { ScreenGuideOverlay } from './components/ScreenGuideOverlay';
+
+const PetCompanion = lazy(() =>
+  import('./components/PetCompanion').then((m) => ({ default: m.PetCompanion })),
+);
+const ComputerOverlay = lazy(() =>
+  import('./components/ComputerOverlay').then((m) => ({ default: m.ComputerOverlay })),
+);
+const ScreenAnnotateOverlay = lazy(() =>
+  import('./components/ScreenAnnotateOverlay').then((m) => ({ default: m.ScreenAnnotateOverlay })),
+);
+const ScreenGuideOverlay = lazy(() =>
+  import('./components/ScreenGuideOverlay').then((m) => ({ default: m.ScreenGuideOverlay })),
+);
 
 const windowParam =
   typeof window !== 'undefined'
@@ -35,19 +44,21 @@ if (typeof document !== 'undefined') {
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
     <I18nProvider>
-      {windowParam === 'pet' ? (
-        <PetCompanion />
-      ) : windowParam === 'computer-overlay' ? (
-        <ComputerOverlay />
-      ) : windowParam === 'screen-annotate' ? (
-        <ScreenAnnotateOverlay />
-      ) : windowParam === 'screen-guide-highlight' ? (
-        <ScreenGuideOverlay mode="highlight" />
-      ) : windowParam === 'screen-guide-hud' ? (
-        <ScreenGuideOverlay mode="hud" />
-      ) : (
-        <App />
-      )}
+      <Suspense fallback={null}>
+        {windowParam === 'pet' ? (
+          <PetCompanion />
+        ) : windowParam === 'computer-overlay' ? (
+          <ComputerOverlay />
+        ) : windowParam === 'screen-annotate' ? (
+          <ScreenAnnotateOverlay />
+        ) : windowParam === 'screen-guide-highlight' ? (
+          <ScreenGuideOverlay mode="highlight" />
+        ) : windowParam === 'screen-guide-hud' ? (
+          <ScreenGuideOverlay mode="hud" />
+        ) : (
+          <App />
+        )}
+      </Suspense>
     </I18nProvider>
   </React.StrictMode>,
 );
