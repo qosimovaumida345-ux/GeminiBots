@@ -1,5 +1,10 @@
 import { resolveCloudflareImageConfig } from './imageGen.js';
 import {
+  VERTEX_EXPRESS_FALLBACK_MODELS,
+  buildGeminiGenerateContentUrl,
+  isVertexExpressKey,
+} from './vertexExpress.js';
+import {
   geminiKeyPool,
   getGeminiApiKeys,
   getGroqApiKeys,
@@ -285,7 +290,8 @@ export async function transcribeAudioViaGemini(params: {
   const biasPrompt = buildSttBiasPrompt(params.hintLang, params.customPrompt);
 
   const envModel = (env.GEMINI_STT_MODEL || '').trim();
-  const models = Array.from(new Set([envModel, ...DEFAULT_GEMINI_STT_MODELS].filter(Boolean)));
+  const studioModels = Array.from(new Set([envModel, ...DEFAULT_GEMINI_STT_MODELS].filter(Boolean)));
+  const vertexModels = Array.from(new Set([envModel, ...VERTEX_EXPRESS_FALLBACK_MODELS].filter(Boolean)));
 
   const langClause = lang
     ? `Primary language hint: ${lang}.`
@@ -296,35 +302,46 @@ export async function transcribeAudioViaGemini(params: {
     'Handle Uzbek (Latin and Cyrillic), Russian, and English code-switching, computer commands, and phonetic slang cleanly. ' +
     `Return ONLY the transcript text with zero quotes, zero JSON, zero markdown, and zero commentary.${biasClause}`;
 
-  const payload = JSON.stringify({
-    contents: [
-      {
-        role: 'user',
-        parts: [
-          { text: transcriptionPrompt },
-          {
-            inline_data: {
-              mime_type: mime,
-              data: cleanBase64,
-            },
-          },
-        ],
+  const makePayloadForKey = (apiKey: string) =>
+    JSON.stringify({
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            { text: transcriptionPrompt },
+            isVertexExpressKey(apiKey)
+              ? {
+                  inlineData: {
+                    mimeType: mime,
+                    data: cleanBase64,
+                  },
+                }
+              : {
+                  inline_data: {
+                    mime_type: mime,
+                    data: cleanBase64,
+                  },
+                },
+          ],
+        },
+      ],
+      generationConfig: {
+        temperature: 0,
       },
-    ],
-    generationConfig: {
-      temperature: 0,
-    },
-  });
+    });
 
   const authFailedKeys = new Set<string>();
   let lastErr = '';
   let lastStatus: number | undefined;
+  void baseUrl;
 
-  for (const model of models) {
-    const endpoint = `${baseUrl}/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-    for (const geminiKey of candidateKeys) {
-      if (authFailedKeys.has(geminiKey)) continue;
+  for (const geminiKey of candidateKeys) {
+    if (authFailedKeys.has(geminiKey)) continue;
+    const modelsForKey = isVertexExpressKey(geminiKey) ? vertexModels : studioModels;
+    const payload = makePayloadForKey(geminiKey);
 
+    for (const model of modelsForKey) {
+      const endpoint = buildGeminiGenerateContentUrl(model, geminiKey, { stream: false, env });
       try {
         const resp = await fetchImpl(endpoint, {
           method: 'POST',
@@ -375,26 +392,28 @@ export async function transcribeAudioViaGemini(params: {
             429,
             parseRetryAfterHeaderMs(resp.headers.get('retry-after')),
           );
-          continue;
+          break;
         }
         if (resp.status === 401 || resp.status === 402 || resp.status === 403) {
           geminiKeyPool.recordFailure(geminiKey, resp.status);
           authFailedKeys.add(geminiKey);
-          continue;
+          break;
         }
         if (resp.status >= 500) {
           geminiKeyPool.recordFailure(geminiKey, resp.status);
-          continue;
-        }
-        if (resp.status === 400 || resp.status === 404) {
           break;
         }
+        if (resp.status === 400 || resp.status === 404) {
+          continue;
+        }
+        break;
       } catch (err: any) {
         geminiKeyPool.recordFailure(geminiKey, 0);
         lastErr = `Gemini Audio network error: ${redactSecretValues(
           String(err?.message || err),
           allKeys,
         )}`;
+        break;
       }
     }
   }

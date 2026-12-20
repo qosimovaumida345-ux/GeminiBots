@@ -424,4 +424,72 @@ describe('DeepDive orb & OpenSky overlay integration', () => {
     );
     expect(rawJsonHtml).toBe('');
   });
+
+  it('renders acoustic wave rings on listening, orbit arc state classes, dual click pulse rings, and amber Approval pill', () => {
+    const listeningHtml = renderToStaticMarkup(
+      <DeepDiveOverlay
+        viewport={{ width: 1280, height: 720, scaleFactor: 1 }}
+        initialPayload={{
+          id: 't-listen',
+          orb: true,
+          orb_state: 'listening',
+          status_label: 'Listening',
+          x: 500,
+          y: 56,
+        }}
+      />,
+    );
+    expect(listeningHtml).toContain('data-testid="deepdive-orb-wave"');
+    expect(listeningHtml).toContain('dd-orb-wave is-delay');
+    expect(listeningHtml).toContain('state-listening');
+    expect(listeningHtml).toContain('data-status="Listening"');
+
+    const modelHtml = renderToStaticMarkup(
+      <DeepDiveOverlay
+        viewport={{ width: 1280, height: 720, scaleFactor: 1 }}
+        initialPayload={{
+          id: 't-model',
+          orb: true,
+          orb_state: 'model',
+          status_label: 'Thinking',
+          x: 500,
+          y: 56,
+        }}
+      />,
+    );
+    expect(modelHtml).toContain('skydive-orbit-arc');
+    expect(modelHtml).toContain('skydive-core-sheen');
+    expect(modelHtml).toContain('state-model');
+    expect(modelHtml).not.toContain('data-testid="deepdive-orb-wave"');
+
+    const actionPulseHtml = renderToStaticMarkup(
+      <DeepDiveOverlay
+        viewport={{ width: 1280, height: 720, scaleFactor: 1 }}
+        nowMs={10_200}
+        initialPayload={{
+          id: 't-act',
+          orb: true,
+          orb_state: 'action',
+          status_label: 'Working',
+          x: 520,
+          y: 480,
+          click_at_ms: 10_000,
+        }}
+      />,
+    );
+    expect(actionPulseHtml).toContain('skydive-cursor-glyph');
+    expect(actionPulseHtml).toContain('dd-orb-pulse-ring is-secondary');
+    expect(actionPulseHtml).toContain('state-action');
+
+    const approvalCollapsed = renderToStaticMarkup(
+      <I18nProvider>
+        <DeepDiveWindow
+          initialState={{ id: 't-app', phase: 'approval', orb_state: 'action' }}
+          initialExpanded={false}
+        />
+      </I18nProvider>,
+    );
+    expect(approvalCollapsed).toContain('data-status="Approval"');
+    expect(approvalCollapsed).toContain('>Approval</span>');
+  });
 });

@@ -1,4 +1,4 @@
-export const APP_VERSION = '1.5.3';
+export const APP_VERSION = '1.5.4';
 
 export type ExecutionMode = 'plan_only' | 'execute';
 export type PermissionProfile = 'ask_every_time' | 'auto_approve' | 'full_access';
@@ -596,6 +596,7 @@ export interface CloudPlanTier {
   price_uzs: number;
   daily_token_limit: number;
   daily_image_limit?: number;
+  daily_deepdive_minutes_limit?: number;
   multiplier_label: string;
 }
 
@@ -615,6 +616,11 @@ export interface CloudAccountInfo {
   images_used_today?: number;
   daily_image_limit?: number | null;
   image_percent_used?: number;
+  daily_deepdive_minutes_limit?: number | null;
+  daily_deepdive_seconds_limit?: number | null;
+  deepdive_seconds_used_today?: number;
+  deepdive_seconds_remaining_today?: number | null;
+  deepdive_percent_used?: number;
   plan_expires_at?: string | null;
   cloud_url?: string | null;
   cloud_error?: string | null;

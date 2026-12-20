@@ -2773,8 +2773,16 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
     const db = await createDatabase();
     const prevNim = process.env.NVIDIA_NIM_API_KEY;
     const prevOc = process.env.OPENCODE_API_KEY;
+    const prevGeminiKeys = process.env.GEMINI_API_KEYS;
+    const prevGeminiKey = process.env.GEMINI_API_KEY;
+    const prevGoogleKeys = process.env.GOOGLE_API_KEYS;
+    const prevGoogleKey = process.env.GOOGLE_API_KEY;
     process.env.NVIDIA_NIM_API_KEY = 'nim_watchdog_key';
     delete process.env.OPENCODE_API_KEY;
+    delete process.env.GEMINI_API_KEYS;
+    delete process.env.GEMINI_API_KEY;
+    delete process.env.GOOGLE_API_KEYS;
+    delete process.env.GOOGLE_API_KEY;
 
     let turnAttempt = 0;
     const seenUserMessages: string[] = [];
@@ -3043,6 +3051,14 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       else process.env.NVIDIA_NIM_API_KEY = prevNim;
       if (prevOc === undefined) delete process.env.OPENCODE_API_KEY;
       else process.env.OPENCODE_API_KEY = prevOc;
+      if (prevGeminiKeys === undefined) delete process.env.GEMINI_API_KEYS;
+      else process.env.GEMINI_API_KEYS = prevGeminiKeys;
+      if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevGeminiKey;
+      if (prevGoogleKeys === undefined) delete process.env.GOOGLE_API_KEYS;
+      else process.env.GOOGLE_API_KEYS = prevGoogleKeys;
+      if (prevGoogleKey === undefined) delete process.env.GOOGLE_API_KEY;
+      else process.env.GOOGLE_API_KEY = prevGoogleKey;
       await app.close();
       await db.close();
     }
@@ -3052,8 +3068,16 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
     const db = await createDatabase();
     const prevNim = process.env.NVIDIA_NIM_API_KEY;
     const prevOc = process.env.OPENCODE_API_KEY;
+    const prevGeminiKeys = process.env.GEMINI_API_KEYS;
+    const prevGeminiKey = process.env.GEMINI_API_KEY;
+    const prevGoogleKeys = process.env.GOOGLE_API_KEYS;
+    const prevGoogleKey = process.env.GOOGLE_API_KEY;
     process.env.NVIDIA_NIM_API_KEY = 'nim_sbx_key';
     delete process.env.OPENCODE_API_KEY;
+    delete process.env.GEMINI_API_KEYS;
+    delete process.env.GEMINI_API_KEY;
+    delete process.env.GOOGLE_API_KEYS;
+    delete process.env.GOOGLE_API_KEY;
 
     let turn = 0;
     const sandboxCalls: Array<{ url: string; method: string }> = [];
@@ -3189,6 +3213,14 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       else process.env.NVIDIA_NIM_API_KEY = prevNim;
       if (prevOc === undefined) delete process.env.OPENCODE_API_KEY;
       else process.env.OPENCODE_API_KEY = prevOc;
+      if (prevGeminiKeys === undefined) delete process.env.GEMINI_API_KEYS;
+      else process.env.GEMINI_API_KEYS = prevGeminiKeys;
+      if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevGeminiKey;
+      if (prevGoogleKeys === undefined) delete process.env.GOOGLE_API_KEYS;
+      else process.env.GOOGLE_API_KEYS = prevGoogleKeys;
+      if (prevGoogleKey === undefined) delete process.env.GOOGLE_API_KEY;
+      else process.env.GOOGLE_API_KEY = prevGoogleKey;
       await app.close();
       await db.close();
     }
@@ -3539,14 +3571,14 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
         await app.inject({
           method: 'POST',
           url: '/v1/auth/google',
-          payload: { id_token: 'user_a', client_app: 'gemini-bots-desktop', client_version: '1.5.3' },
+          payload: { id_token: 'user_a', client_app: 'gemini-bots-desktop', client_version: '1.5.4' },
         })
       ).json();
       const authB = (
         await app.inject({
           method: 'POST',
           url: '/v1/auth/google',
-          payload: { id_token: 'user_b', client_app: 'gemini-bots-desktop', client_version: '1.5.3' },
+          payload: { id_token: 'user_b', client_app: 'gemini-bots-desktop', client_version: '1.5.4' },
         })
       ).json();
 
@@ -3560,7 +3592,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
           device_type: 'desktop',
           name: 'Kai-Windows11',
           model: 'Windows 11 x64',
-          app_version: '1.5.3',
+          app_version: '1.5.4',
           local_ip: '192.168.1.40',
           telemetry: { active_window: 'Visual Studio Code' },
         },
@@ -3576,7 +3608,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
           device_type: 'android',
           name: 'Pixel 9 Pro',
           model: 'Pixel 9 Pro',
-          app_version: '1.5.3',
+          app_version: '1.5.4',
           local_ip: '192.168.1.88',
           lan_port: 43219,
           telemetry: { battery_pct: 64, charging: true, torch_on: false },
@@ -3713,8 +3745,8 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       return { ...cp, ...nimMod };
     });
 
-    expect(isOfficialClientHeader('gemini-bots-android/1.5.3')).toBe(true);
-    expect(isOfficialClientHeader('gemini-bots-desktop/1.5.3')).toBe(true);
+    expect(isOfficialClientHeader('gemini-bots-android/1.5.4')).toBe(true);
+    expect(isOfficialClientHeader('gemini-bots-desktop/1.5.4')).toBe(true);
     expect(normalizeCloudReasoningEffort('off')).toBe('off');
     expect(normalizeCloudReasoningEffort(undefined, { enable_thinking: false })).toBe('off');
 

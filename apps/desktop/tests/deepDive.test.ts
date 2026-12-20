@@ -135,4 +135,36 @@ describe('DeepDive final turn boundary', () => {
     expect(appSrc).toContain('data-testid="voice-mic-btn"');
     expect(appSrc).toContain('isAndroidMobile && (<button');
   });
+
+  it('handles deepdive_limit as fatal error note and stops voice auto-rearm', async () => {
+    const html = (await import('react-dom/server')).renderToStaticMarkup(
+      (await import('react')).createElement(
+        (await import('../src/lib/i18n')).I18nProvider,
+        null,
+        (await import('react')).createElement(
+          (await import('../src/components/DeepDiveWindow')).DeepDiveWindow,
+          {
+            initialState: { id: 't-dd', phase: 'error', reason: 'deepdive_limit' },
+            initialExpanded: true,
+          },
+        ),
+      ),
+    );
+    expect(html).toContain('data-reason="deepdive_limit"');
+    expect(html).toContain('10 min/day');
+
+    const { runDeepDiveVoiceTurn } = await import('../src/components/DeepDiveWindow');
+    const mockClient = {
+      deepDive: async () => ({ id: 't-dd', phase: 'error', reason: 'deepdive_limit' }),
+    } as any;
+    const outcome = await runDeepDiveVoiceTurn({
+      client: mockClient,
+      id: 't-dd',
+      lang: 'uz',
+      wavBase64: 'UklGRg==',
+      hwnd: 0,
+      profile: '',
+    });
+    expect(outcome).toEqual({ kind: 'fatal', reason: 'deepdive_limit' });
+  });
 });

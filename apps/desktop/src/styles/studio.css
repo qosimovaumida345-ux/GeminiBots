@@ -7254,6 +7254,65 @@ html[data-reduced-motion='true'] [data-winter-theme='true'] .modal-card {
   filter: drop-shadow(0 0 3px rgba(155, 227, 251, 0.45));
 }
 
+.skydive-orbit-arc {
+  opacity: 0;
+  transition: opacity 220ms ease;
+}
+
+.skydive-core-sheen {
+  opacity: 0.25;
+  transition: opacity 220ms ease;
+}
+
+.skydive-emblem.state-model .skydive-orbit-arc,
+.skydive-emblem.state-action .skydive-orbit-arc {
+  opacity: 0.92;
+  animation: skydive-orbit-spin 1.6s linear infinite;
+}
+
+.skydive-emblem.state-action .skydive-orbit-arc {
+  animation-duration: 1.05s;
+}
+
+.skydive-emblem.state-listening .skydive-core-sheen,
+.skydive-emblem.state-model .skydive-core-sheen {
+  opacity: 0.95;
+  animation: skydive-core-breathe 1.35s ease-in-out infinite;
+}
+
+.skydive-emblem.state-action .skydive-cursor-glyph {
+  animation: skydive-cursor-pulse 0.85s ease-in-out infinite;
+}
+
+@keyframes skydive-orbit-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes skydive-core-breathe {
+  0%, 100% {
+    opacity: 0.35;
+    transform: scale(0.86);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.18);
+  }
+}
+
+@keyframes skydive-cursor-pulse {
+  0%, 100% {
+    transform: translate(0, 0) scale(1);
+  }
+  50% {
+    transform: translate(1.2px, -1.2px) scale(1.06);
+  }
+}
+
 @keyframes skydive-petal-spin {
   from {
     transform: rotate(0deg);
@@ -7364,6 +7423,11 @@ html[data-reduced-motion='true'] [data-winter-theme='true'] .modal-card {
 @media (prefers-reduced-motion: reduce) {
   .skydive-emblem.is-animated,
   .skydive-emblem.is-animated .skydive-petal-rotor,
+  .skydive-emblem.state-model .skydive-orbit-arc,
+  .skydive-emblem.state-action .skydive-orbit-arc,
+  .skydive-emblem.state-listening .skydive-core-sheen,
+  .skydive-emblem.state-model .skydive-core-sheen,
+  .skydive-emblem.state-action .skydive-cursor-glyph,
   .skydive-submission-glow,
   .skydive-app-submission-glow,
   .skydive-voice-wave span {

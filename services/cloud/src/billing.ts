@@ -54,6 +54,7 @@ export interface QuotaPlanSpec {
   priceUzs: number;
   dailyTokenLimit: number;
   dailyImageLimit: number;
+  dailyDeepDiveMinutesLimit: number;
   multiplierLabel: string;
   allowedModels: string[];
 }
@@ -66,6 +67,7 @@ export const QUOTA_PLANS: Record<QuotaPlanCode, QuotaPlanSpec> = {
     priceUzs: 0,
     dailyTokenLimit: 5_000_000,
     dailyImageLimit: 3,
+    dailyDeepDiveMinutesLimit: 10,
     multiplierLabel: '5M tokens/day',
     allowedModels: [...GEMINI_4_MODEL_IDS],
   },
@@ -76,6 +78,7 @@ export const QUOTA_PLANS: Record<QuotaPlanCode, QuotaPlanSpec> = {
     priceUzs: 20_000,
     dailyTokenLimit: 25_000_000,
     dailyImageLimit: 20,
+    dailyDeepDiveMinutesLimit: 60,
     multiplierLabel: '25M tokens/day (1x)',
     allowedModels: [...GEMINI_4_MODEL_IDS],
   },
@@ -86,6 +89,7 @@ export const QUOTA_PLANS: Record<QuotaPlanCode, QuotaPlanSpec> = {
     priceUzs: 100_000,
     dailyTokenLimit: 125_000_000,
     dailyImageLimit: 60,
+    dailyDeepDiveMinutesLimit: 240,
     multiplierLabel: '125M tokens/day (5x Pro)',
     allowedModels: [...GEMINI_4_MODEL_IDS],
   },
@@ -96,6 +100,7 @@ export const QUOTA_PLANS: Record<QuotaPlanCode, QuotaPlanSpec> = {
     priceUzs: 200_000,
     dailyTokenLimit: 500_000_000,
     dailyImageLimit: 200,
+    dailyDeepDiveMinutesLimit: 600,
     multiplierLabel: '500M tokens/day (20x Pro)',
     allowedModels: [...GEMINI_4_MODEL_IDS],
   },
@@ -120,6 +125,11 @@ export interface QuotaStatusPayload {
   daily_image_limit: number | null;
   images_used_today: number;
   images_remaining_today: number | null;
+  daily_deepdive_minutes_limit: number | null;
+  daily_deepdive_seconds_limit: number | null;
+  deepdive_seconds_used_today: number;
+  deepdive_seconds_remaining_today: number | null;
+  deepdive_percent_used: number;
   requests_today: number;
   percent_used: number;
   usage_date: string;
@@ -131,6 +141,7 @@ export interface QuotaStatusPayload {
     price_uzs: number;
     daily_token_limit: number;
     daily_image_limit: number;
+    daily_deepdive_minutes_limit: number;
     multiplier_label: string;
   }>;
 }
@@ -206,6 +217,14 @@ export async function getAccountQuotaStatus(
   );
   const imagesUsedToday = Math.max(0, Number(imgUsageRes.rows[0]?.images_used ?? 0));
 
+  const ddUsageRes = await db.query<{
+    seconds_used: string | number;
+  }>(
+    'SELECT seconds_used FROM daily_deepdive_usage WHERE user_id = $1 AND usage_date = $2::date LIMIT 1',
+    [userId, usageDate],
+  );
+  const deepdiveSecondsUsedToday = Math.max(0, Number(ddUsageRes.rows[0]?.seconds_used ?? 0));
+
   const dailyTokenLimit = isUnlimited ? null : planSpec.dailyTokenLimit;
   const tokensRemainingToday =
     dailyTokenLimit === null ? null : Math.max(0, dailyTokenLimit - tokensUsedToday);
@@ -213,6 +232,20 @@ export async function getAccountQuotaStatus(
   const dailyImageLimit = isUnlimited ? null : planSpec.dailyImageLimit;
   const imagesRemainingToday =
     dailyImageLimit === null ? null : Math.max(0, dailyImageLimit - imagesUsedToday);
+
+  const dailyDeepDiveMinutesLimit = isUnlimited ? null : planSpec.dailyDeepDiveMinutesLimit;
+  const dailyDeepDiveSecondsLimit =
+    dailyDeepDiveMinutesLimit === null ? null : dailyDeepDiveMinutesLimit * 60;
+  const deepdiveSecondsRemainingToday =
+    dailyDeepDiveSecondsLimit === null
+      ? null
+      : Math.max(0, dailyDeepDiveSecondsLimit - deepdiveSecondsUsedToday);
+
+  let deepdivePercentUsed = 0;
+  if (!isUnlimited && dailyDeepDiveSecondsLimit !== null && dailyDeepDiveSecondsLimit > 0) {
+    const rawDdPct = (deepdiveSecondsUsedToday / dailyDeepDiveSecondsLimit) * 100;
+    deepdivePercentUsed = Math.min(100, Math.round(rawDdPct * 100) / 100);
+  }
 
   let percentUsed = 0;
   if (!isUnlimited && dailyTokenLimit !== null && dailyTokenLimit > 0) {
@@ -239,6 +272,11 @@ export async function getAccountQuotaStatus(
     daily_image_limit: dailyImageLimit,
     images_used_today: imagesUsedToday,
     images_remaining_today: imagesRemainingToday,
+    daily_deepdive_minutes_limit: dailyDeepDiveMinutesLimit,
+    daily_deepdive_seconds_limit: dailyDeepDiveSecondsLimit,
+    deepdive_seconds_used_today: deepdiveSecondsUsedToday,
+    deepdive_seconds_remaining_today: deepdiveSecondsRemainingToday,
+    deepdive_percent_used: deepdivePercentUsed,
     requests_today: requestsToday,
     percent_used: percentUsed,
     usage_date: usageDate,
@@ -250,6 +288,7 @@ export async function getAccountQuotaStatus(
       price_uzs: p.priceUzs,
       daily_token_limit: p.dailyTokenLimit,
       daily_image_limit: p.dailyImageLimit,
+      daily_deepdive_minutes_limit: p.dailyDeepDiveMinutesLimit,
       multiplier_label: p.multiplierLabel,
     })),
   };
@@ -290,6 +329,65 @@ export async function recordDailyImages(
        updated_at = NOW()`,
     [userId, usageDate, safeDelta],
   );
+}
+
+export async function recordDailyDeepDiveSeconds(
+  db: DbAdapter,
+  userId: string,
+  opts: {
+    elapsedMs?: number;
+    minSeconds?: number;
+    explicitSeconds?: number;
+    nowMs?: number;
+  } = {},
+): Promise<{ seconds_used_today: number; delta_seconds: number }> {
+  const nowMs = typeof opts.nowMs === 'number' && Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const usageDate = nowIso.slice(0, 10);
+
+  const prevRes = await db.query<{
+    seconds_used: string | number;
+    last_activity_at: string | Date | null;
+  }>(
+    'SELECT seconds_used, last_activity_at FROM daily_deepdive_usage WHERE user_id = $1 AND usage_date = $2::date LIMIT 1',
+    [userId, usageDate],
+  );
+  const prevSeconds = Math.max(0, Number(prevRes.rows[0]?.seconds_used ?? 0));
+
+  let deltaSeconds: number;
+  if (typeof opts.explicitSeconds === 'number' && Number.isFinite(opts.explicitSeconds)) {
+    deltaSeconds = Math.max(1, Math.min(60, Math.round(opts.explicitSeconds)));
+  } else {
+    const minSec = Math.max(1, Math.min(60, Math.round(opts.minSeconds ?? 5)));
+    const elapsedSec = Math.ceil(Math.max(0, opts.elapsedMs ?? 0) / 1000);
+    const turnSec = Math.max(minSec, elapsedSec);
+    let activeGapSec = 0;
+    const lastRaw = prevRes.rows[0]?.last_activity_at;
+    if (lastRaw) {
+      const lastMs = new Date(lastRaw).getTime();
+      const gapMs = nowMs - lastMs;
+      if (Number.isFinite(lastMs) && gapMs > 0 && gapMs <= 60_000) {
+        activeGapSec = Math.round(gapMs / 1000);
+      }
+    }
+    deltaSeconds = Math.max(1, Math.min(60, Math.max(turnSec, activeGapSec)));
+  }
+
+  await db.query(
+    `INSERT INTO daily_deepdive_usage(user_id, usage_date, seconds_used, turns_count, last_activity_at, updated_at)
+     VALUES ($1, $2::date, $3, 1, $4::timestamptz, NOW())
+     ON CONFLICT (user_id, usage_date) DO UPDATE SET
+       seconds_used = daily_deepdive_usage.seconds_used + EXCLUDED.seconds_used,
+       turns_count = daily_deepdive_usage.turns_count + 1,
+       last_activity_at = EXCLUDED.last_activity_at,
+       updated_at = NOW()`,
+    [userId, usageDate, deltaSeconds, nowIso],
+  );
+
+  return {
+    seconds_used_today: prevSeconds + deltaSeconds,
+    delta_seconds: deltaSeconds,
+  };
 }
 
 export function verifyStripeWebhookSignature(

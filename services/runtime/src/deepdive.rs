@@ -1,4 +1,4 @@
-//! Single, ephemeral Windows autonomous assistant (DeepDive v1.5.3).
+//! Single, ephemeral Windows autonomous assistant (DeepDive v1.5.4).
 //! Streams remain suppressed until parsed/sanitized so raw JSON never renders on screen.
 //! Normal user-requested actions auto-execute via 3-tier independent pointer;
 //! destructive, financial/Robux, and credential/security actions gate on approval.
@@ -270,7 +270,9 @@ fn current_seq_any(id: &str, seq: u64, phases: &[&str]) -> bool {
 
 fn reason(e: &anyhow::Error) -> &'static str {
     let msg = e.to_string().to_lowercase();
-    if msg.contains("429") || msg.contains("quota") || msg.contains("rate limit") {
+    if msg.contains("deepdive_quota_exceeded") || msg.contains("daily deepdive limit") {
+        "deepdive_limit"
+    } else if msg.contains("429") || msg.contains("quota") || msg.contains("rate limit") {
         "limit_429"
     } else if msg.contains("401") || msg.contains("sign in") || msg.contains("unauthorized") {
         "login_401"
@@ -1000,7 +1002,7 @@ fn has_word_or_phrase(haystack: &str, needle: &str) -> bool {
 /// Gates ONLY destructive, financial/paid/Robux, and credential/security/elevation actions.
 /// Normal user-commanded actions (Roblox open/search/click, Telegram open/type/send "bye bye",
 /// scroll, win_search, navigate) return `None` and auto-execute immediately.
-pub(crate) fn is_high_risk_action(p: &Proposal, scope: &Scope) -> Option<&'static str> {
+fn is_high_risk_action(p: &Proposal, scope: &Scope) -> Option<&'static str> {
     let act = p.action.trim().to_ascii_lowercase();
     if matches!(act.as_str(), "done" | "wait" | "ink" | "annotate" | "scroll") {
         return None;
@@ -2769,6 +2771,10 @@ mod tests {
     fn errors_are_not_resume() {
         assert_eq!(reason(&anyhow!("401")), "login_401");
         assert_eq!(reason(&anyhow!("429")), "limit_429");
+        assert_eq!(
+            reason(&anyhow!("HTTP 429 deepdive_quota_exceeded: Daily DeepDive limit reached (10/10 min)")),
+            "deepdive_limit"
+        );
         assert_eq!(reason(&anyhow!("Cancelled: user is dragging")), "cancelled");
         assert_eq!(
             reason(&anyhow!("target changed: focus or occlusion changed")),

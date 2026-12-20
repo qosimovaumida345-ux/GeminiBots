@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.5.4] - 2026-12-21
+
+### Hybrid Gemini (`AIza` + `AQ.` Vertex Express) Pool, Free 10 Min/Day DeepDive Quota & Fluid Orb Animations
+- **Hybrid Gemini AI Studio & Vertex AI Express Mode (`services/cloud/src/{vertexExpress,voiceStt,upstreamRouter}.ts`)**: Added `vertexExpress.ts` automatically routing `AQ.` Express Mode API keys to `https://aiplatform.googleapis.com/v1/publishers/google/models/...` while keeping `AIza...` keys on `generativelanguage.googleapis.com/v1beta/...` (`x-goog-api-key` header, zero URL key leaks). Includes full OpenAI <-> Gemini Chat/Vision/Tool/SSE streaming conversion, automatic 404 model fallback (`gemini-3.8-flash` -> `gemini-3.5-flash-lite` -> `gemini-2.5-flash` -> `gemini-2.5-flash-lite`), fast 429/401/403/5xx key rotation, `gemini_free` + text `groq_free` enabled in DeepDive routing, and `AQ.` / `aiplatform.googleapis.com` error redaction.
+- **Free Tier 10 Min/Day DeepDive Quota (`services/cloud/migrations/010_deepdive_quota.sql`, `services/cloud/src/{billing,app}.ts`, `services/runtime/src/{deepdive,server}.rs`, `apps/desktop/src/{lib/runtime,lib/i18n,components/SettingsView,components/DeepDiveWindow}.tsx`)**: Added daily DeepDive usage metering (`daily_deepdive_usage` table, active-turn + heartbeat wall-clock seconds via `POST /v1/deepdive/usage`): **Basic (Free) = 10 min/day**, **Pro = 60 min/day**, **Max = 240 min/day**, **Ultra = 600 min/day**, **Admin = Unlimited**. Enforced on DeepDive chat & voice endpoints (`429 deepdive_quota_exceeded`) without blocking regular chat; surfaced quota meters and tier limits in Settings and EN/UZ/RU `deepdive_limit` messages in DeepDive.
+- **Fluid DeepDive Orb & Cursor Animations (`apps/desktop/src/{components/SkydiveEmblem,components/DeepDiveOverlay,components/DeepDiveWindow}.tsx`, `apps/desktop/src/styles/{openskyOverlay,deepDive,studio}.css`)**: Added state-driven internal orbital highlight arc (`model`/`action`), soft inner luminous core pulse (`listening`/`model`), subtle docked cursor micro-glide (`action`), dual concentric acoustic wave rings (`listening`), dual click confirmation rings (`action` pulse), frosted glass status pill with animated state indicator dot (including amber `Approval` dot), widened edge clamping, and full `prefers-reduced-motion` support — without overriding inline `translate3d` positioning.
+- **Cleanup**: Made `is_high_risk_action` private inside `services/runtime/src/deepdive.rs` to eliminate the `private_interfaces` compiler warning.
+
 ## [1.5.3] - 2026-12-21
 
 ### Multi-Key Groq & Gemini Uzbek STT/Vision Pool, Voice-First Orb & Autonomous Full-Screen Agent

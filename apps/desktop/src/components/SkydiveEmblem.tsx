@@ -4,6 +4,7 @@ interface SkydiveEmblemProps {
   size?: number;
   active?: boolean;
   animated?: boolean;
+  state?: 'idle' | 'listening' | 'model' | 'action';
   className?: string;
 }
 
@@ -24,6 +25,7 @@ export const SkydiveEmblem: React.FC<SkydiveEmblemProps> = ({
   size = 24,
   active = false,
   animated = false,
+  state = 'idle',
   className = '',
 }) => {
   const uid = useId().replace(/:/g, '');
@@ -32,6 +34,8 @@ export const SkydiveEmblem: React.FC<SkydiveEmblemProps> = ({
   const edgeLightId = `skydive-edge-${uid}`;
   const arrowId = `skydive-arrow-${uid}`;
   const haloGlowId = `skydive-glow-${uid}`;
+  const orbitArcId = `skydive-orbit-${uid}`;
+  const coreSheenId = `skydive-core-${uid}`;
 
   return (
     <svg
@@ -41,7 +45,8 @@ export const SkydiveEmblem: React.FC<SkydiveEmblemProps> = ({
       fill="none"
       aria-hidden="true"
       data-active={active ? 'true' : 'false'}
-      className={`skydive-emblem ${active ? 'is-active' : 'is-resting'} ${animated ? 'is-animated' : ''} ${className}`.trim()}
+      data-orb-state={state}
+      className={`skydive-emblem state-${state} ${active ? 'is-active' : 'is-resting'} ${animated ? 'is-animated' : ''} ${className}`.trim()}
     >
       <defs>
         <radialGradient id={haloGlowId} cx="50%" cy="50%" r="52%">
@@ -71,6 +76,16 @@ export const SkydiveEmblem: React.FC<SkydiveEmblemProps> = ({
           <stop offset="54%" stopColor="#FFFFFF" stopOpacity="0" />
           <stop offset="100%" stopColor="#FFFFFF" stopOpacity="0.345" />
         </radialGradient>
+        <radialGradient id={coreSheenId} cx="50%" cy="42%" r="50%">
+          <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0.52" />
+          <stop offset="62%" stopColor="#9BE3FB" stopOpacity="0.18" />
+          <stop offset="100%" stopColor="#37A7FB" stopOpacity="0" />
+        </radialGradient>
+        <linearGradient id={orbitArcId} x1="10" y1="10" x2="110" y2="110" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#E0F7FF" stopOpacity="0.95" />
+          <stop offset="55%" stopColor="#38BDF8" stopOpacity="0.65" />
+          <stop offset="100%" stopColor="#2681F5" stopOpacity="0" />
+        </linearGradient>
         <linearGradient id={arrowId} x1="42" y1="36" x2="82" y2="86" gradientUnits="userSpaceOnUse">
           <stop offset="0%" stopColor="#1B4EA8" />
           <stop offset="55%" stopColor="#0D2C74" />
@@ -114,15 +129,41 @@ export const SkydiveEmblem: React.FC<SkydiveEmblemProps> = ({
         />
       </g>
 
-      {/* Steady centered deep-navy DockedCursor */}
-      <path
-        d={DOCKED_CURSOR_PATH}
-        transform="rotate(-12 61 60)"
-        fill={`url(#${arrowId})`}
-        stroke={active ? 'rgba(155, 227, 251, 0.52)' : 'rgba(200, 222, 241, 0.42)'}
-        strokeWidth="1.6"
-        strokeLinejoin="round"
+      {/* Luminous inner core pulse */}
+      <circle
+        className="skydive-core-sheen"
+        cx="60"
+        cy="60"
+        r="26"
+        fill={`url(#${coreSheenId})`}
+        style={{ transformOrigin: '60px 60px' }}
       />
+
+      {/* Orbital specular highlight arc */}
+      <circle
+        className="skydive-orbit-arc"
+        cx="60"
+        cy="60"
+        r="50"
+        stroke={`url(#${orbitArcId})`}
+        strokeWidth="2.6"
+        strokeLinecap="round"
+        strokeDasharray="52 264"
+        fill="none"
+        style={{ transformOrigin: '60px 60px' }}
+      />
+
+      {/* Steady centered deep-navy DockedCursor */}
+      <g className="skydive-cursor-glyph" style={{ transformOrigin: '61px 60px' }}>
+        <path
+          d={DOCKED_CURSOR_PATH}
+          transform="rotate(-12 61 60)"
+          fill={`url(#${arrowId})`}
+          stroke={active ? 'rgba(155, 227, 251, 0.52)' : 'rgba(200, 222, 241, 0.42)'}
+          strokeWidth="1.6"
+          strokeLinejoin="round"
+        />
+      </g>
     </svg>
   );
 };

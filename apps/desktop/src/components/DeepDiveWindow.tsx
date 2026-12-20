@@ -40,6 +40,11 @@ const labels: Record<string, string[]> = {
   cancel: ['Cancel', 'Bekor qilish', 'Отмена'],
   login_401: ['401 · Sign in to Gemini Minis first.', '401 · Avval Gemini Minis hisobiga kiring.', '401 · Войдите в Gemini Minis.'],
   limit_429: ['429 · Limit reached. Try again later.', '429 · Limit tugadi. Keyinroq urinib ko‘ring.', '429 · Лимит исчерпан. Повторите позже.'],
+  deepdive_limit: [
+    'Daily DeepDive limit reached (10 min/day on Free). Upgrade your plan or try tomorrow.',
+    'Bugungi DeepDive limiti tugadi (Tekin tarifda kuniga 10 daqiqa). Tarifni oshiring yoki ertaga urining.',
+    'Дневной лимит DeepDive исчерпан (10 мин/день на Free). Обновите тариф или попробуйте завтра.',
+  ],
   target_changed: ['Target changed. Select it again.', 'Nishon o‘zgardi. Qayta tanlang.', 'Цель изменилась. Выберите снова.'],
   handover: ['Select an isolated browser. Handle login and CAPTCHA yourself.', 'Ajratilgan brauzerni tanlang. Login va CAPTCHA’ni o‘zingiz bajaring.', 'Выберите отдельный браузер. Вход и CAPTCHA вручную.'],
   clarify: ['Please specify the action and target.', 'Amal va nishonni aniqlashtiring.', 'Уточните действие и цель.'],
@@ -85,7 +90,12 @@ export async function runDeepDiveVoiceTurn(params: {
   if (res.text) {
     onAudioCount?.();
   }
-  if (res.reason === 'login_401' || res.reason === 'limit_429' || res.reason === 'budget') {
+  if (
+    res.reason === 'login_401' ||
+    res.reason === 'limit_429' ||
+    res.reason === 'deepdive_limit' ||
+    res.reason === 'budget'
+  ) {
     return { kind: 'fatal', reason: res.reason };
   }
   const cleanText = (res.text || '').trim();
@@ -107,7 +117,12 @@ export async function runDeepDiveVoiceTurn(params: {
   if (isCurrent && !isCurrent()) return { kind: 'noise' };
   if (!started.id) {
     const reason = started.reason || 'unverified';
-    if (reason === 'login_401' || reason === 'limit_429' || reason === 'budget') {
+    if (
+      reason === 'login_401' ||
+      reason === 'limit_429' ||
+      reason === 'deepdive_limit' ||
+      reason === 'budget'
+    ) {
       return { kind: 'fatal', reason };
     }
     return { kind: 'error', reason };
@@ -571,7 +586,13 @@ export function DeepDiveWindow({
   useEffect(() => {
     if (!voiceMode || voice || sending || !visible || !state.id) return;
     if (!['ready', 'done', 'verified', 'check'].includes(state.phase)) return;
-    if (hint === 'login_401' || hint === 'limit_429' || hint === 'permission' || hint === 'budget') return;
+    if (
+      hint === 'login_401' ||
+      hint === 'limit_429' ||
+      hint === 'deepdive_limit' ||
+      hint === 'permission' ||
+      hint === 'budget'
+    ) return;
     const rearm = window.setTimeout(() => {
       if (
         voiceModeRef.current &&
@@ -601,8 +622,10 @@ export function DeepDiveWindow({
       state.phase === 'approval' ||
       state.reason === 'login_401' ||
       state.reason === 'limit_429' ||
+      state.reason === 'deepdive_limit' ||
       hint === 'login_401' ||
       hint === 'limit_429' ||
+      hint === 'deepdive_limit' ||
       hint === 'permission'
     ) {
       expand(true);
@@ -715,7 +738,7 @@ export function DeepDiveWindow({
       }}
       title={voiceMode || busy ? tr('stop') : 'DeepDive'}
     >
-      <SkydiveEmblem size={expanded ? 28 : 52} active animated={orbState !== 'idle'} />
+      <SkydiveEmblem size={expanded ? 28 : 52} active animated={orbState !== 'idle'} state={orbState} />
     </button>
   );
 
@@ -728,6 +751,7 @@ export function DeepDiveWindow({
             className="dd-orb-pill"
             data-testid="deepdive-orb-pill"
             data-orb-state={orbState}
+            data-status={statusPill}
           >
             {statusPill}
           </span>

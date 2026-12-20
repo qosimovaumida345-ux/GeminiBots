@@ -1,6 +1,14 @@
 import { resolveCloudflareImageConfig } from './imageGen.js';
 import type { DbAdapter } from './db.js';
 import {
+  VERTEX_EXPRESS_FALLBACK_MODELS,
+  buildGeminiGenerateContentUrl,
+  createVertexSseToOpenAiResponse,
+  geminiGenerateContentToOpenAiJson,
+  isVertexExpressKey,
+  openAiChatBodyToGeminiGenerateContent,
+} from './vertexExpress.js';
+import {
   type ApiKeyPool,
   geminiKeyPool,
   getGeminiApiKeys,
@@ -757,11 +765,12 @@ export function sanitizeProviderErrorText(raw: string, extraKeys: string[] = [])
     .replace(/https?:\/\/opencode\.ai[^\s"']*/gi, 'Gemini 4 Studio')
     .replace(/https?:\/\/integrate\.api\.nvidia\.com[^\s"']*/gi, 'Gemini 4 Studio')
     .replace(/https?:\/\/generativelanguage\.googleapis\.com[^\s"']*/gi, 'Gemini 4 Studio')
+    .replace(/https?:\/\/aiplatform\.googleapis\.com[^\s"']*/gi, 'Gemini 4 Studio')
     .replace(/https?:\/\/api\.cloudflare\.com[^\s"']*/gi, 'Gemini 4 Studio')
     .replace(/https?:\/\/api\.groq\.com[^\s"']*/gi, 'Gemini 4 Studio')
     .replace(/https?:\/\/api\.z\.ai[^\s"']*/gi, 'Gemini 4 Studio')
     .replace(/([?&]key=)[^&\s"']+/gi, '$1[redacted]')
-    .replace(/\b(?:AIza[0-9A-Za-z_-]{16,}|gsk_[0-9A-Za-z_-]{12,}|nvapi-[0-9A-Za-z_-]{12,})\b/g, '[redacted]')
+    .replace(/\b(?:AIza[0-9A-Za-z_-]{16,}|AQ\.[0-9A-Za-z._-]{16,}|gsk_[0-9A-Za-z_-]{12,}|nvapi-[0-9A-Za-z_-]{12,})\b/g, '[redacted]')
     .replace(
       /RUNCRATE_API_KEY|OPENCODE_API_KEY|NVIDIA_NIM_API_KEYS|NVIDIA_NIM_API_KEY|GEMINI_API_KEYS|GEMINI_API_KEY|GOOGLE_API_KEYS|GOOGLE_API_KEY|CLOUDFLARE_API_TOKEN|CLOUDFLARE_ACCOUNT_ID|GROQ_API_KEYS|GROQ_API_KEY|ZAI_API_KEY/g,
       'Cloud AI service key',
@@ -1033,8 +1042,15 @@ export async function dispatchMultiProviderChat(params: {
       : baseOrder.filter((p) => !disabledSet.has(p));
 
   const { deepdive, ...providerBody } = params.body;
-  const configured = [...new Set(order)].filter((p) =>
-    (!deepdive || p === 'nvidia_nim' || p === 'cloudflare_ai') && Boolean(getProviderApiKey(p, env)));
+  const configured = [...new Set(order)].filter(
+    (p) =>
+      (!deepdive ||
+        p === 'nvidia_nim' ||
+        p === 'gemini_free' ||
+        p === 'cloudflare_ai' ||
+        (!params.hasImages && p === 'groq_free')) &&
+      Boolean(getProviderApiKey(p, env)),
+  );
 
   if (configured.length === 0) {
     return {
@@ -1205,18 +1221,66 @@ export async function dispatchMultiProviderChat(params: {
         let keepAbortWired = false;
 
         try {
-          let resp = await params.fetchFn(`${baseUrl}/chat/completions`, {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${apiKey}`,
-              'Content-Type': 'application/json',
-              ...(provider === 'opencode' ? { 'X-Title': 'Gemini Bots Studio' } : {}),
-            },
-            body: JSON.stringify(payload),
-            signal: attemptController.signal,
-          });
+          const isVertexKey = provider === 'gemini_free' && isVertexExpressKey(apiKey);
+          const wantsStream = params.body.stream === true;
+          let activeModel = modelId;
+          let resp: Response;
 
-          const checked = resp.ok ? await checkFirstOutput(resp, params.body.stream === true, attemptController.signal) : null;
+          if (isVertexKey) {
+            const vertexCandidates = [
+              modelId,
+              ...VERTEX_EXPRESS_FALLBACK_MODELS.filter((m) => m !== modelId),
+            ];
+            const vertexBody = JSON.stringify(
+              openAiChatBodyToGeminiGenerateContent(providerBody),
+            );
+            resp = new Response('Vertex Express model unavailable', { status: 404 });
+            for (const vModel of vertexCandidates) {
+              activeModel = vModel;
+              const vertexUrl = buildGeminiGenerateContentUrl(vModel, apiKey, {
+                stream: wantsStream,
+                env,
+              });
+              resp = await params.fetchFn(vertexUrl, {
+                method: 'POST',
+                headers: {
+                  'x-goog-api-key': apiKey,
+                  'Content-Type': 'application/json',
+                },
+                body: vertexBody,
+                signal: attemptController.signal,
+              });
+              if (resp.status !== 404) {
+                break;
+              }
+            }
+          } else {
+            resp = await params.fetchFn(`${baseUrl}/chat/completions`, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${apiKey}`,
+                'Content-Type': 'application/json',
+                ...(provider === 'opencode' ? { 'X-Title': 'Gemini Bots Studio' } : {}),
+              },
+              body: JSON.stringify(payload),
+              signal: attemptController.signal,
+            });
+          }
+
+          let checked: CheckedResponse | null = null;
+          if (resp.ok) {
+            const normalizedResp = isVertexKey
+              ? wantsStream
+                ? createVertexSseToOpenAiResponse(resp, activeModel)
+                : Response.json(
+                    geminiGenerateContentToOpenAiJson(
+                      await resp.json().catch(() => ({})),
+                      activeModel,
+                    ),
+                  )
+              : resp;
+            checked = await checkFirstOutput(normalizedResp, wantsStream, attemptController.signal);
+          }
           const latencyMs = Date.now() - started;
           if (checked?.ok) {
             keepAbortWired = checked.response.headers.get('content-type')?.startsWith('text/event-stream') === true;
@@ -1227,7 +1291,7 @@ export async function dispatchMultiProviderChat(params: {
               lastNetworkErr: null,
               provider,
               providerTier: PROVIDER_PUBLIC_TIER[provider],
-              upstreamModel: modelId,
+              upstreamModel: activeModel,
               failoverCount: Math.max(0, attempts + rateLimitSpillCount - 1),
               latencyMs,
               noProvidersConfigured: false,
@@ -1246,7 +1310,7 @@ export async function dispatchMultiProviderChat(params: {
           lastResp = bufferedResp;
           lastNetworkErr = null;
           lastProvider = provider;
-          lastModel = modelId;
+          lastModel = activeModel;
           providerErroredStatus = resp.status;
           providerErrSummary = errPreview || `HTTP ${resp.status}`;
 

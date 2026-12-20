@@ -63,6 +63,7 @@ const FALLBACK_PLANS: CloudPlanTier[] = [
     price_uzs: 0,
     daily_token_limit: 5_000_000,
     daily_image_limit: 3,
+    daily_deepdive_minutes_limit: 10,
     multiplier_label: '',
   },
   {
@@ -72,6 +73,7 @@ const FALLBACK_PLANS: CloudPlanTier[] = [
     price_uzs: 20_000,
     daily_token_limit: 25_000_000,
     daily_image_limit: 20,
+    daily_deepdive_minutes_limit: 60,
     multiplier_label: '',
   },
   {
@@ -81,6 +83,7 @@ const FALLBACK_PLANS: CloudPlanTier[] = [
     price_uzs: 100_000,
     daily_token_limit: 125_000_000,
     daily_image_limit: 60,
+    daily_deepdive_minutes_limit: 240,
     multiplier_label: '5x Pro',
   },
   {
@@ -90,6 +93,7 @@ const FALLBACK_PLANS: CloudPlanTier[] = [
     price_uzs: 200_000,
     daily_token_limit: 500_000_000,
     daily_image_limit: 200,
+    daily_deepdive_minutes_limit: 600,
     multiplier_label: '20x Pro',
   },
 ];
@@ -629,6 +633,29 @@ export const SettingsView: React.FC<Props> = ({
         ? (imagesUsedToday / dailyImageLimit) * 100
         : 0;
   const clampedImagePercent = Math.min(100, Math.max(0, imagePercentUsed));
+  const tierFallbackDeepDiveMinutes: Record<string, number> = {
+    basic: 10,
+    pro: 60,
+    max: 240,
+    ultra: 600,
+  };
+  const dailyDeepDiveMinutesLimit =
+    cloudAccount?.daily_deepdive_minutes_limit ??
+    tierFallbackDeepDiveMinutes[cloudAccount?.plan_code || 'basic'] ??
+    10;
+  const dailyDeepDiveSecondsLimit =
+    cloudAccount?.daily_deepdive_seconds_limit ?? dailyDeepDiveMinutesLimit * 60;
+  const deepdiveSecondsUsedToday = cloudAccount?.deepdive_seconds_used_today ?? 0;
+  const deepdiveMinutesUsedToday = Math.round((deepdiveSecondsUsedToday / 60) * 10) / 10;
+  const deepdivePercentUsed =
+    cloudAccount?.deepdive_percent_used !== undefined &&
+    cloudAccount?.deepdive_percent_used !== null &&
+    Number.isFinite(Number(cloudAccount.deepdive_percent_used))
+      ? Number(cloudAccount.deepdive_percent_used)
+      : dailyDeepDiveSecondsLimit > 0
+        ? (deepdiveSecondsUsedToday / dailyDeepDiveSecondsLimit) * 100
+        : 0;
+  const clampedDeepDivePercent = Math.min(100, Math.max(0, deepdivePercentUsed));
 
   return (
     <div className="view-scroll">
@@ -709,6 +736,12 @@ export const SettingsView: React.FC<Props> = ({
                     </span>
                     <span className="badge ok">Nano Banana</span>
                   </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12.5 }} data-testid="deepdive-quota-usage-numbers">
+                    <span className="num-tabular privacy-sensitive">
+                      {deepdiveMinutesUsedToday.toFixed(1)} min DeepDive used today &middot; Unlimited quota active
+                    </span>
+                    <span className="badge ok">DeepDive</span>
+                  </div>
                 </div>
               ) : (
                 <div style={{ display: 'grid', gap: 10 }}>
@@ -787,6 +820,44 @@ export const SettingsView: React.FC<Props> = ({
                       />
                     </div>
                   </div>
+
+                  <div className="quota-meter-block">
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, fontSize: 12.5, flexWrap: 'wrap' }}>
+                      <span className="num-tabular privacy-sensitive" data-testid="deepdive-quota-usage-numbers">
+                        {deepdiveMinutesUsedToday.toFixed(1)} / {dailyDeepDiveMinutesLimit} min DeepDive today
+                      </span>
+                      <strong
+                        className="num-tabular privacy-sensitive"
+                        data-testid="deepdive-quota-percent-text"
+                        style={{
+                          color:
+                            clampedDeepDivePercent >= 95
+                              ? 'var(--danger)'
+                              : clampedDeepDivePercent >= 75
+                                ? 'var(--warn)'
+                                : 'var(--accent-blue)',
+                        }}
+                      >
+                        {deepdivePercentUsed.toFixed(0)}%
+                      </strong>
+                    </div>
+                    <div
+                      className="quota-progress-track"
+                      role="progressbar"
+                      aria-label="Daily DeepDive quota usage"
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={Math.round(clampedDeepDivePercent * 10) / 10}
+                      data-testid="deepdive-quota-progress-bar"
+                    >
+                      <div
+                        className={`quota-progress-fill ${
+                          clampedDeepDivePercent >= 95 ? 'danger' : clampedDeepDivePercent >= 75 ? 'warn' : ''
+                        }`}
+                        style={{ width: `${clampedDeepDivePercent}%` }}
+                      />
+                    </div>
+                  </div>
                 </div>
               )}
 
@@ -817,6 +888,8 @@ export const SettingsView: React.FC<Props> = ({
               const limitLabel = `${formatTokensCompact(tier.daily_token_limit)} ${t('settings.tokensPerDay')}`;
               const imageCap =
                 tier.daily_image_limit ?? tierFallbackImages[tier.code] ?? 3;
+              const deepDiveCap =
+                tier.daily_deepdive_minutes_limit ?? tierFallbackDeepDiveMinutes[tier.code] ?? 10;
               const cleanMult = formatTierMultiplier(tier.multiplier_label);
               const priceText =
                 tier.code === 'basic' && (!tier.price_label || /^(tekin|free)$/i.test(tier.price_label.trim()))
@@ -836,7 +909,7 @@ export const SettingsView: React.FC<Props> = ({
                     {priceText}
                   </div>
                   <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                    {limitLabel} &middot; {imageCap} {t('settings.imagesPerDay')}
+                    {limitLabel} &middot; {imageCap} {t('settings.imagesPerDay')} &middot; {deepDiveCap} {t('settings.deepDivePerDay')}
                     {cleanMult ? ` · ${cleanMult}` : ''}
                   </div>
                 </div>

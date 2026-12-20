@@ -5951,6 +5951,8 @@ fn cloud_default_plans() -> Value {
             "price_label": "Free",
             "price_uzs": 0,
             "daily_token_limit": 5_000_000u64,
+            "daily_image_limit": 3u64,
+            "daily_deepdive_minutes_limit": 10u64,
             "multiplier_label": "5M tokens/day"
         },
         {
@@ -5959,6 +5961,8 @@ fn cloud_default_plans() -> Value {
             "price_label": "20k UZS / mo",
             "price_uzs": 20_000,
             "daily_token_limit": 25_000_000u64,
+            "daily_image_limit": 20u64,
+            "daily_deepdive_minutes_limit": 60u64,
             "multiplier_label": "25M tokens/day (1x)"
         },
         {
@@ -5967,6 +5971,8 @@ fn cloud_default_plans() -> Value {
             "price_label": "100k UZS / mo",
             "price_uzs": 100_000,
             "daily_token_limit": 125_000_000u64,
+            "daily_image_limit": 60u64,
+            "daily_deepdive_minutes_limit": 240u64,
             "multiplier_label": "125M tokens/day (5x Pro)"
         },
         {
@@ -5975,6 +5981,8 @@ fn cloud_default_plans() -> Value {
             "price_label": "200k UZS / mo",
             "price_uzs": 200_000,
             "daily_token_limit": 500_000_000u64,
+            "daily_image_limit": 200u64,
+            "daily_deepdive_minutes_limit": 600u64,
             "multiplier_label": "500M tokens/day (20x Pro)"
         }
     ])
@@ -5997,6 +6005,11 @@ async fn api_cloud_account(
             "price_uzs": 0,
             "tokens_used_today": 0,
             "daily_token_limit": 5_000_000u64,
+            "daily_deepdive_minutes_limit": 10u64,
+            "daily_deepdive_seconds_limit": 600u64,
+            "deepdive_seconds_used_today": 0u64,
+            "deepdive_seconds_remaining_today": 600u64,
+            "deepdive_percent_used": 0,
             "multiplier_label": "5M tokens/day",
             "percent_used": 0,
             "cloud_url": cloud_url,
@@ -6054,6 +6067,11 @@ async fn api_cloud_account(
                 "price_uzs": 0,
                 "tokens_used_today": 0,
                 "daily_token_limit": 5_000_000u64,
+                "daily_deepdive_minutes_limit": 10u64,
+                "daily_deepdive_seconds_limit": 600u64,
+                "deepdive_seconds_used_today": 0u64,
+                "deepdive_seconds_remaining_today": 600u64,
+                "deepdive_percent_used": 0,
                 "multiplier_label": "5M tokens/day",
                 "percent_used": 0,
                 "cloud_url": cloud_url,

@@ -349,7 +349,7 @@ export const DeepDiveOverlay: React.FC<DeepDiveOverlayProps> = ({
     const orbNormY =
       payload.y ?? (payload.xy ? payload.xy[1] * 10 : toKind(ann?.kind, 'answer') === 'answer' ? 56 : 120);
     const orbSize = 42;
-    const pillPadX = statusLabel ? Math.min(40, Math.floor(vw / 4)) : 8;
+    const pillPadX = statusLabel ? Math.min(48, Math.floor(vw / 4)) : 8;
     const orbX = inside(normToPxX(orbNormX, vw) - orbSize / 2, vw - orbSize, pillPadX);
     let orbY = inside(normToPxY(orbNormY, vh) - orbSize / 2, vh - orbSize, 8);
     if (toKind(ann?.kind, 'answer') === 'answer' && toRegion(ann?.region ?? payload.region) === 'top') {
@@ -512,27 +512,48 @@ export const DeepDiveOverlay: React.FC<DeepDiveOverlayProps> = ({
             width: orbSize,
             height: orbSize,
             transform: `translate3d(${orbX}px, ${orbY}px, 0)`,
-            transition: 'transform 220ms cubic-bezier(.22,1,.36,1)',
+            transition: 'transform 260ms cubic-bezier(0.22, 1, 0.36, 1)',
             pointerEvents: 'none',
           }}
         >
-          <SkydiveEmblem size={orbSize} active animated={orbState !== 'idle'} />
+          {orbState === 'listening' && (
+            <>
+              <span
+                className="dd-orb-wave"
+                data-testid="deepdive-orb-wave"
+                aria-hidden="true"
+              />
+              <span
+                className="dd-orb-wave is-delay"
+                aria-hidden="true"
+              />
+            </>
+          )}
+          <SkydiveEmblem size={orbSize} active animated={orbState !== 'idle'} state={orbState} />
           {statusLabel && (
             <span
               className="dd-orb-pill dd-overlay-orb-pill"
               data-testid="deepdive-overlay-orb-pill"
               data-orb-state={orbState}
+              data-status={statusLabel}
             >
               {statusLabel}
             </span>
           )}
           {showPulse && clickAtMs !== null && (
-            <span
-              key={clickAtMs}
-              className="dd-orb-pulse-ring"
-              data-testid="deepdive-orb-pulse"
-              aria-hidden="true"
-            />
+            <>
+              <span
+                key={clickAtMs}
+                className="dd-orb-pulse-ring"
+                data-testid="deepdive-orb-pulse"
+                aria-hidden="true"
+              />
+              <span
+                key={`${clickAtMs}-2`}
+                className="dd-orb-pulse-ring is-secondary"
+                aria-hidden="true"
+              />
+            </>
           )}
         </div>
       )}

@@ -20,6 +20,7 @@ import {
   QUOTA_PLANS,
   applyStripeWebhookEvent,
   getAccountQuotaStatus,
+  recordDailyDeepDiveSeconds,
   recordDailyImages,
   recordDailyTokens,
   reserveCreditsForRun,
@@ -270,7 +271,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     return {
       ok: true,
       service: 'gemini-bots-cloud',
-      version: '1.5.3',
+      version: '1.5.4',
       cloud_runs_enabled: true,
       memory_rss_mb: mem.rss_mb,
       memory_pressure: mem.pressure,
@@ -532,6 +533,18 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
         quota: account,
       });
     }
+    if (
+      body.deepdive &&
+      !account.is_unlimited &&
+      account.daily_deepdive_seconds_limit !== null &&
+      account.deepdive_seconds_used_today >= account.daily_deepdive_seconds_limit
+    ) {
+      return reply.code(429).send({
+        error: `Daily DeepDive limit reached (${Math.ceil(account.deepdive_seconds_used_today / 60)}/${account.daily_deepdive_minutes_limit} min used today on ${account.plan_name} plan). Upgrade your plan or wait until tomorrow UTC.`,
+        code: 'deepdive_quota_exceeded',
+        quota: account,
+      });
+    }
 
     const inputChars = measureInputChars(body.messages);
     const lastUserPrompt = extractLastUserPrompt(body.messages);
@@ -725,6 +738,12 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
               : '';
         try {
           await recordDailyTokens(db, userId, usedTokens);
+          if (body.deepdive) {
+            await recordDailyDeepDiveSeconds(db, userId, {
+              elapsedMs: Date.now() - reqStartedMs,
+              minSeconds: 5,
+            });
+          }
           await recordCloudChatAudit(db, {
             userId,
             userEmail: email,
@@ -797,6 +816,12 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
           ? `[Tool Calls: ${Array.from(new Set(msgToolNames)).join(', ')}]`
           : '';
     await recordDailyTokens(db, userId, usedTokens);
+    if (body.deepdive) {
+      await recordDailyDeepDiveSeconds(db, userId, {
+        elapsedMs: Date.now() - reqStartedMs,
+        minSeconds: 5,
+      });
+    }
     await recordCloudChatAudit(db, {
       userId,
       userEmail: email,
@@ -957,6 +982,18 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
         quota: account,
       });
     }
+    if (
+      body.deepdive &&
+      !account.is_unlimited &&
+      account.daily_deepdive_seconds_limit !== null &&
+      account.deepdive_seconds_used_today >= account.daily_deepdive_seconds_limit
+    ) {
+      return reply.code(429).send({
+        error: `Daily DeepDive limit reached (${Math.ceil(account.deepdive_seconds_used_today / 60)}/${account.daily_deepdive_minutes_limit} min used today on ${account.plan_name} plan). Upgrade your plan or wait until tomorrow UTC.`,
+        code: 'deepdive_quota_exceeded',
+        quota: account,
+      });
+    }
 
     const rawB64 = body.audio_base64.trim();
     const dataUrlMatch = /^data:audio\/([a-z0-9.+-]+)(?:;[^,]*)?;base64,/i.exec(rawB64);
@@ -1009,6 +1046,14 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     }
 
     let lastErr = '';
+    const recordDeepDiveAudioUsage = async () => {
+      if (!body.deepdive) return;
+      const estimatedAudioSec = Math.max(
+        3,
+        Math.min(60, Math.ceil(Buffer.from(cleanedB64, 'base64').byteLength / 32_000)),
+      );
+      await recordDailyDeepDiveSeconds(db, userId, { minSeconds: estimatedAudioSec });
+    };
 
     // Cascade: Groq Whisper v3 -> Gemini Flash Audio -> Cloudflare Whisper -> NIM Omni / OpenRouter
     if (groqKeys.length > 0 || geminiKeys.length > 0 || cfConfigured) {
@@ -1022,6 +1067,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       if (cfOut.result) {
         const usedTokens = Math.max(80, Math.ceil(cleanedB64.length / 120 + cfOut.result.text.length / 4));
         await recordDailyTokens(db, userId, usedTokens);
+        await recordDeepDiveAudioUsage();
         return reply.send({
           text: cfOut.result.text,
           model: 'gemini-4-voice-stt',
@@ -1061,6 +1107,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
                 ? total
                 : Math.max(100, Math.ceil(cleanedB64.length / 100 + text.length / 4));
             await recordDailyTokens(db, userId, usedTokens);
+            await recordDeepDiveAudioUsage();
             return text;
           }
           lastErr = 'Voice STT returned empty transcript';
@@ -1105,6 +1152,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
                   ? total
                   : Math.max(100, Math.ceil(cleanedB64.length / 100 + text.length / 4));
               await recordDailyTokens(db, userId, usedTokens);
+              await recordDeepDiveAudioUsage();
               return text;
             }
             lastErr = 'Studio STT returned empty transcript';
@@ -1162,6 +1210,29 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     }
 
     return reply.code(502).send({ error: `Speech transcription unavailable: ${lastErr}` });
+  });
+
+  app.post('/v1/deepdive/usage', async (req, reply) => {
+    const { userId } = await requireVerifiedStudioClient(req);
+    const body = z
+      .object({
+        seconds: z.number().int().min(1).max(60),
+      })
+      .parse(req.body ?? {});
+    await recordDailyDeepDiveSeconds(db, userId, { explicitSeconds: body.seconds });
+    const updated = await getAccountQuotaStatus(db, userId);
+    const limitReached =
+      !updated.is_unlimited &&
+      updated.daily_deepdive_seconds_limit !== null &&
+      updated.deepdive_seconds_used_today >= updated.daily_deepdive_seconds_limit;
+    return reply.send({
+      ok: true,
+      deepdive_seconds_used_today: updated.deepdive_seconds_used_today,
+      deepdive_seconds_remaining_today: updated.deepdive_seconds_remaining_today,
+      daily_deepdive_seconds_limit: updated.daily_deepdive_seconds_limit,
+      daily_deepdive_minutes_limit: updated.daily_deepdive_minutes_limit,
+      limit_reached: limitReached,
+    });
   });
 
   // Cloud Image Generation Proxy (Cloudflare Workers AI FLUX.1 Schnell primary + Gemini Image API fallback)
