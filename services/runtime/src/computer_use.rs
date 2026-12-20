@@ -5606,6 +5606,73 @@ pub fn capture_desktop_screen(
     }
 }
 
+pub fn send_vk_tap_global(vk: u16) -> Result<()> {
+    #[cfg(windows)]
+    {
+        return win32_desktop::send_vk_tap_global_impl(vk);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = vk;
+        Err(anyhow!("Global key injection is only supported on Windows"))
+    }
+}
+
+pub fn send_unicode_text_global(text: &str) -> Result<()> {
+    #[cfg(windows)]
+    {
+        return win32_desktop::send_unicode_text_via_sendinput(text, false);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        Err(anyhow!("Global text injection is only supported on Windows"))
+    }
+}
+
+pub fn send_hotkey_global(keys: &[String]) -> Result<()> {
+    #[cfg(windows)]
+    {
+        return win32_desktop::send_hotkey_combo(keys);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = keys;
+        Err(anyhow!("Global hotkey injection is only supported on Windows"))
+    }
+}
+
+pub fn send_wheel_atomic_restore(screen_x: i32, screen_y: i32, delta_y: i32) -> Result<()> {
+    #[cfg(windows)]
+    {
+        return win32_desktop::send_wheel_atomic_restore_impl(screen_x, screen_y, delta_y);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (screen_x, screen_y, delta_y);
+        Err(anyhow!("Global mouse wheel injection is only supported on Windows"))
+    }
+}
+
+pub fn open_external_url(raw_url: &str) -> Result<()> {
+    let parsed = url::Url::parse(raw_url.trim())
+        .map_err(|e| anyhow!("Invalid URL '{raw_url}': {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(anyhow!("Only http/https URLs may be opened externally"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(anyhow!("Refused URL with embedded credentials"));
+    }
+    #[cfg(windows)]
+    {
+        return win32_desktop::shell_execute_open(parsed.as_str(), None);
+    }
+    #[cfg(not(windows))]
+    {
+        Err(anyhow!("External URL launch is only supported on Windows"))
+    }
+}
+
 pub fn capture_desktop_region(region: CaptureRegion) -> Result<ScreenCaptureResult> {
     validate_capture_region(&region)?;
     #[cfg(windows)]
@@ -7203,7 +7270,7 @@ mod win32_desktop {
         }
     }
 
-    fn shell_execute_open(target: &str, args: Option<&str>) -> Result<()> {
+    pub(super) fn shell_execute_open(target: &str, args: Option<&str>) -> Result<()> {
         let op_w = to_wide("open");
         let tgt_w = to_wide(target);
         let args_w = args.map(to_wide);
@@ -7774,6 +7841,7 @@ mod win32_desktop {
             notifier,
             Some((rect.left, rect.top, 1.0, None)),
             hwnd as isize,
+            false,
         )?;
         if moved && action == "type_text" && !text.is_empty() {
             std::thread::sleep(Duration::from_millis(25));
@@ -7842,14 +7910,50 @@ mod win32_desktop {
             None,
             None,
             0,
+            false,
         )?;
+        Ok(())
+    }
+
+    pub(super) fn send_wheel_atomic_restore_impl(
+        screen_x: i32,
+        screen_y: i32,
+        delta_y: i32,
+    ) -> Result<()> {
+        let _ = send_real_mouse_move_and_action_smooth(
+            screen_x,
+            screen_y,
+            "scroll",
+            delta_y,
+            true,
+            None,
+            None,
+            0,
+            true,
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn send_vk_tap_global_impl(vk: u16) -> Result<()> {
+        let inputs = [make_vk_input(vk, false), make_vk_input(vk, true)];
+        let sent = unsafe {
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            )
+        };
+        if sent != inputs.len() as u32 {
+            return Err(format_win32_input_error("Global VK tap SendInput"));
+        }
         Ok(())
     }
 
     /// Moves the physical Win32 cursor smoothly via synchronous `SetCursorPos` steps (zero 0..65535 quantization),
     /// checking Stop (`abort_flag`), Escape delta, `steer_pending`, and active user drag (`GetAsyncKeyState`)
     /// on EVERY step, verifying exact final `(screen_x, screen_y)` and foreground/occlusion ownership before clicking.
-    /// Never pins the cursor, never returns it to home, and never sets `paused_by_user_takeover`.
+    /// When `restore_cursor` is true, performs an atomic instant `SetCursorPos -> SendInput -> sleep(4ms) -> restore orig`.
+    /// Never pins the cursor and never sets `paused_by_user_takeover`.
     /// Returns `Ok(true)` if the action executed, `Ok(false)` if halted cleanly for `steer_pending`.
     fn send_real_mouse_move_and_action_smooth(
         screen_x: i32,
@@ -7860,6 +7964,7 @@ mod win32_desktop {
         notifier: Option<&PreActionNotifier>,
         overlay_ctx: Option<(i32, i32, f64, Option<&str>)>,
         target_hwnd: isize,
+        restore_cursor: bool,
     ) -> Result<bool> {
         unsafe {
             let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
@@ -7908,6 +8013,113 @@ mod win32_desktop {
             }
             check_target_ownership()?;
 
+            let (ox, oy, cap_scale, win_title) = overlay_ctx.unwrap_or((vx, vy, 1.0, None));
+
+            if restore_cursor {
+                let mut orig_pt = POINT { x: 0, y: 0 };
+                let got_orig = GetCursorPos(&mut orig_pt) != 0;
+
+                if windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(screen_x, screen_y) == 0 {
+                    let _ = allow_uipi_fallback;
+                    return Err(format_win32_input_error("Atomic SetCursorPos"));
+                }
+                let make_btn = |flags: u32, data: u32| INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dx: 0,
+                            dy: 0,
+                            mouseData: data,
+                            dwFlags: flags,
+                            time: 0,
+                            dwExtraInfo: crate::skydive_native::SKYDIVE_INPUT_EVENT_TAG,
+                        },
+                    },
+                };
+                let mut action_inputs: Vec<INPUT> = Vec::new();
+                match action {
+                    "click" | "type_text" | "set_text" => {
+                        action_inputs.push(make_btn(MOUSEEVENTF_LEFTDOWN, 0));
+                        action_inputs.push(make_btn(MOUSEEVENTF_LEFTUP, 0));
+                    }
+                    "double_click" => {
+                        action_inputs.push(make_btn(MOUSEEVENTF_LEFTDOWN, 0));
+                        action_inputs.push(make_btn(MOUSEEVENTF_LEFTUP, 0));
+                        action_inputs.push(make_btn(MOUSEEVENTF_LEFTDOWN, 0));
+                        action_inputs.push(make_btn(MOUSEEVENTF_LEFTUP, 0));
+                    }
+                    "right_click" => {
+                        action_inputs.push(make_btn(MOUSEEVENTF_RIGHTDOWN, 0));
+                        action_inputs.push(make_btn(MOUSEEVENTF_RIGHTUP, 0));
+                    }
+                    "scroll" => {
+                        let wheel = (-delta_y).clamp(-2400, 2400) as i32 as u32;
+                        action_inputs.push(make_btn(MOUSEEVENTF_WHEEL, wheel));
+                    }
+                    _ => {}
+                }
+                if !action_inputs.is_empty() {
+                    if let Err(e) = check_cancelled("before atomic button down") {
+                        if got_orig {
+                            let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(
+                                orig_pt.x, orig_pt.y,
+                            );
+                        }
+                        return Err(e);
+                    }
+                    if steer_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                        if got_orig {
+                            let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(
+                                orig_pt.x, orig_pt.y,
+                            );
+                        }
+                        return Ok(false);
+                    }
+                    if let Err(e) = check_target_ownership() {
+                        if got_orig {
+                            let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(
+                                orig_pt.x, orig_pt.y,
+                            );
+                        }
+                        return Err(e);
+                    }
+                    let sent_act = SendInput(
+                        action_inputs.len() as u32,
+                        action_inputs.as_ptr(),
+                        std::mem::size_of::<INPUT>() as i32,
+                    );
+                    std::thread::sleep(Duration::from_millis(4));
+                    if got_orig {
+                        let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(
+                            orig_pt.x, orig_pt.y,
+                        );
+                    }
+                    if sent_act != action_inputs.len() as u32 {
+                        let _ = allow_uipi_fallback;
+                        return Err(format_win32_input_error("Atomic mouse action SendInput"));
+                    }
+                    if let Some(n) = notifier {
+                        n.record_agent_cursor_pos(screen_x, screen_y);
+                        if matches!(action, "click" | "double_click" | "right_click") {
+                            n.emit_cursor_step(
+                                screen_x,
+                                screen_y,
+                                ox,
+                                oy,
+                                cap_scale,
+                                win_title,
+                                action,
+                            );
+                        }
+                    }
+                } else if got_orig {
+                    let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(
+                        orig_pt.x, orig_pt.y,
+                    );
+                }
+                return Ok(true);
+            }
+
             let speed = notifier
                 .map(|n| n.cursor_speed())
                 .unwrap_or_else(|| "instant".into());
@@ -7925,7 +8137,6 @@ mod win32_desktop {
             } else {
                 (profile.duration_ms / (profile.steps as u64)).clamp(1, 15)
             };
-            let (ox, oy, cap_scale, win_title) = overlay_ctx.unwrap_or((vx, vy, 1.0, None));
 
             let outcome = run_cursor_interpolation_steps(
                 &path,
@@ -8167,7 +8378,7 @@ mod win32_desktop {
         }
     }
 
-    fn send_hotkey_combo(keys: &[String]) -> Result<()> {
+    pub(super) fn send_hotkey_combo(keys: &[String]) -> Result<()> {
         if keys.is_empty() {
             return Err(anyhow!("No keys specified for hotkey"));
         }
@@ -8734,7 +8945,7 @@ mod win32_desktop {
         )
     }
 
-    fn send_unicode_text_via_sendinput(text: &str, select_all_first: bool) -> Result<()> {
+    pub(super) fn send_unicode_text_via_sendinput(text: &str, select_all_first: bool) -> Result<()> {
         let flush_batch = |batch: &mut Vec<INPUT>| -> Result<()> {
             if batch.is_empty() {
                 return Ok(());
@@ -9537,6 +9748,10 @@ mod win32_desktop {
             };
 
             let (mx, my, mw, mh, mscale) = get_monitor_for_point(sx, sy);
+            let restore_cursor = args
+                .get("restore_cursor")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             if let Some(n) = notifier {
                 n.emit_pre_action_move(
                     (sx - mx).max(0),
@@ -9548,7 +9763,7 @@ mod win32_desktop {
                     prev_cap_scale,
                     None,
                 );
-                if action != "move_cursor" {
+                if action != "move_cursor" && !restore_cursor {
                     std::thread::sleep(Duration::from_millis(45));
                 }
             }
@@ -9567,6 +9782,7 @@ mod win32_desktop {
                 notifier,
                 Some((mx, my, prev_cap_scale, None)),
                 args.get("hwnd").and_then(|v| v.as_i64()).unwrap_or(0) as isize,
+                restore_cursor,
             )?;
             if moved && action == "type_text" {
                 let txt = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
@@ -9956,6 +10172,10 @@ mod win32_desktop {
             let win_h = (tw.rect.bottom - tw.rect.top).max(100);
             let use_real_mouse = !isolated
                 && args.get("real_mouse").and_then(|v| v.as_bool()) != Some(false);
+            let restore_cursor = args
+                .get("restore_cursor")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             if let (Some(sx), Some(sy)) = (
                 args.get("screen_x").and_then(|v| v.as_i64()),
                 args.get("screen_y").and_then(|v| v.as_i64()),
@@ -10010,6 +10230,7 @@ mod win32_desktop {
                             notifier,
                             Some((tw.rect.left, tw.rect.top, prev_cap_scale, Some(&tw.title))),
                             hwnd as isize,
+                            false,
                         )?;
                     } else {
                         let (cx, cy) = screen_to_client_point(hwnd, screen_cursor_x, screen_cursor_y);
@@ -10057,8 +10278,10 @@ mod win32_desktop {
                                         {
                                             return Err(anyhow!("target changed: focus or occlusion changed"));
                                         }
-                                        bring_window_foreground_with_attach(hwnd);
-                                        let _ = wait_until_foreground(hwnd, 180);
+                                        if !restore_cursor || !crate::skydive_native::is_foreground_hwnd(hwnd as isize) {
+                                            bring_window_foreground_with_attach(hwnd);
+                                            let _ = wait_until_foreground(hwnd, 180);
+                                        }
                                         let _ = send_real_mouse_move_and_action_smooth(
                                             cx,
                                             cy,
@@ -10068,6 +10291,7 @@ mod win32_desktop {
                                             notifier,
                                             Some((tw.rect.left, tw.rect.top, prev_cap_scale, Some(&tw.title))),
                                             hwnd as isize,
+                                            restore_cursor,
                                         )?;
                                     } else {
                                         let (hwnd_cx, hwnd_cy) = screen_to_client_point(hwnd, cx, cy);
@@ -10120,7 +10344,9 @@ mod win32_desktop {
                                 prev_cap_scale,
                                 Some(&tw.title),
                             );
-                            std::thread::sleep(Duration::from_millis(45));
+                            if !restore_cursor {
+                                std::thread::sleep(Duration::from_millis(45));
+                            }
                         }
                         let mut click_steered = false;
                         if use_real_mouse {
@@ -10130,8 +10356,10 @@ mod win32_desktop {
                             {
                                 return Err(anyhow!("target changed: focus or occlusion changed"));
                             }
-                            bring_window_foreground_with_attach(hwnd);
-                            let _ = wait_until_foreground(hwnd, 180);
+                            if !restore_cursor || !crate::skydive_native::is_foreground_hwnd(hwnd as isize) {
+                                bring_window_foreground_with_attach(hwnd);
+                                let _ = wait_until_foreground(hwnd, 180);
+                            }
                             let executed = send_real_mouse_move_and_action_smooth(
                                 screen_cursor_x,
                                 screen_cursor_y,
@@ -10141,6 +10369,7 @@ mod win32_desktop {
                                 notifier,
                                 Some((tw.rect.left, tw.rect.top, prev_cap_scale, Some(&tw.title))),
                                 hwnd as isize,
+                                restore_cursor,
                             )?;
                             if !executed {
                                 click_steered = true;
@@ -10397,6 +10626,7 @@ mod win32_desktop {
                                         notifier,
                                         Some((tw.rect.left, tw.rect.top, prev_cap_scale, Some(&tw.title))),
                                         hwnd as isize,
+                                        restore_cursor,
                                     )
                                 } else {
                                     Ok(true)
@@ -10588,7 +10818,9 @@ mod win32_desktop {
                             prev_cap_scale,
                             Some(&tw.title),
                         );
-                        std::thread::sleep(Duration::from_millis(30));
+                        if !restore_cursor {
+                            std::thread::sleep(Duration::from_millis(30));
+                        }
                     }
                     let mut scrolled_ok = false;
                     if use_real_mouse {
@@ -10601,6 +10833,7 @@ mod win32_desktop {
                             notifier,
                             Some((tw.rect.left, tw.rect.top, prev_cap_scale, Some(&tw.title))),
                             hwnd as isize,
+                            restore_cursor,
                         )
                         .is_ok_and(|did| did)
                         {

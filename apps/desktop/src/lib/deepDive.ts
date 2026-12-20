@@ -26,6 +26,7 @@ export interface DeepDiveOverlayPayload {
   y?: number;
   orb?: boolean;
   orb_state?: DeepDiveOrbState;
+  status_label?: string | null;
   follow?: boolean;
   pulse?: boolean;
   click_at_ms?: number | null;
@@ -45,6 +46,8 @@ export type DiveState = {
   id: string;
   phase: string;
   orb_state?: DeepDiveOrbState;
+  status_label?: string | null;
+  ai_cursor?: [number, number] | null;
   answer?: string;
   ink?: [number, number];
   click_at_ms?: number;
@@ -63,6 +66,133 @@ export type DiveState = {
   profile?: string;
   text?: string;
 };
+
+const TERMINAL_ORB_PHASES = new Set([
+  'idle',
+  'ready',
+  'done',
+  'stopped',
+  'verified',
+  'check',
+  'error',
+  'connecting',
+]);
+
+export function resolveOrbStatusLabel(
+  orbState: DeepDiveOrbState,
+  phase = '',
+  voice = '',
+  explicit?: string | null,
+): string {
+  if (phase === 'approval') return 'Approval';
+  if (voice === 'listening' || orbState === 'listening' || phase === 'listening') return 'Listening';
+  if (voice === 'audio' || orbState === 'model' || phase === 'thinking') return 'Thinking';
+  if (orbState === 'action' || phase === 'executing') return 'Working';
+  if (TERMINAL_ORB_PHASES.has(phase)) return '';
+  const clean = typeof explicit === 'string' ? explicit.trim() : '';
+  if (clean && !TERMINAL_ORB_PHASES.has(clean.toLowerCase())) return clean;
+  return '';
+}
+
+const NOISE_TAG_RE = /\[(?:noise|music|inaudible|silence|blank_audio|crosstalk|overlap)\]/giu;
+const STRAY_FILLER_RE = /^(?:u+h+|u+m+|e+|er+|a+h+|h+m+|m+|э+|а+|м+|гм)$/iu;
+
+export function isNoiseTranscript(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return true;
+  const withoutTags = trimmed.replace(NOISE_TAG_RE, ' ').trim();
+  if (!withoutTags) return true;
+  // Reject punctuation-only strings (no letters or digits in any script).
+  if (!/[\p{L}\p{N}]/u.test(withoutTags)) return true;
+  const normalizedWord = withoutTags.replace(/[\p{P}\p{S}\s]+/gu, '');
+  if (!normalizedWord) return true;
+  if (!/\s/u.test(withoutTags) && STRAY_FILLER_RE.test(normalizedWord)) return true;
+  return false;
+}
+
+const TOOL_JSON_KEY_RE = /"(?:action|thought)"\s*:/i;
+
+function stripBareActionJsonObjects(input: string): string {
+  let out = '';
+  let i = 0;
+  while (i < input.length) {
+    if (input[i] !== '{') {
+      out += input[i];
+      i += 1;
+      continue;
+    }
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let end = -1;
+    for (let j = i; j < input.length; j += 1) {
+      const ch = input[j];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === '{') {
+        depth += 1;
+      } else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          end = j;
+          break;
+        }
+      }
+    }
+    if (end === -1) {
+      const tail = input.slice(i);
+      if (TOOL_JSON_KEY_RE.test(tail)) {
+        break;
+      }
+      out += input[i];
+      i += 1;
+      continue;
+    }
+    const candidate = input.slice(i, end + 1);
+    if (TOOL_JSON_KEY_RE.test(candidate)) {
+      i = end + 1;
+    } else {
+      out += candidate;
+      i = end + 1;
+    }
+  }
+  return out;
+}
+
+export function sanitizeDeepDiveDisplayText(text: string): string {
+  if (!text) return '';
+  let cleaned = text
+    .replace(/<think\b[^>]*>[\s\S]*?<\/think>/gi, '')
+    .replace(/<think\b[^>]*>[\s\S]*$/gi, '')
+    .replace(/<tool_call\b[^>]*>[\s\S]*?<\/tool_call>/gi, '')
+    .replace(/<tool_call\b[^>]*>[\s\S]*$/gi, '');
+
+  // Strip fenced blocks containing model action/thought JSON payloads.
+  cleaned = cleaned.replace(/```(?:json)?\s*([\s\S]*?)```/gi, (full, body: string) =>
+    TOOL_JSON_KEY_RE.test(body) ? '' : full,
+  );
+  // Strip unclosed trailing fenced JSON block with action/thought keys.
+  cleaned = cleaned.replace(/```(?:json)?\s*([\s\S]*)$/gi, (full, body: string) =>
+    TOOL_JSON_KEY_RE.test(body) ? '' : full,
+  );
+
+  cleaned = stripBareActionJsonObjects(cleaned);
+
+  return cleaned
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
 
 export function resolveOrbState(
   phase: string,
@@ -95,11 +225,10 @@ export function isFreshClickPulse(
   );
 }
 
-// A pause ends a recording candidate, never an action. Review is mandatory even
-// when the microphone hears a grammatical command from another speaker.
+// Snappy turn boundary without cutting mid-sentence during brief pauses.
 export function acousticEnd(speechMs: number, weakTail: boolean, pauses: number) {
-  if (speechMs < 650 || weakTail || pauses > 0) return 1550;
-  return 1200;
+  if (speechMs < 650 || weakTail || pauses > 0) return 1100;
+  return 850;
 }
 
 export function reviewSpeech(text: string, uncertain = false): 'repeat' | 'continue' | 'review' {

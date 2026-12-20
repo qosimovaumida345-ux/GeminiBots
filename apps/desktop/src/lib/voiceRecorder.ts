@@ -458,10 +458,10 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
   try {
     stream = await navigator.mediaDevices.getUserMedia({
       audio: {
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
         channelCount: 1,
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: true,
       },
     });
   } catch (err: any) {
@@ -492,9 +492,9 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
   const silentSink = audioCtx.createGain();
   silentSink.gain.value = 0;
 
-  const silenceThreshold = options.silenceThreshold ?? 0.016;
-  const silenceDurationMs = options.silenceDurationMs ?? 950;
-  const minSpeechMs = options.minSpeechMs ?? 320;
+  const silenceThreshold = options.silenceThreshold ?? 0.011;
+  const silenceDurationMs = options.silenceDurationMs ?? 780;
+  const minSpeechMs = options.minSpeechMs ?? 280;
   const sampleRate = audioCtx.sampleRate || 48000;
 
   let active = true;
@@ -509,17 +509,25 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
   let tail = 0;
   let committed = false;
   const preRoll:Float32Array[]=[];
+  const resetUtteranceState = () => {
+    inSpeech = false;
+    speechStartedAt = 0;
+    lastVoiceAt = 0;
+    chunks = [];
+    pauses = 0;
+    voiced = 0;
+    tail = 0;
+  };
   const flushUtterance = (endedAt: number) => {
     if (options.oneTurn && committed) return;
     const durationMs = endedAt - speechStartedAt;
     const enough = inSpeech && voiced >= 2;
     if (options.oneTurn && (!enough || durationMs < minSpeechMs)) {
-      inSpeech=false; chunks=[]; voiced=0;
+      resetUtteranceState();
       return;
     }
     const captured = chunks;
-    inSpeech = false;
-    chunks = [];
+    resetUtteranceState();
     if (durationMs < minSpeechMs || captured.length === 0) return;
 
     const totalLen = captured.reduce((acc, c) => acc + c.length, 0);
@@ -604,6 +612,9 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
     stop: async () => {
       if (!active) return;
       active = false;
+      committed = true;
+      resetUtteranceState();
+      preRoll.length = 0;
       try {
         processor.disconnect();
         analyser.disconnect();

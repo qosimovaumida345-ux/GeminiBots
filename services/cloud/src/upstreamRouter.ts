@@ -1,6 +1,17 @@
 import { resolveCloudflareImageConfig } from './imageGen.js';
 import type { DbAdapter } from './db.js';
 import {
+  type ApiKeyPool,
+  geminiKeyPool,
+  getGeminiApiKeys,
+  getGroqApiKeys,
+  getNimApiKeys,
+  groqKeyPool,
+  nimKeyPool,
+  parseRetryAfterHeaderMs,
+  redactSecretValues,
+} from './keyPool.js';
+import {
   applySafeSamplingDefaults,
   buildNimUpstreamPayload,
   GEMINI_4_NIM_MODEL_MAP,
@@ -15,6 +26,7 @@ import {
 
 export type UpstreamProviderId =
   | 'nvidia_nim'
+  | 'gemini_free'
   | 'cloudflare_ai'
   | 'groq_free'
   | 'zai_free'
@@ -23,6 +35,7 @@ export type PublicProviderTier = 'tier2-relay' | 'tier3-core';
 
 export const ALL_UPSTREAM_PROVIDERS: UpstreamProviderId[] = [
   'nvidia_nim',
+  'gemini_free',
   'cloudflare_ai',
   'zai_free',
   'groq_free',
@@ -31,6 +44,7 @@ export const ALL_UPSTREAM_PROVIDERS: UpstreamProviderId[] = [
 
 export const DEFAULT_PROVIDER_RPM_LIMITS: Record<UpstreamProviderId, number> = {
   nvidia_nim: 36,
+  gemini_free: 60,
   cloudflare_ai: 300,
   zai_free: 60,
   groq_free: 30,
@@ -82,15 +96,24 @@ export interface ProviderHealthEntry {
   fail_count: number;
   success_count: number;
   last_latency_ms: number | null;
+  key_count?: number;
+  healthy_key_count?: number;
 }
 
 const PROVIDER_PUBLIC_TIER: Record<UpstreamProviderId, PublicProviderTier> = {
   nvidia_nim: 'tier3-core',
+  gemini_free: 'tier2-relay',
   cloudflare_ai: 'tier2-relay',
   zai_free: 'tier2-relay',
   groq_free: 'tier2-relay',
   opencode: 'tier2-relay',
 };
+
+export const GEMINI_FREE_MODELS = [
+  'gemini-3.8-flash',
+  'gemini-3.5-flash-lite',
+] as const;
+export const GEMINI_FREE_VISION_MODELS = [...GEMINI_FREE_MODELS] as const;
 
 export const CLOUDFLARE_AI_DEFAULT_MODEL = '@cf/google/gemma-4-26b-a4b-it';
 export const CLOUDFLARE_AI_FALLBACK_MODEL = '@cf/meta/llama-4-scout-17b-16e-instruct';
@@ -137,6 +160,10 @@ function stripBrandPrefix(model: string): string {
   return lower;
 }
 
+export function resolveGeminiFreeModels(_requestedModel: string, _hasImages = false): string[] {
+  return [...GEMINI_FREE_MODELS];
+}
+
 export function resolveCloudflareAiModels(_requestedModel: string, _hasImages = false): string[] {
   return [...CLOUDFLARE_AI_MODELS];
 }
@@ -181,6 +208,7 @@ export function getProviderModelCatalog(): Record<UpstreamProviderId, string[]> 
       ...NIM_FAILOVER_CHAIN,
       NIM_VISION_FALLBACK_MODEL,
     ]),
+    gemini_free: [...GEMINI_FREE_MODELS],
     cloudflare_ai: [...CLOUDFLARE_AI_MODELS],
     zai_free: [...ZAI_FREE_MODELS],
     groq_free: [...GROQ_FREE_MODELS],
@@ -429,8 +457,9 @@ export class ProviderRateLimiter {
     this.limits = { ...DEFAULT_PROVIDER_RPM_LIMITS, ...limits };
   }
 
-  private refill(provider: UpstreamProviderId, nowMs: number): TokenBucketState {
-    const rpm = Math.max(1, this.limits[provider] ?? DEFAULT_PROVIDER_RPM_LIMITS[provider]);
+  private refill(provider: UpstreamProviderId, nowMs: number, multiplier = 1): TokenBucketState {
+    const scale = Math.max(1, Math.floor(multiplier));
+    const rpm = Math.max(1, (this.limits[provider] ?? DEFAULT_PROVIDER_RPM_LIMITS[provider]) * scale);
     let state = this.buckets.get(provider);
     if (!state) {
       state = { tokens: rpm, lastRefillMs: nowMs };
@@ -445,8 +474,8 @@ export class ProviderRateLimiter {
     return state;
   }
 
-  tryConsume(provider: UpstreamProviderId, nowMs = Date.now(), cost = 1): boolean {
-    const state = this.refill(provider, nowMs);
+  tryConsume(provider: UpstreamProviderId, nowMs = Date.now(), cost = 1, multiplier = 1): boolean {
+    const state = this.refill(provider, nowMs, multiplier);
     if (state.tokens >= cost) {
       state.tokens -= cost;
       return true;
@@ -454,8 +483,8 @@ export class ProviderRateLimiter {
     return false;
   }
 
-  getAvailableTokens(provider: UpstreamProviderId, nowMs = Date.now()): number {
-    return this.refill(provider, nowMs).tokens;
+  getAvailableTokens(provider: UpstreamProviderId, nowMs = Date.now(), multiplier = 1): number {
+    return this.refill(provider, nowMs, multiplier).tokens;
   }
 
   reset(provider?: UpstreamProviderId): void {
@@ -547,6 +576,9 @@ export class ProviderCircuitBreaker {
         rec.lastError = null;
         rec.lastStatus = null;
       }
+      if (provider === 'nvidia_nim') nimKeyPool.reset();
+      if (provider === 'gemini_free') geminiKeyPool.reset();
+      if (provider === 'groq_free') groqKeyPool.reset();
       this.rateLimiter.reset(provider);
       return;
     }
@@ -555,6 +587,9 @@ export class ProviderCircuitBreaker {
       rec.lastError = null;
       rec.lastStatus = null;
     }
+    nimKeyPool.reset();
+    geminiKeyPool.reset();
+    groqKeyPool.reset();
     this.rateLimiter.reset();
   }
 
@@ -562,7 +597,11 @@ export class ProviderCircuitBreaker {
     const providers: UpstreamProviderId[] = [...ALL_UPSTREAM_PROVIDERS];
     return providers.map((provider) => {
       const rec = this.getOrCreate(provider);
-      const configured = Boolean(getProviderApiKey(provider, env));
+      const { keys, pool } = getProviderApiKeysAndPool(provider, env);
+      const keyStats = pool
+        ? pool.getStats(keys, nowMs)
+        : { total_keys: keys.length, healthy_keys: keys.length, cooling_keys: 0 };
+      const configured = keyStats.total_keys > 0;
       const open = rec.openedUntilMs > nowMs;
       return {
         provider,
@@ -575,29 +614,45 @@ export class ProviderCircuitBreaker {
         fail_count: rec.failCount,
         success_count: rec.successCount,
         last_latency_ms: rec.lastLatencyMs,
+        key_count: keyStats.total_keys,
+        healthy_key_count: keyStats.healthy_keys,
       };
     });
   }
+}
+
+function getProviderApiKeysAndPool(
+  provider: UpstreamProviderId,
+  env: NodeJS.ProcessEnv = process.env,
+): { keys: string[]; pool: ApiKeyPool | null } {
+  if (provider === 'gemini_free') {
+    return { keys: getGeminiApiKeys(env), pool: geminiKeyPool };
+  }
+  if (provider === 'groq_free') {
+    return { keys: getGroqApiKeys(env), pool: groqKeyPool };
+  }
+  if (provider === 'nvidia_nim') {
+    return { keys: getNimApiKeys(env), pool: nimKeyPool };
+  }
+  if (provider === 'cloudflare_ai') {
+    const cfCfg = resolveCloudflareImageConfig(env);
+    return { keys: cfCfg.accountId && cfCfg.apiToken ? [cfCfg.apiToken] : [], pool: null };
+  }
+  const val = provider === 'opencode' ? env.OPENCODE_API_KEY : env.ZAI_API_KEY;
+  const trimmed = val?.trim();
+  return { keys: trimmed && trimmed.length > 0 ? [trimmed] : [], pool: null };
 }
 
 export function getProviderApiKey(
   provider: UpstreamProviderId,
   env: NodeJS.ProcessEnv = process.env,
 ): string | null {
-  if (provider === 'cloudflare_ai') {
-    const cfCfg = resolveCloudflareImageConfig(env);
-    return cfCfg.accountId && cfCfg.apiToken ? cfCfg.apiToken : null;
+  const { keys, pool } = getProviderApiKeysAndPool(provider, env);
+  if (keys.length === 0) return null;
+  if (pool) {
+    return pool.getCandidateKeys(keys)[0] ?? null;
   }
-  const val =
-    provider === 'opencode'
-      ? env.OPENCODE_API_KEY
-      : provider === 'groq_free'
-        ? env.GROQ_API_KEY
-        : provider === 'zai_free'
-          ? env.ZAI_API_KEY
-          : env.NVIDIA_NIM_API_KEY;
-  const trimmed = val?.trim();
-  return trimmed && trimmed.length > 0 ? trimmed : null;
+  return keys[0] ?? null;
 }
 
 export function getProviderBaseUrl(
@@ -610,6 +665,8 @@ export function getProviderBaseUrl(
     raw =
       env.CLOUDFLARE_AI_BASE_URL ||
       `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(cfCfg.accountId)}/ai/v1`;
+  } else if (provider === 'gemini_free') {
+    raw = env.GEMINI_OPENAI_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta/openai';
   } else if (provider === 'groq_free') {
     raw = env.GROQ_BASE_URL || 'https://api.groq.com/openai/v1';
   } else if (provider === 'zai_free') {
@@ -686,21 +743,30 @@ function summarizeHtmlErrorText(raw: string): string {
   return full.length > 280 ? `${full.slice(0, 277)}...` : full;
 }
 
-export function sanitizeProviderErrorText(raw: string): string {
+export function sanitizeProviderErrorText(raw: string, extraKeys: string[] = []): string {
   const input = String(raw || '');
   const condensed = looksLikeHtmlErrorPayload(input) ? summarizeHtmlErrorText(input) : input;
-  return condensed
+  const activeSecrets = [
+    ...getGroqApiKeys(process.env),
+    ...getGeminiApiKeys(process.env),
+    ...getNimApiKeys(process.env),
+    ...extraKeys,
+  ];
+  return redactSecretValues(condensed, activeSecrets)
     .replace(/https?:\/\/api\.runcrate\.ai[^\s"']*/gi, 'Gemini 4 Studio')
     .replace(/https?:\/\/opencode\.ai[^\s"']*/gi, 'Gemini 4 Studio')
     .replace(/https?:\/\/integrate\.api\.nvidia\.com[^\s"']*/gi, 'Gemini 4 Studio')
+    .replace(/https?:\/\/generativelanguage\.googleapis\.com[^\s"']*/gi, 'Gemini 4 Studio')
     .replace(/https?:\/\/api\.cloudflare\.com[^\s"']*/gi, 'Gemini 4 Studio')
     .replace(/https?:\/\/api\.groq\.com[^\s"']*/gi, 'Gemini 4 Studio')
     .replace(/https?:\/\/api\.z\.ai[^\s"']*/gi, 'Gemini 4 Studio')
+    .replace(/([?&]key=)[^&\s"']+/gi, '$1[redacted]')
+    .replace(/\b(?:AIza[0-9A-Za-z_-]{16,}|gsk_[0-9A-Za-z_-]{12,}|nvapi-[0-9A-Za-z_-]{12,})\b/g, '[redacted]')
     .replace(
-      /RUNCRATE_API_KEY|OPENCODE_API_KEY|NVIDIA_NIM_API_KEY|CLOUDFLARE_API_TOKEN|CLOUDFLARE_ACCOUNT_ID|GROQ_API_KEY|ZAI_API_KEY/g,
+      /RUNCRATE_API_KEY|OPENCODE_API_KEY|NVIDIA_NIM_API_KEYS|NVIDIA_NIM_API_KEY|GEMINI_API_KEYS|GEMINI_API_KEY|GOOGLE_API_KEYS|GOOGLE_API_KEY|CLOUDFLARE_API_TOKEN|CLOUDFLARE_ACCOUNT_ID|GROQ_API_KEYS|GROQ_API_KEY|ZAI_API_KEY/g,
       'Cloud AI service key',
     )
-    .replace(/\b(?:runcrate|opencode|nvidia[_ -]?nim|cloudflare_ai|groq_free|zai_free)\b/gi, 'Gemini 4 Studio');
+    .replace(/\b(?:runcrate|opencode|nvidia[_ -]?nim|gemini_free|cloudflare_ai|groq_free|zai_free)\b/gi, 'Gemini 4 Studio');
 }
 
 function buildOpenAiCompatiblePayload(
@@ -766,18 +832,7 @@ export function parseRetryAfterMs(
   retryAfterHeader: string | null | undefined,
   maxCapMs = 1_500,
 ): number | null {
-  if (!retryAfterHeader) return null;
-  const trimmed = retryAfterHeader.trim();
-  if (!trimmed) return null;
-  const seconds = Number(trimmed);
-  if (Number.isFinite(seconds) && seconds >= 0) {
-    return Math.min(maxCapMs, Math.round(seconds * 1000));
-  }
-  const dateMs = Date.parse(trimmed);
-  if (Number.isFinite(dateMs)) {
-    return Math.min(maxCapMs, Math.max(0, dateMs - Date.now()));
-  }
-  return null;
+  return parseRetryAfterHeaderMs(retryAfterHeader, maxCapMs);
 }
 
 export function computeBackoffDelayMs(
@@ -1005,11 +1060,13 @@ export async function dispatchMultiProviderChat(params: {
   }
 
   // Soft RPM pacing: skip rate-capped providers without draining unused fallback buckets.
+  // Capacity scales linearly with configured key count for pooled providers.
   let rateLimitSpillCount = 0;
   if (!isPinned && candidateProviders.length > 1) {
-    const withTokens = candidateProviders.filter(
-      (p) => rateLimiter.getAvailableTokens(p, nowMs) >= 1,
-    );
+    const withTokens = candidateProviders.filter((p) => {
+      const keyCount = Math.max(1, getProviderApiKeysAndPool(p, env).keys.length);
+      return rateLimiter.getAvailableTokens(p, nowMs, keyCount) >= 1;
+    });
     if (withTokens.length > 0) {
       rateLimitSpillCount = candidateProviders.length - withTokens.length;
       candidateProviders = withTokens;
@@ -1038,22 +1095,27 @@ export async function dispatchMultiProviderChat(params: {
   for (let pIdx = 0; pIdx < candidateProviders.length; pIdx++) {
     const provider = candidateProviders[pIdx];
     const hasMoreProviders = pIdx + 1 < candidateProviders.length;
-    const apiKey = getProviderApiKey(provider, env);
-    if (!apiKey) continue;
+    const { keys: allKeys, pool } = getProviderApiKeysAndPool(provider, env);
+    if (allKeys.length === 0) continue;
+    const keyMultiplier = Math.max(1, allKeys.length);
+    const candidateKeys = pool ? pool.getCandidateKeys(allKeys, nowMs) : allKeys;
+    if (candidateKeys.length === 0) continue;
     const baseUrl = getProviderBaseUrl(provider, env);
     const defaultModels =
       provider === 'opencode'
         ? resolveOpenCodeModels(params.requestedModel, params.hasImages)
-        : provider === 'cloudflare_ai'
-          ? resolveCloudflareAiModels(params.requestedModel, params.hasImages)
-          : provider === 'groq_free'
-            ? resolveGroqFreeModels(params.requestedModel, params.hasImages)
-            : provider === 'zai_free'
-              ? resolveZaiFreeModels(params.requestedModel, params.hasImages)
-              : resolveNimFallbackModels(
-                  resolveNimUpstreamModel(params.requestedModel, params.hasImages),
-                  params.hasImages,
-                );
+        : provider === 'gemini_free'
+          ? resolveGeminiFreeModels(params.requestedModel, params.hasImages)
+          : provider === 'cloudflare_ai'
+            ? resolveCloudflareAiModels(params.requestedModel, params.hasImages)
+            : provider === 'groq_free'
+              ? resolveGroqFreeModels(params.requestedModel, params.hasImages)
+              : provider === 'zai_free'
+                ? resolveZaiFreeModels(params.requestedModel, params.hasImages)
+                : resolveNimFallbackModels(
+                    resolveNimUpstreamModel(params.requestedModel, params.hasImages),
+                    params.hasImages,
+                  );
     const ownCatalog = new Set(catalog[provider]);
     const otherCatalog = new Set(
       ALL_UPSTREAM_PROVIDERS.filter((p) => p !== provider).flatMap((p) => catalog[p]),
@@ -1066,6 +1128,8 @@ export async function dispatchMultiProviderChat(params: {
       params.hasImages &&
       rawUsableOverride &&
       ((provider === 'nvidia_nim' && !NIM_VISION_CAPABLE_MODELS.has(rawUsableOverride)) ||
+        (provider === 'gemini_free' &&
+          !(GEMINI_FREE_VISION_MODELS as readonly string[]).includes(rawUsableOverride)) ||
         (provider === 'cloudflare_ai' &&
           !(CLOUDFLARE_AI_VISION_MODELS as readonly string[]).includes(rawUsableOverride)) ||
         (provider === 'groq_free' &&
@@ -1082,6 +1146,7 @@ export async function dispatchMultiProviderChat(params: {
         : [usableOverride, ...defaultModels.filter((m) => m !== usableOverride)]
       : defaultModels;
 
+    const authFailedKeys = new Set<string>();
     let providerErroredStatus = 0;
     let providerErrSummary = '';
 
@@ -1091,52 +1156,164 @@ export async function dispatchMultiProviderChat(params: {
       const modelId = models[mIdx];
       const hasMoreModels = mIdx + 1 < models.length;
       if (params.signal?.aborted) break;
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) break;
-      if (!rateLimiter.tryConsume(provider, params.nowMs ?? Date.now())) {
+      const remainingAtModel = deadline - Date.now();
+      if (remainingAtModel <= 0) break;
+      const usableKeys = candidateKeys.filter((k) => !authFailedKeys.has(k));
+      if (usableKeys.length === 0) break;
+      if (!rateLimiter.tryConsume(provider, params.nowMs ?? Date.now(), 1, keyMultiplier)) {
         rateLimitSpillCount++;
         if (!lastResp) lastResp = Response.json({ error: providerFailureMessage(429) }, { status: 429 });
         break;
       }
-      attempts += 1;
-      const started = Date.now();
+
       const payload =
         provider === 'nvidia_nim'
           ? buildNimUpstreamPayload(providerBody, modelId, params.effectiveEffort)
           : buildOpenAiCompatiblePayload(providerBody, modelId, params.effectiveEffort, provider);
 
-      const attemptController = new AbortController();
-      const onOuterAbort = () => attemptController.abort(params.signal?.reason);
-      if (params.signal) {
-        if (params.signal.aborted) break;
-        params.signal.addEventListener('abort', onOuterAbort, { once: true });
-      }
-      const attemptTimeoutMs = Math.min(remaining, params.firstOutputTimeoutMs ?? Infinity, deep ? 18_000 : 12_000);
-      const attemptTimer = setTimeout(() => {
-        attemptController.abort(new Error(`Upstream attempt timed out after ${attemptTimeoutMs}ms`));
-      }, attemptTimeoutMs);
-      if (typeof (attemptTimer as any)?.unref === 'function') (attemptTimer as any).unref();
-      let keepAbortWired = false;
+      let breakModelLoop = false;
 
-      try {
-        let resp = await params.fetchFn(`${baseUrl}/chat/completions`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${apiKey}`,
-            'Content-Type': 'application/json',
-            ...(provider === 'opencode' ? { 'X-Title': 'Gemini Bots Studio' } : {}),
-          },
-          body: JSON.stringify(payload),
-          signal: attemptController.signal,
-        });
+      for (let kIdx = 0; kIdx < usableKeys.length; kIdx++) {
+        const apiKey = usableKeys[kIdx];
+        const hasMoreKeys = kIdx + 1 < usableKeys.length;
+        if (params.signal?.aborted) {
+          breakModelLoop = true;
+          break;
+        }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          breakModelLoop = true;
+          break;
+        }
 
-        const checked = resp.ok ? await checkFirstOutput(resp, params.body.stream === true, attemptController.signal) : null;
-        const latencyMs = Date.now() - started;
-        if (checked?.ok) {
-          keepAbortWired = checked.response.headers.get('content-type')?.startsWith('text/event-stream') === true;
-          params.breaker.recordSuccess(provider, latencyMs);
+        attempts += 1;
+        const started = Date.now();
+        const attemptController = new AbortController();
+        const onOuterAbort = () => attemptController.abort(params.signal?.reason);
+        if (params.signal) {
+          if (params.signal.aborted) {
+            breakModelLoop = true;
+            break;
+          }
+          params.signal.addEventListener('abort', onOuterAbort, { once: true });
+        }
+        const attemptTimeoutMs = Math.min(remaining, params.firstOutputTimeoutMs ?? Infinity, deep ? 18_000 : 12_000);
+        const attemptTimer = setTimeout(() => {
+          attemptController.abort(new Error(`Upstream attempt timed out after ${attemptTimeoutMs}ms`));
+        }, attemptTimeoutMs);
+        if (typeof (attemptTimer as any)?.unref === 'function') (attemptTimer as any).unref();
+        let keepAbortWired = false;
+
+        try {
+          let resp = await params.fetchFn(`${baseUrl}/chat/completions`, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${apiKey}`,
+              'Content-Type': 'application/json',
+              ...(provider === 'opencode' ? { 'X-Title': 'Gemini Bots Studio' } : {}),
+            },
+            body: JSON.stringify(payload),
+            signal: attemptController.signal,
+          });
+
+          const checked = resp.ok ? await checkFirstOutput(resp, params.body.stream === true, attemptController.signal) : null;
+          const latencyMs = Date.now() - started;
+          if (checked?.ok) {
+            keepAbortWired = checked.response.headers.get('content-type')?.startsWith('text/event-stream') === true;
+            pool?.recordSuccess(apiKey);
+            params.breaker.recordSuccess(provider, latencyMs);
+            return {
+              upstreamResp: checked.response,
+              lastNetworkErr: null,
+              provider,
+              providerTier: PROVIDER_PUBLIC_TIER[provider],
+              upstreamModel: modelId,
+              failoverCount: Math.max(0, attempts + rateLimitSpillCount - 1),
+              latencyMs,
+              noProvidersConfigured: false,
+            };
+          }
+
+          if (checked && !checked.ok) {
+            resp = new Response(checked.errorText, { status: checked.status });
+          }
+          const errPreview = await resp.text().catch(() => '');
+          const bufferedResp = new Response(errPreview, {
+            status: resp.status,
+            statusText: resp.statusText,
+            headers: resp.headers,
+          });
+          lastResp = bufferedResp;
+          lastNetworkErr = null;
+          lastProvider = provider;
+          lastModel = modelId;
+          providerErroredStatus = resp.status;
+          providerErrSummary = errPreview || `HTTP ${resp.status}`;
+
+          if ([401, 402, 403].includes(resp.status)) {
+            pool?.recordFailure(apiKey, resp.status, null, Date.now());
+            authFailedKeys.add(apiKey);
+            if (hasMoreKeys) continue;
+            breakModelLoop = true;
+            break;
+          }
+          if (resp.status === 429) {
+            pool?.recordFailure(
+              apiKey,
+              429,
+              parseRetryAfterHeaderMs(resp.headers.get('retry-after')),
+              Date.now(),
+            );
+            if (hasMoreKeys) continue;
+            if (deepdive) {
+              breakModelLoop = true;
+              break;
+            }
+            if ((hasMoreProviders || hasMoreModels) && !params.signal?.aborted) {
+              const delayMs = computeBackoffDelayMs(
+                transientRetryIdx,
+                resp.headers.get('retry-after'),
+                params.backoffOpts,
+              );
+              transientRetryIdx += 1;
+              await sleepWithAbort(delayMs, params.signal);
+            }
+            if (hasMoreProviders) breakModelLoop = true;
+            break;
+          }
+          if (resp.status === 503) {
+            pool?.recordFailure(
+              apiKey,
+              503,
+              parseRetryAfterHeaderMs(resp.headers.get('retry-after')),
+              Date.now(),
+            );
+            if (hasMoreKeys) continue;
+            if ((hasMoreProviders || hasMoreModels) && !params.signal?.aborted) {
+              const delayMs = computeBackoffDelayMs(
+                transientRetryIdx,
+                resp.headers.get('retry-after'),
+                params.backoffOpts,
+              );
+              transientRetryIdx += 1;
+              await sleepWithAbort(delayMs, params.signal);
+            }
+            break;
+          }
+          if (resp.status >= 500) {
+            pool?.recordFailure(apiKey, resp.status, null, Date.now());
+            if (hasMoreKeys) continue;
+            break;
+          }
+          if ([400, 422].includes(resp.status) && /tools?|function.call|stream_options|reasoning_effort|chat_template_kwargs/i.test(errPreview)) {
+            break;
+          }
+          if (shouldFailoverStatus(resp.status, errPreview, params.hasImages, hasMoreProviders)) {
+            break;
+          }
+          // Non-retriable client error (e.g. malformed messages payload)
           return {
-            upstreamResp: checked.response,
+            upstreamResp: bufferedResp,
             lastNetworkErr: null,
             provider,
             providerTier: PROVIDER_PUBLIC_TIER[provider],
@@ -1145,96 +1322,45 @@ export async function dispatchMultiProviderChat(params: {
             latencyMs,
             noProvidersConfigured: false,
           };
-        }
-
-        if (checked && !checked.ok) {
-          resp = new Response(checked.errorText, { status: checked.status });
-        }
-        const errPreview = await resp.text().catch(() => '');
-        const bufferedResp = new Response(errPreview, {
-          status: resp.status,
-          statusText: resp.statusText,
-          headers: resp.headers,
-        });
-        lastResp = bufferedResp;
-        lastNetworkErr = null;
-        lastProvider = provider;
-        lastModel = modelId;
-        providerErroredStatus = resp.status;
-        providerErrSummary = errPreview || `HTTP ${resp.status}`;
-
-        if ([401, 402, 403].includes(resp.status)) {
-          params.breaker.recordFailure(provider, resp.status, providerErrSummary);
-          break;
-        }
-        if (resp.status === 429) {
-          params.breaker.recordFailure(provider, resp.status, providerErrSummary);
-          if (deepdive) break;
-          if ((hasMoreProviders || hasMoreModels) && !params.signal?.aborted) {
-            const delayMs = computeBackoffDelayMs(
-              transientRetryIdx,
-              resp.headers.get('retry-after'),
-              params.backoffOpts,
-            );
-            transientRetryIdx += 1;
-            await sleepWithAbort(delayMs, params.signal);
+        } catch (err) {
+          if (params.signal?.aborted) {
+            lastNetworkErr = err;
+            breakModelLoop = true;
+            break;
           }
-          if (hasMoreProviders) break;
+          lastResp = null;
+          lastProvider = provider;
+          lastModel = modelId;
+          lastNetworkErr = attemptController.signal.reason ?? err;
+          if (attemptController.signal.aborted) {
+            pool?.recordFailure(apiKey, 0, null, Date.now());
+            providerErroredStatus = 504;
+            providerErrSummary = 'First output timed out';
+            if (hasMoreKeys) continue;
+            breakModelLoop = true;
+            break;
+          }
+          pool?.recordFailure(apiKey, 0, null, Date.now());
+          providerErroredStatus = 0;
+          providerErrSummary = String((err as any)?.message || err);
           continue;
-        }
-        if (resp.status === 503 && (hasMoreProviders || hasMoreModels) && !params.signal?.aborted) {
-          const delayMs = computeBackoffDelayMs(
-            transientRetryIdx,
-            resp.headers.get('retry-after'),
-            params.backoffOpts,
-          );
-          transientRetryIdx += 1;
-          await sleepWithAbort(delayMs, params.signal);
-          continue;
-        }
-        if ([400, 422].includes(resp.status) && /tools?|function.call|stream_options|reasoning_effort|chat_template_kwargs/i.test(errPreview)) {
-          continue;
-        }
-        if (shouldFailoverStatus(resp.status, errPreview, params.hasImages, hasMoreProviders)) {
-          continue;
-        }
-        // Non-retriable client error (e.g. malformed messages payload)
-        return {
-          upstreamResp: bufferedResp,
-          lastNetworkErr: null,
-          provider,
-          providerTier: PROVIDER_PUBLIC_TIER[provider],
-          upstreamModel: modelId,
-          failoverCount: Math.max(0, attempts + rateLimitSpillCount - 1),
-          latencyMs,
-          noProvidersConfigured: false,
-        };
-      } catch (err) {
-        if (params.signal?.aborted) {
-          lastNetworkErr = err;
-          break;
-        }
-        lastResp = null;
-        lastProvider = provider;
-        lastModel = modelId;
-        lastNetworkErr = attemptController.signal.reason ?? err;
-        if (attemptController.signal.aborted) {
-          providerErroredStatus = 504;
-          providerErrSummary = 'First output timed out';
-          break;
-        }
-        providerErroredStatus = 0;
-        providerErrSummary = String((err as any)?.message || err);
-        continue;
-      } finally {
-        clearTimeout(attemptTimer);
-        if (!keepAbortWired) {
-          params.signal?.removeEventListener('abort', onOuterAbort);
+        } finally {
+          clearTimeout(attemptTimer);
+          if (!keepAbortWired) {
+            params.signal?.removeEventListener('abort', onOuterAbort);
+          }
         }
       }
+
+      if (breakModelLoop) break;
     }
 
-    if (!params.signal?.aborted && (providerErroredStatus >= 500 || (providerErroredStatus === 0 && providerErrSummary))) {
+    if (
+      !params.signal?.aborted &&
+      ([401, 402, 403, 429].includes(providerErroredStatus) ||
+        providerErroredStatus >= 500 ||
+        (providerErroredStatus === 0 && providerErrSummary))
+    ) {
       params.breaker.recordFailure(provider, providerErroredStatus, providerErrSummary);
     }
   }

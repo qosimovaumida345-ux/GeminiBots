@@ -247,10 +247,9 @@ describe('Skydive UI & Codex Desktop Parity', () => {
     expect(overlayHtml).not.toContain('EXPIRED_DRAWING');
     expect(overlayHtml).toContain('data-cursor-speed="deliberate"');
     expect(overlayHtml).not.toContain('220ms');
-    expect(overlayHtml).toContain('data-testid="overlay-verification-badge"');
-    expect(overlayHtml).toContain('Verified · UIA');
-    expect(overlayHtml).toContain('data-testid="overlay-uipi-badge"');
-    expect(overlayHtml).toContain('UIPI Blocked');
+    expect(overlayHtml).not.toContain('computer-overlay-hud');
+    expect(overlayHtml).not.toContain('overlay-verification-badge');
+    expect(overlayHtml).not.toContain('overlay-uipi-badge');
     expect(overlayHtml.toLowerCase()).not.toContain('rainbow');
 
     expect(clampCaptionDurationMs(undefined)).toBe(6500);
@@ -277,7 +276,7 @@ describe('Skydive UI & Codex Desktop Parity', () => {
         }}
       />,
     );
-    expect(visionHtml).toContain('Vision');
+    expect(visionHtml).not.toContain('computer-overlay-hud');
 
     const idleCaptionHtml = renderToStaticMarkup(
       <ComputerOverlay

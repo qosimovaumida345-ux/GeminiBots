@@ -1366,6 +1366,19 @@ mod win_impl {
             ))
         }
 
+        pub fn try_fast_screen_grab_jpeg_with_bounds(
+            &mut self,
+            target_pt: Option<(i32, i32)>,
+            max_width: u32,
+            quality: u8,
+        ) -> Option<(String, i32, i32, u32, u32)> {
+            let (rgba, w, h, ox, oy, _capture_ms, _raw_backend) =
+                self.try_fast_screen_grab_rgba(target_pt)?;
+            let (url, _ow, _oh, _byte_len, _encode_ms, _) =
+                self.encode_rgba_fast(&rgba, w, h, max_width, quality)?;
+            Some((url, ox, oy, w, h))
+        }
+
         pub fn try_fast_screen_grab_jpeg(
             &mut self,
             max_width: u32,
@@ -1509,6 +1522,14 @@ impl PersistentNativeCapture {
         &mut self,
         _target_pt: Option<(i32, i32)>,
     ) -> Option<(Vec<u8>, u32, u32, i32, i32, u64, &'static str)> {
+        None
+    }
+    pub fn try_fast_screen_grab_jpeg_with_bounds(
+        &mut self,
+        _target_pt: Option<(i32, i32)>,
+        _max_width: u32,
+        _quality: u8,
+    ) -> Option<(String, i32, i32, u32, u32)> {
         None
     }
     pub fn try_fast_screen_grab_jpeg(

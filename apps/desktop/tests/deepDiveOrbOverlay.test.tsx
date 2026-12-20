@@ -4,9 +4,10 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { DeepDiveOverlay, readDeepDivePreviewFromSearch } from '../src/components/DeepDiveOverlay';
 import { DeepDiveInk } from '../src/components/DeepDiveInk';
-import { DeepDiveWindow } from '../src/components/DeepDiveWindow';
+import { DeepDiveWindow, runDeepDiveVoiceTurn } from '../src/components/DeepDiveWindow';
 import { ComputerOverlay } from '../src/components/ComputerOverlay';
 import { I18nProvider } from '../src/lib/i18n';
+import type { RuntimeApiClient } from '../src/lib/runtime';
 
 function countMatches(html: string, pattern: string): number {
   return html.split(pattern).length - 1;
@@ -124,9 +125,9 @@ describe('DeepDive orb & OpenSky overlay integration', () => {
       expect(leftMatch).toBeTruthy();
       tops.push(Number(topMatch![1]));
       lefts.push(Number(leftMatch![1]));
-      // Top region must clear the 64px top orb
+      // Top region must clear the orb + compact status pill beneath it (106px)
       if (region === 'top') {
-        expect(Number(topMatch![1])).toBeGreaterThanOrEqual(84);
+        expect(Number(topMatch![1])).toBeGreaterThanOrEqual(106);
       }
       // Clamped inside viewport
       expect(Number(leftMatch![1])).toBeGreaterThanOrEqual(8);
@@ -261,7 +262,7 @@ describe('DeepDive orb & OpenSky overlay integration', () => {
     expect(limit429).toContain('429');
   });
 
-  it('keeps ComputerOverlay free of blue border frame, takeover badge, and stale click ripples', () => {
+  it('keeps ComputerOverlay free of blue border frame, takeover badge, cluttered HUD, and stale click ripples', () => {
     const html = renderToStaticMarkup(
       <ComputerOverlay
         initialState={{
@@ -280,5 +281,147 @@ describe('DeepDive orb & OpenSky overlay integration', () => {
     expect(html).not.toContain('overlay-takeover-badge');
     expect(html).not.toContain('Paused — Mouse Takeover');
     expect(html).not.toContain('cursor-click-ripple');
+    expect(html).not.toContain('computer-overlay-hud');
+    expect(html).not.toContain('Esc × 2 to abort');
+  });
+
+  it('defaults DeepDiveWindow expanded with 60/40 budget, shows collapsed orb status pills, and auto-submits voice turns', async () => {
+    const defaultOpen = renderToStaticMarkup(
+      <I18nProvider>
+        <DeepDiveWindow initialState={{ id: 't1', phase: 'ready' }} />
+      </I18nProvider>,
+    );
+    expect(defaultOpen).toContain('data-testid="deepdive-input"');
+    expect(defaultOpen).toContain('data-testid="deepdive-mic"');
+    expect(defaultOpen).toContain('0/60 · 0/40');
+    expect(defaultOpen).not.toContain('0/12 · 0/6');
+
+    const idleCollapsed = renderToStaticMarkup(
+      <I18nProvider>
+        <DeepDiveWindow initialState={{ id: 't1', phase: 'ready' }} initialExpanded={false} />
+      </I18nProvider>,
+    );
+    expect(idleCollapsed).not.toContain('data-testid="deepdive-orb-pill"');
+
+    const expectedPills: Array<[string, 'listening' | 'model' | 'action', string]> = [
+      ['listening', 'listening', 'Listening'],
+      ['thinking', 'model', 'Thinking'],
+      ['executing', 'action', 'Working'],
+      ['approval', 'action', 'Approval'],
+    ];
+    for (const [phase, orbState, label] of expectedPills) {
+      const collapsedHtml = renderToStaticMarkup(
+        <I18nProvider>
+          <DeepDiveWindow
+            initialState={{ id: 't1', phase, orb_state: orbState }}
+            initialExpanded={false}
+          />
+        </I18nProvider>,
+      );
+      expect(collapsedHtml).toContain('data-testid="deepdive-orb-pill"');
+      expect(collapsedHtml).toContain(`>${label}</span>`);
+    }
+
+    const calls: Array<{ op: string; payload: Record<string, unknown> }> = [];
+    const mockClient = {
+      deepDive: async (op: string, payload: Record<string, unknown> = {}) => {
+        calls.push({ op, payload });
+        if (op === 'audio') return { id: 't1', phase: 'ready', text: 'Robloxni och' };
+        return { id: 't1', phase: 'thinking', orb_state: 'model', status_label: 'Thinking' };
+      },
+    } as unknown as RuntimeApiClient;
+
+    let audioCounted = 0;
+    let submittingCount = 0;
+    const ok = await runDeepDiveVoiceTurn({
+      client: mockClient,
+      id: 't1',
+      lang: 'uz',
+      wavBase64: 'UklGRg==',
+      hwnd: 123,
+      profile: '',
+      onAudioCount: () => {
+        audioCounted += 1;
+      },
+      onSubmitting: () => {
+        submittingCount += 1;
+      },
+    });
+    expect(ok.kind).toBe('submitted');
+    expect(audioCounted).toBe(1);
+    expect(submittingCount).toBe(1);
+    expect(calls).toEqual([
+      { op: 'audio', payload: { id: 't1', lang: 'uz', audio: 'UklGRg==' } },
+      { op: 'start', payload: { id: 't1', text: 'Robloxni och', source: 'voice_auto', hwnd: 123, profile: '' } },
+    ]);
+
+    calls.length = 0;
+    const noiseClient = {
+      deepDive: async (op: string) => ({ id: 't1', phase: 'ready', text: op === 'audio' ? '[noise]' : '' }),
+    } as unknown as RuntimeApiClient;
+    const noiseRes = await runDeepDiveVoiceTurn({
+      client: noiseClient,
+      id: 't1',
+      lang: 'uz',
+      wavBase64: 'UklGRg==',
+      hwnd: 0,
+      profile: '',
+    });
+    expect(noiseRes.kind).toBe('noise');
+
+    const winSrc = readFileSync('src/components/DeepDiveWindow.tsx', 'utf8');
+    expect(winSrc).toContain('expand(false)');
+    expect(winSrc).toContain("source: 'voice_auto'");
+    expect(winSrc).toContain('status_label: statusPill || null');
+    expect(winSrc).toContain('follow: false');
+    expect(winSrc).toContain('state.ai_cursor');
+    expect(winSrc).toMatch(/hasAiCursor\s*\?\s*false/);
+  });
+
+  it('renders DeepDiveOverlay Working pill under orb clearing top answer and strips raw JSON', () => {
+    const preview = readDeepDivePreviewFromSearch(
+      '?window=computer-overlay&dd_orb=1&dd_orb_state=action&dd_status=Working&dd_text=Tayyor',
+    );
+    expect(preview?.status_label).toBe('Working');
+    expect(preview?.orb).toBe(true);
+
+    const html = renderToStaticMarkup(
+      <DeepDiveOverlay
+        viewport={{ width: 1920, height: 1080, scaleFactor: 1 }}
+        initialPayload={{
+          id: 't1',
+          orb: true,
+          orb_state: 'action',
+          status_label: 'Working',
+          text: 'Roblox ochilyapti',
+          region: 'top',
+          annotation: { kind: 'answer', text: 'Roblox ochilyapti', region: 'top' },
+        }}
+      />,
+    );
+    expect(html).toContain('data-testid="deepdive-overlay-orb-pill"');
+    expect(html).toContain('>Working</span>');
+
+    const orbTransform = html.match(/translate3d\([\d.]+px,\s*([\d.]+)px,\s*0\)/);
+    expect(orbTransform).toBeTruthy();
+    const orbY = Number(orbTransform![1]);
+    expect(orbY + 72).toBeLessThanOrEqual(106);
+
+    const answerMatch = html.match(/data-testid="dd-annotation-answer"[^>]*top:([\d.]+)px/);
+    expect(answerMatch).toBeTruthy();
+    expect(Number(answerMatch![1])).toBeGreaterThanOrEqual(106);
+
+    const rawJsonHtml = renderToStaticMarkup(
+      <DeepDiveOverlay
+        viewport={{ width: 1280, height: 720, scaleFactor: 1 }}
+        initialPayload={{
+          id: 't2',
+          orb: false,
+          text: '```json\n{"thought":"open roblox","action":"navigate","target":"https://roblox.com"}\n```',
+          region: 'top',
+        }}
+      />,
+    );
+    expect(rawJsonHtml).toBe('');
   });
 });

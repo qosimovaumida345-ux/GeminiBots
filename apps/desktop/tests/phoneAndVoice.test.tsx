@@ -137,7 +137,8 @@ describe('v1.4.4 Skydive Computer Use, Live Voice & Android Phone Bridge', () =>
     expect(overlayHtml).not.toContain('Paused — Mouse Takeover');
     expect(overlayHtml).not.toContain('overlay-takeover-badge');
     expect(overlayHtml).not.toContain('glow-blue');
-    expect(overlayHtml).toContain('Esc × 2 to abort');
+    expect(overlayHtml).not.toContain('computer-overlay-hud');
+    expect(overlayHtml).not.toContain('Esc × 2 to abort');
 
     const panelHtml = renderToStaticMarkup(
       <BotDesktopPanel

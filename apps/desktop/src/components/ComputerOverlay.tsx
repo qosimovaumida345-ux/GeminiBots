@@ -414,10 +414,6 @@ export const ComputerOverlay: React.FC<{ initialState?: ComputerOverlayState }> 
     return null;
   }
 
-  const phaseLabel = getOverlayPhaseLabel(overlay.phase);
-  const botLabel = overlay.active_bot_name || overlay.active_bot;
-  const actionBadge = overlay.action_badge || overlay.action_summary;
-  const windowTitle = overlay.active_window_title || overlay.target_window;
   const normalizedAnnotations = activeAnnotations.map((ann) =>
     normalizeOverlayAnnotation(ann, annotOriginX, annotOriginY, annotDpr),
   );
@@ -664,70 +660,6 @@ export const ComputerOverlay: React.FC<{ initialState?: ComputerOverlayState }> 
       )}
 
       <div className="overlay-caption-anchor">
-        {!deepDiveActive && !overlay.skydive_live && overlay.active && (
-        <div className="computer-overlay-hud" data-testid="computer-overlay-hud">
-        <span className="overlay-status-dot blue" />
-        <strong>{botLabel || 'Gemini'}</strong>
-        <span className="overlay-phase-tag" data-testid="computer-overlay-phase-label">
-          {phaseLabel}
-        </span>
-        {(overlay.skydive_live || overlay.voice_hold_active) && (
-          <span className="skydive-voice-wave" aria-hidden="true">
-            <span />
-            <span />
-            <span />
-          </span>
-        )}
-        {overlay.active && (overlay.last_action_ms || overlay.last_capture_ms) ? (
-          <span className="overlay-action-pill num-tabular" data-testid="overlay-skydive-telemetry">
-            {overlay.stream_fps && overlay.stream_fps > 0
-              ? `${Math.round(overlay.stream_fps)} FPS`
-              : 'Live'}
-            {` · ${overlay.last_action_ms || overlay.last_capture_ms}ms`}
-            {overlay.active_gear ? ` · ${overlay.active_gear}` : ''}
-          </span>
-        ) : null}
-        {overlay.live_transcript && (
-          <span className="overlay-window-pill" data-testid="overlay-live-transcript">
-            {overlay.live_transcript}
-          </span>
-        )}
-        {overlay.uipi_blocked && (
-          <span className="overlay-uipi-badge" data-testid="overlay-uipi-badge">
-            UIPI Blocked
-          </span>
-        )}
-        {(overlay.verification_mode || overlay.verification_ok === true) && (
-          <span
-            className={`overlay-verify-mode ${overlay.verification_ok === true ? 'is-ok' : ''}`}
-            data-testid="overlay-verification-badge"
-          >
-            {overlay.verification_ok === true
-              ? overlay.verification_mode
-                ? `Verified · ${overlay.verification_mode.toUpperCase() === 'VISION' ? 'Vision' : overlay.verification_mode.toUpperCase()}`
-                : 'Verified'
-              : overlay.verification_mode?.toUpperCase() === 'VISION'
-                ? 'Vision'
-                : (overlay.verification_mode || 'UIA').toUpperCase()}
-          </span>
-        )}
-        {overlay.phase === 'verifying' && overlay.verification_ok !== true && (
-          <span className="overlay-action-pill">Verifying</span>
-        )}
-        {actionBadge && <span className="overlay-action-pill">{actionBadge}</span>}
-        {windowTitle && (
-          <span className="overlay-window-pill">{windowTitle}</span>
-        )}
-        {overlay.verification_ok === true && (
-          <span className="overlay-verify-ok">Verified Readback</span>
-        )}
-        {overlay.verification_ok === false && (
-          <span className="overlay-verify-fail">Verification Retry</span>
-        )}
-        <span className="overlay-action-pill">Esc × 2 to abort</span>
-        </div>
-
-        )}
         {showCaption && rawCaption && (
           <div role="status"
             className={`overlay-timed-caption tone-${(rawCaption.tone || 'info').toLowerCase()}`}

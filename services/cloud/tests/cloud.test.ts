@@ -739,7 +739,15 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       expect(q.tokens_used_today).toBe(321);
 
       // Missing keys return 503 cleanly without recording tokens
-      delete process.env.NVIDIA_NIM_API_KEY;
+      for (const k of Object.keys(process.env)) {
+        if (/^(?:NVIDIA_NIM_API_KEY|GEMINI_API_KEY|GOOGLE_API_KEY|GROQ_API_KEY)(?:S|_\d+)?$/.test(k)) {
+          delete process.env[k];
+        }
+      }
+      delete process.env.ZAI_API_KEY;
+      delete process.env.OPENCODE_API_KEY;
+      delete process.env.CLOUDFLARE_ACCOUNT_ID;
+      delete process.env.CLOUDFLARE_API_TOKEN;
       delete process.env.OPENROUTER_API_KEY;
       const missingNimPayload = { model: 'gemini-4-ultra', messages: [{ role: 'user', content: 'hi' }] };
       const missingNim = await app.inject({
@@ -2194,6 +2202,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
     const catalog = getProviderModelCatalog();
     expect(Object.keys(catalog)).toEqual([
       'nvidia_nim',
+      'gemini_free',
       'cloudflare_ai',
       'zai_free',
       'groq_free',
@@ -2572,6 +2581,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       expect(getRoutingRes.json().routing.mode).toBe('auto');
       expect(Object.keys(getRoutingRes.json().catalog)).toEqual([
         'nvidia_nim',
+        'gemini_free',
         'cloudflare_ai',
         'zai_free',
         'groq_free',
@@ -2616,6 +2626,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       expect(healedConfig.pinned_provider).toBeNull();
       expect(healedConfig.provider_order).toEqual([
         'nvidia_nim',
+        'gemini_free',
         'cloudflare_ai',
         'zai_free',
         'groq_free',
@@ -3528,14 +3539,14 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
         await app.inject({
           method: 'POST',
           url: '/v1/auth/google',
-          payload: { id_token: 'user_a', client_app: 'gemini-bots-desktop', client_version: '1.5.2' },
+          payload: { id_token: 'user_a', client_app: 'gemini-bots-desktop', client_version: '1.5.3' },
         })
       ).json();
       const authB = (
         await app.inject({
           method: 'POST',
           url: '/v1/auth/google',
-          payload: { id_token: 'user_b', client_app: 'gemini-bots-desktop', client_version: '1.5.2' },
+          payload: { id_token: 'user_b', client_app: 'gemini-bots-desktop', client_version: '1.5.3' },
         })
       ).json();
 
@@ -3549,7 +3560,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
           device_type: 'desktop',
           name: 'Kai-Windows11',
           model: 'Windows 11 x64',
-          app_version: '1.5.2',
+          app_version: '1.5.3',
           local_ip: '192.168.1.40',
           telemetry: { active_window: 'Visual Studio Code' },
         },
@@ -3565,7 +3576,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
           device_type: 'android',
           name: 'Pixel 9 Pro',
           model: 'Pixel 9 Pro',
-          app_version: '1.5.2',
+          app_version: '1.5.3',
           local_ip: '192.168.1.88',
           lan_port: 43219,
           telemetry: { battery_pct: 64, charging: true, torch_on: false },
@@ -3702,8 +3713,8 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       return { ...cp, ...nimMod };
     });
 
-    expect(isOfficialClientHeader('gemini-bots-android/1.5.2')).toBe(true);
-    expect(isOfficialClientHeader('gemini-bots-desktop/1.5.2')).toBe(true);
+    expect(isOfficialClientHeader('gemini-bots-android/1.5.3')).toBe(true);
+    expect(isOfficialClientHeader('gemini-bots-desktop/1.5.3')).toBe(true);
     expect(normalizeCloudReasoningEffort('off')).toBe('off');
     expect(normalizeCloudReasoningEffort(undefined, { enable_thinking: false })).toBe('off');
 

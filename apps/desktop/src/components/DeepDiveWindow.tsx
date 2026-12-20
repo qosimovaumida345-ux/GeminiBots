@@ -6,8 +6,11 @@ import {
   activePhase,
   canSubmit,
   isFreshClickPulse,
+  isNoiseTranscript,
   resolveOrbState,
+  resolveOrbStatusLabel,
   reviewSpeech,
+  sanitizeDeepDiveDisplayText,
   type DeepDiveAnnotation,
   type DiveState,
 } from '../lib/deepDive';
@@ -28,7 +31,7 @@ const labels: Record<string, string[]> = {
   done: ['Ready', 'Tayyor', 'Готово'],
   verified: ['Result verified', 'Natija tekshirildi', 'Результат проверен'],
   check: ['Check the result', 'Natijani tekshiring', 'Проверьте результат'],
-  listening: ['Listening · one turn', 'Tinglayapman · bir marta', 'Слушаю · одна реплика'],
+  listening: ['Listening', 'Tinglayapman', 'Слушаю'],
   connecting: ['Connecting…', 'Ulanyapman…', 'Подключение…'],
   audio: ['Transcribing…', 'Nutqni o‘qiyapman…', 'Распознаю…'],
   error: ['Attention', 'Diqqat', 'Внимание'],
@@ -45,7 +48,7 @@ const labels: Record<string, string[]> = {
   review: ['Check the transcript. Send only if you addressed DeepDive.', 'Matnni tekshiring. Faqat DeepDive’ga aytgan bo‘lsangiz yuboring.', 'Проверьте текст. Отправьте только свою команду для DeepDive.'],
   continue: ['Finish the sentence or add detail.', 'Gapni tugating yoki aniqlashtiring.', 'Закончите фразу или уточните.'],
   repeat: ['Unclear audio. Repeat one voice at a time.', 'Ovoz noaniq. Bittadan gapiring.', 'Неясная речь. Говорите по одному.'],
-  mic: ['Record one turn', 'Bir gapni yozish', 'Записать фразу'],
+  mic: ['Voice mode', 'Ovozli rejim', 'Голосовой режим'],
   permission: ['Check microphone access.', 'Mikrofon ruxsatini tekshiring.', 'Проверьте доступ к микрофону.'],
   off: ['No window shared', 'Oyna ulashilmagan', 'Без доступа к окну'],
   browser: ['New isolated browser', 'Yangi ajratilgan brauzer', 'Новый отдельный браузер'],
@@ -57,6 +60,60 @@ const labels: Record<string, string[]> = {
   budget: ['Session budget reached.', 'Sessiya limiti tugadi.', 'Лимит сессии исчерпан.'],
   limits: ['AI / voice', 'AI / ovoz', 'AI / голос'],
 };
+
+export type VoiceTurnOutcome =
+  | { kind: 'submitted'; state: DiveState }
+  | { kind: 'noise' }
+  | { kind: 'fatal'; reason: string }
+  | { kind: 'error'; reason: string };
+
+export async function runDeepDiveVoiceTurn(params: {
+  client: RuntimeApiClient;
+  id: string;
+  lang: string;
+  wavBase64: string;
+  hwnd: number;
+  profile: string;
+  signal?: AbortSignal;
+  onAudioCount?: () => void;
+  onSubmitting?: () => void;
+  isCurrent?: () => boolean;
+}): Promise<VoiceTurnOutcome> {
+  const { client, id, lang, wavBase64, hwnd, profile, signal, onAudioCount, onSubmitting, isCurrent } = params;
+  const res = await client.deepDive('audio', { id, lang, audio: wavBase64 }, signal);
+  if (isCurrent && !isCurrent()) return { kind: 'noise' };
+  if (res.text) {
+    onAudioCount?.();
+  }
+  if (res.reason === 'login_401' || res.reason === 'limit_429' || res.reason === 'budget') {
+    return { kind: 'fatal', reason: res.reason };
+  }
+  const cleanText = (res.text || '').trim();
+  if (!cleanText || isNoiseTranscript(cleanText)) {
+    return { kind: 'noise' };
+  }
+  onSubmitting?.();
+  const started = await client.deepDive(
+    'start',
+    {
+      id,
+      text: cleanText,
+      source: 'voice_auto',
+      hwnd,
+      profile,
+    },
+    signal,
+  );
+  if (isCurrent && !isCurrent()) return { kind: 'noise' };
+  if (!started.id) {
+    const reason = started.reason || 'unverified';
+    if (reason === 'login_401' || reason === 'limit_429' || reason === 'budget') {
+      return { kind: 'fatal', reason };
+    }
+    return { kind: 'error', reason };
+  }
+  return { kind: 'submitted', state: started };
+}
 
 type Props = {
   client?: RuntimeApiClient | null;
@@ -79,14 +136,15 @@ export function DeepDiveWindow({
   const [state, setState] = useState<DiveState>(initialState ?? { phase: 'connecting', id: '' });
   const [draft, setDraft] = useState('');
   const [voice, setVoice] = useState('');
+  const [voiceMode, setVoiceMode] = useState(false);
   const [review, setReview] = useState('');
   const [hint, setHint] = useState(initialHint);
   const [visible, setVisible] = useState(!isTauriEnvironment() || !!onClose || !!initialState);
   const [targets, setTargets] = useState<DiveState>();
   const [target, setTarget] = useState('');
   const [sending, setSending] = useState(false);
-  const [lang, setLang] = useState(locale === 'uz' ? 'uz' : 'auto');
-  const [expanded, expand] = useState(initialExpanded ?? Boolean(!isTauriEnvironment() && onClose));
+  const [lang, setLang] = useState(locale === 'ru' ? 'ru' : locale === 'en' ? 'en' : 'uz');
+  const [expanded, expand] = useState(initialExpanded ?? true);
   const [location, relocate] = useState(0);
   const [mark, setMark] = useState<{ xy: [number, number]; physical: boolean } | null>(null);
   const [pulseClock, setPulseClock] = useState(() => Date.now());
@@ -97,7 +155,28 @@ export function DeepDiveWindow({
   const timer = useRef<number | undefined>(undefined);
   const audio = useRef<AbortController | null>(null);
   const down = useRef<[number, number]>([0, 0]);
+  const voiceModeRef = useRef(false);
+  const clientRef = useRef(client);
+  const visibleRef = useRef(visible);
+  const stateIdRef = useRef(state.id);
+  const langRef = useRef(lang);
+  const targetRef = useRef(target);
+  const sendingRef = useRef(sending);
   const busy = activePhase(state.phase);
+  const busyRef = useRef(busy);
+
+  clientRef.current = client;
+  visibleRef.current = visible;
+  stateIdRef.current = state.id;
+  langRef.current = lang;
+  targetRef.current = target;
+  sendingRef.current = sending;
+  busyRef.current = busy;
+
+  const setVoiceModeSync = (next: boolean) => {
+    voiceModeRef.current = next;
+    setVoiceMode(next);
+  };
 
   const stopMic = () => {
     window.clearTimeout(timer.current);
@@ -111,7 +190,8 @@ export function DeepDiveWindow({
 
   const reset = () => {
     epoch.current++;
-    expand(false);
+    setVoiceModeSync(false);
+    expand(true);
     setMark(null);
     stopMic();
     setReview('');
@@ -251,6 +331,7 @@ export function DeepDiveWindow({
           action_seq: null,
           id: null,
           region: null,
+          status_label: null,
         });
       } catch {
         // closeSkydiveWindow below also clears overlay state
@@ -272,6 +353,7 @@ export function DeepDiveWindow({
       expand(false);
     }
     if (op === 'stop') {
+      setVoiceModeSync(false);
       setMark(null);
       setDraft('');
       setReview('');
@@ -281,11 +363,13 @@ export function DeepDiveWindow({
         answer: '',
         annotation: null,
         ink: undefined,
+        ai_cursor: null,
         click_at_ms: undefined,
         reason: '',
         proposal: undefined,
         phase: 'stopped',
         orb_state: 'idle',
+        status_label: null,
       }));
     }
     if (op === 'start') {
@@ -296,11 +380,13 @@ export function DeepDiveWindow({
         answer: '',
         annotation: null,
         ink: undefined,
+        ai_cursor: null,
         click_at_ms: undefined,
         reason: '',
         proposal: undefined,
         phase: 'thinking',
         orb_state: 'model',
+        status_label: 'Thinking',
       });
     }
     try {
@@ -367,140 +453,209 @@ export function DeepDiveWindow({
     }
   };
 
-  const listenOnce = async () => {
-    if (voice) {
-      ++epoch.current;
-      stopMic();
-      return;
-    }
-    if (!client || busy || sending || !visible || !state.id) return;
+  const startVoiceListening = async () => {
+    const activeClient = clientRef.current;
+    const activeId = stateIdRef.current;
+    if (!activeClient || !visibleRef.current || !activeId || busyRef.current || sendingRef.current) return;
+    if (mic.current) return;
     const tag = ++epoch.current;
     setVoice('listening');
     setHint('');
-    const fail = (why: string) => {
+    setReview('');
+    const stopWithError = (why: string) => {
       if (tag === epoch.current) {
         epoch.current++;
+        setVoiceModeSync(false);
         stopMic();
+        setSending(false);
         setHint(why);
       }
     };
-    timer.current = window.setTimeout(() => fail('repeat'), 22000);
     try {
       const ctrl = await startLiveVadCapture({
-        oneTurn: true,
-        onError: () => fail('repeat'),
+        oneTurn: false,
+        onError: () => stopWithError('repeat'),
         onSpeechCommit: async (clip) => {
-          if (tag !== epoch.current || !mic.current) return;
-          window.clearTimeout(timer.current);
+          if (tag !== epoch.current || !voiceModeRef.current || busyRef.current || sendingRef.current) return;
           const capture = mic.current;
           mic.current = null;
           setVoice('audio');
-          await capture.stop();
-          if (tag !== epoch.current) return;
+          await capture?.stop();
+          if (tag !== epoch.current || !voiceModeRef.current) return;
           const abort = new AbortController();
           audio.current = abort;
+          const currentTarget = targetRef.current;
+          const hwnd = currentTarget.startsWith('w:') ? Number(currentTarget.slice(2)) : 0;
+          const profile = currentTarget.startsWith('p:') ? currentTarget.slice(2) : '';
           try {
-            const res = await client.deepDive('audio', { id: state.id, lang, audio: clip.wavBase64 }, abort.signal);
+            const outcome = await runDeepDiveVoiceTurn({
+              client: activeClient,
+              id: stateIdRef.current || activeId,
+              lang: langRef.current,
+              wavBase64: clip.wavBase64,
+              hwnd,
+              profile,
+              signal: abort.signal,
+              isCurrent: () => tag === epoch.current && voiceModeRef.current,
+              onAudioCount: () => setState((s) => ({ ...s, audio: (s.audio || 0) + 1 })),
+              onSubmitting: () => {
+                setVoice('');
+                setDraft('');
+                setReview('');
+                setMark(null);
+                setSending(true);
+                setState((prev) => ({
+                  ...prev,
+                  answer: '',
+                  annotation: null,
+                  ink: undefined,
+                  ai_cursor: null,
+                  click_at_ms: undefined,
+                  reason: '',
+                  proposal: undefined,
+                  phase: 'thinking',
+                  orb_state: 'model',
+                  status_label: 'Thinking',
+                }));
+              },
+            });
             if (tag !== epoch.current) return;
-            if (!res.text) {
-              fail(res.reason || 'repeat');
+            if (outcome.kind === 'submitted') {
+              setState(outcome.state);
+            } else if (outcome.kind === 'fatal') {
+              stopWithError(outcome.reason);
               return;
+            } else if (outcome.kind === 'error') {
+              setVoice('');
+              setHint(outcome.reason);
+              const status = await activeClient.deepDive('status').catch(() => null);
+              if (status && tag === epoch.current) setState(status);
+            } else {
+              // Noise or empty utterance in continuous voice mode: stay collapsed and re-arm.
+              setVoice('');
             }
-            setVoice('');
-            setState((s) => ({ ...s, audio: (s.audio || 0) + 1 }));
-            const text = (draft + ' ' + res.text).trim();
-            setDraft(text);
-            setReview(reviewSpeech(text));
-            expand(true);
-            input.current?.focus();
           } catch {
-            fail('unverified');
+            if (tag === epoch.current && voiceModeRef.current) {
+              setVoice('');
+              setHint('unverified');
+            }
+          } finally {
+            if (audio.current === abort) audio.current = null;
+            if (tag === epoch.current) setSending(false);
           }
         },
       });
-      if (tag !== epoch.current) {
+      if (tag !== epoch.current || !voiceModeRef.current) {
         await ctrl.stop();
         return;
       }
       mic.current = ctrl;
     } catch {
-      fail('permission');
+      stopWithError('permission');
     }
   };
+
+  const toggleVoiceMode = async () => {
+    if (voiceModeRef.current || voice) {
+      setVoiceModeSync(false);
+      ++epoch.current;
+      stopMic();
+      return;
+    }
+    if (!client || busy || sending || !visible || !state.id) return;
+    setVoiceModeSync(true);
+    expand(false);
+    await startVoiceListening();
+  };
+
+  useEffect(() => {
+    if (!voiceMode || voice || sending || !visible || !state.id) return;
+    if (!['ready', 'done', 'verified', 'check'].includes(state.phase)) return;
+    if (hint === 'login_401' || hint === 'limit_429' || hint === 'permission' || hint === 'budget') return;
+    const rearm = window.setTimeout(() => {
+      if (
+        voiceModeRef.current &&
+        !mic.current &&
+        !busyRef.current &&
+        !sendingRef.current &&
+        visibleRef.current &&
+        stateIdRef.current
+      ) {
+        void startVoiceListening();
+      }
+    }, 220);
+    return () => window.clearTimeout(rearm);
+  }, [voiceMode, voice, sending, visible, state.id, state.phase, hint]);
 
   const p = state.proposal;
   const ready = canSubmit(draft, review, !!voice) && !!state.id && !busy && !sending;
   const note = hint || review || state.reason || '';
   const disabled = busy || sending || !!voice || !state.id;
   const orbState = resolveOrbState(state.phase, voice, sending, state.orb_state);
+  const statusPill = resolveOrbStatusLabel(orbState, state.phase, voice, state.status_label);
   const showConfirmedPulse = isFreshClickPulse(state.click_at_ms, pulseClock);
   const parkOrb = state.phase === 'executing' || showConfirmedPulse;
 
   useEffect(() => {
     if (
       state.phase === 'approval' ||
-      state.phase === 'error' ||
       state.reason === 'login_401' ||
       state.reason === 'limit_429' ||
-      review ||
-      hint
+      hint === 'login_401' ||
+      hint === 'limit_429' ||
+      hint === 'permission'
     ) {
       expand(true);
     }
-  }, [state.phase, state.reason, review, hint]);
+  }, [state.phase, state.reason, hint]);
 
   useEffect(() => {
     if (!visible || onClose || !isTauriEnvironment()) return;
     let live = true;
-    let followTimer = 0;
     const run = async () => {
       const { invoke } = await import('@tauri-apps/api/core');
-      const follow = state.phase === 'executing';
-      const ink = state.ink ?? mark?.xy ?? state.annotation?.anchor ?? null;
-      const answerText = state.answer || state.annotation?.text || '';
-      const annotation: DeepDiveAnnotation | null =
-        state.annotation ??
-        (answerText
+      const aiPoint = state.ai_cursor ?? state.ink ?? mark?.xy ?? state.annotation?.anchor ?? null;
+      const answerText = sanitizeDeepDiveDisplayText(state.answer || state.annotation?.text || '');
+      const hasAiCursor = Array.isArray(state.ai_cursor) && state.ai_cursor.length === 2;
+      const isPhysical = hasAiCursor
+        ? false
+        : Boolean(state.annotation?.physical ?? (state.subject === 'physical' || mark?.physical));
+      const annotation: DeepDiveAnnotation | null = state.annotation
+        ? { ...state.annotation, text: sanitizeDeepDiveDisplayText(state.annotation.text || '') }
+        : answerText
           ? {
               text: answerText,
-              kind: ink ? 'label' : 'answer',
-              anchor: ink,
-              physical: state.subject === 'physical' || !!mark?.physical,
+              kind: aiPoint ? 'label' : 'answer',
+              anchor: aiPoint,
+              physical: isPhysical,
               region: 'top',
               turn_id: state.id,
             }
-          : null);
-      const send = async () => {
-        if (!live) return;
-        await invoke('deepdive_surface', {
-          expanded,
-          text: answerText,
-          point: ink,
-          physical: Boolean(annotation?.physical ?? (state.subject === 'physical' || mark?.physical)),
-          follow,
-          pulse: showConfirmedPulse,
-          park_orb: parkOrb,
-          has_approval: state.phase === 'approval',
-          annotation,
-          orb_state: orbState,
-          click_at_ms: state.click_at_ms ?? null,
-          action_seq: state.action_seq ?? null,
-          id: state.id || null,
-          region: annotation?.region ?? 'top',
-        });
-        if (!live) return;
-        if (follow) {
-          followTimer = window.setTimeout(() => void send().catch(() => setHint('unverified')), 45);
-        }
-      };
-      await send();
+          : null;
+      if (!live) return;
+      await invoke('deepdive_surface', {
+        expanded,
+        text: answerText,
+        point: aiPoint,
+        physical: isPhysical,
+        follow: false,
+        pulse: showConfirmedPulse,
+        park_orb: parkOrb,
+        has_approval: state.phase === 'approval',
+        annotation,
+        orb_state: orbState,
+        status_label: statusPill || null,
+        click_at_ms: state.click_at_ms ?? null,
+        action_seq: state.action_seq ?? null,
+        id: state.id || null,
+        region: annotation?.region ?? 'top',
+      });
     };
     void run().catch(() => {
       if (live) setHint('unverified');
     });
     return () => {
       live = false;
-      window.clearTimeout(followTimer);
     };
   }, [
     visible,
@@ -509,13 +664,16 @@ export function DeepDiveWindow({
     state.id,
     state.answer,
     state.annotation,
+    state.ai_cursor,
     state.ink,
+    state.status_label,
     state.click_at_ms,
     state.action_seq,
     state.subject,
     mark,
     location,
     orbState,
+    statusPill,
     parkOrb,
     showConfirmedPulse,
     onClose,
@@ -543,19 +701,19 @@ export function DeepDiveWindow({
       }}
       onContextMenu={(e) => {
         e.preventDefault();
-        void close();
+        if (voiceModeRef.current || busy) {
+          void command('stop');
+        } else {
+          void close();
+        }
       }}
       onClick={(e) => {
         if (e.detail && Math.hypot(e.screenX - down.current[0], e.screenY - down.current[1]) > 5) return;
-        if (!expanded && busy && state.phase !== 'approval') {
-          void command('stop');
-          return;
-        }
         const next = !expanded;
         expand(next);
         if (next) window.setTimeout(() => input.current?.focus(), 100);
       }}
-      title={busy ? tr('stop') : 'DeepDive'}
+      title={voiceMode || busy ? tr('stop') : 'DeepDive'}
     >
       <SkydiveEmblem size={expanded ? 28 : 52} active animated={orbState !== 'idle'} />
     </button>
@@ -565,6 +723,15 @@ export function DeepDiveWindow({
     return (
       <div className="dd-float" data-testid="deepdive-window">
         {orb}
+        {statusPill && (
+          <span
+            className="dd-orb-pill"
+            data-testid="deepdive-orb-pill"
+            data-orb-state={orbState}
+          >
+            {statusPill}
+          </span>
+        )}
       </div>
     );
   }
@@ -588,7 +755,7 @@ export function DeepDiveWindow({
             aria-label={tr('stop')}
             title={tr('stop')}
             data-testid="deepdive-stop"
-            disabled={!busy && !voice && !sending && !state.answer && !state.annotation && !review}
+            disabled={!busy && !voice && !voiceMode && !sending && !state.answer && !state.annotation && !review}
             onClick={() => void command('stop')}
           >
             <Square size={12} />
@@ -685,10 +852,10 @@ export function DeepDiveWindow({
           onChange={(v) => {
             if (!disabled) setLang(v);
           }}
-          options={['auto', 'uz', 'ru', 'en'].map((value) => ({ value, label: value.toUpperCase() }))}
+          options={['uz', 'auto', 'ru', 'en'].map((value) => ({ value, label: value.toUpperCase() }))}
         />
         <span>
-          {tr('limits')} · {state.requests || 0}/12 · {state.audio || 0}/6
+          {tr('limits')} · {state.requests || 0}/60 · {state.audio || 0}/40
         </span>
       </div>
 
@@ -721,12 +888,12 @@ export function DeepDiveWindow({
         )}
         <button
           type="button"
-          title={voice ? tr('stop') : tr('mic')}
-          aria-label={voice ? tr('stop') : tr('mic')}
+          title={voiceMode || voice ? tr('stop') : tr('mic')}
+          aria-label={voiceMode || voice ? tr('stop') : tr('mic')}
           data-testid="deepdive-mic"
-          aria-pressed={!!voice}
-          disabled={busy || sending || !state.id}
-          onClick={() => void listenOnce()}
+          aria-pressed={voiceMode || !!voice}
+          disabled={!state.id || (!voiceMode && !voice && (busy || sending))}
+          onClick={() => void toggleVoiceMode()}
         >
           <Mic size={15} />
         </button>

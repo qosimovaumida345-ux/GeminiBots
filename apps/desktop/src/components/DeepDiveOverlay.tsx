@@ -19,6 +19,8 @@ import {
 } from '../lib/opensky';
 import {
   isFreshClickPulse,
+  resolveOrbStatusLabel,
+  sanitizeDeepDiveDisplayText,
   type DeepDiveAnnotation,
   type DeepDiveOverlayPayload,
 } from '../lib/deepDive';
@@ -112,11 +114,13 @@ export function readDeepDivePreviewFromSearch(search: string): DeepDiveOverlayPa
     params.has('dd_text') ||
     params.has('dd_kind') ||
     params.has('dd_orb') ||
-    params.has('dd_pulse');
+    params.has('dd_pulse') ||
+    params.has('dd_status');
   if (!hasAny || preview === 'clear' || preview === 'none') return null;
 
   const orbParam = params.get('dd_orb');
   const pulseParam = params.get('dd_pulse');
+  const statusParam = params.get('dd_status')?.trim() || null;
   const kind = toKind(
     params.get('dd_kind') || (preview && VALID_KINDS.has(preview as OverlayAnnotationKind) ? preview : undefined),
     text ? 'answer' : 'label',
@@ -132,7 +136,8 @@ export function readDeepDivePreviewFromSearch(search: string): DeepDiveOverlayPa
     orbParam === '1' ||
     orbParam === 'true' ||
     preview === 'orb' ||
-    pulse;
+    pulse ||
+    Boolean(statusParam && orbParam !== '0' && orbParam !== 'false');
   const orbState = toOrbState(params.get('dd_orb_state') || (orb ? 'action' : 'idle'));
 
   const annotation: DeepDiveAnnotation | null =
@@ -155,6 +160,7 @@ export function readDeepDivePreviewFromSearch(search: string): DeepDiveOverlayPa
     y: y ?? (kind === 'answer' ? 56 : 180),
     orb,
     orb_state: orbState,
+    status_label: statusParam,
     pulse,
     click_at_ms: explicitClickAt ?? (pulse ? Date.now() : null),
     region,
@@ -322,31 +328,37 @@ export const DeepDiveOverlay: React.FC<DeepDiveOverlayProps> = ({
     if (!payload) return null;
     const vw = Math.max(1, dims.width);
     const vh = Math.max(1, dims.height);
-    const text = payload.annotation?.text ?? payload.text ?? '';
+    const text = sanitizeDeepDiveDisplayText(payload.annotation?.text ?? payload.text ?? '');
     const orbState = toOrbState(payload.orb_state);
     const showOrb = Boolean(payload.orb || payload.follow || showPulse);
+    const statusLabel = showOrb
+      ? resolveOrbStatusLabel(orbState, '', '', payload.status_label)
+      : '';
 
-    const ann: DeepDiveAnnotation | null =
-      payload.annotation ??
-      (text
+    const ann: DeepDiveAnnotation | null = payload.annotation
+      ? { ...payload.annotation, text }
+      : text
         ? {
             text,
             kind: 'answer',
             region: payload.region ?? 'top',
           }
-        : null);
+        : null;
 
     const orbNormX = payload.x ?? (payload.xy ? payload.xy[0] * 10 : 500);
     const orbNormY =
       payload.y ?? (payload.xy ? payload.xy[1] * 10 : toKind(ann?.kind, 'answer') === 'answer' ? 56 : 120);
     const orbSize = 42;
-    const orbX = inside(normToPxX(orbNormX, vw) - orbSize / 2, vw - orbSize, 8);
+    const pillPadX = statusLabel ? Math.min(40, Math.floor(vw / 4)) : 8;
+    const orbX = inside(normToPxX(orbNormX, vw) - orbSize / 2, vw - orbSize, pillPadX);
     let orbY = inside(normToPxY(orbNormY, vh) - orbSize / 2, vh - orbSize, 8);
     if (toKind(ann?.kind, 'answer') === 'answer' && toRegion(ann?.region ?? payload.region) === 'top') {
-      const topClearY = 88 - orbSize - 16;
+      const topClearance = 106;
+      const pillReserve = statusLabel ? 30 : 12;
+      const topClearY = topClearance - orbSize - pillReserve;
       const hasExplicitCoord =
         ann?.x !== undefined || ann?.y !== undefined || Array.isArray(ann?.anchor);
-      if (!hasExplicitCoord && orbY + orbSize + 12 > 88) {
+      if (!hasExplicitCoord && orbY + orbSize + pillReserve > topClearance) {
         orbY = Math.max(8, topClearY);
       }
     }
@@ -356,6 +368,7 @@ export const DeepDiveOverlay: React.FC<DeepDiveOverlayProps> = ({
       vh,
       text,
       orbState,
+      statusLabel,
       showOrb,
       orbSize,
       orbX,
@@ -366,8 +379,8 @@ export const DeepDiveOverlay: React.FC<DeepDiveOverlayProps> = ({
 
   if (!payload || !view) return null;
 
-  const { vw, vh, orbState, showOrb, orbSize, orbX, orbY, ann } = view;
-  const annText = ann?.text ?? '';
+  const { vw, vh, orbState, statusLabel, showOrb, orbSize, orbX, orbY, ann } = view;
+  const annText = sanitizeDeepDiveDisplayText(ann?.text ?? '');
   const hasVisibleMark = Boolean(ann && (annText || ann.kind === 'box' || ann.kind === 'line'));
   if (!showOrb && !hasVisibleMark) return null;
 
@@ -435,7 +448,10 @@ export const DeepDiveOverlay: React.FC<DeepDiveOverlayProps> = ({
       );
     } else if (kind === 'label' && annText) {
       const measured = estimateTextBox(annText, Math.min(420, vw - 32), 14);
-      const layout = computeLabelLayout(geom.point, annText, vw, vh, measured, { offset: 34, pad: 10 });
+      const layout = computeLabelLayout(geom.point, annText, vw, vh, measured, {
+        offset: showOrb ? (statusLabel ? 56 : 38) : 34,
+        pad: 10,
+      });
       renderedMark = (
         <div
           className="dd-mark dd-mark-label"
@@ -458,7 +474,7 @@ export const DeepDiveOverlay: React.FC<DeepDiveOverlayProps> = ({
       const maxW = Math.min(480, Math.max(160, vw - 32));
       const measured = estimateTextBox(annText, maxW, 17);
       const placed = computeTargetlessRegion(region, vw, vh, measured, {
-        orbClearance: 88,
+        orbClearance: 106,
         pad: 16,
         maxWidth: maxW,
         bottomClearance: 32,
@@ -501,6 +517,15 @@ export const DeepDiveOverlay: React.FC<DeepDiveOverlayProps> = ({
           }}
         >
           <SkydiveEmblem size={orbSize} active animated={orbState !== 'idle'} />
+          {statusLabel && (
+            <span
+              className="dd-orb-pill dd-overlay-orb-pill"
+              data-testid="deepdive-overlay-orb-pill"
+              data-orb-state={orbState}
+            >
+              {statusLabel}
+            </span>
+          )}
           {showPulse && clickAtMs !== null && (
             <span
               key={clickAtMs}

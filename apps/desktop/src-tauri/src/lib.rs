@@ -16,6 +16,8 @@ pub const SKYDIVE_WINDOW_LABEL: &str = "skydive";
 pub const SKYDIVE_WINDOW_URL: &str = "index.html?window=skydive";
 pub const SKYDIVE_WINDOW_W: f64 = 64.0;
 pub const SKYDIVE_WINDOW_H: f64 = 64.0;
+pub const SKYDIVE_COLLAPSED_W: f64 = 124.0;
+pub const SKYDIVE_COLLAPSED_H: f64 = 90.0;
 
 pub fn compute_skydive_window_position(
     mon_x: i32,
@@ -71,8 +73,9 @@ pub fn compute_deepdive_surface_size(
         1.0
     };
     if !expanded {
-        let s = (SKYDIVE_WINDOW_W * sf).round().max(1.0) as u32;
-        return (s.min(mon_w.max(s)), s.min(mon_h.max(s)));
+        let w = (SKYDIVE_COLLAPSED_W * sf).round().max(1.0) as u32;
+        let h = (SKYDIVE_COLLAPSED_H * sf).round().max(1.0) as u32;
+        return (w.min(mon_w.max(w)), h.min(mon_h.max(h)));
     }
     let logical_mon_w = (mon_w as f64 / sf).max(1.0);
     let logical_w = 440.0_f64.min((logical_mon_w - 32.0).max(260.0));
@@ -83,6 +86,19 @@ pub fn compute_deepdive_surface_size(
         if mon_w > 0 { w.min(mon_w) } else { w },
         if mon_h > 0 { h.min(mon_h) } else { h },
     )
+}
+
+pub fn resolve_deepdive_point(
+    point: Option<[f64; 2]>,
+    ann_pt: Option<[f64; 2]>,
+    physical: bool,
+) -> ([f64; 2], bool) {
+    if let Some(pt) = point.or(ann_pt) {
+        (pt, physical)
+    } else {
+        // Never follow or sample the physical OS cursor; anchor at top-center.
+        ([500.0, 56.0], false)
+    }
 }
 
 pub fn project_deepdive_point(
@@ -116,36 +132,40 @@ pub fn normalize_deepdive_annotation(
 ) -> Option<serde_json::Value> {
     let mw = screen.0.max(1) as f64;
     let mh = screen.1.max(1) as f64;
-    let proj_x = |v: f64| {
-        if physical {
-            ((v - origin.0 as f64) * 1000.0 / mw).clamp(0.0, 1000.0)
-        } else {
-            v.clamp(0.0, 1000.0)
-        }
-    };
-    let proj_y = |v: f64| {
-        if physical {
-            ((v - origin.1 as f64) * 1000.0 / mh).clamp(0.0, 1000.0)
-        } else {
-            v.clamp(0.0, 1000.0)
-        }
-    };
-    let proj_w = |v: f64| {
-        if physical {
-            (v * 1000.0 / mw).clamp(0.0, 1000.0)
-        } else {
-            v.clamp(0.0, 1000.0)
-        }
-    };
-    let proj_h = |v: f64| {
-        if physical {
-            (v * 1000.0 / mh).clamp(0.0, 1000.0)
-        } else {
-            v.clamp(0.0, 1000.0)
-        }
-    };
-
     if let Some(mut val) = ann {
+        let ann_physical = val
+            .as_object()
+            .and_then(|o| o.get("physical"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(physical);
+        let proj_x = |v: f64| {
+            if ann_physical {
+                ((v - origin.0 as f64) * 1000.0 / mw).clamp(0.0, 1000.0)
+            } else {
+                v.clamp(0.0, 1000.0)
+            }
+        };
+        let proj_y = |v: f64| {
+            if ann_physical {
+                ((v - origin.1 as f64) * 1000.0 / mh).clamp(0.0, 1000.0)
+            } else {
+                v.clamp(0.0, 1000.0)
+            }
+        };
+        let proj_w = |v: f64| {
+            if ann_physical {
+                (v * 1000.0 / mw).clamp(0.0, 1000.0)
+            } else {
+                v.clamp(0.0, 1000.0)
+            }
+        };
+        let proj_h = |v: f64| {
+            if ann_physical {
+                (v * 1000.0 / mh).clamp(0.0, 1000.0)
+            } else {
+                v.clamp(0.0, 1000.0)
+            }
+        };
         if let Some(obj) = val.as_object_mut() {
             let anchor_x = obj
                 .get("anchor")
@@ -1281,8 +1301,8 @@ fn position_skydive_window(app: &tauri::AppHandle, win: &WebviewWindow, only_if_
         sz.width,
         sz.height,
         sf,
-        SKYDIVE_WINDOW_W,
-        SKYDIVE_WINDOW_H,
+        SKYDIVE_COLLAPSED_W,
+        SKYDIVE_COLLAPSED_H,
     );
     let _ = win.set_position(PhysicalPosition::new(px, py));
 }
@@ -1341,7 +1361,7 @@ fn ensure_and_show_skydive_window(app: &tauri::AppHandle) -> Result<(), String> 
         WebviewUrl::App(SKYDIVE_WINDOW_URL.into()),
     )
     .title("DeepDive")
-    .inner_size(SKYDIVE_WINDOW_W, SKYDIVE_WINDOW_H)
+    .inner_size(SKYDIVE_COLLAPSED_W, SKYDIVE_COLLAPSED_H)
     .min_inner_size(64.0, 64.0)
     .decorations(false)
     .transparent(true)
@@ -1387,6 +1407,7 @@ async fn deepdive_surface(
     action_seq: Option<u64>,
     id: Option<String>,
     region: Option<String>,
+    status_label: Option<String>,
 ) -> Result<(), String> {
     if window.label() != SKYDIVE_WINDOW_LABEL {
         return Err("Wrong window".into());
@@ -1478,15 +1499,8 @@ async fn deepdive_surface(
                     let arr = a.get("anchor").and_then(|v| v.as_array())?;
                     Some([arr.first()?.as_f64()?, arr.get(1)?.as_f64()?])
                 });
-                let explicit_pt = point.or(ann_pt);
-                let (raw_pt, pt_physical) = if follow {
-                    let cursor = app.cursor_position().map_err(|e| e.to_string())?;
-                    ([cursor.x, cursor.y], true)
-                } else if let Some(pt) = explicit_pt {
-                    (pt, physical)
-                } else {
-                    ([500.0, 118.0], false)
-                };
+                let (raw_pt, pt_physical) = resolve_deepdive_point(point, ann_pt, physical);
+                let _ = follow;
 
                 let monitor = if pt_physical {
                     app.monitor_from_point(raw_pt[0], raw_pt[1])
@@ -1534,6 +1548,9 @@ async fn deepdive_surface(
 
                 let resolved_orb_state = orb_state
                     .unwrap_or_else(|| if should_park || follow { "action".into() } else { "idle".into() });
+                let clean_status_label = status_label
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
                 let payload = serde_json::json!({
                     "id": id,
                     "text": text,
@@ -1542,6 +1559,7 @@ async fn deepdive_surface(
                     "y": norm_xy[1],
                     "orb": should_park || follow || pulse,
                     "orb_state": resolved_orb_state,
+                    "status_label": clean_status_label,
                     "follow": follow,
                     "pulse": pulse,
                     "click_at_ms": click_at_ms,
@@ -2069,7 +2087,7 @@ pub fn run() {
                 WebviewUrl::App(SKYDIVE_WINDOW_URL.into()),
             )
             .title("DeepDive")
-            .inner_size(SKYDIVE_WINDOW_W, SKYDIVE_WINDOW_H)
+            .inner_size(SKYDIVE_COLLAPSED_W, SKYDIVE_COLLAPSED_H)
             .min_inner_size(64.0, 64.0)
             .decorations(false)
             .transparent(true)
@@ -2632,13 +2650,24 @@ mod tests {
         assert!(!should_restore_skydive_orb(true, true, false));
         assert!(!should_restore_skydive_orb(true, false, true));
 
-        // Sizing: collapsed 64x64; expanded compact pill 440x116 (212 only with approval).
-        assert_eq!(compute_deepdive_surface_size(false, false, 1920, 1080, 1.0), (64, 64));
-        assert_eq!(compute_deepdive_surface_size(false, false, 2560, 1440, 1.25), (80, 80));
+        // Sizing: collapsed 124x90 (fits 52px orb + status pill beneath); expanded compact pill 440x116 (212 only with approval).
+        assert_eq!(compute_deepdive_surface_size(false, false, 1920, 1080, 1.0), (124, 90));
+        assert_eq!(compute_deepdive_surface_size(false, false, 2560, 1440, 1.25), (155, 113));
         assert_eq!(compute_deepdive_surface_size(true, false, 1920, 1080, 1.0), (440, 116));
         assert_eq!(compute_deepdive_surface_size(true, true, 1920, 1080, 1.0), (440, 212));
         assert_eq!(compute_deepdive_surface_size(true, false, 360, 800, 1.0), (328, 116));
         assert_eq!(compute_deepdive_surface_size(true, false, 2560, 1440, 1.25), (550, 145));
+
+        // AI-only orb point resolution: never falls back to OS cursor.
+        assert_eq!(resolve_deepdive_point(None, None, true), ([500.0, 56.0], false));
+        assert_eq!(
+            resolve_deepdive_point(Some([320.0, 640.0]), None, false),
+            ([320.0, 640.0], false)
+        );
+        assert_eq!(
+            resolve_deepdive_point(None, Some([2400.0, 500.0]), true),
+            ([2400.0, 500.0], true)
+        );
 
         // Multi-monitor & DPI projection: both physical px and 0..1000 normalized.
         assert_eq!(
@@ -2695,6 +2724,26 @@ mod tests {
         assert_eq!(ann_rt["anchor"], serde_json::json!([250.0, 250.0]));
         assert_eq!(ann_rt["rect"], serde_json::json!([200.0, 200.0, 100.0, 100.0]));
         assert_eq!(ann_rt["physical"], false);
+
+        // Normalized ai_cursor (physical=false) paired with physical=true annotation still projects annotation accurately.
+        let ann_mixed = normalize_deepdive_annotation(
+            Some(serde_json::json!({
+                "kind": "label",
+                "text": "Play",
+                "anchor": [2400.0, 270.0],
+                "physical": true,
+            })),
+            "",
+            [250.0, 250.0],
+            false,
+            (1920, 0),
+            (1920, 1080),
+            None,
+        )
+        .expect("mixed annotation");
+        assert_eq!(ann_mixed["x"], 250.0);
+        assert_eq!(ann_mixed["y"], 250.0);
+        assert_eq!(ann_mixed["physical"], false);
 
         let answer = normalize_deepdive_annotation(
             None,

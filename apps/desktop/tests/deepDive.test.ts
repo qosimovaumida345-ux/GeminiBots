@@ -4,17 +4,66 @@ import {
   activePhase,
   canSubmit,
   isFreshClickPulse,
+  isNoiseTranscript,
   resolveOrbState,
+  resolveOrbStatusLabel,
   reviewSpeech,
+  sanitizeDeepDiveDisplayText,
 } from '../src/lib/deepDive';
 import { readFileSync } from 'node:fs';
 
 describe('DeepDive final turn boundary', () => {
-  it('keeps a half-second pause within the utterance and extends uncertain endings', () => {
-    for (const wait of [acousticEnd(980, false, 0), acousticEnd(400, false, 0), acousticEnd(900, true, 0), acousticEnd(1600, false, 1)]) {
-      expect(wait).toBeGreaterThan(1110);
+  it('uses snappy acoustic boundaries (850ms normal / 1100ms short or paused)', () => {
+    expect(acousticEnd(980, false, 0)).toBe(850);
+    expect(acousticEnd(400, false, 0)).toBe(1100);
+    expect(acousticEnd(900, true, 0)).toBe(1100);
+    expect(acousticEnd(1600, false, 1)).toBe(1100);
+  });
+
+  it('rejects noise/filler transcripts while keeping short real commands', () => {
+    for (const noise of ['', '   ', '[noise]', '[music]', '[inaudible]', '[silence]', '[Noise] [silence]', '...', '?!—', 'uh', 'um', 'e', 'ee…', 'э']) {
+      expect(isNoiseTranscript(noise)).toBe(true);
     }
-    expect(acousticEnd(400, false, 0)).toBeGreaterThan(acousticEnd(980, false, 0));
+    for (const real of ['Robloxni och', 'Salom', 'ha', "yo'q", 'stop', 'och', "to'xta"]) {
+      expect(isNoiseTranscript(real)).toBe(false);
+    }
+  });
+
+  it('sanitizes raw JSON, fenced tool blocks, think tags, and tool_call blocks cleanly', () => {
+    const robloxSample = [
+      '```json',
+      '{',
+      '  "thought": "The user wants to open Roblox on their Windows PC and launch a game.",',
+      '  "action": "navigate",',
+      '  "target": "https://www.roblox.com/home"',
+      '}',
+      '```',
+    ].join('\n');
+    expect(sanitizeDeepDiveDisplayText(robloxSample)).toBe('');
+
+    const mixed = [
+      '<think>internal reasoning about coordinates</think>',
+      '<tool_call>{"action":"click","x":500,"y":300}</tool_call>',
+      'Roblox ochilyapti.',
+      '{"thought":"done","action":"click","args":{"x":12,"y":34}}',
+    ].join('\n');
+    expect(sanitizeDeepDiveDisplayText(mixed)).toBe('Roblox ochilyapti.');
+
+    expect(sanitizeDeepDiveDisplayText('Oddiy matn {a, b} saqlanadi.')).toBe(
+      'Oddiy matn {a, b} saqlanadi.',
+    );
+    expect(sanitizeDeepDiveDisplayText('```json\n{"thought":"partial')).toBe('');
+  });
+
+  it('resolves crisp orb status labels and hides pill when idle or terminal', () => {
+    expect(resolveOrbStatusLabel('idle', 'ready')).toBe('');
+    expect(resolveOrbStatusLabel('idle', 'done', '', 'Working')).toBe('');
+    expect(resolveOrbStatusLabel('listening', 'ready', 'listening')).toBe('Listening');
+    expect(resolveOrbStatusLabel('model', 'ready', 'audio')).toBe('Thinking');
+    expect(resolveOrbStatusLabel('model', 'thinking')).toBe('Thinking');
+    expect(resolveOrbStatusLabel('action', 'executing')).toBe('Working');
+    expect(resolveOrbStatusLabel('action', 'approval')).toBe('Approval');
+    expect(resolveOrbStatusLabel('idle', '', '', 'Working')).toBe('Working');
   });
 
   it.each(['Roblox', 'Telegram', 'Robloxni …', 'och va', 'Robloxni ee…', 'open the app and', 'открой и'])(

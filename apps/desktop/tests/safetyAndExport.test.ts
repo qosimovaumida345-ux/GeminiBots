@@ -376,9 +376,8 @@ describe('R1 Smooth 1.2x Cursor Overlay specs, (0,0) visibility & CSS invariants
         },
       }),
     );
-    expect(rawOverlayHtml).toContain('Atlas');
-    expect(rawOverlayHtml).toContain('Click Save');
-    expect(rawOverlayHtml).toContain('Editor');
+    expect(rawOverlayHtml).not.toContain('computer-overlay-hud');
+    expect(rawOverlayHtml).not.toContain('Atlas');
 
     const zeroHtml = renderToStaticMarkup(
       React.createElement(ComputerOverlay, {

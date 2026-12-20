@@ -41,6 +41,13 @@ import {
 } from './imageGen.js';
 import { transcribeAudioViaCloudflare } from './voiceStt.js';
 import {
+  getGeminiApiKeys,
+  getGroqApiKeys,
+  getNimApiKeys,
+  nimKeyPool,
+  parseRetryAfterHeaderMs,
+} from './keyPool.js';
+import {
   STUDIO_MODEL_SPECS,
   GEMINI_4_NIM_MODEL_MAP,
   NIM_VISION_FALLBACK_MODEL,
@@ -263,7 +270,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     return {
       ok: true,
       service: 'gemini-bots-cloud',
-      version: '1.5.2',
+      version: '1.5.3',
       cloud_runs_enabled: true,
       memory_rss_mb: mem.rss_mb,
       memory_pressure: mem.pressure,
@@ -987,21 +994,29 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     ];
 
     const openrouterKey = process.env.OPENROUTER_API_KEY?.trim();
-    const nimKey = process.env.NVIDIA_NIM_API_KEY?.trim();
-    const groqKey = process.env.GROQ_API_KEY?.trim();
+    const nimKeys = getNimApiKeys(process.env);
+    const groqKeys = getGroqApiKeys(process.env);
+    const geminiKeys = getGeminiApiKeys(process.env);
     const cfConfigured = isCloudflareImageConfigured();
-    if (!groqKey && !cfConfigured && !openrouterKey && !nimKey) {
+    if (
+      groqKeys.length === 0 &&
+      geminiKeys.length === 0 &&
+      !cfConfigured &&
+      !openrouterKey &&
+      nimKeys.length === 0
+    ) {
       return reply.code(503).send({ error: 'Speech transcription API keys are not configured' });
     }
 
     let lastErr = '';
 
-    if (groqKey || cfConfigured) {
+    // Cascade: Groq Whisper v3 -> Gemini Flash Audio -> Cloudflare Whisper -> NIM Omni / OpenRouter
+    if (groqKeys.length > 0 || geminiKeys.length > 0 || cfConfigured) {
       const cfOut = await transcribeAudioViaCloudflare({
         audioBase64: cleanedB64,
         format: fmt,
         hintLang: body.hint_lang,
-        cloudflareOnly: body.deepdive,
+        customPrompt: body.prompt,
         fetchFn: fetchImpl,
       });
       if (cfOut.result) {
@@ -1014,13 +1029,10 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
           provider: cfOut.result.provider,
         });
       }
-      if (body.deepdive && cfOut.status === 429) return reply.code(429).send({error: 'STT limit reached'});
       if (cfOut.error) {
         lastErr = cfOut.error;
       }
     }
-
-    if (body.deepdive) return reply.code(503).send({error:'Cloudflare STT unavailable'});
     const tryOpenRouterStt = async (modelId: string) => {
       if (!openrouterKey) return null;
       try {
@@ -1062,47 +1074,85 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       return null;
     };
 
-    const firstOrText = await tryOpenRouterStt('nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free');
-    if (firstOrText) {
-      return reply.send({ text: firstOrText, model: 'gemini-4-voice-stt', model_used: 'gemini-4-voice-stt' });
-    }
-
-    if (nimKey) {
-      try {
-        const nimBaseUrl = getProviderBaseUrl('nvidia_nim');
-        const resp = await fetchImpl(`${nimBaseUrl}/chat/completions`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${nimKey}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            model: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
-            temperature: 0,
-            max_tokens: 2048,
-            messages,
-          }),
-          signal: AbortSignal.timeout(45_000),
-        });
-        if (resp.ok) {
-          const jsonResp = (await resp.json()) as any;
-          const text = extractTranscriptText(jsonResp);
-          if (text) {
-            const total = Number(jsonResp?.usage?.total_tokens ?? 0);
-            const usedTokens =
-              total > 0
-                ? total
-                : Math.max(100, Math.ceil(cleanedB64.length / 100 + text.length / 4));
-            await recordDailyTokens(db, userId, usedTokens);
-            return reply.send({ text, model: 'gemini-4-voice-stt', model_used: 'gemini-4-voice-stt' });
+    const tryNimOmniStt = async () => {
+      if (nimKeys.length === 0) return null;
+      const nimBaseUrl = getProviderBaseUrl('nvidia_nim');
+      const candidateNimKeys = nimKeyPool.getCandidateKeys(nimKeys);
+      for (const nimKey of candidateNimKeys) {
+        try {
+          const resp = await fetchImpl(`${nimBaseUrl}/chat/completions`, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${nimKey}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              model: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+              temperature: 0,
+              max_tokens: 2048,
+              messages,
+            }),
+            signal: AbortSignal.timeout(45_000),
+          });
+          if (resp.ok) {
+            const jsonResp = (await resp.json()) as any;
+            const text = extractTranscriptText(jsonResp);
+            if (text) {
+              nimKeyPool.recordSuccess(nimKey);
+              const total = Number(jsonResp?.usage?.total_tokens ?? 0);
+              const usedTokens =
+                total > 0
+                  ? total
+                  : Math.max(100, Math.ceil(cleanedB64.length / 100 + text.length / 4));
+              await recordDailyTokens(db, userId, usedTokens);
+              return text;
+            }
+            lastErr = 'Studio STT returned empty transcript';
+          } else {
+            const errTxt = await resp.text().catch(() => '');
+            lastErr = `Studio STT HTTP ${resp.status}: ${sanitizeProviderErrorText(errTxt)}`;
+            if (
+              resp.status === 429 ||
+              resp.status === 401 ||
+              resp.status === 402 ||
+              resp.status === 403 ||
+              resp.status >= 500
+            ) {
+              nimKeyPool.recordFailure(
+                nimKey,
+                resp.status,
+                parseRetryAfterHeaderMs(resp.headers.get('retry-after')),
+              );
+              continue;
+            }
+            break;
           }
-          lastErr = 'Studio STT returned empty transcript';
-        } else {
-          const errTxt = await resp.text().catch(() => '');
-          lastErr = `Studio STT HTTP ${resp.status}: ${sanitizeProviderErrorText(errTxt)}`;
+        } catch (err: any) {
+          nimKeyPool.recordFailure(nimKey, 0);
+          lastErr = `Studio STT network error: ${err?.message || err}`;
         }
-      } catch (err: any) {
-        lastErr = `Studio STT network error: ${err?.message || err}`;
+      }
+      return null;
+    };
+
+    if (body.deepdive) {
+      const nimText = await tryNimOmniStt();
+      if (nimText) {
+        return reply.send({ text: nimText, model: 'gemini-4-voice-stt', model_used: 'gemini-4-voice-stt' });
+      }
+      const deepOrText = await tryOpenRouterStt('nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free');
+      if (deepOrText) {
+        return reply.send({ text: deepOrText, model: 'gemini-4-voice-stt', model_used: 'gemini-4-voice-stt' });
+      }
+    } else {
+      const firstOrText = await tryOpenRouterStt('nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free');
+      if (firstOrText) {
+        return reply.send({ text: firstOrText, model: 'gemini-4-voice-stt', model_used: 'gemini-4-voice-stt' });
+      }
+
+      const nimText = await tryNimOmniStt();
+      if (nimText) {
+        return reply.send({ text: nimText, model: 'gemini-4-voice-stt', model_used: 'gemini-4-voice-stt' });
       }
     }
 
@@ -2034,6 +2084,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     const admin = await requireAdmin(req);
     const providerIdSchema = z.enum([
       'nvidia_nim',
+      'gemini_free',
       'cloudflare_ai',
       'groq_free',
       'zai_free',

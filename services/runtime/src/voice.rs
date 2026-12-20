@@ -601,6 +601,7 @@ pub async fn transcribe_with_policy(
                                         model_used: v["model_used"]
                                             .as_str()
                                             .or_else(|| v["model"].as_str())
+                                            .or_else(|| v["provider"].as_str())
                                             .filter(|s| !s.is_empty())
                                             .unwrap_or("gemini-4-voice-stt")
                                             .to_string(),
@@ -762,6 +763,9 @@ fn extract_cloud_transcript_text(v: &Value) -> Option<String> {
     if let Some(t) = v["transcript"]["text"].as_str().filter(|s| !s.trim().is_empty()) {
         return Some(t.trim().to_string());
     }
+    if let Some(t) = v["result"]["text"].as_str().filter(|s| !s.trim().is_empty()) {
+        return Some(t.trim().to_string());
+    }
     extract_transcript_text(v)
 }
 
@@ -852,5 +856,31 @@ mod tests {
         let chunked = split_tts_sentences(&long_input);
         assert!(chunked.len() >= 2);
         assert!(chunked.iter().all(|c| c.chars().count() <= 240));
+    }
+
+    #[test]
+    fn accepts_cloud_stt_transcripts_from_all_providers() {
+        for (provider, payload) in [
+            ("groq-whisper", json!({"text": "Roblox och", "provider": "groq-whisper", "model": "whisper-large-v3"})),
+            ("gemini-audio", json!({"text": "Best Friendga bye bye yoz", "provider": "gemini-audio", "model_used": "gemini-3.8-flash"})),
+            ("cloudflare-whisper", json!({"result": {"text": "scroll down"}, "provider": "cloudflare-whisper"})),
+            ("nvidia_nim", json!({"choices": [{"message": {"content": "salom"}}], "provider": "nvidia_nim"})),
+            ("openrouter", json!({"transcript": {"text": "Telegram och"}, "provider": "openrouter"})),
+        ] {
+            let txt = extract_cloud_transcript_text(&payload);
+            assert!(txt.is_some(), "provider {provider} transcript must be accepted");
+        }
+    }
+
+    #[tokio::test]
+    async fn deepdive_stt_fails_closed_without_auth() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_migrations(&dir.path().join("studio.db")).unwrap();
+        let wav = B64.encode(wrap_pcm16_as_wav(&[0u8; 320], 16_000, 1));
+        let err = transcribe_with_policy(&db, &wav, Some("wav"), Some("uz"), true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("401"), "expected 401 when unauthenticated, got {err}");
     }
 }

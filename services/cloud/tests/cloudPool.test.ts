@@ -14,6 +14,7 @@ import {
   CLOUDFLARE_AI_DEFAULT_MODEL,
   CLOUDFLARE_AI_FALLBACK_MODEL,
   DEFAULT_PROVIDER_RPM_LIMITS,
+  GEMINI_FREE_MODELS,
   ProviderCircuitBreaker,
   ProviderRateLimiter,
   dispatchMultiProviderChat,
@@ -25,12 +26,28 @@ import {
   sanitizeProviderErrorText,
 } from '../src/upstreamRouter.js';
 import {
+  ApiKeyPool,
+  collectEnvApiKeys,
+  geminiKeyPool,
+  getGeminiApiKeys,
+  getGroqApiKeys,
+  getNimApiKeys,
+  groqKeyPool,
+  nimKeyPool,
+} from '../src/keyPool.js';
+import {
+  buildSttBiasPrompt,
   DEFAULT_CLOUDFLARE_STT_MODEL,
+  DEFAULT_GEMINI_STT_MODELS,
   DEFAULT_GROQ_STT_MODEL,
   FALLBACK_CLOUDFLARE_STT_MODEL,
+  FALLBACK_GROQ_STT_MODEL,
   normalizeSttLanguageCode,
   transcribeAudioViaCloudflare,
+  transcribeAudioViaGemini,
   transcribeAudioViaGroq,
+  UZBEK_GROQ_STT_MODEL,
+  UZBEK_STT_BIAS_PROMPT,
 } from '../src/voiceStt.js';
 import { createDatabase } from '../src/db.js';
 import { buildCloudApp } from '../src/app.js';
@@ -247,12 +264,14 @@ describe('Cloud provider pool & Whisper STT', () => {
     const breaker = new ProviderCircuitBreaker();
     expect(ALL_UPSTREAM_PROVIDERS).toEqual([
       'nvidia_nim',
+      'gemini_free',
       'cloudflare_ai',
       'zai_free',
       'groq_free',
       'opencode',
     ]);
     const catalog = getProviderModelCatalog();
+    expect(catalog.gemini_free).toEqual(['gemini-3.8-flash', 'gemini-3.5-flash-lite']);
     expect(catalog.groq_free).toEqual([
       'qwen/qwen3.8-27b',
       'openai/gpt-oss-120b',
@@ -363,6 +382,7 @@ describe('Cloud provider pool & Whisper STT', () => {
       expect(loaded.provider_order).toEqual([
         'opencode',
         'nvidia_nim',
+        'gemini_free',
         'cloudflare_ai',
         'zai_free',
         'groq_free',
@@ -406,7 +426,9 @@ describe('Cloud provider pool & Whisper STT', () => {
     });
     expect(seenGroqUrl).toBe('https://api.groq.com/openai/v1/audio/transcriptions');
     expect(seenGroqForm).toBeInstanceOf(FormData);
-    expect(seenGroqForm!.get('model')).toBe('whisper-large-v3-turbo');
+    expect(seenGroqForm!.get('model')).toBe('whisper-large-v3');
+    expect(seenGroqForm!.get('temperature')).toBe('0');
+    expect(seenGroqForm!.get('prompt')).toBe(UZBEK_STT_BIAS_PROMPT);
     expect(seenGroqForm!.get('language')).toBe('uz');
     expect(seenGroqForm!.get('file')).toBeTruthy();
 
@@ -450,7 +472,11 @@ describe('Cloud provider pool & Whisper STT', () => {
     });
     expect(cfSteps).toHaveLength(1);
     expect(cfSteps[0].contentType).toBe('application/json');
-    expect(JSON.parse(cfSteps[0].bodyText!)).toEqual({ audio: sampleB64, language: 'uz' });
+    expect(JSON.parse(cfSteps[0].bodyText!)).toEqual({
+      audio: sampleB64,
+      language: 'uz',
+      initial_prompt: UZBEK_STT_BIAS_PROMPT,
+    });
 
     // 3. Cloudflare JSON non-2xx -> raw bytes on turbo -> raw bytes on @cf/openai/whisper
     const cfRetrySteps: Array<{ url: string; contentType: string; isBinary: boolean }> = [];
@@ -472,7 +498,10 @@ describe('Cloud provider pool & Whisper STT', () => {
           isBinary: init?.body instanceof Buffer || init?.body instanceof Uint8Array,
         });
         if (cfRetrySteps.length === 1) {
-          expect(JSON.parse(String(init?.body))).toEqual({ audio: sampleB64 });
+          expect(JSON.parse(String(init?.body))).toEqual({
+            audio: sampleB64,
+            initial_prompt: UZBEK_STT_BIAS_PROMPT,
+          });
           return new Response(JSON.stringify({ errors: [{ message: 'bad json schema' }] }), {
             status: 400,
           });
@@ -562,7 +591,7 @@ describe('Cloud provider pool & Whisper STT', () => {
       expect(resp.json()).toMatchObject({
         text: 'Groq only ok',
         provider: 'groq-whisper',
-        model_used: 'whisper-large-v3-turbo',
+        model_used: 'whisper-large-v3',
       });
     } finally {
       await app.close();
@@ -718,5 +747,481 @@ describe('DeepDive request boundaries',()=>{
       }});
     expect(result.upstreamResp?.status).toBe(429);
     expect(hosts.length).toBe(fallback?2:1);expect(new Set(hosts).size).toBe(hosts.length);
+  });
+});
+
+describe('multi-key rotation, Gemini audio STT, and Uzbek accuracy', () => {
+  it('parses list vars and numerically sorted numbered prefixes with deduplication and quote stripping', () => {
+    const env: NodeJS.ProcessEnv = {
+      GROQ_API_KEYS: '"gsk_list_1", \'gsk_list_2\';\n gsk_list_1 \n',
+      GROQ_API_KEY: 'gsk_base',
+      GROQ_API_KEY_10: 'gsk_ten',
+      GROQ_API_KEY_2: ' "gsk_two" ',
+      GROQ_API_KEY_3: 'gsk_three',
+      GROQ_API_KEY_1: 'gsk_list_2',
+      GROQ_API_KEY_BAD: 'should_ignore',
+      GEMINI_API_KEYS: 'AIza_list_1, AIza_list_2',
+      GOOGLE_API_KEYS: 'AIza_google_list; AIza_list_1',
+      GEMINI_API_KEY: 'AIza_base',
+      GEMINI_API_KEY_2: 'AIza_two',
+      GEMINI_API_KEY_10: 'AIza_ten',
+      GOOGLE_API_KEY: 'AIza_google_base',
+      GOOGLE_API_KEY_3: 'AIza_google_three',
+      NVIDIA_NIM_API_KEYS: 'nvapi_list_1\nnvapi_list_2',
+      NVIDIA_NIM_API_KEY_2: 'nvapi_two',
+    };
+
+    expect(getGroqApiKeys(env)).toEqual([
+      'gsk_list_1',
+      'gsk_list_2',
+      'gsk_base',
+      'gsk_two',
+      'gsk_three',
+      'gsk_ten',
+    ]);
+    expect(getGeminiApiKeys(env)).toEqual([
+      'AIza_list_1',
+      'AIza_list_2',
+      'AIza_google_list',
+      'AIza_base',
+      'AIza_two',
+      'AIza_ten',
+      'AIza_google_base',
+      'AIza_google_three',
+    ]);
+    expect(getNimApiKeys(env)).toEqual([
+      'nvapi_list_1',
+      'nvapi_list_2',
+      'nvapi_two',
+    ]);
+    expect(
+      collectEnvApiKeys(
+        { TEST_KEYS: ' , ; "" , k1 , k2 ', TEST_KEY_2: 'k3', TEST_KEY: 'k0' },
+        ['TEST_KEYS'],
+        ['TEST_KEY'],
+      ),
+    ).toEqual(['k1', 'k2', 'k0', 'k3']);
+
+    // ApiKeyPool round-robin rotation, cooldown caps, soonest fallback, strict mode, and stats
+    const pool = new ApiKeyPool();
+    const keys = ['k_alpha', 'k_beta', 'k_gamma'];
+    const t0 = 1_750_000_000_000;
+    expect(pool.getCandidateKeys(keys, t0)).toEqual(['k_alpha', 'k_beta', 'k_gamma']);
+    pool.recordSuccess('k_alpha');
+    expect(pool.getCandidateKeys(keys, t0)).toEqual(['k_beta', 'k_gamma', 'k_alpha']);
+    pool.recordFailure('k_beta', 429, 99 * 60_000, t0); // capped at 10m
+    pool.recordFailure('k_gamma', 429, 1_000, t0); // floored at 15s
+    pool.recordFailure('k_alpha', 401, null, t0); // 15m
+    expect(pool.getStats(keys, t0)).toEqual({
+      total_keys: 3,
+      healthy_keys: 0,
+      cooling_keys: 3,
+    });
+    expect(pool.getCandidateKeys(keys, t0, { strict: true })).toEqual([]);
+    expect(pool.getCandidateKeys(keys, t0)).toEqual(['k_gamma']);
+    expect(pool.getCandidateKeys(keys, t0 + 16_000)).toEqual(['k_gamma']);
+    expect(pool.getCandidateKeys(keys, t0 + 10 * 60_000 + 1)).toEqual(['k_beta', 'k_gamma']);
+  });
+
+  it('rotates Groq STT keys on 429 using whisper-large-v3 + Uzbek prompt and falls back to whisper-large-v3-turbo', async () => {
+    groqKeyPool.reset();
+    expect(UZBEK_GROQ_STT_MODEL).toBe('whisper-large-v3');
+    expect(buildSttBiasPrompt('uz-UZ')).toBe(UZBEK_STT_BIAS_PROMPT);
+    expect(buildSttBiasPrompt('auto')).toBe(UZBEK_STT_BIAS_PROMPT);
+    expect(buildSttBiasPrompt('en-US')).toBeNull();
+    expect(buildSttBiasPrompt('en-US', 'Roblox custom bias')).toBe('Roblox custom bias');
+
+    const sampleB64 = Buffer.from('uzbek-audio-bytes').toString('base64');
+    const calls: Array<{ auth: string; model: string; temp: string; prompt: string }> = [];
+    const rotOut = await transcribeAudioViaGroq({
+      audioBase64: sampleB64,
+      format: 'webm',
+      hintLang: 'uz',
+      env: {
+        GROQ_API_KEY: 'gsk_rot_key_1',
+        GROQ_API_KEY_2: 'gsk_rot_key_2',
+      },
+      fetchFn: (async (_url: string, init?: RequestInit) => {
+        const headers = (init?.headers || {}) as Record<string, string>;
+        const form = init?.body as FormData;
+        calls.push({
+          auth: headers.Authorization || '',
+          model: String(form.get('model') || ''),
+          temp: String(form.get('temperature') || ''),
+          prompt: String(form.get('prompt') || ''),
+        });
+        if (calls.length === 1) {
+          return new Response(JSON.stringify({ error: { message: 'rate limited' } }), {
+            status: 429,
+            headers: { 'retry-after': '45' },
+          });
+        }
+        return new Response(JSON.stringify({ text: 'Telegramni och' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as unknown as typeof fetch,
+    });
+    expect(rotOut.result).toEqual({
+      text: 'Telegramni och',
+      model: 'whisper-large-v3',
+      provider: 'groq-whisper',
+    });
+    expect(calls).toEqual([
+      {
+        auth: 'Bearer gsk_rot_key_1',
+        model: 'whisper-large-v3',
+        temp: '0',
+        prompt: UZBEK_STT_BIAS_PROMPT,
+      },
+      {
+        auth: 'Bearer gsk_rot_key_2',
+        model: 'whisper-large-v3',
+        temp: '0',
+        prompt: UZBEK_STT_BIAS_PROMPT,
+      },
+    ]);
+
+    // Model fallback: whisper-large-v3 unavailable (404) -> whisper-large-v3-turbo succeeds
+    groqKeyPool.reset();
+    const turboModels: string[] = [];
+    const turboOut = await transcribeAudioViaGroq({
+      audioBase64: sampleB64,
+      format: 'wav',
+      hintLang: 'auto',
+      env: { GROQ_API_KEY: 'gsk_turbo_fb_1' },
+      fetchFn: (async (_url: string, init?: RequestInit) => {
+        const form = init?.body as FormData;
+        const m = String(form.get('model') || '');
+        turboModels.push(m);
+        if (m === 'whisper-large-v3') {
+          return new Response(JSON.stringify({ error: { message: 'model unavailable' } }), {
+            status: 404,
+          });
+        }
+        return new Response(JSON.stringify({ text: 'Chrome qidir' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as unknown as typeof fetch,
+    });
+    expect(turboModels).toEqual(['whisper-large-v3', FALLBACK_GROQ_STT_MODEL]);
+    expect(turboOut.result).toEqual({
+      text: 'Chrome qidir',
+      model: FALLBACK_GROQ_STT_MODEL,
+      provider: 'groq-whisper',
+    });
+  });
+
+  it('rotates Gemini Flash Audio STT keys via x-goog-api-key header (never URL query) with UZ/RU/EN verbatim prompt', async () => {
+    geminiKeyPool.reset();
+    expect(DEFAULT_GEMINI_STT_MODELS).toEqual(['gemini-3.8-flash', 'gemini-3.5-flash-lite']);
+
+    const sampleB64 = Buffer.from('gemini-audio-bytes').toString('base64');
+    const seen: Array<{ url: string; apiKeyHeader: string; prompt: string; mime: string }> = [];
+    const gemOut = await transcribeAudioViaGemini({
+      audioBase64: sampleB64,
+      format: 'ogg',
+      hintLang: 'auto',
+      env: {
+        GEMINI_API_KEYS: 'AIzaTestKeyOne123456, AIzaTestKeyTwo123456',
+      },
+      fetchFn: (async (url: string, init?: RequestInit) => {
+        const headers = (init?.headers || {}) as Record<string, string>;
+        const body = JSON.parse(String(init?.body || '{}'));
+        seen.push({
+          url: String(url),
+          apiKeyHeader: headers['x-goog-api-key'] || '',
+          prompt: body.contents[0].parts[0].text,
+          mime: body.contents[0].parts[1].inline_data.mime_type,
+        });
+        if (seen.length === 1) {
+          return new Response(JSON.stringify({ error: { message: 'quota exceeded' } }), {
+            status: 429,
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    { text: 'internal reasoning', thought: true },
+                    { text: '"Salom, Roblox scroll down"' },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as unknown as typeof fetch,
+    });
+
+    expect(gemOut.result).toEqual({
+      text: 'Salom, Roblox scroll down',
+      model: 'gemini-3.8-flash',
+      provider: 'gemini-audio',
+    });
+    expect(seen).toHaveLength(2);
+    for (const call of seen) {
+      expect(call.url).toBe(
+        'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent',
+      );
+      expect(call.url).not.toContain('key=');
+      expect(call.url).not.toContain('AIzaTestKey');
+      expect(call.mime).toBe('audio/ogg');
+      expect(call.prompt).toContain('Uzbek');
+      expect(call.prompt).toContain('Russian');
+      expect(call.prompt).toContain('English');
+      expect(call.prompt).toContain('verbatim');
+    }
+    expect(seen.map((c) => c.apiKeyHeader)).toEqual([
+      'AIzaTestKeyOne123456',
+      'AIzaTestKeyTwo123456',
+    ]);
+  });
+
+  it('uses Groq -> Gemini -> Cloudflare -> NIM Omni cascade on /v1/voice/transcribe with deepdive: true', async () => {
+    const keysToRestore = [
+      'GROQ_API_KEY',
+      'GROQ_API_KEYS',
+      'GEMINI_API_KEY',
+      'GEMINI_API_KEYS',
+      'GOOGLE_API_KEY',
+      'GOOGLE_API_KEYS',
+      'NVIDIA_NIM_API_KEY',
+      'NVIDIA_NIM_API_KEYS',
+      'OPENROUTER_API_KEY',
+      'CLOUDFLARE_ACCOUNT_ID',
+      'CLOUDFLARE_API_TOKEN',
+    ] as const;
+    const saved = Object.fromEntries(keysToRestore.map((k) => [k, process.env[k]]));
+    for (const k of keysToRestore) delete process.env[k];
+    groqKeyPool.reset();
+    geminiKeyPool.reset();
+    nimKeyPool.reset();
+
+    process.env.GROQ_API_KEY = 'gsk_dd_key_1';
+    process.env.GEMINI_API_KEY = 'AIzaDeepDiveKey123456';
+    process.env.NVIDIA_NIM_API_KEYS = 'nvapi_dd_1, nvapi_dd_2';
+    process.env.OPENROUTER_API_KEY = 'sk-or-dd-test';
+
+    const hitSequence: string[] = [];
+    let phase: 'gemini' | 'nim_omni' = 'gemini';
+
+    const db = await createDatabase();
+    const app = await buildCloudApp(db, {
+      verifyGoogleToken: async () => ({ email: 'deepdive.voice@gmail.com', name: 'DD Voice' }),
+      fetchFn: (async (url: string, init?: RequestInit) => {
+        const u = String(url);
+        const headers = (init?.headers || {}) as Record<string, string>;
+        if (u.includes('api.groq.com')) {
+          hitSequence.push('groq');
+          return new Response(JSON.stringify({ error: { message: '429' } }), { status: 429 });
+        }
+        if (u.includes('generativelanguage.googleapis.com')) {
+          hitSequence.push('gemini');
+          if (phase === 'gemini') {
+            return new Response(
+              JSON.stringify({ candidates: [{ content: { parts: [{ text: 'Gemini DeepDive ok' }] } }] }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          return new Response(JSON.stringify({ error: { message: '429' } }), { status: 429 });
+        }
+        if (u.includes('integrate.api.nvidia.com')) {
+          const auth = headers.Authorization || '';
+          const parsed = JSON.parse(String(init?.body || '{}'));
+          expect(parsed.model).toBe('nvidia/nemotron-3-nano-omni-30b-a3b-reasoning');
+          hitSequence.push(`nim:${auth.replace('Bearer ', '')}`);
+          if (auth.includes('nvapi_dd_1')) {
+            return new Response(JSON.stringify({ error: 'rate limit' }), { status: 429 });
+          }
+          return new Response(
+            JSON.stringify({ choices: [{ message: { content: 'NIM Omni rotated ok' } }], usage: { total_tokens: 42 } }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        hitSequence.push(`other:${u}`);
+        return new Response('unexpected', { status: 500 });
+      }) as unknown as typeof fetch,
+    });
+
+    try {
+      const login = (
+        await app.inject({ method: 'POST', url: '/v1/auth/google', payload: { id_token: 'tok' } })
+      ).json();
+      const payload = {
+        audio_base64: Buffer.from('deepdive-wav').toString('base64'),
+        format: 'wav',
+        hint_lang: 'uz',
+        deepdive: true,
+        prompt: 'Custom Uzbek bias',
+      };
+
+      const resp1 = await app.inject({
+        method: 'POST',
+        url: '/v1/voice/transcribe',
+        headers: buildSignedProofHeaders({
+          accessToken: login.access_token,
+          deviceId: login.device_id,
+          secret: login.client_binding_secret,
+          method: 'POST',
+          path: '/v1/voice/transcribe',
+          body: payload,
+        }),
+        payload,
+      });
+      expect(resp1.statusCode).toBe(200);
+      expect(resp1.json()).toMatchObject({
+        text: 'Gemini DeepDive ok',
+        provider: 'gemini-audio',
+        model_used: 'gemini-3.8-flash',
+      });
+      expect(hitSequence).toContain('groq');
+      expect(hitSequence).toContain('gemini');
+
+      // Now Gemini cools down -> DeepDive falls through to NIM Omni rotating nvapi_dd_1 -> nvapi_dd_2 before OpenRouter
+      phase = 'nim_omni';
+      hitSequence.length = 0;
+      const resp2 = await app.inject({
+        method: 'POST',
+        url: '/v1/voice/transcribe',
+        headers: buildSignedProofHeaders({
+          accessToken: login.access_token,
+          deviceId: login.device_id,
+          secret: login.client_binding_secret,
+          method: 'POST',
+          path: '/v1/voice/transcribe',
+          body: payload,
+        }),
+        payload,
+      });
+      expect(resp2.statusCode).toBe(200);
+      expect(resp2.json()).toMatchObject({ text: 'NIM Omni rotated ok' });
+      expect(hitSequence).toContain('nim:nvapi_dd_1');
+      expect(hitSequence).toContain('nim:nvapi_dd_2');
+      expect(hitSequence.some((s) => s.startsWith('other:'))).toBe(false);
+    } finally {
+      await app.close();
+      await db.close();
+      groqKeyPool.reset();
+      geminiKeyPool.reset();
+      nimKeyPool.reset();
+      for (const k of keysToRestore) {
+        if (saved[k] === undefined) delete process.env[k];
+        else process.env[k] = saved[k];
+      }
+    }
+  });
+
+  it('rotates chat/vision keys inside gemini_free and groq_free without opening breaker and reports key counts cleanly', async () => {
+    geminiKeyPool.reset();
+    groqKeyPool.reset();
+    const breaker = new ProviderCircuitBreaker();
+    const env: NodeJS.ProcessEnv = {
+      GEMINI_API_KEYS: 'AIzaChatSecretOne1111, AIzaChatSecretTwo2222',
+      GROQ_API_KEYS: 'gsk_chat_secret_one, gsk_chat_secret_two',
+    };
+
+    // 1. Gemini vision request: Key 1 returns 429 -> Key 2 succeeds (200), breaker stays closed
+    const gemCalls: string[] = [];
+    const gemRes = await dispatchMultiProviderChat({
+      fetchFn: (async (url: string, init?: RequestInit) => {
+        expect(String(url)).toBe(
+          'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+        );
+        const headers = (init?.headers || {}) as Record<string, string>;
+        const auth = headers.Authorization || '';
+        gemCalls.push(auth);
+        if (auth.includes('AIzaChatSecretOne1111')) {
+          return new Response(JSON.stringify({ error: '429' }), { status: 429 });
+        }
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: 'gemini vision ok' } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as unknown as typeof fetch,
+      body: {
+        model: 'gemini-4-vision',
+        messages: [
+          {
+            role: 'user',
+            content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } }],
+          },
+        ],
+      },
+      requestedModel: 'gemini-4-vision',
+      effectiveEffort: 'low',
+      hasImages: true,
+      breaker,
+      backoffOpts: { baseMs: 0, maxMs: 0 },
+      env,
+    });
+    expect(gemRes.upstreamResp?.status).toBe(200);
+    expect(gemRes.provider).toBe('gemini_free');
+    expect(gemRes.upstreamModel).toBe('gemini-3.8-flash');
+    expect(gemCalls).toEqual([
+      'Bearer AIzaChatSecretOne1111',
+      'Bearer AIzaChatSecretTwo2222',
+    ]);
+    expect(breaker.isOpen('gemini_free')).toBe(false);
+
+    // 2. Groq chat request: Key 1 returns 429 -> Key 2 succeeds (200), breaker stays closed
+    const groqCalls: string[] = [];
+    const groqRes = await dispatchMultiProviderChat({
+      fetchFn: (async (url: string, init?: RequestInit) => {
+        expect(String(url)).toBe('https://api.groq.com/openai/v1/chat/completions');
+        const headers = (init?.headers || {}) as Record<string, string>;
+        const auth = headers.Authorization || '';
+        groqCalls.push(auth);
+        if (auth.includes('gsk_chat_secret_one')) {
+          return new Response(JSON.stringify({ error: '429' }), { status: 429 });
+        }
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: 'groq rotated ok' } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as unknown as typeof fetch,
+      body: { model: 'skydive-auto', messages: [{ role: 'user', content: 'hi' }] },
+      requestedModel: 'skydive-auto',
+      effectiveEffort: 'low',
+      hasImages: false,
+      breaker,
+      backoffOpts: { baseMs: 0, maxMs: 0 },
+      env: { GROQ_API_KEYS: env.GROQ_API_KEYS },
+    });
+    expect(groqRes.upstreamResp?.status).toBe(200);
+    expect(groqRes.provider).toBe('groq_free');
+    expect(groqCalls).toEqual([
+      'Bearer gsk_chat_secret_one',
+      'Bearer gsk_chat_secret_two',
+    ]);
+    expect(breaker.isOpen('groq_free')).toBe(false);
+
+    // 3. Health report exposes key_count / healthy_key_count with zero leaked key text
+    const report = breaker.getHealthReport(env);
+    const gemHealth = report.find((p) => p.provider === 'gemini_free');
+    const groqHealth = report.find((p) => p.provider === 'groq_free');
+    expect(gemHealth).toMatchObject({ configured: true, key_count: 2, healthy_key_count: 1 });
+    expect(groqHealth).toMatchObject({ configured: true, key_count: 2, healthy_key_count: 1 });
+    const serialized = JSON.stringify(report);
+    expect(serialized).not.toContain('AIzaChatSecret');
+    expect(serialized).not.toContain('gsk_chat_secret');
+
+    // 4. Error sanitizer redacts Gemini URLs, env var names, and key literals
+    const sanitized = sanitizeProviderErrorText(
+      'Fail at https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key=AIzaFakeSecret1234567890 GEMINI_API_KEYS gsk_fake_secret_token_123 nvapi-fake-token-12345',
+      ['custom-secret-value-xyz'],
+    );
+    expect(sanitized).not.toContain('generativelanguage.googleapis.com');
+    expect(sanitized).not.toContain('AIzaFakeSecret');
+    expect(sanitized).not.toContain('gsk_fake_secret_token_123');
+    expect(sanitized).not.toContain('nvapi-fake-token-12345');
+    expect(sanitized).not.toContain('GEMINI_API_KEYS');
+
+    geminiKeyPool.reset();
+    groqKeyPool.reset();
   });
 });
