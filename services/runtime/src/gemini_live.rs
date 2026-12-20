@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -160,8 +160,8 @@ pub fn build_gemini_live_audio_msg(raw_pcm16_base64: &str) -> Value {
 }
 
 pub struct GeminiLiveSessionManager {
-    active: AtomicBool,
-    active_task_cancel: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+    active: Arc<AtomicBool>,
+    active_task_cancel: std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>,
     events_tx: broadcast::Sender<LiveBridgeServerMsg>,
 }
 
@@ -175,8 +175,8 @@ impl GeminiLiveSessionManager {
     pub fn new() -> Self {
         let (events_tx, _) = broadcast::channel(128);
         Self {
-            active: AtomicBool::new(false),
-            active_task_cancel: Mutex::new(None),
+            active: Arc::new(AtomicBool::new(false)),
+            active_task_cancel: std::sync::Mutex::new(None),
             events_tx,
         }
     }
@@ -189,11 +189,18 @@ impl GeminiLiveSessionManager {
         self.events_tx.subscribe()
     }
 
-    pub async fn stop(&self) {
+    /// Synchronous, non-blocking abort handle safe to invoke from `abort_active_runs` / `cancel_run`.
+    pub fn request_abort(&self) {
         self.active.store(false, Ordering::SeqCst);
-        if let Some(tx) = self.active_task_cancel.lock().await.take() {
-            let _ = tx.send(true);
+        if let Ok(mut guard) = self.active_task_cancel.lock() {
+            if let Some(tx) = guard.take() {
+                let _ = tx.send(true);
+            }
         }
+    }
+
+    pub async fn stop(&self) {
+        self.request_abort();
     }
 
     pub async fn start_with_key(
@@ -232,7 +239,9 @@ impl GeminiLiveSessionManager {
 
         let (client_tx, mut client_rx) = tokio::sync::mpsc::channel::<LiveBridgeClientMsg>(64);
         let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
-        *self.active_task_cancel.lock().await = Some(cancel_tx);
+        if let Ok(mut guard) = self.active_task_cancel.lock() {
+            *guard = Some(cancel_tx);
+        }
         self.active.store(true, Ordering::SeqCst);
         desktop.start_skydive_live_feed();
         let events_tx = self.events_tx.clone();
@@ -240,14 +249,13 @@ impl GeminiLiveSessionManager {
             model: used_model.clone(),
         });
 
-        let active_flag = Arc::new(AtomicBool::new(true));
-        let active_flag_inner = Arc::clone(&active_flag);
+        let active_flag_inner = Arc::clone(&self.active);
 
         tokio::spawn(async move {
             let sink = Arc::new(tokio::sync::Mutex::new(sink));
             let mut frame_tick = tokio::time::interval(std::time::Duration::from_millis(950));
             frame_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut last_seq_hash = String::new();
+            let mut last_frame_seq: Option<u64> = None;
             let mut pending_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
             loop {
@@ -258,23 +266,23 @@ impl GeminiLiveSessionManager {
                         }
                     }
                     _ = frame_tick.tick() => {
-                        if let Ok(snap) = desktop.latest_skydive_frame(false).await {
-                            if snap.captured_at != last_seq_hash {
-                                last_seq_hash = snap.captured_at.clone();
-                                if let Some((_, b64)) = snap.data_url.split_once(";base64,") {
-                                    let msg = build_gemini_live_video_frame_msg(b64);
-                                    let _ = sink.lock().await.send(Message::Text(msg.to_string())).await;
-                                }
+                        if let Ok(Some(snap)) = desktop.latest_skydive_frame_with_opts(false, false, last_frame_seq).await {
+                            last_frame_seq = Some(snap.frame_seq);
+                            if let Some((_, b64)) = snap.data_url.split_once(";base64,") {
+                                let msg = build_gemini_live_video_frame_msg(b64);
+                                let _ = sink.lock().await.send(Message::Text(msg.to_string())).await;
                             }
                         }
                     }
                     Some(cmsg) = client_rx.recv() => {
                         match cmsg {
                             LiveBridgeClientMsg::AudioPcm16 { base64_pcm } => {
+                                desktop.touch_skydive_activity();
                                 let msg = build_gemini_live_audio_msg(&base64_pcm);
                                 let _ = sink.lock().await.send(Message::Text(msg.to_string())).await;
                             }
                             LiveBridgeClientMsg::TextTurn { text } => {
+                                desktop.touch_skydive_activity();
                                 let payload = json!({
                                     "clientContent": {
                                         "turns": [{ "role": "user", "parts": [{ "text": text }] }],
@@ -362,11 +370,28 @@ impl GeminiLiveSessionManager {
                     }
                 }
             }
+            for h in pending_handles.drain(..) {
+                h.abort();
+            }
             active_flag_inner.store(false, Ordering::SeqCst);
         });
 
         Ok((client_tx, used_model))
     }
+}
+
+/// Converts coordinates predicted in the downscaled live-feed JPEG space back into virtual-desktop physical coordinates.
+pub fn scale_live_frame_coords_to_screen(
+    x: i32,
+    y: i32,
+    capture_origin_x: i32,
+    capture_origin_y: i32,
+    capture_scale: f64,
+) -> (i32, i32) {
+    let sc = if capture_scale > 0.0 { capture_scale } else { 1.0 };
+    let sx = capture_origin_x + crate::computer_use::upscale_image_coord(x, sc);
+    let sy = capture_origin_y + crate::computer_use::upscale_image_coord(y, sc);
+    (sx, sy)
 }
 
 async fn dispatch_gemini_live_tool(
@@ -381,16 +406,28 @@ async fn dispatch_gemini_live_tool(
             if merged.get("mode").is_none() {
                 merged["mode"] = json!("win32_desktop");
             }
-            if merged.get("desktop").is_none() && merged.get("x").is_some() {
+            if merged.get("desktop").is_none() && merged.get("x").is_some() && merged.get("y").is_some() {
+                let st_now = desktop.get_state();
+                let rx = merged.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                let ry = merged.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                let (sx, sy) = scale_live_frame_coords_to_screen(
+                    rx,
+                    ry,
+                    st_now.capture_origin_x,
+                    st_now.capture_origin_y,
+                    st_now.capture_scale,
+                );
                 merged["desktop"] = json!(true);
-                merged["screen_x"] = merged["x"].clone();
-                merged["screen_y"] = merged["y"].clone();
+                merged["screen_x"] = json!(sx);
+                merged["screen_y"] = json!(sy);
             }
             let st = desktop.execute_action(&merged).await?;
             Ok(json!({
                 "ok": true,
                 "active_window": st.active_window_title,
-                "action": st.cursor_action
+                "action": st.cursor_action,
+                "verification_ok": st.verification_ok,
+                "uipi_blocked": st.uipi_blocked,
             }))
         }
         "phone_act" => {
@@ -409,6 +446,8 @@ async fn dispatch_gemini_live_tool(
                 label: args.get("label").and_then(|v| v.as_str()).unwrap_or("").into(),
                 color: "#38BDF8".into(),
                 ttl_ms: 3500,
+                created_at_ms: 0,
+                step_number: None,
             }]);
             Ok(json!({ "ok": true, "annotations": st.annotations.len() }))
         }
@@ -435,5 +474,22 @@ mod tests {
 
         let vf = build_gemini_live_video_frame_msg("AQID");
         assert_eq!(vf["realtimeInput"]["mediaChunks"][0]["mimeType"], "image/jpeg");
+    }
+
+    #[test]
+    fn live_frame_coords_scale_back_to_physical_virtual_desktop() {
+        // 1600x900 captured at 1280x720 (scale = 0.8) on secondary monitor at x=1920, y=-100
+        let (sx, sy) = scale_live_frame_coords_to_screen(640, 360, 1920, -100, 0.8);
+        assert_eq!((sx, sy), (1920 + 800, -100 + 450));
+
+        // Invalid scale falls back safely to 1.0
+        assert_eq!(scale_live_frame_coords_to_screen(100, 200, 0, 0, 0.0), (100, 200));
+
+        // Sync abort handle clears active flag without blocking
+        let mgr = GeminiLiveSessionManager::new();
+        mgr.active.store(true, Ordering::SeqCst);
+        assert!(mgr.is_active());
+        mgr.request_abort();
+        assert!(!mgr.is_active());
     }
 }

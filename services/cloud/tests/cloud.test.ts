@@ -3,7 +3,16 @@ import { describe, expect, it, beforeAll, afterAll, beforeEach, afterEach } from
 import Stripe from 'stripe';
 import { createDatabase, shouldUsePostgresSsl, type DbAdapter } from '../src/db.js';
 import { buildCloudApp, hasImageUrlParts, resolveNimFallbackModels, resolveNimUpstreamModel } from '../src/app.js';
-import { buildNimUpstreamPayload } from '../src/nim.js';
+import {
+  STUDIO_MODEL_SPECS,
+  buildNimUpstreamPayload,
+  NIM_FAILOVER_CHAIN,
+  NIM_VISION_CAPABLE_MODELS,
+  NIM_VISION_FAILOVER_CHAIN,
+  UPSTREAM_MODEL_MAX_OUTPUT,
+  LOW_LATENCY_REASONING_MODELS,
+  GLM_OR_NEMOTRON_TEMPLATE_MODELS,
+} from '../src/nim.js';
 import {
   CloudRunManager,
   assertSafePublicUrl,
@@ -37,8 +46,11 @@ import {
   AdminRoutingStore,
   ProviderCircuitBreaker,
   OPENCODE_MODEL_MAP,
+  OPENCODE_VISION_MODELS,
+  computeBackoffDelayMs,
   dispatchMultiProviderChat,
   getProviderModelCatalog,
+  parseRetryAfterMs,
 } from '../src/upstreamRouter.js';
 import { claimScheduleSlot } from '../src/worker.js';
 
@@ -478,8 +490,9 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
         payload: adminChatPayload,
       });
       expect(adminChat.statusCode).toBe(200);
-      expect(upstreamCalls[0].body.model).toBe('stepfun-ai/step-5-preview');
+      expect(upstreamCalls[0].body.model).toBe('z-ai/glm-5.3-flash');
       expect(upstreamCalls[0].body.reasoning_effort).toBe('low');
+      expect(upstreamCalls[0].body.max_tokens).toBe(16_384);
 
       // Regular student sign-in (Basic: 5M tokens/day)
       const userLogin = await app.inject({
@@ -510,8 +523,11 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       expect(streamResp.headers['content-type']).toContain('text/event-stream');
       expect(streamResp.body).toContain('Salom ');
       expect(streamResp.body).toContain('dunyo!');
-      expect(upstreamCalls[1].body.model).toBe('minimaxai/minimax-m3.1-flash');
-      expect(upstreamCalls[1].body.chat_template_kwargs).toEqual({ enable_thinking: true });
+      expect(upstreamCalls[1].body.model).toBe('qwen/qwen4-35b-a3b');
+      expect(upstreamCalls[1].body.chat_template_kwargs).toEqual({
+        enable_thinking: true,
+        clear_thinking: false,
+      });
       expect(upstreamCalls[1].body.stream_options).toEqual({ include_usage: true });
 
       const quotaAfterStream = await app.inject({
@@ -521,7 +537,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       });
       expect(quotaAfterStream.json().tokens_used_today).toBe(120);
 
-      // Verify Hydrogen (GLM-5.3-Flash) low vs high chat_template_kwargs & reasoning_effort
+      // Verify Hydrogen (Nemotron 3 Nano Omni) low vs high chat_template_kwargs & reasoning_effort
       const hydroLowPayload = {
         model: 'gemini-4-hydrogen',
         reasoning_effort: 'low',
@@ -535,7 +551,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
         payload: hydroLowPayload,
       });
       expect(hydroLowResp.statusCode).toBe(200);
-      expect(upstreamCalls[2].body.model).toBe('z-ai/glm-5.3-flash');
+      expect(upstreamCalls[2].body.model).toBe('qwen/qwen4-35b-a3b');
       expect(upstreamCalls[2].body.reasoning_effort).toBe('low');
       expect(upstreamCalls[2].body.chat_template_kwargs).toEqual({
         enable_thinking: true,
@@ -575,9 +591,9 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
         payload: claudeMaxPayload,
       });
       expect(claudeMaxResp.statusCode).toBe(200);
-      expect(upstreamCalls[4].body.model).toBe('moonshotai/kimi-k3.1-pro');
+      expect(upstreamCalls[4].body.model).toBe('nvidia/nemotron-3.5-super-vl-120b-a12b');
       expect(upstreamCalls[4].body.reasoning_effort).toBe('high');
-      expect(upstreamCalls[4].body.max_tokens).toBe(65_536);
+      expect(upstreamCalls[4].body.max_tokens).toBe(32_768);
 
       const claudeOffPayload = {
         model: 'claude-fable-5-2',
@@ -606,8 +622,9 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       });
       expect(modelsCatalogResp.statusCode).toBe(200);
       const catalogData = modelsCatalogResp.json().data;
-      expect(catalogData.some((m: any) => m.id === 'gemini-4-kripton' && m.name === 'Gemini 4 Kripton' && m.brand === 'gemini' && m.max_output_tokens === 65536)).toBe(true);
-      expect(catalogData.some((m: any) => m.id === 'claude-opus-5-5' && m.brand === 'claude' && m.supported_reasoning_efforts.includes('max'))).toBe(true);
+      expect(catalogData.some((m: any) => m.id === 'gemini-4-kripton' && m.name === 'Gemini 4 Kripton' && m.brand === 'gemini' && m.max_output_tokens === 65536 && m.supports_vision === false)).toBe(true);
+      expect(catalogData.some((m: any) => m.id === 'gemini-4-carbon' && m.brand === 'gemini' && m.supports_vision === true)).toBe(true);
+      expect(catalogData.some((m: any) => m.id === 'claude-opus-5-5' && m.brand === 'claude' && m.supported_reasoning_efforts.includes('max') && m.supports_vision === true)).toBe(true);
       expect(catalogData.some((m: any) => m.id === 'claude-fable-5-2' && m.brand === 'claude' && m.supports_vision === true)).toBe(true);
 
       // Exhaust Basic 5M/day cap -> 429 quota_exceeded across chat, TTS, and STT
@@ -761,18 +778,20 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
     let openrouterSttFailOnce = true;
 
     // Verify 1:1 parity with services/runtime/src/providers.rs GEMINI_4_ROUTES
-    expect(resolveNimUpstreamModel('gemini-4-kripton')).toBe('stepfun-ai/step-5-preview');
-    expect(resolveNimUpstreamModel('gemini-4-ultra')).toBe('stepfun-ai/step-5-preview');
-    expect(resolveNimUpstreamModel('gemini-4-carbon')).toBe('nvidia/nemotron-3-ultra-550b-a55b');
-    expect(resolveNimUpstreamModel('gemini-4-neon')).toBe('minimaxai/minimax-m3.1-flash');
-    expect(resolveNimUpstreamModel('gemini-4-argon')).toBe('poolside/laguna-xs-2.1');
-    expect(resolveNimUpstreamModel('gemini-4-hydrogen')).toBe('z-ai/glm-5.3-flash');
-    expect(resolveNimUpstreamModel('claude-opus-5-5')).toBe('moonshotai/kimi-k3.1-pro');
+    expect(resolveNimUpstreamModel('gemini-4-kripton')).toBe('z-ai/glm-5.3-flash');
+    expect(resolveNimUpstreamModel('gemini-4-ultra')).toBe('z-ai/glm-5.3-flash');
+    expect(resolveNimUpstreamModel('gemini-4-carbon')).toBe('qwen/qwen4-35b-a3b');
+    expect(resolveNimUpstreamModel('gemini-4-neon')).toBe('qwen/qwen4-35b-a3b');
+    expect(resolveNimUpstreamModel('gemini-4-argon')).toBe('qwen/qwen4-35b-a3b');
+    expect(resolveNimUpstreamModel('skydive-auto')).toBe('qwen/qwen4-35b-a3b');
+    expect(resolveNimUpstreamModel('skydive-auto', true)).toBe('nvidia/nemotron-3.5-super-vl-120b-a12b');
+    expect(resolveNimUpstreamModel('gemini-4-hydrogen')).toBe('qwen/qwen4-35b-a3b');
+    expect(resolveNimUpstreamModel('claude-opus-5-5')).toBe('nvidia/nemotron-3.5-super-vl-120b-a12b');
     expect(resolveNimUpstreamModel('claude-fable-5-2')).toBe('nvidia/nemotron-3.5-super-vl-120b-a12b');
     expect(resolveNimUpstreamModel('gemini-4-vision')).toBe('nvidia/nemotron-3.5-super-vl-120b-a12b');
-    expect(resolveNimUpstreamModel('gemini-4-apex')).toBe('moonshotai/kimi-k3.1-pro');
-    expect(resolveNimUpstreamModel('anthropic/claude-opus-5-5')).toBe('moonshotai/kimi-k3.1-pro');
-    expect(resolveNimUpstreamModel('google/gemini-4-hydrogen')).toBe('z-ai/glm-5.3-flash');
+    expect(resolveNimUpstreamModel('gemini-4-apex')).toBe('nvidia/nemotron-3.5-super-vl-120b-a12b');
+    expect(resolveNimUpstreamModel('anthropic/claude-opus-5-5')).toBe('nvidia/nemotron-3.5-super-vl-120b-a12b');
+    expect(resolveNimUpstreamModel('google/gemini-4-hydrogen')).toBe('qwen/qwen4-35b-a3b');
     expect(resolveNimUpstreamModel('google/gemini-4-vision')).toBe('nvidia/nemotron-3.5-super-vl-120b-a12b');
     expect(resolveNimUpstreamModel('custom/model-id')).toBe('custom/model-id');
 
@@ -784,6 +803,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
 
         if (url === 'https://integrate.api.nvidia.com/v1/chat/completions') {
           if (body?.model === 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning') {
+            expect(body.max_tokens).toBe(2048);
             return new Response(
               JSON.stringify({
                 choices: [{ message: { content: '"Fallback transcript ok"' } }],
@@ -1642,13 +1662,13 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       expect(hasImageUrlParts([{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:...' } }] }])).toBe(
         true,
       );
-      expect(resolveNimFallbackModels('stepfun-ai/step-5-preview', true)[0]).toBe(
+      expect(resolveNimFallbackModels('z-ai/glm-5.3-flash', true)[0]).toBe(
         'nvidia/nemotron-3.5-super-vl-120b-a12b',
       );
-      expect(resolveNimFallbackModels('poolside/laguna-xs-2.1', true)).toEqual([
+      expect(resolveNimFallbackModels('nvidia/nemotron-3.5-lightning-30b-a3b', true)).toEqual([
         'nvidia/nemotron-3.5-super-vl-120b-a12b',
-        'minimaxai/minimax-m3.1-flash',
-        'z-ai/glm-5.3-flash',
+        'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+        'qwen/qwen4-35b-a3b',
       ]);
       const failoverChatPayload = {
         model: 'gemini-4-ultra',
@@ -1663,7 +1683,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       });
       expect(chatRes.statusCode).toBe(200);
       expect(chatRes.json().choices[0].message.content).toBe('Failover succeeded!');
-      expect(seenChatModels).toEqual(['stepfun-ai/step-5-preview', 'minimaxai/minimax-m3.1-flash']);
+      expect(seenChatModels).toEqual(['z-ai/glm-5.3-flash', 'qwen/qwen4-35b-a3b']);
 
       // Cloudflare Workers AI free FLUX.1 Schnell (JSON result.image + binary response + fallback)
       const cfCalls: Array<{ url: string; body: any }> = [];
@@ -2170,29 +2190,37 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
     const seenUrls: string[] = [];
     const seenModels: string[] = [];
 
-    // Ensure RunCrate is completely removed and gpt-oss 120B is excluded from all routing tables
+    // Ensure RunCrate is completely removed and gpt-oss 120B remains excluded from OpenCode routing tables
     const catalog = getProviderModelCatalog();
-    expect(Object.keys(catalog)).toEqual(['nvidia_nim', 'opencode']);
-    for (const models of [...Object.values(OPENCODE_MODEL_MAP), ...Object.values(catalog)]) {
+    expect(Object.keys(catalog)).toEqual([
+      'nvidia_nim',
+      'cloudflare_ai',
+      'zai_free',
+      'groq_free',
+      'opencode',
+    ]);
+    for (const models of [...Object.values(OPENCODE_MODEL_MAP), catalog.nvidia_nim, catalog.opencode]) {
       expect(models.some((m) => m.toLowerCase().includes('gpt-oss'))).toBe(false);
     }
 
     // Verify null sampling params are stripped and bounded safely at the creative 0.92 sweet spot
     const safeFromNull = buildNimUpstreamPayload(
       { model: 'gemini-4-kripton', messages: [], temperature: null, top_p: null },
-      'stepfun-ai/step-5-preview',
+      'z-ai/glm-5.3-flash',
       'high',
     );
     expect(safeFromNull.temperature).toBe(0.92);
     expect(safeFromNull.top_p).toBe(0.95);
+    expect(safeFromNull.max_tokens).toBe(16_384);
 
     const clampedHigh = buildNimUpstreamPayload(
-      { model: 'gemini-4-kripton', messages: [], temperature: 1.9, top_p: 1.0 },
-      'stepfun-ai/step-5-preview',
+      { model: 'gemini-4-kripton', messages: [], temperature: 1.9, top_p: 1.0, max_tokens: 256 },
+      'z-ai/glm-5.3-flash',
       'medium',
     );
     expect(clampedHigh.temperature).toBe(1.0);
     expect(clampedHigh.top_p).toBe(0.95);
+    expect(clampedHigh.max_tokens).toBe(2048);
 
     const mockFetch: typeof fetch = async (input, init) => {
       const url = String(input);
@@ -2229,6 +2257,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       effectiveEffort: 'high',
       hasImages: false,
       breaker,
+      backoffOpts: { baseMs: 0, maxMs: 0 },
       env: {
         NVIDIA_NIM_API_KEY: 'nim_test_1',
         OPENCODE_API_KEY: 'oc_test_1',
@@ -2238,7 +2267,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
     expect(res1.provider).toBe('opencode');
     expect(res1.providerTier).toBe('tier2-relay');
     expect(res1.failoverCount).toBe(1);
-    expect(seenModels).toEqual(['stepfun-ai/step-5-preview', 'deepseek-v4.1-flash-free']);
+    expect(seenModels).toEqual(['z-ai/glm-5.3-flash', 'deepseek-v4.1-flash-free']);
     expect(breaker.isOpen('nvidia_nim')).toBe(true);
     expect(breaker.isOpen('opencode')).toBe(false);
 
@@ -2251,6 +2280,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       effectiveEffort: 'low',
       hasImages: false,
       breaker,
+      backoffOpts: { baseMs: 0, maxMs: 0 },
       env: {
         NVIDIA_NIM_API_KEY: 'nim_test_1',
         OPENCODE_API_KEY: 'oc_test_1',
@@ -2258,18 +2288,15 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
     });
     expect(res2.provider).toBe('opencode');
     expect(res2.failoverCount).toBe(0);
-    expect(seenModels).toEqual(['minimax-m3-free']);
+    expect(seenModels).toEqual(['nemotron-3.5-lightning-free']);
 
-    // Vision requests skip OpenCode automatically and hit NVIDIA NIM directly
+    // Vision requests hit NVIDIA NIM first when healthy (without hitting OpenCode)
     const freshBreaker = new ProviderCircuitBreaker();
     const visionModels: string[] = [];
     const visionFetch: typeof fetch = async (input, init) => {
       const url = String(input);
       const body = JSON.parse(String(init?.body || '{}'));
       visionModels.push(`${url}::${body.model}`);
-      if (url.includes('opencode.ai')) {
-        throw new Error('OpenCode should be skipped for vision payloads!');
-      }
       return new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
@@ -2282,6 +2309,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       effectiveEffort: 'low',
       hasImages: true,
       breaker: freshBreaker,
+      backoffOpts: { baseMs: 0, maxMs: 0 },
       env: {
         OPENCODE_API_KEY: 'oc_test_1',
         NVIDIA_NIM_API_KEY: 'nim_test_1',
@@ -2289,7 +2317,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
     });
     expect(resVision.provider).toBe('nvidia_nim');
     expect(visionModels.some((s) => s.includes('opencode.ai'))).toBe(false);
-    expect(visionModels[0]).toContain('z-ai/glm-5.3-flash');
+    expect(visionModels[0]).toContain('qwen/qwen4-35b-a3b');
   });
 
   it('enforces client proof anti-abuse and exposes Admin users/chats audit only to ADMIN_EMAILS', async () => {
@@ -2542,7 +2570,13 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       });
       expect(getRoutingRes.statusCode).toBe(200);
       expect(getRoutingRes.json().routing.mode).toBe('auto');
-      expect(Object.keys(getRoutingRes.json().catalog)).toEqual(['nvidia_nim', 'opencode']);
+      expect(Object.keys(getRoutingRes.json().catalog)).toEqual([
+        'nvidia_nim',
+        'cloudflare_ai',
+        'zai_free',
+        'groq_free',
+        'opencode',
+      ]);
 
       // Disabling opencode automatically purges opencode-exclusive overrides
       const purgeRes = await app.inject({
@@ -2554,15 +2588,15 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
           disabled_providers: ['opencode'],
           global_model_override: 'deepseek-v4.1-flash-free',
           model_overrides: {
-            'gemini-4-kripton': 'minimax-m3-free',
-            'gemini-4-neon': 'stepfun-ai/step-5-preview',
+            'gemini-4-kripton': 'mimo-v2.6-flash-free',
+            'gemini-4-neon': 'qwen/qwen4-35b-a3b',
           },
         },
       });
       expect(purgeRes.statusCode).toBe(200);
       expect(purgeRes.json().routing.global_model_override).toBeNull();
       expect(purgeRes.json().routing.model_overrides).toEqual({
-        'gemini-4-neon': 'stepfun-ai/step-5-preview',
+        'gemini-4-neon': 'qwen/qwen4-35b-a3b',
       });
 
       // Legacy runcrate rows in Postgres are auto-healed when AdminRoutingStore loads
@@ -2580,7 +2614,13 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       const healedConfig = await healedStore.load(db);
       expect(healedConfig.mode).toBe('auto');
       expect(healedConfig.pinned_provider).toBeNull();
-      expect(healedConfig.provider_order).toEqual(['nvidia_nim', 'opencode']);
+      expect(healedConfig.provider_order).toEqual([
+        'nvidia_nim',
+        'cloudflare_ai',
+        'zai_free',
+        'groq_free',
+        'opencode',
+      ]);
       expect(healedConfig.disabled_providers).toEqual([]);
       expect(healedConfig.global_model_override).toBeNull();
       expect(healedConfig.model_overrides).toEqual({});
@@ -3488,14 +3528,14 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
         await app.inject({
           method: 'POST',
           url: '/v1/auth/google',
-          payload: { id_token: 'user_a', client_app: 'gemini-bots-desktop', client_version: '1.5.1' },
+          payload: { id_token: 'user_a', client_app: 'gemini-bots-desktop', client_version: '1.5.2' },
         })
       ).json();
       const authB = (
         await app.inject({
           method: 'POST',
           url: '/v1/auth/google',
-          payload: { id_token: 'user_b', client_app: 'gemini-bots-desktop', client_version: '1.5.1' },
+          payload: { id_token: 'user_b', client_app: 'gemini-bots-desktop', client_version: '1.5.2' },
         })
       ).json();
 
@@ -3509,7 +3549,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
           device_type: 'desktop',
           name: 'Kai-Windows11',
           model: 'Windows 11 x64',
-          app_version: '1.5.1',
+          app_version: '1.5.2',
           local_ip: '192.168.1.40',
           telemetry: { active_window: 'Visual Studio Code' },
         },
@@ -3525,7 +3565,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
           device_type: 'android',
           name: 'Pixel 9 Pro',
           model: 'Pixel 9 Pro',
-          app_version: '1.5.1',
+          app_version: '1.5.2',
           local_ip: '192.168.1.88',
           lan_port: 43219,
           telemetry: { battery_pct: 64, charging: true, torch_on: false },
@@ -3662,8 +3702,8 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       return { ...cp, ...nimMod };
     });
 
-    expect(isOfficialClientHeader('gemini-bots-android/1.5.1')).toBe(true);
-    expect(isOfficialClientHeader('gemini-bots-desktop/1.5.1')).toBe(true);
+    expect(isOfficialClientHeader('gemini-bots-android/1.5.2')).toBe(true);
+    expect(isOfficialClientHeader('gemini-bots-desktop/1.5.2')).toBe(true);
     expect(normalizeCloudReasoningEffort('off')).toBe('off');
     expect(normalizeCloudReasoningEffort(undefined, { enable_thinking: false })).toBe('off');
 
@@ -3679,6 +3719,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
     );
     expect(fastPayload.reasoning_effort).toBeUndefined();
     expect(fastPayload.temperature).toBe(0.1);
+    expect(fastPayload.max_tokens).toBe(16_384);
     expect(fastPayload.chat_template_kwargs).toEqual({
       enable_thinking: false,
       clear_thinking: true,
@@ -3690,7 +3731,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
     const mockFetch = (async (_url: string, init?: any) => {
       const parsed = JSON.parse(String(init?.body || '{}'));
       seenModels.push(String(parsed.model));
-      if (parsed.model === 'z-ai/glm-5.3-flash') {
+      if (parsed.model === 'qwen/qwen4-35b-a3b') {
         const enc = new TextEncoder();
         const errStream = new ReadableStream<Uint8Array>({
           start(c) {
@@ -3740,7 +3781,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
         pinned_provider: null,
         provider_order: ['nvidia_nim', 'opencode'],
         disabled_providers: [],
-        global_model_override: 'poolside/laguna-xs-2.1',
+        global_model_override: 'z-ai/glm-5.3-flash',
         model_overrides: {},
         updated_by: 'admin@example.com',
         updated_at: null,
@@ -3752,9 +3793,228 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
 
     expect(res.upstreamResp?.status).toBe(200);
     expect(res.upstreamModel).toBe('nvidia/nemotron-3.5-super-vl-120b-a12b');
-    expect(seenModels).toEqual(['z-ai/glm-5.3-flash', 'nvidia/nemotron-3.5-super-vl-120b-a12b']);
+    expect(seenModels).toEqual([
+      'qwen/qwen4-35b-a3b',
+      'nvidia/nemotron-3.5-super-vl-120b-a12b',
+    ]);
     const streamedText = await res.upstreamResp!.text();
     expect(streamedText).toContain('OK_VISION');
+  });
+
+  it('enforces verified NIM/OpenCode model IDs, glm-5.3-flash min max_tokens, DEGRADED 400 failover, 503 vision cross-provider failover, and 429 Retry-After backoff', async () => {
+    const catalog = getProviderModelCatalog();
+    const bannedNimIds = [
+      'nvidia/nemotron-3-ultra-550b-a55b',
+      'moonshotai/kimi-k3.1-pro',
+      'stepfun-ai/step-5-preview',
+      'minimaxai/minimax-m3.1-flash',
+      'poolside/laguna-xs-2.1',
+      'qwen/qwen3.5-397b-a17b',
+      'google/gemma-3-12b-it',
+      'nvidia/cosmos-reason2-8b',
+      'nvidia/nemotron-3.5-lightning',
+    ];
+    for (const bad of bannedNimIds) {
+      expect(catalog.nvidia_nim).not.toContain(bad);
+      expect(NIM_FAILOVER_CHAIN).not.toContain(bad);
+      expect(NIM_VISION_FAILOVER_CHAIN).not.toContain(bad);
+      expect(NIM_VISION_CAPABLE_MODELS.has(bad)).toBe(false);
+    }
+    expect(NIM_FAILOVER_CHAIN).toEqual([
+      'qwen/qwen4-35b-a3b',
+      'nvidia/nemotron-3.5-super-vl-120b-a12b',
+      'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+      'z-ai/glm-5.3-flash',
+    ]);
+    expect(NIM_VISION_FAILOVER_CHAIN).toEqual([
+      'nvidia/nemotron-3.5-super-vl-120b-a12b',
+      'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+      'qwen/qwen4-35b-a3b',
+    ]);
+    for (const m of [
+      'nvidia/nemotron-3.5-lightning-30b-a3b',
+      'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+      'qwen/qwen4-35b-a3b',
+    ]) {
+      expect(UPSTREAM_MODEL_MAX_OUTPUT[m]).toBeGreaterThanOrEqual(16_384);
+      expect(LOW_LATENCY_REASONING_MODELS.has(m)).toBe(true);
+      expect(GLM_OR_NEMOTRON_TEMPLATE_MODELS.has(m)).toBe(true);
+    }
+
+    // Real OpenCode catalog IDs only
+    const validOpenCodeIds = new Set([
+      'deepseek-v4.1-flash-free',
+      'nemotron-3.5-lightning-free',
+      'nemotron-3.5-super-vl-free',
+      'flint-v1.1-free',
+      'mimo-v2.6-flash-free',
+      'minimax-m3',
+      'glm-5.3-flash',
+    ]);
+    for (const id of catalog.opencode) {
+      expect(validOpenCodeIds.has(id)).toBe(true);
+    }
+    expect(catalog.opencode).not.toContain('minimax-m3-free');
+    expect(catalog.opencode).not.toContain('flint-40b-free');
+    expect(OPENCODE_VISION_MODELS).toEqual(['nemotron-3.5-super-vl-free']);
+
+    // Canonical display IDs and supports_vision match actual upstream capabilities
+    const byId = Object.fromEntries(STUDIO_MODEL_SPECS.map((m) => [m.id, m]));
+    expect(Object.keys(byId).sort()).toEqual([
+      'claude-fable-5-2',
+      'claude-opus-5-5',
+      'gemini-4-argon',
+      'gemini-4-carbon',
+      'gemini-4-hydrogen',
+      'gemini-4-kripton',
+      'gemini-4-neon',
+    ]);
+    expect(byId['gemini-4-kripton'].supports_vision).toBe(false);
+    expect(byId['gemini-4-carbon'].supports_vision).toBe(true);
+    expect(byId['gemini-4-neon'].supports_vision).toBe(false);
+    expect(byId['gemini-4-argon'].supports_vision).toBe(false);
+    expect(byId['gemini-4-hydrogen'].supports_vision).toBe(true);
+    expect(byId['claude-opus-5-5'].supports_vision).toBe(true);
+    expect(byId['claude-fable-5-2'].supports_vision).toBe(true);
+
+    // glm-5.3-flash minimum max_tokens >= 2048 floor
+    expect(
+      buildNimUpstreamPayload({ model: 'gemini-4-kripton', messages: [], max_tokens: 128 }, 'z-ai/glm-5.3-flash', 'high').max_tokens,
+    ).toBe(2048);
+    expect(
+      buildNimUpstreamPayload({ model: 'gemini-4-kripton', messages: [], max_tokens: 4096 }, 'z-ai/glm-5.3-flash', 'high').max_tokens,
+    ).toBe(4096);
+    expect(
+      buildNimUpstreamPayload({ model: 'gemini-4-kripton', messages: [], max_tokens: 64000 }, 'z-ai/glm-5.3-flash', 'high').max_tokens,
+    ).toBe(16_384);
+
+    // DEGRADED HTTP 400 failover on NIM
+    const degradedModels: string[] = [];
+    const degradedRes = await dispatchMultiProviderChat({
+      fetchFn: (async (_url: string, init?: any) => {
+        const parsed = JSON.parse(String(init?.body || '{}'));
+        degradedModels.push(parsed.model);
+        if (degradedModels.length === 1) {
+          return new Response(
+            JSON.stringify({ detail: 'Function is DEGRADED and cannot be invoked' }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: 'Recovered after DEGRADED' } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as unknown as typeof fetch,
+      body: { model: 'gemini-4-carbon', messages: [{ role: 'user', content: 'hi' }] },
+      requestedModel: 'gemini-4-carbon',
+      effectiveEffort: 'low',
+      hasImages: false,
+      breaker: new ProviderCircuitBreaker(),
+      backoffOpts: { baseMs: 0, maxMs: 0 },
+      env: { NVIDIA_NIM_API_KEY: 'nim_test_key' },
+    });
+    expect(degradedRes.upstreamResp?.status).toBe(200);
+    expect(degradedModels).toEqual(['qwen/qwen4-35b-a3b', 'nvidia/nemotron-3.5-super-vl-120b-a12b']);
+
+    // HTTP 503 content safety screening cross-provider vision failover -> OpenCode nemotron-3.5-super-vl-free
+    const vision503Calls: string[] = [];
+    const vision503Res = await dispatchMultiProviderChat({
+      fetchFn: (async (url: string, init?: any) => {
+        const parsed = JSON.parse(String(init?.body || '{}'));
+        const isOpenCode = String(url).includes('opencode.ai');
+        vision503Calls.push(`${isOpenCode ? 'opencode' : 'nim'}:${parsed.model}`);
+        if (!isOpenCode) {
+          return new Response(
+            JSON.stringify({ error: { message: 'content safety screening is temporarily unavailable' } }),
+            { status: 503, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: 'OpenCode VL fallback ok' } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as unknown as typeof fetch,
+      body: {
+        model: 'claude-fable-5-2',
+        messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,AAA' } }] }],
+      },
+      requestedModel: 'claude-fable-5-2',
+      effectiveEffort: 'low',
+      hasImages: true,
+      breaker: new ProviderCircuitBreaker(),
+      routingConfig: {
+        mode: 'auto',
+        pinned_provider: null,
+        provider_order: ['nvidia_nim', 'opencode'],
+        disabled_providers: [],
+        global_model_override: 'flint-v1.1-free', // text-only OpenCode override must be bypassed for vision
+        model_overrides: {},
+        updated_by: null,
+        updated_at: null,
+      },
+      backoffOpts: { baseMs: 0, maxMs: 0 },
+      env: { NVIDIA_NIM_API_KEY: 'nim_test_key', OPENCODE_API_KEY: 'oc_test_key' },
+    });
+    expect(vision503Res.upstreamResp?.status).toBe(200);
+    expect(vision503Res.provider).toBe('opencode');
+    expect(vision503Res.upstreamModel).toBe('nemotron-3.5-super-vl-free');
+    expect(vision503Calls).toEqual([
+      'nim:nvidia/nemotron-3.5-super-vl-120b-a12b',
+      'nim:nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+      'nim:qwen/qwen4-35b-a3b',
+      'opencode:nemotron-3.5-super-vl-free',
+    ]);
+
+    // Bounded exponential backoff & Retry-After parsing + OpenCode glm-5.3-flash min max_tokens
+    expect(parseRetryAfterMs('0.25', 1500)).toBe(250);
+    expect(parseRetryAfterMs('120', 1500)).toBe(1500);
+    expect(parseRetryAfterMs('invalid', 1500)).toBeNull();
+    expect(computeBackoffDelayMs(0, null, { baseMs: 100, maxMs: 1000 })).toBe(100);
+    expect(computeBackoffDelayMs(1, null, { baseMs: 100, maxMs: 1000 })).toBe(200);
+    expect(computeBackoffDelayMs(4, null, { baseMs: 100, maxMs: 1000 })).toBe(1000);
+    expect(computeBackoffDelayMs(0, '0.05', { baseMs: 500, maxMs: 1000 })).toBe(50);
+
+    let seenGlmOpenCodeMaxTokens: number | undefined;
+    const t0 = Date.now();
+    const retryAfterRes = await dispatchMultiProviderChat({
+      fetchFn: (async (url: string, init?: any) => {
+        const parsed = JSON.parse(String(init?.body || '{}'));
+        if (String(url).includes('integrate.api.nvidia.com')) {
+          return new Response(JSON.stringify({ error: 'rate limited' }), {
+            status: 429,
+            headers: { 'Content-Type': 'application/json', 'Retry-After': '0.03' },
+          });
+        }
+        seenGlmOpenCodeMaxTokens = parsed.max_tokens;
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: 'After Retry-After ok' } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as unknown as typeof fetch,
+      body: { model: 'gemini-4-kripton', max_tokens: 100, messages: [{ role: 'user', content: 'hi' }] },
+      requestedModel: 'gemini-4-kripton',
+      effectiveEffort: 'low',
+      hasImages: false,
+      breaker: new ProviderCircuitBreaker(),
+      routingConfig: {
+        mode: 'auto',
+        pinned_provider: null,
+        provider_order: ['nvidia_nim', 'opencode'],
+        disabled_providers: [],
+        global_model_override: 'glm-5.3-flash',
+        model_overrides: {},
+        updated_by: null,
+        updated_at: null,
+      },
+      backoffOpts: { baseMs: 500, maxMs: 1000 },
+      env: { NVIDIA_NIM_API_KEY: 'nim_test_key', OPENCODE_API_KEY: 'oc_test_key' },
+    });
+    const elapsedMs = Date.now() - t0;
+    expect(retryAfterRes.upstreamResp?.status).toBe(200);
+    expect(retryAfterRes.provider).toBe('opencode');
+    expect(elapsedMs).toBeGreaterThanOrEqual(20);
+    expect(elapsedMs).toBeLessThan(400);
+    expect(seenGlmOpenCodeMaxTokens).toBe(2048);
   });
 });
 

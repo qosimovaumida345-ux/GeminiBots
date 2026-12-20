@@ -486,7 +486,7 @@ class AndroidStudioStore(
     fun getProviderKey(providerId: String): String = prefs.getString("key_$providerId", "") ?: ""
     fun getLocale(): String = prefs.getString("locale", "en") ?: "en"
     fun getSnowEnabled(): Boolean = prefs.getBoolean("snow_enabled", true)
-    fun getAutoSpeak(): Boolean = prefs.getBoolean("auto_speak", true)
+    fun getAutoSpeak(): Boolean = prefs.getBoolean("auto_speak", false)
 
     fun saveProviderSettings(
         defaultProvider: String? = null,

@@ -1715,6 +1715,453 @@ pub fn resolve_preferred_default_profile(db: &Database) -> Option<BrowserProfile
     profiles.first().cloned()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChromeProfileMetadata {
+    pub directory: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gaia_name: Option<String>,
+    pub display_label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OpenChromeWindowInfo {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub title: String,
+    pub class_name: String,
+    pub is_profile_picker: bool,
+}
+
+/// Parses ONLY non-sensitive display metadata (`profile.info_cache`: directory key, `name`, `user_name`, `gaia_name`)
+/// from Chrome's `Local State` JSON. Never inspects `os_crypt`, cookies, tokens, Login Data, History, or Preferences.
+pub fn parse_chrome_profiles_metadata_json(raw_json: &str) -> Result<Vec<ChromeProfileMetadata>> {
+    let val: Value = serde_json::from_str(raw_json).context("Invalid Chrome Local State JSON")?;
+    let Some(cache) = val
+        .get("profile")
+        .and_then(|p| p.get("info_cache"))
+        .and_then(|c| c.as_object())
+    else {
+        return Ok(Vec::new());
+    };
+
+    let clean_opt = |v: Option<&Value>| -> Option<String> {
+        v.and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
+
+    let mut out = Vec::new();
+    for (dir_key, entry) in cache {
+        if entry.get("is_ephemeral").and_then(|v| v.as_bool()) == Some(true) {
+            continue;
+        }
+        let directory = dir_key.trim().to_string();
+        if directory.is_empty()
+            || directory.contains("..")
+            || directory.contains('/')
+            || directory.contains('\\')
+        {
+            continue;
+        }
+        let name = clean_opt(entry.get("name")).unwrap_or_else(|| directory.clone());
+        let user_name = clean_opt(entry.get("user_name"));
+        let gaia_name = clean_opt(entry.get("gaia_name"));
+        let display_label = gaia_name
+            .clone()
+            .or_else(|| Some(name.clone()).filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| directory.clone());
+        out.push(ChromeProfileMetadata {
+            directory,
+            name,
+            user_name,
+            gaia_name,
+            display_label,
+        });
+    }
+    out.sort_by(|a, b| {
+        let a_def = a.directory.eq_ignore_ascii_case("Default");
+        let b_def = b.directory.eq_ignore_ascii_case("Default");
+        b_def
+            .cmp(&a_def)
+            .then_with(|| a.directory.to_ascii_lowercase().cmp(&b.directory.to_ascii_lowercase()))
+    });
+    Ok(out)
+}
+
+/// Reads ONLY non-sensitive display metadata from a specific Chrome `Local State` file path.
+/// Never reads Cookies, Login Data, History, Web Data, tokens, or Preferences.
+pub fn discover_chrome_profiles_metadata_from_path(
+    local_state_path: &Path,
+) -> Result<Vec<ChromeProfileMetadata>> {
+    if !local_state_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let raw = std::fs::read_to_string(local_state_path).with_context(|| {
+        format!(
+            "Failed to read Chrome Local State metadata: {}",
+            local_state_path.display()
+        )
+    })?;
+    parse_chrome_profiles_metadata_json(&raw)
+}
+
+/// Reads ONLY non-sensitive display metadata (`profile.info_cache`: directory key, `name`, `user_name`, `gaia_name`)
+/// from `%LOCALAPPDATA%\Google\Chrome\User Data\Local State`.
+/// ZERO reads of cookies, tokens, Login Data, History, or Preferences.
+pub fn discover_chrome_profiles_metadata() -> Result<Vec<ChromeProfileMetadata>> {
+    let local_app_data = std::env::var("LOCALAPPDATA")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let Some(base) = local_app_data else {
+        return Ok(Vec::new());
+    };
+    let local_state_path = PathBuf::from(base)
+        .join("Google")
+        .join("Chrome")
+        .join("User Data")
+        .join("Local State");
+    discover_chrome_profiles_metadata_from_path(&local_state_path)
+}
+
+pub fn match_chrome_profile_metadata<'a>(
+    profiles: &'a [ChromeProfileMetadata],
+    query: &str,
+) -> Option<&'a ChromeProfileMetadata> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return profiles.first();
+    }
+    if let Some(exact) = profiles.iter().find(|p| {
+        p.directory.eq_ignore_ascii_case(&q)
+            || p.user_name
+                .as_deref()
+                .is_some_and(|e| e.eq_ignore_ascii_case(&q))
+            || p.gaia_name
+                .as_deref()
+                .is_some_and(|g| g.eq_ignore_ascii_case(&q))
+            || p.name.eq_ignore_ascii_case(&q)
+            || p.display_label.eq_ignore_ascii_case(&q)
+    }) {
+        return Some(exact);
+    }
+    profiles.iter().find(|p| {
+        p.display_label.to_ascii_lowercase().contains(&q)
+            || p.name.to_ascii_lowercase().contains(&q)
+            || p.gaia_name
+                .as_deref()
+                .is_some_and(|g| g.to_ascii_lowercase().contains(&q))
+            || p.user_name
+                .as_deref()
+                .is_some_and(|e| e.to_ascii_lowercase().contains(&q))
+    })
+}
+
+/// Detects already-open visible top-level `chrome.exe` windows via Win32 `EnumWindows`.
+/// Verifies the owning process executable basename is `chrome.exe` so Edge/Electron/VS Code windows are excluded.
+pub fn detect_open_chrome_windows() -> Vec<OpenChromeWindowInfo> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetClassNameW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+        };
+
+        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let mut class_buf = [0u16; 128];
+            let class_len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+            if class_len <= 0 {
+                return 1;
+            }
+            let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+            if class_name != "Chrome_WidgetWin_1" {
+                return 1;
+            }
+            let mut title_buf = [0u16; 512];
+            let title_len = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+            if title_len <= 0 {
+                return 1;
+            }
+            let title = String::from_utf16_lossy(&title_buf[..title_len as usize]);
+            if title.trim().is_empty() {
+                return 1;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == 0 {
+                return 1;
+            }
+            let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if proc_handle.is_null() {
+                return 1;
+            }
+            let mut exe_buf = [0u16; 1024];
+            let mut exe_len: u32 = exe_buf.len() as u32;
+            let got_name =
+                QueryFullProcessImageNameW(proc_handle, 0, exe_buf.as_mut_ptr(), &mut exe_len);
+            let _ = CloseHandle(proc_handle);
+            if got_name == 0 || exe_len == 0 {
+                return 1;
+            }
+            let exe_path = String::from_utf16_lossy(&exe_buf[..exe_len as usize]);
+            let basename = exe_path
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(&exe_path)
+                .to_ascii_lowercase();
+            if basename != "chrome.exe" {
+                return 1;
+            }
+            let lower_title = title.to_ascii_lowercase();
+            let is_profile_picker = lower_title.contains("who's using chrome")
+                || lower_title.contains("chrome profile")
+                || lower_title == "google chrome";
+            let out = &mut *(lparam as *mut Vec<OpenChromeWindowInfo>);
+            out.push(OpenChromeWindowInfo {
+                hwnd: hwnd as isize,
+                pid,
+                title,
+                class_name,
+                is_profile_picker,
+            });
+            1
+        }
+
+        let mut windows: Vec<OpenChromeWindowInfo> = Vec::new();
+        unsafe {
+            EnumWindows(
+                Some(enum_proc),
+                (&mut windows as *mut Vec<OpenChromeWindowInfo>) as LPARAM,
+            );
+        }
+        windows
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// Builds clean native `chrome.exe` arguments with NO `--user-data-dir` and NO `--remote-debugging-port`.
+pub fn build_native_chrome_launch_args(profile_directory: &str, url: Option<&str>) -> Vec<String> {
+    let dir = profile_directory.trim();
+    let mut args = vec![format!("--profile-directory={dir}")];
+    if let Some(u) = url.map(str::trim).filter(|s| !s.is_empty() && *s != "about:blank") {
+        args.push(u.to_string());
+    }
+    args
+}
+
+/// Launches native real `chrome.exe --profile-directory="<dir>"` with NO `--user-data-dir` and NO `--remote-debugging-port`
+/// so Chrome 127+ App-Bound DPAPI v20 Google cookies remain intact.
+pub fn launch_native_chrome_profile(
+    profile_directory: &str,
+    url: Option<&str>,
+    executable_override: Option<&Path>,
+) -> Result<u32> {
+    let dir = profile_directory.trim();
+    if dir.is_empty() || dir.contains("..") || dir.contains('/') || dir.contains('\\') {
+        return Err(anyhow!(
+            "Invalid Chrome profile directory name: '{profile_directory}'"
+        ));
+    }
+    let exe_path = executable_override
+        .filter(|p| p.exists())
+        .map(Path::to_path_buf)
+        .or_else(|| find_executable_for_family("chrome").map(PathBuf::from))
+        .ok_or_else(|| anyhow!("Google Chrome executable (chrome.exe) not found"))?;
+    let args = build_native_chrome_launch_args(dir, url);
+    let child = std::process::Command::new(&exe_path)
+        .args(&args)
+        .spawn()
+        .with_context(|| {
+            format!(
+                "Failed to launch native Chrome '{}' with args {:?}",
+                exe_path.display(),
+                args
+            )
+        })?;
+    Ok(child.id())
+}
+
+/// Builds smooth mouse + UIA guidance payload for switching profiles in an already-open real Chrome window
+/// without cloning profiles or adding `--user-data-dir` / `--remote-debugging-port`.
+pub fn build_real_chrome_profile_guidance(
+    target_profile: Option<&ChromeProfileMetadata>,
+    windows: &[OpenChromeWindowInfo],
+    url: Option<&str>,
+    available_profiles: &[ChromeProfileMetadata],
+) -> Value {
+    let picker_win = windows.iter().find(|w| w.is_profile_picker);
+    let preferred_win = picker_win.or_else(|| windows.first());
+    let match_desc = target_profile
+        .map(|p| match p.user_name.as_deref() {
+            Some(email) => format!("{} ({email})", p.display_label),
+            None => p.display_label.clone(),
+        })
+        .unwrap_or_else(|| "the requested Chrome profile".to_string());
+    let nav_url = url
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "about:blank");
+
+    let mut steps = Vec::new();
+    if let Some(pw) = picker_win {
+        steps.push(json!({
+            "step": 1,
+            "action": "focus_window",
+            "hwnd": pw.hwnd,
+            "title": pw.title,
+            "instruction": "Focus the open 'Who's using Chrome?' profile picker window."
+        }));
+        steps.push(json!({
+            "step": 2,
+            "action": "uia_click_profile_card",
+            "target_name": match_desc,
+            "instruction": format!("Smoothly move mouse and click the profile card matching '{match_desc}'.")
+        }));
+    } else {
+        if let Some(w) = preferred_win {
+            steps.push(json!({
+                "step": 1,
+                "action": "focus_window",
+                "hwnd": w.hwnd,
+                "title": w.title,
+                "instruction": "Focus the open Google Chrome window."
+            }));
+        }
+        steps.push(json!({
+            "step": 2,
+            "action": "uia_click_avatar_toolbar_button",
+            "automation_id": "AvatarToolbarButton",
+            "instruction": "Smoothly move mouse and click Chrome's AvatarToolbarButton (top-right profile icon)."
+        }));
+        steps.push(json!({
+            "step": 3,
+            "action": "uia_click_profile_entry",
+            "target_name": match_desc,
+            "instruction": format!("Smoothly move mouse and click the profile entry matching '{match_desc}'.")
+        }));
+    }
+    if let Some(u) = nav_url {
+        steps.push(json!({
+            "step": steps.len() + 1,
+            "action": "navigate_address_bar",
+            "url": u,
+            "instruction": format!("Focus address bar (Ctrl+L), type '{u}', and press Enter.")
+        }));
+    }
+
+    json!({
+        "ok": true,
+        "connected": false,
+        "real_chrome_first": true,
+        "chrome_running": true,
+        "profile_picker_open": picker_win.is_some(),
+        "needs_profile_switch": true,
+        "mode": "real_chrome_open_profile_switch",
+        "target_profile": target_profile,
+        "profiles": available_profiles,
+        "windows": windows,
+        "mouse_uia_steps": steps,
+        "target_url": nav_url,
+        "message": format!(
+            "Chrome is already open. Use smooth mouse + UIA clicks on {} to select '{}' (zero profile cloning, zero --user-data-dir / --remote-debugging-port so DPAPI v20 Google cookies stay intact).",
+            if picker_win.is_some() { "\"Who's using Chrome?\"" } else { "AvatarToolbarButton" },
+            match_desc
+        ),
+    })
+}
+
+/// Real-Chrome-first flow for Kai's real Google accounts:
+/// - Reads ONLY non-sensitive `profile.info_cache` display metadata from `Local State`.
+/// - If `chrome.exe` is already open (`EnumWindows`), returns smooth mouse + UIA click guidance for `AvatarToolbarButton`
+///   or `"Who's using Chrome?"` profile card matching the requested profile name/email.
+/// - If `chrome.exe` is closed, launches native `chrome.exe --profile-directory="<dir>"` with NO `--user-data-dir`
+///   and NO `--remote-debugging-port`.
+pub fn open_real_chrome_profile_flow(
+    profile_hint: Option<&str>,
+    fallback_profile_dir: Option<&str>,
+    executable_override: Option<&Path>,
+    url: Option<&str>,
+) -> Result<Value> {
+    let available = discover_chrome_profiles_metadata().unwrap_or_default();
+    let matched = profile_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|q| match_chrome_profile_metadata(&available, q))
+        .cloned()
+        .or_else(|| {
+            fallback_profile_dir
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|d| match_chrome_profile_metadata(&available, d))
+                .cloned()
+        })
+        .or_else(|| {
+            let dir = fallback_profile_dir
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Default");
+            Some(ChromeProfileMetadata {
+                directory: dir.to_string(),
+                name: profile_hint
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(dir)
+                    .to_string(),
+                user_name: None,
+                gaia_name: None,
+                display_label: profile_hint
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(dir)
+                    .to_string(),
+            })
+        });
+
+    let open_windows = detect_open_chrome_windows();
+    if !open_windows.is_empty() {
+        return Ok(build_real_chrome_profile_guidance(
+            matched.as_ref(),
+            &open_windows,
+            url,
+            &available,
+        ));
+    }
+
+    let launch_dir = matched
+        .as_ref()
+        .map(|p| p.directory.as_str())
+        .or_else(|| fallback_profile_dir.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("Default");
+    let launch_args = build_native_chrome_launch_args(launch_dir, url);
+    let pid = launch_native_chrome_profile(launch_dir, url, executable_override)?;
+    Ok(json!({
+        "ok": true,
+        "connected": false,
+        "real_chrome_first": true,
+        "chrome_running": false,
+        "mode": "native_chrome_launched",
+        "pid": pid,
+        "args": launch_args,
+        "target_profile": matched,
+        "profiles": available,
+        "message": format!(
+            "Launched native Chrome with --profile-directory=\"{launch_dir}\" (no --user-data-dir, no --remote-debugging-port) to preserve DPAPI v20 Google cookies."
+        ),
+    }))
+}
+
 pub async fn discover_local_browser_profiles(db: &Database) -> Result<Vec<BrowserProfileRecord>> {
     let roots = default_discovery_roots();
     discover_local_browser_profiles_in_roots(db, &roots).await
@@ -2416,42 +2863,28 @@ pub fn classify_browser_or_computer_action(
     )
     .to_ascii_lowercase();
 
-    let dangerous_keywords = [
-        "checkout",
-        "payment",
-        "pay_now",
-        "pay-now",
-        "purchase",
-        "buy_now",
-        "place_order",
-        "credit_card",
-        "cardnumber",
-        "cvv",
-        "billing",
-        "transfer",
-        "send_money",
-        "wire",
-        "withdraw",
-        "type=\"password\"",
-        "type='password'",
-        "password",
-        "signin",
-        "sign-in",
-        "sign_in",
-        "login",
-        "authenticate",
-        "authorize",
-        "oauth",
-        "delete_account",
-        "delete account",
-        "delete-account",
-        "drop_table",
-        "btn-submit",
-        "button[type=\"submit\"]",
-        "submit",
-    ];
-    let looks_dangerous = dangerous_keywords.iter().any(|kw| combined.contains(kw))
-        || matches!(action_kind.trim().to_ascii_lowercase().as_str(), "upload");
+    static DANGEROUS_KW_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?i)(?:\bcheckout\b|\bpayment\b|\bpay[_-]?now\b|\bpurchase\b|\bbuy[_-]?now\b|\bplace[_-]?order\b|\bconfirm[_-]?order\b|\bcomplete[_-]?purchase\b|\bcredit[_-]?card\b|\bcard[_-]?number\b|\bcvv\b|\bbilling\b|\bsend[_-]?money\b|\bwire[_-]?transfer\b|\bwire\s+(?:money|funds|payment|transfer)\b|\bbank\s+transfer\b|\btransfer\s+(?:money|funds|payment)\b|\bwithdraw\b|\bdelete[_ -]account\b|\bclose[_ -]account\b|\bdeactivate[_ -]account\b|\bdelete[_ -](?:repo|repository|project|workspace|database)\b|\bdrop[_-]?table\b|\bpublish[_ -](?:release|package|site|app|now)\b|\bdeploy[_ -](?:to[_ -]prod|production|now)\b)"#,
+        )
+        .expect("dangerous keyword regex")
+    });
+    static SUBMIT_WORD_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)\bsubmit\s+(?:order|payment|checkout|purchase|transfer|wire|deploy|publish|delete|deletion)\b",
+        )
+        .expect("submit word regex")
+    });
+    let act_l = action_kind.trim().to_ascii_lowercase();
+    let is_mutating_act = matches!(
+        act_l.as_str(),
+        "click" | "double_click" | "press_key" | "hotkey" | "submit" | "type" | "fill" | "batch" | "browser_eval" | "eval"
+    ) || act_l.contains("click")
+        || act_l.contains("submit");
+    let target_and_val = format!("{selector_or_target} {text_or_value}").to_ascii_lowercase();
+    let looks_dangerous = DANGEROUS_KW_RE.is_match(&combined)
+        || (is_mutating_act && SUBMIT_WORD_RE.is_match(&target_and_val))
+        || act_l == "upload";
 
     if !is_local_origin && looks_dangerous && !explicit_external_grant {
         return BrowserActionSafety {
@@ -3569,7 +4002,11 @@ async fn attach_listener_and_wait(mgr: &BrowserCdpManager, ws_url: &str) {
 }
 
 fn cdp_eval_value(res: &Value) -> Value {
-    res.pointer("/result/value").cloned().unwrap_or(Value::Null)
+    // call_raw_timeout returns the protocol envelope; call() strips one result.
+    res.pointer("/result/result/value")
+        .or_else(|| res.pointer("/result/value"))
+        .cloned()
+        .unwrap_or(Value::Null)
 }
 
 async fn mgr_eval_js(mgr: &BrowserCdpManager, expr: &str) -> Result<Value> {
@@ -4335,7 +4772,7 @@ pub async fn cdp_snapshot_refs(
                 if (!node || out.length >= 250) return;
                 if (node.nodeType === 1) {
                     const el = node;
-                    if (isInteractive(el) && isVisible(el, win)) {
+                    if (isInteractive(el) && isVisible(el, win) && !el.matches('input[type=password],input[type=hidden],input[autocomplete*=password],input[autocomplete=one-time-code]')) {
                         const r = el.getBoundingClientRect();
                         const idx = out.length + 1;
                         const ref_id = '@e' + idx;
@@ -4537,12 +4974,14 @@ async fn prepare_ref_center_and_focus(
                 el = document.querySelector({sel_json});
                 entry = el ? {{ el, doc: document, win: window, ox: 0, oy: 0 }} : null;
             }}
-            if (!el) return null;
+            if (!el || el.matches(':disabled,[aria-disabled=true],input[type=password],input[type=file],input[type=hidden]')) return null;
             try {{ el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }}); }} catch {{}}
             if ({focus_node}) {{
                 try {{ el.focus(); }} catch {{}}
             }}
             const r = el.getBoundingClientRect();
+            const hit = el.ownerDocument.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+            if (!hit || !el.contains(hit) || r.width < 2 || r.height < 2) return null;
             const ox = entry?.ox || 0;
             const oy = entry?.oy || 0;
             const cx = r.left + ox + r.width / 2;
@@ -4556,16 +4995,7 @@ async fn prepare_ref_center_and_focus(
         info.get("cy").and_then(|v| v.as_f64()),
     ) {
         (Some(x), Some(y)) => (x, y),
-        _ => {
-            let rx = cached.rect.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let ry = cached.rect.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let rw = cached.rect.get("width").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let rh = cached.rect.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            if rw <= 0.0 || rh <= 0.0 {
-                return Err(anyhow!("Could not resolve coordinates for element ref '{}'", cached.ref_id));
-            }
-            (rx + rw / 2.0, ry + rh / 2.0)
-        }
+        _ => return Err(anyhow!("Element changed, hidden or unavailable. Refresh browser snapshot.")),
     };
 
     let mut focused_obj_id: Option<String> = None;
@@ -5498,6 +5928,37 @@ pub async fn open_browser_session(
 
     if active_sess.is_none() {
         let mut source_profile_id: Option<String> = None;
+        let is_real_chrome_profile = profile
+            .browser_family
+            .as_deref()
+            .unwrap_or("chrome")
+            .starts_with("chrome")
+            && (profile.is_detected || is_default_chromium_user_data_dir(&profile_dir));
+        if is_real_chrome_profile {
+            // Real-Chrome-first: NEVER clone real Chrome profiles or force --user-data-dir / --remote-debugging-port
+            // (breaks Chrome 127+ App-Bound DPAPI v20 cookies -> "Sign in to verify it's you").
+            let hint = profile
+                .account_email
+                .as_deref()
+                .or(Some(profile.name.as_str()));
+            let exe_ov = profile
+                .executable_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            let url_arg = if target_url == "about:blank" {
+                None
+            } else {
+                Some(target_url.as_str())
+            };
+            return open_real_chrome_profile_flow(
+                hint,
+                profile.profile_directory.as_deref(),
+                exe_ov.as_deref(),
+                url_arg,
+            );
+        }
         if profile.is_detected || is_default_chromium_user_data_dir(&profile_dir) {
             let db_c = db.clone();
             let prof_c = profile.clone();
@@ -5939,7 +6400,42 @@ pub async fn smart_connect_browser(
 
     mgr.allow_profile_for_session(&profile.id);
 
-    // If profile points to Chrome's default User Data dir without live DevToolsActivePort, launch via safe copy clone
+    // Real-Chrome-first: NEVER clone real Chrome profiles or force --user-data-dir / --remote-debugging-port
+    // when no live DevToolsActivePort is active (breaks Chrome 127+ DPAPI v20 cookies).
+    let is_real_chrome_profile = profile
+        .browser_family
+        .as_deref()
+        .unwrap_or("chrome")
+        .starts_with("chrome")
+        && (profile.is_detected || is_default_chromium_user_data_dir(Path::new(&profile.user_data_dir)));
+    if is_real_chrome_profile
+        && read_devtools_active_port(Path::new(&profile.user_data_dir))
+            .is_none_or(|(port, _)| !check_tcp_port_alive_sync(port))
+    {
+        let hint = profile
+            .account_email
+            .as_deref()
+            .or(Some(profile.name.as_str()));
+        let exe_ov = profile
+            .executable_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let mut payload = open_real_chrome_profile_flow(
+            hint,
+            profile.profile_directory.as_deref(),
+            exe_ov.as_deref(),
+            target_url_opt,
+        )?;
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("profile".into(), serde_json::to_value(profile.to_summary())?);
+            obj.insert("session_allowed".into(), json!(true));
+        }
+        return Ok(payload);
+    }
+
+    // If profile points to a non-Chrome default User Data dir without live DevToolsActivePort, launch via safe copy clone
     let launch_profile = if (profile.is_detected || is_default_chromium_user_data_dir(Path::new(&profile.user_data_dir)))
         && read_devtools_active_port(Path::new(&profile.user_data_dir))
             .is_none_or(|(port, _)| !check_tcp_port_alive_sync(port))
@@ -6574,6 +7070,25 @@ mod tests {
         );
         assert!(!ext_del.approved_test_origin);
         assert!(ext_del.is_dangerous_external);
+
+        // Word-boundary safety: "wireframe" and docs mentioning "submit" do not false-positive
+        let wireframe = classify_browser_or_computer_action(
+            &["https://docs.example.com/wireframe-guide"],
+            "open_url",
+            "",
+            "how to wireframe and submit a PR in docs",
+            false,
+        );
+        assert!(!wireframe.is_dangerous_external);
+
+        let real_wire = classify_browser_or_computer_action(
+            &["https://bank.example.com/wire-transfer"],
+            "click",
+            "Wire Transfer",
+            "",
+            false,
+        );
+        assert!(real_wire.is_dangerous_external);
 
         // Plain remote HTTP blocked unless confirmed
         assert!(validate_browser_url("http://example.com/app", false).is_err());
@@ -7411,5 +7926,125 @@ mod tests {
         assert_eq!(b.network_failures[0].method, "GET");
         assert_eq!(b.network_failures[1].url, "https://tab2.local/api");
         assert_eq!(b.network_failures[1].method, "POST");
+    }
+
+    #[test]
+    fn narrowed_browser_classifier_allows_login_oauth_and_generic_submit_but_gates_payment_and_delete() {
+        // Ordinary login / oauth / generic submit must NOT false-positive
+        for (url, act, sel, txt) in [
+            ("https://example.com/login", "open_url", "", ""),
+            ("https://accounts.google.com/o/oauth2/auth", "click", "button[type=\"submit\"]", "Sign in"),
+            ("https://github.com/login/oauth/authorize", "click", "button.btn-submit", "Continue"),
+            ("https://example.com/search", "click", "button[type=\"submit\"]", "Submit"),
+            ("https://example.com/form", "fill", "input[type=\"password\"]", ""),
+        ] {
+            let s = classify_browser_or_computer_action(&[url], act, sel, txt, false);
+            assert!(
+                !s.is_dangerous_external,
+                "Expected non-dangerous for ({url}, {act}, {sel}, {txt}), got {s:?}"
+            );
+        }
+
+        // Truly irreversible / financial / account-deletion / publish-deploy actions MUST stay dangerous
+        for (url, act, sel, txt) in [
+            ("https://stripe.example.com/checkout", "click", "button#pay_now", "Pay now"),
+            ("https://shop.example.com/cart", "click", "#place-order", "Submit Order"),
+            ("https://bank.example.com/wire", "click", "button", "Wire Transfer"),
+            ("https://example.com/settings", "click", "button", "Delete Account"),
+            ("https://github.com/org/repo/settings", "click", "button", "Delete Repository"),
+            ("https://dashboard.example.com/deploy", "click", "button", "Deploy to Prod"),
+            ("https://example.com/billing", "click", "#submit-payment", "Submit Payment"),
+        ] {
+            let s = classify_browser_or_computer_action(&[url], act, sel, txt, false);
+            assert!(
+                s.is_dangerous_external,
+                "Expected dangerous for ({url}, {act}, {sel}, {txt}), got {s:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_chrome_local_state_metadata_only_and_builds_clean_native_launch_args() {
+        let dir = tempdir().unwrap();
+        let ls_path = dir.path().join("Local State");
+        // Includes dummy sensitive-looking keys to verify we ignore everything except profile.info_cache display metadata
+        std::fs::write(
+            &ls_path,
+            json!({
+                "os_crypt": { "encrypted_key": "DO_NOT_EXPOSE_DUMMY" },
+                "profile": {
+                    "info_cache": {
+                        "Profile 2": {
+                            "name": "Work",
+                            "user_name": "work@company.test",
+                            "gaia_name": "Kai Work",
+                            "is_ephemeral": false
+                        },
+                        "Default": {
+                            "name": "Personal",
+                            "user_name": "kai@gmail.com",
+                            "gaia_name": "Kai Main",
+                            "is_ephemeral": false
+                        },
+                        "Guest Profile": {
+                            "name": "Guest",
+                            "is_ephemeral": true
+                        },
+                        "../bad": {
+                            "name": "Traversal",
+                            "is_ephemeral": false
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let profiles = discover_chrome_profiles_metadata_from_path(&ls_path).unwrap();
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(profiles[0].directory, "Default");
+        assert_eq!(profiles[0].name, "Personal");
+        assert_eq!(profiles[0].user_name.as_deref(), Some("kai@gmail.com"));
+        assert_eq!(profiles[0].gaia_name.as_deref(), Some("Kai Main"));
+        assert_eq!(profiles[0].display_label, "Kai Main");
+        assert_eq!(profiles[1].directory, "Profile 2");
+        assert_eq!(profiles[1].user_name.as_deref(), Some("work@company.test"));
+
+        let matched = match_chrome_profile_metadata(&profiles, "work@company.test").unwrap();
+        assert_eq!(matched.directory, "Profile 2");
+
+        let serialized = serde_json::to_string(&profiles).unwrap();
+        assert!(!serialized.contains("DO_NOT_EXPOSE_DUMMY"));
+        assert!(!serialized.contains("os_crypt"));
+
+        // Native launch args MUST NOT include --user-data-dir or --remote-debugging-port
+        let args = build_native_chrome_launch_args("Profile 2", Some("https://github.com"));
+        assert_eq!(args, vec!["--profile-directory=Profile 2", "https://github.com"]);
+        assert!(args.iter().all(|a| !a.contains("--user-data-dir") && !a.contains("--remote-debugging-port")));
+
+        // Open-Chrome guidance uses AvatarToolbarButton / Who's using Chrome?
+        let open_normal = vec![OpenChromeWindowInfo {
+            hwnd: 1234,
+            pid: 5678,
+            title: "GitHub - Google Chrome".into(),
+            class_name: "Chrome_WidgetWin_1".into(),
+            is_profile_picker: false,
+        }];
+        let guide = build_real_chrome_profile_guidance(Some(matched), &open_normal, Some("https://github.com"), &profiles);
+        assert_eq!(guide["mode"], "real_chrome_open_profile_switch");
+        assert_eq!(guide["chrome_running"], true);
+        assert_eq!(guide["mouse_uia_steps"][1]["automation_id"], "AvatarToolbarButton");
+
+        let open_picker = vec![OpenChromeWindowInfo {
+            hwnd: 9999,
+            pid: 5678,
+            title: "Who's using Chrome?".into(),
+            class_name: "Chrome_WidgetWin_1".into(),
+            is_profile_picker: true,
+        }];
+        let picker_guide = build_real_chrome_profile_guidance(Some(matched), &open_picker, None, &profiles);
+        assert_eq!(picker_guide["profile_picker_open"], true);
+        assert_eq!(picker_guide["mouse_uia_steps"][1]["action"], "uia_click_profile_card");
     }
 }

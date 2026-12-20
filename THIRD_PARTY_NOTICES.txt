@@ -1,0 +1,51 @@
+Gemini Minis — Third-Party Notices
+===================================
+
+Opensky (MIT License)
+---------------------
+Upstream Repository: https://github.com/saadkamal/opensky
+Pinned Commit:       4a9ef71015c045ef5daf0ff4c9d138876aac53f6
+Copyright:           Copyright (c) 2026 Saad Kamal and Opensky contributors
+License:             MIT
+
+Ported / Adapted Files Mapping:
+| Upstream File (Opensky @ 4a9ef710) | Gemini Minis File | Notes |
+| --- | --- | --- |
+| app/overlay.js, app/label.js | apps/desktop/src/lib/opensky/overlayGeometry.ts | Pure TS normalized 0..1000 coordinate, box/line, label flip/clamp, caption, and targetless region geometry. Opensky's mountain peak SVG logo/pointer is NOT ported. |
+| app/pointing.js | apps/desktop/src/lib/opensky/pointing.ts | Pure TS read-only `matchLabel` (>= 0.78 unique match) and serialized `LabelPool` queue with zero Electron or Node `worker_threads` import. |
+| app/screen-sample.js | apps/desktop/src/lib/opensky/screenSample.ts | Pure TS `detailRect`, `fitDimensions`, and `detailSample` callback helper with zero Electron/VideoFrame dependency. |
+| app/visibility.js (+ drag/opacity guards from app/pointer.js) | apps/desktop/src/lib/opensky/visibility.ts | Pure TS `Visibility`, `MarkVisibility`, `CaptureOpacityGuard`, `letGo`, `LetGoController`, `onTopLevel`, `watchActiveWindow`, `createMailQueue`, and `waitForDragEnd`. |
+| app/label.css, app/tokens.css | apps/desktop/src/styles/openskyOverlay.css | DeepDive-branded overlay CSS (`#38BDF8`, `#2681F5`, `#F2FBFF`, `Inter, "Segoe UI", system-ui, sans-serif`, `pointer-events: none`, `@keyframes dd-orb-tap`, `prefers-reduced-motion`). |
+| test/pointing-pool.test.js, test/window-lifecycle.test.js, test/pointer.test.js | apps/desktop/tests/openskyPort.test.ts | Vitest suite verifying all ported modules, geometry, DPI/multi-monitor handling, and Uzbek text layout. |
+
+Explicit Exclusions:
+The following upstream Opensky components were NOT imported, copied, or installed into Gemini Minis:
+- Electron shell, main/preload scripts, and packaging/installer tooling
+- Native binaries, OCR/LLM vendor binaries (`whisper`, `llama`), or compiled assets
+- Icons, mountain peak SVG logo, brand marks, window titles, or Opensky branding
+- Auto-updater (`electron-updater`)
+- Upstream npm packages (`electron`, `electron-updater`, `koffi`, `tesseract-wasm`, `@tesseract.js-data/eng`, `ws`)
+
+Full MIT License Text (Opensky):
+--------------------------------
+MIT License
+
+Copyright (c) 2026 Saad Kamal and Opensky contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

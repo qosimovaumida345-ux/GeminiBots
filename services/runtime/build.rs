@@ -38,6 +38,11 @@ fn load_local_env_file() -> HashMap<String, String> {
 }
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=GEMINI_BOTS_CLEAN_BUILD");
+    if std::env::var_os("GEMINI_BOTS_CLEAN_BUILD").is_some() {
+        println!("cargo:rustc-env=GEMINI_BOTS_CLOUD_URL={DEFAULT_CLOUD_URL}");
+        return;
+    }
     let local_env = load_local_env_file();
     for &key in BUILD_SECRET_KEYS {
         println!("cargo:rerun-if-env-changed={key}");

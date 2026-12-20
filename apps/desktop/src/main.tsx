@@ -12,6 +12,9 @@ import { App } from './App';
 const PetCompanion = lazy(() =>
   import('./components/PetCompanion').then((m) => ({ default: m.PetCompanion })),
 );
+const DeepDiveOverlay = lazy(() =>
+  import('./components/DeepDiveOverlay').then((m) => ({ default: m.DeepDiveOverlay })),
+);
 const ComputerOverlay = lazy(() =>
   import('./components/ComputerOverlay').then((m) => ({ default: m.ComputerOverlay })),
 );
@@ -20,6 +23,9 @@ const ScreenAnnotateOverlay = lazy(() =>
 );
 const ScreenGuideOverlay = lazy(() =>
   import('./components/ScreenGuideOverlay').then((m) => ({ default: m.ScreenGuideOverlay })),
+);
+const DeepDiveWindow = lazy(() =>
+  import('./components/DeepDiveWindow').then((m) => ({ default: m.DeepDiveWindow })),
 );
 
 const windowParam =
@@ -38,6 +44,8 @@ if (typeof document !== 'undefined') {
     document.documentElement.classList.add('screen-guide-highlight-mode');
   } else if (windowParam === 'screen-guide-hud') {
     document.documentElement.classList.add('screen-guide-hud-mode');
+  } else if (windowParam === 'skydive') {
+    document.documentElement.classList.add('skydive-window-mode');
   }
 }
 
@@ -48,13 +56,18 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
         {windowParam === 'pet' ? (
           <PetCompanion />
         ) : windowParam === 'computer-overlay' ? (
-          <ComputerOverlay />
+          <>
+            <ComputerOverlay />
+            <DeepDiveOverlay />
+          </>
         ) : windowParam === 'screen-annotate' ? (
           <ScreenAnnotateOverlay />
         ) : windowParam === 'screen-guide-highlight' ? (
           <ScreenGuideOverlay mode="highlight" />
         ) : windowParam === 'screen-guide-hud' ? (
           <ScreenGuideOverlay mode="hud" />
+        ) : windowParam === 'skydive' ? (
+          <DeepDiveWindow />
         ) : (
           <App />
         )}

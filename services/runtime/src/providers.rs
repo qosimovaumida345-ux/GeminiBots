@@ -319,6 +319,112 @@ pub fn extract_cloud_error_message(raw_body: &str) -> String {
     sanitize_studio_error(clean.trim())
 }
 
+pub const VISION_FAILOVER_CHAIN: &[&str] = &[
+    "claude-fable-5-2",
+    "gemini-4-hydrogen",
+    "gemini-4-carbon",
+];
+
+pub fn effective_min_max_tokens(model_id: &str, max_tokens: u64) -> u64 {
+    let lower = model_id.trim().to_ascii_lowercase();
+    if lower == "z-ai/glm-5.3-flash"
+        || lower == "glm-5.3-flash"
+        || lower.ends_with("/glm-5.3-flash")
+        || matches!(lower.as_str(), "gemini-4-kripton" | "gemini-4-ultra" | "google/gemini-4-kripton" | "google/gemini-4-ultra")
+    {
+        max_tokens.max(2048)
+    } else {
+        max_tokens
+    }
+}
+
+pub fn is_retryable_http_status(status: u16) -> bool {
+    matches!(status, 429 | 502 | 503 | 504)
+}
+
+pub fn parse_retry_after_secs(headers: &HeaderMap) -> Option<u64> {
+    let raw = headers.get("retry-after")?.to_str().ok()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(secs);
+    }
+    if let Ok(secs_f) = raw.parse::<f64>() {
+        if secs_f.is_finite() && secs_f >= 0.0 {
+            return Some(secs_f.ceil() as u64);
+        }
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(raw) {
+        let delta = dt.signed_duration_since(Utc::now()).num_seconds();
+        return Some(delta.max(0) as u64);
+    }
+    None
+}
+
+pub fn retry_backoff_delay(attempt: u32, retry_after_secs: Option<u64>) -> Duration {
+    if let Some(secs) = retry_after_secs {
+        return Duration::from_secs(secs.min(6));
+    }
+    let ms = (250u64 << attempt.min(4)).min(4_000);
+    Duration::from_millis(ms)
+}
+
+pub fn messages_have_image_parts(messages: &[ChatMessagePayload]) -> bool {
+    messages.iter().any(|m| {
+        m.content_parts.as_ref().is_some_and(|parts| {
+            parts
+                .iter()
+                .any(|p| p.get("type").and_then(|v| v.as_str()) == Some("image_url"))
+        })
+    })
+}
+
+pub fn strip_image_parts_from_messages(messages: &[ChatMessagePayload]) -> Vec<ChatMessagePayload> {
+    messages
+        .iter()
+        .map(|m| {
+            let mut cloned = m.clone();
+            if let Some(ref parts) = cloned.content_parts {
+                let text_parts: Vec<String> = parts
+                    .iter()
+                    .filter_map(|p| {
+                        if p.get("type").and_then(|v| v.as_str()) == Some("text") {
+                            p.get("text").and_then(|v| v.as_str()).map(String::from)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if cloned.content.trim().is_empty() && !text_parts.is_empty() {
+                    cloned.content = text_parts.join("\n\n");
+                }
+                cloned.content_parts = None;
+            }
+            cloned
+        })
+        .collect()
+}
+
+pub fn is_multimodal_or_vision_unavailable_error(err_text: &str) -> bool {
+    let lower = err_text.to_ascii_lowercase();
+    lower.contains("content safety screening")
+        || lower.contains("temporarily unavailable")
+        || lower.contains("degraded")
+        || lower.contains("cannot be invoked")
+        || lower.contains("multimodal")
+        || lower.contains("image_url")
+        || lower.contains("does not support image")
+        || lower.contains("unsupported image")
+        || lower.contains("503")
+        || lower.contains("502")
+        || lower.contains("504")
+        || lower.contains("429")
+        || lower.contains("overloaded")
+        || lower.contains("timeout")
+        || lower.contains("timed out")
+}
+
 pub fn model_supports_vision(model_id: &str) -> bool {
     let lower = model_id.trim().to_ascii_lowercase();
     let stripped = lower
@@ -330,7 +436,6 @@ pub fn model_supports_vision(model_id: &str) -> bool {
         stripped,
         "gemini-4-kripton"
             | "gemini-4-ultra"
-            | "gemini-4-carbon"
             | "gemini-4-neon"
             | "gemini-4-argon"
             | "gemini-4-lite"
@@ -340,7 +445,9 @@ pub fn model_supports_vision(model_id: &str) -> bool {
     let short = stripped.rsplit('/').next().unwrap_or(stripped);
     matches!(
         stripped,
-        "gemini-4-hydrogen"
+        "gemini-4-carbon"
+            | "gemini-4-hydrogen"
+            | "skydive-auto"
             | "claude-opus-5-5"
             | "claude-fable-5-2"
             | "gemini-4-vision"
@@ -360,6 +467,7 @@ pub fn model_supports_vision(model_id: &str) -> bool {
         || short.starts_with("gemini-1.5")
         || short.starts_with("gemini-2")
         || short.starts_with("gemini-3")
+        || short.starts_with("qwen4")
         || lower.contains("-vl-")
         || lower.contains("vision")
         || lower.contains("omni")
@@ -465,8 +573,6 @@ pub fn infer_model_reasoning_capabilities(
             if short.contains("deepseek-r1")
                 || short.contains("deepseek-reasoner")
                 || short.contains("qwq")
-                || short.contains("step-5")
-                || short.contains("nemotron-3-ultra")
             {
                 return (true, to_vec(&["low", "medium", "high"]), Some("medium".into()));
             }
@@ -474,11 +580,13 @@ pub fn infer_model_reasoning_capabilities(
                 || short.contains("deepseek-chat")
                 || short.contains("qwen3")
                 || short.contains("qwen-3")
+                || short.contains("qwen4")
+                || short.contains("nemotron-3.5")
+                || short.contains("nemotron-3-nano-omni")
                 || short.contains("glm-4.5")
                 || short.contains("glm-4.6")
                 || short.contains("glm-5")
                 || short.contains("kimi-k2.5")
-                || short.contains("kimi-k3")
                 || short.contains("minimax-m2")
                 || short.contains("minimax-m3")
                 || short.contains("grok-4")
@@ -530,8 +638,8 @@ pub const GEMINI_4_ROUTES: &[StudioModelRoute] = &[
         supports_reasoning: true,
         supported_reasoning_efforts: EFFORTS_KRIPTON,
         default_reasoning_effort: "high",
-        nim_upstream_model: "stepfun-ai/step-5-preview",
-        openrouter_upstream_model: "stepfun-ai/step-5-preview",
+        nim_upstream_model: "z-ai/glm-5.3-flash",
+        openrouter_upstream_model: "z-ai/glm-5.3-flash",
         tier_order: 0,
     },
     StudioModelRoute {
@@ -541,12 +649,12 @@ pub const GEMINI_4_ROUTES: &[StudioModelRoute] = &[
         legacy_alias: None,
         context_length: 1_048_576,
         max_output_tokens: 65_536,
-        supports_vision: false,
+        supports_vision: true,
         supports_reasoning: true,
         supported_reasoning_efforts: EFFORTS_CARBON,
         default_reasoning_effort: "high",
-        nim_upstream_model: "nvidia/nemotron-3-ultra-550b-a55b",
-        openrouter_upstream_model: "nvidia/nemotron-3-ultra-550b-a55b",
+        nim_upstream_model: "qwen/qwen4-35b-a3b",
+        openrouter_upstream_model: "qwen/qwen4-35b-a3b",
         tier_order: 1,
     },
     StudioModelRoute {
@@ -560,8 +668,8 @@ pub const GEMINI_4_ROUTES: &[StudioModelRoute] = &[
         supports_reasoning: true,
         supported_reasoning_efforts: EFFORTS_STANDARD,
         default_reasoning_effort: "medium",
-        nim_upstream_model: "minimaxai/minimax-m3.1-flash",
-        openrouter_upstream_model: "minimaxai/minimax-m3.1-flash",
+        nim_upstream_model: "qwen/qwen4-35b-a3b",
+        openrouter_upstream_model: "qwen/qwen4-35b-a3b",
         tier_order: 2,
     },
     StudioModelRoute {
@@ -575,8 +683,8 @@ pub const GEMINI_4_ROUTES: &[StudioModelRoute] = &[
         supports_reasoning: true,
         supported_reasoning_efforts: EFFORTS_NO_OFF,
         default_reasoning_effort: "medium",
-        nim_upstream_model: "poolside/laguna-xs-2.1",
-        openrouter_upstream_model: "poolside/laguna-xs-2.1",
+        nim_upstream_model: "qwen/qwen4-35b-a3b",
+        openrouter_upstream_model: "qwen/qwen4-35b-a3b",
         tier_order: 3,
     },
     StudioModelRoute {
@@ -590,8 +698,8 @@ pub const GEMINI_4_ROUTES: &[StudioModelRoute] = &[
         supports_reasoning: true,
         supported_reasoning_efforts: EFFORTS_STANDARD,
         default_reasoning_effort: "low",
-        nim_upstream_model: "z-ai/glm-5.3-flash",
-        openrouter_upstream_model: "z-ai/glm-5.3-flash",
+        nim_upstream_model: "qwen/qwen4-35b-a3b",
+        openrouter_upstream_model: "qwen/qwen4-35b-a3b",
         tier_order: 4,
     },
     StudioModelRoute {
@@ -605,8 +713,8 @@ pub const GEMINI_4_ROUTES: &[StudioModelRoute] = &[
         supports_reasoning: true,
         supported_reasoning_efforts: EFFORTS_OPUS,
         default_reasoning_effort: "high",
-        nim_upstream_model: "moonshotai/kimi-k3.1-pro",
-        openrouter_upstream_model: "moonshotai/kimi-k3.1-pro",
+        nim_upstream_model: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        openrouter_upstream_model: "nvidia/nemotron-3.5-super-vl-120b-a12b",
         tier_order: 5,
     },
     StudioModelRoute {
@@ -626,12 +734,31 @@ pub const GEMINI_4_ROUTES: &[StudioModelRoute] = &[
     },
 ];
 
+static SKYDIVE_AUTO_ROUTE: StudioModelRoute = StudioModelRoute {
+    display_id: "skydive-auto",
+    display_name: "Skydive Auto",
+    brand: "gemini",
+    legacy_alias: None,
+    context_length: 1_048_576,
+    max_output_tokens: 32_768,
+    supports_vision: true,
+    supports_reasoning: true,
+    supported_reasoning_efforts: EFFORTS_STANDARD,
+    default_reasoning_effort: "low",
+    nim_upstream_model: "qwen/qwen4-35b-a3b",
+    openrouter_upstream_model: "qwen/qwen4-35b-a3b",
+    tier_order: 99,
+};
+
 pub fn resolve_studio_model_route(display_id: &str) -> &'static StudioModelRoute {
     let lower = display_id.trim().to_ascii_lowercase();
     let stripped = lower
         .strip_prefix("google/")
         .or_else(|| lower.strip_prefix("anthropic/"))
         .unwrap_or(&lower);
+    if stripped == "skydive-auto" {
+        return &SKYDIVE_AUTO_ROUTE;
+    }
     GEMINI_4_ROUTES
         .iter()
         .find(|r| r.display_id == stripped || r.legacy_alias == Some(stripped))
@@ -1991,7 +2118,11 @@ fn apply_studio_reasoning_params(
             }
         } else if matches!(
             effective_model_id,
-            "z-ai/glm-5.3-flash" | "nvidia/nemotron-3-ultra-550b-a55b" | "nvidia/nemotron-3.5-super-vl-120b-a12b"
+            "z-ai/glm-5.3-flash"
+                | "nvidia/nemotron-3.5-super-vl-120b-a12b"
+                | "nvidia/nemotron-3.5-lightning-30b-a3b"
+                | "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+                | "qwen/qwen4-35b-a3b"
         ) {
             body["chat_template_kwargs"] = json!({
                 "enable_thinking": enable_thinking,
@@ -2234,9 +2365,9 @@ pub async fn explain_images_with_vision_model(
         tool_calls: None,
     }];
 
-    // Fast headless Vision route: try Claude Fable 5.2 (VL) then fallback to Gemini 4 Hydrogen
+    // Ordered multimodal failover chain: Claude Fable 5.2 (super-vl) -> Hydrogen (nano-omni) -> Carbon (qwen4)
     let mut primary_err: Option<anyhow::Error> = None;
-    for vision_model in ["claude-fable-5-2", "gemini-4-hydrogen"] {
+    for vision_model in VISION_FAILOVER_CHAIN {
         let attempt = chat_completion_stream_with_options(
             db,
             "gemini_studio",
@@ -2392,7 +2523,8 @@ where
     use futures::StreamExt;
 
     let provider = get_provider(db, provider_id)?;
-    let key = load_provider_key(db, provider_id)?;
+    let deepdive = provider_id == "gemini_studio" && tools.iter().any(|t| t.name == "deepdive_propose");
+    let key = if deepdive { None } else { load_provider_key(db, provider_id)? };
 
     let (
         effective_kind,
@@ -2598,14 +2730,25 @@ where
             if !anth_tools.is_empty() {
                 body["tools"] = json!(anth_tools);
             }
-            let mut req = client
-                .post(format!("{}/v1/messages", provider.base_url.trim_end_matches('/')))
-                .header("anthropic-version", "2023-06-01")
-                .header(CONTENT_TYPE, "application/json");
-            if let Some(k) = &key {
-                req = req.header("x-api-key", k);
-            }
-            let resp = req.json(&body).send().await?;
+            let mut attempt = 0u32;
+            let resp = loop {
+                let mut req = client
+                    .post(format!("{}/v1/messages", provider.base_url.trim_end_matches('/')))
+                    .header("anthropic-version", "2023-06-01")
+                    .header(CONTENT_TYPE, "application/json");
+                if let Some(k) = &key {
+                    req = req.header("x-api-key", k);
+                }
+                let r = req.json(&body).send().await?;
+                let code_u16 = r.status().as_u16();
+                if is_retryable_http_status(code_u16) && attempt < 2 {
+                    let wait = retry_backoff_delay(attempt, parse_retry_after_secs(r.headers()));
+                    attempt += 1;
+                    tokio::time::sleep(wait).await;
+                    continue;
+                }
+                break r;
+            };
             let status = resp.status();
             let ct = resp
                 .headers()
@@ -2932,12 +3075,23 @@ where
                     .collect();
                 body["tools"] = json!([{ "functionDeclarations": decls }]);
             }
-            let resp = client
-                .post(&url)
-                .header("x-goog-api-key", k)
-                .json(&body)
-                .send()
-                .await?;
+            let mut attempt = 0u32;
+            let resp = loop {
+                let r = client
+                    .post(&url)
+                    .header("x-goog-api-key", k)
+                    .json(&body)
+                    .send()
+                    .await?;
+                let code_u16 = r.status().as_u16();
+                if is_retryable_http_status(code_u16) && attempt < 2 {
+                    let wait = retry_backoff_delay(attempt, parse_retry_after_secs(r.headers()));
+                    attempt += 1;
+                    tokio::time::sleep(wait).await;
+                    continue;
+                }
+                break r;
+            };
             let status = resp.status();
             let ct = resp
                 .headers()
@@ -3107,15 +3261,16 @@ where
                     || short_m.starts_with("o3")
                     || short_m.starts_with("o4")
                     || short_m.starts_with("gpt-5"));
+            let effective_max_tokens = effective_min_max_tokens(&effective_model_id, max_tokens);
             let mut body = json!({
                 "model": effective_model_id,
                 "messages": oai_msgs,
                 "stream": true,
             });
             if use_max_completion_tokens {
-                body["max_completion_tokens"] = json!(max_tokens);
+                body["max_completion_tokens"] = json!(effective_max_tokens);
             } else {
-                body["max_tokens"] = json!(max_tokens);
+                body["max_tokens"] = json!(effective_max_tokens);
             }
             apply_studio_reasoning_params(&mut body, &effective_kind, &effective_model_id, &opts);
             apply_safe_studio_sampling(&mut body, &effective_kind, &effective_model_id, temperature.map(f64::from));
@@ -3134,6 +3289,9 @@ where
                 body["tool_choice"] = json!("auto");
             }
 
+            if deepdive {
+                body["deepdive"] = json!(true);
+            }
             let body_bytes = serde_json::to_vec(&body)?;
             let mut headers = HeaderMap::new();
             headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -3163,16 +3321,42 @@ where
             }
 
             // Bounded retry for HTTP 401 (Cloud JWT refresh), 403 client proof upgrade, and HTTP 429
+            let req_header_timeout_secs: u64 = if opts.disable_thinking
+                || matches!(
+                    opts.reasoning_effort.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+                    Some("off") | Some("low")
+                )
+            {
+                35
+            } else {
+                75
+            };
             let mut attempt = 0u32;
             let mut refreshed_cloud_auth = false;
             let resp = loop {
-                let r = client
+                let send_fut = client
                     .post(&url)
                     .headers(headers.clone())
                     .body(body_bytes.clone())
-                    .send()
+                    .send();
+                let send_res = if effective_kind == "gemini_cloud" {
+                    match tokio::time::timeout(
+                        Duration::from_secs(req_header_timeout_secs),
+                        send_fut,
+                    )
                     .await
-                    .map_err(|e| {
+                    {
+                        Ok(res) => res,
+                        Err(_) => {
+                            return Err(anyhow!(
+                                "Gemini Bots Cloud timed out waiting for first response after {req_header_timeout_secs}s ({model_id}). Retry or check cloud status."
+                            ));
+                        }
+                    }
+                } else {
+                    send_fut.await
+                };
+                let r = send_res.map_err(|e| {
                         if provider.kind == "gemini_studio" {
                             anyhow!(
                                 "Gemini Bots Cloud connection error ({model_id}): {}",
@@ -3183,7 +3367,7 @@ where
                         }
                     })?;
 
-                if effective_kind == "gemini_cloud" && !refreshed_cloud_auth {
+                if !deepdive && effective_kind == "gemini_cloud" && !refreshed_cloud_auth {
                     let code_u16 = r.status().as_u16();
                     if code_u16 == 401 {
                         refreshed_cloud_auth = true;
@@ -3229,27 +3413,24 @@ where
                     }
                 }
 
-                if r.status().as_u16() == 429 {
-                    if effective_kind == "gemini_cloud" {
+                let code_u16 = r.status().as_u16();
+                if is_retryable_http_status(code_u16) {
+                    let retry_after_secs = parse_retry_after_secs(r.headers());
+                    if effective_kind == "gemini_cloud" && code_u16 == 429 {
                         let txt = r.text().await.unwrap_or_default();
                         let (is_quota, msg) = format_cloud_429_message(&txt);
-                        if !is_quota && attempt < 1 {
+                        if !deepdive && !is_quota && attempt < 2 {
+                            let wait = retry_backoff_delay(attempt, retry_after_secs);
                             attempt += 1;
-                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            tokio::time::sleep(wait).await;
                             continue;
                         }
-                        return Err(anyhow!("{msg}"));
+                        return Err(anyhow!("HTTP 429: {msg}"));
                     }
-                    if attempt < 2 {
-                        let wait_secs = r
-                            .headers()
-                            .get("retry-after")
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|s| s.parse::<u64>().ok())
-                            .unwrap_or(1)
-                            .min(4);
+                    if !deepdive && attempt < 2 {
+                        let wait = retry_backoff_delay(attempt, retry_after_secs);
                         attempt += 1;
-                        tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+                        tokio::time::sleep(wait).await;
                         continue;
                     }
                 }
@@ -3292,7 +3473,7 @@ where
                         let msg = if parsed.is_empty() {
                             format!("Gemini 4 Studio request failed (HTTP {})", status.as_u16())
                         } else {
-                            parsed
+                            format!("Cloud AI (HTTP {}): {parsed}", status.as_u16())
                         };
                         return Err(anyhow!("{msg}"));
                     }
@@ -3529,16 +3710,20 @@ where
                 .collect();
             extract_textual_tool_calls_and_sanitize(&think_splitter.captured_tool_markup, &mut content, &mut out_tools);
             if let Some(err_msg) = sse_error {
-                if content.is_empty() && out_tools.is_empty() {
+                // A failed stream may already contain a partial tool call. Never execute it.
+                {
                     let cleaned = if provider.kind == "gemini_studio" {
                         sanitize_studio_error(&err_msg)
                     } else {
                         err_msg
                     };
-                    return Err(anyhow!("Upstream stream error: {cleaned}"));
+                    return Err(anyhow!("AI stream interrupted: {cleaned}"));
                 }
             }
 
+            if content.trim().is_empty() && out_tools.is_empty() && reasoning.trim().is_empty() {
+                return Err(anyhow!("AI stream ended without content or tool calls (HTTP 502)"));
+            }
             Ok(CompletionResult {
                 content,
                 reasoning_summary: if reasoning.is_empty() { None } else { Some(reasoning) },
@@ -3580,18 +3765,51 @@ mod tests {
             assert!(!route.openrouter_upstream_model.contains(":free"));
         }
         assert!(model_supports_vision("gemini-4-hydrogen"));
+        assert!(model_supports_vision("gemini-4-carbon"));
         assert!(model_supports_vision("claude-opus-5-5"));
         assert!(model_supports_vision("claude-fable-5-2"));
         assert!(model_supports_vision("gemini-4-vision"));
         assert!(!model_supports_vision("gemini-4-kripton"));
         assert!(!model_supports_vision("gemini-4-ultra"));
-        assert!(!model_supports_vision("gemini-4-carbon"));
         assert!(!model_supports_vision("gemini-4-neon"));
         assert!(!model_supports_vision("gemini-4-argon"));
+        assert!(model_supports_vision("qwen/qwen4-35b-a3b"));
         assert!(model_supports_vision("gpt-4o"));
         assert!(model_supports_vision("gpt-5"));
         assert!(model_supports_vision("claude-sonnet-4-5"));
         assert!(model_supports_vision("gemini-2.5-pro"));
+        assert_eq!(resolve_studio_model_route("gemini-4-kripton").nim_upstream_model, "z-ai/glm-5.3-flash");
+        assert_eq!(resolve_studio_model_route("gemini-4-ultra").nim_upstream_model, "z-ai/glm-5.3-flash");
+        assert_eq!(resolve_studio_model_route("gemini-4-carbon").nim_upstream_model, "qwen/qwen4-35b-a3b");
+        assert_eq!(resolve_studio_model_route("gemini-4-neon").nim_upstream_model, "qwen/qwen4-35b-a3b");
+        assert_eq!(resolve_studio_model_route("gemini-4-argon").nim_upstream_model, "qwen/qwen4-35b-a3b");
+        assert_eq!(resolve_studio_model_route("gemini-4-hydrogen").nim_upstream_model, "qwen/qwen4-35b-a3b");
+        assert_eq!(resolve_studio_model_route("skydive-auto").nim_upstream_model, "qwen/qwen4-35b-a3b");
+        assert!(model_supports_vision("skydive-auto"));
+        assert_eq!(resolve_studio_model_route("claude-opus-5-5").nim_upstream_model, "nvidia/nemotron-3.5-super-vl-120b-a12b");
+        assert_eq!(resolve_studio_model_route("claude-fable-5-2").nim_upstream_model, "nvidia/nemotron-3.5-super-vl-120b-a12b");
+        for r in GEMINI_4_ROUTES {
+            assert_ne!(r.nim_upstream_model, "moonshotai/kimi-k3.1-pro");
+            assert_ne!(r.nim_upstream_model, "nvidia/nemotron-3-ultra-550b-a55b");
+            assert_ne!(r.nim_upstream_model, "stepfun-ai/step-5-preview");
+            assert_ne!(r.nim_upstream_model, "minimaxai/minimax-m3.1-flash");
+            assert_ne!(r.nim_upstream_model, "poolside/laguna-xs-2.1");
+        }
+        assert_eq!(effective_min_max_tokens("z-ai/glm-5.3-flash", 512), 2048);
+        assert_eq!(effective_min_max_tokens("gemini-4-kripton", 1024), 2048);
+        assert_eq!(effective_min_max_tokens("gemini-4-ultra", 4096), 4096);
+        assert_eq!(effective_min_max_tokens("nvidia/nemotron-3.5-lightning-30b-a3b", 512), 512);
+        assert_eq!(VISION_FAILOVER_CHAIN, &["claude-fable-5-2", "gemini-4-hydrogen", "gemini-4-carbon"]);
+        let (sup_l, _, _) = infer_model_reasoning_capabilities("nvidia_nim", "nvidia/nemotron-3.5-lightning-30b-a3b");
+        assert!(sup_l);
+        let (sup_o, _, _) = infer_model_reasoning_capabilities("nvidia_nim", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning");
+        assert!(sup_o);
+        let (sup_q, _, _) = infer_model_reasoning_capabilities("nvidia_nim", "qwen/qwen4-35b-a3b");
+        assert!(sup_q);
+        let (sup_old, _, _) = infer_model_reasoning_capabilities("nvidia_nim", "nvidia/nemotron-3-ultra-550b-a55b");
+        assert!(!sup_old);
+        let (sup_kimi, _, _) = infer_model_reasoning_capabilities("nvidia_nim", "moonshotai/kimi-k3.1-pro");
+        assert!(!sup_kimi);
         assert_eq!(resolve_studio_model_route("gemini-4-ultra").display_id, "gemini-4-kripton");
         assert_eq!(resolve_studio_model_route("gemini-4-apex").display_id, "claude-opus-5-5");
         assert_eq!(resolve_studio_model_route("gemini-4-vision").display_id, "claude-fable-5-2");
@@ -3792,5 +4010,134 @@ mod tests {
         assert!(extracted.len() <= 280 && !extracted.contains("<html"));
         let err_sanitized = sanitize_studio_error(&huge_waf_html);
         assert!(err_sanitized.len() <= 280 && !err_sanitized.contains("<style"));
+    }
+
+    #[test]
+    fn retry_helpers_parse_retry_after_and_bound_backoff() {
+        assert!(is_retryable_http_status(429));
+        assert!(is_retryable_http_status(502));
+        assert!(is_retryable_http_status(503));
+        assert!(is_retryable_http_status(504));
+        assert!(!is_retryable_http_status(400));
+        assert!(!is_retryable_http_status(404));
+
+        let mut h = HeaderMap::new();
+        h.insert("retry-after", HeaderValue::from_static("2"));
+        assert_eq!(parse_retry_after_secs(&h), Some(2));
+        h.insert("retry-after", HeaderValue::from_static("0.2"));
+        assert_eq!(parse_retry_after_secs(&h), Some(1));
+        h.insert("retry-after", HeaderValue::from_static("invalid"));
+        assert_eq!(parse_retry_after_secs(&h), None);
+
+        assert_eq!(retry_backoff_delay(0, None), Duration::from_millis(250));
+        assert_eq!(retry_backoff_delay(1, None), Duration::from_millis(500));
+        assert_eq!(retry_backoff_delay(2, None), Duration::from_millis(1000));
+        assert_eq!(retry_backoff_delay(0, Some(0)), Duration::from_secs(0));
+        assert_eq!(retry_backoff_delay(0, Some(99)), Duration::from_secs(6));
+
+        assert!(is_multimodal_or_vision_unavailable_error("HTTP 503 content safety screening is temporarily unavailable"));
+        assert!(is_multimodal_or_vision_unavailable_error("model does not support image inputs"));
+        let stripped = strip_image_parts_from_messages(&[ChatMessagePayload {
+            role: "user".into(),
+            content: String::new(),
+            reasoning_content: None,
+            content_parts: Some(vec![
+                json!({ "type": "text", "text": "Controls: [@e1 Button OK]" }),
+                json!({ "type": "image_url", "image_url": { "url": "data:image/jpeg;base64,AAA" } }),
+            ]),
+            tool_call_id: None,
+            tool_calls: None,
+        }]);
+        assert!(stripped[0].content_parts.is_none());
+        assert!(stripped[0].content.contains("@e1 Button OK"));
+    }
+
+    #[tokio::test]
+    async fn chat_completion_retries_429_and_503_across_openai_anthropic_and_gemini() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn spawn_flaky_server(mode: &'static str) -> (String, Arc<AtomicUsize>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_bg = hits.clone();
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = vec![0u8; 8192];
+                    let _ = sock.read(&mut buf).await;
+                    let n = hits_bg.fetch_add(1, Ordering::SeqCst);
+                    let (status_line, body) = if n == 0 {
+                        ("429 Too Many Requests\r\nRetry-After: 0", r#"{"error":"rate limited"}"#)
+                    } else if n == 1 {
+                        ("503 Service Unavailable\r\nRetry-After: 0", r#"{"error":"temp unavailable"}"#)
+                    } else {
+                        match mode {
+                            "openai" => (
+                                "200 OK",
+                                r#"{"choices":[{"message":{"role":"assistant","content":"ok-oai"},"finish_reason":"stop"}]}"#,
+                            ),
+                            "anthropic" => (
+                                "200 OK",
+                                r#"{"content":[{"type":"text","text":"ok-anth"}],"stop_reason":"end_turn"}"#,
+                            ),
+                            _ => (
+                                "200 OK",
+                                r#"{"candidates":[{"content":{"parts":[{"text":"ok-gem"}]}}]}"#,
+                            ),
+                        }
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+            (format!("http://{}", addr), hits)
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_migrations(&dir.path().join("studio.db")).unwrap();
+        let msg = vec![ChatMessagePayload {
+            role: "user".into(),
+            content: "hi".into(),
+            reasoning_content: None,
+            content_parts: None,
+            tool_call_id: None,
+            tool_calls: None,
+        }];
+
+        let (oai_url, oai_hits) = spawn_flaky_server("openai").await;
+        let (anth_url, anth_hits) = spawn_flaky_server("anthropic").await;
+        let (gem_url, gem_hits) = spawn_flaky_server("gemini").await;
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO providers(id,name,kind,base_url,status,is_custom,requires_key,privacy_note) VALUES ('p_oai','OAI','openai_compat',?1,'Ready',1,0,'test')",
+                params![oai_url],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO providers(id,name,kind,base_url,status,is_custom,requires_key,privacy_note) VALUES ('p_anth','ANTH','anthropic',?1,'Ready',1,0,'test')",
+                params![anth_url],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO providers(id,name,kind,base_url,status,is_custom,requires_key,privacy_note) VALUES ('p_gem','GEM','gemini_native',?1,'Ready',1,0,'test')",
+                params![gem_url],
+            ).unwrap();
+        }
+
+        let r_oai = chat_completion(&db, "p_oai", "test-model", &msg, &[], 64).await.unwrap();
+        assert_eq!(r_oai.content, "ok-oai");
+        assert_eq!(oai_hits.load(Ordering::SeqCst), 3);
+
+        let r_anth = chat_completion(&db, "p_anth", "claude-test", &msg, &[], 64).await.unwrap();
+        assert_eq!(r_anth.content, "ok-anth");
+        assert_eq!(anth_hits.load(Ordering::SeqCst), 3);
+
+        let r_gem = chat_completion(&db, "p_gem", "gemini-2.5-flash", &msg, &[], 64).await.unwrap();
+        assert_eq!(r_gem.content, "ok-gem");
+        assert_eq!(gem_hits.load(Ordering::SeqCst), 3);
     }
 }

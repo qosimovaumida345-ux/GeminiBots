@@ -630,9 +630,30 @@ pub struct LoopDetector {
     call_history: Vec<(String, String)>,
     call_counts: HashMap<String, usize>,
     consecutive_errors: VecDeque<(String, String)>,
+    recent_coord_actions: VecDeque<(String, i32, i32)>,
+    consecutive_unchanged_frames: usize,
 }
 
 impl LoopDetector {
+    pub fn record_frame_change(&mut self, frame_changed: bool) -> Option<LoopIntervention> {
+        if frame_changed {
+            self.consecutive_unchanged_frames = 0;
+            return None;
+        }
+        self.consecutive_unchanged_frames += 1;
+        if self.consecutive_unchanged_frames >= 3 {
+            let count = self.consecutive_unchanged_frames;
+            return Some(LoopIntervention {
+                kind: "unchanged_frames",
+                count,
+                message: format!(
+                    "LOOP CIRCUIT-BREAKER: {count} consecutive actions produced no visual change. Refresh the UIA Controls tree, switch to vision/UIA fallback, choose a different target, or stop cleanly."
+                ),
+            });
+        }
+        None
+    }
+
     pub fn record_call(
         &mut self,
         tool_name: &str,
@@ -645,6 +666,43 @@ impl LoopDetector {
         *count += 1;
         let current_count = *count;
         self.call_history.push((tool_name.to_string(), sig.clone()));
+
+        if tool_name == "computer_use" {
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if matches!(action.as_str(), "click" | "double_click" | "right_click" | "move_cursor") {
+                if let (Some(x), Some(y)) = (
+                    args.get("x").and_then(|v| v.as_f64()).map(|n| n.round() as i32),
+                    args.get("y").and_then(|v| v.as_f64()).map(|n| n.round() as i32),
+                ) {
+                    let near_hits = self
+                        .recent_coord_actions
+                        .iter()
+                        .filter(|(a, rx, ry)| {
+                            *a == action && (rx - x).abs().saturating_add((ry - y).abs()) <= 12
+                        })
+                        .count()
+                        + 1;
+                    self.recent_coord_actions.push_back((action.clone(), x, y));
+                    while self.recent_coord_actions.len() > 8 {
+                        self.recent_coord_actions.pop_front();
+                    }
+                    if near_hits >= 3 {
+                        return Some(LoopIntervention {
+                            kind: "near_duplicate_click",
+                            count: near_hits,
+                            message: format!(
+                                "LOOP CIRCUIT-BREAKER: Detected {near_hits} near-duplicate `{action}` actions within 12px of ({x}, {y}). Refresh UIA Controls, verify window focus/DPI scale, or try a different target/method instead of clicking the same spot."
+                            ),
+                        });
+                    }
+                }
+            }
+        }
 
         if let Some(err) = error_text {
             let norm_err: String = err.chars().take(90).collect::<String>().to_ascii_lowercase();
@@ -2535,12 +2593,8 @@ pub async fn run_batch_script(workspace_root: &Path, args: &Value) -> Result<Val
         .unwrap_or(20_000)
         .clamp(1_000, 45_000);
 
-    let lower = script.to_ascii_lowercase();
-    for forbidden in ["rm -rf /", "format c:", "shutdown ", "del /s /q c:\\"] {
-        if lower.contains(forbidden) {
-            return Err(anyhow!("Safety hook: blocked dangerous pattern in batch_script"));
-        }
-    }
+    crate::tools::check_dangerous_shell_command(script, None)
+        .map_err(|e| anyhow!("Safety hook: blocked dangerous pattern in batch_script: {e}"))?;
 
     let tmp_dir = std::env::temp_dir().join("geminibots-batch");
     let _ = std::fs::create_dir_all(&tmp_dir);
@@ -4016,6 +4070,30 @@ mod tests {
         assert!(reg.is_unlocked("worktree_race"));
         let active_after = reg.active_tools(&big_list, true);
         assert!(active_after.iter().any(|t| t.name == "worktree_race"));
+    }
+
+    #[test]
+    fn loop_detector_catches_near_duplicate_clicks_and_unchanged_frames() {
+        let mut det = LoopDetector::default();
+        assert!(det.record_call("computer_use", &json!({"action":"click","x":100,"y":200}), None).is_none());
+        assert!(det.record_call("computer_use", &json!({"action":"click","x":104,"y":203}), None).is_none());
+        let hit = det.record_call("computer_use", &json!({"action":"click","x":98,"y":204}), None);
+        assert_eq!(hit.as_ref().map(|h| h.kind), Some("near_duplicate_click"));
+
+        // Different action or >12px away does not falsely trip
+        let mut det2 = LoopDetector::default();
+        assert!(det2.record_call("computer_use", &json!({"action":"click","x":100,"y":200}), None).is_none());
+        assert!(det2.record_call("computer_use", &json!({"action":"click","x":120,"y":200}), None).is_none());
+        assert!(det2.record_call("computer_use", &json!({"action":"right_click","x":100,"y":200}), None).is_none());
+
+        // 3 consecutive unchanged frames trigger intervention; changed frame resets counter
+        assert!(det2.record_frame_change(false).is_none());
+        assert!(det2.record_frame_change(false).is_none());
+        assert!(det2.record_frame_change(true).is_none());
+        assert!(det2.record_frame_change(false).is_none());
+        assert!(det2.record_frame_change(false).is_none());
+        let frame_hit = det2.record_frame_change(false);
+        assert_eq!(frame_hit.as_ref().map(|h| h.kind), Some("unchanged_frames"));
     }
 
     #[test]

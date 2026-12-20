@@ -205,6 +205,7 @@ export interface VisualDiffPanelProps {
   runId?: string | null;
   conversationId?: string | null;
   initialDiffs?: RunFileDiffItem[];
+  initialScope?: 'all' | 'last_turn';
   refreshNonce?: number;
   onUndoComplete?: (result: UndoRunResult) => void;
   onSelectFile?: (path: string) => void;
@@ -217,12 +218,14 @@ export const VisualDiffPanel: React.FC<VisualDiffPanelProps> = ({
   runId = null,
   conversationId = null,
   initialDiffs,
+  initialScope = 'all',
   refreshNonce = 0,
   onUndoComplete,
   onSelectFile,
   onConflictsResolved,
 }) => {
   const [diffs, setDiffs] = useState<RunFileDiffItem[]>(initialDiffs || []);
+  const [diffScope, setDiffScope] = useState<'all' | 'last_turn'>(initialScope);
   const [viewLayout, setViewLayout] = useState<'unified' | 'split'>('unified');
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -278,12 +281,12 @@ export const VisualDiffPanel: React.FC<VisualDiffPanelProps> = ({
     setErrorMsg('');
     try {
       let items: RunFileDiffItem[] = [];
-      if (runId && typeof client.getRunDiffs === 'function') {
-        const res = await client.getRunDiffs(runId);
+      if (conversationId && typeof client.getConversationDiffs === 'function') {
+        const res = await client.getConversationDiffs(conversationId);
         if (Array.isArray(res?.diffs)) items = res.diffs;
       }
-      if (items.length === 0 && conversationId && typeof client.getConversationDiffs === 'function') {
-        const res = await client.getConversationDiffs(conversationId);
+      if (items.length === 0 && runId && typeof client.getRunDiffs === 'function') {
+        const res = await client.getRunDiffs(runId);
         if (Array.isArray(res?.diffs)) items = res.diffs;
       }
       if (items.length === 0 && workspaceRoot && typeof client.getWorkspaceDiffs === 'function') {
@@ -346,25 +349,40 @@ export const VisualDiffPanel: React.FC<VisualDiffPanelProps> = ({
     return diffs.length > 0 ? diffs[diffs.length - 1].run_id : null;
   }, [runId, diffs]);
 
+  const scopedDiffs = useMemo(() => {
+    if (diffScope === 'last_turn') {
+      const targetRun =
+        diffs.length > 0
+          ? (runId && diffs.some((d) => d.run_id === runId)
+              ? runId
+              : latestActiveRunId)
+          : null;
+      if (targetRun) {
+        return diffs.filter((d) => d.run_id === targetRun);
+      }
+    }
+    return diffs;
+  }, [diffs, diffScope, runId, latestActiveRunId]);
+
   const activeDiffsCount = useMemo(
-    () => diffs.filter((d) => !d.reverted).length,
-    [diffs],
+    () => scopedDiffs.filter((d) => !d.reverted).length,
+    [scopedDiffs],
   );
 
   const totalAdded = useMemo(
-    () => diffs.reduce((acc, d) => acc + (d.added_lines || 0), 0),
-    [diffs],
+    () => scopedDiffs.reduce((acc, d) => acc + (d.added_lines || 0), 0),
+    [scopedDiffs],
   );
   const totalRemoved = useMemo(
-    () => diffs.reduce((acc, d) => acc + (d.removed_lines || 0), 0),
-    [diffs],
+    () => scopedDiffs.reduce((acc, d) => acc + (d.removed_lines || 0), 0),
+    [scopedDiffs],
   );
 
   const visibleDiffs = useMemo(() => {
-    if (!selectedPath) return diffs;
-    const match = diffs.filter((d) => d.path === selectedPath);
-    return match.length > 0 ? match : diffs;
-  }, [diffs, selectedPath]);
+    if (!selectedPath) return scopedDiffs;
+    const match = scopedDiffs.filter((d) => d.path === selectedPath);
+    return match.length > 0 ? match : scopedDiffs;
+  }, [scopedDiffs, selectedPath]);
 
   const handleUndoRun = async (targetRunId: string, filePath?: string) => {
     const busyKey = filePath ? `${targetRunId}:${filePath}` : `run:${targetRunId}`;
@@ -419,9 +437,9 @@ export const VisualDiffPanel: React.FC<VisualDiffPanelProps> = ({
           <GitCompareArrows size={15} color="var(--accent-blue)" />
           <strong style={{ fontSize: 13 }}>Bot File Diffs</strong>
           <span className="badge num-tabular">
-            {diffs.length} file{diffs.length === 1 ? '' : 's'}
+            {scopedDiffs.length} file{scopedDiffs.length === 1 ? '' : 's'}
           </span>
-          {diffs.length > 0 && (
+          {scopedDiffs.length > 0 && (
             <span className="badge num-tabular">
               <span style={{ color: 'var(--ok)' }}>+{totalAdded}</span>
               <span>/</span>
@@ -431,6 +449,35 @@ export const VisualDiffPanel: React.FC<VisualDiffPanelProps> = ({
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          <div className="tab-bar" role="tablist" aria-label="Diff review scope">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={diffScope === 'all'}
+              data-testid="diff-scope-all"
+              className={`tab-btn ${diffScope === 'all' ? 'active' : ''}`}
+              onClick={() => {
+                setDiffScope('all');
+                setSelectedPath(null);
+              }}
+            >
+              All Changes
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={diffScope === 'last_turn'}
+              data-testid="diff-scope-last-turn"
+              className={`tab-btn ${diffScope === 'last_turn' ? 'active' : ''}`}
+              onClick={() => {
+                setDiffScope('last_turn');
+                setSelectedPath(null);
+              }}
+            >
+              Last Turn
+            </button>
+          </div>
+
           <div className="tab-bar" role="tablist" aria-label="Diff view mode">
             <button
               type="button"
@@ -492,16 +539,16 @@ export const VisualDiffPanel: React.FC<VisualDiffPanelProps> = ({
       </div>
 
       {/* File Filter Chips */}
-      {diffs.length > 1 && (
+      {scopedDiffs.length > 1 && (
         <div className="changed-file-tabs" style={{ borderRadius: 8, border: '1px solid var(--border)' }}>
           <button
             type="button"
             className={`changed-file-chip ${selectedPath === null ? 'active' : ''}`}
             onClick={() => setSelectedPath(null)}
           >
-            All ({diffs.length})
+            All ({scopedDiffs.length})
           </button>
-          {diffs.map((d) => {
+          {scopedDiffs.map((d) => {
             const base = d.path.split('/').pop() || d.path;
             return (
               <button

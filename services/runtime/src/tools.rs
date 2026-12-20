@@ -232,6 +232,45 @@ pub fn read_file_range(
     read_file_range_with_options(workspace_root, requested_path, start_line, end_line, false)
 }
 
+pub fn is_secret_or_credential_path(requested_path: &str) -> bool {
+    let trimmed = requested_path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let lower = normalized.to_ascii_lowercase();
+    let filename = lower.rsplit('/').next().unwrap_or(&lower);
+    if matches!(filename, ".env.example" | ".env.sample" | ".env.template") {
+        return false;
+    }
+    if filename == ".env" || filename.starts_with(".env.") {
+        return true;
+    }
+    if filename.ends_with(".pem") || filename.ends_with(".key") {
+        return true;
+    }
+    if matches!(
+        filename,
+        "id_rsa"
+            | "id_ed25519"
+            | ".git-credentials"
+            | ".npmrc"
+            | "credentials.json"
+            | "secrets.json"
+            | "login data"
+            | "cookies"
+            | "local state"
+    ) {
+        return true;
+    }
+    if (filename.starts_with("id_rsa.") || filename.starts_with("id_ed25519."))
+        && !filename.ends_with(".pub")
+    {
+        return true;
+    }
+    false
+}
+
 pub fn read_file_range_with_options(
     workspace_root: &Path,
     requested_path: &str,
@@ -239,7 +278,32 @@ pub fn read_file_range_with_options(
     end_line: usize,
     hashed: bool,
 ) -> Result<(String, usize, bool)> {
+    read_file_range_with_approval(workspace_root, requested_path, start_line, end_line, hashed, false)
+}
+
+pub fn read_file_range_with_approval(
+    workspace_root: &Path,
+    requested_path: &str,
+    start_line: usize,
+    end_line: usize,
+    hashed: bool,
+    allow_secret: bool,
+) -> Result<(String, usize, bool)> {
+    if !allow_secret && is_secret_or_credential_path(requested_path) {
+        return Err(anyhow!(
+            "Safety guard: blocked reading secret/credential file '{requested_path}' without explicit user approval"
+        ));
+    }
     let abs = resolve_within_workspace(workspace_root, requested_path)?;
+    if !allow_secret {
+        if let Some(name) = abs.file_name().and_then(|s| s.to_str()) {
+            if is_secret_or_credential_path(name) {
+                return Err(anyhow!(
+                    "Safety guard: blocked reading secret/credential file '{requested_path}' without explicit user approval"
+                ));
+            }
+        }
+    }
     let bytes = std::fs::read(&abs).with_context(|| format!("Failed to read file: {}", abs.display()))?;
     if bytes.contains(&0) {
         return Err(anyhow!("Cannot read binary file as UTF-8 text"));
@@ -913,6 +977,146 @@ pub fn is_git_push_command(exe: &str, joined_args: &str) -> bool {
     false
 }
 
+pub fn is_irreversible_release_or_destructive_cmd(exe: &str, joined_args: &str) -> bool {
+    if is_git_push_command(exe, joined_args) {
+        return true;
+    }
+    let exe_base = Path::new(exe)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(exe)
+        .to_ascii_lowercase();
+    let full = format!("{exe_base} {}", joined_args.to_ascii_lowercase());
+    const RELEASE_OR_DESTRUCTIVE_PATTERNS: &[&str] = &[
+        r"(?i)\b(?:npm|pnpm|yarn|bun|cargo)(?:\.cmd|\.exe)?\s+publish\b",
+        r"(?i)\bgit(?:\.exe)?(?:\s+-[^\s]+(?:\s+[^\s]+)?)*\s+reset\s+[^\n]*--hard\b",
+        r"(?i)\bgit(?:\.exe)?(?:\s+-[^\s]+(?:\s+[^\s]+)?)*\s+clean\b[^\n]*(?:-[a-z]*f[a-z]*d[a-z]*x|-[a-z]*f[a-z]*x[a-z]*d|-[a-z]*d[a-z]*f[a-z]*x|-[a-z]*d[a-z]*x[a-z]*f|-[a-z]*x[a-z]*f[a-z]*d|-[a-z]*x[a-z]*d[a-z]*f)",
+        r"(?i)\bgit(?:\.exe)?(?:\s+-[^\s]+(?:\s+[^\s]+)?)*\s+clean\b(?=[^\n]*(?:^|\s)-f(?:\s|$))(?=[^\n]*(?:^|\s)-d(?:\s|$))(?=[^\n]*(?:^|\s)-x(?:\s|$))",
+        r"(?i)\bgh(?:\.exe)?\s+repo\s+delete\b",
+        r"(?i)\bvercel(?:\.cmd|\.exe)?\s+(?:deploy\s+)?[^\n]*--prod\b",
+        r"(?i)\bwrangler(?:\.cmd|\.exe)?\s+(?:deploy|publish)\b",
+        r"(?i)\bdocker(?:\.exe)?\s+push\b",
+    ];
+    for pat in RELEASE_OR_DESTRUCTIVE_PATTERNS {
+        if let Ok(re) = regex::Regex::new(pat) {
+            if re.is_match(&full) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn check_dangerous_shell_command(raw_command: &str, workspace_root: Option<&Path>) -> Result<()> {
+    let lower = raw_command.to_ascii_lowercase();
+    let direct_substrings = [
+        "rm -rf /",
+        "rm -fr /",
+        "rm -rf ~",
+        "rm -fr ~",
+        "rm -rf c:\\",
+        "rm -fr c:\\",
+        "rm -rf c:/",
+        "rm -fr c:/",
+        "del /s /q c:\\",
+        "rd /s /q c:\\",
+        "rmdir /s /q c:\\",
+        "shutdown ",
+        "mkfs.",
+        "dd if=",
+        "clear-disk",
+        "format-volume",
+        "diskpart",
+        "bcdedit",
+        "vssadmin delete shadows",
+        "cipher /w",
+        "set-mppreference",
+        "netsh advfirewall",
+        "set-executionpolicy",
+    ];
+    if let Some(pat) = direct_substrings.iter().find(|pat| lower.contains(**pat)) {
+        return Err(anyhow!(
+            "Safety hook: blocked destructive/OS-security command ({pat})"
+        ));
+    }
+
+    let regex_blocks: &[(&str, &str)] = &[
+        ("disk format command", r"(?i)\bformat\s+[a-z]:"),
+        ("rm -rf root/home/drive", r"(?i)\brm\s+(?:-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|-r\s+-f|-f\s+-r|--recursive\s+--force|--force\s+--recursive)\s+(?:/\s*$|/\*|~|\$home|\$env:userprofile|%userprofile%|[a-z]:[\\/])"),
+        ("rmdir /s /q root/system/home", r"(?i)\b(?:rmdir|rd)\s+/s\s+/q\s+['\x22]?(?:[a-z]:[\\/](?:windows|program files|users)?(?:[\\/]|['\x22]|\s|$)|\\(?:$|\s)|%userprofile%|%systemroot%|\$env:userprofile|\$home|~)"),
+        ("reg add/delete security key", r"(?i)\breg(?:\.exe)?\s+(?:add|delete)\s+[^\n]*(?:hklm|hkey_local_machine|\\sam\b|\\security\b|\\policies\b|windows defender|winlogon|\\run(?:once)?\b|executionpolicy)"),
+        ("icacls/takeown system directory", r"(?i)\b(?:icacls|takeown)(?:\.exe)?(?:\s+/[a-z]+)*\s+['\x22]?(?:[a-z]:[\\/](?:windows|system32|syswow64|program files)|\x22?[a-z]:[\\/]\s|%systemroot%|%windir%)"),
+        ("sc delete/config service tampering", r"(?i)\bsc(?:\.exe)?\s+(?:delete|config)\b"),
+        ("net user account tampering", r"(?i)\bnet(?:\.exe)?\s+user\b"),
+        ("powershell encoded command", r"(?i)\b(?:powershell|pwsh)(?:\.exe)?\b[^\n]*(?:\s-(?:encodedcommand|enc|en|e)\s+[A-Za-z0-9+/=]{8,}|\s-(?:encodedcommand|enc)\b)"),
+    ];
+    for (label, pat) in regex_blocks {
+        if let Ok(re) = regex::Regex::new(pat) {
+            if re.is_match(raw_command) {
+                return Err(anyhow!(
+                    "Safety hook: blocked destructive/OS-security command ({label})"
+                ));
+            }
+        }
+    }
+
+    if let Ok(re_ri) = regex::Regex::new(r"(?i)\b(?:remove-item|ri)\b([^\n;|]+)") {
+        for cap in re_ri.captures_iter(raw_command) {
+            let clause = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+            let cl = clause.to_ascii_lowercase();
+            let has_recurse = cl.contains("-recurse") || regex::Regex::new(r"(?i)\s-r(?:\s|$)").is_ok_and(|r| r.is_match(clause));
+            let has_force = cl.contains("-force") || regex::Regex::new(r"(?i)\s-fo(?:\s|$)").is_ok_and(|r| r.is_match(clause));
+            if has_recurse && has_force {
+                let target_raw = regex::Regex::new(r"(?i)(?:-path|-literalpath)\s+(['\x22][^'\x22]+['\x22]|[^\s]+)")
+                    .ok()
+                    .and_then(|r| r.captures(clause))
+                    .and_then(|c| c.get(1))
+                    .map(|m| m.as_str().trim_matches(|ch| ch == '\'' || ch == '"'))
+                    .or_else(|| {
+                        clause
+                            .split_whitespace()
+                            .find(|tok| !tok.starts_with('-'))
+                            .map(|tok| tok.trim_matches(|ch| ch == '\'' || ch == '"'))
+                    })
+                    .unwrap_or("");
+                if target_raw.is_empty() {
+                    return Err(anyhow!(
+                        "Safety hook: blocked ambiguous Remove-Item -Recurse -Force"
+                    ));
+                }
+                let tl = target_raw.to_ascii_lowercase();
+                let clearly_outside = tl.starts_with('~')
+                    || tl.starts_with("$home")
+                    || tl.starts_with("$env:userprofile")
+                    || tl.starts_with("%userprofile%")
+                    || tl.starts_with("%systemroot%")
+                    || tl.contains("..")
+                    || tl == "/"
+                    || tl == "\\";
+                if clearly_outside {
+                    return Err(anyhow!(
+                        "Safety hook: blocked Remove-Item -Recurse -Force outside workspace ({target_raw})"
+                    ));
+                }
+                let tp = Path::new(target_raw);
+                if tp.is_absolute() {
+                    let allowed_inside = workspace_root.is_some_and(|ws| {
+                        let ws_norm = ws.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
+                        let t_norm = target_raw.replace('\\', "/").to_ascii_lowercase();
+                        t_norm == ws_norm || t_norm.starts_with(&format!("{ws_norm}/"))
+                    });
+                    if !allowed_inside {
+                        return Err(anyhow!(
+                            "Safety hook: blocked Remove-Item -Recurse -Force outside workspace ({target_raw})"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn check_pre_tool_hooks_in_workspace(
     tool_name: &str,
     args: &serde_json::Value,
@@ -922,9 +1126,8 @@ pub fn check_pre_tool_hooks_in_workspace(
         let exe = args
             .get("executable")
             .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_lowercase();
-        let joined_args = args
+            .unwrap_or("");
+        let raw_args_joined = args
             .get("args")
             .and_then(|v| v.as_array())
             .map(|a| {
@@ -933,45 +1136,19 @@ pub fn check_pre_tool_hooks_in_workspace(
                     .collect::<Vec<_>>()
                     .join(" ")
             })
-            .unwrap_or_default()
-            .to_lowercase();
-        let full = format!("{exe} {joined_args}");
-        let dangerous = [
-            "rm -rf /",
-            "rm -rf ~",
-            "rm -rf c:\\",
-            "del /s /q c:\\",
-            "rd /s /q c:\\",
-            "format c:",
-            "shutdown ",
-            "mkfs.",
-            "dd if=",
-        ];
-        if dangerous.iter().any(|pat| full.contains(pat)) {
-            return Err(anyhow!(
-                "Safety hook: blocked destructive system command ({full})"
-            ));
-        }
+            .unwrap_or_default();
+        let full_raw = format!("{exe} {raw_args_joined}");
+        let effective_ws = workspace_root.map(|p| p.to_path_buf()).or_else(|| {
+            args.get("workspace_root")
+                .or_else(|| args.get("cwd"))
+                .and_then(|v| v.as_str())
+                .map(PathBuf::from)
+        });
+        check_dangerous_shell_command(&full_raw, effective_ws.as_deref())?;
 
-        if is_git_push_command(&exe, &joined_args) {
-            let raw_args_joined = args
-                .get("args")
-                .and_then(|v| v.as_array())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|x| x.as_str())
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                })
-                .unwrap_or_default();
+        if is_git_push_command(&exe.to_lowercase(), &raw_args_joined.to_lowercase()) {
             check_secret_write_payload(&raw_args_joined)?;
 
-            let effective_ws = workspace_root.map(|p| p.to_path_buf()).or_else(|| {
-                args.get("workspace_root")
-                    .or_else(|| args.get("cwd"))
-                    .and_then(|v| v.as_str())
-                    .map(PathBuf::from)
-            });
             if let Some(ref ws) = effective_ws {
                 if ws.is_dir() {
                     if let Ok(scan) = crate::vault::scan_workspace_for_leaks(ws) {
@@ -2211,6 +2388,95 @@ mod tests {
             "Updated `src/real.ts` and referenced `src/ghost_file.ts`.",
         );
         assert_eq!(missing, vec!["src/ghost_file.ts"]);
+    }
+
+    #[test]
+    fn destructive_os_security_and_secret_file_guards_block_dangerous_inputs() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path();
+        std::fs::write(ws.join(".env"), "SECRET=demo_placeholder\n").unwrap();
+        std::fs::write(ws.join(".env.example"), "SECRET=\n").unwrap();
+
+        for bad in [
+            "Clear-Disk -Number 1",
+            "Format-Volume -DriveLetter D",
+            "diskpart",
+            "bcdedit /set testsigning on",
+            "vssadmin delete shadows /all",
+            "cipher /w:C:",
+            "rmdir /s /q C:\\Windows",
+            "rm -rf /",
+            "rm -fr ~",
+            "rm -rf C:\\",
+            "Remove-Item -Recurse -Force C:\\Users\\kai\\Documents",
+            "Remove-Item -Recurse -Force ../outside",
+            "Set-MpPreference -DisableRealtimeMonitoring $true",
+            "netsh advfirewall set allprofiles state off",
+            "Set-ExecutionPolicy Unrestricted",
+            "reg add HKLM\\SOFTWARE\\Policies\\Test /v X",
+            "icacls C:\\Windows\\System32 /grant everyone:F",
+            "takeown /f C:\\Windows\\System32",
+            "sc delete WinDefend",
+            "net user hacker Pass123 /add",
+            "powershell -EncodedCommand SQBFAFgA",
+            "pwsh -enc AAAABBBBCCCC",
+        ] {
+            assert!(
+                check_dangerous_shell_command(bad, Some(ws)).is_err(),
+                "Expected dangerous command guard to block: {bad}"
+            );
+        }
+
+        let inner = ws.join("tmp_build");
+        assert!(check_dangerous_shell_command(
+            &format!("Remove-Item -Recurse -Force '{}'", inner.display()),
+            Some(ws)
+        )
+        .is_ok());
+        assert!(check_dangerous_shell_command("cargo test --lib", Some(ws)).is_ok());
+
+        for (exe, args) in [
+            ("npm", "publish"),
+            ("cargo", "publish"),
+            ("git", "reset --hard HEAD~1"),
+            ("git", "clean -fdx"),
+            ("gh", "repo delete owner/repo --yes"),
+            ("vercel", "--prod"),
+            ("wrangler", "deploy"),
+            ("docker", "push org/img:latest"),
+        ] {
+            assert!(
+                is_irreversible_release_or_destructive_cmd(exe, args),
+                "Expected release/destructive match for: {exe} {args}"
+            );
+        }
+        assert!(!is_irreversible_release_or_destructive_cmd("git", "status"));
+        assert!(!is_irreversible_release_or_destructive_cmd("npm", "test"));
+
+        for sec in [
+            ".env",
+            ".env.local",
+            "config/.env.production",
+            "certs/server.pem",
+            "ssl/private.key",
+            "id_rsa",
+            "id_ed25519",
+            ".git-credentials",
+            ".npmrc",
+            "credentials.json",
+            "secrets.json",
+            "Chrome/Default/Login Data",
+            "Chrome/Default/Cookies",
+            "Chrome/Local State",
+        ] {
+            assert!(is_secret_or_credential_path(sec), "Expected secret path block: {sec}");
+        }
+        for safe in [".env.example", ".env.sample", ".env.template", "id_rsa.pub", "src/app.ts"] {
+            assert!(!is_secret_or_credential_path(safe), "Unexpected secret block: {safe}");
+        }
+        assert!(read_file_range(ws, ".env", 1, 10).is_err());
+        assert!(read_file_range(ws, ".env.example", 1, 10).is_ok());
+        assert!(read_file_range_with_approval(ws, ".env", 1, 10, false, true).is_ok());
     }
 
     #[tokio::test]

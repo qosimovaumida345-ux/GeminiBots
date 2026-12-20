@@ -1,12 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Mic, MicOff, Volume2, VolumeX, Waves, X } from 'lucide-react';
+import { AlertCircle, Mic, MicOff, RefreshCw, Volume2, VolumeX, Waves, X } from 'lucide-react';
 import type { RuntimeApiClient } from '../lib/runtime';
 import {
+  classifyMicError,
   playVoiceDataUrl,
   splitVoiceSentences,
   startLiveVadCapture,
   stopActiveAudio,
   type LiveVadController,
+  type MicErrorKind,
 } from '../lib/voiceRecorder';
 import { useI18n } from '../lib/i18n';
 
@@ -18,6 +20,8 @@ interface Props {
   latestAssistantText?: string | null;
   voiceModel: string;
   voiceName: string;
+  disableTts?: boolean;
+  initialErrorKind?: MicErrorKind | null;
   onTranscriptSend: (text: string) => Promise<void>;
   onBargeInStop?: () => void;
   onClose: () => void;
@@ -31,17 +35,22 @@ export const VoiceLivePanel: React.FC<Props> = ({
   latestAssistantText = null,
   voiceModel,
   voiceName,
+  disableTts = false,
+  initialErrorKind = null,
   onTranscriptSend,
   onBargeInStop,
   onClose,
 }) => {
   const { locale, t } = useI18n();
   const [micActive, setMicActive] = useState(false);
-  const [autoSpeak, setAutoSpeak] = useState(true);
+  const [autoSpeak, setAutoSpeak] = useState(!disableTts);
   const [speakingNow, setSpeakingNow] = useState(false);
   const [level, setLevel] = useState(0);
   const [lastTranscript, setLastTranscript] = useState('');
   const [statusNote, setStatusNote] = useState('');
+  const [micErrorKind, setMicErrorKind] = useState<MicErrorKind | null>(initialErrorKind);
+  const [micErrorDetail, setMicErrorDetail] = useState<string>('');
+  const [retryNonce, setRetryNonce] = useState(0);
 
   const vadRef = useRef<LiveVadController | null>(null);
   const bargeGenRef = useRef(0);
@@ -50,12 +59,27 @@ export const VoiceLivePanel: React.FC<Props> = ({
   const localeLabel = locale === 'uz' ? 'UZ' : locale === 'ru' ? 'RU' : 'EN';
 
   useEffect(() => {
+    setMicErrorKind(initialErrorKind);
+  }, [initialErrorKind]);
+
+  useEffect(() => {
+    if (disableTts) {
+      bargeGenRef.current += 1;
+      stopActiveAudio();
+      setSpeakingNow(false);
+      setAutoSpeak(false);
+    }
+  }, [disableTts]);
+
+  useEffect(() => {
     if (!open) {
       bargeGenRef.current += 1;
       stopActiveAudio();
       setSpeakingNow(false);
       setMicActive(false);
       setLevel(0);
+      setMicErrorKind(null);
+      setMicErrorDetail('');
       if (vadRef.current) {
         void vadRef.current.stop();
         vadRef.current = null;
@@ -64,6 +88,8 @@ export const VoiceLivePanel: React.FC<Props> = ({
     }
 
     let cancelled = false;
+    setMicErrorKind(null);
+    setMicErrorDetail('');
     setStatusNote(t('voice.listening'));
 
     void startLiveVadCapture({
@@ -107,7 +133,12 @@ export const VoiceLivePanel: React.FC<Props> = ({
         }
       },
       onError: (err) => {
-        if (!cancelled) setStatusNote(err.message);
+        if (!cancelled) {
+          const info = classifyMicError(err);
+          setMicErrorKind(info.code);
+          setMicErrorDetail(info.message);
+          setStatusNote(info.message);
+        }
       },
     })
       .then((ctrl) => {
@@ -117,11 +148,16 @@ export const VoiceLivePanel: React.FC<Props> = ({
         }
         vadRef.current = ctrl;
         setMicActive(true);
+        setMicErrorKind(null);
+        setMicErrorDetail('');
       })
       .catch((err: any) => {
         if (!cancelled) {
+          const info = classifyMicError(err);
           setMicActive(false);
-          setStatusNote(err?.message || 'Microphone unavailable');
+          setMicErrorKind(info.code);
+          setMicErrorDetail(info.message);
+          setStatusNote(info.message);
         }
       });
 
@@ -132,11 +168,11 @@ export const VoiceLivePanel: React.FC<Props> = ({
         vadRef.current = null;
       }
     };
-  }, [open, client, locale]);
+  }, [open, client, locale, retryNonce]);
 
   // Sentence-chunked TTS playback when assistant finishes replying while Live Voice is open
   useEffect(() => {
-    if (!open || !autoSpeak || !client || activeRunId) return;
+    if (!open || disableTts || !autoSpeak || !client || activeRunId) return;
     const msgId = latestAssistantId || '';
     const text = (latestAssistantText || '').trim();
     if (!msgId || !text || lastSpokenMsgIdRef.current === msgId) return;
@@ -176,11 +212,21 @@ export const VoiceLivePanel: React.FC<Props> = ({
     return () => {
       aborted = true;
     };
-  }, [open, autoSpeak, client, activeRunId, latestAssistantId, latestAssistantText, voiceModel, voiceName]);
+  }, [open, disableTts, autoSpeak, client, activeRunId, latestAssistantId, latestAssistantText, voiceModel, voiceName]);
 
   if (!open) return null;
 
   const meterBars = [0.008, 0.018, 0.032, 0.055, 0.085];
+  const resolvedErrorMessage =
+    micErrorKind === 'permission_denied'
+      ? t('voice.permissionDenied')
+      : micErrorKind === 'no_device'
+        ? t('voice.noDevice')
+        : micErrorKind === 'unavailable'
+          ? t('voice.unavailable')
+          : micErrorKind
+            ? micErrorDetail || statusNote || t('voice.unavailable')
+            : '';
 
   return (
     <div className="voice-live-bar" data-testid="voice-live-panel" role="region" aria-label={t('voice.liveTitle')}>
@@ -196,19 +242,40 @@ export const VoiceLivePanel: React.FC<Props> = ({
         </div>
         <span className="voice-live-status">{statusNote || t('voice.listening')}</span>
         {lastTranscript && (
-          <span className="voice-live-transcript" title={lastTranscript}>
+          <span className="voice-live-transcript" data-testid="voice-live-transcript" title={lastTranscript}>
             “{lastTranscript}”
           </span>
         )}
       </div>
 
       <div className="voice-live-actions">
+        {micErrorKind && (
+          <button
+            type="button"
+            className="pill-btn primary"
+            style={{ minHeight: 24, padding: '0 8px', fontSize: 11 }}
+            data-testid="voice-live-retry-btn"
+            onClick={() => {
+              setMicErrorKind(null);
+              setMicErrorDetail('');
+              setRetryNonce((n) => n + 1);
+            }}
+          >
+            <RefreshCw size={11} />
+            <span>{t('voice.retryMic')}</span>
+          </button>
+        )}
+
         <button
           type="button"
-          className={`pill-btn ${autoSpeak ? 'primary' : ''}`}
+          className={`pill-btn ${!disableTts && autoSpeak ? 'primary' : ''}`}
           style={{ minHeight: 24, padding: '0 8px', fontSize: 11 }}
           data-testid="voice-live-tts-toggle"
+          disabled={disableTts}
+          aria-disabled={disableTts}
+          title={disableTts ? 'TTS disabled during Computer Use / Skydive sessions' : undefined}
           onClick={() => {
+            if (disableTts) return;
             if (autoSpeak) {
               bargeGenRef.current += 1;
               stopActiveAudio();
@@ -217,7 +284,7 @@ export const VoiceLivePanel: React.FC<Props> = ({
             setAutoSpeak((v) => !v);
           }}
         >
-          {autoSpeak ? <Volume2 size={12} /> : <VolumeX size={12} />}
+          {!disableTts && autoSpeak ? <Volume2 size={12} /> : <VolumeX size={12} />}
           <span>{t('voice.autoSpeak')}</span>
         </button>
 
@@ -236,6 +303,13 @@ export const VoiceLivePanel: React.FC<Props> = ({
           <X size={12} />
         </button>
       </div>
+
+      {micErrorKind && (
+        <div className="voice-live-error" data-testid="voice-live-error" data-error-kind={micErrorKind} role="alert">
+          <AlertCircle size={13} />
+          <span>{resolvedErrorMessage}</span>
+        </div>
+      )}
     </div>
   );
 };

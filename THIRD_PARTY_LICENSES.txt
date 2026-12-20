@@ -12,3 +12,42 @@
    - Cloud & Sandbox: Fastify, pg, stripe, zod, vitest, playwright-core (MIT / Apache-2.0)
 
 Barcha to'liq litsenziya matnlari bog'liq paketlarning npm / Cargo manifestlarida ko'rsatilgan.
+
+3. Opensky (MIT License — adaptatsiya qilingan overlay geometriya, pointing queue va lifecycle utilitalari):
+   - Repository: https://github.com/saadkamal/opensky
+   - Pinned Commit: 4a9ef71015c045ef5daf0ff4c9d138876aac53f6
+   - Copyright (c) 2026 Saad Kamal and Opensky contributors
+
+   Upstream -> Gemini Minis fayl xaritasi:
+   - `app/overlay.js`, `app/label.js` -> `apps/desktop/src/lib/opensky/overlayGeometry.ts` (tog' SVG logosi ko'chirilmagan)
+   - `app/pointing.js` -> `apps/desktop/src/lib/opensky/pointing.ts`
+   - `app/screen-sample.js` -> `apps/desktop/src/lib/opensky/screenSample.ts`
+   - `app/visibility.js` (+ `app/pointer.js` drag/opacity guard) -> `apps/desktop/src/lib/opensky/visibility.ts`
+   - `app/label.css`, `app/tokens.css` -> `apps/desktop/src/styles/openskyOverlay.css`
+   - `test/pointing-pool.test.js`, `test/window-lifecycle.test.js`, `test/pointer.test.js` -> `apps/desktop/tests/openskyPort.test.ts`
+
+   Eslatma: Opensky Electron shell, binar fayllar, ikonkalar, tog' logosi, brending,
+   updater va npm paketlari (`electron`, `electron-updater`, `koffi`,
+   `tesseract-wasm`, `@tesseract.js-data/eng`, `ws`) import qilinmagan.
+
+   MIT License
+
+   Copyright (c) 2026 Saad Kamal and Opensky contributors
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in all
+   copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+   SOFTWARE.

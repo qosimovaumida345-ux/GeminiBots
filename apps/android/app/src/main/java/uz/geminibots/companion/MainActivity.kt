@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -32,6 +33,60 @@ import androidx.core.view.WindowCompat
 import org.json.JSONObject
 import java.util.Locale
 import java.util.concurrent.Executors
+
+object NativeEventHelper {
+    const val STATUS_POLL_INTERVAL_MS = 6_000L
+    const val STATUS_HEARTBEAT_INTERVAL_MS = 30_000L
+
+    fun buildNativeEventObject(eventType: String, payload: JSONObject): JSONObject {
+        val out = JSONObject()
+        val keys = payload.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            out.put(k, payload.opt(k))
+        }
+        out.put("type", eventType)
+        return out
+    }
+
+    fun statusSignature(telemetry: JSONObject): String {
+        val keys = telemetry.keys().asSequence().toList().sorted()
+        return keys.joinToString("|") { k -> "$k=${telemetry.opt(k)}" }
+    }
+}
+
+class StatusPushThrottle(
+    private val heartbeatIntervalMs: Long = NativeEventHelper.STATUS_HEARTBEAT_INTERVAL_MS,
+) {
+    private var lastSignature: String? = null
+    private var lastEmitMs: Long = 0L
+
+    @Synchronized
+    fun shouldEmit(telemetry: JSONObject, nowMs: Long): Boolean {
+        val sig = NativeEventHelper.statusSignature(telemetry)
+        val changed = lastSignature == null || sig != lastSignature
+        val heartbeatDue = (nowMs - lastEmitMs) >= heartbeatIntervalMs
+        return if (changed || heartbeatDue) {
+            lastSignature = sig
+            lastEmitMs = nowMs
+            true
+        } else {
+            false
+        }
+    }
+
+    @Synchronized
+    fun recordEmitted(telemetry: JSONObject, nowMs: Long) {
+        lastSignature = NativeEventHelper.statusSignature(telemetry)
+        lastEmitMs = nowMs
+    }
+
+    @Synchronized
+    fun reset() {
+        lastSignature = null
+        lastEmitMs = 0L
+    }
+}
 
 class MainActivity : AppCompatActivity() {
     private lateinit var tokenStore: BridgeTokenStore
@@ -79,15 +134,36 @@ class MainActivity : AppCompatActivity() {
             pendingOpenQrAfterPerm = false
             launchQrDialogNow()
         }
+        val micOk = grants[Manifest.permission.RECORD_AUDIO] == true
+        if (pendingStartVoiceAfterPerm) {
+            pendingStartVoiceAfterPerm = false
+            if (micOk) {
+                startVoiceSessionWithLocale(activeSpeechLang)
+            } else {
+                emitToJs(
+                    "voice_state",
+                    JSONObject()
+                        .put("active", false)
+                        .put("error", "permission_denied")
+                        .put("status", "Microphone permission denied"),
+                )
+            }
+        }
         emitToJs("phone_status_updated", currentController().getTelemetryJson())
     }
 
     private var pendingOpenQrAfterPerm = false
+    private var pendingStartVoiceAfterPerm = false
+    private val statusThrottle = StatusPushThrottle(NativeEventHelper.STATUS_HEARTBEAT_INTERVAL_MS)
 
     private val statusTick = object : Runnable {
         override fun run() {
-            emitToJs("phone_status_updated", currentController().getTelemetryJson())
-            mainHandler.postDelayed(this, 6_000L)
+            val telemetry = currentController().getTelemetryJson()
+            val now = SystemClock.elapsedRealtime()
+            if (statusThrottle.shouldEmit(telemetry, now)) {
+                emitToJs("phone_status_updated", telemetry)
+            }
+            mainHandler.postDelayed(this, NativeEventHelper.STATUS_POLL_INTERVAL_MS)
         }
     }
 
@@ -107,6 +183,16 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun stopVoiceInput() {
+            stopVoiceSession()
+        }
+
+        @JavascriptInterface
+        fun startVoiceListening() {
+            startVoiceSession()
+        }
+
+        @JavascriptInterface
+        fun stopVoiceListening() {
             stopVoiceSession()
         }
 
@@ -347,12 +433,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     fun emitToJs(eventType: String, payload: JSONObject) {
-        val typeLit = JSONObject.quote(eventType)
-        val payloadStr = payload.toString()
+        if (eventType == "phone_status_updated") {
+            statusThrottle.recordEmitted(payload, SystemClock.elapsedRealtime())
+        }
+        val eventJson = NativeEventHelper.buildNativeEventObject(eventType, payload).toString()
         mainHandler.post {
             if (::webView.isInitialized) {
                 webView.evaluateJavascript(
-                    "window.__onNativeEvent && window.__onNativeEvent($typeLit, $payloadStr);",
+                    "window.__onNativeEvent && window.__onNativeEvent($eventJson);",
                     null,
                 )
             }
@@ -413,12 +501,26 @@ class MainActivity : AppCompatActivity() {
         activeSpeechLang = resolveBcp47Locale(localeCode)
         mainHandler.post {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                pendingStartVoiceAfterPerm = true
                 permLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
-                emitToJs("voice_state", JSONObject().put("active", false).put("status", "Microphone permission required"))
+                emitToJs(
+                    "voice_state",
+                    JSONObject()
+                        .put("active", false)
+                        .put("error", "permission_required")
+                        .put("status", "Microphone permission required"),
+                )
                 return@post
             }
             if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-                emitToJs("voice_state", JSONObject().put("active", false).put("status", "Speech recognition unavailable"))
+                voiceLoopActive = false
+                emitToJs(
+                    "voice_state",
+                    JSONObject()
+                        .put("active", false)
+                        .put("error", "recognizer_unavailable")
+                        .put("status", "Speech recognition unavailable"),
+                )
                 return@post
             }
             voiceLoopActive = true
@@ -428,8 +530,15 @@ class MainActivity : AppCompatActivity() {
 
     fun stopVoiceSession() {
         mainHandler.post {
+            pendingStartVoiceAfterPerm = false
             voiceLoopActive = false
-            speechRecognizer?.cancel()
+            try {
+                speechRecognizer?.stopListening()
+                speechRecognizer?.cancel()
+                speechRecognizer?.destroy()
+            } catch (_: Throwable) {
+            }
+            speechRecognizer = null
             tts?.stop()
             emitToJs("voice_state", JSONObject().put("active", false).put("status", "Stopped"))
         }
@@ -486,9 +595,25 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun listenNextUtterance() {
-        if (!voiceLoopActive) return
-        speechRecognizer?.destroy()
-        val sr = SpeechRecognizer.createSpeechRecognizer(this)
+        if (!voiceLoopActive || isFinishing || isDestroyed) return
+        try {
+            speechRecognizer?.destroy()
+        } catch (_: Throwable) {
+        }
+        val sr = try {
+            SpeechRecognizer.createSpeechRecognizer(this)
+        } catch (t: Throwable) {
+            voiceLoopActive = false
+            speechRecognizer = null
+            emitToJs(
+                "voice_state",
+                JSONObject()
+                    .put("active", false)
+                    .put("error", "recognizer_error")
+                    .put("status", "Speech recognizer failed: ${t.message ?: t.javaClass.simpleName}"),
+            )
+            return
+        }
         speechRecognizer = sr
         sr.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
@@ -508,18 +633,27 @@ class MainActivity : AppCompatActivity() {
             override fun onBufferReceived(buffer: ByteArray?) {}
             override fun onEndOfSpeech() {}
             override fun onError(error: Int) {
-                if (voiceLoopActive && (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)) {
+                if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                    voiceLoopActive = false
+                    emitToJs(
+                        "voice_state",
+                        JSONObject()
+                            .put("active", false)
+                            .put("error", "permission_denied")
+                            .put("status", "Microphone permission denied"),
+                    )
+                } else if (voiceLoopActive && (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)) {
                     mainHandler.postDelayed({ listenNextUtterance() }, 350L)
                 } else if (voiceLoopActive) {
                     voiceLoopActive = false
-                    emitToJs("voice_state", JSONObject().put("active", false).put("status", "Voice error $error"))
+                    emitToJs("voice_state", JSONObject().put("active", false).put("error", "recognizer_error").put("status", "Voice error $error"))
                 }
             }
 
             override fun onResults(results: Bundle?) {
                 val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
                 if (spoken.isNotEmpty()) {
-                    emitToJs("voice_transcript", JSONObject().put("text", spoken))
+                    emitToJs("voice_transcript", JSONObject().put("text", spoken).put("isFinal", true))
                 }
                 if (voiceLoopActive) {
                     mainHandler.postDelayed({ listenNextUtterance() }, 450L)
@@ -529,7 +663,7 @@ class MainActivity : AppCompatActivity() {
             override fun onPartialResults(partialResults: Bundle?) {
                 val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
                 if (partial.isNotEmpty()) {
-                    emitToJs("voice_partial", JSONObject().put("text", partial))
+                    emitToJs("voice_transcript", JSONObject().put("text", partial).put("isFinal", false))
                 }
             }
 
@@ -541,6 +675,22 @@ class MainActivity : AppCompatActivity() {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, activeSpeechLang)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
         }
-        sr.startListening(intent)
+        try {
+            sr.startListening(intent)
+        } catch (t: Throwable) {
+            voiceLoopActive = false
+            try {
+                sr.destroy()
+            } catch (_: Throwable) {
+            }
+            speechRecognizer = null
+            emitToJs(
+                "voice_state",
+                JSONObject()
+                    .put("active", false)
+                    .put("error", "recognizer_error")
+                    .put("status", "Speech start failed: ${t.message ?: t.javaClass.simpleName}"),
+            )
+        }
     }
 }

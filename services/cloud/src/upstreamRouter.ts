@@ -1,8 +1,10 @@
+import { resolveCloudflareImageConfig } from './imageGen.js';
 import type { DbAdapter } from './db.js';
 import {
   applySafeSamplingDefaults,
   buildNimUpstreamPayload,
   GEMINI_4_NIM_MODEL_MAP,
+  GLM_FLASH_MIN_OUTPUT_TOKENS,
   NIM_FAILOVER_CHAIN,
   NIM_VISION_CAPABLE_MODELS,
   NIM_VISION_FALLBACK_MODEL,
@@ -11,16 +13,42 @@ import {
   type StudioReasoningEffort,
 } from './nim.js';
 
-export type UpstreamProviderId = 'nvidia_nim' | 'opencode';
+export type UpstreamProviderId =
+  | 'nvidia_nim'
+  | 'cloudflare_ai'
+  | 'groq_free'
+  | 'zai_free'
+  | 'opencode';
 export type PublicProviderTier = 'tier2-relay' | 'tier3-core';
 
-export const ALL_UPSTREAM_PROVIDERS: UpstreamProviderId[] = ['nvidia_nim', 'opencode'];
+export const ALL_UPSTREAM_PROVIDERS: UpstreamProviderId[] = [
+  'nvidia_nim',
+  'cloudflare_ai',
+  'zai_free',
+  'groq_free',
+  'opencode',
+];
+
+export const DEFAULT_PROVIDER_RPM_LIMITS: Record<UpstreamProviderId, number> = {
+  nvidia_nim: 36,
+  cloudflare_ai: 300,
+  zai_free: 60,
+  groq_free: 30,
+  opencode: 120,
+};
 
 export const REMOVED_PROVIDER_MODELS = new Set<string>([
   'zai-org/GLM-5.3',
   'deepseek-ai/DeepSeek-V4.1-Flash',
   'Qwen/Qwen3.8-Flash',
   'zai-org/GLM-5.3-Flash',
+  // Retired v1.5.1 NIM IDs purged from persisted admin routing overrides on boot
+  'stepfun-ai/step-5-preview',
+  'moonshotai/kimi-k3.1-pro',
+  'nvidia/nemotron-3.5-lightning-30b-a3b',
+  'nvidia/nemotron-3-ultra-550b-a55b',
+  'poolside/laguna-xs-2.1',
+  'minimaxai/minimax-m3.1-flash',
 ]);
 
 export interface AdminRoutingConfig {
@@ -58,21 +86,48 @@ export interface ProviderHealthEntry {
 
 const PROVIDER_PUBLIC_TIER: Record<UpstreamProviderId, PublicProviderTier> = {
   nvidia_nim: 'tier3-core',
+  cloudflare_ai: 'tier2-relay',
+  zai_free: 'tier2-relay',
+  groq_free: 'tier2-relay',
   opencode: 'tier2-relay',
 };
 
-// Note: Intentionally excludes lower-tier gpt-oss 120B across all tiers.
+export const CLOUDFLARE_AI_DEFAULT_MODEL = '@cf/google/gemma-4-26b-a4b-it';
+export const CLOUDFLARE_AI_FALLBACK_MODEL = '@cf/meta/llama-4-scout-17b-16e-instruct';
+export const CLOUDFLARE_AI_MODELS = [
+  CLOUDFLARE_AI_DEFAULT_MODEL,
+  CLOUDFLARE_AI_FALLBACK_MODEL,
+] as const;
+export const CLOUDFLARE_AI_VISION_MODELS = [
+  CLOUDFLARE_AI_DEFAULT_MODEL,
+  CLOUDFLARE_AI_FALLBACK_MODEL,
+] as const;
+
+export const GROQ_FREE_MODELS = [
+  'qwen/qwen3.8-27b',
+  'openai/gpt-oss-120b',
+  'openai/gpt-oss-20b',
+] as const;
+export const GROQ_FREE_VISION_MODELS = ['qwen/qwen3.8-27b'] as const;
+
+export const ZAI_FREE_MODELS = ['GLM-4.6V-Flash', 'GLM-4.7-Flash'] as const;
+export const ZAI_FREE_VISION_MODELS = ['GLM-4.6V-Flash'] as const;
+
+export const OPENCODE_VISION_MODELS = ['nemotron-3.5-super-vl-free'] as const;
+
+// Note: Intentionally excludes lower-tier gpt-oss 120B across OpenCode tiers.
 export const OPENCODE_MODEL_MAP: Record<string, string[]> = {
-  'gemini-4-kripton': ['deepseek-v4.1-flash-free', 'minimax-m3-free'],
-  'gemini-4-ultra': ['deepseek-v4.1-flash-free', 'minimax-m3-free'],
-  'gemini-4-carbon': ['deepseek-v4.1-flash-free', 'minimax-m3-free'],
-  'claude-opus-5-5': ['deepseek-v4.1-flash-free', 'minimax-m3-free'],
-  'gemini-4-apex': ['deepseek-v4.1-flash-free', 'minimax-m3-free'],
-  'gemini-4-neon': ['minimax-m3-free', 'flint-40b-free'],
-  'gemini-4-argon': ['minimax-m3-free', 'flint-40b-free'],
-  'gemini-4-hydrogen': ['nemotron-3.5-lightning-free', 'minimax-m3-free'],
-  'claude-fable-5-2': ['nemotron-3.5-lightning-free', 'minimax-m3-free'],
-  'gemini-4-vision': ['nemotron-3.5-lightning-free', 'minimax-m3-free'],
+  'gemini-4-kripton': ['deepseek-v4.1-flash-free', 'mimo-v2.6-flash-free'],
+  'gemini-4-ultra': ['deepseek-v4.1-flash-free', 'mimo-v2.6-flash-free'],
+  'gemini-4-carbon': ['deepseek-v4.1-flash-free', 'nemotron-3.5-super-vl-free'],
+  'claude-opus-5-5': ['nemotron-3.5-super-vl-free', 'deepseek-v4.1-flash-free'],
+  'gemini-4-apex': ['nemotron-3.5-super-vl-free', 'deepseek-v4.1-flash-free'],
+  'gemini-4-neon': ['nemotron-3.5-lightning-free', 'flint-v1.1-free'],
+  'gemini-4-argon': ['flint-v1.1-free', 'nemotron-3.5-lightning-free'],
+  'skydive-auto': ['nemotron-3.5-lightning-free', 'flint-v1.1-free'],
+  'gemini-4-hydrogen': ['nemotron-3.5-super-vl-free', 'mimo-v2.6-flash-free'],
+  'claude-fable-5-2': ['nemotron-3.5-super-vl-free', 'nemotron-3.5-lightning-free'],
+  'gemini-4-vision': ['nemotron-3.5-super-vl-free', 'nemotron-3.5-lightning-free'],
 };
 
 function stripBrandPrefix(model: string): string {
@@ -82,9 +137,40 @@ function stripBrandPrefix(model: string): string {
   return lower;
 }
 
-export function resolveOpenCodeModels(requestedModel: string): string[] {
+export function resolveCloudflareAiModels(_requestedModel: string, _hasImages = false): string[] {
+  return [...CLOUDFLARE_AI_MODELS];
+}
+
+export function resolveGroqFreeModels(requestedModel: string, hasImages = false): string[] {
+  if (hasImages) {
+    return [...GROQ_FREE_VISION_MODELS];
+  }
   const key = stripBrandPrefix(requestedModel);
-  return OPENCODE_MODEL_MAP[key] || ['deepseek-v4.1-flash-free', 'minimax-m3-free'];
+  if (
+    key === 'gemini-4-kripton' ||
+    key === 'gemini-4-ultra' ||
+    key === 'gemini-4-carbon' ||
+    key === 'claude-opus-5-5' ||
+    key === 'gemini-4-apex'
+  ) {
+    return ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b', 'openai/gpt-oss-20b'];
+  }
+  return ['qwen/qwen3.8-27b', 'openai/gpt-oss-120b', 'openai/gpt-oss-20b'];
+}
+
+export function resolveZaiFreeModels(_requestedModel: string, hasImages = false): string[] {
+  if (hasImages) {
+    return [...ZAI_FREE_VISION_MODELS];
+  }
+  return ['GLM-4.7-Flash', 'GLM-4.6V-Flash'];
+}
+
+export function resolveOpenCodeModels(requestedModel: string, hasImages = false): string[] {
+  if (hasImages) {
+    return [...OPENCODE_VISION_MODELS];
+  }
+  const key = stripBrandPrefix(requestedModel);
+  return OPENCODE_MODEL_MAP[key] || ['deepseek-v4.1-flash-free', 'mimo-v2.6-flash-free'];
 }
 
 export function getProviderModelCatalog(): Record<UpstreamProviderId, string[]> {
@@ -95,12 +181,15 @@ export function getProviderModelCatalog(): Record<UpstreamProviderId, string[]> 
       ...NIM_FAILOVER_CHAIN,
       NIM_VISION_FALLBACK_MODEL,
     ]),
+    cloudflare_ai: [...CLOUDFLARE_AI_MODELS],
+    zai_free: [...ZAI_FREE_MODELS],
+    groq_free: [...GROQ_FREE_MODELS],
     opencode: unique(Object.values(OPENCODE_MODEL_MAP).flat()),
   };
 }
 
 function isUpstreamProviderId(val: unknown): val is UpstreamProviderId {
-  return val === 'nvidia_nim' || val === 'opencode';
+  return typeof val === 'string' && ALL_UPSTREAM_PROVIDERS.includes(val as UpstreamProviderId);
 }
 
 function sanitizeOverrideModelsForEnabledProviders(
@@ -327,6 +416,57 @@ export class AdminRoutingStore {
   }
 }
 
+interface TokenBucketState {
+  tokens: number;
+  lastRefillMs: number;
+}
+
+export class ProviderRateLimiter {
+  private readonly limits: Record<UpstreamProviderId, number>;
+  private readonly buckets = new Map<UpstreamProviderId, TokenBucketState>();
+
+  constructor(limits: Partial<Record<UpstreamProviderId, number>> = {}) {
+    this.limits = { ...DEFAULT_PROVIDER_RPM_LIMITS, ...limits };
+  }
+
+  private refill(provider: UpstreamProviderId, nowMs: number): TokenBucketState {
+    const rpm = Math.max(1, this.limits[provider] ?? DEFAULT_PROVIDER_RPM_LIMITS[provider]);
+    let state = this.buckets.get(provider);
+    if (!state) {
+      state = { tokens: rpm, lastRefillMs: nowMs };
+      this.buckets.set(provider, state);
+      return state;
+    }
+    const elapsedMs = Math.max(0, nowMs - state.lastRefillMs);
+    if (elapsedMs > 0) {
+      state.tokens = Math.min(rpm, state.tokens + elapsedMs * (rpm / 60_000));
+      state.lastRefillMs = nowMs;
+    }
+    return state;
+  }
+
+  tryConsume(provider: UpstreamProviderId, nowMs = Date.now(), cost = 1): boolean {
+    const state = this.refill(provider, nowMs);
+    if (state.tokens >= cost) {
+      state.tokens -= cost;
+      return true;
+    }
+    return false;
+  }
+
+  getAvailableTokens(provider: UpstreamProviderId, nowMs = Date.now()): number {
+    return this.refill(provider, nowMs).tokens;
+  }
+
+  reset(provider?: UpstreamProviderId): void {
+    if (provider) {
+      this.buckets.delete(provider);
+      return;
+    }
+    this.buckets.clear();
+  }
+}
+
 interface BreakerRecord {
   openedUntilMs: number;
   lastStatus: number | null;
@@ -338,6 +478,11 @@ interface BreakerRecord {
 
 export class ProviderCircuitBreaker {
   private readonly records = new Map<UpstreamProviderId, BreakerRecord>();
+  readonly rateLimiter: ProviderRateLimiter;
+
+  constructor(rateLimiter?: ProviderRateLimiter) {
+    this.rateLimiter = rateLimiter ?? new ProviderRateLimiter();
+  }
 
   private getOrCreate(provider: UpstreamProviderId): BreakerRecord {
     let rec = this.records.get(provider);
@@ -380,7 +525,7 @@ export class ProviderCircuitBreaker {
     const consecutive = rec.lastStatus === 200 ? 1 : (((rec as any).consecutiveFailures || 0) + 1);
     (rec as any).consecutiveFailures = consecutive;
     rec.lastStatus = status;
-    rec.lastError = errorText.slice(0, 240);
+    rec.lastError = providerFailureMessage(status, errorText);
     rec.failCount += 1;
 
     if (status === 401 || status === 402 || status === 403) {
@@ -402,6 +547,7 @@ export class ProviderCircuitBreaker {
         rec.lastError = null;
         rec.lastStatus = null;
       }
+      this.rateLimiter.reset(provider);
       return;
     }
     for (const rec of this.records.values()) {
@@ -409,6 +555,7 @@ export class ProviderCircuitBreaker {
       rec.lastError = null;
       rec.lastStatus = null;
     }
+    this.rateLimiter.reset();
   }
 
   getHealthReport(env: NodeJS.ProcessEnv = process.env, nowMs = Date.now()): ProviderHealthEntry[] {
@@ -437,7 +584,18 @@ export function getProviderApiKey(
   provider: UpstreamProviderId,
   env: NodeJS.ProcessEnv = process.env,
 ): string | null {
-  const val = provider === 'opencode' ? env.OPENCODE_API_KEY : env.NVIDIA_NIM_API_KEY;
+  if (provider === 'cloudflare_ai') {
+    const cfCfg = resolveCloudflareImageConfig(env);
+    return cfCfg.accountId && cfCfg.apiToken ? cfCfg.apiToken : null;
+  }
+  const val =
+    provider === 'opencode'
+      ? env.OPENCODE_API_KEY
+      : provider === 'groq_free'
+        ? env.GROQ_API_KEY
+        : provider === 'zai_free'
+          ? env.ZAI_API_KEY
+          : env.NVIDIA_NIM_API_KEY;
   const trimmed = val?.trim();
   return trimmed && trimmed.length > 0 ? trimmed : null;
 }
@@ -446,10 +604,21 @@ export function getProviderBaseUrl(
   provider: UpstreamProviderId,
   env: NodeJS.ProcessEnv = process.env,
 ): string {
-  const raw =
-    provider === 'opencode'
-      ? env.OPENCODE_BASE_URL || 'https://opencode.ai/zen/v1'
-      : env.NVIDIA_NIM_BASE_URL || 'https://integrate.api.nvidia.com/v1';
+  let raw: string;
+  if (provider === 'cloudflare_ai') {
+    const cfCfg = resolveCloudflareImageConfig(env);
+    raw =
+      env.CLOUDFLARE_AI_BASE_URL ||
+      `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(cfCfg.accountId)}/ai/v1`;
+  } else if (provider === 'groq_free') {
+    raw = env.GROQ_BASE_URL || 'https://api.groq.com/openai/v1';
+  } else if (provider === 'zai_free') {
+    raw = env.ZAI_BASE_URL || 'https://api.z.ai/api/paas/v4';
+  } else if (provider === 'opencode') {
+    raw = env.OPENCODE_BASE_URL || 'https://opencode.ai/zen/v1';
+  } else {
+    raw = env.NVIDIA_NIM_BASE_URL || 'https://integrate.api.nvidia.com/v1';
+  }
   return raw.trim().replace(/\/+$/, '');
 }
 
@@ -524,27 +693,47 @@ export function sanitizeProviderErrorText(raw: string): string {
     .replace(/https?:\/\/api\.runcrate\.ai[^\s"']*/gi, 'Gemini 4 Studio')
     .replace(/https?:\/\/opencode\.ai[^\s"']*/gi, 'Gemini 4 Studio')
     .replace(/https?:\/\/integrate\.api\.nvidia\.com[^\s"']*/gi, 'Gemini 4 Studio')
-    .replace(/RUNCRATE_API_KEY|OPENCODE_API_KEY|NVIDIA_NIM_API_KEY/g, 'Cloud AI service key')
-    .replace(/\b(?:runcrate|opencode|nvidia[_ -]?nim)\b/gi, 'Gemini 4 Studio');
+    .replace(/https?:\/\/api\.cloudflare\.com[^\s"']*/gi, 'Gemini 4 Studio')
+    .replace(/https?:\/\/api\.groq\.com[^\s"']*/gi, 'Gemini 4 Studio')
+    .replace(/https?:\/\/api\.z\.ai[^\s"']*/gi, 'Gemini 4 Studio')
+    .replace(
+      /RUNCRATE_API_KEY|OPENCODE_API_KEY|NVIDIA_NIM_API_KEY|CLOUDFLARE_API_TOKEN|CLOUDFLARE_ACCOUNT_ID|GROQ_API_KEY|ZAI_API_KEY/g,
+      'Cloud AI service key',
+    )
+    .replace(/\b(?:runcrate|opencode|nvidia[_ -]?nim|cloudflare_ai|groq_free|zai_free)\b/gi, 'Gemini 4 Studio');
 }
 
 function buildOpenAiCompatiblePayload(
   body: Record<string, unknown>,
   upstreamModel: string,
   effectiveEffort: StudioReasoningEffort,
+  provider?: UpstreamProviderId,
 ): Record<string, unknown> {
   const payload: Record<string, unknown> = { ...body };
   delete payload.chat_template_kwargs;
   delete payload.enable_thinking;
   payload.model = upstreamModel;
   applySafeSamplingDefaults(payload);
+  const minOutputFloor =
+    upstreamModel === 'glm-5.3-flash' || upstreamModel === 'z-ai/glm-5.3-flash'
+      ? GLM_FLASH_MIN_OUTPUT_TOKENS
+      : 1;
   if (typeof payload.max_tokens === 'number' && Number.isFinite(payload.max_tokens) && payload.max_tokens > 0) {
-    payload.max_tokens = Math.max(1, Math.floor(payload.max_tokens));
+    payload.max_tokens = Math.max(minOutputFloor, Math.floor(payload.max_tokens));
+  } else if (minOutputFloor > 1) {
+    payload.max_tokens = minOutputFloor;
   } else {
     delete payload.max_tokens;
   }
-  if (effectiveEffort !== 'off') {
-    payload.reasoning_effort = effectiveEffort === 'xhigh' || effectiveEffort === 'max' || effectiveEffort === 'adaptive' ? 'high' : effectiveEffort;
+  const allowReasoningEffort =
+    provider === 'opencode' ||
+    (provider === 'groq_free' && upstreamModel.startsWith('openai/gpt-oss-')) ||
+    !provider;
+  if (allowReasoningEffort && effectiveEffort !== 'off') {
+    payload.reasoning_effort =
+      effectiveEffort === 'xhigh' || effectiveEffort === 'max' || effectiveEffort === 'adaptive'
+        ? 'high'
+        : effectiveEffort;
   } else {
     delete payload.reasoning_effort;
   }
@@ -570,6 +759,57 @@ export interface MultiProviderDispatchResult {
   noProvidersConfigured: boolean;
 }
 
+const RETRIABLE_ERROR_BODY_RE =
+  /degraded|cannot be invoked|temporarily unavailable|content safety screening|multimodal|model|not found|unsupported|unknown/i;
+
+export function parseRetryAfterMs(
+  retryAfterHeader: string | null | undefined,
+  maxCapMs = 1_500,
+): number | null {
+  if (!retryAfterHeader) return null;
+  const trimmed = retryAfterHeader.trim();
+  if (!trimmed) return null;
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(maxCapMs, Math.round(seconds * 1000));
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    return Math.min(maxCapMs, Math.max(0, dateMs - Date.now()));
+  }
+  return null;
+}
+
+export function computeBackoffDelayMs(
+  attemptIndex: number,
+  retryAfterHeader?: string | null,
+  opts?: { baseMs?: number; maxMs?: number },
+): number {
+  const baseMs = Math.max(0, opts?.baseMs ?? 120);
+  const maxMs = Math.max(baseMs, opts?.maxMs ?? 1_500);
+  const retryAfterMs = parseRetryAfterMs(retryAfterHeader, maxMs);
+  if (retryAfterMs !== null) {
+    return retryAfterMs;
+  }
+  return Math.min(maxMs, Math.round(baseMs * Math.pow(2, Math.max(0, attemptIndex))));
+}
+
+async function sleepWithAbort(delayMs: number, signal?: AbortSignal): Promise<void> {
+  if (delayMs <= 0 || signal?.aborted) return;
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, delayMs);
+    if (typeof (timer as any)?.unref === 'function') (timer as any).unref();
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 function shouldFailoverStatus(
   status: number,
   bodyText = '',
@@ -585,117 +825,126 @@ function shouldFailoverStatus(
   if (hasImages && (status === 400 || status === 422)) {
     return true;
   }
-  if (status === 400 && /model|not found|unsupported|unknown/i.test(bodyText)) {
+  if ((status === 400 || status === 503) && RETRIABLE_ERROR_BODY_RE.test(bodyText)) {
     return true;
   }
   return false;
 }
 
-async function peekSseStreamForImmediateError(
-  resp: Response,
-  peekTimeoutMs = 250,
-): Promise<{ ok: true; response: Response } | { ok: false; errorText: string }> {
-  const contentType = (resp.headers.get('content-type') || '').toLowerCase();
-  if (!resp.body || !contentType.includes('text/event-stream')) {
-    return { ok: true, response: resp };
+export function providerFailureMessage(status: number, detail = ''): string {
+  if (status === 429) return 'AI providers are rate limited (429). Retry in a minute.';
+  if ([401, 402, 403].includes(status)) return 'Cloud AI provider access denied (' + status + '). Check provider access in Admin.';
+  if (status === 404) return 'No available AI model route (404). Check model routing in Admin.';
+  if (/multimodal|image_url|unsupported image/i.test(detail)) return 'No available vision model accepted the image. Retry with a smaller PNG or JPEG.';
+  if (/tool.call|tool_choice|function.call/i.test(detail)) return 'No available model accepted the tool request. Check tool compatibility.';
+  if (/timeout|timed out|stalled/i.test(detail)) return 'Cloud AI timed out before responding. Retry shortly.';
+  return 'Cloud AI could not complete the request (HTTP ' + status + '). Retry or check provider health.';
+}
+
+type CheckedResponse = { ok: true; response: Response } | { ok: false; errorText: string; status: number };
+
+function responseError(value: any): CheckedResponse | null {
+  const error = value?.error || value?.errors?.[0] || value?.choices?.[0]?.error;
+  if (!error && value?.success !== false && value?.choices?.[0]?.finish_reason !== 'error') return null;
+  const errorText = String(error?.message || error || 'AI generation failed');
+  const code = Number(error?.code ?? error?.status ?? value?.status);
+  const status = Number.isInteger(code) && code >= 400 && code < 600 ? code :
+    /rate.limit|too many requests/i.test(errorText) ? 429 : 502;
+  return { ok: false, errorText, status };
+}
+
+// Keep headers private until there is usable output. Network chunks may split UTF-8,
+// JSON or CRLF anywhere, and keepalives and role-only deltas are not success.
+async function checkFirstOutput(resp: Response, streaming: boolean, signal: AbortSignal): Promise<CheckedResponse> {
+  const ct = (resp.headers.get('content-type') || '').toLowerCase();
+  const invalid = (errorText: string): CheckedResponse => ({ ok: false, errorText, status: 502 });
+  if (!resp.body || ct.includes('text/html')) {
+    void resp.body?.cancel().catch(() => {});
+    return invalid('Missing AI response or unexpected HTML');
+  }
+  if (ct.includes('application/json') || (!streaming && !ct.includes('text/event-stream'))) {
+    const reader = resp.body.getReader();
+    const cancel = () => { void reader.cancel(signal.reason).catch(() => {}); };
+    signal.addEventListener('abort', cancel, { once: true });
+    const decoder = new TextDecoder();
+    let text = '';
+    try {
+      for (;;) {
+        signal.throwIfAborted();
+        const { value, done } = await reader.read();
+        signal.throwIfAborted();
+        text += decoder.decode(value, { stream: !done });
+        if (done) break;
+      }
+    } finally {
+      signal.removeEventListener('abort', cancel);
+      reader.releaseLock();
+    }
+    const json = JSON.parse(text);
+    const error = responseError(json);
+    if (error) return error;
+    const choice = json?.choices?.[0];
+    const message = choice?.message;
+    if (!message?.content?.length && !message?.tool_calls?.length && !message?.function_call?.name &&
+        !message?.refusal && !choice?.text && choice?.finish_reason !== 'content_filter') {
+      return invalid('Missing AI completion output');
+    }
+    return { ok: true, response: Response.json(json) };
   }
   const reader = resp.body.getReader();
-  let pendingRead: Promise<ReadableStreamReadResult<Uint8Array>> | null = reader.read();
-
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const raceResult = await Promise.race<
-    | { kind: 'read'; res: ReadableStreamReadResult<Uint8Array> }
-    | { kind: 'timeout' }
-    | { kind: 'err' }
-  >([
-    pendingRead.then(
-      (res) => ({ kind: 'read' as const, res }),
-      () => ({ kind: 'err' as const }),
-    ),
-    new Promise<{ kind: 'timeout' }>((resolve) => {
-      timer = setTimeout(() => resolve({ kind: 'timeout' as const }), peekTimeoutMs);
-      if (typeof (timer as any)?.unref === 'function') (timer as any).unref();
-    }),
-  ]);
-  if (timer) clearTimeout(timer);
-
-  if (raceResult.kind === 'read') {
-    pendingRead = null;
-    const first = raceResult.res;
-    const firstChunk = first.value;
-    const decoded = firstChunk ? new TextDecoder().decode(firstChunk, { stream: false }) : '';
-    const hasJsonError =
-      /"error"\s*:\s*\{/i.test(decoded) &&
-      !/"choices"\s*:\s*\[/i.test(decoded);
-    if (hasJsonError) {
-      await reader.cancel().catch(() => {});
-      return { ok: false, errorText: decoded };
+  const onAbort = () => { void reader.cancel(signal.reason).catch(() => {}); };
+  signal.addEventListener('abort', onAbort, { once: true });
+  const decoder = new TextDecoder();
+  const prefix: Uint8Array[] = [];
+  let pending = '';
+  let size = 0;
+  let committed = false;
+  try {
+    for (;;) {
+      signal.throwIfAborted();
+      const { done, value } = await reader.read();
+      signal.throwIfAborted();
+      if (value) {
+        prefix.push(value);
+        size += value.byteLength;
+      }
+      pending += decoder.decode(value, { stream: !done });
+      const lines = pending.split(/\r?\n/);
+      pending = done ? '' : lines.pop()!;
+      for (const line of lines) {
+        const raw = line.trim();
+        if (/^event:\s*error$/.test(raw)) return invalid('AI stream error event');
+        if (!raw.startsWith('data:') && !raw.startsWith('{')) continue;
+        const data = raw.replace(/^data:\s*/, '');
+        if (!data) continue;
+        if (data === '[DONE]') return invalid('AI stream ended before generation');
+        const obj = JSON.parse(data);
+        const error = responseError(obj);
+        if (error) return error;
+        const delta = obj?.choices?.[0]?.delta;
+        if (!delta?.content && !delta?.reasoning && !delta?.reasoning_content && !delta?.tool_calls?.length) continue;
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            for (const chunk of prefix) controller.enqueue(chunk);
+            prefix.length = 0;
+            if (done) controller.close();
+          },
+          async pull(controller) {
+            const next = await reader.read();
+            if (next.done) controller.close();
+            else controller.enqueue(next.value);
+          },
+          cancel: (reason) => reader.cancel(reason),
+        });
+        committed = true;
+        return { ok: true, response: new Response(body, { headers: { 'Content-Type': 'text/event-stream; charset=utf-8' } }) };
+      }
+      if (done || size > 262144) return invalid('Empty or invalid AI stream');
     }
-    const stream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        if (firstChunk && firstChunk.byteLength > 0) {
-          controller.enqueue(firstChunk);
-        }
-        if (first.done) {
-          controller.close();
-        }
-      },
-      async pull(controller) {
-        const next = await reader.read();
-        if (next.done) {
-          controller.close();
-          return;
-        }
-        if (next.value && next.value.byteLength > 0) {
-          controller.enqueue(next.value);
-        }
-      },
-      async cancel(reason) {
-        await reader.cancel(reason).catch(() => {});
-      },
-    });
-    return {
-      ok: true,
-      response: new Response(stream, {
-        status: resp.status,
-        statusText: resp.statusText,
-        headers: resp.headers,
-      }),
-    };
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+    if (!committed) void reader.cancel().catch(() => {});
   }
-
-  if (raceResult.kind === 'err') {
-    pendingRead = null;
-    await reader.cancel().catch(() => {});
-    return { ok: true, response: resp };
-  }
-
-  // Timeout before first chunk arrived: preserve the still-pending first read for downstream consumer / stall watchdog
-  const passthroughStream = new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      const next = pendingRead ? await pendingRead : await reader.read();
-      pendingRead = null;
-      if (next.done) {
-        controller.close();
-        return;
-      }
-      if (next.value && next.value.byteLength > 0) {
-        controller.enqueue(next.value);
-      }
-    },
-    async cancel(reason) {
-      pendingRead = null;
-      await reader.cancel(reason).catch(() => {});
-    },
-  });
-  return {
-    ok: true,
-    response: new Response(passthroughStream, {
-      status: resp.status,
-      statusText: resp.statusText,
-      headers: resp.headers,
-    }),
-  };
 }
 
 export async function dispatchMultiProviderChat(params: {
@@ -708,8 +957,14 @@ export async function dispatchMultiProviderChat(params: {
   routingConfig?: AdminRoutingConfig;
   signal?: AbortSignal;
   env?: NodeJS.ProcessEnv;
+  backoffOpts?: { baseMs?: number; maxMs?: number };
+  rateLimiter?: ProviderRateLimiter;
+  nowMs?: number;
+  firstOutputTimeoutMs?: number;
 }): Promise<MultiProviderDispatchResult> {
   const env = params.env ?? process.env;
+  const nowMs = params.nowMs ?? Date.now();
+  const rateLimiter = params.rateLimiter ?? params.breaker.rateLimiter;
   const routing = params.routingConfig;
   const isPinned = routing?.mode === 'pinned' && Boolean(routing.pinned_provider);
   const disabledSet = new Set<UpstreamProviderId>(routing?.disabled_providers ?? []);
@@ -722,11 +977,9 @@ export async function dispatchMultiProviderChat(params: {
       ? [routing.pinned_provider]
       : baseOrder.filter((p) => !disabledSet.has(p));
 
-  const configured = order.filter((p) => {
-    if (!getProviderApiKey(p, env)) return false;
-    if (!isPinned && p === 'opencode' && params.hasImages) return false;
-    return true;
-  });
+  const { deepdive, ...providerBody } = params.body;
+  const configured = [...new Set(order)].filter((p) =>
+    (!deepdive || p === 'nvidia_nim' || p === 'cloudflare_ai') && Boolean(getProviderApiKey(p, env)));
 
   if (configured.length === 0) {
     return {
@@ -743,12 +996,24 @@ export async function dispatchMultiProviderChat(params: {
 
   let candidateProviders = isPinned
     ? configured
-    : configured.filter((p) => !params.breaker.isOpen(p));
+    : configured.filter((p) => !params.breaker.isOpen(p, nowMs));
   if (candidateProviders.length === 0) {
     // Half-open probe: prefer nvidia_nim fallback first, otherwise try configured list
     candidateProviders = [...configured]
       .sort((a, b) => (a === 'nvidia_nim' ? 1 : b === 'nvidia_nim' ? -1 : 0))
       .reverse();
+  }
+
+  // Soft RPM pacing: skip rate-capped providers without draining unused fallback buckets.
+  let rateLimitSpillCount = 0;
+  if (!isPinned && candidateProviders.length > 1) {
+    const withTokens = candidateProviders.filter(
+      (p) => rateLimiter.getAvailableTokens(p, nowMs) >= 1,
+    );
+    if (withTokens.length > 0) {
+      rateLimitSpillCount = candidateProviders.length - withTokens.length;
+      candidateProviders = withTokens;
+    }
   }
 
   const canonicalKey = stripBrandPrefix(params.requestedModel);
@@ -766,6 +1031,9 @@ export async function dispatchMultiProviderChat(params: {
   let lastModel: string | null = null;
   let lastNetworkErr: any = null;
   let attempts = 0;
+  let transientRetryIdx = 0;
+  const deep = ['high', 'xhigh', 'max', 'adaptive'].includes(params.effectiveEffort) && canonicalKey !== 'skydive-auto';
+  const deadline = Date.now() + (deep ? 65_000 : 30_000);
 
   for (let pIdx = 0; pIdx < candidateProviders.length; pIdx++) {
     const provider = candidateProviders[pIdx];
@@ -775,8 +1043,17 @@ export async function dispatchMultiProviderChat(params: {
     const baseUrl = getProviderBaseUrl(provider, env);
     const defaultModels =
       provider === 'opencode'
-        ? resolveOpenCodeModels(params.requestedModel)
-        : resolveNimFallbackModels(resolveNimUpstreamModel(params.requestedModel), params.hasImages);
+        ? resolveOpenCodeModels(params.requestedModel, params.hasImages)
+        : provider === 'cloudflare_ai'
+          ? resolveCloudflareAiModels(params.requestedModel, params.hasImages)
+          : provider === 'groq_free'
+            ? resolveGroqFreeModels(params.requestedModel, params.hasImages)
+            : provider === 'zai_free'
+              ? resolveZaiFreeModels(params.requestedModel, params.hasImages)
+              : resolveNimFallbackModels(
+                  resolveNimUpstreamModel(params.requestedModel, params.hasImages),
+                  params.hasImages,
+                );
     const ownCatalog = new Set(catalog[provider]);
     const otherCatalog = new Set(
       ALL_UPSTREAM_PROVIDERS.filter((p) => p !== provider).flatMap((p) => catalog[p]),
@@ -786,13 +1063,20 @@ export async function dispatchMultiProviderChat(params: {
         ? overrideModel
         : '';
     const usableOverride =
-      provider === 'nvidia_nim' &&
       params.hasImages &&
       rawUsableOverride &&
-      !NIM_VISION_CAPABLE_MODELS.has(rawUsableOverride)
+      ((provider === 'nvidia_nim' && !NIM_VISION_CAPABLE_MODELS.has(rawUsableOverride)) ||
+        (provider === 'cloudflare_ai' &&
+          !(CLOUDFLARE_AI_VISION_MODELS as readonly string[]).includes(rawUsableOverride)) ||
+        (provider === 'groq_free' &&
+          !(GROQ_FREE_VISION_MODELS as readonly string[]).includes(rawUsableOverride)) ||
+        (provider === 'zai_free' &&
+          !(ZAI_FREE_VISION_MODELS as readonly string[]).includes(rawUsableOverride)) ||
+        (provider === 'opencode' &&
+          !(OPENCODE_VISION_MODELS as readonly string[]).includes(rawUsableOverride)))
         ? ''
         : rawUsableOverride;
-    const models = usableOverride
+    let models = usableOverride
       ? isPinned
         ? [usableOverride]
         : [usableOverride, ...defaultModels.filter((m) => m !== usableOverride)]
@@ -801,14 +1085,25 @@ export async function dispatchMultiProviderChat(params: {
     let providerErroredStatus = 0;
     let providerErrSummary = '';
 
-    for (const modelId of models) {
+    // One attempt per configured free account per DeepDive turn.
+    if (deepdive) models = models.slice(0, 1);
+    for (let mIdx = 0; mIdx < models.length; mIdx++) {
+      const modelId = models[mIdx];
+      const hasMoreModels = mIdx + 1 < models.length;
       if (params.signal?.aborted) break;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      if (!rateLimiter.tryConsume(provider, params.nowMs ?? Date.now())) {
+        rateLimitSpillCount++;
+        if (!lastResp) lastResp = Response.json({ error: providerFailureMessage(429) }, { status: 429 });
+        break;
+      }
       attempts += 1;
       const started = Date.now();
       const payload =
         provider === 'nvidia_nim'
-          ? buildNimUpstreamPayload(params.body, modelId, params.effectiveEffort)
-          : buildOpenAiCompatiblePayload(params.body, modelId, params.effectiveEffort);
+          ? buildNimUpstreamPayload(providerBody, modelId, params.effectiveEffort)
+          : buildOpenAiCompatiblePayload(providerBody, modelId, params.effectiveEffort, provider);
 
       const attemptController = new AbortController();
       const onOuterAbort = () => attemptController.abort(params.signal?.reason);
@@ -816,7 +1111,7 @@ export async function dispatchMultiProviderChat(params: {
         if (params.signal.aborted) break;
         params.signal.addEventListener('abort', onOuterAbort, { once: true });
       }
-      const attemptTimeoutMs = 25_000;
+      const attemptTimeoutMs = Math.min(remaining, params.firstOutputTimeoutMs ?? Infinity, deep ? 18_000 : 12_000);
       const attemptTimer = setTimeout(() => {
         attemptController.abort(new Error(`Upstream attempt timed out after ${attemptTimeoutMs}ms`));
       }, attemptTimeoutMs);
@@ -824,7 +1119,7 @@ export async function dispatchMultiProviderChat(params: {
       let keepAbortWired = false;
 
       try {
-        const resp = await params.fetchFn(`${baseUrl}/chat/completions`, {
+        let resp = await params.fetchFn(`${baseUrl}/chat/completions`, {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${apiKey}`,
@@ -835,37 +1130,26 @@ export async function dispatchMultiProviderChat(params: {
           signal: attemptController.signal,
         });
 
+        const checked = resp.ok ? await checkFirstOutput(resp, params.body.stream === true, attemptController.signal) : null;
         const latencyMs = Date.now() - started;
-        if (resp.ok) {
-          const sseCheck = await peekSseStreamForImmediateError(resp, params.hasImages ? 500 : 50);
-          if (!sseCheck.ok) {
-            const errPreview = sseCheck.errorText;
-            const bufferedResp = new Response(errPreview, {
-              status: 400,
-              statusText: 'Bad Request',
-              headers: resp.headers,
-            });
-            lastResp = bufferedResp;
-            lastProvider = provider;
-            lastModel = modelId;
-            providerErroredStatus = 400;
-            providerErrSummary = errPreview || 'Upstream SSE error';
-            continue;
-          }
-          keepAbortWired = true;
+        if (checked?.ok) {
+          keepAbortWired = checked.response.headers.get('content-type')?.startsWith('text/event-stream') === true;
           params.breaker.recordSuccess(provider, latencyMs);
           return {
-            upstreamResp: sseCheck.response,
+            upstreamResp: checked.response,
             lastNetworkErr: null,
             provider,
             providerTier: PROVIDER_PUBLIC_TIER[provider],
             upstreamModel: modelId,
-            failoverCount: Math.max(0, attempts - 1),
+            failoverCount: Math.max(0, attempts + rateLimitSpillCount - 1),
             latencyMs,
             noProvidersConfigured: false,
           };
         }
 
+        if (checked && !checked.ok) {
+          resp = new Response(checked.errorText, { status: checked.status });
+        }
         const errPreview = await resp.text().catch(() => '');
         const bufferedResp = new Response(errPreview, {
           status: resp.status,
@@ -873,18 +1157,42 @@ export async function dispatchMultiProviderChat(params: {
           headers: resp.headers,
         });
         lastResp = bufferedResp;
+        lastNetworkErr = null;
         lastProvider = provider;
         lastModel = modelId;
         providerErroredStatus = resp.status;
         providerErrSummary = errPreview || `HTTP ${resp.status}`;
 
-        if ([401, 402, 403].includes(resp.status) && hasMoreProviders) {
+        if ([401, 402, 403].includes(resp.status)) {
           params.breaker.recordFailure(provider, resp.status, providerErrSummary);
           break;
         }
         if (resp.status === 429) {
           params.breaker.recordFailure(provider, resp.status, providerErrSummary);
+          if (deepdive) break;
+          if ((hasMoreProviders || hasMoreModels) && !params.signal?.aborted) {
+            const delayMs = computeBackoffDelayMs(
+              transientRetryIdx,
+              resp.headers.get('retry-after'),
+              params.backoffOpts,
+            );
+            transientRetryIdx += 1;
+            await sleepWithAbort(delayMs, params.signal);
+          }
           if (hasMoreProviders) break;
+          continue;
+        }
+        if (resp.status === 503 && (hasMoreProviders || hasMoreModels) && !params.signal?.aborted) {
+          const delayMs = computeBackoffDelayMs(
+            transientRetryIdx,
+            resp.headers.get('retry-after'),
+            params.backoffOpts,
+          );
+          transientRetryIdx += 1;
+          await sleepWithAbort(delayMs, params.signal);
+          continue;
+        }
+        if ([400, 422].includes(resp.status) && /tools?|function.call|stream_options|reasoning_effort|chat_template_kwargs/i.test(errPreview)) {
           continue;
         }
         if (shouldFailoverStatus(resp.status, errPreview, params.hasImages, hasMoreProviders)) {
@@ -897,7 +1205,7 @@ export async function dispatchMultiProviderChat(params: {
           provider,
           providerTier: PROVIDER_PUBLIC_TIER[provider],
           upstreamModel: modelId,
-          failoverCount: Math.max(0, attempts - 1),
+          failoverCount: Math.max(0, attempts + rateLimitSpillCount - 1),
           latencyMs,
           noProvidersConfigured: false,
         };
@@ -906,7 +1214,15 @@ export async function dispatchMultiProviderChat(params: {
           lastNetworkErr = err;
           break;
         }
-        lastNetworkErr = err;
+        lastResp = null;
+        lastProvider = provider;
+        lastModel = modelId;
+        lastNetworkErr = attemptController.signal.reason ?? err;
+        if (attemptController.signal.aborted) {
+          providerErroredStatus = 504;
+          providerErrSummary = 'First output timed out';
+          break;
+        }
         providerErroredStatus = 0;
         providerErrSummary = String((err as any)?.message || err);
         continue;
@@ -918,7 +1234,7 @@ export async function dispatchMultiProviderChat(params: {
       }
     }
 
-    if (!params.signal?.aborted && (providerErroredStatus >= 500 || providerErroredStatus === 0)) {
+    if (!params.signal?.aborted && (providerErroredStatus >= 500 || (providerErroredStatus === 0 && providerErrSummary))) {
       params.breaker.recordFailure(provider, providerErroredStatus, providerErrSummary);
     }
   }
@@ -929,7 +1245,7 @@ export async function dispatchMultiProviderChat(params: {
     provider: lastProvider,
     providerTier: lastProvider ? PROVIDER_PUBLIC_TIER[lastProvider] : 'none',
     upstreamModel: lastModel,
-    failoverCount: Math.max(0, attempts - 1),
+    failoverCount: Math.max(0, attempts + rateLimitSpillCount - 1),
     latencyMs: 0,
     noProvidersConfigured: false,
   };

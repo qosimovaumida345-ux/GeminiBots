@@ -1,6 +1,53 @@
 import MarkdownIt from 'markdown-it';
 import DOMPurify from 'dompurify';
-import hljs from 'highlight.js';
+import hljs from 'highlight.js/lib/core';
+import javascript from 'highlight.js/lib/languages/javascript';
+import typescript from 'highlight.js/lib/languages/typescript';
+import python from 'highlight.js/lib/languages/python';
+import rust from 'highlight.js/lib/languages/rust';
+import kotlin from 'highlight.js/lib/languages/kotlin';
+import java from 'highlight.js/lib/languages/java';
+import json from 'highlight.js/lib/languages/json';
+import bash from 'highlight.js/lib/languages/bash';
+import powershell from 'highlight.js/lib/languages/powershell';
+import xml from 'highlight.js/lib/languages/xml';
+import css from 'highlight.js/lib/languages/css';
+import sql from 'highlight.js/lib/languages/sql';
+import yaml from 'highlight.js/lib/languages/yaml';
+import markdownLang from 'highlight.js/lib/languages/markdown';
+import cpp from 'highlight.js/lib/languages/cpp';
+import csharp from 'highlight.js/lib/languages/csharp';
+import go from 'highlight.js/lib/languages/go';
+import diff from 'highlight.js/lib/languages/diff';
+
+hljs.registerLanguage('javascript', javascript);
+hljs.registerLanguage('typescript', typescript);
+hljs.registerLanguage('python', python);
+hljs.registerLanguage('rust', rust);
+hljs.registerLanguage('kotlin', kotlin);
+hljs.registerLanguage('java', java);
+hljs.registerLanguage('json', json);
+hljs.registerLanguage('bash', bash);
+hljs.registerLanguage('powershell', powershell);
+hljs.registerLanguage('xml', xml);
+hljs.registerLanguage('css', css);
+hljs.registerLanguage('sql', sql);
+hljs.registerLanguage('yaml', yaml);
+hljs.registerLanguage('markdown', markdownLang);
+hljs.registerLanguage('cpp', cpp);
+hljs.registerLanguage('csharp', csharp);
+hljs.registerLanguage('go', go);
+hljs.registerLanguage('diff', diff);
+
+export { hljs };
+
+const MAX_HIGHLIGHT_CACHE = 128;
+const highlightCache = new Map<string, string>();
+let streamingHighlightDisabled = false;
+let lastStreamRenderAtMs = 0;
+let lastStreamRenderKey = '';
+let lastStreamRenderHtml = '';
+const STREAM_RENDER_THROTTLE_MS = 80;
 
 const MENTION_PATTERN_BASE = '[A-Za-z][A-Za-z0-9_-]{0,48}';
 
@@ -209,13 +256,32 @@ const md: MarkdownIt = new MarkdownIt({
   linkify: true,
   breaks: true,
   highlight(str: string, lang: string): string {
-    if (lang && hljs.getLanguage(lang)) {
-      try {
-        const safeLang = md.utils.escapeHtml(lang);
-        return `<pre class="hljs"><code data-lang="${safeLang}">${hljs.highlight(str, { language: lang }).value}</code></pre>`;
-      } catch {}
+    const cleanLang = (lang || '').trim().toLowerCase();
+    const safeLang = cleanLang ? md.utils.escapeHtml(cleanLang) : '';
+    // Avoid O(N^2) re-highlighting during rapid 48ms streaming chunks
+    if (streamingHighlightDisabled || !cleanLang || !hljs.getLanguage(cleanLang)) {
+      return safeLang
+        ? `<pre class="hljs"><code data-lang="${safeLang}">${md.utils.escapeHtml(str)}</code></pre>`
+        : `<pre class="hljs"><code>${md.utils.escapeHtml(str)}</code></pre>`;
     }
-    return `<pre class="hljs"><code>${md.utils.escapeHtml(str)}</code></pre>`;
+    const cacheKey = `${cleanLang}:${str.length}:${str.slice(0, 64)}:${str.slice(-64)}`;
+    const cached = highlightCache.get(cacheKey);
+    if (cached && str.length <= 24000) {
+      return cached;
+    }
+    try {
+      const html = `<pre class="hljs"><code data-lang="${safeLang}">${hljs.highlight(str, { language: cleanLang }).value}</code></pre>`;
+      if (str.length <= 24000) {
+        if (highlightCache.size >= MAX_HIGHLIGHT_CACHE) {
+          const firstKey = highlightCache.keys().next().value;
+          if (firstKey !== undefined) highlightCache.delete(firstKey);
+        }
+        highlightCache.set(cacheKey, html);
+      }
+      return html;
+    } catch {
+      return `<pre class="hljs"><code data-lang="${safeLang}">${md.utils.escapeHtml(str)}</code></pre>`;
+    }
   },
 });
 
@@ -376,24 +442,55 @@ export function renderSafeMarkdown(
   isStreaming = false,
   knownBotNames: string[] = [],
 ): string {
-  const stabilized = stabilizeStreamingMarkdown(raw, isStreaming);
-  const rendered = md.render(stabilized, { knownBotNames });
-  if (typeof window !== 'undefined' && typeof DOMPurify?.sanitize === 'function') {
-    return DOMPurify.sanitize(rendered, {
-      ALLOWED_TAGS: [
-        'p', 'br', 'strong', 'em', 'del', 'code', 'pre', 'blockquote',
-        'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
-        'ul', 'ol', 'li', 'input',
-        'table', 'thead', 'tbody', 'tr', 'th', 'td',
-        'a', 'hr', 'span',
-      ],
-      ALLOWED_ATTR: ['href', 'target', 'rel', 'class', 'type', 'checked', 'disabled', 'data-lang'],
-      FORBID_TAGS: ['script', 'style', 'iframe', 'object', 'embed', 'form', 'button', 'textarea', 'select'],
-    });
+  const namesKey = knownBotNames.length > 0 ? knownBotNames.join('\0') : '';
+  const now = Date.now();
+  // Lightweight streaming fast-path: throttle heavy markdown-it parses during rapid token chunks
+  if (
+    isStreaming &&
+    raw.length > 1800 &&
+    lastStreamRenderHtml &&
+    lastStreamRenderKey === namesKey &&
+    now - lastStreamRenderAtMs < STREAM_RENDER_THROTTLE_MS &&
+    raw.length - lastStreamRenderHtml.length < 400
+  ) {
+    return lastStreamRenderHtml;
   }
-  return rendered
-    .replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, '')
-    .replace(/<\/?(button|form|iframe|object|embed|style|textarea|select)[^>]*>/gi, '');
+
+  const stabilized = stabilizeStreamingMarkdown(raw, isStreaming);
+  const prevFlag = streamingHighlightDisabled;
+  streamingHighlightDisabled = isStreaming;
+  let rendered = '';
+  try {
+    rendered = md.render(stabilized, { knownBotNames });
+  } finally {
+    streamingHighlightDisabled = prevFlag;
+  }
+
+  const sanitized =
+    typeof window !== 'undefined' && typeof DOMPurify?.sanitize === 'function'
+      ? DOMPurify.sanitize(rendered, {
+          ALLOWED_TAGS: [
+            'p', 'br', 'strong', 'em', 'del', 'code', 'pre', 'blockquote',
+            'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+            'ul', 'ol', 'li', 'input',
+            'table', 'thead', 'tbody', 'tr', 'th', 'td',
+            'a', 'hr', 'span',
+          ],
+          ALLOWED_ATTR: ['href', 'target', 'rel', 'class', 'type', 'checked', 'disabled', 'data-lang'],
+          FORBID_TAGS: ['script', 'style', 'iframe', 'object', 'embed', 'form', 'button', 'textarea', 'select'],
+        })
+      : rendered
+          .replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, '')
+          .replace(/<\/?(button|form|iframe|object|embed|style|textarea|select)[^>]*>/gi, '');
+
+  if (isStreaming) {
+    lastStreamRenderAtMs = now;
+    lastStreamRenderKey = namesKey;
+    lastStreamRenderHtml = sanitized;
+  } else if (lastStreamRenderKey === namesKey) {
+    lastStreamRenderHtml = '';
+  }
+  return sanitized;
 }
 
 export interface AsciiTreeParseResult {

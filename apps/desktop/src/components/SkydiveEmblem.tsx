@@ -8,9 +8,18 @@ interface SkydiveEmblemProps {
 }
 
 /**
- * Crisp scalable OpenAI-Skydive-inspired emblem:
- * glowing translucent white/sky-blue scalloped cloud halo cradling a rounded dark-navy cursor arrow.
+ * 1:1 OpenAI Skydive 8-lobe scalloped Blossom/Cloud mark matching Skydive.xaml:150-245:
+ * - Base #DDE4EE under resting silver-blue PigmentFill (#C8DEF1 -> #7A96C2 -> #B4C6DE)
+ * - Active sky-blue EnergyFill (#9BE3FB -> #37A7FB -> #2681F5 -> #81BCF8)
+ * - Double inner white sheen (#30FFFFFF 0.9x + #34FFFFFF 0.95x) + radial EdgeLight
+ * - Steady centered deep-navy rounded DockedCursor (#1B4EA8 -> #0D2C74 -> #06143A)
  */
+const BLOSSOM_OUTER_PATH =
+  'M60 11 C71 11 79 18 82 26 C92 27 99 35 98 46 C106 52 108 64 102 74 C103 84 95 93 84 94 C78 103 68 108 58 106 C48 109 36 105 31 96 C20 96 12 87 13 76 C6 68 7 55 15 48 C14 37 22 27 33 27 C39 17 49 11 60 11 Z';
+
+const DOCKED_CURSOR_PATH =
+  'M46.5 41.5 C46.5 36.8 51.6 33.9 55.7 36.2 L79.2 49.4 C83.4 51.8 83.4 57.9 79.2 60.2 L66.1 67.6 C64.2 68.7 62.7 70.3 61.8 72.3 L56.8 83.4 C54.7 88.0 47.9 86.7 47.6 81.6 Z';
+
 export const SkydiveEmblem: React.FC<SkydiveEmblemProps> = ({
   size = 24,
   active = false,
@@ -18,9 +27,9 @@ export const SkydiveEmblem: React.FC<SkydiveEmblemProps> = ({
   className = '',
 }) => {
   const uid = useId().replace(/:/g, '');
-  const cloudFillId = `skydive-cloud-${uid}`;
-  const cloudInnerId = `skydive-inner-${uid}`;
-  const rimId = `skydive-rim-${uid}`;
+  const pigmentId = `skydive-pigment-${uid}`;
+  const energyId = `skydive-energy-${uid}`;
+  const edgeLightId = `skydive-edge-${uid}`;
   const arrowId = `skydive-arrow-${uid}`;
   const haloGlowId = `skydive-glow-${uid}`;
 
@@ -28,78 +37,90 @@ export const SkydiveEmblem: React.FC<SkydiveEmblemProps> = ({
     <svg
       width={size}
       height={size}
-      viewBox="0 0 64 64"
+      viewBox="0 0 120 120"
       fill="none"
       aria-hidden="true"
-      className={`skydive-emblem ${active ? 'is-active' : ''} ${animated ? 'is-animated' : ''} ${className}`.trim()}
+      data-active={active ? 'true' : 'false'}
+      className={`skydive-emblem ${active ? 'is-active' : 'is-resting'} ${animated ? 'is-animated' : ''} ${className}`.trim()}
     >
       <defs>
-        <radialGradient id={haloGlowId} cx="50%" cy="48%" r="54%">
-          <stop offset="45%" stopColor="#38BDF8" stopOpacity="0.65" />
-          <stop offset="78%" stopColor="#2563EB" stopOpacity="0.28" />
-          <stop offset="100%" stopColor="#1D4ED8" stopOpacity="0" />
+        <radialGradient id={haloGlowId} cx="50%" cy="50%" r="52%">
+          <stop offset="40%" stopColor={active ? '#2681F5' : '#7A96C2'} stopOpacity={active ? '0.46' : '0.2'} />
+          <stop offset="76%" stopColor={active ? '#9BE3FB' : '#B4C6DE'} stopOpacity={active ? '0.2' : '0.08'} />
+          <stop offset="100%" stopColor={active ? '#2681F5' : '#7A96C2'} stopOpacity="0" />
         </radialGradient>
-        <linearGradient id={cloudFillId} x1="12" y1="8" x2="54" y2="56" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0.96" />
-          <stop offset="38%" stopColor="#BCEBFF" stopOpacity="0.92" />
-          <stop offset="76%" stopColor="#5BB9FF" stopOpacity="0.94" />
-          <stop offset="100%" stopColor="#3B82F6" stopOpacity="0.96" />
+        <linearGradient id={pigmentId} x1="60" y1="10" x2="60" y2="110" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#C8DEF1" />
+          <stop offset="18%" stopColor="#A9CBE1" />
+          <stop offset="32%" stopColor="#98BBD4" />
+          <stop offset="50%" stopColor="#88A7CB" />
+          <stop offset="68%" stopColor="#7A96C2" />
+          <stop offset="85%" stopColor="#93ADD3" />
+          <stop offset="100%" stopColor="#B4C6DE" />
         </linearGradient>
-        <radialGradient id={cloudInnerId} cx="52%" cy="54%" r="44%">
-          <stop offset="0%" stopColor="#2B63EB" stopOpacity="0.82" />
-          <stop offset="55%" stopColor="#60B6FF" stopOpacity="0.45" />
-          <stop offset="100%" stopColor="#FFFFFF" stopOpacity="0.1" />
+        <linearGradient id={energyId} x1="60" y1="10" x2="60" y2="110" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#9BE3FB" />
+          <stop offset="18%" stopColor="#63D3FB" />
+          <stop offset="32%" stopColor="#4ECAFB" />
+          <stop offset="50%" stopColor="#37A7FB" />
+          <stop offset="68%" stopColor="#2681F5" />
+          <stop offset="85%" stopColor="#4B9EF8" />
+          <stop offset="100%" stopColor="#81BCF8" />
+        </linearGradient>
+        <radialGradient id={edgeLightId} cx="50%" cy="50%" r="50%">
+          <stop offset="54%" stopColor="#FFFFFF" stopOpacity="0" />
+          <stop offset="100%" stopColor="#FFFFFF" stopOpacity="0.345" />
         </radialGradient>
-        <linearGradient id={rimId} x1="10" y1="10" x2="54" y2="54" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0.95" />
-          <stop offset="50%" stopColor="#BAE6FD" stopOpacity="0.85" />
-          <stop offset="100%" stopColor="#38BDF8" stopOpacity="0.95" />
-        </linearGradient>
-        <linearGradient id={arrowId} x1="20" y1="19" x2="43" y2="45" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#071B44" />
-          <stop offset="55%" stopColor="#0A2356" />
-          <stop offset="100%" stopColor="#05122E" />
+        <linearGradient id={arrowId} x1="42" y1="36" x2="82" y2="86" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#1B4EA8" />
+          <stop offset="55%" stopColor="#0D2C74" />
+          <stop offset="100%" stopColor="#06143A" />
         </linearGradient>
       </defs>
 
-      {/* Outer atmospheric halo */}
-      <circle cx="32" cy="32" r="30" fill={`url(#${haloGlowId})`} />
+      <circle cx="60" cy="60" r="56" fill={`url(#${haloGlowId})`} />
 
-      {/* 7-lobe puffy scalloped cloud silhouette */}
+      {/* Rotating 8-lobe Skydive blossom body */}
+      <g className="skydive-petal-rotor" style={{ transformOrigin: '60px 60px' }}>
+        <path d={BLOSSOM_OUTER_PATH} fill="#DDE4EE" />
+        <path
+          d={BLOSSOM_OUTER_PATH}
+          fill={`url(#${active ? energyId : pigmentId})`}
+        />
+        {/* Double inner sheen matching Skydive.xaml lines 198-203 */}
+        <path
+          d={BLOSSOM_OUTER_PATH}
+          fill="none"
+          stroke="rgba(255, 255, 255, 0.24)"
+          strokeWidth="9"
+          strokeLinejoin="round"
+          transform="translate(60 60) scale(0.9) translate(-60 -60)"
+        />
+        <path
+          d={BLOSSOM_OUTER_PATH}
+          fill="none"
+          stroke="rgba(255, 255, 255, 0.34)"
+          strokeWidth="4.8"
+          strokeLinejoin="round"
+          transform="translate(60 60) scale(0.95) translate(-60 -60)"
+        />
+        {/* Radial EdgeLight + crisp outer rim */}
+        <path
+          d={BLOSSOM_OUTER_PATH}
+          fill={`url(#${edgeLightId})`}
+          stroke="rgba(255, 255, 255, 0.88)"
+          strokeWidth="2.4"
+          strokeLinejoin="round"
+        />
+      </g>
+
+      {/* Steady centered deep-navy DockedCursor */}
       <path
-        d="M32 7.2
-           C37.2 7.2 41.4 10.6 42.6 15.1
-           C47.1 15.2 51.3 18.2 52.3 22.8
-           C55.9 25.9 56.6 31.3 54.0 35.4
-           C55.4 40.1 52.8 45.3 48.2 47.0
-           C46.5 51.9 41.6 54.9 36.5 54.0
-           C33.4 57.3 28.1 57.5 24.6 54.5
-           C19.5 55.2 14.7 51.9 13.7 46.8
-           C9.2 44.8 7.0 39.5 8.8 34.9
-           C6.4 30.5 7.7 25.0 11.7 22.1
-           C12.7 17.3 17.0 14.2 21.8 14.7
-           C23.4 10.1 27.5 7.2 32 7.2Z"
-        fill={`url(#${cloudFillId})`}
-        stroke={`url(#${rimId})`}
-        strokeWidth="1.35"
-      />
-
-      {/* Luminous sky-blue center whirl inside cloud */}
-      <circle cx="32" cy="32.5" r="16.5" fill={`url(#${cloudInnerId})`} />
-
-      {/* Rounded dark-navy Skydive cursor arrow pointing toward upper-left */}
-      <path
-        d="M20.4 22.8
-           C19.7 20.4 21.9 18.3 24.3 19.2
-           L43.0 26.1
-           C45.7 27.1 45.9 30.9 43.3 32.1
-           L35.9 35.5
-           L32.8 43.2
-           C31.7 45.9 27.9 45.7 27.0 42.9
-           Z"
+        d={DOCKED_CURSOR_PATH}
+        transform="rotate(-12 61 60)"
         fill={`url(#${arrowId})`}
-        stroke="rgba(186, 230, 253, 0.35)"
-        strokeWidth="0.7"
+        stroke={active ? 'rgba(155, 227, 251, 0.52)' : 'rgba(200, 222, 241, 0.42)'}
+        strokeWidth="1.6"
         strokeLinejoin="round"
       />
     </svg>

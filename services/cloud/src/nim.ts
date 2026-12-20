@@ -39,7 +39,7 @@ export const STUDIO_MODEL_SPECS: StudioModelSpec[] = [
     brand: 'gemini',
     context_length: 1_048_576,
     max_output_tokens: 65_536,
-    supports_vision: false,
+    supports_vision: true,
     supports_reasoning: true,
     supported_reasoning_efforts: ['off', 'low', 'medium', 'high', 'max'],
     default_reasoning_effort: 'high',
@@ -108,16 +108,17 @@ export const STUDIO_MODEL_SPECS: StudioModelSpec[] = [
 ];
 
 export const GEMINI_4_NIM_MODEL_MAP: Record<string, string> = {
-  'gemini-4-kripton': 'stepfun-ai/step-5-preview',
-  'gemini-4-carbon': 'nvidia/nemotron-3-ultra-550b-a55b',
-  'gemini-4-neon': 'minimaxai/minimax-m3.1-flash',
-  'gemini-4-argon': 'poolside/laguna-xs-2.1',
-  'gemini-4-hydrogen': 'z-ai/glm-5.3-flash',
-  'claude-opus-5-5': 'moonshotai/kimi-k3.1-pro',
+  'gemini-4-kripton': 'z-ai/glm-5.3-flash',
+  'gemini-4-carbon': 'qwen/qwen4-35b-a3b',
+  'gemini-4-neon': 'qwen/qwen4-35b-a3b',
+  'gemini-4-argon': 'qwen/qwen4-35b-a3b',
+  'gemini-4-hydrogen': 'qwen/qwen4-35b-a3b',
+  'claude-opus-5-5': 'nvidia/nemotron-3.5-super-vl-120b-a12b',
   'claude-fable-5-2': 'nvidia/nemotron-3.5-super-vl-120b-a12b',
+  'skydive-auto': 'qwen/qwen4-35b-a3b',
   // Legacy aliases retained for backward compatibility with older desktop clients
-  'gemini-4-ultra': 'stepfun-ai/step-5-preview',
-  'gemini-4-apex': 'moonshotai/kimi-k3.1-pro',
+  'gemini-4-ultra': 'z-ai/glm-5.3-flash',
+  'gemini-4-apex': 'nvidia/nemotron-3.5-super-vl-120b-a12b',
   'gemini-4-vision': 'nvidia/nemotron-3.5-super-vl-120b-a12b',
 };
 
@@ -129,18 +130,18 @@ export const MODEL_MAX_OUTPUT_BY_DISPLAY_ID: Record<string, number> = {
   'gemini-4-hydrogen': 16_384,
   'claude-opus-5-5': 65_536,
   'claude-fable-5-2': 32_768,
+  'skydive-auto': 32_768,
   'gemini-4-ultra': 65_536,
   'gemini-4-apex': 65_536,
   'gemini-4-vision': 32_768,
 };
 
 export const LOW_LATENCY_REASONING_MODELS = new Set([
-  'stepfun-ai/step-5-preview',
-  'nvidia/nemotron-3-ultra-550b-a55b',
-  'poolside/laguna-xs-2.1',
-  'z-ai/glm-5.3-flash',
   'nvidia/nemotron-3.5-super-vl-120b-a12b',
-  'moonshotai/kimi-k3.1-pro',
+  'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+  'nvidia/nemotron-3.5-lightning-30b-a3b',
+  'qwen/qwen4-35b-a3b',
+  'z-ai/glm-5.3-flash',
 ]);
 
 export const MINIMAX_THINKING_TEMPLATE_MODELS = new Set([
@@ -149,53 +150,51 @@ export const MINIMAX_THINKING_TEMPLATE_MODELS = new Set([
 
 export const GLM_OR_NEMOTRON_TEMPLATE_MODELS = new Set([
   'z-ai/glm-5.3-flash',
-  'nvidia/nemotron-3-ultra-550b-a55b',
   'nvidia/nemotron-3.5-super-vl-120b-a12b',
+  'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+  'nvidia/nemotron-3.5-lightning-30b-a3b',
+  'qwen/qwen4-35b-a3b',
 ]);
 
 export const UPSTREAM_MODEL_MAX_OUTPUT: Record<string, number> = {
-  'moonshotai/kimi-k3.1-pro': 65_536,
-  'moonshotai/kimi-k2.5': 32_768,
-  'stepfun-ai/step-5-preview': 65_536,
-  'minimaxai/minimax-m3.1-flash': 32_768,
-  'nvidia/nemotron-3-ultra-550b-a55b': 32_768,
   'nvidia/nemotron-3.5-super-vl-120b-a12b': 32_768,
-  'nvidia/nemotron-3.5-lightning': 16_384,
+  'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning': 16_384,
+  'nvidia/nemotron-3.5-lightning-30b-a3b': 32_768,
+  'qwen/qwen4-35b-a3b': 32_768,
   'z-ai/glm-5.3-flash': 16_384,
-  'poolside/laguna-xs-2.1': 32_768,
-  'qwen/qwen3.5-397b-a17b': 32_768,
-  'google/gemma-4-31b-it': 16_384,
   'deepseek-v4.1-flash-free': 32_768,
-  'minimax-m3-free': 32_768,
-  'flint-40b-free': 16_384,
   'nemotron-3.5-lightning-free': 16_384,
+  'nemotron-3.5-super-vl-free': 32_768,
+  'flint-v1.1-free': 16_384,
+  'mimo-v2.6-flash-free': 16_384,
+  'minimax-m3': 32_768,
+  'glm-5.3-flash': 16_384,
 };
 
 export const NIM_FAILOVER_CHAIN = [
-  'minimaxai/minimax-m3.1-flash',
-  'stepfun-ai/step-5-preview',
-  'nvidia/nemotron-3-ultra-550b-a55b',
+  'qwen/qwen4-35b-a3b',
+  'nvidia/nemotron-3.5-super-vl-120b-a12b',
+  'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
   'z-ai/glm-5.3-flash',
-  'poolside/laguna-xs-2.1',
 ];
 
 export const NIM_VISION_FALLBACK_MODEL = 'nvidia/nemotron-3.5-super-vl-120b-a12b';
 
 export const NIM_VISION_CAPABLE_MODELS = new Set<string>([
   'nvidia/nemotron-3.5-super-vl-120b-a12b',
-  'minimaxai/minimax-m3.1-flash',
-  'z-ai/glm-5.3-flash',
-  'moonshotai/kimi-k3.1-pro',
+  'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+  'qwen/qwen4-35b-a3b',
 ]);
 
 export const NIM_VISION_FAILOVER_CHAIN = [
   'nvidia/nemotron-3.5-super-vl-120b-a12b',
-  'minimaxai/minimax-m3.1-flash',
-  'z-ai/glm-5.3-flash',
-  'moonshotai/kimi-k3.1-pro',
+  'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+  'qwen/qwen4-35b-a3b',
 ];
 
-export function resolveNimUpstreamModel(requestedModel: string): string {
+export const GLM_FLASH_MIN_OUTPUT_TOKENS = 2048;
+
+export function resolveNimUpstreamModel(requestedModel: string, hasImages = false): string {
   const trimmed = requestedModel.trim();
   const lower = trimmed.toLowerCase();
   const stripped = lower.startsWith('google/')
@@ -203,6 +202,9 @@ export function resolveNimUpstreamModel(requestedModel: string): string {
     : lower.startsWith('anthropic/')
       ? lower.slice('anthropic/'.length)
       : lower;
+  if (stripped === 'skydive-auto' && hasImages) {
+    return NIM_VISION_FALLBACK_MODEL;
+  }
   return GEMINI_4_NIM_MODEL_MAP[stripped] ?? trimmed;
 }
 
@@ -326,17 +328,24 @@ export function buildNimUpstreamPayload(
   };
   applySafeSamplingDefaults(upstreamPayload);
   const maxOutputCap = UPSTREAM_MODEL_MAX_OUTPUT[String(upstreamPayload.model || '')] ?? 65_536;
+  const minOutputFloor =
+    upstreamModel === 'z-ai/glm-5.3-flash' || upstreamModel === 'glm-5.3-flash'
+      ? GLM_FLASH_MIN_OUTPUT_TOKENS
+      : 1;
   if (
     typeof upstreamPayload.max_tokens !== 'number' ||
     !Number.isFinite(upstreamPayload.max_tokens) ||
     upstreamPayload.max_tokens <= 0
   ) {
     upstreamPayload.max_tokens = Math.min(
-      resolveModelDefaultMaxOutput(String(body.model || '')),
+      Math.max(resolveModelDefaultMaxOutput(String(body.model || '')), minOutputFloor),
       maxOutputCap,
     );
   } else {
-    upstreamPayload.max_tokens = Math.min(maxOutputCap, Math.max(1, Math.floor(upstreamPayload.max_tokens)));
+    upstreamPayload.max_tokens = Math.min(
+      maxOutputCap,
+      Math.max(minOutputFloor, Math.floor(upstreamPayload.max_tokens)),
+    );
   }
   const enableThinking = effectiveEffort !== 'off';
   const upstreamNimEffort: 'low' | 'medium' | 'high' | null =
@@ -416,9 +425,9 @@ export async function callNimWithFallback(params: {
   signal?: AbortSignal;
 }): Promise<{ upstreamResp: Response | null; lastNetworkErr: any }> {
   const requestedModel = String(params.body.model || 'gemini-4-neon');
-  const primaryModel = resolveNimUpstreamModel(requestedModel);
   const messages = Array.isArray(params.body.messages) ? params.body.messages : [];
   const hasImages = hasImageUrlParts(messages);
+  const primaryModel = resolveNimUpstreamModel(requestedModel, hasImages);
   const effectiveEffort = normalizeCloudReasoningEffort(params.body.reasoning_effort);
   const candidateModels = resolveNimFallbackModels(primaryModel, hasImages);
 
@@ -444,10 +453,17 @@ export async function callNimWithFallback(params: {
         upstreamResp = resp;
         break;
       }
-      const retryableStatus =
+      let retryableStatus =
         resp.status === 429 ||
         resp.status >= 500 ||
         (hasImages && candidateModel !== NIM_VISION_FALLBACK_MODEL && (resp.status === 400 || resp.status === 422));
+      if (!retryableStatus && resp.status === 400) {
+        const preview = await resp.clone().text().catch(() => '');
+        retryableStatus =
+          /degraded|cannot be invoked|temporarily unavailable|content safety screening|multimodal|model|not found|unsupported|unknown/i.test(
+            preview,
+          );
+      }
       if (retryableStatus && hasMoreCandidates && !params.signal?.aborted) {
         void resp.body?.cancel().catch(() => {});
         lastFailedErrResp = resp;

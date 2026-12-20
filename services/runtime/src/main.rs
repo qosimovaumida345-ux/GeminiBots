@@ -1,15 +1,22 @@
 use gemini_bots_runtime::db::Database;
 use gemini_bots_runtime::engine::RunManager;
 use gemini_bots_runtime::google_auth::GoogleAuthManager;
-use gemini_bots_runtime::server::{
-    build_router, spawn_background_scheduler, AppState,
-};
+use gemini_bots_runtime::server::{build_router, spawn_background_scheduler, AppState};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(serve_runtime());
+    // A stale blocking worker must not outlive the shell's graceful exit budget.
+    runtime.shutdown_timeout(std::time::Duration::from_millis(250));
+    result
+}
+
+async fn serve_runtime() -> anyhow::Result<()> {
+    use std::future::IntoFuture;
+    use std::time::Duration;
     gemini_bots_runtime::computer_use::ensure_dpi_aware();
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -53,7 +60,10 @@ async fn main() -> anyhow::Result<()> {
     }
     let recovered = runs.reconcile_interrupted_runs().unwrap_or_default();
     if !recovered.is_empty() {
-        tracing::info!("Crash recovery reconciled {} in-flight tool calls", recovered.len());
+        tracing::info!(
+            "Crash recovery reconciled {} in-flight tool calls",
+            recovered.len()
+        );
     }
 
     let auth_token = std::env::var("GEMINI_BOTS_RUNTIME_TOKEN")
@@ -96,7 +106,8 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("Gemini Bots Runtime listening on http://{addr}");
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let sig_notify = shutdown_notify.clone();
-    axum::serve(listener, app)
+    let (draining, drain_started) = tokio::sync::oneshot::channel();
+    let server = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             tokio::select! {
                 _ = sig_notify.notified() => {
@@ -107,26 +118,47 @@ async fn main() -> anyhow::Result<()> {
                     sig_notify.notify_waiters();
                 }
             }
+            let _ = draining.send(());
         })
-        .await?;
-
-    let _ = tokio::time::timeout(
-        std::time::Duration::from_millis(800),
-        state.runs.desktop.close_session(),
-    )
-    .await;
-    let _ = tokio::time::timeout(
-        std::time::Duration::from_millis(800),
-        state.runs.browser_cdp.close_session(),
-    )
-    .await;
-    state.runs.mcp.disconnect_all().await;
-    {
-        let mut p = state.preview.lock().await;
-        p.stop_all();
+        .into_future();
+    tokio::pin!(server);
+    tokio::select! {
+        result = &mut server => result?,
+        _ = drain_started => {
+            // Notify::notify_waiters can land between SSE yields. Allow the shutdown
+            // response to flush, then stop waiting on an idle event subscriber.
+            match tokio::time::timeout(Duration::from_millis(400), &mut server).await {
+                Ok(result) => result?,
+                Err(_) => tracing::warn!("Runtime stream drain deadline reached"),
+            }
+        }
     }
-    if let Ok(conn) = state.db.conn.lock() {
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+
+    if tokio::time::timeout(Duration::from_millis(550), async {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(800),
+            state.runs.desktop.close_session(),
+        )
+        .await;
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(800),
+            state.runs.browser_cdp.close_session(),
+        )
+        .await;
+        let _ =
+            tokio::time::timeout(Duration::from_millis(300), state.runs.mcp.disconnect_all()).await;
+        {
+            let mut p = state.preview.lock().await;
+            p.stop_all();
+        }
+        if let Ok(conn) = state.db.conn.lock() {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+    })
+    .await
+    .is_err()
+    {
+        tracing::warn!("Runtime final cleanup deadline reached");
     }
     Ok(())
 }
@@ -155,14 +187,18 @@ fn spawn_parent_pid_watchdog(shutdown_notify: Arc<tokio::sync::Notify>) {
         unsafe {
             let handle = OpenProcess(SYNCHRONIZE_AND_QUERY, 0, ppid);
             if handle == std::ptr::null_mut() || handle == 0 as _ {
-                tracing::warn!("Parent PID {ppid} no longer accessible; shutting down runtime sidecar");
+                tracing::warn!(
+                    "Parent PID {ppid} no longer accessible; shutting down runtime sidecar"
+                );
                 shutdown_notify.notify_waiters();
                 return;
             }
             let mut exit_code: u32 = 0;
             if GetExitCodeProcess(handle, &mut exit_code) != 0 && exit_code != STILL_ACTIVE_CODE {
                 let _ = CloseHandle(handle);
-                tracing::warn!("Parent PID {ppid} already exited ({exit_code}); shutting down runtime sidecar");
+                tracing::warn!(
+                    "Parent PID {ppid} already exited ({exit_code}); shutting down runtime sidecar"
+                );
                 shutdown_notify.notify_waiters();
                 return;
             }

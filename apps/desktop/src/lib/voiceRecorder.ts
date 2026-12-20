@@ -1,3 +1,4 @@
+import { acousticEnd } from './deepDive';
 export interface RecordedVoiceClip {
   wavBase64: string;
   audioBase64?: string;
@@ -375,6 +376,7 @@ export function splitVoiceSentences(text: string): string[] {
 }
 
 export interface LiveVadOptions {
+  oneTurn?: boolean;
   silenceThreshold?: number;
   silenceDurationMs?: number;
   minSpeechMs?: number;
@@ -385,23 +387,91 @@ export interface LiveVadOptions {
 }
 
 export interface LiveVadController {
+  finish?: () => void;
   stop: () => Promise<void>;
   isListening: () => boolean;
   getLevel: () => number;
+}
+
+export type MicErrorKind = 'permission_denied' | 'no_device' | 'unavailable' | 'other';
+
+export interface MicErrorInfo {
+  code: MicErrorKind;
+  message: string;
+}
+
+export function classifyMicError(err: unknown): MicErrorInfo {
+  const name = String((err as { name?: string })?.name || '').toLowerCase();
+  const rawMessage = String((err as { message?: string })?.message || err || '').trim();
+  const lower = rawMessage.toLowerCase();
+
+  if (
+    name === 'notallowederror' ||
+    name === 'permissiondeniederror' ||
+    name === 'securityerror' ||
+    lower.includes('permission denied') ||
+    lower.includes('not allowed') ||
+    lower.includes('denied by system')
+  ) {
+    return {
+      code: 'permission_denied',
+      message: 'Microphone permission denied. Allow microphone access in Windows or browser settings and retry.',
+    };
+  }
+
+  if (
+    name === 'notfounderror' ||
+    name === 'devicesnotfounderror' ||
+    name === 'overconstrainederror' ||
+    lower.includes('no microphone') ||
+    lower.includes('requested device not found') ||
+    lower.includes('no active microphone')
+  ) {
+    return {
+      code: 'no_device',
+      message: 'No microphone detected. Connect an input device and retry.',
+    };
+  }
+
+  if (
+    lower.includes('unavailable') ||
+    lower.includes('web audio api is unavailable') ||
+    lower.includes('getusermedia')
+  ) {
+    return {
+      code: 'unavailable',
+      message: 'Microphone recording is unavailable in this environment.',
+    };
+  }
+
+  return {
+    code: 'other',
+    message: rawMessage || 'Microphone error. Check your input device and retry.',
+  };
 }
 
 export async function startLiveVadCapture(options: LiveVadOptions): Promise<LiveVadController> {
   if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
     throw new Error('Microphone recording is unavailable in this environment.');
   }
-  const stream = await navigator.mediaDevices.getUserMedia({
-    audio: {
-      echoCancellation: true,
-      noiseSuppression: true,
-      autoGainControl: true,
-      channelCount: 1,
-    },
-  });
+  let stream: MediaStream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+        channelCount: 1,
+      },
+    });
+  } catch (err: any) {
+    const info = classifyMicError(err);
+    if (info.code === 'permission_denied') {
+      throw err;
+    }
+    // Retry with relaxed constraints for headsets/virtual audio drivers
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  }
 
   const AudioCtx =
     window.AudioContext ||
@@ -419,6 +489,8 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
   const analyser = audioCtx.createAnalyser();
   analyser.fftSize = 1024;
   const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+  const silentSink = audioCtx.createGain();
+  silentSink.gain.value = 0;
 
   const silenceThreshold = options.silenceThreshold ?? 0.016;
   const silenceDurationMs = options.silenceDurationMs ?? 950;
@@ -432,8 +504,19 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
   let lastVoiceAt = 0;
   let chunks: Float32Array[] = [];
 
+  let pauses = 0;
+  let voiced = 0;
+  let tail = 0;
+  let committed = false;
+  const preRoll:Float32Array[]=[];
   const flushUtterance = (endedAt: number) => {
+    if (options.oneTurn && committed) return;
     const durationMs = endedAt - speechStartedAt;
+    const enough = inSpeech && voiced >= 2;
+    if (options.oneTurn && (!enough || durationMs < minSpeechMs)) {
+      inSpeech=false; chunks=[]; voiced=0;
+      return;
+    }
     const captured = chunks;
     inSpeech = false;
     chunks = [];
@@ -452,6 +535,7 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
     const pcm16 = downsampleTo16kPcm16(normalized, sampleRate);
     const wavBase64 = encodeWavBase64(pcm16, 16000);
     try {
+      if (options.oneTurn) committed=true;
       void options.onSpeechCommit?.({
         wavBase64,
         audioBase64: wavBase64,
@@ -477,11 +561,20 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
     options.onLevel?.(rms);
 
     const now = Date.now();
+    if (committed) return;
+    if (options.oneTurn && inSpeech && now-speechStartedAt >= 18_000) {
+      committed=true;
+      options.onError?.(new Error('Turn too long'));
+      return;
+    }
     if (rms >= silenceThreshold) {
+      if (inSpeech && now-lastVoiceAt>320) pauses++;
+      voiced++;
+      tail=rms;
       if (!inSpeech) {
         inSpeech = true;
         speechStartedAt = now;
-        chunks = [];
+        chunks = options.oneTurn ? preRoll.splice(0) : [];
         stopActiveAudio();
         options.onSpeechStart?.();
       }
@@ -489,17 +582,23 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
       chunks.push(new Float32Array(input));
     } else if (inSpeech) {
       chunks.push(new Float32Array(input));
-      if (now - lastVoiceAt >= silenceDurationMs || now - speechStartedAt >= 18_000) {
+      const wait=options.oneTurn ? acousticEnd(lastVoiceAt-speechStartedAt,tail<silenceThreshold*1.35,pauses) : silenceDurationMs;
+      if (now - lastVoiceAt >= wait || now - speechStartedAt >= 18_000) {
         flushUtterance(lastVoiceAt);
       }
+    } else if (options.oneTurn) {
+      preRoll.push(new Float32Array(input));
+      if(preRoll.length>3)preRoll.shift();
     }
   };
 
   source.connect(analyser);
   analyser.connect(processor);
-  processor.connect(audioCtx.destination);
+  processor.connect(silentSink);
+  silentSink.connect(audioCtx.destination);
 
   return {
+    finish: () => { if(active && inSpeech)flushUtterance(lastVoiceAt); },
     isListening: () => active,
     getLevel: () => currentLevel,
     stop: async () => {
@@ -509,6 +608,7 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
         processor.disconnect();
         analyser.disconnect();
         source.disconnect();
+        silentSink.disconnect();
       } catch {}
       stream.getTracks().forEach((t) => t.stop());
       try {

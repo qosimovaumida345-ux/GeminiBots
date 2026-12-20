@@ -134,7 +134,9 @@ describe('v1.4.4 Skydive Computer Use, Live Voice & Android Phone Bridge', () =>
     );
     expect(overlayHtml).toContain('skydive-annotations-layer');
     expect(overlayHtml).toContain('Target Button');
-    expect(overlayHtml).toContain('Paused — Mouse Takeover');
+    expect(overlayHtml).not.toContain('Paused — Mouse Takeover');
+    expect(overlayHtml).not.toContain('overlay-takeover-badge');
+    expect(overlayHtml).not.toContain('glow-blue');
     expect(overlayHtml).toContain('Esc × 2 to abort');
 
     const panelHtml = renderToStaticMarkup(
@@ -164,11 +166,11 @@ describe('v1.4.4 Skydive Computer Use, Live Voice & Android Phone Bridge', () =>
         onToggleSpeed={vi.fn()}
         onToggleSkydiveLive={vi.fn()}
         onLiveSteer={vi.fn()}
-        onResumeTakeover={vi.fn()}
         onClose={vi.fn()}
       />,
     );
-    expect(panelHtml).toContain('live-os-resume-btn');
+    expect(panelHtml).not.toContain('live-os-resume-btn');
+    expect(panelHtml).not.toContain('live-os-takeover-badge');
     expect(panelHtml).toContain('skydive-live-badge');
     expect(panelHtml).toContain('skydive-live-steer-input');
     expect(panelHtml).toContain('Guided');
@@ -248,13 +250,8 @@ describe('v1.4.4 Skydive Computer Use, Live Voice & Android Phone Bridge', () =>
         }}
       />,
     );
-    expect(overlayHtml).toContain('overlay-skydive-emblem');
-    expect(overlayHtml).toContain('overlay-skydive-telemetry');
-    expect(overlayHtml).toContain('12 FPS');
-    expect(overlayHtml).toContain('14ms');
-    expect(overlayHtml).toContain('reflex');
-    expect(overlayHtml).toContain('skydive-speculative-ring');
-    expect(overlayHtml).toContain('skydive-cursor-halo');
+    expect(overlayHtml).not.toMatch(/overlay-skydive-emblem|skydive-speculative-ring|skydive-cursor-halo/);
+    expect(overlayHtml).not.toContain('computer-overlay-hud');
 
     const panelHtml = renderToStaticMarkup(
       <BotDesktopPanel

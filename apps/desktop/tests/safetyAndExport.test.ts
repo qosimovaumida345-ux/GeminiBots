@@ -7,7 +7,6 @@ import { collectWorkspacePaths, scanContentForRisks } from '../src/lib/safetyGua
 import { buildSafeResearchExportHtml } from '../src/lib/exportHtml';
 import {
   ComputerOverlay,
-  OVERLAY_CURSOR_SPECS,
   computeOverlayCursorPosition,
   getOverlayPhaseLabel,
   normalizeOverlayGlow,
@@ -108,10 +107,10 @@ describe('Deep Research HTML / Slides Export XSS safety', () => {
   });
 });
 
-describe('ComputerOverlay Blue-Only Glow, Phase Label & Multi-Monitor Coords', () => {
-  it('never returns rainbow and keys labels off phase', () => {
-    expect(normalizeOverlayGlow({ active: true, phase: 'planning', glow_mode: 'blue' })).toBe('blue');
-    expect(normalizeOverlayGlow({ active: true, phase: 'executing', glow_mode: 'rainbow' })).toBe('blue');
+describe('ComputerOverlay Glow Suppression, Phase Label & Multi-Monitor Coords', () => {
+  it('always disables full-screen border glow and keys labels off phase', () => {
+    expect(normalizeOverlayGlow({ active: true, phase: 'planning', glow_mode: 'blue' })).toBe('none');
+    expect(normalizeOverlayGlow({ active: true, phase: 'executing', glow_mode: 'rainbow' })).toBe('none');
     expect(normalizeOverlayGlow({ active: false, phase: 'idle', glow_mode: 'none' })).toBe('none');
 
     expect(getOverlayPhaseLabel('planning')).toBe('Reasoning Plan');
@@ -150,10 +149,10 @@ describe('Pet Companion Clipboard Micro-Reply', () => {
 });
 
 describe('v0.9.0 Regression Hardening: Runtime Normalizers, Overlay Terminal State, ESM Imports & XSS Sanitization', () => {
-  it('coerces inactive/terminal ComputerOverlay state to none glow regardless of glow_mode', () => {
+  it('coerces ComputerOverlay state to none glow regardless of glow_mode', () => {
     expect(normalizeOverlayGlow({ active: false, phase: 'idle', glow_mode: 'blue' })).toBe('none');
     expect(normalizeOverlayGlow({ active: false, phase: 'done', glow_mode: 'blue' })).toBe('none');
-    expect(normalizeOverlayGlow({ active: false, phase: 'executing', glow_mode: 'rainbow' })).toBe('blue');
+    expect(normalizeOverlayGlow({ active: false, phase: 'executing', glow_mode: 'rainbow' })).toBe('none');
   });
 
   it('normalizes both nested Rust preview responses and flat shapes', () => {
@@ -330,11 +329,11 @@ describe('R1 Smooth 1.2x Cursor Overlay specs, (0,0) visibility & CSS invariants
     ).toEqual({ cssX: 240, cssY: 180, showCursor: false });
   });
 
-  it('renders 1.2x Codex-style blue cursor SSR markup with initial transform, one-shot click ripple, and (0,0) support', () => {
-    expect(OVERLAY_CURSOR_SPECS.svgSizePx).toBe(31.2);
-    expect(OVERLAY_CURSOR_SPECS.rippleSizePx).toBe(33.6);
-    expect(OVERLAY_CURSOR_SPECS.tagFontSizePx).toBe(13.2);
-
+  it('leaves the native pointer alone and places one click receipt in monitor CSS coordinates', () => {
+    expect(computeOverlayCursorPosition({
+      cursor_x: 90, cursor_y: 45, capture_origin_x: -1620, capture_origin_y: 60,
+      capture_scale: 0.5, mon_x: -1920, mon_y: 0, mon_scale: 1.5,
+    })).toEqual({ cssX: 320, cssY: 100, showCursor: true });
     const html = renderToStaticMarkup(
       React.createElement(ComputerOverlay, {
         initialState: {
@@ -346,6 +345,7 @@ describe('R1 Smooth 1.2x Cursor Overlay specs, (0,0) visibility & CSS invariants
           mon_x: 1920,
           mon_y: 0,
           cursor_action: 'click',
+          click_at_ms: Date.now(),
           active_bot_name: 'Gemini',
           updated_at: '2026-12-01T11:00:00Z',
         },
@@ -353,21 +353,13 @@ describe('R1 Smooth 1.2x Cursor Overlay specs, (0,0) visibility & CSS invariants
     );
 
     expect(html).toContain('data-testid="computer-overlay-root"');
-    expect(html).toContain('data-glow="blue"');
+    expect(html).toContain('data-glow="none"');
+    expect(html).not.toContain('glow-blue');
     expect(html).not.toContain('glow-rainbow');
-    expect(html).toContain('data-testid="computer-overlay-cursor"');
-    expect(html).toContain('translate3d(360px, 280px, 0)');
-    expect(html).toContain('width="31.2"');
-    expect(html).toContain('height="31.2"');
-    expect(html).toContain('viewBox="0 0 32 32"');
-    expect(html).toContain('stroke-width="2.16"');
-    expect(html).toContain('#93C5FD');
-    expect(html).toContain('#3B82F6');
-    expect(html).toContain('#1D4ED8');
-    expect(html).toContain('data-testid="cursor-click-ripple"');
-    expect(html).toContain('cursor-click-ripple-secondary');
-    expect(html).toContain('data-testid="cursor-bot-tag"');
-    expect(html).toContain('Gemini · click');
+    expect(html).not.toContain('data-testid="computer-overlay-cursor"');
+    expect(html).not.toMatch(/cursor-comet|cursor-pointer-svg|cursor-bot-tag|speculative-ring/);
+    expect(html).toContain('left:360px;top:280px');
+    expect(html.match(/data-testid="cursor-click-ripple"/g)).toHaveLength(1);
 
     const rawOverlayHtml = renderToStaticMarkup(
       React.createElement(ComputerOverlay, {
@@ -384,7 +376,7 @@ describe('R1 Smooth 1.2x Cursor Overlay specs, (0,0) visibility & CSS invariants
         },
       }),
     );
-    expect(rawOverlayHtml).toContain('Atlas · move');
+    expect(rawOverlayHtml).toContain('Atlas');
     expect(rawOverlayHtml).toContain('Click Save');
     expect(rawOverlayHtml).toContain('Editor');
 
@@ -401,33 +393,19 @@ describe('R1 Smooth 1.2x Cursor Overlay specs, (0,0) visibility & CSS invariants
         },
       }),
     );
-    expect(zeroHtml).toContain('data-testid="computer-overlay-cursor"');
-    expect(zeroHtml).toContain('translate3d(0px, 0px, 0)');
+    expect(zeroHtml).not.toContain('data-testid="computer-overlay-cursor"');
     expect(zeroHtml).not.toContain('data-testid="cursor-click-ripple"');
   });
 
-  it('enforces 1.2x cursor CSS rules, one-shot ripple, and WebView2-safe Pet dock styling in studio.css', () => {
+  it('enforces native pointer ownership, one-shot ripple, and WebView2-safe Pet dock styling in studio.css', () => {
     const cssPath = path.resolve(__dirname, '../src/styles/studio.css');
     const css = fs.readFileSync(cssPath, 'utf8');
 
-    expect(css).toMatch(/\.computer-overlay-cursor\s*\{[^}]*gap:\s*4\.8px/);
-    expect(css).not.toMatch(/\.computer-overlay-cursor\s*\{[^}]*transition:\s*transform/);
-    expect(css).toMatch(/\.cursor-pointer-svg\s*\{[^}]*width:\s*31\.2px/);
-    expect(css).toMatch(/\.cursor-pointer-svg\s*\{[^}]*height:\s*31\.2px/);
-    expect(css).toMatch(/\.cursor-pointer-svg\s*\{[^}]*margin-top:\s*-1px/);
-    expect(css).toMatch(/\.cursor-pointer-svg\s*\{[^}]*margin-left:\s*-1px/);
+    expect(css).not.toMatch(/\.computer-overlay-cursor|\.cursor-comet|\.computer-overlay-edge-frame/);
     expect(css).toMatch(/\.cursor-click-ripple\s*\{[^}]*width:\s*33\.6px/);
-    expect(css).toMatch(/\.cursor-click-ripple\s*\{[^}]*top:\s*-16\.8px/);
-    expect(css).toMatch(/\.cursor-click-ripple\s*\{[^}]*left:\s*-16\.8px/);
+    expect(css).toMatch(/\.cursor-click-ripple\s*\{[^}]*margin:\s*-16\.8px 0 0 -16\.8px/);
     expect(css).toMatch(/\.cursor-click-ripple\s*\{[^}]*1 forwards/);
     expect(css).not.toMatch(/\.cursor-click-ripple\s*\{[^}]*infinite/);
-    expect(css).toMatch(/\.cursor-click-ripple-secondary\s*\{[^}]*width:\s*25\.6px/);
-    expect(css).toMatch(/\.cursor-click-ripple-secondary\s*\{[^}]*75ms 1 both/);
-    expect(css).toMatch(/\.cursor-bot-tag\s*\{[^}]*font-size:\s*13\.2px/);
-    expect(css).toMatch(/\.cursor-bot-tag\s*\{[^}]*margin-top:\s*16\.8px/);
-    expect(css).toMatch(/\.cursor-bot-tag\s*\{[^}]*padding:\s*2\.4px 9\.6px/);
-    expect(css).toMatch(/\.cursor-bot-tag\s*\{[^}]*rgba\(11,\s*15,\s*28,\s*0\.90\)/);
-
     expect(css).not.toMatch(/\.pet-float-motion\s*\{[^}]*animation:\s*pet-bob/);
     expect(css).not.toMatch(/\.pet-dock-btn\s*\{[^}]*backdrop-filter/);
     expect(css).toMatch(/\.pet-dock-btn\s*\{[^}]*rgba\(14,\s*16,\s*23,\s*0\.94\)/);

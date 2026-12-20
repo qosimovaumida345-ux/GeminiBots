@@ -267,6 +267,16 @@ class AndroidStudioBridge(
     }
 
     @JavascriptInterface
+    fun startVoiceInput(lang: String?) {
+        activity.startVoiceSessionWithLocale(lang)
+    }
+
+    @JavascriptInterface
+    fun stopVoiceInput() {
+        activity.stopVoiceSession()
+    }
+
+    @JavascriptInterface
     fun stopSpeaking() {
         activity.stopTtsPlayback()
     }

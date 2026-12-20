@@ -66,9 +66,14 @@ export const WindowTitleBar: React.FC<{
   const handleClose = async () => {
     if (!isTauri) return;
     try {
-      const { getCurrentWindow } = await import('@tauri-apps/api/window');
-      await getCurrentWindow().close();
-    } catch {}
+      const { invoke } = await import('@tauri-apps/api/core');
+      await invoke('quit_app');
+    } catch {
+      try {
+        const { getCurrentWindow } = await import('@tauri-apps/api/window');
+        await getCurrentWindow().close();
+      } catch {}
+    }
   };
 
   if (!isTauri) return null;

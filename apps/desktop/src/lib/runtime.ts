@@ -1,4 +1,4 @@
-export const APP_VERSION = '1.5.1';
+export const APP_VERSION = '1.5.2';
 
 export type ExecutionMode = 'plan_only' | 'execute';
 export type PermissionProfile = 'ask_every_time' | 'auto_approve' | 'full_access';
@@ -1000,14 +1000,19 @@ export class RuntimeApiClient {
   subscribeComputerStream(
     onState: (st: Partial<BotComputerState>) => void,
     onError?: () => void,
+    onOpen?: () => void,
   ): () => void {
     const tokParam = this.conn.token ? `?token=${encodeURIComponent(this.conn.token)}` : '';
     const url = `${this.baseUrl}/api/computer/stream${tokParam}`;
     const es = new EventSource(url);
+    es.onopen = () => {
+      onOpen?.();
+    };
     es.addEventListener('overlay', (e: MessageEvent) => {
       try {
         const st = JSON.parse(e.data);
         if (st && typeof st === 'object') {
+          onOpen?.();
           onState(st as Partial<BotComputerState>);
         }
       } catch {}
@@ -1173,6 +1178,10 @@ export class RuntimeApiClient {
     });
   }
 
+  async deepDive(op: string, payload: Record<string, unknown> = {}, signal?: AbortSignal): Promise<import('./deepDive').DiveState> {
+    return this.req('/api/deepdive', {method: 'POST', body: JSON.stringify({ ...payload, op }), signal});
+  }
+
   async getComputerState(): Promise<{ state: BotComputerState }> {
     return this.req('/api/computer/state');
   }
@@ -1215,7 +1224,7 @@ export class RuntimeApiClient {
   }
 
   async setComputerCursorSpeed(
-    cursorSpeed: 'instant' | 'guided',
+    cursorSpeed: 'deliberate' | 'instant' | 'guided',
   ): Promise<{ ok: boolean; state: BotComputerState }> {
     return this.req('/api/computer/cursor-speed', {
       method: 'POST',
@@ -1233,6 +1242,12 @@ export class RuntimeApiClient {
   async setComputerAnnotations(
     annotations: ComputerAnnotation[],
   ): Promise<{ ok: boolean; state: BotComputerState }> {
+    return this.sendComputerAnnotations(annotations);
+  }
+
+  async sendComputerAnnotations(
+    annotations: ComputerAnnotation[],
+  ): Promise<{ ok: boolean; state: BotComputerState }> {
     return this.req('/api/computer/annotations', {
       method: 'POST',
       body: JSON.stringify({ annotations }),
@@ -1241,6 +1256,32 @@ export class RuntimeApiClient {
 
   async clearComputerAnnotations(): Promise<{ ok: boolean; state: BotComputerState }> {
     return this.req('/api/computer/annotations', { method: 'DELETE' });
+  }
+
+  async getComputerPermissions(): Promise<ComputerPermissionsInfo> {
+    return this.req('/api/computer/permissions');
+  }
+
+  async sendComputerCaption(payload: {
+    text: string;
+    duration_ms?: number;
+    tone?: string;
+    id?: string;
+  }): Promise<{ ok: boolean; caption?: OverlayCaption; state?: BotComputerState }> {
+    return this.req('/api/computer/caption', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async steerComputer(
+    message: string,
+    source: 'voice' | 'text' = 'text',
+  ): Promise<{ ok: boolean; queued?: boolean; state?: BotComputerState }> {
+    return this.req('/api/computer/steer', {
+      method: 'POST',
+      body: JSON.stringify({ message, source }),
+    });
   }
 
   async startSkydiveLive(): Promise<{ ok: boolean; state: BotComputerState; skydive: any }> {
@@ -1257,13 +1298,17 @@ export class RuntimeApiClient {
     });
   }
 
-  async getComputerLiveFrame(includeImage?: boolean): Promise<any> {
-    const qs =
-      includeImage === true
-        ? '?include_image=1'
-        : includeImage === false
-          ? '?include_image=0'
-          : '';
+  async getComputerLiveFrame(includeImage?: boolean, sinceSeq?: number): Promise<any> {
+    const params: string[] = [];
+    if (includeImage === true) {
+      params.push('include_image=1');
+    } else if (includeImage === false) {
+      params.push('include_image=0');
+    }
+    if (typeof sinceSeq === 'number' && Number.isFinite(sinceSeq) && sinceSeq >= 0) {
+      params.push(`since_seq=${Math.floor(sinceSeq)}`);
+    }
+    const qs = params.length > 0 ? `?${params.join('&')}` : '';
     return this.req(`/api/computer/live-frame${qs}`);
   }
 
@@ -2418,13 +2463,18 @@ export class RuntimeApiClient {
     });
   }
 
+  async cancelRun(runId: string): Promise<{ ok: boolean }> {
+    return this.req('/api/runs/' + encodeURIComponent(runId) + '/cancel', { method: 'POST' });
+  }
+
   async steerRun(
     runId: string,
     message: string,
+    source?: "voice" | "text",
   ): Promise<{ ok: boolean; run_id: string; queued: boolean }> {
     return this.req(`/api/runs/${encodeURIComponent(runId)}/steer`, {
       method: 'POST',
-      body: JSON.stringify({ message }),
+      body: JSON.stringify({ message, source }),
     });
   }
 
@@ -3526,17 +3576,45 @@ export interface VoiceTranscriptResult {
   upstream: string;
 }
 
+export interface OverlayCaption {
+  id?: string;
+  text: string;
+  duration_ms?: number;
+  created_at_ms?: number;
+  tone?: 'info' | 'action' | 'success' | 'warn' | string;
+}
+
+export interface ComputerPermissionsInfo {
+  ok?: boolean;
+  screen_capture_ready?: boolean;
+  capture_backend?: string;
+  dxgi_ready?: boolean;
+  gdi_fallback_ready?: boolean;
+  is_elevated?: boolean;
+  uipi_restricted?: boolean;
+  microphone_settings_uri?: string;
+  message?: string;
+}
+
 export interface ComputerAnnotation {
   id?: string;
-  shape: 'circle' | 'box' | 'arrow' | 'caption' | string;
+  kind?: 'spotlight' | 'circle' | 'box' | 'arrow' | 'callout' | 'step_badge' | 'caption' | string;
+  shape?: 'spotlight' | 'circle' | 'box' | 'arrow' | 'callout' | 'step_badge' | 'caption' | string;
   x: number;
   y: number;
+  w?: number;
+  h?: number;
   width?: number;
   height?: number;
+  x2?: number;
+  y2?: number;
   to_x?: number;
   to_y?: number;
   label?: string;
   color?: string;
+  ttl_ms?: number;
+  created_at_ms?: number;
+  step_number?: number;
 }
 
 export interface PhoneDeviceInfo {
@@ -3600,8 +3678,16 @@ export interface BotComputerState {
   mode: 'browser' | 'win32_desktop' | string;
   phase?: 'idle' | 'planning' | 'executing' | 'verifying' | 'error' | string;
   glow_mode?: 'none' | 'blue' | string;
-  cursor_speed?: 'instant' | 'guided' | string;
+  cursor_speed?: 'deliberate' | 'instant' | 'guided' | string;
   paused_by_user_takeover?: boolean;
+  frame_seq?: number;
+  uipi_blocked?: boolean;
+  notice_kind?: 'uipi' | 'takeover' | 'degraded_fallback' | 'verification' | string | null;
+  notice_message?: string | null;
+  verification_mode?: 'uia' | 'vision' | 'cdp' | string | null;
+  changed?: boolean;
+  abort_requested?: boolean;
+  caption?: OverlayCaption | null;
   annotations?: ComputerAnnotation[];
   skydive_live?: boolean;
   stream_fps?: number;
@@ -3677,6 +3763,48 @@ export async function openMainWindowFromPet(conversationId?: string | null): Pro
     const { invoke } = await import('@tauri-apps/api/core');
     await invoke('open_main_window', { conversationId: conversationId ?? null });
   } catch {}
+}
+
+export async function openSkydiveWindow(): Promise<boolean> {
+  if (!isTauriEnvironment()) return false;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('open_skydive_window timed out after 3500ms')), 3500);
+    });
+    try {
+      await Promise.race([invoke('open_skydive_window'), timeout]);
+      return true;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  } catch (err) {
+    console.warn('[Skydive] open_skydive_window failed:', err);
+    return false;
+  }
+}
+
+export async function closeSkydiveWindow(): Promise<boolean> {
+  if (!isTauriEnvironment()) return false;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke('close_skydive_window');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function toggleSkydiveWindow(): Promise<boolean> {
+  if (!isTauriEnvironment()) return false;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const visible = await invoke<boolean>('toggle_skydive_window');
+    return Boolean(visible);
+  } catch {
+    return false;
+  }
 }
 
 export async function setPetWindowVisible(visible: boolean): Promise<boolean> {

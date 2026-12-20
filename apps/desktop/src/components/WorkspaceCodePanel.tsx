@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import DOMPurify from 'dompurify';
-import hljs from 'highlight.js';
+import { hljs } from '../lib/markdown';
 import {
   AlertTriangle,
   BookOpen,

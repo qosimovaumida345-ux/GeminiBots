@@ -191,9 +191,18 @@ export const ApprovalCard: React.FC<Props> = ({ approval, onDecide }) => {
           </button>
         </div>
       ) : (
-        <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+        <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
           <button type="button" className="pill-btn" data-testid="approval-reject-btn" onClick={() => onDecide(false)}>
             <X size={14} /> {t('approval.deny')} (Alt+R)
+          </button>
+          <button
+            type="button"
+            className="pill-btn"
+            data-testid="approval-allow-session-btn"
+            disabled={approval.stale}
+            onClick={() => onDecide(true, 'always_allow')}
+          >
+            <ShieldCheck size={14} /> {t('approval.allowSession')}
           </button>
           <button
             type="button"

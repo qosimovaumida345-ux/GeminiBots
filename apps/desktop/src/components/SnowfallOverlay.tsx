@@ -1,4 +1,5 @@
 import React, { useEffect, useRef } from 'react';
+import { isAndroidWebView } from '../lib/platform';
 
 export interface SnowfallOverlayProps {
   enabled?: boolean;
@@ -218,7 +219,7 @@ function createSnowflakeSprites(): HTMLCanvasElement[] {
 }
 
 function createFlakes(width: number, height: number, subtle: boolean): SnowflakeParticle[] {
-  const count = subtle ? 22 : 58;
+  const count = subtle ? 14 : 28;
   const flakes: SnowflakeParticle[] = [];
   for (let i = 0; i < count; i++) {
     const depth = (i % 3) as 0 | 1 | 2;
@@ -276,11 +277,8 @@ function drawIcicle(
   ctx.quadraticCurveTo(x + halfWidth * 0.7, topY + len * 0.28, x + halfWidth * 1.45, topY - 1.2);
   ctx.closePath();
 
-  const iceGrad = ctx.createLinearGradient(x - halfWidth, topY, x + halfWidth, topY + len);
-  iceGrad.addColorStop(0, 'rgba(240, 249, 255, 0.94)');
-  iceGrad.addColorStop(0.5, 'rgba(186, 230, 253, 0.72)');
-  iceGrad.addColorStop(1, 'rgba(125, 211, 252, 0.24)');
-  ctx.fillStyle = iceGrad;
+  // Solid layered frost fill (zero per-frame gradient allocations)
+  ctx.fillStyle = 'rgba(204, 234, 253, 0.78)';
   ctx.fill();
 
   // Crisp left specular highlight edge
@@ -302,6 +300,7 @@ function drawSnowbankSegment(
   fromIdx: number,
   toIdx: number,
   tSec: number,
+  snowFillStyle: string | CanvasGradient,
 ) {
   const segLen = toIdx - fromIdx + 1;
   if (segLen < 3) return;
@@ -362,12 +361,7 @@ function drawSnowbankSegment(
   }
   ctx.closePath();
 
-  const snowGrad = ctx.createLinearGradient(0, topY - 19, 0, topY + 5);
-  snowGrad.addColorStop(0, 'rgba(255, 255, 255, 0.99)');
-  snowGrad.addColorStop(0.52, 'rgba(239, 248, 255, 0.96)');
-  snowGrad.addColorStop(0.84, 'rgba(204, 234, 253, 0.92)');
-  snowGrad.addColorStop(1, 'rgba(147, 197, 253, 0.78)');
-  ctx.fillStyle = snowGrad;
+  ctx.fillStyle = snowFillStyle;
   ctx.fill();
 
   // Soft powder top crest rim only (no bottom outline)
@@ -409,6 +403,7 @@ function drawComposerSnowDrift(
   rect: DOMRect,
   drift: Float32Array,
   tSec: number,
+  snowFillStyle: string | CanvasGradient,
 ) {
   if (rect.width < 120 || rect.height < 20) return;
   const startX = rect.left + 15;
@@ -423,7 +418,7 @@ function drawComposerSnowDrift(
       segStart = i;
     } else if ((!hasSnow || i === DRIFT_BUCKETS - 1) && segStart !== -1) {
       const segEnd = hasSnow && i === DRIFT_BUCKETS - 1 ? i : i - 1;
-      drawSnowbankSegment(ctx, startX, usableW, topY, drift, segStart, segEnd, tSec);
+      drawSnowbankSegment(ctx, startX, usableW, topY, drift, segStart, segEnd, tSec, snowFillStyle);
       segStart = -1;
     }
   }
@@ -453,9 +448,10 @@ export const SnowfallOverlay: React.FC<SnowfallOverlayProps> = ({
   className = '',
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const shouldSkip = !enabled || isAndroidWebView() || isReducedMotionActive();
 
   useEffect(() => {
-    if (!enabled) return;
+    if (shouldSkip) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     let ctx: CanvasRenderingContext2D | null = null;
@@ -468,7 +464,7 @@ export const SnowfallOverlay: React.FC<SnowfallOverlayProps> = ({
 
     let width = Math.max(window.innerWidth || 1280, 320);
     let height = Math.max(window.innerHeight || 720, 240);
-    const dpr = Math.min(1.5, window.devicePixelRatio || 1);
+    const dpr = 1;
     const resize = () => {
       width = Math.max(window.innerWidth || 1280, 320);
       height = Math.max(window.innerHeight || 720, 240);
@@ -484,13 +480,41 @@ export const SnowfallOverlay: React.FC<SnowfallOverlayProps> = ({
     const sparkles: FrostSparkle[] = [];
     let cachedComposerRect: DOMRect | null = null;
     let cachedComposerEl: Element | null = null;
-    let lastRectQueryMs = 0;
+    let cachedSnowGrad: string | CanvasGradient = 'rgba(239, 248, 255, 0.96)';
+    let composerObserver: ResizeObserver | null = null;
+
+    const rebuildSnowGrad = (topY: number) => {
+      if (!ctx) return;
+      const g = ctx.createLinearGradient(0, topY - 19, 0, topY + 5);
+      g.addColorStop(0, 'rgba(255, 255, 255, 0.99)');
+      g.addColorStop(0.52, 'rgba(239, 248, 255, 0.96)');
+      g.addColorStop(0.84, 'rgba(204, 234, 253, 0.92)');
+      g.addColorStop(1, 'rgba(147, 197, 253, 0.78)');
+      cachedSnowGrad = g;
+    };
 
     const measureComposerRect = () => {
       if (!cachedComposerEl || !cachedComposerEl.isConnected) {
+        composerObserver?.disconnect();
         cachedComposerEl = document.querySelector('.composer-shell');
+        if (cachedComposerEl && typeof ResizeObserver !== 'undefined') {
+          composerObserver = new ResizeObserver(() => {
+            if (!cachedComposerEl || !cachedComposerEl.isConnected) {
+              cachedComposerRect = null;
+              return;
+            }
+            const next = cachedComposerEl.getBoundingClientRect();
+            if (next.width > 80 && next.height > 20 && next.bottom > 0 && next.top < height) {
+              cachedComposerRect = next;
+              rebuildSnowGrad(next.top + 1);
+            } else {
+              cachedComposerRect = null;
+            }
+          });
+          composerObserver.observe(cachedComposerEl);
+        }
       }
-      if (!cachedComposerEl || !cachedComposerEl.isConnected || cachedComposerEl.getClientRects().length === 0) {
+      if (!cachedComposerEl || !cachedComposerEl.isConnected) {
         cachedComposerEl = null;
         cachedComposerRect = null;
         return null;
@@ -498,28 +522,30 @@ export const SnowfallOverlay: React.FC<SnowfallOverlayProps> = ({
       const r = cachedComposerEl.getBoundingClientRect();
       cachedComposerRect =
         r.width > 80 && r.height > 20 && r.bottom > 0 && r.top < height ? r : null;
+      if (cachedComposerRect) {
+        rebuildSnowGrad(cachedComposerRect.top + 1);
+      }
       return cachedComposerRect;
     };
 
-    const refreshComposerRect = (nowMs: number) => {
-      // Immediately drop cached composer bounds on view switches so snowdrift never lingers over Models/Mission Control
-      if (cachedComposerEl && (!cachedComposerEl.isConnected || cachedComposerEl.getClientRects().length === 0)) {
-        cachedComposerEl = null;
-        cachedComposerRect = null;
-        lastRectQueryMs = 0;
-        return null;
-      }
-      if (lastRectQueryMs > 0 && nowMs - lastRectQueryMs < 250) {
-        return cachedComposerRect;
-      }
-      lastRectQueryMs = nowMs;
-      return measureComposerRect();
-    };
+    const mutObs =
+      !subtle && typeof MutationObserver !== 'undefined' && document.body
+        ? new MutationObserver(() => {
+            if (!cachedComposerEl || !cachedComposerEl.isConnected) {
+              measureComposerRect();
+            }
+          })
+        : null;
+    if (mutObs && document.body) {
+      mutObs.observe(document.body, { childList: true, subtree: true });
+    }
+    if (!subtle) {
+      measureComposerRect();
+    }
 
     const handleResize = () => {
       resize();
-      cachedComposerRect = null;
-      lastRectQueryMs = 0;
+      if (!subtle) measureComposerRect();
     };
 
     const drawParticle = (
@@ -543,42 +569,25 @@ export const SnowfallOverlay: React.FC<SnowfallOverlayProps> = ({
       targetCtx.restore();
     };
 
-    const renderStatic = () => {
-      if (!ctx) return;
-      ctx.clearRect(0, 0, width, height);
-      const compRect = refreshComposerRect(performance.now());
-      if (compRect && !subtle) {
-        drawComposerSnowDrift(ctx, compRect, drift, 0);
-      }
-      for (const f of flakes) {
-        drawParticle(ctx, f, f.x);
-      }
-    };
-
-    if (isReducedMotionActive()) {
-      renderStatic();
-      return;
-    }
-
     let rafId = 0;
     let prevMs = performance.now();
+    const minFrameMs = 1000 / 24;
 
     const tick = (nowMs: number) => {
       if (document.hidden) {
         rafId = 0;
         return;
       }
-      if (nowMs - prevMs < 32) {
+      if (nowMs - prevMs < minFrameMs) {
         rafId = window.requestAnimationFrame(tick);
         return;
       }
-      const dt = Math.min(0.05, Math.max(0.016, (nowMs - prevMs) / 1000));
+      const dt = Math.min(0.06, Math.max(0.016, (nowMs - prevMs) / 1000));
       prevMs = nowMs;
       const tSec = nowMs / 1000;
-      const compRect = !subtle ? refreshComposerRect(nowMs) : null;
+      const compRect = !subtle && cachedComposerEl?.isConnected ? cachedComposerRect : null;
       const windGust = Math.sin(tSec * 0.32) * 14 + Math.cos(tSec * 0.71) * 6;
 
-      // Gentle equilibrium settle/sublimate preserving asymmetrical multi-mound silhouette
       for (let i = 0; i < DRIFT_BUCKETS; i++) {
         const base = getBaseDriftHeight(i / (DRIFT_BUCKETS - 1));
         drift[i] += (base - drift[i]) * dt * 0.06;
@@ -588,7 +597,7 @@ export const SnowfallOverlay: React.FC<SnowfallOverlayProps> = ({
         ctx.clearRect(0, 0, width, height);
 
         if (compRect) {
-          drawComposerSnowDrift(ctx, compRect, drift, tSec);
+          drawComposerSnowDrift(ctx, compRect, drift, tSec, cachedSnowGrad);
         }
 
         for (const f of flakes) {
@@ -684,12 +693,14 @@ export const SnowfallOverlay: React.FC<SnowfallOverlayProps> = ({
 
     return () => {
       if (rafId) window.cancelAnimationFrame(rafId);
+      composerObserver?.disconnect();
+      mutObs?.disconnect();
       window.removeEventListener('resize', handleResize);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [enabled, subtle]);
+  }, [shouldSkip, subtle]);
 
-  if (!enabled) return null;
+  if (shouldSkip) return null;
 
   return (
     <canvas

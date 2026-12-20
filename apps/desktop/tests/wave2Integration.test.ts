@@ -359,9 +359,11 @@ describe('Wave 2 WorkspaceCodePanel, SecondaryViews API tester & DOM invariants'
     // autoVerify starts false so regular chats don't enable auto_verify unless /verify or dock toggle is used
     expect(appSource).toMatch(/useState<boolean>\(false\);[\s\S]*filmstripOpen/);
     expect(appSource).toContain('data-testid="verify-mode-active-chip"');
-    // /computer standalone path sets computerMode(true) cleanly without calling handleToggleBotComputer()
-    expect(appSource).toMatch(/if\s*\(lowerTrim === '\/computer'\)\s*\{[^}]*setComputerMode\(true\)[^}]*\}/);
-    expect(appSource).not.toMatch(/if\s*\(lowerTrim === '\/computer'\)\s*\{[^}]*handleToggleBotComputer/);
+    // Both legacy shortcuts now share the same visible DeepDive session.
+    expect(appSource).toContain('(?:computer|browser)');
+    expect(appSource).toContain('await handleOpenSkydiveApp(prompt)');
+    expect(appSource).not.toContain('setComputerMode(true)');
+    expect(appSource).not.toContain('setBrowserMode(true)');
     // Background poller & approval cleanup invoke handleTerminalRunOutcome instead of skipping cleanup on open SSE
     expect(appSource).not.toContain('if (!sseUnsubsByConvRef.current.has(convId))');
     // WorkspaceCodePanel passes lastEditRunId rather than lastEditRunId || lastRunId

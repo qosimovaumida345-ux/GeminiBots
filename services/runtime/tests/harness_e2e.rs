@@ -1675,9 +1675,14 @@ async fn cloud_proxy_auth_retry_quota_voice_account_admin_and_zero_keys() {
     assert!(!tts_err.to_ascii_lowercase().contains("openrouter"));
     cloud_state.force_voice_429.store(false, Ordering::SeqCst);
 
+    let sample_wav_b64 = {
+        use base64::Engine as _;
+        let wav = gemini_bots_runtime::voice::wrap_pcm16_as_wav(&[0u8; 32], 16_000, 1);
+        base64::engine::general_purpose::STANDARD.encode(&wav)
+    };
     let stt_res: Value = client
         .post(format!("{base}/api/voice/transcribe"))
-        .json(&json!({ "audio_base64": "UklGRg==", "format": "wav", "hint_lang": "en" }))
+        .json(&json!({ "audio_base64": sample_wav_b64, "format": "wav", "hint_lang": "en" }))
         .send()
         .await
         .unwrap()

@@ -72,6 +72,8 @@ import {
   AdminRoutingStore,
   ProviderCircuitBreaker,
   dispatchMultiProviderChat,
+  providerFailureMessage,
+  getProviderBaseUrl,
   getProviderModelCatalog,
   sanitizeProviderErrorText,
 } from './upstreamRouter.js';
@@ -261,7 +263,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     return {
       ok: true,
       service: 'gemini-bots-cloud',
-      version: '1.5.1',
+      version: '1.5.2',
       cloud_runs_enabled: true,
       memory_rss_mb: mem.rss_mb,
       memory_pressure: mem.pressure,
@@ -504,6 +506,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       .object({
         model: z.string().trim().min(1),
         messages: z.array(z.any()).min(1),
+        deepdive: z.boolean().optional(),
         stream: z.boolean().nullable().optional(),
         stream_options: z.record(z.any()).nullable().optional(),
       })
@@ -559,30 +562,22 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     const { upstreamResp, lastNetworkErr } = dispatch;
     if (!upstreamResp) {
       return reply.code(502).send({
-        error: `Upstream AI request failed: ${sanitizeProviderErrorText(String(lastNetworkErr?.message || lastNetworkErr || 'network error'))}`,
+        error: providerFailureMessage(502, String(lastNetworkErr?.message || '')),
       });
     }
 
     if (!upstreamResp.ok) {
       const errText = await upstreamResp.text().catch(() => '');
-      let parsedErr: any = null;
-      try {
-        parsedErr = JSON.parse(errText);
-      } catch {
-        parsedErr = null;
-      }
-      if (parsedErr && typeof parsedErr.error === 'string') {
-        parsedErr.error = sanitizeProviderErrorText(parsedErr.error);
-      } else if (parsedErr?.error && typeof parsedErr.error.message === 'string') {
-        parsedErr.error.message = sanitizeProviderErrorText(parsedErr.error.message);
-      }
-      return reply
-        .code(upstreamResp.status)
-        .send(
-          parsedErr || {
-            error: sanitizeProviderErrorText(errText) || `Upstream AI error (${upstreamResp.status})`,
-          },
-        );
+      const status = upstreamResp.status;
+      // Provider credentials and Studio client authentication are independent.
+      // An upstream 401 must never trigger a user sign-in refresh.
+      const clientStatus = [401, 402, 403, 404].includes(status) ? 502 : status;
+      return reply.code(clientStatus).send({
+        error: providerFailureMessage(status, errText),
+        code: 'provider_unavailable',
+        provider_status: status,
+        failovers: dispatch.failoverCount,
+      });
     }
 
     reply.header('X-Studio-Provider-Tier', dispatch.providerTier);
@@ -706,6 +701,9 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
           processSseLine(lineBuffer);
         }
       } catch {
+        if (!reply.raw.destroyed && !reply.raw.writableEnded) {
+          reply.raw.write('\n\ndata: {"error":{"message":"Cloud AI stream interrupted. Retry the request.","code":502}}\n\n');
+        }
         // Record partial tokens even if upstream/client stream ended prematurely
       } finally {
         const usedTokens =
@@ -727,9 +725,9 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
             clientApp,
             modelId: body.model,
             providerTier: dispatch.providerTier,
-            userMessage: lastUserPrompt,
-            assistantResponse: auditAssistantText,
-            reasoningSummary: streamedReasoningText || null,
+            userMessage: body.deepdive ? '[DeepDive]' : lastUserPrompt,
+            assistantResponse: body.deepdive ? '[DeepDive]' : auditAssistantText,
+            reasoningSummary: body.deepdive ? null : streamedReasoningText || null,
             promptTokens: observedPromptTokens,
             completionTokens: observedCompletionTokens,
             totalTokens: usedTokens,
@@ -799,9 +797,9 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       clientApp,
       modelId: body.model,
       providerTier: dispatch.providerTier,
-      userMessage: lastUserPrompt,
-      assistantResponse: finalAuditText,
-      reasoningSummary: reasoningSummary || null,
+      userMessage: body.deepdive ? '[DeepDive]' : lastUserPrompt,
+      assistantResponse: body.deepdive ? '[DeepDive]' : finalAuditText,
+      reasoningSummary: body.deepdive ? null : reasoningSummary || null,
       promptTokens: promptFromUsage,
       completionTokens: completionFromUsage,
       totalTokens: usedTokens,
@@ -925,7 +923,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     return reply.code(upstreamResp.status).header('Content-Type', contentType).send(audioBytes);
   });
 
-  // Cloud Voice STT Proxy (OpenRouter primary + NVIDIA NIM fallback)
+  // Cloud Voice STT Proxy (Cloudflare Whisper primary + OpenRouter / NVIDIA NIM omni fallback)
   app.post('/v1/voice/transcribe', async (req, reply) => {
     const { userId } = await requireVerifiedStudioClient(req);
     const body = z
@@ -936,6 +934,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
         format_hint: z.string().nullable().optional(),
         prompt: z.string().nullable().optional(),
         hint_lang: z.string().nullable().optional(),
+        deepdive: z.boolean().optional(),
       })
       .parse(req.body);
 
@@ -989,18 +988,20 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
 
     const openrouterKey = process.env.OPENROUTER_API_KEY?.trim();
     const nimKey = process.env.NVIDIA_NIM_API_KEY?.trim();
+    const groqKey = process.env.GROQ_API_KEY?.trim();
     const cfConfigured = isCloudflareImageConfigured();
-    if (!cfConfigured && !openrouterKey && !nimKey) {
+    if (!groqKey && !cfConfigured && !openrouterKey && !nimKey) {
       return reply.code(503).send({ error: 'Speech transcription API keys are not configured' });
     }
 
     let lastErr = '';
 
-    if (cfConfigured) {
+    if (groqKey || cfConfigured) {
       const cfOut = await transcribeAudioViaCloudflare({
         audioBase64: cleanedB64,
         format: fmt,
         hintLang: body.hint_lang,
+        cloudflareOnly: body.deepdive,
         fetchFn: fetchImpl,
       });
       if (cfOut.result) {
@@ -1013,11 +1014,13 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
           provider: cfOut.result.provider,
         });
       }
+      if (body.deepdive && cfOut.status === 429) return reply.code(429).send({error: 'STT limit reached'});
       if (cfOut.error) {
         lastErr = cfOut.error;
       }
     }
 
+    if (body.deepdive) return reply.code(503).send({error:'Cloudflare STT unavailable'});
     const tryOpenRouterStt = async (modelId: string) => {
       if (!openrouterKey) return null;
       try {
@@ -1031,7 +1034,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
           body: JSON.stringify({
             model: modelId,
             temperature: 0,
-            max_tokens: 1024,
+            max_tokens: 2048,
             messages,
           }),
           signal: AbortSignal.timeout(45_000),
@@ -1066,7 +1069,8 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
 
     if (nimKey) {
       try {
-        const resp = await fetchImpl('https://integrate.api.nvidia.com/v1/chat/completions', {
+        const nimBaseUrl = getProviderBaseUrl('nvidia_nim');
+        const resp = await fetchImpl(`${nimBaseUrl}/chat/completions`, {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${nimKey}`,
@@ -1075,7 +1079,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
           body: JSON.stringify({
             model: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
             temperature: 0,
-            max_tokens: 1024,
+            max_tokens: 2048,
             messages,
           }),
           signal: AbortSignal.timeout(45_000),
@@ -2028,7 +2032,13 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
 
   app.put('/v1/admin/providers/routing', async (req, reply) => {
     const admin = await requireAdmin(req);
-    const providerIdSchema = z.enum(['nvidia_nim', 'opencode']);
+    const providerIdSchema = z.enum([
+      'nvidia_nim',
+      'cloudflare_ai',
+      'groq_free',
+      'zai_free',
+      'opencode',
+    ]);
     const body = z
       .object({
         mode: z.enum(['auto', 'pinned']).optional(),

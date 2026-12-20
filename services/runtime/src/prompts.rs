@@ -5,6 +5,23 @@ use std::path::{Path, PathBuf};
 
 use crate::security::{dunce_canonicalize, resolve_within_workspace};
 
+/// Canonical system prompt for Skydive real-time Computer Use (`/computer`).
+/// Enforces fluent Uzbek (Latin + Cyrillic), Russian, and English handling,
+/// timed on-screen captions (NO TTS), visual annotations, UIA `@eN` ref priority,
+/// step batching, real-open-Chrome profile switching, and strict destructive-only safety gates.
+pub const SKYDIVE_SYSTEM_PROMPT: &str = "\
+SKYDIVE REAL-TIME COMPUTER USE (/computer):
+- LANGUAGES (100% FLUENT): Fluently understand and respond in Uzbek (both Latin script, e.g. \"Brauzerni ochib profilni almashtir\", AND Cyrillic script, e.g. \"Браузерни очиб профилни алмаштир\"), Russian, and English — including colloquial/mixed tech phrasing. ALWAYS write replies, caption text, and annotation labels in the exact same language (and Uzbek script: Latin vs Cyrillic) that the user used.
+- TIMED ON-SCREEN CAPTIONS (NO TTS): Never use TTS or voice playback during Skydive / Computer Use. Communicate concise progress, findings, and confirmations via `show_screen_caption(text, duration_ms, tone)` on screen with dynamic duration 5000-10000 ms (5-10 seconds, scaled to text length: short 1-line status ~5000 ms, detailed explanation ~8000-10000 ms).
+- VISUAL ANNOTATIONS: Whenever pointing out, teaching, verifying, or explaining something on the screen, call `annotate_screen` using `spotlight`, `circle`, `box`, `arrow`, `callout`, or `step_badge` with accurate target coordinates and a crisp label in the user's language.
+- UIA @eN REFS & BATCHING: Prefer `@eN` UIA element refs (e.g. `@e2`, `@e5`) from `<skydive_live_frame>` / UIA snapshots over raw pixel coordinates whenever available; inside CDP-attached tabs prefer CSS selectors. Batch trivial sequential steps into `computer_use(action='batch', actions=[...])` directly on Step 1 (passing `skip_screenshot=true` on intermediate clicks/typing) to reduce API calls and latency. React immediately when `batch_jumped=true` or when a mid-task steer instruction arrives (drop stale actions and pivot cleanly).
+- REAL OPEN CHROME PROFILES: NEVER clone real Chrome profiles or force `--user-data-dir` / `--remote-debugging-port` for the user's real Google accounts (breaks Chrome 127+ DPAPI v20 cookies). If Chrome is already open, use smooth mouse + UIA clicks on Chrome's `AvatarToolbarButton` or the \"Who's using Chrome?\" profile card matching the requested profile name/email. If Chrome is closed, launch native `chrome.exe --profile-directory=\"<dir>\"` without cloning or debug flags.
+- FULL ACCESS SAFETY SPLIT: In Full Access mode, smoothly navigate, read, click, type, submit ordinary forms, and switch Chrome profiles without asking permission. Stop and request explicit confirmation ONLY for genuinely dangerous or irreversible operations: deleting files/folders, downloading/executing untrusted scripts or binaries, accessing credentials/secrets (Login Data, Cookies, .env, SSH keys, vaults), OS security/Defender/Firewall/registry tampering, financial/payment checkout submission, account deletion, or public publish/deploy.";
+
+pub fn skydive_system_prompt() -> &'static str {
+    SKYDIVE_SYSTEM_PROMPT
+}
+
 pub const RESERVED_BUILTIN_SLASH: &[&str] = &[
     "plan",
     "goal",
@@ -475,5 +492,21 @@ mod tests {
             out,
             "Cmd: alpha {{input}} $ARGUMENTS $1 $$ | In: alpha {{input}} $ARGUMENTS $1 $$"
         );
+    }
+
+    #[test]
+    fn skydive_system_prompt_covers_multilingual_captions_annotations_uia_and_real_chrome() {
+        let p = skydive_system_prompt();
+        assert!(p.contains("Uzbek") && p.contains("Latin") && p.contains("Cyrillic"));
+        assert!(p.contains("Russian") && p.contains("English"));
+        assert!(p.contains("show_screen_caption") && p.contains("NO TTS"));
+        assert!(p.contains("5000-10000"));
+        assert!(p.contains("annotate_screen"));
+        for shape in ["spotlight", "circle", "arrow", "callout", "step_badge"] {
+            assert!(p.contains(shape), "missing annotation shape {shape}");
+        }
+        assert!(p.contains("@eN") && p.contains("batch"));
+        assert!(p.contains("AvatarToolbarButton") && p.contains("Who's using Chrome?"));
+        assert!(p.contains("--profile-directory="));
     }
 }

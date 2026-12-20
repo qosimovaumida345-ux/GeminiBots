@@ -33,6 +33,11 @@ import java.util.concurrent.atomic.AtomicInteger
 
 object AndroidLocalRuntimeHelpers {
     const val RUNTIME_PORT = 43111
+    const val COMPUTER_SSE_KEEPALIVE_MS = 15_000L
+    const val MAX_STEERING_NOTES = 20
+    const val MAX_STEER_CONTINUATIONS = 5
+    private val ALLOWED_EXECUTION_MODES = setOf("execute", "plan_only")
+    private val ALLOWED_PERMISSION_PROFILES = setOf("ask_every_time", "auto_approve", "full_access")
     private val PC_PROXY_PREFIXES = listOf(
         "/api/computer/",
         "/api/workspaces",
@@ -215,6 +220,431 @@ object AndroidLocalRuntimeHelpers {
         System.arraycopy(suffix, 0, out, prefix.size + payload.size, suffix.size)
         return out
     }
+
+    fun mapAgentEventKind(evType: String): String = when (evType) {
+        "turn_started" -> "turn_thinking"
+        "token_delta" -> "token_delta"
+        "tool_started" -> "tool_started"
+        "tool_finished" -> "tool_completed"
+        "turn_completed" -> "run_completed"
+        "turn_error" -> "run_failed"
+        else -> evType
+    }
+
+    fun buildSseResponseHeaders(keepAlive: Boolean): ByteArray {
+        return buildString {
+            append("HTTP/1.1 200 OK\r\n")
+            append("Content-Type: text/event-stream; charset=utf-8\r\n")
+            append("Cache-Control: no-cache\r\n")
+            append("X-Accel-Buffering: no\r\n")
+            append("Transfer-Encoding: chunked\r\n")
+            append("Access-Control-Allow-Origin: *\r\n")
+            append("Connection: ").append(if (keepAlive) "keep-alive" else "close").append("\r\n\r\n")
+        }.toByteArray(StandardCharsets.US_ASCII)
+    }
+
+    fun buildKeepaliveSseChunk(): ByteArray {
+        return encodeHttpChunk(": keepalive\n\n".toByteArray(StandardCharsets.UTF_8))
+    }
+
+    fun streamComputerOverlaySse(
+        output: OutputStream,
+        initialPayload: JSONObject,
+        isRunning: () -> Boolean,
+        awaitNextHeartbeat: () -> Boolean,
+    ) {
+        output.write(buildSseResponseHeaders(keepAlive = true))
+        output.write(buildChunkedSseFrame("1", "overlay", initialPayload.toString()))
+        output.flush()
+        while (isRunning()) {
+            val proceed = awaitNextHeartbeat()
+            if (!proceed || !isRunning()) break
+            output.write(buildKeepaliveSseChunk())
+            output.flush()
+        }
+        try {
+            output.write("0\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
+            output.flush()
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun buildSteerContinuationPrompt(notes: List<String>): String {
+        val bullets = notes.joinToString("\n") { "- $it" }
+        return "<live_operator_steering>\n$bullets\n</live_operator_steering>\n" +
+            "Apply the operator steering update(s) above immediately and continue the task."
+    }
+
+    fun isValidExecutionMode(mode: String): Boolean = mode in ALLOWED_EXECUTION_MODES
+
+    fun isValidPermissionProfile(profile: String): Boolean = profile in ALLOWED_PERMISSION_PROFILES
+
+    fun buildVoiceTranscribeRequestPayload(body: JSONObject): Pair<JSONObject?, JSONObject?> {
+        val audioBase64 = body.optString("audio_base64", "").trim()
+        if (audioBase64.isEmpty()) {
+            return null to JSONObject()
+                .put("ok", false)
+                .put("error", "audio_base64 is required")
+                .put("code", "invalid_audio")
+        }
+        val format = body.optString("format", "")
+            .ifBlank { body.optString("mime_format", "") }
+            .ifBlank { body.optString("format_hint", "") }
+            .ifBlank { "wav" }
+            .trim()
+        val hintLang = body.optString("hint_lang", "")
+            .ifBlank { body.optString("lang", "") }
+            .ifBlank { body.optString("locale", "") }
+            .trim()
+        val req = JSONObject()
+            .put("audio_base64", audioBase64)
+            .put("format", format)
+        if (hintLang.isNotEmpty()) {
+            req.put("hint_lang", hintLang)
+        }
+        return req to null
+    }
+
+    fun buildVoiceTranscribeUnconfiguredError(): JSONObject {
+        return JSONObject()
+            .put("ok", false)
+            .put("error", "Cloud Whisper STT is not configured. Sign in to Cloud or use on-device Android speech recognition.")
+            .put("code", "stt_unconfigured")
+            .put("offline", true)
+    }
+
+    fun buildVoiceTranscribeFailure(
+        statusCode: Int,
+        message: String,
+        code: String,
+        offline: Boolean,
+    ): JSONObject {
+        return JSONObject()
+            .put("ok", false)
+            .put("error", message.ifBlank { "Speech transcription failed" })
+            .put("code", code)
+            .put("status", statusCode)
+            .put("offline", offline)
+    }
+
+    fun formatVoiceTranscribeSuccess(
+        upstreamJson: JSONObject,
+        defaultUpstream: String = "cloud-whisper",
+    ): JSONObject? {
+        val transcriptObj = upstreamJson.optJSONObject("transcript")
+        val text = upstreamJson.optString("text", "").trim()
+            .ifEmpty { transcriptObj?.optString("text", "")?.trim().orEmpty() }
+            .ifEmpty {
+                val rawTranscript = upstreamJson.opt("transcript")
+                if (rawTranscript is String) rawTranscript.trim() else ""
+            }
+        if (text.isEmpty()) return null
+        val modelUsed = upstreamJson.optString("model_used", "")
+            .ifBlank { transcriptObj?.optString("model_used", "").orEmpty() }
+            .ifBlank { upstreamJson.optString("model", "") }
+            .ifBlank { "@cf/openai/whisper-large-v3-turbo" }
+        val upstream = upstreamJson.optString("provider", "")
+            .ifBlank { upstreamJson.optString("upstream", "") }
+            .ifBlank { transcriptObj?.optString("upstream", "").orEmpty() }
+            .ifBlank { defaultUpstream }
+        val transcript = JSONObject()
+            .put("text", text)
+            .put("model_used", modelUsed)
+            .put("upstream", upstream)
+        return JSONObject()
+            .put("ok", true)
+            .put("transcript", transcript)
+            .put("text", text)
+            .put("upstream", upstream)
+    }
+}
+
+class AndroidRunControlRegistry(
+    private val nowIso: () -> String,
+) {
+    class RunEventItem(
+        val seq: Int,
+        val jsonLine: String,
+    )
+
+    class QueuedRunRecord(
+        val runId: String,
+        val convId: String,
+        val botId: String,
+        val providerId: String,
+        val modelId: String,
+        val prompt: String,
+        val flags: JSONObject,
+        val targetMode: String,
+        val queuedAt: String,
+    )
+
+    class RunSession(
+        val runId: String,
+        val convId: String,
+        val botId: String,
+        val providerId: String,
+        val modelId: String,
+    ) {
+        val seqCounter = AtomicInteger(0)
+        val events = CopyOnWriteArrayList<RunEventItem>()
+        val contentBuf = StringBuilder()
+        val done = AtomicBoolean(false)
+        val canceled = AtomicBoolean(false)
+        val lock = Object()
+        val steeringQueue = ArrayDeque<String>()
+        var steerContinuations: Int = 0
+
+        @Volatile
+        var executionMode: String = "execute"
+
+        @Volatile
+        var permissionProfile: String = "auto_approve"
+
+        @Volatile
+        var status: String = "running"
+
+        @Volatile
+        var pendingChoiceId: String? = null
+
+        @Volatile
+        var resolvedChoice: JSONObject? = null
+    }
+
+    private val sessions = ConcurrentHashMap<String, RunSession>()
+    private val queueLock = Object()
+    private val queuedRuns = ArrayDeque<QueuedRunRecord>()
+
+    fun registerSession(sess: RunSession) {
+        sessions[sess.runId] = sess
+    }
+
+    fun getSession(runId: String): RunSession? = sessions[runId]
+
+    fun activeSessions(): Collection<RunSession> = sessions.values
+
+    fun enqueueRun(record: QueuedRunRecord, sess: RunSession): Int {
+        sess.status = "queued"
+        sessions[sess.runId] = sess
+        val position = synchronized(queueLock) {
+            queuedRuns.addLast(record)
+            queuedRuns.size
+        }
+        return position
+    }
+
+    fun popNextQueuedRun(): QueuedRunRecord? {
+        return synchronized(queueLock) {
+            if (queuedRuns.isEmpty()) null else queuedRuns.removeFirst()
+        }
+    }
+
+    fun isQueued(runId: String): Boolean {
+        return synchronized(queueLock) {
+            queuedRuns.any { it.runId == runId }
+        }
+    }
+
+    fun cancelQueuedRun(runId: String): Boolean {
+        val removed = synchronized(queueLock) {
+            val idx = queuedRuns.indexOfFirst { it.runId == runId }
+            if (idx >= 0) {
+                queuedRuns.removeAt(idx)
+                true
+            } else {
+                false
+            }
+        }
+        if (removed) {
+            sessions[runId]?.let { s ->
+                s.canceled.set(true)
+                s.status = "canceled"
+                appendEvent(s, "run_canceled", "Removed from queue", JSONObject())
+                s.done.set(true)
+                synchronized(s.lock) { s.lock.notifyAll() }
+            }
+        }
+        return removed
+    }
+
+    fun listQueuedRuns(convIdFilter: String? = null): JSONArray {
+        val arr = JSONArray()
+        synchronized(queueLock) {
+            var pos = 0
+            for (item in queuedRuns) {
+                if (!convIdFilter.isNullOrBlank() && item.convId != convIdFilter) continue
+                pos += 1
+                arr.put(
+                    JSONObject()
+                        .put("run_id", item.runId)
+                        .put("conversation_id", item.convId)
+                        .put("bot_id", item.botId)
+                        .put("goal", item.prompt)
+                        .put("position", pos)
+                        .put("queued_at", item.queuedAt)
+                        .put("status", "queued"),
+                )
+            }
+        }
+        return arr
+    }
+
+    fun appendEvent(sess: RunSession, kind: String, summary: String, payload: JSONObject) {
+        val seq = sess.seqCounter.incrementAndGet()
+        val evJson = JSONObject()
+            .put("run_id", sess.runId)
+            .put("seq", seq)
+            .put("timestamp", nowIso())
+            .put("kind", kind)
+            .put("agent_id", sess.botId)
+            .put("tool_call_id", JSONObject.NULL)
+            .put("summary", summary)
+            .put("artifact_id", JSONObject.NULL)
+            .put("payload", payload)
+            .toString()
+        sess.events.add(RunEventItem(seq, evJson))
+        synchronized(sess.lock) {
+            sess.lock.notifyAll()
+        }
+    }
+
+    fun pushSteeringNote(runId: String, rawMessage: String): Triple<Int, String, JSONObject> {
+        val msg = rawMessage.trim()
+        if (msg.isEmpty()) {
+            return Triple(400, "Bad Request", JSONObject().put("ok", false).put("error", "Steering message cannot be empty"))
+        }
+        val sess = sessions[runId]
+        if (sess == null || sess.done.get() || sess.canceled.get()) {
+            return Triple(409, "Conflict", JSONObject().put("ok", false).put("error", "Run is not active for live steering"))
+        }
+        val count = synchronized(sess.lock) {
+            if (sess.steeringQueue.size >= AndroidLocalRuntimeHelpers.MAX_STEERING_NOTES) {
+                sess.steeringQueue.removeFirst()
+            }
+            sess.steeringQueue.addLast(msg)
+            sess.steeringQueue.size
+        }
+        appendEvent(
+            sess,
+            "run_steered",
+            "Steering note queued ($count pending)",
+            JSONObject()
+                .put("queued", true)
+                .put("message", msg)
+                .put("notes", JSONArray().put(msg))
+                .put("steering_count", count),
+        )
+        return Triple(
+            200,
+            "OK",
+            JSONObject()
+                .put("ok", true)
+                .put("run_id", runId)
+                .put("queued", true)
+                .put("steering_count", count),
+        )
+    }
+
+    fun drainSteeringNotes(runId: String): List<String> {
+        val sess = sessions[runId] ?: return emptyList()
+        return synchronized(sess.lock) {
+            if (sess.steeringQueue.isEmpty()) {
+                emptyList()
+            } else {
+                val out = sess.steeringQueue.toList()
+                sess.steeringQueue.clear()
+                out
+            }
+        }
+    }
+
+    fun updateRunPolicy(
+        runId: String,
+        requestedMode: String?,
+        requestedProfile: String?,
+    ): Triple<Int, String, JSONObject> {
+        val sess = sessions[runId]
+            ?: return Triple(404, "Not Found", JSONObject().put("ok", false).put("error", "Run not found"))
+        val cleanMode = requestedMode?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanProfile = requestedProfile?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanMode != null && !AndroidLocalRuntimeHelpers.isValidExecutionMode(cleanMode)) {
+            return Triple(
+                400,
+                "Bad Request",
+                JSONObject().put("ok", false).put("error", "Invalid execution_mode '$cleanMode'"),
+            )
+        }
+        if (cleanProfile != null && !AndroidLocalRuntimeHelpers.isValidPermissionProfile(cleanProfile)) {
+            return Triple(
+                400,
+                "Bad Request",
+                JSONObject().put("ok", false).put("error", "Invalid permission_profile '$cleanProfile'"),
+            )
+        }
+        if (cleanMode != null) sess.executionMode = cleanMode
+        if (cleanProfile != null) sess.permissionProfile = cleanProfile
+        val nextMode = sess.executionMode
+        val nextProfile = sess.permissionProfile
+        appendEvent(
+            sess,
+            "policy_updated",
+            "Policy updated: $nextMode / $nextProfile",
+            JSONObject()
+                .put("execution_mode", nextMode)
+                .put("permission_profile", nextProfile),
+        )
+        return Triple(
+            200,
+            "OK",
+            JSONObject()
+                .put("ok", true)
+                .put("execution_mode", nextMode)
+                .put("permission_profile", nextProfile),
+        )
+    }
+
+    fun registerPendingChoice(runId: String, choiceId: String): Boolean {
+        val sess = sessions[runId] ?: return false
+        sess.pendingChoiceId = choiceId.trim()
+        return true
+    }
+
+    fun submitChoice(runId: String, body: JSONObject): Triple<Int, String, JSONObject> {
+        val choiceId = body.optString("choice_id", "").trim()
+        if (choiceId.isEmpty()) {
+            return Triple(400, "Bad Request", JSONObject().put("ok", false).put("error", "choice_id is required"))
+        }
+        val sess = sessions[runId]
+        if (sess == null || sess.pendingChoiceId != choiceId) {
+            return Triple(
+                404,
+                "Not Found",
+                JSONObject().put("ok", false).put("error", "Pending choice not found or already resolved"),
+            )
+        }
+        val selectedIds = body.optJSONArray("selected_ids") ?: JSONArray()
+        val customText = body.optString("custom_text", "").trim()
+        val answers = body.optJSONArray("answers") ?: JSONArray()
+        val resolved = JSONObject()
+            .put("choice_id", choiceId)
+            .put("selected_ids", selectedIds)
+            .put("custom_text", customText)
+            .put("answers", answers)
+        synchronized(sess.lock) {
+            if (sess.pendingChoiceId != choiceId) {
+                return Triple(
+                    404,
+                    "Not Found",
+                    JSONObject().put("ok", false).put("error", "Pending choice not found or already resolved"),
+                )
+            }
+            sess.pendingChoiceId = null
+            sess.resolvedChoice = resolved
+            sess.lock.notifyAll()
+        }
+        appendEvent(sess, "user_choice_resolved", "User choice submitted", resolved)
+        return Triple(200, "OK", JSONObject().put("ok", true).put("run_id", runId).put("choice_id", choiceId))
+    }
 }
 
 class AndroidLocalRuntimeServer(
@@ -231,27 +661,10 @@ class AndroidLocalRuntimeServer(
     private val running = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
     private val workers = Executors.newCachedThreadPool()
-
-    private class RunEventItem(
-        val seq: Int,
-        val jsonLine: String,
-    )
-
-    private class ActiveRunSession(
-        val runId: String,
-        val convId: String,
-        val botId: String,
-        val providerId: String,
-        val modelId: String,
-    ) {
-        val seqCounter = AtomicInteger(0)
-        val events = CopyOnWriteArrayList<RunEventItem>()
-        val contentBuf = StringBuilder()
-        val done = AtomicBoolean(false)
-        val lock = Object()
-    }
-
-    private val activeRuns = ConcurrentHashMap<String, ActiveRunSession>()
+    private val sseShutdownLock = Object()
+    private val openSseSockets = ConcurrentHashMap.newKeySet<Socket>()
+    private val localRunActive = AtomicBoolean(false)
+    private val runRegistry = AndroidRunControlRegistry { nowIso() }
 
     private fun nowIso(): String {
         val sdf = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
@@ -285,6 +698,16 @@ class AndroidLocalRuntimeServer(
 
     fun stop() {
         running.set(false)
+        synchronized(sseShutdownLock) {
+            sseShutdownLock.notifyAll()
+        }
+        for (sock in openSseSockets) {
+            try {
+                sock.close()
+            } catch (_: Throwable) {
+            }
+        }
+        openSseSockets.clear()
         try {
             serverSocket?.close()
         } catch (_: Throwable) {
@@ -617,14 +1040,19 @@ class AndroidLocalRuntimeServer(
         if (path == "/api/runs" && method == "POST") {
             return handleStartRun(body)
         }
-        if (path == "/api/runs/queue") {
-            return Triple(200, "OK", JSONObject().put("queues", JSONArray()))
+        if (path == "/api/runs/queue" && method == "GET") {
+            val queueArr = runRegistry.listQueuedRuns(query["conversation_id"])
+            return Triple(200, "OK", JSONObject().put("queue", queueArr).put("queues", queueArr))
         }
         if (path == "/api/runs/abort-active" && method == "POST") {
             agentEngine.cancelActiveRun()
             val ids = JSONArray()
-            for (s in activeRuns.values) {
-                if (!s.done.get()) ids.put(s.runId)
+            for (s in runRegistry.activeSessions()) {
+                if (!s.done.get()) {
+                    s.canceled.set(true)
+                    s.status = "canceled"
+                    ids.put(s.runId)
+                }
             }
             return Triple(200, "OK", JSONObject().put("ok", true).put("aborted_runs", ids.length()).put("canceled_run_ids", ids))
         }
@@ -633,33 +1061,110 @@ class AndroidLocalRuntimeServer(
             val segs = rest.split('/')
             val runId = decodeSegment(segs[0])
             if (segs.size == 1 && method == "GET") {
-                val sess = activeRuns[runId]
+                val sess = runRegistry.getSession(runId)
                 val runObj = JSONObject()
                     .put("id", runId)
                     .put("conversation_id", sess?.convId ?: "")
                     .put("bot_id", sess?.botId ?: "direct_model")
-                    .put("status", if (sess?.done?.get() == false) "running" else "completed")
+                    .put("execution_mode", sess?.executionMode ?: "execute")
+                    .put("permission_profile", sess?.permissionProfile ?: "auto_approve")
+                    .put("status", sess?.status ?: "completed")
                     .put("last_seq", sess?.seqCounter?.get() ?: 0)
                     .put("partial_response", sess?.contentBuf?.toString() ?: "")
-                return Triple(200, "OK", JSONObject().put("run", runObj).put("pending_approval", JSONObject.NULL).put("pending_choice", JSONObject.NULL))
+                val pendingChoice = sess?.pendingChoiceId?.let { JSONObject().put("choice_id", it) } ?: JSONObject.NULL
+                return Triple(200, "OK", JSONObject().put("run", runObj).put("pending_approval", JSONObject.NULL).put("pending_choice", pendingChoice))
             }
             if (segs.getOrNull(1) == "cancel" && method == "POST") {
-                agentEngine.cancelActiveRun()
-                activeRuns[runId]?.let { s ->
-                    appendRunEvent(s, "run_canceled", "Canceled by operator", JSONObject())
-                    s.done.set(true)
-                    synchronized(s.lock) { s.lock.notifyAll() }
+                if (runRegistry.cancelQueuedRun(runId)) {
+                    runRegistry.getSession(runId)?.let { s ->
+                        store.recordRunRow(runId, s.convId, s.botId, s.providerId, s.modelId, "canceled", s.contentBuf.toString(), "Canceled by operator")
+                    }
+                    return Triple(200, "OK", JSONObject().put("ok", true).put("removed_from_queue", true))
                 }
+                val sess = runRegistry.getSession(runId)
+                if (sess != null && !sess.done.get()) {
+                    sess.canceled.set(true)
+                    sess.status = "canceled"
+                    agentEngine.cancelActiveRun()
+                    runRegistry.appendEvent(sess, "run_canceled", "Canceled by operator", JSONObject())
+                    store.recordRunRow(runId, sess.convId, sess.botId, sess.providerId, sess.modelId, "canceled", sess.contentBuf.toString(), "Canceled by operator")
+                    sess.done.set(true)
+                    synchronized(sess.lock) { sess.lock.notifyAll() }
+                    return Triple(200, "OK", JSONObject().put("ok", true))
+                }
+                agentEngine.cancelActiveRun()
                 return Triple(200, "OK", JSONObject().put("ok", true))
             }
             if (segs.getOrNull(1) == "events" && segs.getOrNull(2) == "snapshot" && method == "GET") {
-                val sess = activeRuns[runId]
+                val sess = runRegistry.getSession(runId)
                 val arr = JSONArray()
                 sess?.events?.forEach { arr.put(JSONObject(it.jsonLine)) }
                 return Triple(200, "OK", JSONObject().put("events", arr))
             }
-            if (segs.getOrNull(1) == "policy" || segs.getOrNull(1) == "choice" || segs.getOrNull(1) == "steer" || segs.getOrNull(1) == "queue") {
-                return Triple(200, "OK", JSONObject().put("ok", true))
+            if (segs.getOrNull(1) == "steer" && method == "POST") {
+                val message = body.optString("message", "")
+                val localRes = runRegistry.pushSteeringNote(runId, message)
+                if (localRes.first == 200) {
+                    runRegistry.getSession(runId)?.let { s ->
+                        store.appendMessage(s.convId, "user", message.trim())
+                    }
+                    return localRes
+                }
+                if (localRes.first == 400) return localRes
+                val proxied = store.proxyToPairedPc("POST", req.path, body, cloudClient)
+                if (proxied != null) {
+                    return Triple(proxied.first, if (proxied.first in 200..299) "OK" else "Error", proxied.second)
+                }
+                return localRes
+            }
+            if (segs.getOrNull(1) == "policy" && (method == "PATCH" || method == "POST" || method == "PUT")) {
+                val execMode = if (body.has("execution_mode")) body.optString("execution_mode", "") else null
+                val permProfile = if (body.has("permission_profile")) body.optString("permission_profile", "") else null
+                val localRes = runRegistry.updateRunPolicy(runId, execMode, permProfile)
+                if (localRes.first != 404) return localRes
+                val proxied = store.proxyToPairedPc(method, req.path, body, cloudClient)
+                if (proxied != null) {
+                    return Triple(proxied.first, if (proxied.first in 200..299) "OK" else "Error", proxied.second)
+                }
+                return localRes
+            }
+            if (segs.getOrNull(1) == "choice" && method == "POST") {
+                val localRes = runRegistry.submitChoice(runId, body)
+                if (localRes.first != 404) return localRes
+                val proxied = store.proxyToPairedPc("POST", req.path, body, cloudClient)
+                if (proxied != null) {
+                    return Triple(proxied.first, if (proxied.first in 200..299) "OK" else "Error", proxied.second)
+                }
+                return localRes
+            }
+            if (segs.getOrNull(1) == "queue") {
+                if (method == "DELETE") {
+                    val removed = runRegistry.cancelQueuedRun(runId)
+                    if (removed) {
+                        runRegistry.getSession(runId)?.let { s ->
+                            store.recordRunRow(runId, s.convId, s.botId, s.providerId, s.modelId, "canceled", "", "Removed from queue")
+                        }
+                        return Triple(200, "OK", JSONObject().put("ok", true).put("removed", true).put("run_id", runId))
+                    }
+                    val proxied = store.proxyToPairedPc("DELETE", req.path, null, cloudClient)
+                    if (proxied != null) {
+                        return Triple(proxied.first, if (proxied.first in 200..299) "OK" else "Error", proxied.second)
+                    }
+                    return Triple(200, "OK", JSONObject().put("ok", true).put("removed", false).put("run_id", runId))
+                }
+                if (method == "GET") {
+                    val queued = runRegistry.isQueued(runId)
+                    return Triple(200, "OK", JSONObject().put("ok", true).put("run_id", runId).put("queued", queued))
+                }
+                if (method == "POST") {
+                    val sess = runRegistry.getSession(runId)
+                    val queued = runRegistry.isQueued(runId)
+                    return if (sess != null && queued) {
+                        Triple(200, "OK", JSONObject().put("ok", true).put("run_id", runId).put("queued", true).put("status", "queued"))
+                    } else {
+                        Triple(409, "Conflict", JSONObject().put("ok", false).put("error", "Run is not queued"))
+                    }
+                }
             }
             if (segs.getOrNull(1) == "diffs" || segs.getOrNull(1) == "filmstrip") {
                 return Triple(200, "OK", JSONObject().put("diffs", JSONArray()).put("frames", JSONArray()))
@@ -748,6 +1253,9 @@ class AndroidLocalRuntimeServer(
             ttsCallback?.invoke(txt, lang)
             return Triple(200, "OK", JSONObject().put("ok", true).put("spoken_native", true))
         }
+        if (path == "/api/voice/transcribe" && method == "POST") {
+            return handleVoiceTranscribe(body)
+        }
 
         // 9. Memory / Knowledge / Skills / Extensions / Pet / Misc
         if (path == "/api/memory") {
@@ -823,71 +1331,45 @@ class AndroidLocalRuntimeServer(
 
         val userMsgId = store.appendMessage(convId, "user", prompt)
         val runId = "run_m_" + UUID.randomUUID().toString().replace("-", "").take(12)
-        store.recordRunRow(runId, convId, botId, providerId, modelId, "running")
-
-        val sess = ActiveRunSession(runId, convId, botId, providerId, modelId)
-        activeRuns[runId] = sess
-
+        val sess = AndroidRunControlRegistry.RunSession(runId, convId, botId, providerId, modelId)
         val flags = JSONObject()
             .put("goal", body.optBoolean("goal_mode", false))
             .put("boost", body.optBoolean("boost_mode", false))
         val targetMode = if (body.optBoolean("computer_mode", false)) "pc" else "auto"
 
-        workers.execute {
-            agentEngine.runTurn(convId, prompt, botId, targetMode, providerId, modelId, flags) { evType, payload ->
-                when (evType) {
-                    "turn_started" -> {
-                        appendRunEvent(sess, "turn_thinking", "Spark thinking...", payload.put("model", modelId))
-                    }
-                    "token_delta" -> {
-                        val delta = payload.optString("delta", "")
-                        sess.contentBuf.append(delta)
-                        appendRunEvent(sess, "assistant_delta", "", JSONObject().put("delta", delta))
-                    }
-                    "tool_started" -> {
-                        val tName = payload.optString("tool", "tool")
-                        appendRunEvent(sess, "tool_call_started", tName, payload)
-                    }
-                    "tool_finished" -> {
-                        val tName = payload.optString("tool", "tool")
-                        appendRunEvent(sess, "tool_call_finished", tName, payload)
-                    }
-                    "turn_completed" -> {
-                        val finalTxt = payload.optString("content", sess.contentBuf.toString())
-                        store.recordRunRow(runId, convId, botId, providerId, modelId, "completed", finalTxt)
-                        appendRunEvent(
-                            sess,
-                            "run_completed",
-                            "Task completed",
-                            JSONObject()
-                                .put("content", finalTxt)
-                                .put("bot_id", botId)
-                                .put("bot_name", payload.optString("bot_name", "Spark"))
-                                .put("model_id", modelId)
-                                .put("provider_id", providerId),
-                        )
-                        sess.done.set(true)
-                        synchronized(sess.lock) { sess.lock.notifyAll() }
-                    }
-                    "turn_error" -> {
-                        val err = payload.optString("error", "Run failed")
-                        store.recordRunRow(runId, convId, botId, providerId, modelId, "failed", sess.contentBuf.toString(), err)
-                        appendRunEvent(sess, "run_failed", err, JSONObject().put("error", err))
-                        sess.done.set(true)
-                        synchronized(sess.lock) { sess.lock.notifyAll() }
-                    }
-                }
-            }
-            if (!sess.done.get()) {
-                sess.done.set(true)
-                synchronized(sess.lock) { sess.lock.notifyAll() }
-            }
+        val startNow = localRunActive.compareAndSet(false, true)
+        var queuePosition = 0
+        if (startNow) {
+            sess.status = "running"
+            runRegistry.registerSession(sess)
+            store.recordRunRow(runId, convId, botId, providerId, modelId, "running")
+            workers.execute { executeRunSession(sess, prompt, flags, targetMode) }
+        } else {
+            val record = AndroidRunControlRegistry.QueuedRunRecord(
+                runId = runId,
+                convId = convId,
+                botId = botId,
+                providerId = providerId,
+                modelId = modelId,
+                prompt = prompt,
+                flags = flags,
+                targetMode = targetMode,
+                queuedAt = nowIso(),
+            )
+            queuePosition = runRegistry.enqueueRun(record, sess)
+            store.recordRunRow(runId, convId, botId, providerId, modelId, "queued")
+            runRegistry.appendEvent(
+                sess,
+                "run_queued",
+                "Queued at position $queuePosition",
+                JSONObject().put("position", queuePosition).put("conversation_id", convId),
+            )
         }
 
         val resp = JSONObject()
             .put("run_id", runId)
-            .put("status", "running")
-            .put("queued", false)
+            .put("status", if (startNow) "running" else "queued")
+            .put("queued", !startNow)
             .put("conversation_id", convId)
             .put(
                 "user_message",
@@ -899,108 +1381,343 @@ class AndroidLocalRuntimeServer(
                     .put("attachments", JSONArray())
                     .put("created_at", nowIso()),
             )
+        if (!startNow) {
+            resp.put("position", queuePosition)
+        }
         return Triple(200, "OK", resp)
     }
 
-    private fun appendRunEvent(sess: ActiveRunSession, kind: String, summary: String, payload: JSONObject) {
-        val seq = sess.seqCounter.incrementAndGet()
-        val evJson = JSONObject()
-            .put("run_id", sess.runId)
-            .put("seq", seq)
-            .put("timestamp", nowIso())
-            .put("kind", kind)
-            .put("agent_id", sess.botId)
-            .put("tool_call_id", JSONObject.NULL)
-            .put("summary", summary)
-            .put("artifact_id", JSONObject.NULL)
-            .put("payload", payload)
-            .toString()
-        sess.events.add(RunEventItem(seq, evJson))
-        synchronized(sess.lock) {
-            sess.lock.notifyAll()
+    private fun executeRunSession(
+        initialSess: AndroidRunControlRegistry.RunSession,
+        initialPrompt: String,
+        initialFlags: JSONObject,
+        initialTargetMode: String,
+    ) {
+        var curSess = initialSess
+        var curPrompt = initialPrompt
+        var curFlags = initialFlags
+        var curTargetMode = initialTargetMode
+        while (true) {
+            try {
+                runSingleSessionWithSteering(curSess, curPrompt, curFlags, curTargetMode)
+            } catch (t: Throwable) {
+                if (!curSess.done.get()) {
+                    val err = t.message ?: t.javaClass.simpleName
+                    store.recordRunRow(curSess.runId, curSess.convId, curSess.botId, curSess.providerId, curSess.modelId, "failed", curSess.contentBuf.toString(), err)
+                    runRegistry.appendEvent(curSess, "run_failed", err, JSONObject().put("error", err))
+                    curSess.status = "failed"
+                    curSess.done.set(true)
+                    synchronized(curSess.lock) { curSess.lock.notifyAll() }
+                }
+            }
+            val nextRecord = runRegistry.popNextQueuedRun()
+            if (nextRecord == null) {
+                localRunActive.set(false)
+                val lateRecord = runRegistry.popNextQueuedRun()
+                if (lateRecord != null && localRunActive.compareAndSet(false, true)) {
+                    val lateSess = runRegistry.getSession(lateRecord.runId)
+                    if (lateSess != null && !lateSess.canceled.get()) {
+                        lateSess.status = "running"
+                        store.recordRunRow(lateSess.runId, lateSess.convId, lateSess.botId, lateSess.providerId, lateSess.modelId, "running")
+                        curSess = lateSess
+                        curPrompt = lateRecord.prompt
+                        curFlags = lateRecord.flags
+                        curTargetMode = lateRecord.targetMode
+                        continue
+                    }
+                    localRunActive.set(false)
+                }
+                break
+            }
+            val nextSess = runRegistry.getSession(nextRecord.runId)
+            if (nextSess != null && !nextSess.canceled.get()) {
+                nextSess.status = "running"
+                store.recordRunRow(nextSess.runId, nextSess.convId, nextSess.botId, nextSess.providerId, nextSess.modelId, "running")
+                curSess = nextSess
+                curPrompt = nextRecord.prompt
+                curFlags = nextRecord.flags
+                curTargetMode = nextRecord.targetMode
+            }
+        }
+    }
+
+    private fun runSingleSessionWithSteering(
+        sess: AndroidRunControlRegistry.RunSession,
+        initialPrompt: String,
+        flags: JSONObject,
+        targetMode: String,
+    ) {
+        var currentPrompt = initialPrompt
+        while (true) {
+            var turnFailed = false
+            var lastCompletedPayload: JSONObject? = null
+            var lastFinalText = ""
+            agentEngine.runTurn(sess.convId, currentPrompt, sess.botId, targetMode, sess.providerId, sess.modelId, flags) { evType, payload ->
+                val mappedKind = AndroidLocalRuntimeHelpers.mapAgentEventKind(evType)
+                when (evType) {
+                    "turn_started" -> {
+                        runRegistry.appendEvent(sess, mappedKind, "Spark thinking...", payload.put("model", sess.modelId))
+                    }
+                    "token_delta" -> {
+                        val delta = payload.optString("delta", "")
+                        sess.contentBuf.append(delta)
+                        runRegistry.appendEvent(sess, mappedKind, "", JSONObject().put("delta", delta))
+                    }
+                    "tool_started" -> {
+                        val tName = payload.optString("tool", "tool")
+                        runRegistry.appendEvent(sess, mappedKind, tName, payload)
+                    }
+                    "tool_finished" -> {
+                        val tName = payload.optString("tool", "tool")
+                        runRegistry.appendEvent(sess, mappedKind, tName, payload)
+                    }
+                    "screenshot_captured" -> {
+                        runRegistry.appendEvent(sess, "screenshot_captured", "Screen captured", payload)
+                    }
+                    "turn_completed" -> {
+                        lastFinalText = payload.optString("content", sess.contentBuf.toString())
+                        lastCompletedPayload = payload
+                    }
+                    "turn_error" -> {
+                        turnFailed = true
+                        val err = payload.optString("error", "Run failed")
+                        val status = if (sess.canceled.get()) "canceled" else "failed"
+                        if (!sess.done.get()) {
+                            store.recordRunRow(sess.runId, sess.convId, sess.botId, sess.providerId, sess.modelId, status, sess.contentBuf.toString(), err)
+                            val evKind = if (sess.canceled.get()) "run_canceled" else mappedKind
+                            runRegistry.appendEvent(sess, evKind, err, JSONObject().put("error", err))
+                            sess.status = status
+                            sess.done.set(true)
+                            synchronized(sess.lock) { sess.lock.notifyAll() }
+                        }
+                    }
+                }
+            }
+            if (sess.canceled.get()) {
+                runRegistry.drainSteeringNotes(sess.runId)
+                if (!sess.done.get()) {
+                    store.recordRunRow(sess.runId, sess.convId, sess.botId, sess.providerId, sess.modelId, "canceled", sess.contentBuf.toString(), "Canceled by operator")
+                    runRegistry.appendEvent(sess, "run_canceled", "Canceled by operator", JSONObject())
+                    sess.status = "canceled"
+                    sess.done.set(true)
+                    synchronized(sess.lock) { sess.lock.notifyAll() }
+                }
+                return
+            }
+            if (turnFailed) {
+                runRegistry.drainSteeringNotes(sess.runId)
+                return
+            }
+            val pendingNotes = runRegistry.drainSteeringNotes(sess.runId)
+            if (pendingNotes.isNotEmpty() && sess.steerContinuations < AndroidLocalRuntimeHelpers.MAX_STEER_CONTINUATIONS) {
+                sess.steerContinuations += 1
+                runRegistry.appendEvent(
+                    sess,
+                    "run_steered",
+                    "Live operator steering injected (${pendingNotes.size} note(s))",
+                    JSONObject().put("notes", JSONArray(pendingNotes)).put("injected", true),
+                )
+                runRegistry.appendEvent(
+                    sess,
+                    "turn_thinking",
+                    "Applying steering update...",
+                    JSONObject().put("model", sess.modelId),
+                )
+                currentPrompt = AndroidLocalRuntimeHelpers.buildSteerContinuationPrompt(pendingNotes)
+                continue
+            }
+            val finalTxt = lastFinalText.ifEmpty { sess.contentBuf.toString() }
+            store.recordRunRow(sess.runId, sess.convId, sess.botId, sess.providerId, sess.modelId, "completed", finalTxt)
+            runRegistry.appendEvent(
+                sess,
+                AndroidLocalRuntimeHelpers.mapAgentEventKind("turn_completed"),
+                "Task completed",
+                JSONObject()
+                    .put("content", finalTxt)
+                    .put("bot_id", sess.botId)
+                    .put("bot_name", lastCompletedPayload?.optString("bot_name", "Spark") ?: "Spark")
+                    .put("model_id", sess.modelId)
+                    .put("provider_id", sess.providerId),
+            )
+            sess.status = "completed"
+            sess.done.set(true)
+            synchronized(sess.lock) { sess.lock.notifyAll() }
+            return
+        }
+    }
+
+    private fun handleVoiceTranscribe(body: JSONObject): Triple<Int, String, JSONObject> {
+        val (reqPayload, invalidErr) = AndroidLocalRuntimeHelpers.buildVoiceTranscribeRequestPayload(body)
+        if (invalidErr != null || reqPayload == null) {
+            return Triple(
+                400,
+                "Bad Request",
+                invalidErr ?: JSONObject().put("ok", false).put("error", "audio_base64 is required").put("code", "invalid_audio"),
+            )
+        }
+        val jwt = tokenStore.getCloudJwt()
+        if (jwt.isEmpty()) {
+            return Triple(503, "Service Unavailable", AndroidLocalRuntimeHelpers.buildVoiceTranscribeUnconfiguredError())
+        }
+        val base = tokenStore.getCloudBaseUrl().trimEnd('/')
+        val bodyBytes = reqPayload.toString().toByteArray(StandardCharsets.UTF_8)
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL("$base/v1/voice/transcribe").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                setRequestProperty("Authorization", "Bearer $jwt")
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                setRequestProperty("Accept", "application/json")
+                for ((k, v) in tokenStore.buildCloudProofHeaders("POST", "/v1/voice/transcribe", bodyBytes)) {
+                    setRequestProperty(k, v)
+                }
+                connectTimeout = 8_000
+                readTimeout = 35_000
+                doOutput = true
+            }
+            conn.outputStream.use { it.write(bodyBytes) }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val rawTxt = stream?.let { BufferedReader(InputStreamReader(it, StandardCharsets.UTF_8)).readText() }.orEmpty()
+            val parsed = try {
+                if (rawTxt.trim().startsWith("{")) JSONObject(rawTxt) else JSONObject()
+            } catch (_: Throwable) {
+                JSONObject()
+            }
+            if (code in 200..299) {
+                val formatted = AndroidLocalRuntimeHelpers.formatVoiceTranscribeSuccess(parsed)
+                if (formatted != null) {
+                    Triple(200, "OK", formatted)
+                } else {
+                    Triple(
+                        502,
+                        "Bad Gateway",
+                        AndroidLocalRuntimeHelpers.buildVoiceTranscribeFailure(
+                            502,
+                            "Cloud Whisper STT returned an empty transcript",
+                            "stt_empty_transcript",
+                            offline = false,
+                        ),
+                    )
+                }
+            } else {
+                val msg = parsed.optString("error", "").ifBlank { "Cloud Whisper STT HTTP $code" }
+                val errCode = parsed.optString("code", "").ifBlank { "stt_upstream_error" }
+                Triple(
+                    code,
+                    "Error",
+                    AndroidLocalRuntimeHelpers.buildVoiceTranscribeFailure(code, msg, errCode, offline = false),
+                )
+            }
+        } catch (t: Throwable) {
+            Triple(
+                503,
+                "Service Unavailable",
+                AndroidLocalRuntimeHelpers.buildVoiceTranscribeFailure(
+                    503,
+                    "Cloud Whisper STT unreachable: ${t.message ?: t.javaClass.simpleName}",
+                    "stt_offline",
+                    offline = true,
+                ),
+            )
+        } finally {
+            try {
+                conn?.disconnect()
+            } catch (_: Throwable) {
+            }
         }
     }
 
     private fun handleRunEventsSse(socket: Socket, output: OutputStream, runId: String, queryStr: String) {
         socket.soTimeout = 0
-        val q = AndroidLocalRuntimeHelpers.parseQueryParams(queryStr)
-        var lastSeq = q["last_seq"]?.toIntOrNull() ?: 0
-        val sess = activeRuns[runId]
-        val hdr = buildString {
-            append("HTTP/1.1 200 OK\r\n")
-            append("Content-Type: text/event-stream; charset=utf-8\r\n")
-            append("Cache-Control: no-cache\r\n")
-            append("Transfer-Encoding: chunked\r\n")
-            append("Access-Control-Allow-Origin: *\r\n")
-            append("Connection: close\r\n\r\n")
-        }.toByteArray(StandardCharsets.US_ASCII)
-        output.write(hdr)
-        output.flush()
-
-        if (sess == null) {
-            val doneEv = JSONObject()
-                .put("run_id", runId)
-                .put("seq", 1)
-                .put("timestamp", nowIso())
-                .put("kind", "run_completed")
-                .put("summary", "Completed")
-                .put("payload", JSONObject().put("content", ""))
-                .toString()
-            output.write(AndroidLocalRuntimeHelpers.buildChunkedSseFrame("1", null, doneEv))
-            output.write("0\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
+        socket.tcpNoDelay = true
+        openSseSockets.add(socket)
+        try {
+            val q = AndroidLocalRuntimeHelpers.parseQueryParams(queryStr)
+            var lastSeq = q["last_seq"]?.toIntOrNull() ?: 0
+            val sess = runRegistry.getSession(runId)
+            output.write(AndroidLocalRuntimeHelpers.buildSseResponseHeaders(keepAlive = false))
             output.flush()
-            return
-        }
 
-        while (running.get()) {
-            val batch = sess.events.filter { it.seq > lastSeq }
-            for (ev in batch) {
-                output.write(AndroidLocalRuntimeHelpers.buildChunkedSseFrame(ev.seq.toString(), null, ev.jsonLine))
-                lastSeq = ev.seq
+            if (sess == null) {
+                val doneEv = JSONObject()
+                    .put("run_id", runId)
+                    .put("seq", 1)
+                    .put("timestamp", nowIso())
+                    .put("kind", "run_completed")
+                    .put("summary", "Completed")
+                    .put("payload", JSONObject().put("content", ""))
+                    .toString()
+                output.write(AndroidLocalRuntimeHelpers.buildChunkedSseFrame("1", null, doneEv))
+                output.write("0\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
+                output.flush()
+                return
             }
-            if (batch.isNotEmpty()) output.flush()
-            if (sess.done.get() && sess.events.none { it.seq > lastSeq }) {
-                break
-            }
-            var interrupted = false
-            synchronized(sess.lock) {
-                if (!sess.done.get() && sess.events.none { it.seq > lastSeq }) {
-                    try {
-                        sess.lock.wait(10_000L)
-                    } catch (_: InterruptedException) {
-                        interrupted = true
+
+            while (running.get()) {
+                val batch = sess.events.filter { it.seq > lastSeq }
+                for (ev in batch) {
+                    output.write(AndroidLocalRuntimeHelpers.buildChunkedSseFrame(ev.seq.toString(), null, ev.jsonLine))
+                    lastSeq = ev.seq
+                }
+                if (batch.isNotEmpty()) output.flush()
+                if (sess.done.get() && sess.events.none { it.seq > lastSeq }) {
+                    break
+                }
+                var interrupted = false
+                synchronized(sess.lock) {
+                    if (!sess.done.get() && sess.events.none { it.seq > lastSeq }) {
+                        try {
+                            sess.lock.wait(10_000L)
+                        } catch (_: InterruptedException) {
+                            interrupted = true
+                        }
                     }
                 }
+                if (interrupted) break
+                if (sess.events.none { it.seq > lastSeq } && !sess.done.get()) {
+                    output.write(AndroidLocalRuntimeHelpers.buildKeepaliveSseChunk())
+                    output.flush()
+                }
             }
-            if (interrupted) break
-            if (sess.events.none { it.seq > lastSeq } && !sess.done.get()) {
-                output.write(AndroidLocalRuntimeHelpers.encodeHttpChunk(": ping\n\n".toByteArray(StandardCharsets.UTF_8)))
-                output.flush()
-            }
+            output.write("0\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
+            output.flush()
+        } finally {
+            openSseSockets.remove(socket)
         }
-        output.write("0\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
-        output.flush()
     }
 
     private fun handleComputerStreamSse(socket: Socket, output: OutputStream) {
         socket.soTimeout = 0
-        handleSingleShotSse(
-            output,
-            "overlay",
-            AndroidLocalRuntimeHelpers.offlineFallbackJson("/api/computer/overlay-state"),
-        )
+        socket.tcpNoDelay = true
+        openSseSockets.add(socket)
+        try {
+            AndroidLocalRuntimeHelpers.streamComputerOverlaySse(
+                output = output,
+                initialPayload = AndroidLocalRuntimeHelpers.offlineFallbackJson("/api/computer/overlay-state"),
+                isRunning = { running.get() && !socket.isClosed && !Thread.currentThread().isInterrupted },
+                awaitNextHeartbeat = {
+                    synchronized(sseShutdownLock) {
+                        if (!running.get() || socket.isClosed) {
+                            false
+                        } else {
+                            try {
+                                sseShutdownLock.wait(AndroidLocalRuntimeHelpers.COMPUTER_SSE_KEEPALIVE_MS)
+                                running.get() && !socket.isClosed
+                            } catch (_: InterruptedException) {
+                                false
+                            }
+                        }
+                    }
+                },
+            )
+        } finally {
+            openSseSockets.remove(socket)
+        }
     }
 
     private fun handleSingleShotSse(output: OutputStream, eventName: String, payload: JSONObject) {
-        val hdr = buildString {
-            append("HTTP/1.1 200 OK\r\n")
-            append("Content-Type: text/event-stream; charset=utf-8\r\n")
-            append("Cache-Control: no-cache\r\n")
-            append("Transfer-Encoding: chunked\r\n")
-            append("Access-Control-Allow-Origin: *\r\n")
-            append("Connection: close\r\n\r\n")
-        }.toByteArray(StandardCharsets.US_ASCII)
-        output.write(hdr)
+        output.write(AndroidLocalRuntimeHelpers.buildSseResponseHeaders(keepAlive = false))
         output.write(AndroidLocalRuntimeHelpers.buildChunkedSseFrame("1", eventName, payload.toString()))
         output.write("0\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
         output.flush()

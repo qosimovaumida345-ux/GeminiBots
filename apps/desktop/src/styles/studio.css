@@ -275,8 +275,8 @@ h3 {
 .sidebar {
   width: 262px;
   min-width: 262px;
-  background: var(--chrome);
-  border-right: 1px solid var(--border);
+  background: color-mix(in srgb, var(--chrome) 92%, #05070c);
+  border-right: 1px solid color-mix(in srgb, var(--border-strong) 62%, transparent);
   display: flex;
   flex-direction: column;
   padding: 12px 10px;
@@ -436,6 +436,62 @@ select:focus-visible {
 .account-dock:hover {
   border-color: var(--border-strong);
   background: var(--surface-elevated);
+}
+
+.sidebar-profile-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sidebar-profile-row.collapsed {
+  flex-direction: column;
+  align-items: stretch;
+}
+
+.profile-skydive-btn {
+  position: relative;
+  width: 40px;
+  min-width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--border-strong) 75%, transparent);
+  background: color-mix(in srgb, var(--surface) 92%, rgba(38, 129, 245, 0.08));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: border-color 140ms ease, background 140ms ease, transform 120ms ease;
+}
+
+.sidebar-profile-row.collapsed .profile-skydive-btn {
+  width: 100%;
+  min-width: 0;
+  height: 36px;
+}
+
+.profile-skydive-btn:hover {
+  border-color: rgba(155, 227, 251, 0.56);
+  background: rgba(38, 129, 245, 0.16);
+}
+
+.profile-skydive-btn.is-active {
+  border-color: rgba(155, 227, 251, 0.65);
+  background: linear-gradient(145deg, rgba(38, 129, 245, 0.24), rgba(155, 227, 251, 0.12));
+  box-shadow: 0 0 14px rgba(38, 129, 245, 0.28);
+}
+
+.profile-skydive-dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #38bdf8;
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.9);
 }
 
 .avatar-fallback {
@@ -706,8 +762,7 @@ select:focus-visible {
   padding: 6px 13px;
   border-radius: 999px;
   border: 1px solid rgba(186, 230, 253, 0.24);
-  background: rgba(15, 23, 42, 0.88);
-  backdrop-filter: blur(10px);
+  background: rgba(15, 23, 42, 0.94);
   color: #e2e8f0;
   font-family: inherit;
   font-size: 11.5px;
@@ -766,23 +821,25 @@ select:focus-visible {
   font-size: 13.5px;
 }
 
-/* Monochrome Quiet Floating Composer */
+/* Refined Codex Floating Composer */
 .composer-shell {
   position: relative;
   z-index: 46;
   width: 100%;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 18px;
+  background: color-mix(in srgb, var(--surface) 94%, var(--surface-elevated));
+  border: 1px solid color-mix(in srgb, var(--border-strong) 68%, transparent);
+  border-radius: 22px;
   padding: 12px 14px 10px;
   margin-bottom: 12px;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.34);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.05),
+    0 12px 32px rgba(0, 0, 0, 0.36);
   transition: border-color 150ms ease, box-shadow 150ms ease;
   flex-shrink: 0;
 }
 
 .composer-shell:focus-within {
-  border-color: rgba(255, 255, 255, 0.22);
+  border-color: color-mix(in srgb, var(--accent-blue) 42%, rgba(255, 255, 255, 0.24));
 }
 
 .composer-textarea {
@@ -2887,25 +2944,54 @@ select {
 
 .chat-filter-pills {
   display: inline-flex;
-  gap: 4px;
+  gap: 2px;
   padding: 2px;
-  border-radius: 7px;
-  background: var(--surface-muted);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--surface-muted) 88%, transparent);
+  border: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
 }
 
 .chat-filter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   border: none;
   background: transparent;
   color: var(--text-muted);
-  font-size: 10.5px;
-  padding: 2px 7px;
-  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 6px;
+  border-radius: 6px;
   cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.chat-filter-pill:hover {
+  color: var(--text);
 }
 
 .chat-filter-pill.active {
   background: var(--surface-elevated);
   color: var(--text);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+}
+
+.chat-filter-pill.has-attention {
+  color: #93c5fd;
+}
+
+.chat-filter-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.2);
+  color: #bae6fd;
+  font-size: 10px;
+  line-height: 1;
 }
 
 .conv-row-wrap {
@@ -2914,9 +3000,11 @@ select {
   gap: 3px;
   border-radius: 8px;
   padding-right: 4px;
+  transition: background 120ms ease;
 }
 
 .conv-row-wrap:hover .conv-row-actions,
+.conv-row-wrap:focus-within .conv-row-actions,
 .conv-row-wrap.active .conv-row-actions {
   opacity: 1;
 }
@@ -2925,8 +3013,8 @@ select {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  opacity: 0.45;
-  transition: opacity 120ms ease;
+  opacity: 0;
+  transition: opacity 130ms ease;
 }
 
 .conv-action-btn {
@@ -3071,17 +3159,118 @@ select {
 }
 
 .live-os-status-bar {
+  position: relative;
+  overflow: hidden;
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px 10px;
-  padding: 6px 14px;
-  border-bottom: 1px solid rgba(59, 130, 246, 0.28);
-  background: rgba(17, 22, 34, 0.92);
+  margin: 6px 10px 4px;
+  padding: 8px 12px;
+  border-radius: 18px;
+  border: 1px solid color-mix(in srgb, #38bdf8 28%, rgba(255, 255, 255, 0.12));
+  background: color-mix(in srgb, rgba(13, 20, 34, 0.92) 96%, transparent);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 8px 24px rgba(0, 0, 0, 0.28);
   font-size: 12px;
   color: var(--text);
   flex-shrink: 0;
+}
+
+.live-os-status-bar.is-active {
+  border-color: color-mix(in srgb, #38bdf8 46%, rgba(255, 255, 255, 0.14));
+}
+
+.skydive-submission-glow {
+  position: absolute;
+  left: 14px;
+  right: 14px;
+  bottom: 0;
+  height: 2px;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(155, 227, 251, 0.18) 25%,
+    rgba(38, 129, 245, 0.92) 50%,
+    rgba(155, 227, 251, 0.18) 75%,
+    transparent 100%
+  );
+  background-size: 200% 100%;
+  animation: studio-sweep 2.2s linear infinite;
+  pointer-events: none;
+}
+
+.skydive-notice-pill {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 10px;
+  border-radius: 12px;
+  font-size: 11.5px;
+  border: 1px solid color-mix(in srgb, var(--border-strong) 70%, transparent);
+  background: rgba(15, 23, 42, 0.65);
+  color: var(--text);
+}
+
+.skydive-notice-pill.is-uipi {
+  border-color: rgba(248, 113, 113, 0.45);
+  background: rgba(127, 29, 29, 0.28);
+  color: #fecaca;
+}
+
+.skydive-notice-pill.is-takeover {
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(120, 53, 15, 0.26);
+  color: #fde68a;
+}
+
+.skydive-notice-pill.is-degraded {
+  border-color: rgba(96, 165, 250, 0.44);
+  background: rgba(30, 58, 138, 0.26);
+  color: #bae6fd;
+}
+
+.skydive-notice-pill.is-verified {
+  border-color: rgba(52, 211, 153, 0.42);
+  background: rgba(6, 78, 59, 0.26);
+  color: #a7f3d0;
+}
+
+.skydive-notice-pill.is-neutral {
+  border-color: rgba(148, 163, 184, 0.3);
+  background: rgba(30, 41, 59, 0.42);
+  color: #cbd5e1;
+}
+
+.skydive-notice-title {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.skydive-notice-detail {
+  color: color-mix(in srgb, currentColor 76%, transparent);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.full-access-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  min-height: 24px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  color: #bae6fd;
+  background: rgba(38, 129, 245, 0.16);
+  border: 1px solid rgba(155, 227, 251, 0.34);
+  white-space: nowrap;
 }
 
 .live-os-status-main {
@@ -3570,15 +3759,8 @@ html.pet-window-mode #root {
   .bot-sleep-z-1,
   .bot-sleep-z-2,
   .mic-btn.recording,
-  .computer-overlay-root.glow-blue .computer-overlay-edge-frame,
-  .cursor-click-ripple,
-  .cursor-click-ripple-secondary,
-  .cursor-tag-label {
+  .cursor-click-ripple {
     animation: none !important;
-  }
-
-  .cursor-comet-node {
-    display: none !important;
   }
 }
 
@@ -3586,15 +3768,13 @@ html.pet-window-mode #root {
 [data-reduced-motion='true'] .bot-celebrate-burst,
 [data-reduced-motion='true'] .bot-sleep-z-1,
 [data-reduced-motion='true'] .bot-sleep-z-2,
-[data-reduced-motion='true'] .cursor-click-ripple,
-[data-reduced-motion='true'] .cursor-click-ripple-secondary,
-[data-reduced-motion='true'] .cursor-tag-label {
+[data-reduced-motion='true'] .cursor-click-ripple {
   animation: none !important;
 }
-
-[data-reduced-motion='true'] .cursor-comet-node {
-  display: none !important;
+@media (prefers-reduced-motion: reduce) {
+  .cursor-click-ripple { display: none; }
 }
+[data-reduced-motion='true'] .cursor-click-ripple { display: none; }
 
 /* Composer Model Popover Upward Placement */
 .model-popover.model-popover-up {
@@ -3944,49 +4124,78 @@ html.overlay-window-mode #root {
   background: transparent !important;
 }
 
-.computer-overlay-edge-frame {
+.overlay-caption-anchor {
+  max-width: calc(100vw - 24px);
   position: fixed;
-  inset: 0;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
   pointer-events: none;
-  box-sizing: border-box;
-  background: transparent !important;
+  z-index: 12;
 }
 
-.computer-overlay-root.glow-blue .computer-overlay-edge-frame {
-  border: 4px solid rgba(56, 189, 248, 0.92);
-  background: transparent !important;
-  box-shadow:
-    inset 0 0 28px 5px rgba(56, 189, 248, 0.56),
-    inset 0 0 60px 8px rgba(96, 165, 250, 0.28);
-  animation: overlay-blue-pulse 1.9s ease-in-out infinite;
+.overlay-timed-caption {
+  position: relative;
+  overflow: hidden;
+  max-width: min(560px, 84vw);
+  padding: 7px 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(155, 227, 251, 0.36);
+  background: rgba(11, 16, 28, 0.86);
+  backdrop-filter: blur(12px);
+  color: #f0f9ff;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  text-align: center;
+  box-shadow: 0 10px 26px rgba(2, 6, 23, 0.5);
+  pointer-events: none;
 }
 
-@keyframes overlay-blue-pulse {
-  0%, 100% {
-    border-color: rgba(56, 189, 248, 0.76);
-    box-shadow: inset 0 0 24px 3px rgba(37, 99, 235, 0.44), inset 0 0 52px 5px rgba(56, 189, 248, 0.22);
+.overlay-caption-shimmer {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(100deg, transparent 20%, rgba(155, 227, 251, 0.16) 50%, transparent 80%);
+  transform: translateX(-100%);
+  animation: overlay-caption-sheen 2.8s ease-in-out infinite;
+  pointer-events: none;
+}
+
+.overlay-caption-text {
+  position: relative;
+}
+
+@keyframes overlay-caption-sheen {
+  0% {
+    transform: translateX(-100%);
+    opacity: 0;
   }
-  50% {
-    border-color: rgba(125, 211, 252, 0.98);
-    box-shadow: inset 0 0 30px 5px rgba(56, 189, 248, 0.72), inset 0 0 62px 8px rgba(147, 197, 253, 0.32);
+  30% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(100%);
+    opacity: 0;
   }
 }
 
 .computer-overlay-hud {
-  position: fixed;
-  top: 14px;
-  left: 50%;
-  transform: translateX(-50%);
+  max-width: 100%;
+  overflow: hidden;
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  padding: 6px 14px;
+  gap: 6px;
+  padding: 4px 11px;
   border-radius: 999px;
   background: rgba(11, 13, 20, 0.88);
   border: 1px solid rgba(96, 165, 250, 0.35);
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.42);
   color: #f8fafc;
-  font-size: 12px;
+  font-size: 11.5px;
   pointer-events: none;
   white-space: nowrap;
 }
@@ -4022,125 +4231,39 @@ html.overlay-window-mode #root {
   color: #6ee7b7;
 }
 
-.cursor-comet-layer {
-  position: fixed;
-  inset: 0;
-  pointer-events: none;
-  overflow: hidden;
-}
-
-.cursor-comet-node {
-  position: fixed;
-  top: 0;
-  left: 0;
-  width: 20px;
-  height: 20px;
-  border-radius: 50%;
-  pointer-events: none;
-  background: radial-gradient(
-    circle,
-    rgba(96, 165, 250, 0.52) 0%,
-    rgba(59, 130, 246, 0.2) 55%,
-    rgba(59, 130, 246, 0) 100%
-  );
-  will-change: transform, opacity;
-}
-
-.computer-overlay-cursor {
-  position: fixed;
-  top: 0;
-  left: 0;
-  pointer-events: none;
-  display: inline-flex;
-  align-items: flex-start;
-  gap: 4.8px;
-  will-change: transform;
-}
-
-.cursor-pointer-svg {
-  width: 31.2px;
-  height: 31.2px;
-  margin-top: -1px;
-  margin-left: -1px;
-  flex-shrink: 0;
-  overflow: visible;
-  transform-origin: 1px 1px;
-  filter: drop-shadow(0 6px 16px rgba(15, 23, 42, 0.52));
-  will-change: transform;
-}
-
-.cursor-bot-tag {
-  margin-top: 16.8px;
-  padding: 2.4px 9.6px;
+.overlay-verify-mode,
+.overlay-uipi-badge {
+  padding: 2px 8px;
   border-radius: 999px;
-  background: rgba(11, 15, 28, 0.90);
-  border: 1px solid rgba(96, 165, 250, 0.45);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 6px 18px rgba(2, 6, 23, 0.48);
-  color: #f8fafc;
-  font-size: 13.2px;
-  line-height: 1.3;
+  font-size: 11px;
   font-weight: 500;
-  white-space: nowrap;
-  display: inline-flex;
-  align-items: center;
-  gap: 5.5px;
+  background: rgba(38, 129, 245, 0.2);
+  border: 1px solid rgba(155, 227, 251, 0.38);
+  color: #bae6fd;
 }
 
-.cursor-tag-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  flex-shrink: 0;
-  background: #60a5fa;
-  box-shadow: 0 0 8px rgba(96, 165, 250, 0.85);
+.overlay-verify-mode.is-ok {
+  background: rgba(16, 185, 129, 0.2);
+  border-color: rgba(110, 231, 183, 0.38);
+  color: #a7f3d0;
 }
 
-.computer-overlay-cursor.is-typing .cursor-tag-dot {
-  background: #38bdf8;
-}
-
-.computer-overlay-cursor.is-clicking .cursor-tag-dot {
-  background: #93c5fd;
-}
-
-.cursor-tag-label {
-  display: inline-block;
-  animation: cursor-tag-swap 150ms cubic-bezier(0.16, 1, 0.3, 1) both;
-}
-
-@keyframes cursor-tag-swap {
-  0% {
-    opacity: 0.35;
-    transform: translateY(2px);
-  }
-  100% {
-    opacity: 1;
-    transform: translateY(0);
-  }
+.overlay-uipi-badge {
+  background: rgba(30, 58, 138, 0.42);
+  border-color: rgba(96, 165, 250, 0.56);
+  color: #dbeafe;
 }
 
 .cursor-click-ripple {
   position: absolute;
-  top: -16.8px;
-  left: -16.8px;
+  box-sizing: border-box;
+  margin: -16.8px 0 0 -16.8px;
   width: 33.6px;
   height: 33.6px;
   border-radius: 50%;
   border: 2px solid rgba(56, 189, 248, 0.95);
   pointer-events: none;
   animation: overlay-click-ring 460ms cubic-bezier(0.16, 1, 0.3, 1) 1 forwards;
-}
-
-.cursor-click-ripple-secondary {
-  position: absolute;
-  top: -12.8px;
-  left: -12.8px;
-  width: 25.6px;
-  height: 25.6px;
-  border-radius: 50%;
-  border: 1.5px solid rgba(147, 197, 253, 0.92);
-  pointer-events: none;
-  animation: overlay-click-ring 460ms cubic-bezier(0.16, 1, 0.3, 1) 75ms 1 both;
 }
 
 @keyframes overlay-click-ring {
@@ -5233,8 +5356,7 @@ html.overlay-window-mode #root {
   gap: 6px;
   padding: 5px 11px;
   border-radius: 999px;
-  background: rgba(9, 9, 11, 0.86);
-  backdrop-filter: blur(10px);
+  background: rgba(9, 9, 11, 0.92);
   border: 1px solid rgba(255, 255, 255, 0.28);
   color: #ffffff;
   font-size: 12px;
@@ -6600,10 +6722,16 @@ html[data-reduced-motion='true'] .thinking-drawer-content {
   border-radius: 9px;
 }
 
+.sidebar-nav-grid .nav-btn svg {
+  flex-shrink: 0;
+}
+
 .sidebar-nav-grid .nav-btn span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  min-width: 0;
+  line-height: 1.25;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
 }
 
 .sidebar-nav-collapsed {
@@ -6652,13 +6780,12 @@ html[data-reduced-motion='true'] .thinking-drawer-content {
   gap: 8px;
   padding: 9px 11px;
   border-radius: 10px;
-  background: rgba(15, 23, 42, 0.65);
+  background: rgba(15, 23, 42, 0.92);
   border: 1px solid rgba(125, 211, 252, 0.34);
-  backdrop-filter: blur(12px);
 }
 
 .browser-console-errors-panel {
-  backdrop-filter: blur(12px);
+  background: rgba(15, 23, 42, 0.92);
 }
 
 /* ============================================================================
@@ -7094,6 +7221,19 @@ html[data-reduced-motion='true'] [data-winter-theme='true'] .modal-card {
   font-style: italic;
 }
 
+.voice-live-error {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  border-radius: 10px;
+  border: 1px solid rgba(248, 113, 113, 0.42);
+  background: rgba(127, 29, 29, 0.28);
+  color: #fecaca;
+  font-size: 11.5px;
+}
+
 /* OpenAI-Skydive visual emblem, HUD, PiP & touch/mobile parity */
 .skydive-emblem {
   display: inline-block;
@@ -7104,6 +7244,23 @@ html[data-reduced-motion='true'] [data-winter-theme='true'] .modal-card {
 .skydive-emblem.is-animated {
   animation: skydive-cloud-breathe 2.6s ease-in-out infinite;
   transform-origin: center;
+}
+
+.skydive-emblem.is-animated .skydive-petal-rotor {
+  animation: skydive-petal-spin 7.5s linear infinite;
+}
+
+.skydive-emblem.is-active .skydive-petal-rotor {
+  filter: drop-shadow(0 0 3px rgba(155, 227, 251, 0.45));
+}
+
+@keyframes skydive-petal-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 @keyframes skydive-cloud-breathe {
@@ -7149,40 +7306,6 @@ html[data-reduced-motion='true'] [data-winter-theme='true'] .modal-card {
     transform: scaleY(1.15);
     opacity: 1;
   }
-}
-
-.skydive-speculative-ring {
-  position: fixed;
-  top: -18px;
-  left: -18px;
-  width: 36px;
-  height: 36px;
-  border-radius: 50%;
-  border: 2px solid #38bdf8;
-  box-shadow: 0 0 14px rgba(56, 189, 248, 0.7);
-  pointer-events: none;
-  will-change: transform, opacity;
-  animation: skydive-target-pulse 0.9s ease-out infinite;
-}
-
-@keyframes skydive-target-pulse {
-  0% {
-    opacity: 0.95;
-  }
-  100% {
-    opacity: 0.28;
-  }
-}
-
-.skydive-cursor-halo {
-  position: absolute;
-  top: -12px;
-  left: -12px;
-  width: 28px;
-  height: 28px;
-  border-radius: 50%;
-  background: radial-gradient(circle, rgba(255, 255, 255, 0.7) 0%, rgba(56, 189, 248, 0.42) 55%, rgba(37, 99, 235, 0) 100%);
-  pointer-events: none;
 }
 
 .skydive-pip-wrap {
@@ -7240,8 +7363,945 @@ html[data-reduced-motion='true'] [data-winter-theme='true'] .modal-card {
 
 @media (prefers-reduced-motion: reduce) {
   .skydive-emblem.is-animated,
-  .skydive-voice-wave span,
-  .skydive-speculative-ring {
+  .skydive-emblem.is-animated .skydive-petal-rotor,
+  .skydive-submission-glow,
+  .skydive-app-submission-glow,
+  .skydive-voice-wave span {
     animation: none !important;
   }
+}
+
+/* Standalone OpenAI-Skydive Floating App Window (?window=skydive) */
+html.skydive-window-mode,
+html.skydive-window-mode body,
+html.skydive-window-mode #root {
+  background: transparent !important;
+  background-color: rgba(0, 0, 0, 0) !important;
+  overflow: hidden !important;
+  width: 100vw;
+  height: 100vh;
+}
+
+.skydive-window-host {
+  width: 100%;
+  height: 100%;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  background: transparent;
+}
+
+.skydive-standalone-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(5, 8, 15, 0.34);
+  backdrop-filter: blur(4px);
+}
+
+.skydive-stack-root {
+  width: 100%;
+  max-width: 540px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 7px;
+}
+
+.skydive-stack-root.is-collapsed {
+  width: auto;
+}
+
+.skydive-drawer-stack {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.skydive-orb-collapsed {
+  width: 56px;
+  height: 56px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  filter: drop-shadow(0 3px 5px rgba(38, 129, 245, 0.24));
+  transition: transform 140ms ease, filter 140ms ease;
+}
+
+.skydive-orb-collapsed:hover {
+  transform: scale(1.06);
+  filter: drop-shadow(0 3px 6px rgba(55, 167, 251, 0.35));
+}
+
+.skydive-orb-collapsed:active {
+  transform: scale(0.96);
+}
+
+.skydive-orb-collapsed.is-active {
+  filter: drop-shadow(0 0 6px rgba(155, 227, 251, 0.45));
+}
+
+/* TaskPill.xaml + TaskWorkingTitle.xaml (3.6s 3-pass compositor opacity shimmer) */
+.skydive-task-pill {
+  max-width: 100%;
+  min-height: 30px;
+  padding: 3px 6px 3px 12px;
+  border-radius: 15px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: rgba(24, 27, 34, 0.88);
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.44);
+  color: #ebebeb;
+  user-select: none;
+}
+
+.skydive-task-pill-expand {
+  min-width: 0;
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+}
+
+.skydive-working-title-shimmer {
+  position: relative;
+  display: inline-grid;
+  max-width: 280px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.25;
+}
+
+.skydive-wt-pass {
+  grid-area: 1 / 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.skydive-wt-leading {
+  color: transparent;
+  background-image: linear-gradient(90deg, rgba(255, 255, 255, 0.85) 0%, rgba(255, 255, 255, 0.61) 25%, rgba(255, 255, 255, 0) 50%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  animation: skydive-wt-lead 3.6s linear infinite;
+}
+
+.skydive-wt-middle {
+  color: transparent;
+  background-image: linear-gradient(90deg, rgba(255, 255, 255, 0) 0%, rgba(255, 255, 255, 0.61) 25%, rgba(255, 255, 255, 0.85) 50%, rgba(255, 255, 255, 0.61) 75%, rgba(255, 255, 255, 0) 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  animation: skydive-wt-mid 3.6s linear infinite;
+}
+
+.skydive-wt-trailing {
+  color: transparent;
+  background-image: linear-gradient(90deg, rgba(255, 255, 255, 0) 50%, rgba(255, 255, 255, 0.61) 75%, rgba(255, 255, 255, 0.85) 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  animation: skydive-wt-trail 3.6s linear infinite;
+}
+
+@keyframes skydive-wt-lead {
+  0%, 30%, 100% { opacity: 1; }
+  14.8% { opacity: 0.42; }
+}
+
+@keyframes skydive-wt-mid {
+  0%, 18.5%, 48.1%, 100% { opacity: 1; }
+  33.3% { opacity: 0.42; }
+}
+
+@keyframes skydive-wt-trail {
+  0%, 37%, 66.7%, 100% { opacity: 1; }
+  51.9% { opacity: 0.42; }
+}
+
+.skydive-task-pill-stop {
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 50%;
+  background: #ececee;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.skydive-task-pill-stop:hover {
+  background: #d4d4d8;
+}
+
+/* Skydive.xaml + ComposerMaterial.xaml floating frosted capsule */
+.skydive-app-shell {
+  position: relative;
+  width: 100%;
+  max-width: 540px;
+  min-height: 48px;
+  border-radius: 18px;
+  padding: 6px 8px 6px 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: rgba(24, 27, 34, 0.86);
+  backdrop-filter: blur(26px);
+  -webkit-backdrop-filter: blur(26px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    0 18px 46px rgba(0, 0, 0, 0.54);
+  color: #f4f5f7;
+  overflow: visible;
+  transition: background 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.skydive-app-shell:hover {
+  background: linear-gradient(0deg, rgba(255, 255, 255, 0.024), rgba(255, 255, 255, 0.024)), rgba(24, 27, 34, 0.88);
+}
+
+.skydive-app-shell:focus-within {
+  border-color: rgba(155, 227, 251, 0.65);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    0 0 0 2px rgba(38, 129, 245, 0.36),
+    0 20px 52px rgba(0, 0, 0, 0.58);
+}
+
+.skydive-app-shell.is-active {
+  border-color: rgba(155, 227, 251, 0.48);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    0 0 0 2px rgba(38, 129, 245, 0.24),
+    0 22px 58px rgba(0, 0, 0, 0.6);
+}
+
+/* 20x20 floating circular Close button at top-right (-6,-6) per Skydive.xaml */
+.skydive-close-fab {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  z-index: 4;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(44, 44, 44, 0.85);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  cursor: pointer;
+  opacity: 0.72;
+  transition: opacity 120ms ease, background 120ms ease, transform 120ms ease;
+}
+
+.skydive-app-shell:hover .skydive-close-fab,
+.skydive-app-shell:focus-within .skydive-close-fab,
+.skydive-close-fab:hover {
+  opacity: 1;
+}
+
+.skydive-close-fab:hover {
+  background: rgba(58, 58, 60, 0.96);
+  transform: scale(1.06);
+}
+
+.skydive-orb-dock-btn {
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: transform 120ms ease;
+}
+
+.skydive-orb-dock-btn:hover {
+  transform: scale(1.07);
+}
+
+.skydive-capsule-field {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.skydive-stop-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  pointer-events: none;
+  user-select: none;
+}
+
+.skydive-stop-keycap {
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  padding: 2px 4px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.22);
+  color: #ffffff;
+}
+
+.skydive-stop-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: rgba(235, 235, 235, 0.68);
+  white-space: nowrap;
+}
+
+.skydive-capsule-toolbar {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.skydive-telemetry-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  background: rgba(38, 129, 245, 0.2);
+  border: 1px solid rgba(155, 227, 251, 0.34);
+  color: #bae6fd;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.skydive-icon-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.05);
+  color: #e2e8f0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.skydive-icon-btn:hover,
+.skydive-icon-btn.is-on {
+  background: rgba(255, 255, 255, 0.14);
+  border-color: rgba(155, 227, 251, 0.36);
+  color: #ffffff;
+}
+
+.skydive-composer-input {
+  width: 100%;
+  min-height: 24px;
+  max-height: 112px;
+  resize: none;
+  border: none;
+  padding: 4px 2px;
+  background: transparent;
+  color: #f8fafc;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+  outline: none;
+  caret-color: #62b7ff;
+}
+
+.skydive-composer-input::placeholder {
+  color: rgba(235, 235, 235, 0.6);
+}
+
+.skydive-composer-input::selection {
+  background: #3f638b;
+}
+
+/* 24x24 circular Mic + StartingVoice spinner + 4-bar Waveform (Skydive.xaml lines 104-131) */
+.skydive-mic-btn {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.06);
+  color: #ebebeb;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.skydive-mic-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.skydive-mic-btn.is-live {
+  border-color: rgba(155, 227, 251, 0.58);
+  background: rgba(38, 129, 245, 0.28);
+  color: #ffffff;
+}
+
+.skydive-starting-voice {
+  animation: skydive-spin 0.85s linear infinite;
+}
+
+@keyframes skydive-spin {
+  to { transform: rotate(360deg); }
+}
+
+.skydive-mic-waveform {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2.5px;
+  height: 16px;
+}
+
+.skydive-wave-bar {
+  width: 1.5px;
+  height: 16px;
+  border-radius: 0.75px;
+  background: #ffffff;
+  transform-origin: center;
+  transition: transform 80ms ease-out;
+}
+
+.skydive-send-btn,
+.skydive-stop-btn {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 50%;
+  border: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: transform 110ms ease, opacity 120ms ease, background 120ms ease;
+}
+
+.skydive-send-btn {
+  background: #92c7f9;
+  color: #102436;
+}
+
+.skydive-send-btn:hover:not(:disabled) {
+  background: #a9d4fb;
+}
+
+.skydive-send-btn:active:not(:disabled) {
+  background: #76b5ee;
+}
+
+.skydive-send-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.skydive-stop-btn {
+  background: #ececee;
+  color: #202022;
+}
+
+.skydive-stop-btn:hover {
+  background: #d4d4d8;
+}
+
+.skydive-stop-btn:active {
+  background: #bebec4;
+}
+
+.skydive-stop-glyph {
+  width: 9px;
+  height: 9px;
+  border-radius: 1.75px;
+  background: #202022;
+}
+
+.skydive-stop-glyph.is-mini {
+  width: 6px;
+  height: 6px;
+  border-radius: 1.33px;
+}
+
+/* NoticePill.xaml exact colors */
+.skydive-stack-root .skydive-notice-pill {
+  width: 100%;
+  min-height: 32px;
+  padding: 6px 8px 6px 10px;
+  border-radius: 14px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: #37393b;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.42);
+  color: #ebebeb;
+  font-size: 12px;
+}
+
+.skydive-notice-icon {
+  flex-shrink: 0;
+  color: #9b9c9d;
+}
+
+.skydive-notice-body {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+
+.skydive-notice-verdict {
+  color: #ebebeb;
+  font-weight: 500;
+}
+
+.skydive-notice-blocked {
+  color: #ff8487;
+  font-weight: 600;
+}
+
+.skydive-notice-reason {
+  color: #9b9c9d;
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.skydive-notice-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 20px;
+  height: 20px;
+  padding: 0 9px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.08);
+  color: #ebebeb;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  margin-left: auto;
+  flex-shrink: 0;
+  text-decoration: none;
+}
+
+.skydive-notice-action-btn.is-primary {
+  background: #92c7f9;
+  border-color: #92c7f9;
+  color: #102436;
+}
+
+.skydive-notice-action-btn.is-primary:hover {
+  background: #a9d4fb;
+}
+
+.skydive-running-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.skydive-steer-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: none;
+  background: #92c7f9;
+  color: #102436;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+/* Welcome.xaml Screen Recording & Voice Card */
+.skydive-permissions-card {
+  width: 100%;
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: rgba(24, 27, 34, 0.94);
+  backdrop-filter: blur(22px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.48);
+}
+
+.skydive-permissions-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  color: #ebebeb;
+}
+
+.skydive-permissions-sub {
+  margin: 2px 0 0;
+  font-size: 11.5px;
+  color: #9b9c9d;
+}
+
+.skydive-permissions-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.skydive-welcome-icon {
+  color: #92c7f9;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  flex-shrink: 0;
+}
+
+.skydive-check-success {
+  color: #34d399;
+}
+
+.skydive-permissions-meta {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+
+.skydive-permissions-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: #f1f5f9;
+}
+
+.skydive-permissions-state {
+  font-size: 11px;
+  color: #9b9c9d;
+}
+
+.skydive-permissions-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.skydive-permissions-footer {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.mobile-mesh-remote-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  margin: 6px 10px 4px;
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.9);
+  border: 1px solid rgba(125, 211, 252, 0.28);
+  font-size: 12px;
+}
+
+.studio-root.is-android-mobile .global-workspace-bar {
+  gap: 6px;
+  padding: 6px 10px;
+}
+
+.skydive-options-menu,
+.skydive-feedback-sheet {
+  width: 100%;
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: rgba(24, 27, 34, 0.94);
+  backdrop-filter: blur(22px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.48);
+}
+
+.skydive-option-group {
+  display: grid;
+  gap: 4px;
+}
+
+.skydive-option-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: rgba(180, 198, 222, 0.72);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.skydive-option-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.skydive-option-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 24px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.05);
+  color: rgba(241, 245, 249, 0.82);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.skydive-option-pill.active {
+  background: #92c7f9;
+  border-color: #92c7f9;
+  color: #102436;
+  font-weight: 600;
+}
+
+.skydive-option-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.skydive-menu-row-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  color: #e2e8f0;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.skydive-menu-row-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.skydive-menu-row-btn.is-danger {
+  color: #fca5a5;
+}
+
+.skydive-feedback-header,
+.skydive-feedback-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.skydive-feedback-textarea {
+  width: 100%;
+  resize: none;
+  border-radius: 10px;
+  padding: 7px 9px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.05);
+  color: #f8fafc;
+  font-family: inherit;
+  font-size: 12px;
+  outline: none;
+}
+
+.skydive-session-id {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: rgba(180, 198, 222, 0.72);
+}
+
+.skydive-app-pip {
+  width: 100%;
+  max-height: 158px;
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid rgba(155, 227, 251, 0.28);
+  background: rgba(6, 10, 18, 0.92);
+  display: flex;
+  justify-content: center;
+}
+
+.skydive-action-feed {
+  display: grid;
+  gap: 4px;
+  max-height: 98px;
+  overflow-y: auto;
+  padding: 6px 10px;
+  border-radius: 12px;
+  background: rgba(20, 24, 32, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.skydive-action-step {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: rgba(226, 232, 240, 0.85);
+}
+
+.skydive-step-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: rgba(148, 163, 184, 0.6);
+  flex-shrink: 0;
+}
+
+.skydive-step-dot.is-live {
+  background: #9be3fb;
+  box-shadow: 0 0 8px rgba(155, 227, 251, 0.9);
+}
+
+.skydive-step-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Skydive.xaml SubmissionGlow (120x2px centered white shimmer) */
+.skydive-app-submission-glow {
+  position: absolute;
+  left: 50%;
+  bottom: 1px;
+  width: 120px;
+  height: 2px;
+  margin-left: -60px;
+  border-radius: 1px;
+  background: linear-gradient(90deg, rgba(255, 255, 255, 0) 0%, rgba(255, 255, 255, 0.58) 50%, rgba(255, 255, 255, 0) 100%);
+  animation: skydive-glow-glide 1.8s ease-in-out infinite;
+  pointer-events: none;
+}
+
+@keyframes skydive-glow-glide {
+  0%, 100% {
+    transform: translateX(-80px);
+    opacity: 0.45;
+  }
+  50% {
+    transform: translateX(80px);
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skydive-wt-leading,
+  .skydive-wt-middle,
+  .skydive-wt-trailing,
+  .skydive-starting-voice,
+  .skydive-app-submission-glow {
+    animation: none !important;
+  }
+}
+
+html[data-reduced-motion="true"] .skydive-wt-leading,
+html[data-reduced-motion="true"] .skydive-wt-middle,
+html[data-reduced-motion="true"] .skydive-wt-trailing,
+html[data-reduced-motion="true"] .skydive-starting-voice,
+html[data-reduced-motion="true"] .skydive-app-submission-glow {
+  animation: none !important;
+}
+
+/* Keep the composer reachable when the monitor or translated cards are short. */
+.skydive-stack-root {
+  min-height: 0;
+  max-height: 100%;
+}
+.skydive-stack-root > * { flex-shrink: 0; }
+.skydive-stack-root > :is(.skydive-drawer-stack, .skydive-permissions-card, .skydive-options-menu, .skydive-feedback-sheet) {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.skydive-permissions-meta { overflow-wrap: anywhere; }
+.skydive-permissions-footer button:disabled { cursor: wait; opacity: .65; }
+.skydive-window-host button:focus-visible { outline: 2px solid #92c7f9; outline-offset: 2px; }
+@media (max-width: 480px) {
+  .skydive-stack-root .skydive-telemetry-pill, .skydive-steer-btn span { display: none; }
+  .skydive-stack-root .skydive-permissions-row { gap: 6px; padding: 8px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .skydive-stack-root *, .overlay-timed-caption * { animation: none !important; transition: none !important; }
+}
+
+@media (max-width: 480px) {
+  .skydive-option-footer { display: grid; grid-template-columns: 1fr; gap: 4px; }
+  .skydive-option-footer .skydive-menu-row-btn { justify-content: flex-start; }
+  .skydive-feedback-footer > button { margin-left: auto; }
+}
+.skydive-session-id code { user-select: text; }
+.skydive-stack-root .skydive-notice-reason { white-space: normal; overflow-wrap: anywhere; max-height: 4.5em; overflow-y: auto; }
+
+/* The capsule supplies the focus ring, so the textarea needs no second outline. */
+.skydive-app-shell .skydive-composer-input:focus-visible { outline: none !important; }
+.skydive-app-shell.is-active:not(:focus-within) {
+  border-color: rgba(155, 227, 251, .38);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .12), 0 8px 24px rgba(0, 0, 0, .32);
 }

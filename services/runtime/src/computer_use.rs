@@ -8,27 +8,374 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AnnotationShape {
-    pub kind: String, // "circle" | "arrow" | "box" | "caption" | "step_badge"
-    #[serde(default)]
+    pub kind: String, // "spotlight" | "circle" | "box" | "arrow" | "callout" | "step_badge" | "caption"
     pub x: i32,
-    #[serde(default)]
     pub y: i32,
-    #[serde(default)]
     pub width: i32,
-    #[serde(default)]
     pub height: i32,
-    #[serde(default)]
     pub x2: i32,
-    #[serde(default)]
     pub y2: i32,
-    #[serde(default)]
     pub label: String,
-    #[serde(default)]
     pub color: String,
-    #[serde(default = "default_annotation_ttl_ms")]
     pub ttl_ms: u64,
+    pub created_at_ms: u64,
+    pub step_number: Option<u32>,
+}
+
+pub fn normalize_annotation_kind(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "spotlight" | "highlight" | "dim" => "spotlight",
+        "circle" | "ring" | "oval" => "circle",
+        "arrow" | "pointer" => "arrow",
+        "callout" | "tooltip" | "bubble" => "callout",
+        "step_badge" | "step" | "badge" => "step_badge",
+        "caption" | "text" => "caption",
+        _ => "box",
+    }
+}
+
+pub fn is_annotation_expired(ann: &AnnotationShape, now_ms: u64) -> bool {
+    ann.ttl_ms > 0 && ann.created_at_ms > 0 && now_ms >= ann.created_at_ms.saturating_add(ann.ttl_ms)
+}
+
+impl Serialize for AnnotationShape {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let norm_kind = normalize_annotation_kind(&self.kind);
+        let mut st = serializer.serialize_struct("AnnotationShape", 15)?;
+        st.serialize_field("kind", norm_kind)?;
+        st.serialize_field("shape", norm_kind)?;
+        st.serialize_field("x", &self.x)?;
+        st.serialize_field("y", &self.y)?;
+        st.serialize_field("w", &self.width)?;
+        st.serialize_field("width", &self.width)?;
+        st.serialize_field("h", &self.height)?;
+        st.serialize_field("height", &self.height)?;
+        st.serialize_field("x2", &self.x2)?;
+        st.serialize_field("to_x", &self.x2)?;
+        st.serialize_field("y2", &self.y2)?;
+        st.serialize_field("to_y", &self.y2)?;
+        st.serialize_field("label", &self.label)?;
+        st.serialize_field("color", &self.color)?;
+        st.serialize_field("ttl_ms", &self.ttl_ms)?;
+        st.serialize_field("created_at_ms", &self.created_at_ms)?;
+        st.serialize_field("step_number", &self.step_number)?;
+        st.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for AnnotationShape {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct AnnotationShapeWire {
+            #[serde(default)]
+            kind: Option<String>,
+            #[serde(default)]
+            shape: Option<String>,
+            #[serde(default)]
+            x: i32,
+            #[serde(default)]
+            y: i32,
+            #[serde(default)]
+            w: Option<i32>,
+            #[serde(default)]
+            width: Option<i32>,
+            #[serde(default)]
+            h: Option<i32>,
+            #[serde(default)]
+            height: Option<i32>,
+            #[serde(default)]
+            x2: Option<i32>,
+            #[serde(default)]
+            to_x: Option<i32>,
+            #[serde(default)]
+            y2: Option<i32>,
+            #[serde(default)]
+            to_y: Option<i32>,
+            #[serde(default)]
+            label: String,
+            #[serde(default)]
+            color: String,
+            #[serde(default = "default_annotation_ttl_ms")]
+            ttl_ms: u64,
+            #[serde(default)]
+            created_at_ms: u64,
+            #[serde(default)]
+            step_number: Option<u32>,
+        }
+        let wire = AnnotationShapeWire::deserialize(deserializer)?;
+        let raw_kind = wire
+            .kind
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| wire.shape.as_deref().filter(|s| !s.trim().is_empty()))
+            .unwrap_or("box");
+        let color = if wire.color.trim().is_empty() {
+            "#00f0ff".to_string()
+        } else {
+            wire.color
+        };
+        Ok(Self {
+            kind: normalize_annotation_kind(raw_kind).to_string(),
+            x: wire.x,
+            y: wire.y,
+            width: wire.w.or(wire.width).unwrap_or(0),
+            height: wire.h.or(wire.height).unwrap_or(0),
+            x2: wire.x2.or(wire.to_x).unwrap_or(0),
+            y2: wire.y2.or(wire.to_y).unwrap_or(0),
+            label: wire.label,
+            color,
+            ttl_ms: if wire.ttl_ms == 0 {
+                default_annotation_ttl_ms()
+            } else {
+                wire.ttl_ms
+            },
+            created_at_ms: wire.created_at_ms,
+            step_number: wire.step_number,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OverlayCaption {
+    pub id: String,
+    pub text: String,
+    pub duration_ms: u64,
+    pub created_at_ms: u64,
+    pub tone: String,
+}
+
+pub const CAPTION_MIN_MS: u64 = 3_000;
+pub const CAPTION_MAX_MS: u64 = 12_000;
+pub const CAPTION_DYNAMIC_MIN_MS: u64 = 5_000;
+pub const CAPTION_DYNAMIC_MAX_MS: u64 = 10_000;
+
+/// Clamps explicit durations to `3000..=12000` ms, or dynamically scales `5000..=10000` ms by text length.
+pub fn compute_caption_duration_ms(text: &str, requested_ms: Option<u64>) -> u64 {
+    match requested_ms {
+        Some(ms) if ms > 0 => ms.clamp(CAPTION_MIN_MS, CAPTION_MAX_MS),
+        _ => {
+            let chars = text.trim().chars().count() as u64;
+            CAPTION_DYNAMIC_MIN_MS
+                .saturating_add(chars.saturating_mul(45))
+                .clamp(CAPTION_DYNAMIC_MIN_MS, CAPTION_DYNAMIC_MAX_MS)
+        }
+    }
+}
+
+pub fn normalize_caption_tone(tone: &str) -> &'static str {
+    match tone.trim().to_ascii_lowercase().as_str() {
+        "action" | "working" => "action",
+        "warning" | "warn" => "warning",
+        "success" | "ok" | "done" => "success",
+        "error" | "danger" => "error",
+        _ => "info",
+    }
+}
+
+pub fn is_caption_expired(caption: &OverlayCaption, now_ms: u64) -> bool {
+    now_ms >= caption.created_at_ms.saturating_add(caption.duration_ms.max(1))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SteerInstruction {
+    pub id: String,
+    pub message: String,
+    pub source: String, // "voice" | "text"
+    #[serde(default)]
+    pub run_id: Option<String>,
+    pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CursorMotionProfile {
+    pub speed: &'static str,
+    pub duration_ms: u64,
+    pub steps: u32,
+}
+
+pub fn cursor_motion_profile(speed: &str) -> CursorMotionProfile {
+    match normalize_cursor_speed(speed) {
+        "deliberate" => CursorMotionProfile {
+            speed: "deliberate",
+            duration_ms: 360,
+            steps: 24,
+        },
+        "instant" => CursorMotionProfile {
+            speed: "instant",
+            duration_ms: 0,
+            steps: 1,
+        },
+        _ => CursorMotionProfile {
+            speed: "guided",
+            duration_ms: 210,
+            steps: 15,
+        },
+    }
+}
+
+/// Cubic ease-out easing curve: `1 - (1 - t)^3`.
+pub fn ease_out_cubic(t: f64) -> f64 {
+    let c = t.clamp(0.0, 1.0);
+    let inv = 1.0 - c;
+    1.0 - inv * inv * inv
+}
+
+/// Evaluates a 2D cubic Bezier curve at parameter `u` in `0.0..=1.0`.
+pub fn eval_cubic_bezier_point(
+    p0: (f64, f64),
+    p1: (f64, f64),
+    p2: (f64, f64),
+    p3: (f64, f64),
+    u: f64,
+) -> (f64, f64) {
+    let t = u.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    let inv2 = inv * inv;
+    let t2 = t * t;
+    let w0 = inv2 * inv;
+    let w1 = 3.0 * inv2 * t;
+    let w2 = 3.0 * inv * t2;
+    let w3 = t2 * t;
+    (
+        w0 * p0.0 + w1 * p1.0 + w2 * p2.0 + w3 * p3.0,
+        w0 * p0.1 + w1 * p1.1 + w2 * p2.1 + w3 * p3.1,
+    )
+}
+
+/// Generates a curved cubic-Bezier path with ease-out timing from `start` to `end`.
+pub fn compute_cubic_bezier_cursor_path(
+    start: (i32, i32),
+    end: (i32, i32),
+    steps: u32,
+) -> Vec<(i32, i32)> {
+    if steps <= 1 || start == end {
+        return vec![end];
+    }
+    let dx = (end.0 - start.0) as f64;
+    let dy = (end.1 - start.1) as f64;
+    let dist = (dx * dx + dy * dy).sqrt();
+    if dist < 2.0 {
+        return vec![end];
+    }
+    let nx = -dy / dist;
+    let ny = dx / dist;
+    let arc = (dist * 0.14).clamp(6.0, 64.0);
+    let sign = if (dx * 0.5 + dy) >= 0.0 { 1.0 } else { -1.0 };
+    let p0 = (start.0 as f64, start.1 as f64);
+    let p3 = (end.0 as f64, end.1 as f64);
+    let p1 = (
+        p0.0 + dx * 0.30 + nx * arc * sign,
+        p0.1 + dy * 0.30 + ny * arc * sign,
+    );
+    let p2 = (
+        p0.0 + dx * 0.72 + nx * (arc * 0.45) * sign,
+        p0.1 + dy * 0.72 + ny * (arc * 0.45) * sign,
+    );
+    let mut out = Vec::with_capacity(steps as usize);
+    for i in 1..=steps {
+        if i == steps {
+            out.push(end);
+        } else {
+            let eased = ease_out_cubic((i as f64) / (steps as f64));
+            let (bx, by) = eval_cubic_bezier_point(p0, p1, p2, p3, eased);
+            out.push((bx.round() as i32, by.round() as i32));
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorMoveOutcome {
+    Completed {
+        steps_run: usize,
+        final_pos: (i32, i32),
+    },
+    Interrupted {
+        reason: &'static str, // "takeover" | "abort" | "steer"
+        steps_run: usize,
+        stopped_pos: (i32, i32),
+    },
+}
+
+/// Checks drift against both previous sent point and target point so async OS pointer updates don't false-trigger takeover.
+pub fn is_step_cursor_drift_takeover(
+    prev_sent: (i32, i32),
+    target_step: (i32, i32),
+    actual: (i32, i32),
+    threshold_px: i32,
+) -> bool {
+    detect_physical_mouse_takeover(prev_sent, actual, threshold_px)
+        && detect_physical_mouse_takeover(target_step, actual, threshold_px)
+}
+
+/// Runs interpolation steps checking abort, steer_pending, and physical takeover BEFORE every step.
+pub fn run_cursor_interpolation_steps<FT, FE>(
+    path: &[(i32, i32)],
+    step_sleep_ms: u64,
+    abort_flag: Option<&AtomicBool>,
+    steer_pending: Option<&AtomicBool>,
+    mut check_takeover: FT,
+    mut emit_step: FE,
+) -> Result<CursorMoveOutcome>
+where
+    FT: FnMut(usize, (i32, i32)) -> bool,
+    FE: FnMut(usize, (i32, i32)) -> Result<()>,
+{
+    let total = path.len();
+    if total == 0 {
+        return Ok(CursorMoveOutcome::Completed {
+            steps_run: 0,
+            final_pos: (0, 0),
+        });
+    }
+    let sleep_cap = step_sleep_ms.min(15);
+    let started = std::time::Instant::now();
+    let mut last_pos = path[0];
+    for (idx, &pos) in path.iter().enumerate() {
+        if abort_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+            return Ok(CursorMoveOutcome::Interrupted {
+                reason: "abort",
+                steps_run: idx,
+                stopped_pos: last_pos,
+            });
+        }
+        if steer_pending.is_some_and(|f| f.load(Ordering::Acquire)) {
+            return Ok(CursorMoveOutcome::Interrupted {
+                reason: "steer",
+                steps_run: idx,
+                stopped_pos: last_pos,
+            });
+        }
+        if check_takeover(idx, pos) {
+            return Ok(CursorMoveOutcome::Interrupted {
+                reason: "takeover",
+                steps_run: idx,
+                stopped_pos: last_pos,
+            });
+        }
+        emit_step(idx, pos)?;
+        last_pos = pos;
+        if idx + 1 < total && sleep_cap > 0 {
+            let deadline = std::time::Duration::from_millis(sleep_cap * (idx + 1) as u64);
+            std::thread::sleep(deadline.saturating_sub(started.elapsed()));
+        }
+    }
+    Ok(CursorMoveOutcome::Completed {
+        steps_run: total,
+        final_pos: last_pos,
+    })
+}
+
+pub fn is_uia_ref_token(s: &str) -> bool {
+    let norm = crate::skydive_native::normalize_uia_ref_id(s);
+    if let Some(rest) = norm.strip_prefix('e') {
+        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+    } else {
+        false
+    }
 }
 
 fn default_annotation_ttl_ms() -> u64 {
@@ -36,7 +383,73 @@ fn default_annotation_ttl_ms() -> u64 {
 }
 
 fn default_cursor_speed() -> String {
-    "instant".into()
+    "guided".into()
+}
+
+pub const TAKEOVER_PAUSED_PREFIX: &str = "Paused: user took over physical mouse/keyboard";
+pub const UIPI_BLOCKED_MSG: &str =
+    "Blocked by Windows UIPI (elevated window): focus a non-elevated window or retry via UIA";
+pub const VERIFY_LUMA_DIFF_THRESHOLD: f32 = 0.008;
+
+/// Normalizes Skydive cursor speed supporting 3 modes (`deliberate`, `guided` default, `instant`).
+pub fn normalize_cursor_speed(speed: &str) -> &'static str {
+    match speed.trim().to_ascii_lowercase().as_str() {
+        "deliberate" | "slow" => "deliberate",
+        "default" | "guided" | "normal" => "guided",
+        "fastest" | "instant" | "fast" => "instant",
+        _ => "guided",
+    }
+}
+
+/// Computes `out_w / phys_w` scale factor keeping image-space to screen-space conversions synchronized.
+pub fn compute_frame_capture_scale(out_w: u32, phys_w: u32) -> f64 {
+    if phys_w > 0 && out_w > 0 {
+        (out_w as f64) / (phys_w as f64)
+    } else {
+        1.0
+    }
+}
+
+/// Evaluates whether a desktop action produced a real observable effect.
+pub fn evaluate_post_action_verification(
+    luma_diff: f32,
+    hwnd_changed: bool,
+    title_changed: bool,
+    uia_value_changed: bool,
+) -> (bool, &'static str, &'static str) {
+    if uia_value_changed {
+        (true, "uia", "verified_uia_change")
+    } else if hwnd_changed || title_changed {
+        (true, "window_change", "verified_window_change")
+    } else if luma_diff >= VERIFY_LUMA_DIFF_THRESHOLD {
+        (true, "luma_diff", "verified_visual_change")
+    } else {
+        (false, "luma_diff", "no_visual_change")
+    }
+}
+
+pub fn is_uipi_error_message(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    low.contains("uipi") || low.contains("error_access_denied")
+}
+
+pub fn is_mutating_desktop_action(action: &str) -> bool {
+    matches!(
+        action,
+        "click"
+            | "double_click"
+            | "right_click"
+            | "drag"
+            | "type_text"
+            | "set_text"
+            | "press_key"
+            | "hotkey"
+            | "scroll"
+            | "glide_scroll"
+            | "launch_app"
+            | "open_url"
+            | "search_web"
+    )
 }
 
 /// Computes normalized mean absolute luma difference (0.0..=1.0) between two 16x16 grids.
@@ -93,6 +506,50 @@ pub fn compute_luma_grid_rgba(
 /// Samples a crisp 48x30 (1,440-cell) Skydive perceptual luma signature from RGBA pixels.
 pub fn compute_luma_grid_48x30_rgba(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
     compute_luma_grid_rgba(rgba, width, height, 48, 30)
+}
+
+pub const DHASH_DEDUP_MAX_HAMMING: u32 = 2;
+
+/// Computes a 64-bit horizontal difference perceptual hash (dHash) from a 9x8 BT.601 luma sample.
+pub fn compute_dhash_8x8_rgba(rgba: &[u8], width: u32, height: u32) -> u64 {
+    if width == 0 || height == 0 || rgba.len() < 4 {
+        return 0;
+    }
+    let luma = compute_luma_grid_rgba(rgba, width, height, 9, 8);
+    let mut hash = 0u64;
+    for y in 0..8usize {
+        let row = y * 9;
+        for x in 0..8usize {
+            if luma[row + x] > luma[row + x + 1] {
+                hash |= 1u64 << (y * 8 + x);
+            }
+        }
+    }
+    hash
+}
+
+pub fn dhash_hamming_distance(a: u64, b: u64) -> u32 {
+    (a ^ b).count_ones()
+}
+
+/// UIA-first + 8x8 dHash frame dedup decision for skipping redundant Vision API calls.
+pub fn should_skip_vision_request(
+    uia_verified: bool,
+    prev_hwnd: isize,
+    cur_hwnd: isize,
+    prev_dhash: Option<u64>,
+    cur_dhash: u64,
+    max_hamming: u32,
+) -> (bool, &'static str) {
+    if uia_verified {
+        return (true, "uia_verified");
+    }
+    if let Some(prev) = prev_dhash {
+        if prev_hwnd == cur_hwnd && dhash_hamming_distance(prev, cur_dhash) <= max_hamming {
+            return (true, "dhash_unchanged");
+        }
+    }
+    (false, "frame_changed")
 }
 
 /// Computes normalized mean absolute luma difference (0.0..=1.0) across equal-sized luma grids.
@@ -353,6 +810,20 @@ pub struct SkydiveFrameSnapshot {
     pub window_title: String,
     pub hwnd: isize,
     pub captured_at: String,
+    #[serde(default)]
+    pub frame_seq: u64,
+    #[serde(default)]
+    pub origin_x: i32,
+    #[serde(default)]
+    pub origin_y: i32,
+    #[serde(default = "default_capture_scale")]
+    pub capture_scale: f64,
+    #[serde(default)]
+    pub source_width: u32,
+    #[serde(default)]
+    pub source_height: u32,
+    #[serde(default)]
+    pub dhash: u64,
 }
 
 /// Returns true when physical cursor drifted further than `threshold_px` from expected agent cursor.
@@ -398,6 +869,8 @@ pub struct BotComputerState {
     pub capture_scale: f64,
     #[serde(default = "default_capture_coord_space")]
     pub capture_coord_space: String,
+    #[serde(default)]
+    pub click_at_ms: u64,
     pub cursor_action: String, // "idle" | "move" | "click" | "type" | "key" | "scroll" | "plan"
     pub action_badge: String,
     pub active_bot_name: String,
@@ -451,6 +924,30 @@ pub struct BotComputerState {
     pub speculative_target_y: Option<i32>,
     #[serde(default)]
     pub live_transcript: Option<String>,
+    #[serde(default)]
+    pub frame_seq: u64,
+    #[serde(default)]
+    pub uipi_blocked: bool,
+    #[serde(default)]
+    pub notice_kind: Option<String>,
+    #[serde(default)]
+    pub notice_message: Option<String>,
+    #[serde(default)]
+    pub verification_mode: Option<String>,
+    #[serde(default)]
+    pub abort_requested: bool,
+    #[serde(default)]
+    pub steer_pending: bool,
+    #[serde(default)]
+    pub pending_steer_count: usize,
+    #[serde(default)]
+    pub caption: Option<OverlayCaption>,
+    #[serde(default)]
+    pub captions: Vec<OverlayCaption>,
+    #[serde(default)]
+    pub last_dhash: u64,
+    #[serde(default)]
+    pub vision_skipped: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -468,6 +965,8 @@ pub struct BotComputerOverlayState {
     pub capture_origin_x: i32,
     pub capture_origin_y: i32,
     pub capture_scale: f64,
+    #[serde(default)]
+    pub click_at_ms: u64,
     pub cursor_action: String,
     pub updated_at: String,
     pub active_bot: String,
@@ -503,10 +1002,47 @@ pub struct BotComputerOverlayState {
     pub speculative_target_y: Option<i32>,
     #[serde(default)]
     pub live_transcript: Option<String>,
+    #[serde(default)]
+    pub frame_seq: u64,
+    #[serde(default)]
+    pub uipi_blocked: bool,
+    #[serde(default)]
+    pub notice_kind: Option<String>,
+    #[serde(default)]
+    pub notice_message: Option<String>,
+    #[serde(default)]
+    pub verification_mode: Option<String>,
+    #[serde(default)]
+    pub abort_requested: bool,
+    #[serde(default)]
+    pub steer_pending: bool,
+    #[serde(default)]
+    pub pending_steer_count: usize,
+    #[serde(default)]
+    pub caption: Option<OverlayCaption>,
+    #[serde(default)]
+    pub captions: Vec<OverlayCaption>,
 }
 
 impl From<&BotComputerState> for BotComputerOverlayState {
     fn from(s: &BotComputerState) -> Self {
+        let now_ms = now_epoch_ms();
+        let live_annotations: Vec<AnnotationShape> = s
+            .annotations
+            .iter()
+            .filter(|a| !is_annotation_expired(a, now_ms))
+            .cloned()
+            .collect();
+        let live_captions: Vec<OverlayCaption> = s
+            .captions
+            .iter()
+            .filter(|c| !is_caption_expired(c, now_ms))
+            .cloned()
+            .collect();
+        let active_caption = live_captions
+            .last()
+            .cloned()
+            .or_else(|| s.caption.clone().filter(|c| !is_caption_expired(c, now_ms)));
         Self {
             active: s.active,
             mode: s.mode.clone(),
@@ -525,6 +1061,7 @@ impl From<&BotComputerState> for BotComputerOverlayState {
             } else {
                 1.0
             },
+            click_at_ms: s.click_at_ms,
             cursor_action: s.cursor_action.clone(),
             updated_at: s.updated_at.clone(),
             active_bot: s.active_bot_name.clone(),
@@ -532,7 +1069,7 @@ impl From<&BotComputerState> for BotComputerOverlayState {
             verification_ok: s.verification_ok,
             cursor_speed: s.cursor_speed.clone(),
             paused_by_user_takeover: s.paused_by_user_takeover,
-            annotations: s.annotations.clone(),
+            annotations: live_annotations,
             skydive_live: s.skydive_live,
             stream_fps: s.stream_fps,
             last_frame_kb: s.last_frame_kb,
@@ -545,6 +1082,16 @@ impl From<&BotComputerState> for BotComputerOverlayState {
             speculative_target_x: s.speculative_target_x,
             speculative_target_y: s.speculative_target_y,
             live_transcript: s.live_transcript.clone(),
+            frame_seq: s.frame_seq,
+            uipi_blocked: s.uipi_blocked,
+            notice_kind: s.notice_kind.clone(),
+            notice_message: s.notice_message.clone(),
+            verification_mode: s.verification_mode.clone(),
+            abort_requested: s.abort_requested,
+            steer_pending: s.steer_pending,
+            pending_steer_count: s.pending_steer_count,
+            caption: active_caption,
+            captions: live_captions,
         }
     }
 }
@@ -763,6 +1310,10 @@ pub struct ComputerBatchOutcome {
     pub batch_jumped: bool,
     #[serde(default)]
     pub jump_reason: Option<String>,
+    #[serde(default)]
+    pub steered: bool,
+    #[serde(default)]
+    pub steer_instructions: Vec<SteerInstruction>,
     pub steps: Vec<BatchStepResult>,
     pub final_state: BotComputerState,
     pub uia_cache: UiaCacheStats,
@@ -790,6 +1341,7 @@ impl Default for BotComputerState {
             capture_origin_y: 0,
             capture_scale: 1.0,
             capture_coord_space: "screen".into(),
+            click_at_ms: 0,
             cursor_action: "idle".into(),
             action_badge: String::new(),
             active_bot_name: "Gemini".into(),
@@ -807,7 +1359,7 @@ impl Default for BotComputerState {
             last_error: None,
             recent_actions: Vec::new(),
             updated_at: Utc::now().to_rfc3339(),
-            cursor_speed: "instant".into(),
+            cursor_speed: "guided".into(),
             paused_by_user_takeover: false,
             annotations: Vec::new(),
             skydive_live: false,
@@ -822,6 +1374,18 @@ impl Default for BotComputerState {
             speculative_target_x: None,
             speculative_target_y: None,
             live_transcript: None,
+            frame_seq: 0,
+            uipi_blocked: false,
+            notice_kind: None,
+            notice_message: None,
+            verification_mode: None,
+            abort_requested: false,
+            steer_pending: false,
+            pending_steer_count: 0,
+            caption: None,
+            captions: Vec::new(),
+            last_dhash: 0,
+            vision_skipped: false,
         }
     }
 }
@@ -913,9 +1477,79 @@ struct PreActionNotifier {
     state_seq: Arc<AtomicU64>,
     overlay_watch_tx: tokio::sync::watch::Sender<u64>,
     overlay_bcast_tx: tokio::sync::broadcast::Sender<BotComputerOverlayState>,
+    abort_flag: Arc<AtomicBool>,
+    steer_pending: Arc<AtomicBool>,
+    last_agent_cursor: Arc<Mutex<Option<(i32, i32, std::time::Instant)>>>,
 }
 
 impl PreActionNotifier {
+    fn cursor_speed(&self) -> String {
+        self.state
+            .lock()
+            .map(|s| normalize_cursor_speed(&s.cursor_speed).to_string())
+            .unwrap_or_else(|_| "guided".into())
+    }
+
+    fn record_agent_cursor_pos(&self, sx: i32, sy: i32) {
+        if let Ok(mut guard) = self.last_agent_cursor.lock() {
+            *guard = Some((sx, sy, std::time::Instant::now()));
+        }
+    }
+
+    #[allow(dead_code)]
+    fn mark_takeover_paused(&self, _msg: &str) {
+        // Legacy takeover-pause blocking is disabled; active user drag is checked per-action via GetAsyncKeyState.
+        let _ = self.state.lock().map(|mut s| {
+            s.paused_by_user_takeover = false;
+        });
+    }
+
+    fn emit_cursor_step(
+        &self,
+        screen_cursor_x: i32,
+        screen_cursor_y: i32,
+        capture_origin_x: i32,
+        capture_origin_y: i32,
+        capture_scale: f64,
+        target_window: Option<&str>,
+        cursor_action: &str,
+    ) {
+        let sc = if capture_scale > 0.0 {
+            capture_scale
+        } else {
+            1.0
+        };
+        let cursor_x = (((screen_cursor_x - capture_origin_x).max(0) as f64) * sc).round() as i32;
+        let cursor_y = (((screen_cursor_y - capture_origin_y).max(0) as f64) * sc).round() as i32;
+        let updated = if let Ok(mut s) = self.state.lock() {
+            s.cursor_x = cursor_x;
+            s.cursor_y = cursor_y;
+            s.screen_cursor_x = screen_cursor_x;
+            s.screen_cursor_y = screen_cursor_y;
+            s.capture_origin_x = capture_origin_x;
+            s.capture_origin_y = capture_origin_y;
+            s.capture_scale = sc;
+            if let Some(t) = target_window {
+                if !t.is_empty() {
+                    s.active_window_title = t.to_string();
+                }
+            }
+            if matches!(cursor_action, "click" | "right_click" | "double_click") {
+                s.click_at_ms = now_epoch_ms();
+            }
+            s.cursor_action = cursor_action.to_string();
+            s.updated_at = Utc::now().to_rfc3339();
+            Some(BotComputerOverlayState::from(&*s))
+        } else {
+            None
+        };
+        if let Some(st) = updated {
+            let seq = self.state_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let _ = self.overlay_watch_tx.send(seq);
+            let _ = self.overlay_bcast_tx.send(st);
+        }
+    }
+
     fn emit_pre_action_move(
         &self,
         cursor_x: i32,
@@ -944,28 +1578,65 @@ impl PreActionNotifier {
             }
             s.cursor_action = "move".into();
             s.updated_at = Utc::now().to_rfc3339();
-            Some(s.clone())
+            Some(BotComputerOverlayState::from(&*s))
         } else {
             None
         };
-        if let Some(ref st) = updated {
+        if let Some(st) = updated {
             let seq = self.state_seq.fetch_add(1, Ordering::SeqCst) + 1;
             let _ = self.overlay_watch_tx.send(seq);
-            let _ = self.overlay_bcast_tx.send(BotComputerOverlayState::from(st));
+            let _ = self.overlay_bcast_tx.send(st);
         }
     }
+}
+
+struct RawCaptureFrame {
+    rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    origin_x: i32,
+    origin_y: i32,
+    hwnd: isize,
+    window_title: String,
+    capture_ms: u64,
+    backend: &'static str,
+}
+
+enum CaptureWorkerJob {
+    GrabRaw {
+        hwnd_opt: Option<isize>,
+        cursor_opt: Option<(i32, i32)>,
+        tx: std::sync::mpsc::Sender<Result<RawCaptureFrame>>,
+    },
+    EncodeRgba {
+        rgba: Vec<u8>,
+        width: u32,
+        height: u32,
+        max_width: u32,
+        quality: u8,
+        tx: std::sync::mpsc::Sender<Result<(String, u32, u32, usize, u64)>>,
+    },
 }
 
 struct SkydiveFeedRuntime {
     ring: Mutex<VecDeque<SkydiveFrameSnapshot>>,
     last_luma: Mutex<Option<(isize, Vec<u8>, std::time::Instant)>>,
+    last_dhash: Mutex<Option<(isize, u64)>>,
     streaming: AtomicBool,
+    stream_gen: AtomicU64,
+    frame_seq: AtomicU64,
+    abort_requested: Arc<AtomicBool>,
     frames_captured: AtomicU64,
     frames_suppressed: AtomicU64,
+    vision_skips: AtomicU64,
+    dhash_dedup_hits: AtomicU64,
+    uia_vision_skips: AtomicU64,
     last_activity_ms: AtomicU64,
     voice_hold_until_ms: AtomicU64,
     glide_cancel: AtomicBool,
     gliding: AtomicBool,
+    hook_guard: Mutex<Option<Arc<crate::skydive_native::TakeoverHookGuard>>>,
+    capture_worker_tx: Mutex<Option<std::sync::mpsc::Sender<CaptureWorkerJob>>>,
 }
 
 impl Default for SkydiveFeedRuntime {
@@ -973,14 +1644,127 @@ impl Default for SkydiveFeedRuntime {
         Self {
             ring: Mutex::new(VecDeque::with_capacity(8)),
             last_luma: Mutex::new(None),
+            last_dhash: Mutex::new(None),
             streaming: AtomicBool::new(false),
+            stream_gen: AtomicU64::new(0),
+            frame_seq: AtomicU64::new(0),
+            abort_requested: Arc::new(AtomicBool::new(false)),
             frames_captured: AtomicU64::new(0),
             frames_suppressed: AtomicU64::new(0),
+            vision_skips: AtomicU64::new(0),
+            dhash_dedup_hits: AtomicU64::new(0),
+            uia_vision_skips: AtomicU64::new(0),
             last_activity_ms: AtomicU64::new(now_epoch_ms()),
             voice_hold_until_ms: AtomicU64::new(0),
             glide_cancel: AtomicBool::new(false),
             gliding: AtomicBool::new(false),
+            hook_guard: Mutex::new(None),
+            capture_worker_tx: Mutex::new(None),
         }
+    }
+}
+
+impl SkydiveFeedRuntime {
+    fn get_or_spawn_capture_worker(&self) -> std::sync::mpsc::Sender<CaptureWorkerJob> {
+        let mut guard = self.capture_worker_tx.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref tx) = *guard {
+            return tx.clone();
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<CaptureWorkerJob>();
+        let _ = std::thread::Builder::new()
+            .name("skydive-capture-worker".into())
+            .spawn(move || {
+                let mut native_cap = crate::skydive_native::PersistentNativeCapture::new();
+                while let Ok(job) = rx.recv() {
+                    match job {
+                        CaptureWorkerJob::GrabRaw {
+                            hwnd_opt,
+                            cursor_opt,
+                            tx: reply,
+                        } => {
+                            let t0 = std::time::Instant::now();
+                            let res = if hwnd_opt.is_none() {
+                                if let Some((rgba, w, h, ox, oy, cap_ms, backend)) =
+                                    native_cap.try_fast_screen_grab_rgba(cursor_opt)
+                                {
+                                    let (fg_hwnd, fg_title) =
+                                        crate::skydive_native::get_foreground_window_meta();
+                                    Ok(RawCaptureFrame {
+                                        rgba,
+                                        width: w,
+                                        height: h,
+                                        origin_x: ox,
+                                        origin_y: oy,
+                                        hwnd: fg_hwnd,
+                                        window_title: fg_title,
+                                        capture_ms: cap_ms,
+                                        backend,
+                                    })
+                                } else {
+                                    capture_fast_raw_rgba_cross_platform(hwnd_opt, cursor_opt).map(
+                                        |(rgba, w, h, ch, wt)| {
+                                            let (vx, vy, _, _) =
+                                                crate::skydive_native::get_virtual_desktop_bounds();
+                                            RawCaptureFrame {
+                                                rgba,
+                                                width: w,
+                                                height: h,
+                                                origin_x: vx,
+                                                origin_y: vy,
+                                                hwnd: ch,
+                                                window_title: wt,
+                                                capture_ms: t0.elapsed().as_millis() as u64,
+                                                backend: "gdi_dib",
+                                            }
+                                        },
+                                    )
+                                }
+                            } else {
+                                capture_fast_raw_rgba_cross_platform(hwnd_opt, cursor_opt).map(
+                                    |(rgba, w, h, ch, wt)| {
+                                        let (ox, oy) = (0, 0);
+                                        RawCaptureFrame {
+                                            rgba,
+                                            width: w,
+                                            height: h,
+                                            origin_x: ox,
+                                            origin_y: oy,
+                                            hwnd: ch,
+                                            window_title: wt,
+                                            capture_ms: t0.elapsed().as_millis() as u64,
+                                            backend: "win_print",
+                                        }
+                                    },
+                                )
+                            };
+                            let _ = reply.send(res);
+                        }
+                        CaptureWorkerJob::EncodeRgba {
+                            rgba,
+                            width,
+                            height,
+                            max_width,
+                            quality,
+                            tx: reply,
+                        } => {
+                            let enc = if let Some((url, ow, oh, len, ems, _)) =
+                                native_cap.encode_rgba_fast(&rgba, width, height, max_width, quality)
+                            {
+                                Ok((url, ow, oh, len, ems))
+                            } else {
+                                let t0 = std::time::Instant::now();
+                                encode_rgba_to_skydive_jpeg_data_url(
+                                    &rgba, width, height, max_width, quality,
+                                )
+                                .map(|(u, ow, oh, l)| (u, ow, oh, l, t0.elapsed().as_millis() as u64))
+                            };
+                            let _ = reply.send(enc);
+                        }
+                    }
+                }
+            });
+        *guard = Some(tx.clone());
+        tx
     }
 }
 
@@ -1000,6 +1784,9 @@ pub struct BotDesktopManager {
     skydive: Arc<SkydiveFeedRuntime>,
     last_uia_refs: Arc<Mutex<Vec<crate::skydive_native::UiaElementRef>>>,
     last_uia_markdown: Arc<Mutex<String>>,
+    pub steer_pending: Arc<AtomicBool>,
+    steer_queue: Arc<Mutex<VecDeque<SteerInstruction>>>,
+    pub(crate) controlling_run: Arc<Mutex<Option<String>>>,
 }
 
 impl BotDesktopManager {
@@ -1022,13 +1809,331 @@ impl BotDesktopManager {
             skydive: Arc::new(SkydiveFeedRuntime::default()),
             last_uia_refs: Arc::new(Mutex::new(Vec::new())),
             last_uia_markdown: Arc::new(Mutex::new(String::new())),
+            steer_pending: Arc::new(AtomicBool::new(false)),
+            controlling_run: Arc::new(Mutex::new(None)),
+            steer_queue: Arc::new(Mutex::new(VecDeque::with_capacity(16))),
         }
+    }
+
+    pub fn controls_desktop(&self, id: &str) -> bool {
+        self.controlling_run.lock().is_ok_and(|owner| owner.as_deref() == Some(id))
+    }
+
+    pub fn is_steer_pending(&self) -> bool {
+        self.steer_pending.load(Ordering::Acquire)
+    }
+
+    /// Enqueues a non-blocking mid-task redirect instruction (voice or text) and signals active
+    /// Bezier cursor interpolation and `execute_batch()` to stop stale clicks immediately without erroring.
+    pub fn enqueue_steer(
+        &self,
+        message: impl Into<String>,
+        source: &str,
+        run_id: Option<String>,
+    ) -> SteerInstruction {
+        let msg = message.into().trim().to_string();
+        let src = if source.trim().eq_ignore_ascii_case("voice") {
+            "voice".to_string()
+        } else {
+            "text".to_string()
+        };
+        let item = SteerInstruction {
+            id: format!("steer_{}", uuid::Uuid::new_v4().simple()),
+            message: msg.clone(),
+            source: src.clone(),
+            run_id,
+            created_at_ms: now_epoch_ms(),
+        };
+        let mut q = self.steer_queue.lock().unwrap_or_else(|e| e.into_inner());
+        let queue_len = {
+            if q.len() >= 32 {
+                q.pop_front();
+            }
+            q.push_back(item.clone());
+            q.len()
+        };
+        self.steer_pending.store(true, Ordering::SeqCst);
+        self.skydive.glide_cancel.store(true, Ordering::SeqCst);
+        self.skydive.gliding.store(false, Ordering::SeqCst);
+        // Clear any legacy voice hold so steering pivots immediately instead of stalling.
+        self.skydive.voice_hold_until_ms.store(0, Ordering::SeqCst);
+        self.touch_skydive_activity();
+        let short_msg: String = msg.chars().take(72).collect();
+        self.update_state(|s| {
+            s.steer_pending = true;
+            s.pending_steer_count = queue_len;
+            s.gliding = false;
+            s.voice_hold_active = false;
+            if src == "voice" && !msg.is_empty() {
+                s.live_transcript = Some(msg.clone());
+            }
+            s.notice_kind = Some("steer_queued".into());
+            s.notice_message = Some(format!("Redirecting: {short_msg}"));
+            if s.active {
+                s.action_badge = "Pivoting to new instruction".into();
+            }
+        });
+        item
+    }
+
+    pub fn peek_pending_steers(&self) -> Vec<SteerInstruction> {
+        self.steer_queue
+            .lock()
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn drain_pending_steers(&self) -> Vec<SteerInstruction> {
+        let mut q = self.steer_queue.lock().unwrap_or_else(|e| e.into_inner());
+        let items = q.drain(..).collect();
+        self.steer_pending.store(false, Ordering::SeqCst);
+        self.update_state(|s| {
+            s.steer_pending = false;
+            s.pending_steer_count = 0;
+            if s.notice_kind.as_deref() == Some("steer_queued") {
+                s.notice_kind = None;
+                s.notice_message = None;
+            }
+        });
+        items
+    }
+
+    /// Evaluates whether a redundant Vision API call can be skipped via UIA verification or 8x8 dHash.
+    pub fn should_skip_vision_for_frame(
+        &self,
+        uia_verified: bool,
+        cur_hwnd: isize,
+        cur_dhash: u64,
+    ) -> (bool, &'static str) {
+        let prev = self.skydive.last_dhash.lock().ok().and_then(|g| *g);
+        let (prev_hwnd, prev_dhash) = match prev {
+            Some((h, d)) => (h, Some(d)),
+            None => (0, None),
+        };
+        let (skip, reason) = should_skip_vision_request(
+            uia_verified,
+            prev_hwnd,
+            cur_hwnd,
+            prev_dhash,
+            cur_dhash,
+            DHASH_DEDUP_MAX_HAMMING,
+        );
+        if skip {
+            self.skydive.vision_skips.fetch_add(1, Ordering::Relaxed);
+            if reason == "uia_verified" {
+                self.skydive.uia_vision_skips.fetch_add(1, Ordering::Relaxed);
+            } else if reason == "dhash_unchanged" {
+                self.skydive.dhash_dedup_hits.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        (skip, reason)
+    }
+
+    pub fn probe_permissions(&self) -> crate::skydive_native::ComputerPermissionsReport {
+        crate::skydive_native::probe_computer_permissions()
+    }
+
+    fn prune_expired_in_state(s: &mut BotComputerState, now_ms: u64) -> bool {
+        let ann_before = s.annotations.len();
+        s.annotations.retain(|a| !is_annotation_expired(a, now_ms));
+        let cap_before = s.captions.len();
+        s.captions.retain(|c| !is_caption_expired(c, now_ms));
+        let old_cap_expired = s
+            .caption
+            .as_ref()
+            .is_some_and(|c| is_caption_expired(c, now_ms));
+        let changed = s.annotations.len() != ann_before
+            || s.captions.len() != cap_before
+            || old_cap_expired;
+        if s.captions.is_empty() {
+            if old_cap_expired || s.captions.len() != cap_before {
+                s.caption = None;
+            }
+        } else {
+            s.caption = s.captions.last().cloned();
+        }
+        changed
+    }
+
+    pub fn sweep_expired_overlays(&self) -> bool {
+        let now_ms = now_epoch_ms();
+        let updated = if let Ok(mut s) = self.state.lock() {
+            if Self::prune_expired_in_state(&mut s, now_ms) {
+                s.updated_at = Utc::now().to_rfc3339();
+                Some(s.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(ref st) = updated {
+            self.notify_state(st);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn schedule_overlay_sweep(&self, delay_ms: u64) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let state_arc = Arc::clone(&self.state);
+            let state_seq = Arc::clone(&self.state_seq);
+            let watch_tx = self.overlay_watch_tx.clone();
+            let bcast_tx = self.overlay_bcast_tx.clone();
+            let wait = delay_ms.clamp(50, 35_000) + 40;
+            handle.spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+                let now_ms = now_epoch_ms();
+                let updated = if let Ok(mut s) = state_arc.lock() {
+                    if Self::prune_expired_in_state(&mut s, now_ms) {
+                        s.updated_at = Utc::now().to_rfc3339();
+                        Some(s.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(ref st) = updated {
+                    let seq = state_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    let _ = watch_tx.send(seq);
+                    let _ = bcast_tx.send(BotComputerOverlayState::from(st));
+                }
+            });
+        }
+    }
+
+    pub fn show_caption(
+        &self,
+        text: &str,
+        duration_ms: Option<u64>,
+        tone: &str,
+    ) -> (OverlayCaption, BotComputerState) {
+        let clean = text.trim().to_string();
+        let dur = compute_caption_duration_ms(&clean, duration_ms);
+        let now_ms = now_epoch_ms();
+        let cap = OverlayCaption {
+            id: format!("cap_{}", uuid::Uuid::new_v4().simple()),
+            text: clean,
+            duration_ms: dur,
+            created_at_ms: now_ms,
+            tone: normalize_caption_tone(tone).to_string(),
+        };
+        let cap_clone = cap.clone();
+        let st = self.update_state(|s| {
+            Self::prune_expired_in_state(s, now_ms);
+            s.captions.push(cap_clone.clone());
+            if s.captions.len() > 4 {
+                let drain = s.captions.len() - 4;
+                s.captions.drain(0..drain);
+            }
+            s.caption = Some(cap_clone);
+        });
+        self.schedule_overlay_sweep(dur);
+        (cap, st)
+    }
+
+    pub fn clear_caption(&self) -> BotComputerState {
+        self.update_state(|s| {
+            s.caption = None;
+            s.captions.clear();
+        })
     }
 
     pub fn touch_skydive_activity(&self) {
         self.skydive
             .last_activity_ms
             .store(now_epoch_ms(), Ordering::Relaxed);
+    }
+
+    pub fn current_frame_seq(&self) -> u64 {
+        self.skydive.frame_seq.load(Ordering::Acquire)
+    }
+
+    pub fn store_uia_refs(&self, refs: Vec<crate::skydive_native::UiaElementRef>, markdown: String) {
+        if let Ok(mut r) = self.last_uia_refs.lock() {
+            *r = refs;
+        }
+        if let Ok(mut m) = self.last_uia_markdown.lock() {
+            *m = markdown;
+        }
+    }
+
+    pub fn get_uia_refs(&self) -> Vec<crate::skydive_native::UiaElementRef> {
+        self.last_uia_refs
+            .lock()
+            .map(|r| r.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn get_uia_markdown(&self) -> String {
+        self.last_uia_markdown
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_abort_requested(&self, requested: bool) {
+        self.skydive.abort_requested.store(requested, Ordering::SeqCst);
+        if requested {
+            self.skydive.glide_cancel.store(true, Ordering::SeqCst);
+            self.skydive.gliding.store(false, Ordering::SeqCst);
+        }
+        self.update_state(|s| {
+            s.abort_requested = requested;
+            if requested {
+                s.gliding = false;
+            }
+        });
+    }
+
+    pub fn is_abort_requested(&self) -> bool {
+        self.skydive.abort_requested.load(Ordering::Acquire)
+    }
+
+    pub fn is_paused_by_takeover(&self) -> bool {
+        false
+    }
+
+    pub fn set_notice(
+        &self,
+        kind: Option<&str>,
+        message: Option<&str>,
+        uipi_blocked: bool,
+    ) -> BotComputerState {
+        self.update_state(|s| {
+            s.notice_kind = kind.map(str::to_string);
+            s.notice_message = message.map(str::to_string);
+            s.uipi_blocked = uipi_blocked;
+        })
+    }
+
+    /// Cancels in-flight glide, batches, and live feed cleanly (called from Esc/cancel/abort_active_runs).
+    pub fn abort_active_automation(&self) -> BotComputerState {
+        self.skydive.abort_requested.store(true, Ordering::SeqCst);
+        self.skydive.glide_cancel.store(true, Ordering::SeqCst);
+        self.skydive.gliding.store(false, Ordering::SeqCst);
+        self.skydive.voice_hold_until_ms.store(0, Ordering::SeqCst);
+        let was_streaming = self.skydive.streaming.swap(false, Ordering::SeqCst);
+        if was_streaming {
+            if let Ok(mut hg) = self.skydive.hook_guard.lock() {
+                if let Some(guard) = hg.take() {
+                    guard.release();
+                }
+            }
+        }
+        self.update_state(|s| {
+            s.abort_requested = true;
+            s.skydive_live = false;
+            s.stream_fps = 0.0;
+            s.gliding = false;
+            s.voice_hold_active = false;
+            s.active_gear = "idle".into();
+            s.notice_kind = Some("aborted".into());
+            s.notice_message = Some("Active automation aborted".into());
+            s.action_badge = "Aborted".into();
+        })
     }
 
     pub fn is_voice_hold_active(&self) -> bool {
@@ -1062,7 +2167,7 @@ impl BotDesktopManager {
         })
     }
 
-    /// Starts the continuous 10 FPS RAM JPEG LiveFeed on a dedicated OS thread (DXGI+WIC fast path -> GDI fallback, 0 Tokio block).
+    /// Starts the continuous 10 FPS RAM JPEG LiveFeed on a dedicated OS thread (DXGI raw -> diff -> WIC JPEG, 0 Tokio block).
     pub fn start_skydive_live_feed(&self) -> BotComputerState {
         self.touch_skydive_activity();
         if self
@@ -1071,7 +2176,11 @@ impl BotDesktopManager {
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
         {
-            crate::skydive_native::set_takeover_watch_enabled(true);
+            let my_gen = self.skydive.stream_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            let hook_guard = Arc::new(crate::skydive_native::acquire_takeover_hook_guard());
+            if let Ok(mut hg) = self.skydive.hook_guard.lock() {
+                *hg = Some(Arc::clone(&hook_guard));
+            }
             let skydive = Arc::clone(&self.skydive);
             let target_hwnd_arc = Arc::clone(&self.target_hwnd);
             let state_arc = Arc::clone(&self.state);
@@ -1086,7 +2195,9 @@ impl BotDesktopManager {
                     let mut window_started = std::time::Instant::now();
                     let mut window_ticks: u32 = 0;
 
-                    while skydive.streaming.load(Ordering::Relaxed) {
+                    while skydive.streaming.load(Ordering::Acquire)
+                        && skydive.stream_gen.load(Ordering::Acquire) == my_gen
+                    {
                         let tick_start = std::time::Instant::now();
                         let idle_ms = now_epoch_ms()
                             .saturating_sub(skydive.last_activity_ms.load(Ordering::Relaxed));
@@ -1107,102 +2218,70 @@ impl BotDesktopManager {
                             .map(|r| r.is_empty())
                             .unwrap_or(true);
 
-                        let fast_dxgi = if hwnd_opt.is_none() {
-                            native_cap.try_fast_screen_grab_jpeg(1280, 68)
+                        // Acquire raw RGBA FIRST so unchanged frames incur ZERO JPEG/Base64 allocation.
+                        let raw_grab = if hwnd_opt.is_none() {
+                            if let Some((rgba, w, h, ox, oy, cap_ms, backend)) =
+                                native_cap.try_fast_screen_grab_rgba(cursor_opt)
+                            {
+                                let (fg_hwnd, fg_title) =
+                                    crate::skydive_native::get_foreground_window_meta();
+                                Some((rgba, w, h, ox, oy, fg_hwnd, fg_title, cap_ms, backend))
+                            } else {
+                                None
+                            }
                         } else {
-                            None
+                            capture_fast_raw_rgba_cross_platform(hwnd_opt, cursor_opt)
+                                .ok()
+                                .map(|(rgba, w, h, ch, wt)| {
+                                    let (ox, oy) = (0, 0);
+                                    (
+                                        rgba,
+                                        w,
+                                        h,
+                                        ox,
+                                        oy,
+                                        ch,
+                                        wt,
+                                        tick_start.elapsed().as_millis() as u64,
+                                        "gdi_dib",
+                                    )
+                                })
                         };
 
-                        if let Some((rgba, w, h, data_url, out_w, out_h, byte_len, metrics)) = fast_dxgi {
-                            window_ticks += 1;
-                            let grid = compute_luma_grid_48x30_rgba(&rgba, w, h);
-                            let (changed, diff) = {
-                                let mut guard = skydive.last_luma.lock().unwrap_or_else(|e| e.into_inner());
-                                let (chg, d) = match guard.as_ref() {
-                                    Some((prev_hwnd, prev_grid, _)) => {
-                                        let d = compute_grid_diff(prev_grid, &grid);
-                                        (*prev_hwnd != 0 || d >= 0.009, d)
-                                    }
-                                    None => (true, 1.0),
-                                };
-                                if chg || ring_empty {
-                                    *guard = Some((0, grid, std::time::Instant::now()));
-                                }
-                                (chg, d)
-                            };
-                            if changed || ring_empty {
-                                let win_title = state_arc
-                                    .lock()
-                                    .map(|s| s.active_window_title.clone())
-                                    .unwrap_or_else(|_| "Windows Desktop".into());
-                                let snap = SkydiveFrameSnapshot {
-                                    data_url,
-                                    width: out_w,
-                                    height: out_h,
-                                    jpeg_bytes: byte_len,
-                                    luma_diff: diff,
-                                    frame_changed: changed,
-                                    window_title: win_title,
-                                    hwnd: 0,
-                                    captured_at: Utc::now().to_rfc3339(),
-                                };
-                                if let Ok(mut ring) = skydive.ring.lock() {
-                                    if ring.len() >= 8 {
-                                        ring.pop_front();
-                                    }
-                                    ring.push_back(snap);
-                                }
-                                skydive.frames_captured.fetch_add(1, Ordering::Relaxed);
-                                let elapsed_s = window_started.elapsed().as_secs_f32().max(0.2);
-                                let fps = ((window_ticks as f32 / elapsed_s).min(15.0) * 10.0).round() / 10.0;
-                                if elapsed_s >= 2.0 {
-                                    window_started = std::time::Instant::now();
-                                    window_ticks = 0;
-                                }
-                                let suppressed = skydive.frames_suppressed.load(Ordering::Relaxed);
-                                let voice_hold = now_epoch_ms() < skydive.voice_hold_until_ms.load(Ordering::Relaxed);
-                                let gliding_now = skydive.gliding.load(Ordering::Relaxed);
-                                let cloned = if let Ok(mut s) = state_arc.lock() {
-                                    s.skydive_live = true;
-                                    s.stream_fps = fps;
-                                    s.last_frame_kb = ((byte_len + 1023) / 1024) as u32;
-                                    s.last_capture_ms = metrics.capture_ms.saturating_add(metrics.encode_ms);
-                                    if s.active_gear.is_empty() || s.active_gear == "idle" {
-                                        s.active_gear = "dxgi_wic".into();
-                                    }
-                                    s.frames_suppressed = suppressed;
-                                    s.voice_hold_active = voice_hold;
-                                    s.gliding = gliding_now;
-                                    s.updated_at = Utc::now().to_rfc3339();
-                                    Some(s.clone())
-                                } else {
-                                    None
-                                };
-                                if let Some(ref st) = cloned {
-                                    let seq = state_seq.fetch_add(1, Ordering::SeqCst) + 1;
-                                    let _ = watch_tx.send(seq);
-                                    let _ = bcast_tx.send(BotComputerOverlayState::from(st));
-                                }
-                            } else {
-                                let suppressed = skydive.frames_suppressed.fetch_add(1, Ordering::Relaxed) + 1;
-                                if let Ok(mut s) = state_arc.lock() {
-                                    s.skydive_live = true;
-                                    s.frames_suppressed = suppressed;
-                                    s.voice_hold_active = now_epoch_ms() < skydive.voice_hold_until_ms.load(Ordering::Relaxed);
-                                }
-                            }
-                        } else if let Ok((rgba, w, h, cur_hwnd, win_title)) =
-                            capture_fast_raw_rgba_cross_platform(hwnd_opt, cursor_opt)
+                        if let Some((rgba, w, h, origin_x, origin_y, cur_hwnd, win_title, cap_ms, raw_backend)) =
+                            raw_grab
                         {
-                            let cap_ms = tick_start.elapsed().as_millis() as u64;
+                            // Re-check before diff/encode so stopped/aborted threads never stall or write stale state.
+                            if !skydive.streaming.load(Ordering::Acquire)
+                                || skydive.stream_gen.load(Ordering::Acquire) != my_gen
+                            {
+                                break;
+                            }
                             window_ticks += 1;
                             let grid = compute_luma_grid_48x30_rgba(&rgba, w, h);
+                            let cur_dhash = compute_dhash_8x8_rgba(&rgba, w, h);
+                            let dhash_matched = {
+                                let mut dg = skydive.last_dhash.lock().unwrap_or_else(|e| e.into_inner());
+                                let matched = matches!(
+                                    dg.as_ref(),
+                                    Some((ph, pd)) if *ph == cur_hwnd && dhash_hamming_distance(*pd, cur_dhash) <= DHASH_DEDUP_MAX_HAMMING
+                                );
+                                if !matched || ring_empty {
+                                    *dg = Some((cur_hwnd, cur_dhash));
+                                }
+                                matched
+                            };
                             let (changed, diff) = {
                                 let mut guard = skydive.last_luma.lock().unwrap_or_else(|e| e.into_inner());
                                 let (chg, d) = match guard.as_ref() {
                                     Some((prev_hwnd, prev_grid, _)) => {
                                         let d = compute_grid_diff(prev_grid, &grid);
-                                        (*prev_hwnd != cur_hwnd || d >= 0.009, d)
+                                        let luma_changed = d >= 0.009;
+                                        let is_chg = *prev_hwnd != cur_hwnd || (luma_changed && !dhash_matched) || d >= 0.015;
+                                        if dhash_matched && !is_chg {
+                                            skydive.dhash_dedup_hits.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        (is_chg, d)
                                     }
                                     None => (true, 1.0),
                                 };
@@ -1221,7 +2300,14 @@ impl BotDesktopManager {
                                     encode_rgba_to_skydive_jpeg_data_url(&rgba, w, h, 1280, 68)
                                         .map(|(u, ow, oh, l)| (u, ow, oh, l, t0.elapsed().as_millis() as u64))
                                 };
+                                if !skydive.streaming.load(Ordering::Acquire)
+                                    || skydive.stream_gen.load(Ordering::Acquire) != my_gen
+                                {
+                                    break;
+                                }
                                 if let Ok((data_url, out_w, out_h, byte_len, enc_ms)) = enc_res {
+                                    let fseq = skydive.frame_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                                    let cap_scale = compute_frame_capture_scale(out_w, w);
                                     let snap = SkydiveFrameSnapshot {
                                         data_url,
                                         width: out_w,
@@ -1232,7 +2318,19 @@ impl BotDesktopManager {
                                         window_title: win_title.clone(),
                                         hwnd: cur_hwnd,
                                         captured_at: Utc::now().to_rfc3339(),
+                                        frame_seq: fseq,
+                                        origin_x,
+                                        origin_y,
+                                        capture_scale: cap_scale,
+                                        source_width: w,
+                                        source_height: h,
+                                        dhash: cur_dhash,
                                     };
+                                    if !skydive.streaming.load(Ordering::Acquire)
+                                        || skydive.stream_gen.load(Ordering::Acquire) != my_gen
+                                    {
+                                        break;
+                                    }
                                     if let Ok(mut ring) = skydive.ring.lock() {
                                         if ring.len() >= 8 {
                                             ring.pop_front();
@@ -1249,22 +2347,44 @@ impl BotDesktopManager {
                                     let suppressed = skydive.frames_suppressed.load(Ordering::Relaxed);
                                     let voice_hold = now_epoch_ms() < skydive.voice_hold_until_ms.load(Ordering::Relaxed);
                                     let gliding_now = skydive.gliding.load(Ordering::Relaxed);
+                                    let gear_label = if raw_backend == "dxgi" {
+                                        "dxgi_wic"
+                                    } else {
+                                        "gdi_wic"
+                                    };
                                     let cloned = if let Ok(mut s) = state_arc.lock() {
-                                        s.skydive_live = true;
-                                        s.stream_fps = fps;
-                                        s.last_frame_kb = ((byte_len + 1023) / 1024) as u32;
-                                        s.last_capture_ms = cap_ms.saturating_add(enc_ms);
-                                        if s.active_gear.is_empty() || s.active_gear == "idle" {
-                                            s.active_gear = "gdi_wic".into();
+                                        if !skydive.streaming.load(Ordering::Acquire)
+                                            || skydive.stream_gen.load(Ordering::Acquire) != my_gen
+                                        {
+                                            None
+                                        } else {
+                                            s.skydive_live = true;
+                                            s.frame_seq = fseq;
+                                            s.last_dhash = cur_dhash;
+                                            s.stream_fps = fps;
+                                            s.last_frame_kb = ((byte_len + 1023) / 1024) as u32;
+                                            s.last_capture_ms = cap_ms.saturating_add(enc_ms);
+                                            s.capture_scale = cap_scale;
+                                            s.width = out_w;
+                                            s.height = out_h;
+                                            if hwnd_opt.is_none() {
+                                                s.capture_origin_x = origin_x;
+                                                s.capture_origin_y = origin_y;
+                                            }
+                                            if s.active_gear.is_empty() || s.active_gear == "idle" {
+                                                s.active_gear = gear_label.into();
+                                            }
+                                            s.frames_suppressed = suppressed;
+                                            s.voice_hold_active = voice_hold;
+                                            s.gliding = gliding_now;
+                                            if !win_title.is_empty()
+                                                && (!s.active || s.active_window_title == "Windows Desktop (Ready)")
+                                            {
+                                                s.active_window_title = win_title;
+                                            }
+                                            s.updated_at = Utc::now().to_rfc3339();
+                                            Some(s.clone())
                                         }
-                                        s.frames_suppressed = suppressed;
-                                        s.voice_hold_active = voice_hold;
-                                        s.gliding = gliding_now;
-                                        if !win_title.is_empty() && !s.active {
-                                            s.active_window_title = win_title;
-                                        }
-                                        s.updated_at = Utc::now().to_rfc3339();
-                                        Some(s.clone())
                                     } else {
                                         None
                                     };
@@ -1272,14 +2392,28 @@ impl BotDesktopManager {
                                         let seq = state_seq.fetch_add(1, Ordering::SeqCst) + 1;
                                         let _ = watch_tx.send(seq);
                                         let _ = bcast_tx.send(BotComputerOverlayState::from(st));
+                                    } else {
+                                        break;
                                     }
                                 }
                             } else {
                                 let suppressed = skydive.frames_suppressed.fetch_add(1, Ordering::Relaxed) + 1;
-                                if let Ok(mut s) = state_arc.lock() {
-                                    s.skydive_live = true;
-                                    s.frames_suppressed = suppressed;
-                                    s.voice_hold_active = now_epoch_ms() < skydive.voice_hold_until_ms.load(Ordering::Relaxed);
+                                let still_active = if let Ok(mut s) = state_arc.lock() {
+                                    if !skydive.streaming.load(Ordering::Acquire)
+                                        || skydive.stream_gen.load(Ordering::Acquire) != my_gen
+                                    {
+                                        false
+                                    } else {
+                                        s.skydive_live = true;
+                                        s.frames_suppressed = suppressed;
+                                        s.voice_hold_active = now_epoch_ms() < skydive.voice_hold_until_ms.load(Ordering::Relaxed);
+                                        true
+                                    }
+                                } else {
+                                    false
+                                };
+                                if !still_active {
+                                    break;
                                 }
                             }
                         }
@@ -1290,11 +2424,16 @@ impl BotDesktopManager {
                             std::thread::sleep(target - spent);
                         }
                     }
-                    crate::skydive_native::set_takeover_watch_enabled(false);
+                    // Single-release guard guarantees HOOK_ACTIVE_AGENTS decrements at most once.
+                    hook_guard.release();
                 });
         }
         self.update_state(|s| {
             s.skydive_live = true;
+            s.glow_mode = "blue".into();
+            if matches!(s.phase.as_str(), "idle" | "done" | "error") {
+                s.phase = "listening".into();
+            }
             if s.stream_fps <= 0.0 {
                 s.stream_fps = 10.0;
             }
@@ -1304,7 +2443,11 @@ impl BotDesktopManager {
     pub fn stop_skydive_live_feed(&self) -> BotComputerState {
         let was_streaming = self.skydive.streaming.swap(false, Ordering::SeqCst);
         if was_streaming {
-            crate::skydive_native::set_takeover_watch_enabled(false);
+            if let Ok(mut hg) = self.skydive.hook_guard.lock() {
+                if let Some(guard) = hg.take() {
+                    guard.release();
+                }
+            }
         }
         self.skydive.glide_cancel.store(true, Ordering::SeqCst);
         self.skydive.gliding.store(false, Ordering::SeqCst);
@@ -1314,12 +2457,49 @@ impl BotDesktopManager {
             s.gliding = false;
             s.voice_hold_active = false;
             s.active_gear = "idle".into();
+            if !s.active {
+                s.glow_mode = "none".into();
+                s.phase = "idle".into();
+            }
         })
     }
 
-    /// Returns a warm cached Skydive JPEG frame (<1ms) or captures a fresh downscaled JPEG frame (~12ms).
+    /// Returns a warm cached Skydive JPEG frame (<1ms) or captures a fresh downscaled JPEG frame via persistent worker.
+    /// Thin compatibility wrapper calling `latest_skydive_frame_with_opts(force_fresh, true, None)`.
     pub async fn latest_skydive_frame(&self, force_fresh: bool) -> Result<SkydiveFrameSnapshot> {
-        self.touch_skydive_activity();
+        match self
+            .latest_skydive_frame_with_opts(force_fresh, true, None)
+            .await?
+        {
+            Some(snap) => Ok(snap),
+            None => self
+                .skydive
+                .ring
+                .lock()
+                .ok()
+                .and_then(|r| r.back().cloned())
+                .ok_or_else(|| anyhow!("No Skydive frame available")),
+        }
+    }
+
+    /// Fetches a Skydive frame with passive-poll (`touch_activity = false`) and `since_seq` deduplication.
+    /// Returns `Ok(None)` when `!force_fresh && since_seq == Some(current_frame_seq)` so callers transfer zero image bytes.
+    pub async fn latest_skydive_frame_with_opts(
+        &self,
+        force_fresh: bool,
+        touch_activity: bool,
+        since_seq: Option<u64>,
+    ) -> Result<Option<SkydiveFrameSnapshot>> {
+        if touch_activity {
+            self.touch_skydive_activity();
+        }
+        let cur_seq = self.skydive.frame_seq.load(Ordering::Acquire);
+        if !force_fresh && since_seq.is_some() && since_seq == Some(cur_seq) && cur_seq > 0 {
+            let has_ring = self.skydive.ring.lock().map(|r| !r.is_empty()).unwrap_or(false);
+            if has_ring {
+                return Ok(None);
+            }
+        }
         if !force_fresh && self.skydive.streaming.load(Ordering::Relaxed) {
             let warm_recent = self
                 .skydive
@@ -1331,7 +2511,10 @@ impl BotDesktopManager {
             if warm_recent {
                 if let Ok(ring) = self.skydive.ring.lock() {
                     if let Some(last) = ring.back() {
-                        return Ok(last.clone());
+                        if since_seq == Some(last.frame_seq) && last.frame_seq > 0 {
+                            return Ok(None);
+                        }
+                        return Ok(Some(last.clone()));
                     }
                 }
             }
@@ -1343,23 +2526,46 @@ impl BotDesktopManager {
             .lock()
             .ok()
             .map(|s| (s.screen_cursor_x, s.screen_cursor_y));
-        let (rgba, w, h, cur_hwnd, win_title, pre_encoded) = tokio::task::spawn_blocking(move || {
-            let mut cap = crate::skydive_native::PersistentNativeCapture::new();
-            if hwnd_opt.is_none() {
-                if let Some((rgba, w, h, data_url, ow, oh, byte_len, metrics)) = cap.try_fast_screen_grab_jpeg(1280, 68) {
-                    return Ok::<_, anyhow::Error>((rgba, w, h, 0isize, String::new(), Some((data_url, ow, oh, byte_len, metrics))));
-                }
-            }
-            let (rgba, w, h, ch, wt) = capture_fast_raw_rgba_cross_platform(hwnd_opt, cursor_opt)?;
-            let fast_enc = cap.encode_rgba_fast(&rgba, w, h, 1280, 68).map(|(u, ow, oh, len, ems, bk)| {
-                (u, ow, oh, len, crate::skydive_native::NativeCaptureMetrics { capture_ms: 0, encode_ms: ems, backend: bk.into() })
-            });
-            Ok((rgba, w, h, ch, wt, fast_enc))
+        let worker_tx = self.skydive.get_or_spawn_capture_worker();
+        let (grab_tx, grab_rx) = std::sync::mpsc::channel();
+        worker_tx
+            .send(CaptureWorkerJob::GrabRaw {
+                hwnd_opt,
+                cursor_opt,
+                tx: grab_tx,
+            })
+            .map_err(|_| anyhow!("Skydive capture worker channel closed"))?;
+        let raw = tokio::task::spawn_blocking(move || {
+            grab_rx
+                .recv_timeout(std::time::Duration::from_secs(4))
+                .map_err(|_| anyhow!("Skydive raw capture timed out"))?
         })
         .await
         .map_err(|e| anyhow!("Skydive frame join error: {e}"))??;
 
-        let grid = compute_luma_grid_48x30_rgba(&rgba, w, h);
+        let grid = compute_luma_grid_48x30_rgba(&raw.rgba, raw.width, raw.height);
+        let cur_dhash = compute_dhash_8x8_rgba(&raw.rgba, raw.width, raw.height);
+        let ring_empty = self
+            .skydive
+            .ring
+            .lock()
+            .map(|r| r.is_empty())
+            .unwrap_or(true);
+        let dhash_matched = {
+            let mut dg = self
+                .skydive
+                .last_dhash
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let matched = matches!(
+                dg.as_ref(),
+                Some((ph, pd)) if *ph == raw.hwnd && dhash_hamming_distance(*pd, cur_dhash) <= DHASH_DEDUP_MAX_HAMMING
+            );
+            if !matched || force_fresh || ring_empty {
+                *dg = Some((raw.hwnd, cur_dhash));
+            }
+            matched
+        };
         let (changed, diff) = {
             let mut guard = self
                 .skydive
@@ -1369,25 +2575,61 @@ impl BotDesktopManager {
             let (chg, d) = match guard.as_ref() {
                 Some((prev_hwnd, prev_grid, _)) => {
                     let d = compute_grid_diff(prev_grid, &grid);
-                    (*prev_hwnd != cur_hwnd || d >= 0.009, d)
+                    let is_chg = *prev_hwnd != raw.hwnd || (d >= 0.009 && !dhash_matched) || d >= 0.015;
+                    if dhash_matched && !is_chg {
+                        self.skydive.dhash_dedup_hits.fetch_add(1, Ordering::Relaxed);
+                    }
+                    (is_chg, d)
                 }
                 None => (true, 1.0),
             };
-            if chg || force_fresh {
-                *guard = Some((cur_hwnd, grid, std::time::Instant::now()));
+            if chg || force_fresh || ring_empty {
+                *guard = Some((raw.hwnd, grid, std::time::Instant::now()));
             }
             (chg, d)
         };
 
-        let (data_url, out_w, out_h, byte_len, capture_ms_metric) =
-            if let Some((u, ow, oh, len, metrics)) = pre_encoded {
-                (u, ow, oh, len, metrics.capture_ms.max(metrics.encode_ms))
-            } else {
-                let t_enc = std::time::Instant::now();
-                let (u, ow, oh, len) =
-                    encode_rgba_to_skydive_jpeg_data_url(&rgba, w, h, 1280, 68)?;
-                (u, ow, oh, len, t_enc.elapsed().as_millis() as u64)
-            };
+        if !changed && !force_fresh && !ring_empty {
+            if since_seq.is_some() && since_seq == Some(self.skydive.frame_seq.load(Ordering::Acquire)) {
+                return Ok(None);
+            }
+            if let Ok(ring) = self.skydive.ring.lock() {
+                if let Some(last) = ring.back() {
+                    let mut cloned = last.clone();
+                    cloned.luma_diff = diff;
+                    cloned.frame_changed = false;
+                    return Ok(Some(cloned));
+                }
+            }
+        }
+
+        let (enc_tx, enc_rx) = std::sync::mpsc::channel();
+        worker_tx
+            .send(CaptureWorkerJob::EncodeRgba {
+                rgba: raw.rgba,
+                width: raw.width,
+                height: raw.height,
+                max_width: 1280,
+                quality: 68,
+                tx: enc_tx,
+            })
+            .map_err(|_| anyhow!("Skydive capture worker channel closed during encode"))?;
+        let (data_url, out_w, out_h, byte_len, encode_ms) = tokio::task::spawn_blocking(move || {
+            enc_rx
+                .recv_timeout(std::time::Duration::from_secs(4))
+                .map_err(|_| anyhow!("Skydive WIC encode timed out"))?
+        })
+        .await
+        .map_err(|e| anyhow!("Skydive encode join error: {e}"))??;
+
+        let gear_label = if raw.backend == "dxgi" {
+            "dxgi_wic"
+        } else {
+            "gdi_wic"
+        };
+        let capture_ms_metric = raw.capture_ms.saturating_add(encode_ms);
+        let fseq = self.skydive.frame_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let cap_scale = compute_frame_capture_scale(out_w, raw.width);
         let snap = SkydiveFrameSnapshot {
             data_url,
             width: out_w,
@@ -1395,9 +2637,16 @@ impl BotDesktopManager {
             jpeg_bytes: byte_len,
             luma_diff: diff,
             frame_changed: changed,
-            window_title: win_title,
-            hwnd: cur_hwnd,
+            window_title: raw.window_title.clone(),
+            hwnd: raw.hwnd,
             captured_at: Utc::now().to_rfc3339(),
+            frame_seq: fseq,
+            origin_x: raw.origin_x,
+            origin_y: raw.origin_y,
+            capture_scale: cap_scale,
+            source_width: raw.width,
+            source_height: raw.height,
+            dhash: cur_dhash,
         };
         if let Ok(mut ring) = self.skydive.ring.lock() {
             if ring.len() >= 8 {
@@ -1407,20 +2656,38 @@ impl BotDesktopManager {
         }
         self.skydive.frames_captured.fetch_add(1, Ordering::Relaxed);
         self.update_state(|s| {
+            s.frame_seq = fseq;
+            s.last_dhash = cur_dhash;
+            s.width = out_w;
+            s.height = out_h;
+            s.capture_scale = cap_scale;
+            if hwnd_opt.is_none() {
+                s.capture_origin_x = raw.origin_x;
+                s.capture_origin_y = raw.origin_y;
+            }
+            if !raw.window_title.is_empty()
+                && (!s.active || s.active_window_title == "Windows Desktop (Ready)")
+            {
+                s.active_window_title = raw.window_title.clone();
+            }
             s.last_frame_kb = ((byte_len + 1023) / 1024) as u32;
             s.last_capture_ms = capture_ms_metric;
+            if s.active_gear.is_empty() || s.active_gear == "idle" {
+                s.active_gear = gear_label.into();
+            }
             s.frames_suppressed = self.skydive.frames_suppressed.load(Ordering::Relaxed);
             s.skydive_live = self.skydive.streaming.load(Ordering::Relaxed);
             s.gliding = self.skydive.gliding.load(Ordering::Relaxed);
             s.voice_hold_active = self.is_voice_hold_active();
         });
-        Ok(snap)
+        Ok(Some(snap))
     }
 
     pub fn skydive_telemetry_snapshot(&self) -> Value {
         let st = self.get_state();
         json!({
             "skydive_live": self.skydive.streaming.load(Ordering::Relaxed),
+            "frame_seq": self.current_frame_seq(),
             "fps": st.stream_fps,
             "last_frame_kb": st.last_frame_kb,
             "last_capture_ms": st.last_capture_ms,
@@ -1430,6 +2697,17 @@ impl BotDesktopManager {
             "frames_suppressed": self.skydive.frames_suppressed.load(Ordering::Relaxed),
             "voice_hold_active": self.is_voice_hold_active(),
             "gliding": self.skydive.gliding.load(Ordering::Relaxed),
+            "uipi_blocked": st.uipi_blocked,
+            "notice_kind": st.notice_kind,
+            "notice_message": st.notice_message,
+            "verification_mode": st.verification_mode,
+            "dhash": format!("{:016x}", st.last_dhash),
+            "vision_skips": self.skydive.vision_skips.load(Ordering::Relaxed),
+            "dhash_dedup_hits": self.skydive.dhash_dedup_hits.load(Ordering::Relaxed),
+            "uia_vision_skips": self.skydive.uia_vision_skips.load(Ordering::Relaxed),
+            "steer_pending": self.is_steer_pending(),
+            "pending_steer_count": st.pending_steer_count,
+            "caption": st.caption,
         })
     }
 
@@ -1543,9 +2821,34 @@ impl BotDesktopManager {
     }
 
     pub fn set_annotations(&self, annotations: Vec<AnnotationShape>) -> BotComputerState {
-        self.update_state(|s| {
-            s.annotations = annotations.into_iter().take(24).collect();
-        })
+        let now_ms = now_epoch_ms();
+        let mut max_ttl_ms = 0u64;
+        let normalized: Vec<AnnotationShape> = annotations
+            .into_iter()
+            .take(24)
+            .map(|mut a| {
+                a.kind = normalize_annotation_kind(&a.kind).to_string();
+                if a.color.trim().is_empty() {
+                    a.color = "#00f0ff".into();
+                }
+                if a.ttl_ms == 0 {
+                    a.ttl_ms = default_annotation_ttl_ms();
+                }
+                if a.created_at_ms == 0 {
+                    a.created_at_ms = now_ms;
+                }
+                max_ttl_ms = max_ttl_ms.max(a.ttl_ms);
+                a
+            })
+            .filter(|a| !is_annotation_expired(a, now_ms))
+            .collect();
+        let st = self.update_state(|s| {
+            s.annotations = normalized;
+        });
+        if max_ttl_ms > 0 {
+            self.schedule_overlay_sweep(max_ttl_ms);
+        }
+        st
     }
 
     pub fn clear_annotations(&self) -> BotComputerState {
@@ -1555,11 +2858,7 @@ impl BotDesktopManager {
     }
 
     pub fn set_cursor_speed(&self, speed: &str) -> BotComputerState {
-        let norm = if speed.eq_ignore_ascii_case("guided") {
-            "guided"
-        } else {
-            "instant"
-        };
+        let norm = normalize_cursor_speed(speed);
         self.update_state(|s| {
             s.cursor_speed = norm.to_string();
         })
@@ -1578,65 +2877,14 @@ impl BotDesktopManager {
     }
 
     pub fn check_physical_takeover(&self) -> Option<(i32, i32, i32, i32)> {
-        #[cfg(windows)]
-        {
-            let st_active = self.state.lock().map(|s| s.active && !s.paused_by_user_takeover).unwrap_or(false);
-            if !st_active {
-                return None;
-            }
-            if crate::skydive_native::poll_ll_takeover_triggered() {
-                crate::skydive_native::clear_ll_takeover();
-                self.clear_agent_cursor_tracking();
-                let mut pt = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
-                unsafe {
-                    let _ = windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
-                }
-                self.update_state(|s| {
-                    s.paused_by_user_takeover = true;
-                    s.phase = "paused".into();
-                    s.cursor_action = "idle".into();
-                    s.action_badge = "Paused: manual mouse/keyboard input".into();
-                });
-                return Some((pt.x, pt.y, pt.x, pt.y));
-            }
-            let expected = {
-                let Ok(guard) = self.last_agent_cursor.lock() else {
-                    return None;
-                };
-                match *guard {
-                    Some((ex, ey, ts)) if ts.elapsed() <= std::time::Duration::from_millis(2500) => {
-                        (ex, ey)
-                    }
-                    _ => return None,
-                }
-            };
-            let mut pt = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
-            let ok = unsafe {
-                windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt)
-            } != 0;
-            if ok && detect_physical_mouse_takeover(expected, (pt.x, pt.y), 48) {
-                self.clear_agent_cursor_tracking();
-                self.update_state(|s| {
-                    s.paused_by_user_takeover = true;
-                    s.phase = "paused".into();
-                    s.cursor_action = "idle".into();
-                    s.action_badge = "Paused: mouse moved manually".into();
-                });
-                return Some((expected.0, expected.1, pt.x, pt.y));
-            }
-        }
+        // Legacy takeover-pause locking is disabled; user drags are guarded non-destructively via is_user_mouse_button_down().
         None
     }
 
     pub fn resume_from_takeover(&self) -> BotComputerState {
-        crate::skydive_native::clear_ll_takeover();
-        self.clear_agent_cursor_tracking();
+        // Kept as a harmless no-op for external callers; paused_by_user_takeover always stays false.
         self.update_state(|s| {
             s.paused_by_user_takeover = false;
-            if s.phase == "paused" {
-                s.phase = "executing".into();
-            }
-            s.action_badge = "Resumed automation".into();
         })
     }
 
@@ -1723,15 +2971,20 @@ impl BotDesktopManager {
             state_seq: self.state_seq.clone(),
             overlay_watch_tx: self.overlay_watch_tx.clone(),
             overlay_bcast_tx: self.overlay_bcast_tx.clone(),
+            abort_flag: Arc::clone(&self.skydive.abort_requested),
+            steer_pending: Arc::clone(&self.steer_pending),
+            last_agent_cursor: Arc::clone(&self.last_agent_cursor),
         }
     }
 
     pub fn get_state(&self) -> BotComputerState {
+        self.sweep_expired_overlays();
         self.state.lock().map(|s| s.clone()).unwrap_or_default()
     }
 
     pub fn overlay_state(&self) -> BotComputerOverlayState {
-        let st = self.get_state();
+        self.sweep_expired_overlays();
+        let st = self.state.lock().map(|s| s.clone()).unwrap_or_default();
         BotComputerOverlayState::from(&st)
     }
 
@@ -1772,6 +3025,9 @@ impl BotDesktopManager {
             s.cursor_y = cursor_y;
             s.screen_cursor_x = screen_cursor_x;
             s.screen_cursor_y = screen_cursor_y;
+            if matches!(cursor_action, "click" | "right_click" | "double_click") {
+                s.click_at_ms = now_epoch_ms();
+            }
             s.cursor_action = cursor_action.to_string();
             if let Some(badge) = action_badge {
                 s.action_badge = badge.to_string();
@@ -1866,6 +3122,37 @@ impl BotDesktopManager {
             return Ok(self.stop_glide());
         }
 
+        // Check abort flag and takeover pause lock on ALL mutating desktop actions (never bypass on Action #2!).
+        // NOTE: Legacy blocking/error-returning voice hold removed; mid-task voice/text steering is handled
+        // non-blockingly via `steer_pending` so runs pivot immediately without returning errors.
+        if is_mutating_desktop_action(&action) {
+            if self.is_abort_requested() {
+                return Err(anyhow!(
+                    "Aborted: active desktop automation was cancelled before '{action}'"
+                ));
+            }
+            if self.is_steer_pending() {
+                let steers = self.peek_pending_steers();
+                let short = steers
+                    .last()
+                    .map(|s| s.message.chars().take(72).collect::<String>())
+                    .unwrap_or_default();
+                let st = self.update_state(|s| {
+                    s.steer_pending = true;
+                    s.pending_steer_count = steers.len();
+                    s.cursor_action = "idle".into();
+                    s.notice_kind = Some("steered".into());
+                    s.notice_message = Some(if short.is_empty() {
+                        "Pivoting on pending steer instruction".into()
+                    } else {
+                        format!("Pivoting on steer: {short}")
+                    });
+                    s.action_badge = "Pivoted on steer".into();
+                });
+                return Ok(st);
+            }
+        }
+
         if action == "glide_scroll" {
             let dir = args
                 .get("direction")
@@ -1909,13 +3196,19 @@ impl BotDesktopManager {
 
             tokio::spawn(async move {
                 let started = std::time::Instant::now();
+                let esc_start = crate::skydive_native::escape_press_count();
                 let mut tick = tokio::time::interval(std::time::Duration::from_millis(interval_ms));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 while !skydive.glide_cancel.load(Ordering::Relaxed)
+                    && !skydive.abort_requested.load(Ordering::Relaxed)
                     && (started.elapsed().as_millis() as u64) < max_ms
                 {
                     tick.tick().await;
-                    if skydive.glide_cancel.load(Ordering::Relaxed) {
+                    if skydive.glide_cancel.load(Ordering::Relaxed)
+                        || skydive.abort_requested.load(Ordering::Relaxed)
+                        || crate::skydive_native::escape_press_count() != esc_start
+                        || crate::skydive_native::is_user_mouse_button_down()
+                    {
                         break;
                     }
                     if now_epoch_ms() < skydive.voice_hold_until_ms.load(Ordering::Relaxed) {
@@ -1923,7 +3216,7 @@ impl BotDesktopManager {
                     }
                     let (sx, sy, st_active) = state_arc
                         .lock()
-                        .map(|s| (s.screen_cursor_x, s.screen_cursor_y, s.active && !s.paused_by_user_takeover))
+                        .map(|s| (s.screen_cursor_x, s.screen_cursor_y, s.active))
                         .unwrap_or((640, 380, false));
                     if !st_active {
                         break;
@@ -1951,19 +3244,30 @@ impl BotDesktopManager {
                 .get("annotations")
                 .and_then(|v| serde_json::from_value::<Vec<AnnotationShape>>(v.clone()).ok())
                 .unwrap_or_else(|| {
-                    let single_kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("box").to_string();
-                    let label = args.get("label").or_else(|| args.get("text")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let single_kind = args
+                        .get("kind")
+                        .or_else(|| args.get("shape"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("box");
+                    let label = args
+                        .get("label")
+                        .or_else(|| args.get("text"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
                     vec![AnnotationShape {
-                        kind: single_kind,
+                        kind: normalize_annotation_kind(single_kind).to_string(),
                         x: args.get("x").or_else(|| args.get("screen_x")).and_then(|v| v.as_i64()).unwrap_or(0) as i32,
                         y: args.get("y").or_else(|| args.get("screen_y")).and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                        width: args.get("width").and_then(|v| v.as_i64()).unwrap_or(140) as i32,
-                        height: args.get("height").and_then(|v| v.as_i64()).unwrap_or(48) as i32,
-                        x2: args.get("x2").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                        y2: args.get("y2").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                        width: args.get("w").or_else(|| args.get("width")).and_then(|v| v.as_i64()).unwrap_or(140) as i32,
+                        height: args.get("h").or_else(|| args.get("height")).and_then(|v| v.as_i64()).unwrap_or(48) as i32,
+                        x2: args.get("x2").or_else(|| args.get("to_x")).and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                        y2: args.get("y2").or_else(|| args.get("to_y")).and_then(|v| v.as_i64()).unwrap_or(0) as i32,
                         label,
                         color: args.get("color").and_then(|v| v.as_str()).unwrap_or("#00f0ff").to_string(),
                         ttl_ms: args.get("ttl_ms").and_then(|v| v.as_u64()).unwrap_or(3500),
+                        created_at_ms: now_epoch_ms(),
+                        step_number: args.get("step_number").and_then(|v| v.as_u64()).map(|n| n as u32),
                     }]
                 });
             let count = shapes.len();
@@ -1972,31 +3276,34 @@ impl BotDesktopManager {
             return Ok(st);
         }
 
-        if action == "clear_annotations" {
+        if action == "clear_annotations" || action == "annotations.clear" {
             return Ok(self.clear_annotations());
         }
 
-        if matches!(
-            action.as_str(),
-            "click" | "double_click" | "right_click" | "drag" | "type_text" | "set_text"
-        ) {
-            if self.is_voice_hold_active() {
-                let mut slept = 0u64;
-                while self.is_voice_hold_active() && slept < 900 {
-                    tokio::time::sleep(std::time::Duration::from_millis(45)).await;
-                    slept += 45;
-                }
-                if self.is_voice_hold_active() {
-                    return Err(anyhow!(
-                        "Paused briefly due to live voice onset — finish speaking or send steering instruction."
-                    ));
-                }
+        if action == "show_screen_caption" || action == "caption" {
+            let text = args
+                .get("text")
+                .or_else(|| args.get("message"))
+                .or_else(|| args.get("caption"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if text.is_empty() {
+                return Err(anyhow!("show_screen_caption requires non-empty text"));
             }
-            if let Some((ex, ey, ax, ay)) = self.check_physical_takeover() {
-                return Err(anyhow!(
-                    "Paused: user moved physical mouse manually from ({ex}, {ey}) to ({ax}, {ay}). Resume or confirm before continuing."
-                ));
-            }
+            let duration_opt = args.get("duration_ms").and_then(|v| v.as_u64());
+            let tone = args.get("tone").and_then(|v| v.as_str()).unwrap_or("info");
+            let (cap, st) = self.show_caption(text, duration_opt, tone);
+            self.push_action_log(format!(
+                "Caption ({}ms): {}",
+                cap.duration_ms,
+                cap.text.chars().take(64).collect::<String>()
+            ));
+            return Ok(st);
+        }
+
+        if action == "clear_caption" {
+            return Ok(self.clear_caption());
         }
 
         if action == "wait_window" {
@@ -2105,6 +3412,8 @@ impl BotDesktopManager {
         let mut stopped_on_error = false;
         let mut batch_jumped = false;
         let mut jump_reason: Option<String> = None;
+        let mut steered = false;
+        let mut steer_instructions: Vec<SteerInstruction> = Vec::new();
         let mut all_ok = true;
         let mut prev_window_sig: Option<(Option<isize>, String)> = {
             let cur_hwnd = self.target_hwnd.lock().ok().and_then(|g| *g);
@@ -2126,6 +3435,44 @@ impl BotDesktopManager {
         ];
 
         for (idx, raw_step) in raw_actions.iter().enumerate() {
+            if self.is_steer_pending() {
+                steered = true;
+                steer_instructions = self.peek_pending_steers();
+                batch_jumped = true;
+                let joined = steer_instructions
+                    .iter()
+                    .map(|s| s.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                jump_reason = Some(format!(
+                    "Steered mid-batch ({} pending instruction(s)) — stopped stale actions for immediate pivot.",
+                    steer_instructions.len()
+                ));
+                steps_out.push(BatchStepResult {
+                    index: idx,
+                    action: "steered".into(),
+                    ok: true,
+                    summary: "Stopped stale queued action for steer pivot".into(),
+                    verified_text: if joined.is_empty() { None } else { Some(joined) },
+                    verification_ok: Some(true),
+                    error: None,
+                });
+                break;
+            }
+            if self.is_abort_requested() {
+                all_ok = false;
+                stopped_on_error = true;
+                steps_out.push(BatchStepResult {
+                    index: idx,
+                    action: "aborted".into(),
+                    ok: false,
+                    summary: "Batch aborted by cancellation/Esc".into(),
+                    verified_text: None,
+                    verification_ok: Some(false),
+                    error: Some("Aborted: active automation was cancelled".into()),
+                });
+                break;
+            }
             let mut step = raw_step.clone();
             if let (Some(step_obj), Some(top_obj)) = (step.as_object_mut(), args.as_object()) {
                 for key in inherited_keys {
@@ -2205,6 +3552,16 @@ impl BotDesktopManager {
                         verification_ok: st.verification_ok,
                         error: None,
                     });
+                    if self.is_steer_pending() {
+                        steered = true;
+                        steer_instructions = self.peek_pending_steers();
+                        batch_jumped = true;
+                        jump_reason = Some(format!(
+                            "Steered mid-batch ({} pending instruction(s)) — stopped remaining queued actions for immediate pivot.",
+                            steer_instructions.len()
+                        ));
+                        break;
+                    }
                 }
                 Err(err) => {
                     all_ok = false;
@@ -2235,6 +3592,8 @@ impl BotDesktopManager {
             stopped_on_error,
             batch_jumped,
             jump_reason,
+            steered,
+            steer_instructions,
             steps: steps_out,
             final_state,
             batch_cache_hits: after_stats.hits.saturating_sub(before_stats.hits),
@@ -3194,10 +4553,59 @@ impl BotDesktopManager {
                 let _ = cdp_wait_animation_frame(&sess.ws_pool).await;
             }
             "scroll" => {
-                let dx = args.get("delta_x").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let dy = args.get("delta_y").and_then(|v| v.as_f64()).unwrap_or(320.0);
-                let x = args.get("x").and_then(|v| v.as_f64()).unwrap_or(400.0);
-                let y = args.get("y").and_then(|v| v.as_f64()).unwrap_or(320.0);
+                let raw_dx = args.get("delta_x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let raw_dy = args.get("delta_y").and_then(|v| v.as_f64()).unwrap_or(320.0);
+                let (cap_scale, coord_space, shot_w, shot_h) = self
+                    .state
+                    .lock()
+                    .ok()
+                    .map(|s| (s.capture_scale, s.capture_coord_space.clone(), s.width, s.height))
+                    .unwrap_or((1.0, "screen".into(), 0, 0));
+                let geom = sess
+                    .ws_pool
+                    .send_command(
+                        "Runtime.evaluate",
+                        json!({
+                            "expression": "(() => ({ oh: window.outerHeight, ih: window.innerHeight, ow: window.outerWidth, iw: window.innerWidth, dpr: window.devicePixelRatio || 1 }))()",
+                            "returnByValue": true
+                        }),
+                    )
+                    .await
+                    .ok();
+                let val = geom
+                    .as_ref()
+                    .and_then(|g| g.pointer("/result/value"))
+                    .cloned()
+                    .unwrap_or(json!({}));
+                let oh = val.get("oh").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let ih = val.get("ih").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let ow = val.get("ow").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let iw = val.get("iw").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let dpr = val
+                    .get("dpr")
+                    .and_then(|v| v.as_f64())
+                    .filter(|&d| d > 0.0)
+                    .unwrap_or(1.0);
+                let (x, y) = if let (Some(rx), Some(ry)) = (
+                    args.get("x").and_then(|v| v.as_i64()).map(|n| n as i32),
+                    args.get("y").and_then(|v| v.as_i64()).map(|n| n as i32),
+                ) {
+                    let mapped = if coord_space == "cdp_viewport" {
+                        compute_cdp_direct_viewport_coords(rx, ry, cap_scale, shot_w, shot_h, iw, ih, dpr)
+                    } else {
+                        compute_cdp_viewport_coords(rx, ry, cap_scale, ow, iw, oh, ih, dpr)
+                    };
+                    if let Some((vx, vy)) = mapped {
+                        (vx as f64, vy as f64)
+                    } else {
+                        ((iw / 2.0).max(200.0), (ih / 2.0).max(200.0))
+                    }
+                } else {
+                    ((iw / 2.0).max(200.0), (ih / 2.0).max(200.0))
+                };
+                // Normalize scroll deltas from physical capture pixels into CSS pixels when DPR != 1.0
+                let dx = raw_dx / dpr;
+                let dy = raw_dy / dpr;
                 sess.ws_pool
                     .send_command(
                         "Input.dispatchMouseEvent",
@@ -3284,7 +4692,7 @@ impl BotDesktopManager {
                         .get("selector")
                         .and_then(|v| v.as_str())
                         .map(str::trim)
-                        .filter(|s| s.starts_with("@e"))
+                        .filter(|s| is_uia_ref_token(s))
                         .map(|s| s.to_string())
                 });
             let mut bg_invoked_msg: Option<String> = None;
@@ -3298,31 +4706,70 @@ impl BotDesktopManager {
                     }
                 }
             }
+            let should_verify_visual = !skip_screenshot
+                && matches!(
+                    action,
+                    "click"
+                        | "double_click"
+                        | "right_click"
+                        | "drag"
+                        | "type_text"
+                        | "set_text"
+                        | "press_key"
+                        | "hotkey"
+                        | "scroll"
+                );
+            let prev_state = self.get_state();
+            let pre_hwnd = self
+                .target_hwnd
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .unwrap_or_else(|| crate::skydive_native::get_foreground_window_meta().0);
+            let pre_title = prev_state.active_window_title.clone();
+            let pre_grid: Option<Vec<u8>> = if should_verify_visual {
+                let h_opt = self.target_hwnd.lock().ok().and_then(|g| *g);
+                tokio::task::spawn_blocking(move || {
+                    capture_fast_raw_rgba_cross_platform(h_opt, None)
+                        .ok()
+                        .map(|(rgba, w, h, _, _)| compute_luma_grid_48x30_rgba(&rgba, w, h))
+                })
+                .await
+                .ok()
+                .flatten()
+            } else {
+                None
+            };
+
+            if is_mutating_desktop_action(action) && self.is_abort_requested() {
+                return Err(anyhow!("Aborted before desktop dispatch"));
+            }
+            if ref_candidate.is_some() && resolved_ref_meta.is_none() {
+                return Err(anyhow!("Stale UIA reference. Refresh the snapshot before retrying."));
+            }
             if let Some(ref r) = resolved_ref_meta {
                 if let Some(obj) = args_owned.as_object_mut() {
                     obj.insert("screen_x".into(), json!(r.center_x));
                     obj.insert("screen_y".into(), json!(r.center_y));
-                    if obj.get("selector").and_then(|v| v.as_str()).is_some_and(|s| s.starts_with("@e")) {
+                    if obj.get("selector").and_then(|v| v.as_str()).is_some_and(is_uia_ref_token) {
                         obj.remove("selector");
                     }
                 }
                 let isolated_hint = args_owned.get("isolated").and_then(|v| v.as_bool()).unwrap_or(false);
-                if !isolated_hint && matches!(action, "click" | "type_text" | "set_text") {
+                if !isolated_hint && matches!(action, "click" | "type_text" | "set_text") && !self.is_steer_pending() {
                     if let Some(h) = self.target_hwnd.lock().ok().and_then(|g| *g) {
                         let txt_arg = args_owned.get("text").and_then(|v| v.as_str()).map(|s| s.to_string());
                         let r_rect = (r.left, r.top, r.right, r.bottom);
                         let act_bg = action_owned.clone();
-                        if let Ok(Ok(msg)) = tokio::task::spawn_blocking(move || {
-                            crate::skydive_native::try_uia_background_invoke(
-                                h,
-                                r_rect,
-                                &act_bg,
-                                txt_arg,
-                            )
-                        })
-                        .await
-                        {
-                            bg_invoked_msg = Some(msg);
+                        let result = tokio::task::spawn_blocking(move || {
+                            crate::skydive_native::try_uia_background_invoke(h, r_rect, &act_bg, txt_arg)
+                        }).await?;
+                        match result {
+                            Ok(msg) => bg_invoked_msg = Some(msg),
+                            Err(err) if err.to_string().starts_with("No UIA ") => {
+                                // No pattern was dispatched. Fall back to the screen coordinates.
+                            }
+                            Err(err) => return Err(err),
                         }
                     }
                 }
@@ -3348,8 +4795,59 @@ impl BotDesktopManager {
             }
 
             if let Some(bg_msg) = bg_invoked_msg {
+                let norm_target = resolved_ref_meta.as_ref().and_then(|r| {
+                    if prev_state.width > 0 && prev_state.height > 0 {
+                        let sc = if prev_state.capture_scale > 0.0 {
+                            prev_state.capture_scale
+                        } else {
+                            1.0
+                        };
+                        let ix = (r.center_x - prev_state.capture_origin_x) as f64 * sc;
+                        let iy = (r.center_y - prev_state.capture_origin_y) as f64 * sc;
+                        Some((
+                            (ix / prev_state.width as f64).clamp(0.0, 1.0) as f32,
+                            (iy / prev_state.height as f64).clamp(0.0, 1.0) as f32,
+                        ))
+                    } else {
+                        None
+                    }
+                });
+                let uia_val_changed = bg_msg == "uia_value_verified";
+                let mut post_diff = 0.0f32;
+                let mut post_title = pre_title.clone();
+                let mut post_hwnd = pre_hwnd;
+                let mut post_snap_opt: Option<SkydiveFrameSnapshot> = None;
+                if should_verify_visual {
+                    let _ = self.wait_reaction_or_settle(norm_target, 55, 180).await;
+                    if let Ok(Some(snap)) = self.latest_skydive_frame_with_opts(true, true, None).await {
+                        post_title = snap.window_title.clone();
+                        post_hwnd = snap.hwnd;
+                        if let Some(ref pg) = pre_grid {
+                            if let Ok(guard) = self.skydive.last_luma.lock() {
+                                if let Some((_, ref post_g, _)) = *guard {
+                                    post_diff = compute_grid_diff(pg, post_g);
+                                } else {
+                                    post_diff = snap.luma_diff;
+                                }
+                            }
+                        } else {
+                            post_diff = snap.luma_diff;
+                        }
+                        post_snap_opt = Some(snap);
+                    }
+                }
+                let (verified, v_mode, v_effect) = evaluate_post_action_verification(
+                    post_diff,
+                    pre_hwnd != 0 && post_hwnd != 0 && pre_hwnd != post_hwnd,
+                    !pre_title.is_empty() && !post_title.is_empty() && pre_title != post_title,
+                    uia_val_changed,
+                );
                 let elapsed_ms = t0.elapsed().as_millis() as u64;
-                let msg_badge = format!("{bg_msg} (UIA bg)");
+                if verified && (uia_val_changed || v_mode == "uia") {
+                    self.skydive.vision_skips.fetch_add(1, Ordering::Relaxed);
+                    self.skydive.uia_vision_skips.fetch_add(1, Ordering::Relaxed);
+                }
+                let msg_badge = format!("{bg_msg} (UIA bg · {v_effect})");
                 self.push_action_log(msg_badge.clone());
                 let next_st = self.update_state(|st| {
                     st.active = true;
@@ -3359,11 +4857,28 @@ impl BotDesktopManager {
                     st.last_action_ms = elapsed_ms;
                     st.screen_cursor_x = spec_x.unwrap_or(st.screen_cursor_x);
                     st.screen_cursor_y = spec_y.unwrap_or(st.screen_cursor_y);
+                    if action == "click" { st.click_at_ms = now_epoch_ms(); }
                     st.cursor_action = if action == "click" { "click".into() } else { "type".into() };
                     st.action_badge = msg_badge;
                     st.speculative_target_x = None;
                     st.speculative_target_y = None;
-                    st.verification_ok = Some(true);
+                    st.uipi_blocked = false;
+                    st.verification_ok = Some(verified);
+                    st.vision_skipped = verified && (uia_val_changed || v_mode == "uia");
+                    st.verification_mode = Some(if uia_val_changed { "uia".into() } else { v_mode.into() });
+                    st.notice_kind = Some(if verified { "verified".into() } else { "no_visual_change".into() });
+                    st.notice_message = Some(if verified {
+                        format!("Verified via {v_mode}")
+                    } else {
+                        "No visual change detected after UIA invoke".into()
+                    });
+                    if let Some(snap) = post_snap_opt {
+                        st.screenshot_data_url = Some(snap.data_url);
+                        st.width = snap.width;
+                        st.height = snap.height;
+                        st.capture_scale = snap.capture_scale;
+                        st.frame_seq = snap.frame_seq;
+                    }
                 });
                 return Ok(next_st);
             }
@@ -3374,27 +4889,161 @@ impl BotDesktopManager {
             let cache_arc = self.uia_cache.clone();
             let uia_refs_arc = self.last_uia_refs.clone();
             let uia_md_arc = self.last_uia_markdown.clone();
-            let prev_state = self.get_state();
+            let skydive_for_abort = Arc::clone(&self.skydive);
             let notifier = self.pre_action_notifier();
+            let mut win32_args = args_owned.clone();
+            if should_verify_visual {
+                if let Some(obj) = win32_args.as_object_mut() {
+                    obj.insert("skip_screenshot".into(), json!(true));
+                }
+            }
+            let prev_for_worker = prev_state.clone();
+            let action_for_worker = action_owned.clone();
 
-            let outcome = tokio::task::spawn_blocking(move || {
+            if self.is_steer_pending() {
+                let st = self.update_state(|s| {
+                    s.cursor_action = "idle".into();
+                    s.notice_kind = Some("steered".into());
+                    s.action_badge = "Pivoted on steer".into();
+                });
+                return Ok(st);
+            }
+            let win32_res = tokio::task::spawn_blocking(move || {
                 win32_desktop::perform_hybrid_win32_action(
-                    &action_owned,
-                    &args_owned,
-                    &prev_state,
+                    &action_for_worker,
+                    &win32_args,
+                    &prev_for_worker,
                     &pids_arc,
                     &hwnd_arc,
                     &meta_arc,
                     Some(&cache_arc),
                     Some(&notifier),
                     Some((&uia_refs_arc, &uia_md_arc)),
+                    Some(skydive_for_abort.abort_requested.as_ref()),
                 )
             })
             .await
-            .map_err(|e| anyhow!("Win32 desktop worker join error: {e}"))??;
+            .map_err(|e| anyhow!("Win32 desktop worker join error: {e}"))?;
+
+            let outcome = match win32_res {
+                Ok(o) => o,
+                Err(err) => {
+                    let err_msg = err.to_string();
+                    if is_uipi_error_message(&err_msg) {
+                        // First try UIA background pattern invocation before surfacing UIPI block error.
+                        let fb_hwnd = self
+                            .target_hwnd
+                            .lock()
+                            .ok()
+                            .and_then(|g| *g)
+                            .unwrap_or_else(|| crate::skydive_native::get_foreground_window_meta().0);
+                        let fb_rect = if let Some(ref r) = resolved_ref_meta {
+                            (r.left, r.top, r.right, r.bottom)
+                        } else {
+                            let sx = spec_x.unwrap_or(prev_state.screen_cursor_x);
+                            let sy = spec_y.unwrap_or(prev_state.screen_cursor_y);
+                            (sx - 6, sy - 6, sx + 6, sy + 6)
+                        };
+                        let txt_arg = args_owned.get("text").and_then(|v| v.as_str()).map(String::from);
+                        let act_bg = action_owned.clone();
+                        let uia_fb = if fb_hwnd != 0 && matches!(action, "click" | "type_text" | "set_text") {
+                            tokio::task::spawn_blocking(move || {
+                                crate::skydive_native::try_uia_background_invoke(fb_hwnd, fb_rect, &act_bg, txt_arg)
+                            })
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok())
+                        } else {
+                            None
+                        };
+                        if let Some(uia_msg) = uia_fb {
+                            let elapsed_ms = t0.elapsed().as_millis() as u64;
+                            let next_st = self.update_state(|st| {
+                                st.active = true;
+                                st.uipi_blocked = false;
+                                st.verification_ok = Some(true);
+                                st.verification_mode = Some("uia".into());
+                                st.notice_kind = Some("vision_fallback_uia".into());
+                                st.notice_message = Some(format!("UIPI blocked SendInput; succeeded via {uia_msg}"));
+                                st.last_error = None;
+                                st.last_action_ms = elapsed_ms;
+                                st.action_badge = format!("{uia_msg} (UIPI->UIA fallback)");
+                            });
+                            return Ok(next_st);
+                        }
+                        self.update_state(|st| {
+                            st.uipi_blocked = true;
+                            st.notice_kind = Some("uipi_blocked".into());
+                            st.notice_message = Some(UIPI_BLOCKED_MSG.into());
+                            st.last_error = Some(UIPI_BLOCKED_MSG.into());
+                            st.verification_ok = Some(false);
+                            st.verification_mode = Some("uia".into());
+                            st.action_badge = "Blocked by Windows UIPI".into();
+                        });
+                        return Err(anyhow!("{UIPI_BLOCKED_MSG}"));
+                    }
+                    return Err(err);
+                }
+            };
+
+            // Wait for UI reaction/settle BEFORE grabbing the single post-action verification frame.
+            let mut post_snap_opt: Option<SkydiveFrameSnapshot> = None;
+            let mut verified_res: Option<(bool, &'static str, &'static str)> = None;
+            if should_verify_visual {
+                let norm_target = if prev_state.width > 0 && prev_state.height > 0 {
+                    Some((
+                        (outcome.cursor_x as f32 / prev_state.width as f32).clamp(0.0, 1.0),
+                        (outcome.cursor_y as f32 / prev_state.height as f32).clamp(0.0, 1.0),
+                    ))
+                } else {
+                    None
+                };
+                let _ = self.wait_reaction_or_settle(norm_target, 65, 220).await;
+                let mut post_diff = 0.0f32;
+                let mut post_title = outcome.window_title.clone();
+                let mut post_hwnd = outcome.hwnd.unwrap_or(0);
+                if let Ok(Some(snap)) = self.latest_skydive_frame_with_opts(true, true, None).await {
+                    if !snap.window_title.is_empty() {
+                        post_title = snap.window_title.clone();
+                    }
+                    if snap.hwnd != 0 {
+                        post_hwnd = snap.hwnd;
+                    }
+                    if let Some(ref pg) = pre_grid {
+                        if let Ok(guard) = self.skydive.last_luma.lock() {
+                            if let Some((_, ref post_g, _)) = *guard {
+                                post_diff = compute_grid_diff(pg, post_g);
+                            } else {
+                                post_diff = snap.luma_diff;
+                            }
+                        }
+                    } else {
+                        post_diff = snap.luma_diff;
+                    }
+                    post_snap_opt = Some(snap);
+                }
+                let hwnd_changed = pre_hwnd != 0 && post_hwnd != 0 && pre_hwnd != post_hwnd;
+                let title_changed = !pre_title.is_empty()
+                    && !post_title.is_empty()
+                    && !pre_title.eq_ignore_ascii_case("Windows Desktop (Ready)")
+                    && pre_title != post_title;
+                let uia_changed = outcome.verification_ok == Some(true)
+                    && matches!(action, "type_text" | "set_text");
+                verified_res = Some(evaluate_post_action_verification(
+                    post_diff,
+                    hwnd_changed,
+                    title_changed,
+                    uia_changed,
+                ));
+            }
 
             let elapsed_ms = t0.elapsed().as_millis() as u64;
-            self.push_action_log(outcome.log_summary.clone());
+            let final_badge = if let Some((_v, _m, eff)) = verified_res {
+                format!("{} · {eff}", outcome.log_summary)
+            } else {
+                outcome.log_summary.clone()
+            };
+            self.push_action_log(final_badge.clone());
             let next_st = self.update_state(|st| {
                 st.active = outcome.active;
                 st.mode = "win32_desktop".into();
@@ -3403,6 +5052,8 @@ impl BotDesktopManager {
                 st.last_action_ms = elapsed_ms;
                 st.speculative_target_x = None;
                 st.speculative_target_y = None;
+                st.uipi_blocked = false;
+                st.last_error = None;
                 st.desktop_name = outcome.desktop_name;
                 st.active_window_title = outcome.window_title;
                 st.active_url = String::new();
@@ -3413,7 +5064,7 @@ impl BotDesktopManager {
                 st.capture_origin_x = outcome.capture_origin_x;
                 st.capture_origin_y = outcome.capture_origin_y;
                 st.cursor_action = outcome.cursor_action;
-                st.action_badge = outcome.log_summary;
+                st.action_badge = final_badge;
                 st.mon_x = outcome.mon_x;
                 st.mon_y = outcome.mon_y;
                 st.mon_width = outcome.mon_width;
@@ -3421,6 +5072,15 @@ impl BotDesktopManager {
                 st.mon_scale = outcome.mon_scale;
                 if skip_screenshot && action != "capture_screen" {
                     st.screenshot_data_url = None;
+                } else if let Some(snap) = post_snap_opt {
+                    st.width = snap.width;
+                    st.height = snap.height;
+                    st.capture_scale = snap.capture_scale;
+                    st.capture_origin_x = snap.origin_x;
+                    st.capture_origin_y = snap.origin_y;
+                    st.capture_coord_space = "screen".into();
+                    st.frame_seq = snap.frame_seq;
+                    st.screenshot_data_url = Some(snap.data_url);
                 } else if outcome.png_data_url.is_some() {
                     st.width = outcome.width;
                     st.height = outcome.height;
@@ -3430,29 +5090,28 @@ impl BotDesktopManager {
                 }
                 st.accessibility_summary = outcome.windows_summary;
                 st.verified_text = outcome.verified_text;
-                st.verification_ok = outcome.verification_ok;
+                if let Some((verified, v_mode, _eff)) = verified_res {
+                    st.verification_ok = Some(verified);
+                    st.verification_mode = Some(v_mode.into());
+                    st.notice_kind = Some(if verified {
+                        "verified".into()
+                    } else {
+                        "no_visual_change".into()
+                    });
+                    st.notice_message = Some(if verified {
+                        format!("Verified ({v_mode})")
+                    } else {
+                        "No visual change detected after action".into()
+                    });
+                } else {
+                    st.verification_ok = outcome.verification_ok;
+                }
             });
             if matches!(
                 action,
                 "click" | "double_click" | "right_click" | "move_cursor" | "drag" | "type_text" | "set_text"
             ) {
                 self.record_agent_cursor_pos(next_st.screen_cursor_x, next_st.screen_cursor_y);
-            }
-            if !skip_screenshot
-                && matches!(
-                    action,
-                    "click" | "double_click" | "right_click" | "type_text" | "set_text" | "press_key" | "scroll"
-                )
-            {
-                let norm_target = if next_st.width > 0 && next_st.height > 0 {
-                    Some((
-                        (next_st.cursor_x as f32 / next_st.width as f32).clamp(0.0, 1.0),
-                        (next_st.cursor_y as f32 / next_st.height as f32).clamp(0.0, 1.0),
-                    ))
-                } else {
-                    None
-                };
-                let _ = self.wait_reaction_or_settle(norm_target, 65, 220).await;
             }
             Ok(next_st)
         }
@@ -3494,6 +5153,20 @@ impl BotDesktopManager {
             }
         }
         self.clear_uia_cache();
+        if let Ok(mut refs) = self.last_uia_refs.lock() {
+            refs.clear();
+        }
+        if let Ok(mut md) = self.last_uia_markdown.lock() {
+            md.clear();
+        }
+        self.skydive.abort_requested.store(false, Ordering::SeqCst);
+        self.steer_pending.store(false, Ordering::SeqCst);
+        if let Ok(mut q) = self.steer_queue.lock() {
+            q.clear();
+        }
+        if let Ok(mut dh) = self.skydive.last_dhash.lock() {
+            *dh = None;
+        }
         let prev_vis = self.get_state().visible_in_ui;
         let reset = self.update_state(|st| {
             *st = BotComputerState::default();
@@ -3710,15 +5383,14 @@ pub fn upscale_image_coord(coord: i32, capture_scale: f64) -> i32 {
 }
 
 pub fn normalize_virtual_screen_coord(coord: i32, origin: i32, extent: i32) -> i32 {
-    let span = (extent - 1).max(1) as i64;
-    let rel = (coord - origin) as i64;
-    let num = rel * 65535;
-    let rounded = if num >= 0 {
-        (num + span / 2) / span
-    } else {
-        (num - span / 2) / span
-    };
-    rounded.clamp(0, 65535) as i32
+    // SendInput uses 16.16 absolute coordinates. Aim at pixel centers, including
+    // on the negative side of the virtual desktop, and preserve edge endpoints.
+    let pixels = i64::from(extent.max(1));
+    let offset = i64::from(coord) - i64::from(origin);
+    if offset <= 0 { return 0; }
+    if offset >= pixels - 1 { return 65535; }
+    (((offset * 2 + 1) * 32768) / pixels) as i32
+
 }
 
 pub fn is_frame_all_black_grid(pixels: &[u8], width: u32, height: u32) -> bool {
@@ -4501,7 +6173,7 @@ mod win32_desktop {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         BringWindowToTop, ChildWindowFromPointEx, CWP_SKIPINVISIBLE, EnumChildWindows, EnumWindows,
-        GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindowInfo, GetWindowRect,
+        GetClassNameW, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowInfo, GetWindowRect,
         GetWindowTextW, GetWindowThreadProcessId, IsChild, IsIconic, IsWindow, IsWindowVisible,
         PeekMessageW, PostMessageW, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos,
         ShowWindow, MSG, PM_NOREMOVE, SMTO_ABORTIFHUNG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
@@ -4617,9 +6289,7 @@ mod win32_desktop {
     fn format_win32_input_error(context: &str) -> anyhow::Error {
         let err = std::io::Error::last_os_error();
         if err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
-            anyhow!(
-                "{context} blocked by Windows UIPI (ERROR_ACCESS_DENIED): target window appears elevated (Administrator) while Gemini Bots Studio is running non-elevated. Run Studio as Administrator or target a non-elevated window."
-            )
+            anyhow!("{UIPI_BLOCKED_MSG} (ERROR_ACCESS_DENIED in {context})")
         } else {
             anyhow!("{context} failed ({err})")
         }
@@ -6095,12 +7765,21 @@ mod win32_desktop {
             }
         }
 
-        send_real_mouse_move_and_action(screen_x, screen_y, action, 0, false)?;
-        if action == "type_text" && !text.is_empty() {
+        let moved = send_real_mouse_move_and_action_smooth(
+            screen_x,
+            screen_y,
+            action,
+            0,
+            false,
+            notifier,
+            Some((rect.left, rect.top, 1.0, None)),
+            hwnd as isize,
+        )?;
+        if moved && action == "type_text" && !text.is_empty() {
             std::thread::sleep(Duration::from_millis(25));
             send_unicode_text_via_sendinput(text, false)?;
         }
-        if action != "move_cursor" {
+        if moved && action != "move_cursor" {
             std::thread::sleep(Duration::from_millis(35));
         }
 
@@ -6154,51 +7833,173 @@ mod win32_desktop {
         delta_y: i32,
         allow_uipi_fallback: bool,
     ) -> Result<()> {
+        let _ = send_real_mouse_move_and_action_smooth(
+            screen_x,
+            screen_y,
+            action,
+            delta_y,
+            allow_uipi_fallback,
+            None,
+            None,
+            0,
+        )?;
+        Ok(())
+    }
+
+    /// Moves the physical Win32 cursor smoothly via synchronous `SetCursorPos` steps (zero 0..65535 quantization),
+    /// checking Stop (`abort_flag`), Escape delta, `steer_pending`, and active user drag (`GetAsyncKeyState`)
+    /// on EVERY step, verifying exact final `(screen_x, screen_y)` and foreground/occlusion ownership before clicking.
+    /// Never pins the cursor, never returns it to home, and never sets `paused_by_user_takeover`.
+    /// Returns `Ok(true)` if the action executed, `Ok(false)` if halted cleanly for `steer_pending`.
+    fn send_real_mouse_move_and_action_smooth(
+        screen_x: i32,
+        screen_y: i32,
+        action: &str,
+        delta_y: i32,
+        allow_uipi_fallback: bool,
+        notifier: Option<&PreActionNotifier>,
+        overlay_ctx: Option<(i32, i32, f64, Option<&str>)>,
+        target_hwnd: isize,
+    ) -> Result<bool> {
         unsafe {
             let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
             let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
             let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
             let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
 
-            let norm_x = normalize_virtual_screen_coord(screen_x, vx, vw);
-            let norm_y = normalize_virtual_screen_coord(screen_y, vy, vh);
+            let abort_flag = notifier.map(|n| n.abort_flag.as_ref());
+            let steer_flag = notifier.map(|n| n.steer_pending.as_ref());
+            let esc_start = crate::skydive_native::escape_press_count();
+            let requires_focus_guard = target_hwnd != 0
+                && matches!(
+                    action,
+                    "click" | "double_click" | "right_click" | "type_text" | "set_text"
+                );
 
-            let move_input = INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: norm_x,
-                        dy: norm_y,
-                        mouseData: 0,
-                        dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                        time: 0,
-                        dwExtraInfo: crate::skydive_native::SKYDIVE_INPUT_EVENT_TAG,
-                    },
-                },
+            let check_cancelled = |phase: &str| -> Result<()> {
+                if abort_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                    return Err(anyhow!("Cancelled: abort requested ({phase})"));
+                }
+                if crate::skydive_native::escape_press_count() != esc_start {
+                    return Err(anyhow!("Cancelled: Escape pressed ({phase})"));
+                }
+                if crate::skydive_native::is_user_mouse_button_down() {
+                    return Err(anyhow!("Cancelled: user is dragging ({phase})"));
+                }
+                Ok(())
+            };
+            let check_target_ownership = || -> Result<()> {
+                if requires_focus_guard
+                    && (!crate::skydive_native::is_foreground_hwnd(target_hwnd)
+                        || !crate::skydive_native::verify_point_belongs_to_hwnd(
+                            target_hwnd,
+                            screen_x,
+                            screen_y,
+                        ))
+                {
+                    return Err(anyhow!("target changed: focus or occlusion changed"));
+                }
+                Ok(())
             };
 
-            let sent_move = SendInput(
-                1,
-                &move_input as *const INPUT,
-                std::mem::size_of::<INPUT>() as i32,
-            );
-            if sent_move == 0 {
-                let err = std::io::Error::last_os_error();
-                if allow_uipi_fallback && err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
-                    let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(screen_x, screen_y);
-                    return Ok(());
+            check_cancelled("before move")?;
+            if steer_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                return Ok(false);
+            }
+            check_target_ownership()?;
+
+            let speed = notifier
+                .map(|n| n.cursor_speed())
+                .unwrap_or_else(|| "instant".into());
+            let profile = cursor_motion_profile(&speed);
+            let mut cur_pt = POINT { x: screen_x, y: screen_y };
+            let got_cur = GetCursorPos(&mut cur_pt) != 0;
+            let start = if got_cur && profile.steps > 1 {
+                (cur_pt.x, cur_pt.y)
+            } else {
+                (screen_x, screen_y)
+            };
+            let path = compute_cubic_bezier_cursor_path(start, (screen_x, screen_y), profile.steps);
+            let step_sleep_ms = if profile.steps <= 1 {
+                0
+            } else {
+                (profile.duration_ms / (profile.steps as u64)).clamp(1, 15)
+            };
+            let (ox, oy, cap_scale, win_title) = overlay_ctx.unwrap_or((vx, vy, 1.0, None));
+
+            let outcome = run_cursor_interpolation_steps(
+                &path,
+                step_sleep_ms,
+                abort_flag,
+                steer_flag,
+                |_idx, _target_step| {
+                    crate::skydive_native::escape_press_count() != esc_start
+                        || crate::skydive_native::is_user_mouse_button_down()
+                },
+                |_idx, (ix, iy)| {
+                    if windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(ix, iy) == 0 {
+                        let _ = allow_uipi_fallback;
+                        return Err(format_win32_input_error("Real OS SetCursorPos step"));
+                    }
+                    if let Some(n) = notifier {
+                        n.record_agent_cursor_pos(ix, iy);
+                        n.emit_cursor_step(ix, iy, ox, oy, cap_scale, win_title, "move");
+                    }
+                    Ok(())
+                },
+            )?;
+
+            match outcome {
+                CursorMoveOutcome::Interrupted { reason: "steer", .. } => {
+                    return Ok(false);
                 }
-                return Err(format_win32_input_error("Real OS mouse move SendInput"));
+                CursorMoveOutcome::Interrupted { reason: "abort", .. } => {
+                    return Err(anyhow!("Cancelled: abort requested (cursor movement)"));
+                }
+                CursorMoveOutcome::Interrupted { reason: "takeover", .. } => {
+                    check_cancelled("during move")?;
+                    return Err(anyhow!("Cancelled: user is dragging (during move)"));
+                }
+                _ => {}
             }
 
+            check_cancelled("before click")?;
+            if steer_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                return Ok(false);
+            }
+            // Final exact physical-pixel SetCursorPos (zero 0..65535 quantization drift).
+            if windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(screen_x, screen_y) == 0 {
+                let _ = allow_uipi_fallback;
+                return Err(format_win32_input_error("Real OS SetCursorPos final"));
+            }
+            let mut actual = POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut actual) == 0 || (actual.x, actual.y) != (screen_x, screen_y) {
+                let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(screen_x, screen_y);
+                actual = POINT { x: 0, y: 0 };
+                if GetCursorPos(&mut actual) == 0 || (actual.x, actual.y) != (screen_x, screen_y) {
+                    return Err(anyhow!(
+                        "Cancelled: pointer did not reach ({screen_x}, {screen_y}), got ({}, {})",
+                        actual.x,
+                        actual.y
+                    ));
+                }
+            }
+            if let Some(n) = notifier {
+                n.record_agent_cursor_pos(actual.x, actual.y);
+                if action == "move_cursor" {
+                    n.emit_cursor_step(actual.x, actual.y, ox, oy, cap_scale, win_title, "move");
+                }
+            }
+
+            // Pure button-down/up inputs (no MOUSEEVENTF_ABSOLUTE) click at the exact SetCursorPos pixel.
             let make_btn = |flags: u32, data: u32| INPUT {
                 r#type: INPUT_MOUSE,
                 Anonymous: INPUT_0 {
                     mi: MOUSEINPUT {
-                        dx: norm_x,
-                        dy: norm_y,
+                        dx: 0,
+                        dy: 0,
                         mouseData: data,
-                        dwFlags: flags | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                        dwFlags: flags,
                         time: 0,
                         dwExtraInfo: crate::skydive_native::SKYDIVE_INPUT_EVENT_TAG,
                     },
@@ -6223,28 +8024,47 @@ mod win32_desktop {
                 }
                 "scroll" => {
                     let wheel = (-delta_y).clamp(-2400, 2400) as i32 as u32;
-                    action_inputs.push(make_btn(MOUSEEVENTF_WHEEL, wheel));
+                    let norm_x = normalize_virtual_screen_coord(screen_x, vx, vw);
+                    let norm_y = normalize_virtual_screen_coord(screen_y, vy, vh);
+                    action_inputs.push(INPUT {
+                        r#type: INPUT_MOUSE,
+                        Anonymous: INPUT_0 {
+                            mi: MOUSEINPUT {
+                                dx: norm_x,
+                                dy: norm_y,
+                                mouseData: wheel,
+                                dwFlags: MOUSEEVENTF_WHEEL | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                                time: 0,
+                                dwExtraInfo: crate::skydive_native::SKYDIVE_INPUT_EVENT_TAG,
+                            },
+                        },
+                    });
                 }
                 _ => {}
             }
 
             if !action_inputs.is_empty() {
-                std::thread::sleep(Duration::from_millis(14));
+                check_cancelled("before button down")?;
+                if steer_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                    return Ok(false);
+                }
+                check_target_ownership()?;
                 let sent_act = SendInput(
                     action_inputs.len() as u32,
                     action_inputs.as_ptr(),
                     std::mem::size_of::<INPUT>() as i32,
                 );
-                if sent_act == 0 {
-                    let err = std::io::Error::last_os_error();
-                    if allow_uipi_fallback && err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
-                        let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(screen_x, screen_y);
-                        return Ok(());
-                    }
+                if sent_act != action_inputs.len() as u32 {
+                    let _ = allow_uipi_fallback;
                     return Err(format_win32_input_error("Real OS mouse action SendInput"));
                 }
+                if let Some(n) = notifier {
+                    if matches!(action, "click" | "double_click" | "right_click") {
+                        n.emit_cursor_step(actual.x, actual.y, ox, oy, cap_scale, win_title, action);
+                    }
+                }
             }
-            Ok(())
+            Ok(true)
         }
     }
 
@@ -6255,12 +8075,17 @@ mod win32_desktop {
         sy2: i32,
         steps: u32,
         allow_uipi_fallback: bool,
-    ) -> Result<()> {
+        abort_flag: Option<&AtomicBool>,
+        notifier: Option<&PreActionNotifier>,
+        overlay_ctx: Option<(i32, i32, f64, Option<&str>)>,
+    ) -> Result<bool> {
         unsafe {
             let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
             let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
             let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
             let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+            let (ox, oy, cap_scale, win_title) = overlay_ctx.unwrap_or((vx, vy, 1.0, None));
+            let steer_flag = notifier.map(|n| n.steer_pending.as_ref());
 
             let make_mouse = |x: i32, y: i32, flags: u32| -> INPUT {
                 INPUT {
@@ -6278,6 +8103,10 @@ mod win32_desktop {
                 }
             };
 
+            let esc_start = crate::skydive_native::escape_press_count();
+            if crate::skydive_native::is_user_mouse_button_down() {
+                return Err(anyhow!("Cancelled: user is dragging (before drag start)"));
+            }
             let start_inputs = [
                 make_mouse(sx1, sy1, MOUSEEVENTF_MOVE),
                 make_mouse(sx1, sy1, MOUSEEVENTF_LEFTDOWN),
@@ -6288,42 +8117,53 @@ mod win32_desktop {
                 std::mem::size_of::<INPUT>() as i32,
             ) == 0
             {
-                let err = std::io::Error::last_os_error();
-                if allow_uipi_fallback && err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
-                    let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(sx2, sy2);
-                    return Ok(());
-                }
+                let _ = allow_uipi_fallback;
                 return Err(format_win32_input_error("Real OS mouse drag start SendInput"));
             }
-            std::thread::sleep(Duration::from_millis(16));
+            std::thread::sleep(Duration::from_millis(12));
 
             let n_steps = steps.clamp(1, 30);
-            for i in 1..=n_steps {
-                let t = (i as f64) / (n_steps as f64);
-                let ix = (sx1 as f64 + ((sx2 - sx1) as f64) * t).round() as i32;
-                let iy = (sy1 as f64 + ((sy2 - sy1) as f64) * t).round() as i32;
-                let mv = make_mouse(ix, iy, MOUSEEVENTF_MOVE);
-                if SendInput(1, &mv as *const INPUT, std::mem::size_of::<INPUT>() as i32) == 0 {
-                    let err = std::io::Error::last_os_error();
-                    if allow_uipi_fallback && err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
-                        let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(sx2, sy2);
-                        return Ok(());
+            let path = compute_cubic_bezier_cursor_path((sx1, sy1), (sx2, sy2), n_steps);
+            let outcome = run_cursor_interpolation_steps(
+                &path,
+                10,
+                abort_flag,
+                steer_flag,
+                |_idx, _pos| crate::skydive_native::escape_press_count() != esc_start,
+                |_idx, (ix, iy)| {
+                    if windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(ix, iy) == 0 {
+                        return Err(format_win32_input_error("Real OS mouse drag SetCursorPos"));
                     }
-                    return Err(format_win32_input_error("Real OS mouse drag move SendInput"));
+                    if let Some(n) = notifier {
+                        n.record_agent_cursor_pos(ix, iy);
+                        n.emit_cursor_step(ix, iy, ox, oy, cap_scale, win_title, "drag");
+                    }
+                    Ok(())
+                },
+            )?;
+
+            match outcome {
+                CursorMoveOutcome::Interrupted { reason, stopped_pos: (rx, ry), .. } => {
+                    let release = make_mouse(rx, ry, MOUSEEVENTF_LEFTUP);
+                    let _ = SendInput(1, &release as *const INPUT, std::mem::size_of::<INPUT>() as i32);
+                    if reason == "steer" {
+                        return Ok(false);
+                    }
+                    let msg = if reason == "takeover" {
+                        "Cancelled: Escape pressed during drag".to_string()
+                    } else {
+                        "Aborted: cancelled in-flight drag".into()
+                    };
+                    return Err(anyhow!("{msg}"));
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                CursorMoveOutcome::Completed { .. } => {}
             }
 
             let up = make_mouse(sx2, sy2, MOUSEEVENTF_LEFTUP);
             if SendInput(1, &up as *const INPUT, std::mem::size_of::<INPUT>() as i32) == 0 {
-                let err = std::io::Error::last_os_error();
-                if allow_uipi_fallback && err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
-                    let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(sx2, sy2);
-                    return Ok(());
-                }
                 return Err(format_win32_input_error("Real OS mouse drag release SendInput"));
             }
-            Ok(())
+            Ok(true)
         }
     }
 
@@ -6920,13 +8760,15 @@ mod win32_desktop {
             batch.push(make_vk_input(0x41, false));
             batch.push(make_vk_input(0x41, true));
             batch.push(make_vk_input(VK_CONTROL, true));
+            flush_batch(&mut batch)?;
+            std::thread::sleep(Duration::from_millis(8));
+            batch.push(make_vk_input(VK_BACK, false));
+            batch.push(make_vk_input(VK_BACK, true));
+            flush_batch(&mut batch)?;
+            std::thread::sleep(Duration::from_millis(8));
         }
 
         let norm = text.replace("\r\n", "\n");
-        if select_all_first && norm.is_empty() {
-            batch.push(make_vk_input(VK_BACK, false));
-            batch.push(make_vk_input(VK_BACK, true));
-        }
         let mut utf16_buf = [0u16; 2];
         for ch in norm.chars() {
             let mut char_inputs: Vec<INPUT> = Vec::with_capacity(4);
@@ -7272,6 +9114,7 @@ mod win32_desktop {
             &Arc<Mutex<Vec<crate::skydive_native::UiaElementRef>>>,
             &Arc<Mutex<String>>,
         )>,
+        abort_flag: Option<&AtomicBool>,
     ) -> Result<Win32Outcome> {
         ensure_per_monitor_dpi_aware();
         ensure_thread_message_queue();
@@ -7569,7 +9412,45 @@ mod win32_desktop {
                 && args.get("real_mouse").and_then(|v| v.as_bool()) != Some(true)
                 && args.get("window_title").is_none()
                 && args.get("hwnd").is_none();
-            send_real_mouse_drag(sx1, sy1, sx2, sy2, drag_steps, allow_uipi_fallback)?;
+            let drag_completed = send_real_mouse_drag(
+                sx1,
+                sy1,
+                sx2,
+                sy2,
+                drag_steps,
+                allow_uipi_fallback,
+                abort_flag,
+                notifier,
+                Some((mx, my, prev_cap_scale, None)),
+            )?;
+            if !drag_completed {
+                return Ok(Win32Outcome {
+                    active: true,
+                    hwnd: None,
+                    desktop_name,
+                    window_title: "Windows Desktop".into(),
+                    cursor_x: prev_state.cursor_x,
+                    cursor_y: prev_state.cursor_y,
+                    screen_cursor_x: prev_state.screen_cursor_x,
+                    screen_cursor_y: prev_state.screen_cursor_y,
+                    capture_origin_x: mx,
+                    capture_origin_y: my,
+                    capture_scale: prev_cap_scale,
+                    cursor_action: "idle".into(),
+                    width: mw,
+                    height: mh,
+                    mon_x: mx,
+                    mon_y: my,
+                    mon_width: mw,
+                    mon_height: mh,
+                    mon_scale: mscale,
+                    png_data_url: None,
+                    windows_summary: String::new(),
+                    log_summary: "Pivoted on steer during drag".into(),
+                    verified_text: None,
+                    verification_ok: Some(true),
+                });
+            }
             if skip_screenshot {
                 return Ok(Win32Outcome {
                     active: true,
@@ -7677,8 +9558,17 @@ mod win32_desktop {
                 && args.get("real_mouse").and_then(|v| v.as_bool()) != Some(true)
                 && args.get("window_title").is_none()
                 && args.get("hwnd").is_none();
-            send_real_mouse_move_and_action(sx, sy, action, delta_y, allow_uipi_fallback)?;
-            if action == "type_text" {
+            let moved = send_real_mouse_move_and_action_smooth(
+                sx,
+                sy,
+                action,
+                delta_y,
+                allow_uipi_fallback,
+                notifier,
+                Some((mx, my, prev_cap_scale, None)),
+                args.get("hwnd").and_then(|v| v.as_i64()).unwrap_or(0) as isize,
+            )?;
+            if moved && action == "type_text" {
                 let txt = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
                 if !txt.is_empty() {
                     std::thread::sleep(Duration::from_millis(25));
@@ -8111,7 +10001,16 @@ mod win32_desktop {
                         );
                     }
                     if use_real_mouse {
-                        let _ = send_real_mouse_move_and_action(screen_cursor_x, screen_cursor_y, "move_cursor", 0, true);
+                        let _ = send_real_mouse_move_and_action_smooth(
+                            screen_cursor_x,
+                            screen_cursor_y,
+                            "move_cursor",
+                            0,
+                            true,
+                            notifier,
+                            Some((tw.rect.left, tw.rect.top, prev_cap_scale, Some(&tw.title))),
+                            hwnd as isize,
+                        )?;
                     } else {
                         let (cx, cy) = screen_to_client_point(hwnd, screen_cursor_x, screen_cursor_y);
                         let lparam = pack_lparam(cx, cy);
@@ -8152,9 +10051,24 @@ mod win32_desktop {
                                 };
                                 if !invoked {
                                     if use_real_mouse {
+                                        if args.get("hwnd").is_some()
+                                            && (!crate::skydive_native::is_foreground_hwnd(hwnd as isize)
+                                                || !crate::skydive_native::verify_point_belongs_to_hwnd(hwnd as isize, cx, cy))
+                                        {
+                                            return Err(anyhow!("target changed: focus or occlusion changed"));
+                                        }
                                         bring_window_foreground_with_attach(hwnd);
                                         let _ = wait_until_foreground(hwnd, 180);
-                                        let _ = send_real_mouse_move_and_action(cx, cy, action, 0, false);
+                                        let _ = send_real_mouse_move_and_action_smooth(
+                                            cx,
+                                            cy,
+                                            action,
+                                            0,
+                                            false,
+                                            notifier,
+                                            Some((tw.rect.left, tw.rect.top, prev_cap_scale, Some(&tw.title))),
+                                            hwnd as isize,
+                                        )?;
                                     } else {
                                         let (hwnd_cx, hwnd_cy) = screen_to_client_point(hwnd, cx, cy);
                                         let pt = POINT { x: hwnd_cx, y: hwnd_cy };
@@ -8208,10 +10122,32 @@ mod win32_desktop {
                             );
                             std::thread::sleep(Duration::from_millis(45));
                         }
+                        let mut click_steered = false;
                         if use_real_mouse {
+                            if args.get("hwnd").is_some()
+                                && (!crate::skydive_native::is_foreground_hwnd(hwnd as isize)
+                                    || !crate::skydive_native::verify_point_belongs_to_hwnd(hwnd as isize, screen_cursor_x, screen_cursor_y))
+                            {
+                                return Err(anyhow!("target changed: focus or occlusion changed"));
+                            }
                             bring_window_foreground_with_attach(hwnd);
                             let _ = wait_until_foreground(hwnd, 180);
-                            send_real_mouse_move_and_action(screen_cursor_x, screen_cursor_y, action, 0, false)?;
+                            let executed = send_real_mouse_move_and_action_smooth(
+                                screen_cursor_x,
+                                screen_cursor_y,
+                                action,
+                                0,
+                                false,
+                                notifier,
+                                Some((tw.rect.left, tw.rect.top, prev_cap_scale, Some(&tw.title))),
+                                hwnd as isize,
+                            )?;
+                            if !executed {
+                                click_steered = true;
+                                cursor_action = "idle".into();
+                                log_summary = "Pivoted on steer before click".into();
+                                verification_ok = Some(true);
+                            }
                         } else {
                             let (hwnd_cx, hwnd_cy) = screen_to_client_point(hwnd, screen_cursor_x, screen_cursor_y);
                             let pt = POINT { x: hwnd_cx, y: hwnd_cy };
@@ -8242,7 +10178,9 @@ mod win32_desktop {
                                 }
                             }
                         }
-                        log_summary = format!("Bot {action} at ({screen_cursor_x}, {screen_cursor_y}) in '{}'", tw.title);
+                        if !click_steered {
+                            log_summary = format!("Bot {action} at ({screen_cursor_x}, {screen_cursor_y}) in '{}'", tw.title);
+                        }
                     }
                 }
                 "type_text" | "set_text" => {
@@ -8446,28 +10384,63 @@ mod win32_desktop {
                                 }
                             }
 
+                            let esc_start = crate::skydive_native::escape_press_count();
                             let has_fg = wait_until_foreground(hwnd, 180);
                             let send_res = if has_fg {
-                                if has_explicit_xy && use_real_mouse {
-                                    let _ = send_real_mouse_move_and_action(
+                                let clicked = if has_explicit_xy && use_real_mouse {
+                                    send_real_mouse_move_and_action_smooth(
                                         screen_cursor_x,
                                         screen_cursor_y,
                                         "click",
                                         0,
                                         false,
-                                    );
-                                }
-                                let r = send_unicode_text_via_sendinput(txt, replace);
-                                if !(is_modern_gpu_or_browser_window(tw) && action == "type_text") {
-                                    for wait_ms in [25u64, 45, 75, 100] {
-                                        std::thread::sleep(Duration::from_millis(wait_ms));
-                                        after_text = read_control_text(automation.as_ref(), hwnd, eff_editor_hwnd);
-                                        if verify_written_text(&after_text, txt, replace) {
-                                            break;
+                                        notifier,
+                                        Some((tw.rect.left, tw.rect.top, prev_cap_scale, Some(&tw.title))),
+                                        hwnd as isize,
+                                    )
+                                } else {
+                                    Ok(true)
+                                };
+                                match clicked {
+                                    Err(e) => Err(e),
+                                    Ok(false) => Err(anyhow!("Cancelled: steered before typing")),
+                                    Ok(true) => {
+                                        if abort_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                                            Err(anyhow!("Cancelled: abort requested before typing"))
+                                        } else if crate::skydive_native::escape_press_count() != esc_start {
+                                            Err(anyhow!("Cancelled: Escape pressed before typing"))
+                                        } else if crate::skydive_native::is_user_mouse_button_down() {
+                                            Err(anyhow!("Cancelled: user is dragging before typing"))
+                                        } else if !crate::skydive_native::is_foreground_hwnd(hwnd as isize) {
+                                            Err(anyhow!("target changed: focus or occlusion changed"))
+                                        } else {
+                                            let r = send_unicode_text_via_sendinput(txt, replace);
+                                            if !(is_modern_gpu_or_browser_window(tw) && action == "type_text") {
+                                                for wait_ms in [40u64, 45, 75, 100] {
+                                                    std::thread::sleep(Duration::from_millis(wait_ms));
+                                                    after_text = read_control_text(automation.as_ref(), hwnd, eff_editor_hwnd);
+                                                    if after_text.is_empty() {
+                                                        if let Ok(t) = crate::skydive_native::read_uia_text_at_rect(
+                                                            hwnd as isize,
+                                                            (
+                                                                screen_cursor_x.saturating_sub(4),
+                                                                screen_cursor_y.saturating_sub(4),
+                                                                screen_cursor_x.saturating_add(4),
+                                                                screen_cursor_y.saturating_add(4),
+                                                            ),
+                                                        ) {
+                                                            after_text = t;
+                                                        }
+                                                    }
+                                                    if verify_written_text(&after_text, txt, replace) {
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            r
                                         }
                                     }
                                 }
-                                r
                             } else if fg_err
                                 .as_ref()
                                 .is_some_and(|e| e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32))
@@ -8619,7 +10592,18 @@ mod win32_desktop {
                     }
                     let mut scrolled_ok = false;
                     if use_real_mouse {
-                        if send_real_mouse_move_and_action(screen_cursor_x, screen_cursor_y, "scroll", delta_y as i32, false).is_ok() {
+                        if send_real_mouse_move_and_action_smooth(
+                            screen_cursor_x,
+                            screen_cursor_y,
+                            "scroll",
+                            delta_y as i32,
+                            false,
+                            notifier,
+                            Some((tw.rect.left, tw.rect.top, prev_cap_scale, Some(&tw.title))),
+                            hwnd as isize,
+                        )
+                        .is_ok_and(|did| did)
+                        {
                             scrolled_ok = true;
                         }
                     }
@@ -8725,7 +10709,17 @@ mod win32_desktop {
                 && args.get("real_mouse").and_then(|v| v.as_bool()) != Some(true)
                 && args.get("window_title").is_none()
                 && args.get("hwnd").is_none();
-            send_real_mouse_drag(sx1, sy1, sx2, sy2, drag_steps, allow_uipi_fallback)?;
+            let _ = send_real_mouse_drag(
+                sx1,
+                sy1,
+                sx2,
+                sy2,
+                drag_steps,
+                allow_uipi_fallback,
+                abort_flag,
+                notifier,
+                Some((tw.rect.left, tw.rect.top, prev_cap_scale, Some(&tw.title))),
+            )?;
                     } else {
                         let (c1x, c1y) = screen_to_client_point(hwnd, sx1, sy1);
                         let (c2x, c2y) = screen_to_client_point(hwnd, sx2, sy2);
@@ -9488,6 +11482,12 @@ mod tests {
         assert_eq!(normalize_virtual_screen_coord(1919, 0, 1920), 65535);
         assert_eq!(normalize_virtual_screen_coord(-1920, -1920, 3840), 0);
         assert_eq!(normalize_virtual_screen_coord(0, -1920, 3840), 32776);
+        for width in [1366, 1920, 2560, 3840, 6016, 7680] {
+            for x in 0..width {
+                let absolute = normalize_virtual_screen_coord(x - 1920, -1920, width);
+                assert_eq!((absolute * width) >> 16, x);
+            }
+        }
     }
 
     #[test]
@@ -10233,6 +12233,8 @@ mod tests {
             label: "Click Save".into(),
             color: "#00f0ff".into(),
             ttl_ms: 3000,
+            created_at_ms: 0,
+            step_number: None,
         }]);
         assert_eq!(st.annotations.len(), 1);
         assert_eq!(mgr.overlay_state().annotations[0].label, "Click Save");
@@ -10293,5 +12295,480 @@ mod tests {
         assert!(st_hold.voice_hold_active);
         assert!(mgr.is_voice_hold_active());
         assert!(!st_hold.gliding);
+    }
+
+    #[tokio::test]
+    async fn takeover_pause_lock_disabled_and_abort_still_blocks_mutating_actions() {
+        let mgr = BotDesktopManager::new(PathBuf::from("."));
+        mgr.update_state(|s| {
+            s.active = true;
+            s.paused_by_user_takeover = true;
+            s.phase = "paused".into();
+        });
+        assert!(!mgr.is_paused_by_takeover());
+        assert!(mgr.check_physical_takeover().is_none());
+
+        let resumed = mgr.resume_from_takeover();
+        assert!(!resumed.paused_by_user_takeover);
+        assert!(mgr.check_physical_takeover().is_none());
+
+        // Stop/abort flag still blocks mutating desktop actions cleanly.
+        mgr.set_abort_requested(true);
+        for act in ["click", "type_text", "set_text", "drag", "launch_app"] {
+            let err = mgr
+                .execute_action(&json!({ "action": act }))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.to_lowercase().contains("abort"),
+                "Action '{act}' bypassed abort flag: {err}"
+            );
+        }
+        let batch = mgr
+            .execute_batch(&json!({ "actions": [{ "action": "click" }, { "action": "type_text", "text": "hi" }] }))
+            .await
+            .unwrap();
+        assert!(!batch.ok);
+        assert!(batch.stopped_on_error);
+        assert_eq!(batch.steps[0].action, "aborted");
+    }
+
+    #[test]
+    fn cursor_speed_scale_verification_and_uipi_helpers_work() {
+        let mgr = BotDesktopManager::new(PathBuf::from("."));
+        assert_eq!(mgr.set_cursor_speed("deliberate").cursor_speed, "deliberate");
+        assert_eq!(mgr.set_cursor_speed("default").cursor_speed, "guided");
+        assert_eq!(mgr.set_cursor_speed("guided").cursor_speed, "guided");
+        assert_eq!(mgr.set_cursor_speed("fastest").cursor_speed, "instant");
+        assert_eq!(mgr.set_cursor_speed("instant").cursor_speed, "instant");
+
+        // Scale conversion: 1600px physical captured at 1280px => 0.8
+        let sc = compute_frame_capture_scale(1280, 1600);
+        assert!((sc - 0.8).abs() < 1e-9);
+        assert_eq!(upscale_image_coord(640, sc), 800);
+        assert!((compute_frame_capture_scale(1280, 0) - 1.0).abs() < 1e-9);
+
+        // Post-action verification classification
+        assert_eq!(evaluate_post_action_verification(0.0, false, false, true), (true, "uia", "verified_uia_change"));
+        assert_eq!(evaluate_post_action_verification(0.0, true, false, false), (true, "window_change", "verified_window_change"));
+        assert_eq!(evaluate_post_action_verification(0.008, false, false, false), (true, "luma_diff", "verified_visual_change"));
+        assert_eq!(evaluate_post_action_verification(0.0079, false, false, false), (false, "luma_diff", "no_visual_change"));
+
+        assert!(is_uipi_error_message(UIPI_BLOCKED_MSG));
+        assert!(is_uipi_error_message("ERROR_ACCESS_DENIED"));
+        assert!(!is_uipi_error_message("Timeout waiting for window"));
+    }
+
+    #[tokio::test]
+    async fn close_session_clears_uia_refs_and_since_seq_dedupes_and_abort_blocks() {
+        let mgr = BotDesktopManager::new(PathBuf::from("."));
+        mgr.store_uia_refs(
+            vec![crate::skydive_native::UiaElementRef {
+                ref_id: "@e1".into(),
+                control_type: "Button".into(),
+                name: "OK".into(),
+                automation_id: "ok".into(),
+                value: String::new(),
+                is_password: false,
+                enabled: true,
+                left: 10,
+                top: 10,
+                right: 90,
+                bottom: 40,
+                center_x: 50,
+                center_y: 25,
+            }],
+            "- [@e1] Button \"OK\" (50,25)".into(),
+        );
+        assert_eq!(mgr.get_uia_refs().len(), 1);
+        assert!(!mgr.get_uia_markdown().is_empty());
+
+        // Seed frame ring with seq=7 and verify passive since_seq=7 returns Ok(None) without touching idle timer
+        mgr.skydive.last_activity_ms.store(1234, Ordering::SeqCst);
+        mgr.skydive.frame_seq.store(7, Ordering::SeqCst);
+        mgr.skydive.ring.lock().unwrap().push_back(SkydiveFrameSnapshot {
+            data_url: "data:image/jpeg;base64,AA==".into(),
+            width: 1280,
+            height: 720,
+            jpeg_bytes: 2,
+            luma_diff: 0.5,
+            frame_changed: true,
+            window_title: "Test".into(),
+            hwnd: 42,
+            captured_at: "2026-12-20T00:00:00Z".into(),
+            frame_seq: 7,
+            origin_x: 0,
+            origin_y: 0,
+            capture_scale: 0.8,
+            source_width: 1600,
+            source_height: 900,
+            dhash: 0,
+        });
+        let unchanged = mgr
+            .latest_skydive_frame_with_opts(false, false, Some(7))
+            .await
+            .unwrap();
+        assert!(unchanged.is_none());
+        assert_eq!(mgr.skydive.last_activity_ms.load(Ordering::SeqCst), 1234);
+
+        // Abort flag stops batches immediately
+        let aborted = mgr.abort_active_automation();
+        assert!(aborted.abort_requested);
+        assert!(!aborted.skydive_live);
+        assert_eq!(aborted.notice_kind.as_deref(), Some("aborted"));
+        // Verify rapid start -> abort keeps live feed false after thread observes streaming=false
+        mgr.start_skydive_live_feed();
+        let aborted_live = mgr.abort_active_automation();
+        assert!(!aborted_live.skydive_live);
+        assert!(aborted_live.abort_requested);
+        tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+        let settled = mgr.get_state();
+        assert!(!settled.skydive_live, "capture thread must not flip skydive_live back to true after abort");
+        assert!(settled.abort_requested);
+        let b = mgr
+            .execute_batch(&json!({ "actions": [{ "action": "click" }] }))
+            .await
+            .unwrap();
+        assert!(!b.ok);
+        assert_eq!(b.steps[0].action, "aborted");
+
+        // close_session clears UIA refs, markdown, and abort flag
+        let closed = mgr.close_session().await.unwrap();
+        assert!(mgr.get_uia_refs().is_empty());
+        assert!(mgr.get_uia_markdown().is_empty());
+        assert!(!closed.abort_requested);
+        assert!(!closed.uipi_blocked);
+    }
+
+    #[test]
+    fn cubic_bezier_cursor_profile_and_instant_takeover_abort_work() {
+        assert_eq!(cursor_motion_profile("deliberate"), CursorMotionProfile { speed: "deliberate", duration_ms: 360, steps: 24 });
+        assert_eq!(cursor_motion_profile("guided"), CursorMotionProfile { speed: "guided", duration_ms: 210, steps: 15 });
+        assert_eq!(cursor_motion_profile("default"), CursorMotionProfile { speed: "guided", duration_ms: 210, steps: 15 });
+        assert_eq!(cursor_motion_profile("unknown"), CursorMotionProfile { speed: "guided", duration_ms: 210, steps: 15 });
+        assert_eq!(cursor_motion_profile("instant"), CursorMotionProfile { speed: "instant", duration_ms: 0, steps: 1 });
+
+        assert!((ease_out_cubic(0.0) - 0.0).abs() < 1e-9);
+        assert!((ease_out_cubic(1.0) - 1.0).abs() < 1e-9);
+        assert!(ease_out_cubic(0.5) > 0.5, "ease-out must progress faster early");
+
+        let path = compute_cubic_bezier_cursor_path((100, 100), (900, 500), 15);
+        assert_eq!(path.len(), 15);
+        assert_eq!(*path.last().unwrap(), (900, 500));
+        // Curve must deviate from straight line midpoint (500, 300)
+        let deviates = path.iter().any(|&(x, y)| {
+            let line_y = 100.0 + ((x - 100) as f64) * 0.5;
+            ((y as f64) - line_y).abs() >= 4.0
+        });
+        assert!(deviates, "cubic-Bezier path must curve off straight line");
+        assert_eq!(compute_cubic_bezier_cursor_path((10, 20), (300, 400), 1), vec![(300, 400)]);
+
+        // Drift guard tolerates lag near prev or target, triggers when user moves elsewhere
+        assert!(!is_step_cursor_drift_takeover((100, 100), (200, 100), (105, 100), 48));
+        assert!(!is_step_cursor_drift_takeover((100, 100), (200, 100), (195, 102), 48));
+        assert!(is_step_cursor_drift_takeover((100, 100), (200, 100), (150, 240), 48));
+
+        // Takeover halts interpolation immediately on step 3 without emitting further steps
+        let mut emitted = Vec::new();
+        let outcome = run_cursor_interpolation_steps(
+            &path,
+            0,
+            None,
+            None,
+            |idx, _| idx == 3,
+            |_idx, pos| {
+                emitted.push(pos);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(emitted.len(), 3);
+        assert_eq!(
+            outcome,
+            CursorMoveOutcome::Interrupted {
+                reason: "takeover",
+                steps_run: 3,
+                stopped_pos: path[2],
+            }
+        );
+
+        // Steer halts interpolation cleanly without returning an error
+        let steer_flag = AtomicBool::new(false);
+        let mut emitted2 = Vec::new();
+        let steer_out = run_cursor_interpolation_steps(
+            &path,
+            0,
+            None,
+            Some(&steer_flag),
+            |_, _| false,
+            |idx, pos| {
+                emitted2.push(pos);
+                if idx == 1 {
+                    steer_flag.store(true, Ordering::SeqCst);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(emitted2.len(), 2);
+        assert_eq!(
+            steer_out,
+            CursorMoveOutcome::Interrupted {
+                reason: "steer",
+                steps_run: 2,
+                stopped_pos: path[1],
+            }
+        );
+
+        // Overlay cursor sync through PreActionNotifier
+        let mgr = BotDesktopManager::new(PathBuf::from("."));
+        assert_eq!(mgr.get_state().cursor_speed, "guided");
+        mgr.pre_action_notifier()
+            .emit_cursor_step(520, 340, 0, 0, 0.5, Some("Notepad"), "move");
+        let ov = mgr.overlay_state();
+        assert_eq!((ov.screen_cursor_x, ov.screen_cursor_y), (520, 340));
+        assert_eq!((ov.cursor_x, ov.cursor_y), (260, 170));
+        assert_eq!(ov.target_window, "Notepad");
+    }
+
+    #[test]
+    fn click_receipt_survives_telemetry_without_replay() {
+        let mgr = BotDesktopManager::new(PathBuf::from("."));
+        let n = mgr.pre_action_notifier();
+        n.emit_cursor_step(-100, 125, -1920, 0, 0.5, None, "click");
+        let click = mgr.overlay_state();
+        assert!(click.click_at_ms > 0);
+        assert_eq!((click.screen_cursor_x, click.cursor_x), (-100, 910));
+        mgr.update_state(|s| s.last_capture_ms = 14);
+        assert_eq!(mgr.overlay_state().click_at_ms, click.click_at_ms);
+    }
+
+    #[tokio::test]
+    async fn steer_pending_pivots_mid_batch_without_error_or_voice_hold_err() {
+        let mgr = BotDesktopManager::new(PathBuf::from("."));
+        mgr.update_state(|s| {
+            s.active = true;
+            s.phase = "executing".into();
+        });
+        // Enqueue voice steer while legacy voice hold is active
+        mgr.notify_voice_onset(2000);
+        let item = mgr.enqueue_steer("Click Cancel instead", "voice", Some("run_1".into()));
+        assert!(mgr.is_steer_pending());
+        assert_eq!(item.source, "voice");
+        assert_eq!(mgr.overlay_state().steer_pending, true);
+        assert_eq!(mgr.overlay_state().pending_steer_count, 1);
+        assert_eq!(mgr.overlay_state().live_transcript.as_deref(), Some("Click Cancel instead"));
+
+        // Single action does NOT error with legacy voice hold message
+        let single = mgr.execute_action(&json!({ "action": "click", "x": 100, "y": 100 })).await.unwrap();
+        assert_eq!(single.notice_kind.as_deref(), Some("steered"));
+
+        // execute_batch stops stale queued clicks immediately without erroring
+        let batch = mgr
+            .execute_batch(&json!({
+                "actions": [
+                    { "action": "click", "x": 100, "y": 100 },
+                    { "action": "type_text", "text": "stale" }
+                ]
+            }))
+            .await
+            .unwrap();
+        assert!(batch.ok, "steer pivot must NOT fail or kill the batch");
+        assert!(!batch.stopped_on_error);
+        assert!(batch.batch_jumped);
+        assert!(batch.steered);
+        assert_eq!(batch.completed_steps, 1);
+        assert_eq!(batch.steps[0].action, "steered");
+        assert!(batch.steps[0].error.is_none());
+        assert_eq!(batch.steer_instructions.len(), 1);
+        assert_eq!(batch.steer_instructions[0].message, "Click Cancel instead");
+
+        let drained = mgr.drain_pending_steers();
+        assert_eq!(drained.len(), 1);
+        assert!(!mgr.is_steer_pending());
+        assert_eq!(mgr.overlay_state().pending_steer_count, 0);
+    }
+
+    #[test]
+    fn overlay_caption_clamping_expiry_and_annotation_json_contract_work() {
+        assert_eq!(compute_caption_duration_ms("hi", Some(500)), 3_000);
+        assert_eq!(compute_caption_duration_ms("hi", Some(99_000)), 12_000);
+        let d_short = compute_caption_duration_ms("ok", None);
+        let d_long = compute_caption_duration_ms(&"x".repeat(200), None);
+        assert!((5_000..=10_000).contains(&d_short));
+        assert_eq!(d_long, 10_000);
+        assert!(d_long > d_short);
+
+        let mgr = BotDesktopManager::new(PathBuf::from("."));
+        let (cap, _st) = mgr.show_caption("Opening Settings", Some(1_000), "action");
+        assert_eq!(cap.duration_ms, 3_000);
+        assert_eq!(cap.tone, "action");
+        assert_eq!(mgr.overlay_state().caption.as_ref().unwrap().text, "Opening Settings");
+        // Backdate created_at_ms to test automatic expiry sweep
+        mgr.state.lock().unwrap().captions[0].created_at_ms = now_epoch_ms().saturating_sub(5_000);
+        assert!(mgr.overlay_state().caption.is_none());
+        assert!(mgr.overlay_state().captions.is_empty());
+
+        // Canonical JSON input -> deserializes and emits BOTH canonical + alias fields
+        let from_canonical: AnnotationShape = serde_json::from_value(json!({
+            "kind": "spotlight",
+            "x": 10,
+            "y": 20,
+            "w": 300,
+            "h": 120,
+            "x2": 400,
+            "y2": 220,
+            "label": "Focus",
+            "color": "#10B981",
+            "ttl_ms": 4000,
+            "created_at_ms": 123456,
+            "step_number": 2
+        }))
+        .unwrap();
+        assert_eq!(from_canonical.kind, "spotlight");
+        assert_eq!((from_canonical.width, from_canonical.height), (300, 120));
+        assert_eq!((from_canonical.x2, from_canonical.y2), (400, 220));
+        assert_eq!(from_canonical.step_number, Some(2));
+        let wire = serde_json::to_value(&from_canonical).unwrap();
+        assert_eq!(wire["kind"], "spotlight");
+        assert_eq!(wire["shape"], "spotlight");
+        assert_eq!(wire["w"], 300);
+        assert_eq!(wire["width"], 300);
+        assert_eq!(wire["h"], 120);
+        assert_eq!(wire["height"], 120);
+        assert_eq!(wire["x2"], 400);
+        assert_eq!(wire["to_x"], 400);
+        assert_eq!(wire["y2"], 220);
+        assert_eq!(wire["to_y"], 220);
+        assert_eq!(wire["created_at_ms"], 123456);
+        assert_eq!(wire["step_number"], 2);
+
+        // Alias JSON input (`shape`, `to_x`, `to_y`, `width`, `height`)
+        let from_alias: AnnotationShape = serde_json::from_value(json!({
+            "shape": "callout",
+            "x": 50,
+            "y": 60,
+            "width": 180,
+            "height": 70,
+            "to_x": 250,
+            "to_y": 260,
+            "label": "Here"
+        }))
+        .unwrap();
+        assert_eq!(from_alias.kind, "callout");
+        assert_eq!((from_alias.width, from_alias.height), (180, 70));
+        assert_eq!((from_alias.x2, from_alias.y2), (250, 260));
+
+        // All required annotation kinds normalize cleanly
+        for k in ["spotlight", "circle", "box", "arrow", "callout", "step_badge"] {
+            assert_eq!(normalize_annotation_kind(k), k);
+        }
+
+        // TTL expiry sweep drops expired annotation while keeping live one
+        let now = now_epoch_ms();
+        mgr.set_annotations(vec![
+            AnnotationShape {
+                kind: "step_badge".into(),
+                x: 1,
+                y: 1,
+                width: 24,
+                height: 24,
+                x2: 0,
+                y2: 0,
+                label: "1".into(),
+                color: "#00f0ff".into(),
+                ttl_ms: 500,
+                created_at_ms: now.saturating_sub(2_000),
+                step_number: Some(1),
+            },
+            AnnotationShape {
+                kind: "arrow".into(),
+                x: 10,
+                y: 10,
+                width: 0,
+                height: 0,
+                x2: 90,
+                y2: 90,
+                label: "Live".into(),
+                color: "#00f0ff".into(),
+                ttl_ms: 10_000,
+                created_at_ms: now,
+                step_number: None,
+            },
+        ]);
+        let ov = mgr.overlay_state();
+        assert_eq!(ov.annotations.len(), 1);
+        assert_eq!(ov.annotations[0].label, "Live");
+        assert!(is_uia_ref_token("@e2"));
+        assert!(is_uia_ref_token("e2"));
+        assert!(is_uia_ref_token(" E12 "));
+        assert!(!is_uia_ref_token("button#ok"));
+    }
+
+    #[test]
+    fn dhash_dedup_and_uia_first_skip_logic_work() {
+        let make_grad = |offset: u8| {
+            let mut rgba = vec![0u8; 36 * 16 * 4];
+            for y in 0..16usize {
+                for x in 0..36usize {
+                    let i = (y * 36 + x) * 4;
+                    let v = ((x * 6) as u8).wrapping_add(offset);
+                    rgba[i] = v;
+                    rgba[i + 1] = v;
+                    rgba[i + 2] = v;
+                    rgba[i + 3] = 255;
+                }
+            }
+            rgba
+        };
+        let make_inv_grad = || {
+            let mut rgba = vec![0u8; 36 * 16 * 4];
+            for y in 0..16usize {
+                for x in 0..36usize {
+                    let i = (y * 36 + x) * 4;
+                    let v = (255usize.saturating_sub(x * 7)) as u8;
+                    rgba[i] = v;
+                    rgba[i + 1] = v;
+                    rgba[i + 2] = v;
+                    rgba[i + 3] = 255;
+                }
+            }
+            rgba
+        };
+        let h1 = compute_dhash_8x8_rgba(&make_grad(0), 36, 16);
+        let h2 = compute_dhash_8x8_rgba(&make_grad(2), 36, 16);
+        let h3 = compute_dhash_8x8_rgba(&make_inv_grad(), 36, 16);
+        assert_eq!(dhash_hamming_distance(h1, h2), 0);
+        assert!(dhash_hamming_distance(h1, h3) > 32);
+
+        // UIA verified always skips redundant Vision API call
+        assert_eq!(
+            should_skip_vision_request(true, 10, 20, Some(h1), h3, DHASH_DEDUP_MAX_HAMMING),
+            (true, "uia_verified")
+        );
+        // Same hwnd + near-identical dHash skips Vision
+        assert_eq!(
+            should_skip_vision_request(false, 10, 10, Some(h1), h2, DHASH_DEDUP_MAX_HAMMING),
+            (true, "dhash_unchanged")
+        );
+        // Different hwnd or changed dHash requires Vision
+        assert_eq!(
+            should_skip_vision_request(false, 10, 20, Some(h1), h2, DHASH_DEDUP_MAX_HAMMING),
+            (false, "frame_changed")
+        );
+        assert_eq!(
+            should_skip_vision_request(false, 10, 10, Some(h1), h3, DHASH_DEDUP_MAX_HAMMING),
+            (false, "frame_changed")
+        );
+
+        let mgr = BotDesktopManager::new(PathBuf::from("."));
+        *mgr.skydive.last_dhash.lock().unwrap() = Some((42, h1));
+        assert_eq!(mgr.should_skip_vision_for_frame(true, 42, h3), (true, "uia_verified"));
+        assert_eq!(mgr.should_skip_vision_for_frame(false, 42, h2), (true, "dhash_unchanged"));
+        let telem = mgr.skydive_telemetry_snapshot();
+        assert_eq!(telem["vision_skips"], 2);
+        assert_eq!(telem["uia_vision_skips"], 1);
+        assert_eq!(telem["dhash_dedup_hits"], 1);
     }
 }

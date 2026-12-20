@@ -90,6 +90,9 @@ pub struct AppState {
     pub gemini_live: Arc<crate::gemini_live::GeminiLiveSessionManager>,
 }
 
+#[path = "deepdive.rs"]
+mod deepdive;
+
 fn check_auth(state: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
     let Some(expected) = &state.auth_token else {
         return Ok(());
@@ -128,6 +131,7 @@ pub fn spawn_cloud_warmup() {
 }
 
 pub fn build_router(state: AppState) -> Router {
+    state.runs.attach_gemini_live(state.gemini_live.clone());
     spawn_cloud_warmup();
 
     let cors = CorsLayer::new()
@@ -341,13 +345,18 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/images/:filename", get(api_serve_generated_image))
         .route("/api/computer/state", get(api_computer_state))
         .route("/api/computer/overlay-state", get(api_computer_overlay_state))
+        .route("/api/computer/active-status", get(api_computer_active_status))
         .route("/api/computer/stream", get(api_computer_stream))
+        .route("/api/deepdive", post(deepdive::command))
         .route("/api/computer/action", post(api_computer_action))
         .route("/api/computer/visibility", post(api_computer_visibility))
         .route("/api/computer/close", post(api_computer_close))
         .route("/api/computer/annotations", post(api_computer_set_annotations).delete(api_computer_clear_annotations))
+        .route("/api/computer/caption", post(api_computer_show_caption).delete(api_computer_clear_caption))
+        .route("/api/computer/steer", post(api_computer_steer))
+        .route("/api/computer/permissions", get(api_computer_permissions))
         .route("/api/computer/cursor-speed", post(api_computer_set_cursor_speed))
-        .route("/api/computer/resume-takeover", post(api_computer_resume_takeover))
+        .route("/api/computer/resume-takeover", post(api_computer_state_noop))
         .route("/api/computer/skydive/start", post(api_computer_skydive_start))
         .route("/api/computer/skydive/stop", post(api_computer_skydive_stop))
         .route("/api/computer/live-frame", get(api_computer_live_frame))
@@ -2534,6 +2543,8 @@ async fn cancel_run(
 #[derive(Deserialize)]
 struct SteerRunBody {
     message: String,
+    #[serde(default)]
+    source: Option<String>,
 }
 
 async fn api_steer_run(
@@ -2550,6 +2561,14 @@ async fn api_steer_run(
             Json(json!({ "error": "Steering message cannot be empty" })),
         ));
     }
+    let source = body.source.as_deref().unwrap_or("text");
+    if state.runs.desktop.controls_desktop(&run_id) {
+        let redirect = state.runs.desktop.enqueue_steer(msg, source, Some(run_id.clone()));
+        return Ok(Json(json!({
+            "ok": true, "run_id": run_id, "queued": true, "steer_pending": true,
+            "steer_id": redirect.id
+        })));
+    }
     if !state.runs.push_steering_note(&run_id, msg.clone()) {
         match crate::cloud_sync::steer_cloud_run(
             &state.db,
@@ -2564,6 +2583,8 @@ async fn api_steer_run(
                     "ok": true,
                     "run_id": run_id,
                     "queued": true,
+                    "steer_pending": true,
+                    "steer_id": uuid::Uuid::new_v4().to_string(),
                     "cloud_run": true
                 })));
             }
@@ -2581,7 +2602,13 @@ async fn api_steer_run(
             }
         }
     }
-    Ok(Json(json!({ "ok": true, "run_id": run_id, "queued": true })))
+    Ok(Json(json!({
+        "ok": true,
+        "run_id": run_id,
+        "queued": true,
+        "steer_pending": true,
+        "steer_id": uuid::Uuid::new_v4().to_string(),
+    })))
 }
 
 #[derive(Deserialize)]
@@ -2726,6 +2753,57 @@ async fn decide_approval(
                     browser_cdp::set_bot_browser_permission(&state.db, bot_id, &prof.id, "deny", "user_deny")
                         .map_err(err_resp)?;
                 }
+            }
+        }
+    } else if scope_norm == "always_allow"
+        && effective_approve
+        && resolved.approval_kind.as_deref() != Some("secret_file_access")
+    {
+        let tc_meta: Option<(String, String)> = state.db.conn.lock().ok().and_then(|conn| {
+            conn.query_row(
+                "SELECT tool_name, args_json FROM tool_calls WHERE id = ?1 LIMIT 1",
+                params![resolved.tool_call_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok()
+        });
+        if let Some((tn, args_j)) = tc_meta {
+            let args_val: Value = serde_json::from_str(&args_j).unwrap_or(json!({}));
+            let is_critical = match tn.as_str() {
+                "browser_run" | "browser_step" | "browser_snapshot_refs" | "verify_ui" | "computer_use" => {
+                    let mut urls = Vec::new();
+                    if let Some(u) = args_val.get("url").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                        urls.push(u.trim());
+                    }
+                    if let Some(steps) = args_val.get("steps").and_then(|v| v.as_array()) {
+                        for st in steps {
+                            if let Some(u) = st.get("url").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                                urls.push(u.trim());
+                            }
+                        }
+                    }
+                    let act = args_val.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                    let sel = args_val.get("selector").or_else(|| args_val.get("target")).and_then(|v| v.as_str()).unwrap_or("");
+                    let txt = args_val.get("text").or_else(|| args_val.get("value")).and_then(|v| v.as_str()).unwrap_or("");
+                    browser_cdp::classify_browser_or_computer_action(&urls, act, sel, txt, false).is_dangerous_external
+                }
+                "terminal_exec" => {
+                    let exe = args_val.get("executable").and_then(|v| v.as_str()).unwrap_or("");
+                    let joined = args_val
+                        .get("args")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" "))
+                        .unwrap_or_default();
+                    crate::tools::is_irreversible_release_or_destructive_cmd(exe, &joined)
+                        || crate::tools::check_dangerous_shell_command(&format!("{exe} {joined}"), None).is_err()
+                }
+                "github_push" | "github_create_pr" | "github_create_repo" | "github_init_and_push"
+                | "connector_action" | "phone_sms" | "phone_call" | "phone_install_apk"
+                | "db_inspect_query" => true,
+                _ => false,
+            };
+            if let Some(allow_key) = crate::approvals::session_allowlist_key(&tn, &args_val, is_critical) {
+                state.runs.grant_session_allowlist(&nonce, allow_key);
             }
         }
     }
@@ -4762,7 +4840,11 @@ async fn api_system_shutdown(
         state.runs.browser_cdp.close_session(),
     )
     .await;
-    state.runs.mcp.disconnect_all().await;
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(600),
+        state.runs.mcp.disconnect_all(),
+    )
+    .await;
     {
         let mut p = state.preview.lock().await;
         p.stop_all();
@@ -4798,7 +4880,25 @@ async fn api_computer_overlay_state(
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
-    Ok(Json(json!({ "state": state.runs.desktop.overlay_state() })))
+    Ok(Json(json!({
+        "state": state.runs.desktop.overlay_state(),
+        "any_active_run": state.runs.has_any_active_run(),
+    })))
+}
+
+async fn api_computer_active_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let st = state.runs.desktop.get_state();
+    Ok(Json(json!({
+        "ok": true,
+        "any_active_run": state.runs.has_any_active_run(),
+        "active_run_count": state.runs.active_run_count(),
+        "computer_active": st.active,
+        "skydive_live": st.skydive_live,
+    })))
 }
 
 async fn api_computer_stream(
@@ -4977,6 +5077,8 @@ async fn api_computer_action(
             "stopped_on_error": batch.stopped_on_error,
             "batch_jumped": batch.batch_jumped,
             "jump_reason": batch.jump_reason,
+            "steered": batch.steered,
+            "steer_instructions": batch.steer_instructions,
             "steps": batch.steps,
             "uia_cache": batch.uia_cache,
             "batch_cache_hits": batch.batch_cache_hits,
@@ -5035,12 +5137,19 @@ async fn api_computer_set_annotations(
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
-    let shapes: Vec<crate::computer_use::AnnotationShape> = body
-        .get("annotations")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or_default();
+    let shapes: Vec<crate::computer_use::AnnotationShape> = if let Some(arr) = body.get("annotations") {
+        serde_json::from_value(arr.clone()).map_err(|e| err_resp(anyhow::anyhow!("Invalid annotations payload: {e}")))?
+    } else if body.is_object() && (body.get("kind").is_some() || body.get("shape").is_some()) {
+        vec![serde_json::from_value(body).map_err(|e| err_resp(anyhow::anyhow!("Invalid annotation payload: {e}")))?]
+    } else {
+        Vec::new()
+    };
     let st = state.runs.desktop.set_annotations(shapes);
-    Ok(Json(json!({ "state": st })))
+    Ok(Json(json!({
+        "ok": true,
+        "annotations": st.annotations,
+        "state": st,
+    })))
 }
 
 async fn api_computer_clear_annotations(
@@ -5049,7 +5158,113 @@ async fn api_computer_clear_annotations(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
     let st = state.runs.desktop.clear_annotations();
-    Ok(Json(json!({ "state": st })))
+    Ok(Json(json!({ "ok": true, "cleared": true, "state": st })))
+}
+
+async fn api_computer_show_caption(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let text = body
+        .get("text")
+        .or_else(|| body.get("message"))
+        .or_else(|| body.get("caption"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if text.is_empty() {
+        return Err(err_resp(anyhow::anyhow!("caption text cannot be empty")));
+    }
+    let duration_ms = body.get("duration_ms").and_then(|v| v.as_u64());
+    let tone = body.get("tone").and_then(|v| v.as_str()).unwrap_or("info");
+    let (caption, st) = state.runs.desktop.show_caption(text, duration_ms, tone);
+    Ok(Json(json!({
+        "ok": true,
+        "caption": caption,
+        "state": st,
+    })))
+}
+
+async fn api_computer_clear_caption(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let st = state.runs.desktop.clear_caption();
+    Ok(Json(json!({ "ok": true, "cleared": true, "state": st })))
+}
+
+async fn api_computer_steer(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let msg = body
+        .get("message")
+        .or_else(|| body.get("instruction"))
+        .or_else(|| body.get("text"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if msg.is_empty() {
+        return Err(err_resp(anyhow::anyhow!("steer message cannot be empty")));
+    }
+    let source = body.get("source").and_then(|v| v.as_str()).unwrap_or("text");
+    let run_id = body
+        .get("run_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    if let Some(ref rid) = run_id {
+        if !state.runs.desktop.controls_desktop(rid) {
+            return Err((StatusCode::CONFLICT, Json(json!({"error": "Desktop run is no longer active"}))));
+        }
+    }
+    let instruction = state.runs.desktop.enqueue_steer(msg, source, run_id);
+    let drain = body.get("drain").and_then(|v| v.as_bool()).unwrap_or(false);
+    let drained = if drain {
+        Some(state.runs.desktop.drain_pending_steers())
+    } else {
+        None
+    };
+    let st = state.runs.desktop.get_state();
+    Ok(Json(json!({
+        "ok": true,
+        "steered": true,
+        "steer_pending": state.runs.desktop.is_steer_pending(),
+        "pending_count": st.pending_steer_count,
+        "instruction": instruction,
+        "drained": drained,
+        "state": st,
+    })))
+}
+
+async fn api_computer_permissions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let report = state.runs.desktop.probe_permissions();
+    Ok(Json(json!({
+        "ok": true,
+        "platform": report.platform,
+        "screen_capture_ready": report.screen_capture.ready,
+        "capture_backend": report.screen_capture.preferred_backend,
+        "dxgi_ready": report.screen_capture.dxgi_available,
+        "gdi_fallback_ready": report.screen_capture.gdi_available,
+        "is_elevated": report.elevation.is_elevated,
+        "uipi_restricted": report.elevation.uipi_restricted,
+        "microphone_settings_uri": report.microphone.settings_uri,
+        "screen_capture": report.screen_capture,
+        "elevation": report.elevation,
+        "microphone": report.microphone,
+        "settings_uri": report.microphone.settings_uri,
+    })))
 }
 
 async fn api_computer_set_cursor_speed(
@@ -5058,17 +5273,17 @@ async fn api_computer_set_cursor_speed(
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
-    let speed = body.get("cursor_speed").and_then(|v| v.as_str()).unwrap_or("instant");
+    let speed = body.get("cursor_speed").and_then(|v| v.as_str()).unwrap_or("guided");
     let st = state.runs.desktop.set_cursor_speed(speed);
     Ok(Json(json!({ "state": st })))
 }
 
-async fn api_computer_resume_takeover(
+async fn api_computer_state_noop(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
-    let st = state.runs.desktop.resume_from_takeover();
+    let st = state.runs.desktop.get_state();
     Ok(Json(json!({ "state": st })))
 }
 
@@ -5108,16 +5323,38 @@ async fn api_computer_live_frame(
         .get("include_image")
         .map(|s| s != "0" && s != "false")
         .unwrap_or(true);
-    let snap = state
+    let since_seq: Option<u64> = q
+        .get("since_seq")
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let snap_opt = state
         .runs
         .desktop
-        .latest_skydive_frame(false)
+        .latest_skydive_frame_with_opts(false, false, since_seq)
         .await
         .map_err(err_resp)?;
     let telem = state.runs.desktop.skydive_telemetry_snapshot();
     let st = state.runs.desktop.get_state();
+    let Some(snap) = snap_opt else {
+        let cur_seq = state.runs.desktop.current_frame_seq();
+        return Ok(Json(json!({
+            "ok": true,
+            "changed": false,
+            "frame_changed": false,
+            "frame_seq": cur_seq,
+            "active": st.active,
+            "skydive_live": st.skydive_live,
+            "fps": st.stream_fps,
+            "window_title": st.active_window_title,
+            "cursor_x": st.screen_cursor_x,
+            "cursor_y": st.screen_cursor_y,
+            "data_url": Value::Null,
+            "skydive": telem,
+        })));
+    };
     let mut payload = json!({
         "ok": true,
+        "changed": snap.frame_changed,
+        "frame_seq": snap.frame_seq,
         "active": st.active,
         "skydive_live": st.skydive_live,
         "fps": st.stream_fps,
@@ -5126,6 +5363,7 @@ async fn api_computer_live_frame(
         "jpeg_bytes": snap.jpeg_bytes,
         "jpeg_kb": (snap.jpeg_bytes + 1023) / 1024,
         "luma_diff": snap.luma_diff,
+        "dhash": format!("{:016x}", snap.dhash),
         "frame_changed": snap.frame_changed,
         "window_title": snap.window_title,
         "cursor_x": st.screen_cursor_x,
@@ -12215,7 +12453,7 @@ mod tests {
     use tempfile::tempdir;
     use tower::ServiceExt;
 
-    fn test_app_state(dir: &Path) -> AppState {
+    pub(super) fn test_app_state(dir: &Path) -> AppState {
         let db = Arc::new(Database::open_with_migrations(&dir.join("studio.db")).unwrap());
         let skills_dir = dir.join("skills");
         std::fs::create_dir_all(&skills_dir).unwrap();
@@ -14716,11 +14954,78 @@ rl.on('line', (line) => {
             assert_eq!(st_lf, StatusCode::OK);
             assert_eq!(lf_res["ok"], true);
             assert!(lf_res["data_url"].as_str().unwrap_or("").starts_with("data:image/jpeg;base64,"));
+            if let Some(seq) = lf_res["frame_seq"].as_u64() {
+                let (st_dedupe, dedupe_res) = json_req(
+                    &app,
+                    "GET",
+                    &format!("/api/computer/live-frame?include_image=1&since_seq={seq}"),
+                    None,
+                )
+                .await;
+                assert_eq!(st_dedupe, StatusCode::OK);
+                assert_eq!(dedupe_res["changed"], false);
+                assert!(dedupe_res["data_url"].is_null());
+            }
         }
+        let (st_act, act_res) = json_req(&app, "GET", "/api/computer/active-status", None).await;
+        assert_eq!(st_act, StatusCode::OK);
+        assert_eq!(act_res["ok"], true);
 
         let (st_stop, stop_res) = json_req(&app, "POST", "/api/computer/skydive/stop", None).await;
         assert_eq!(st_stop, StatusCode::OK);
         assert_eq!(stop_res["skydive"]["skydive_live"], false);
+
+        // 1b. New caption, annotations (canonical + alias), steer, and permissions endpoints
+        let (st_cap, cap_res) = json_req(
+            &app,
+            "POST",
+            "/api/computer/caption",
+            Some(json!({ "text": "Checking window", "duration_ms": 1500, "tone": "action" })),
+        )
+        .await;
+        assert_eq!(st_cap, StatusCode::OK);
+        assert_eq!(cap_res["caption"]["duration_ms"], 3000);
+        assert_eq!(cap_res["caption"]["tone"], "action");
+
+        let (st_ann, ann_res) = json_req(
+            &app,
+            "POST",
+            "/api/computer/annotations",
+            Some(json!({
+                "annotations": [
+                    { "shape": "arrow", "x": 10, "y": 20, "to_x": 100, "to_y": 80, "width": 10, "height": 10, "label": "Look" }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st_ann, StatusCode::OK);
+        assert_eq!(ann_res["annotations"][0]["kind"], "arrow");
+        assert_eq!(ann_res["annotations"][0]["shape"], "arrow");
+        assert_eq!(ann_res["annotations"][0]["x2"], 100);
+        assert_eq!(ann_res["annotations"][0]["to_x"], 100);
+
+        let (st_del_ann, _) = json_req(&app, "DELETE", "/api/computer/annotations", None).await;
+        assert_eq!(st_del_ann, StatusCode::OK);
+        assert_eq!(state.runs.desktop.overlay_state().annotations.len(), 0);
+
+        let (st_steer, steer_res) = json_req(
+            &app,
+            "POST",
+            "/api/computer/steer",
+            Some(json!({ "message": "Switch to Chrome", "source": "voice" })),
+        )
+        .await;
+        assert_eq!(st_steer, StatusCode::OK);
+        assert_eq!(steer_res["steer_pending"], true);
+        assert_eq!(steer_res["instruction"]["source"], "voice");
+        assert_eq!(state.runs.desktop.drain_pending_steers().len(), 1);
+
+        let (st_perm, perm_res) = json_req(&app, "GET", "/api/computer/permissions", None).await;
+        assert_eq!(st_perm, StatusCode::OK);
+        assert_eq!(perm_res["ok"], true);
+        assert_eq!(perm_res["microphone"]["settings_uri"], "ms-settings:privacy-microphone");
+        assert!(perm_res["elevation"].is_object());
+        assert!(perm_res["screen_capture"].is_object());
 
         // 2. QR Session + real TCP LAN Mesh server /v1/lan/qr-claim + /v1/lan/desktop-command
         let (st_qr, qr_res) = json_req(&app, "GET", "/api/phone/qr-session", None).await;
@@ -14886,5 +15191,157 @@ rl.on('line', (line) => {
         assert!(!crate::device_mesh_sync::is_allowed_lan_proxy_path("/api/providers"));
         assert!(!crate::device_mesh_sync::is_allowed_lan_proxy_path("/api/computer/../providers"));
         assert!(!crate::device_mesh_sync::is_allowed_lan_proxy_path("https://evil.test/api/computer/state"));
+    }
+
+    #[tokio::test]
+    async fn decide_approval_always_allow_caches_ordinary_tools_but_never_release_or_secret() {
+        let dir = tempdir().unwrap();
+        let state = test_app_state(dir.path());
+        let app = build_router(state.clone());
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join(".env"), "KEY=placeholder\n").unwrap();
+
+        {
+            let now = Utc::now().to_rfc3339();
+            let conn = state.db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO conversations(id, title, created_at, updated_at) VALUES ('conv_aa', 'AA', ?1, ?1)",
+                params![now],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO runs(id, conversation_id, workspace_root, bot_id, bot_version, execution_mode, permission_profile, provider_id, model_id, goal, success_criteria, max_steps, status, started_at)
+                 VALUES ('r_aa', 'conv_aa', ?1, 'bot_builder', 1, 'execute', 'ask_every_time', 'gemini_studio', 'gemini-4-neon', 'g', 's', 5, 'running', ?2)",
+                params![ws.to_string_lossy().to_string(), now],
+            ).unwrap();
+        }
+        let nonce = state.runs.scope_nonce_for_conv("conv_aa", "test_nonce");
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+
+        // Ordinary command -> always_allow caches terminal_exec:git:status
+        let (_o1, appr1) = state
+            .runs
+            .execute_tool_call_gated(
+                "r_aa",
+                "Builder",
+                "status",
+                &ws,
+                &crate::models::ExecutionMode::Execute,
+                &crate::models::PermissionProfile::AskEveryTime,
+                &nonce,
+                "terminal_exec",
+                &json!({ "executable": "git", "args": ["status"] }),
+                rx.clone(),
+            )
+            .await
+            .unwrap();
+        let appr1 = appr1.unwrap();
+        let (wtx1, _wrx1) = tokio::sync::oneshot::channel::<bool>();
+        state.runs.approval_waiters.lock().unwrap().insert(
+            appr1.id.clone(),
+            crate::engine::ApprovalWaiter {
+                run_id: "r_aa".into(),
+                tool_call_id: appr1.tool_call_id.clone(),
+                tx: wtx1,
+            },
+        );
+        let (st1, _) = json_req(
+            &app,
+            "POST",
+            &format!("/api/approvals/{}", appr1.id),
+            Some(json!({
+                "approve": true,
+                "approval_hash": appr1.approval_hash,
+                "workspace_root": ws.to_string_lossy(),
+                "decision_scope": "always_allow"
+            })),
+        )
+        .await;
+        assert_eq!(st1, StatusCode::OK);
+        assert!(state.runs.is_session_allowlisted(&nonce, "terminal_exec:git:status"));
+
+        // External release command -> always_allow MUST NOT cache
+        let (_o2, appr2) = state
+            .runs
+            .execute_tool_call_gated(
+                "r_aa",
+                "Builder",
+                "publish",
+                &ws,
+                &crate::models::ExecutionMode::Execute,
+                &crate::models::PermissionProfile::AskEveryTime,
+                &nonce,
+                "terminal_exec",
+                &json!({ "executable": "npm", "args": ["publish"] }),
+                rx.clone(),
+            )
+            .await
+            .unwrap();
+        let appr2 = appr2.unwrap();
+        let (wtx2, _wrx2) = tokio::sync::oneshot::channel::<bool>();
+        state.runs.approval_waiters.lock().unwrap().insert(
+            appr2.id.clone(),
+            crate::engine::ApprovalWaiter {
+                run_id: "r_aa".into(),
+                tool_call_id: appr2.tool_call_id.clone(),
+                tx: wtx2,
+            },
+        );
+        let (st2, _) = json_req(
+            &app,
+            "POST",
+            &format!("/api/approvals/{}", appr2.id),
+            Some(json!({
+                "approve": true,
+                "approval_hash": appr2.approval_hash,
+                "workspace_root": ws.to_string_lossy(),
+                "decision_scope": "always_allow"
+            })),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK);
+        assert!(!state.runs.is_session_allowlisted(&nonce, "terminal_exec:npm:publish"));
+
+        // Secret file read -> always_allow MUST NOT cache
+        let (_o3, appr3) = state
+            .runs
+            .execute_tool_call_gated(
+                "r_aa",
+                "Builder",
+                "read env",
+                &ws,
+                &crate::models::ExecutionMode::Execute,
+                &crate::models::PermissionProfile::AskEveryTime,
+                &nonce,
+                "read_file",
+                &json!({ "path": ".env" }),
+                rx,
+            )
+            .await
+            .unwrap();
+        let appr3 = appr3.unwrap();
+        let (wtx3, _wrx3) = tokio::sync::oneshot::channel::<bool>();
+        state.runs.approval_waiters.lock().unwrap().insert(
+            appr3.id.clone(),
+            crate::engine::ApprovalWaiter {
+                run_id: "r_aa".into(),
+                tool_call_id: appr3.tool_call_id.clone(),
+                tx: wtx3,
+            },
+        );
+        let (st3, _) = json_req(
+            &app,
+            "POST",
+            &format!("/api/approvals/{}", appr3.id),
+            Some(json!({
+                "approve": true,
+                "approval_hash": appr3.approval_hash,
+                "workspace_root": ws.to_string_lossy(),
+                "decision_scope": "always_allow"
+            })),
+        )
+        .await;
+        assert_eq!(st3, StatusCode::OK);
+        assert!(!state.runs.is_session_allowlisted(&nonce, "read_file:.env"));
     }
 }

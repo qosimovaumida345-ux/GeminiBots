@@ -1,0 +1,203 @@
+/* Adapted from Opensky (https://github.com/saadkamal/opensky) @ 4a9ef71015c045ef5daf0ff4c9d138876aac53f6
+ * Copyright (c) 2026 Saad Kamal and Opensky contributors — MIT License
+ */
+
+:root {
+  --dd-accent: #2681F5;
+  --dd-sky: #38BDF8;
+  --dd-text: #F2FBFF;
+  --dd-surface: rgba(9, 25, 52, 0.9);
+  --dd-outline: rgba(242, 251, 255, 0.9);
+  --dd-shadow: rgba(2, 7, 21, 0.65);
+  --dd-glow: rgba(56, 189, 248, 0.48);
+  --dd-font: Inter, "Segoe UI", system-ui, sans-serif;
+  --dd-radius-tile: 12px;
+  --dd-radius-control: 8px;
+  --dd-size-label: 14px;
+  --dd-size-answer: 15px;
+  --dd-motion-quick: 200ms;
+  --dd-motion-arrive: 360ms;
+  --dd-ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.dd-overlay-root {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 9999;
+  font-family: var(--dd-font);
+}
+
+.dd-mark {
+  animation: dd-mark-arrive var(--dd-motion-arrive) var(--dd-ease-out);
+  box-sizing: border-box;
+  pointer-events: none;
+  position: absolute;
+}
+
+@keyframes dd-mark-arrive {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.dd-mark-number,
+.dd-mark-bubble,
+.dd-mark span {
+  background: var(--dd-surface);
+  border: 1.5px solid var(--dd-sky);
+  box-shadow:
+    0 0 0 1px var(--dd-outline),
+    0 6px 18px -4px var(--dd-shadow);
+  color: var(--dd-text);
+  font-family: var(--dd-font);
+  font-size: var(--dd-size-label);
+  pointer-events: none;
+}
+
+.dd-mark-bubble,
+.dd-mark span {
+  border-radius: var(--dd-radius-tile);
+  box-sizing: border-box;
+  font-weight: 600;
+  left: 0;
+  line-height: 1.38;
+  max-height: calc(100vh - 16px);
+  max-width: min(460px, calc(100vw - 32px));
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  padding: 8px 14px;
+  position: absolute;
+  top: 0;
+  width: max-content;
+}
+
+.dd-mark-answer {
+  background: linear-gradient(180deg, rgba(16, 44, 92, 0.94), rgba(8, 22, 48, 0.94));
+  border: 1.5px solid var(--dd-sky);
+  border-radius: var(--dd-radius-tile);
+  box-shadow:
+    0 0 0 1px var(--dd-outline),
+    0 10px 28px -6px var(--dd-shadow),
+    0 0 24px var(--dd-glow);
+  color: var(--dd-text);
+  font-family: var(--dd-font);
+  font-size: var(--dd-size-answer);
+  font-weight: 600;
+  line-height: 1.42;
+  max-height: calc(100vh - 32px);
+  max-width: min(460px, calc(100vw - 32px));
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  padding: 10px 16px;
+  pointer-events: none;
+  position: absolute;
+  white-space: pre-wrap;
+}
+
+.dd-mark-label {
+  height: 0;
+  transform-origin: 0 0;
+  width: 0;
+}
+
+.dd-mark-box {
+  border: 3px solid var(--dd-sky);
+  border-radius: var(--dd-radius-control);
+  box-shadow:
+    0 0 0 2px var(--dd-outline),
+    0 0 22px var(--dd-glow);
+}
+
+.dd-mark-line svg {
+  display: block;
+  filter: drop-shadow(0 0 1.5px var(--dd-outline));
+  overflow: visible;
+  pointer-events: none;
+}
+
+.dd-mark-line line {
+  stroke: var(--dd-sky);
+  stroke-linecap: round;
+  stroke-width: 4;
+}
+
+.dd-mark-number {
+  border-radius: var(--dd-radius-control);
+  display: grid;
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  height: 27px;
+  margin: -13.5px 0 0 -13.5px;
+  min-width: 27px;
+  place-items: center;
+}
+
+.dd-orb-pointer {
+  animation: dd-mark-arrive var(--dd-motion-quick) var(--dd-ease-out);
+  filter: drop-shadow(0 4px 12px rgba(38, 129, 245, 0.55));
+  left: 0;
+  pointer-events: none;
+  position: absolute;
+  top: 0;
+  transform-origin: 50% 50%;
+  transition: transform var(--dd-motion-quick) var(--dd-ease-out);
+  will-change: transform;
+}
+
+.dd-orb-pointer.is-slow {
+  transition-duration: 520ms;
+}
+
+.dd-orb-pointer.is-tap {
+  animation: dd-orb-tap 420ms var(--dd-ease-out);
+}
+
+.dd-orb-pulse-ring {
+  animation: dd-pulse-ring 560ms var(--dd-ease-out) forwards;
+  border: 3px solid var(--dd-sky);
+  border-radius: 999px;
+  box-shadow: 0 0 16px var(--dd-glow);
+  inset: -14px;
+  pointer-events: none;
+  position: absolute;
+}
+
+@keyframes dd-orb-tap {
+  0% {
+    scale: 1;
+  }
+  38% {
+    scale: 0.84;
+  }
+  100% {
+    scale: 1;
+  }
+}
+
+@keyframes dd-pulse-ring {
+  from {
+    opacity: 0.95;
+    transform: scale(0.55);
+  }
+  to {
+    opacity: 0;
+    transform: scale(1.85);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dd-mark,
+  .dd-orb-pointer,
+  .dd-orb-pointer.is-tap,
+  .dd-orb-pulse-ring {
+    animation: none;
+    transition: none;
+  }
+}

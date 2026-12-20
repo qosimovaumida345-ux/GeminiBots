@@ -77,6 +77,7 @@ import {
   getSupportedReasoningEfforts,
   isTauriEnvironment,
   openExternalUrl,
+  openSkydiveWindow,
   pickBotCursorColor,
   prepareSidecarForRestartOrUpdate,
   recoverSidecarAfterFailedUpdate,
@@ -129,15 +130,16 @@ import {
   stopActiveAudio,
   type ActiveVoiceCapture,
 } from './lib/voiceRecorder';
-import { BotDesktopPanel } from './components/BotDesktopPanel';
-import { BrowserDockBar, type PendingBrowserHandover } from './components/BrowserDockBar';
+import { type PendingBrowserHandover } from './components/BrowserDockBar';
 import { PhoneDockBar } from './components/PhoneDockBar';
+import { DeepDiveWindow } from './components/DeepDiveWindow';
 import { SkydiveEmblem } from './components/SkydiveEmblem';
 import { VoiceLivePanel } from './components/VoiceLivePanel';
 import { ActionFilmstripDrawer, mergeFilmstripFrames } from './components/ActionFilmstripDrawer';
 import { ChatMinimapRail } from './components/ChatMinimapRail';
 import { renderSafeMarkdown, splitContextAndBotMentions } from './lib/markdown';
 import { sanitizeDisplayError } from './lib/sanitize';
+import { isAndroidWebView } from './lib/platform';
 import { ApprovalCard } from './components/ApprovalCard';
 import { UserChoiceCard } from './components/UserChoiceCard';
 import { FolderTreeViewer } from './components/FolderTreeViewer';
@@ -282,8 +284,6 @@ const SLASH_COMMANDS = [
   { cmd: '/verify', title: 'Auto-Verify', desc: 'Automatically verify layout, console/network errors, and tests after edits' },
   { cmd: '/council', title: 'Council Debate', desc: 'Multi-bot peer debate rounds with synthesized final verdict' },
   { cmd: '/nightshift', title: 'Nightshift Mode', desc: 'Extended autonomous unattended verification sweep' },
-  { cmd: '/browser', title: 'Browser Mode', desc: 'Launch Playwright web automation & DOM inspection workflow' },
-  { cmd: '/computer', title: 'Computer Use', desc: 'Enable real-time desktop vision & OS cursor control (Esc × 2 to abort)' },
   { cmd: '/compare', title: 'Compare Models A/B', desc: 'Run prompt side-by-side across two models in A/B Arena' },
   { cmd: '/learn', title: 'Learn Memory', desc: 'Save a persistent rule to Memory Brain (e.g. /learn Always run tests)' },
   { cmd: '/execute', title: 'Execute Mode', desc: 'Switch execution mode back to Execute' },
@@ -675,6 +675,27 @@ const MemoizedMarkdownContent = React.memo(function MemoizedMarkdownContent({
   return <div className={className} data-testid={testId} dangerouslySetInnerHTML={{ __html: html }} />;
 });
 
+export const PERMISSION_PROFILE_STORAGE_KEY = 'gemini_bots_permission_profile';
+
+export function readStoredPermissionProfile(): PermissionProfile {
+  try {
+    if (typeof localStorage === 'undefined') return 'ask_every_time';
+    const saved = localStorage.getItem(PERMISSION_PROFILE_STORAGE_KEY);
+    if (saved === 'auto_approve' || saved === 'full_access' || saved === 'ask_every_time') {
+      return saved;
+    }
+  } catch {}
+  return 'ask_every_time';
+}
+
+export function persistPermissionProfile(next: PermissionProfile): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(PERMISSION_PROFILE_STORAGE_KEY, next);
+    }
+  } catch {}
+}
+
 export function App() {
   const { t, locale, setLocale } = useI18n();
   const [client, setClient] = useState<RuntimeApiClient | null>(null);
@@ -744,7 +765,9 @@ export function App() {
       : 'high';
   });
   const [executionMode, setExecutionMode] = useState<ExecutionMode>('execute');
-  const [permissionProfile, setPermissionProfile] = useState<PermissionProfile>('ask_every_time');
+  const [permissionProfile, setPermissionProfile] = useState<PermissionProfile>(() =>
+    readStoredPermissionProfile(),
+  );
 
   const [globalSystemPrompt, setGlobalSystemPrompt] = useState('');
   const [workspaceSystemPrompt, setWorkspaceSystemPrompt] = useState('');
@@ -791,7 +814,7 @@ export function App() {
   const [isComposingIme, setIsComposingIme] = useState(false);
   const [dragOverComposer, setDragOverComposer] = useState(false);
 
-  const [chatFilter, setChatFilter] = useState<'active' | 'archived'>('active');
+  const [chatFilter, setChatFilter] = useState<'active' | 'attention' | 'archived'>('active');
   const [confirmDeleteConv, setConfirmDeleteConv] = useState<{ id: string; title: string } | null>(null);
   const [botComputerState, setBotComputerState] = useState<BotComputerState | null>(null);
   const [botDesktopBusy, setBotDesktopBusy] = useState(false);
@@ -805,6 +828,8 @@ export function App() {
   const [browserMode, setBrowserMode] = useState(false);
   const [computerMode, setComputerMode] = useState(false);
   const [imageMode, setImageMode] = useState(false);
+  const [skydiveStandaloneOpen, setSkydiveStandaloneOpen] = useState(false);
+  const [skydiveWindowOpen, setSkydiveWindowOpen] = useState(false);
   const [cloudMode, setCloudMode] = useState(false);
   const [cloudRunsList, setCloudRunsList] = useState<CloudRunLink[]>([]);
   const cloudRunsListRef = useRef<CloudRunLink[]>([]);
@@ -2156,6 +2181,16 @@ export function App() {
         prev.cursor_y === merged.cursor_y &&
         prev.cursor_action === merged.cursor_action &&
         prev.action_badge === merged.action_badge &&
+        prev.cursor_speed === merged.cursor_speed &&
+        prev.paused_by_user_takeover === merged.paused_by_user_takeover &&
+        prev.uipi_blocked === merged.uipi_blocked &&
+        prev.notice_kind === merged.notice_kind &&
+        prev.notice_message === merged.notice_message &&
+        prev.verification_mode === merged.verification_mode &&
+        prev.verification_ok === merged.verification_ok &&
+        prev.changed === merged.changed &&
+        prev.frame_seq === merged.frame_seq &&
+        prev.abort_requested === merged.abort_requested &&
         prev.screenshot_data_url === merged.screenshot_data_url &&
         prev.updated_at === merged.updated_at
       ) {
@@ -2171,11 +2206,15 @@ export function App() {
       ? client.subscribeComputerStream(
           (incoming) => {
             if (!cancelled) {
+              sseHealthy = true;
               setBotComputerState((prev) => mergeIfChanged(prev, incoming));
             }
           },
           () => {
             sseHealthy = false;
+          },
+          () => {
+            sseHealthy = true;
           },
         )
       : () => {};
@@ -2196,7 +2235,8 @@ export function App() {
     };
 
     const pollFullState = async () => {
-      if (document.hidden || inFlightFull) return;
+      // Only fall back to 2000ms full-state polling when SSE /api/computer/stream is disconnected
+      if (document.hidden || sseHealthy || inFlightFull) return;
       inFlightFull = true;
       try {
         const r = await client.getComputerState();
@@ -2210,22 +2250,95 @@ export function App() {
       }
     };
 
-    const fallbackOverlayTimer = window.setInterval(() => {
+    let fallbackTick = 0;
+    const fallbackTimer = window.setInterval(() => {
+      fallbackTick += 1;
       void pollFallbackOverlay();
+      if (botComputerState?.active && fallbackTick % 3 === 0) {
+        void pollFullState();
+      }
     }, botComputerState?.active ? 650 : 3500);
-    const fullTimer = botComputerState?.active
-      ? window.setInterval(() => {
-          void pollFullState();
-        }, 2000)
-      : null;
 
     return () => {
       cancelled = true;
       unsubComputerStream();
-      window.clearInterval(fallbackOverlayTimer);
-      if (fullTimer !== null) window.clearInterval(fullTimer);
+      window.clearInterval(fallbackTimer);
     };
   }, [client, botComputerState?.active, hasAnyActiveRun]);
+
+  // Listen to Android native SpeechRecognizer transcripts & device status events (supports 1-arg and 2-arg bridge forms)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const win = window as any;
+    const prevHandler = win.__onNativeEvent;
+    const onNativeEvent = (evOrType: any, maybePayload?: any) => {
+      const normalized =
+        typeof evOrType === 'string'
+          ? { type: evOrType, ...(maybePayload && typeof maybePayload === 'object' ? maybePayload : {}) }
+          : evOrType && typeof evOrType === 'object'
+            ? evOrType
+            : {};
+      const evType = String(normalized.type || '').toLowerCase();
+      if (evType === 'voice_transcript') {
+        const text = String(normalized.text || '').trim();
+        const isFinal = normalized.isFinal !== false;
+        if (text) {
+          if (isFinal) {
+            const rid = activeRunIdRef.current;
+            if (rid && client) {
+              void client.steerRun(rid, text).catch(() => {});
+              setRunStatusText(`Steered via voice · "${text}"`);
+            } else {
+              const targetCid = activeConvIdRef.current;
+              setDraftByConv((prev) => ({
+                ...prev,
+                [targetCid]: prev[targetCid] ? `${prev[targetCid].trimEnd()} ${text}` : text,
+              }));
+              setRunStatusText('Voice transcribed');
+            }
+          } else {
+            setRunStatusText(`Listening · "${text}"`);
+          }
+        }
+      } else if (evType === 'voice_state') {
+        setIsRecordingVoice(Boolean(normalized.active));
+      } else if (
+        evType === 'phone_status_updated' ||
+        evType === 'device_status' ||
+        evType === 'phone_status' ||
+        evType === 'status'
+      ) {
+        if (normalized.status && typeof normalized.status === 'object' && Array.isArray(normalized.status.devices)) {
+          setPhoneStatus(normalized.status as PhoneStatusSnapshot);
+        } else if (typeof normalized.battery_pct === 'number' || typeof normalized.connected === 'boolean') {
+          setPhoneStatus((prev) => {
+            if (!prev) return prev;
+            const devices = prev.devices.map((d, idx) =>
+              idx === 0
+                ? {
+                    ...d,
+                    ...(typeof normalized.battery_pct === 'number' ? { battery_pct: normalized.battery_pct } : {}),
+                    ...(typeof normalized.charging === 'boolean' ? { charging: normalized.charging } : {}),
+                  }
+                : d,
+            );
+            return { ...prev, devices };
+          });
+        }
+      }
+      if (typeof prevHandler === 'function') {
+        try {
+          prevHandler(evOrType, maybePayload);
+        } catch {}
+      }
+    };
+    win.__onNativeEvent = onNativeEvent;
+    return () => {
+      if (win.__onNativeEvent === onNativeEvent) {
+        win.__onNativeEvent = prevHandler;
+      }
+    };
+  }, [client]);
 
   useEffect(() => {
     if (!client) return;
@@ -2417,12 +2530,16 @@ export function App() {
             stopActiveAudio();
             setVoiceLiveOpen(false);
           });
+          const uSkydiveVis = await listen<{ visible?: boolean }>('skydive-window-visibility', (ev) => {
+            setSkydiveWindowOpen(Boolean(ev.payload?.visible));
+          });
           if (unmounted) {
             uPet();
             uAnnotate();
             uGuideUp();
             uGuideClosed();
             uGlobalAbort();
+            uSkydiveVis();
           } else {
             unlistenPet = uPet;
             unlistenAnnotate = uAnnotate;
@@ -2432,6 +2549,7 @@ export function App() {
             unlistenGuideClosed = () => {
               prevCleanup();
               uGlobalAbort();
+              uSkydiveVis();
             };
           }
         })
@@ -4356,6 +4474,12 @@ export function App() {
       }
       return;
     }
+    if (!isAndroidMobile && /^\/(?:computer|browser)(?:\s|$)/i.test(trimmedDraft)) {
+      const prompt = trimmedDraft.replace(/^\/(?:computer|browser)\s*/i, '');
+      setCurrentDraft('');
+      await handleOpenSkydiveApp(prompt);
+      return;
+    }
     if (selectedProviderId === 'gemini_studio' && !googleAuthStatus?.signed_in) {
       setRunStatusState('error');
       setRunStatusText('Sign in with Google before running Gemini 4 models.');
@@ -4381,19 +4505,6 @@ export function App() {
       setImageMode(true);
       setExecutionMode('execute');
       setRunStatusText('Image Mode active — describe the image you want to create');
-      window.setTimeout(() => composerInputRef.current?.focus(), 20);
-      return;
-    }
-    if (lowerTrim === '/computer') {
-      setCurrentDraft('');
-      setComputerMode(true);
-      setExecutionMode('execute');
-      if (client) {
-        void client.startSkydiveLive().then((r) => {
-          if (r?.state) setBotComputerState(r.state);
-        }).catch(() => {});
-      }
-      setRunStatusText('Computer Use active — enter a goal to control your desktop');
       window.setTimeout(() => composerInputRef.current?.focus(), 20);
       return;
     }
@@ -4429,6 +4540,11 @@ export function App() {
       autoVerify,
     });
 
+    if (!isAndroidMobile && (parsed.browserMode || parsed.computerMode)) {
+      setCurrentDraft('');
+      await handleOpenSkydiveApp(parsed.cleanedPrompt);
+      return;
+    }
     const stickyCloudMode = cloudMode;
     if (parsed.matchedTokens.length > 0) {
       setExecutionMode(parsed.executionMode);
@@ -5661,14 +5777,22 @@ export function App() {
         }
         const transcript = (res.transcript?.text || '').trim();
         if (transcript) {
-          setDraftByConv((prev) => ({
-            ...prev,
-            [targetConvId]: prev[targetConvId]
-              ? `${prev[targetConvId].trimEnd()} ${transcript}`
-              : transcript,
-          }));
+          const rid = activeRunIdRef.current;
+          if (rid && client) {
+            await client.steerRun(rid, transcript).catch(() => {});
+            setRunStatusText('Steered active run via voice');
+          } else {
+            setDraftByConv((prev) => ({
+              ...prev,
+              [targetConvId]: prev[targetConvId]
+                ? `${prev[targetConvId].trimEnd()} ${transcript}`
+                : transcript,
+            }));
+            setRunStatusText('Voice transcribed');
+          }
+        } else {
+          setRunStatusText('No speech detected');
         }
-        setRunStatusText(transcript ? 'Voice transcribed' : 'No speech detected');
       } catch (err: any) {
         setRunStatusState('error');
         setRunStatusText(`Voice error: ${err?.message || 'Transcription failed'}`);
@@ -5699,33 +5823,26 @@ export function App() {
     }
   };
 
-  const handleToggleBotComputer = async () => {
-    setView('chat');
-    const activeNow = Boolean(computerMode || botComputerState?.skydive_live || botComputerState?.active);
-    const next = !activeNow;
-    setComputerMode(next);
-    setRunStatusText(
-      next
-        ? 'Computer Use active — real-time desktop vision & OS control'
-        : 'Computer Use stopped',
-    );
-    if (client) {
-      try {
-        if (next) {
-          const res = await client.startSkydiveLive();
-          if (res?.state) setBotComputerState(res.state);
-        } else {
-          await client.stopSkydiveLive().catch(() => {});
-          const res = await client.closeComputer();
-          if (res?.state) setBotComputerState(res.state);
+  const handleOpenSkydiveApp = async (prompt = '') => {
+    setRightToolsOpen(false);
+    if (isTauriEnvironment()) {
+      const opened = await openSkydiveWindow();
+      if (opened) {
+        setSkydiveWindowOpen(true);
+        if (prompt) {
+          const { emitTo } = await import('@tauri-apps/api/event');
+          await emitTo('skydive', 'deepdive-draft', prompt);
         }
-      } catch {
-        // Ignore transient runtime IPC errors on quick toggles
+      } else {
+        // A late Tauri response must never mount a second session over chat.
+        setRunStatusState('error');
+        setRunStatusText(locale === 'uz' ? 'DeepDive oynasi javob bermadi.' :
+          locale === 'ru' ? 'Окно DeepDive не отвечает.' : 'DeepDive window did not respond.');
       }
+      // Only the visible composer may start capture after permission onboarding.
+      return;
     }
-    if (next) {
-      composerInputRef.current?.focus();
-    }
+    setSkydiveStandaloneOpen(true);
   };
 
   const handleCloseBotComputer = async () => {
@@ -6134,6 +6251,7 @@ export function App() {
   const handleChangePermissionProfile = (nextPerm: PermissionProfile) => {
     const convId = activeConvIdRef.current;
     setPermissionProfile(nextPerm);
+    persistPermissionProfile(nextPerm);
     if (client && activeRunId) {
       if (nextPerm === 'auto_approve' || nextPerm === 'full_access') {
         if (pendingApprovalByConvRef.current[convId]) {
@@ -6327,12 +6445,9 @@ export function App() {
         handleChangeExecutionMode('execute');
         setCurrentDraft(cleaned);
         setRunStatusText('Nightshift Mode active — unattended verification sweep');
-      } else if (item.label === '/browser') {
-        setBrowserMode(true);
-        setBrowserDockOpen(true);
-        handleChangeExecutionMode('execute');
-        setCurrentDraft(cleaned);
-        setRunStatusText('Browser Mode active — describe URL or web automation task');
+      } else if (item.label === '/browser' || item.label === '/computer') {
+        setCurrentDraft('');
+        void handleOpenSkydiveApp(cleaned);
       } else if (item.label === '/learn') {
         setCurrentDraft('/learn ');
         setRunStatusText('Enter a persistent rule after /learn to save to Memory Brain');
@@ -6358,11 +6473,6 @@ export function App() {
         handleChangeExecutionMode('execute');
         setCurrentDraft(cleaned);
         setRunStatusText('Image Mode active — describe the image you want to create');
-      } else if (item.label === '/computer') {
-        setComputerMode(true);
-        handleChangeExecutionMode('execute');
-        setCurrentDraft(cleaned);
-        setRunStatusText('Computer Use Mode active — enter desktop task (Blue glow & real OS cursor)');
       } else {
         const base = suffixStrip(currentDraft, paletteState.token);
         setCurrentDraft(`${base}${item.label} `);
@@ -6599,27 +6709,58 @@ export function App() {
     );
   }, [globalCommandItems, commandPaletteQuery]);
 
+  const isConversationNeedingAttention = (c: any): boolean => {
+    if (c.archived_at) return false;
+    const badge = convBadgeMap[c.id];
+    const runSt = runStatusByConv[c.id]?.state;
+    return (
+      badge === 'running' ||
+      badge === 'queued' ||
+      badge === 'waiting_approval' ||
+      badge === 'waiting_choice' ||
+      badge === 'waiting_handover' ||
+      runSt === 'running' ||
+      runSt === 'queued' ||
+      runSt === 'waiting' ||
+      runSt === 'waiting_choice' ||
+      runSt === 'waiting_handover' ||
+      Boolean(pendingApprovalByConv[c.id]) ||
+      Boolean(pendingChoiceByConv[c.id]) ||
+      Boolean(pendingHandoverByConv[c.id])
+    );
+  };
+
+  const attentionConvCount = useMemo(
+    () => conversations.filter(isConversationNeedingAttention).length,
+    [conversations, convBadgeMap, runStatusByConv, pendingApprovalByConv, pendingChoiceByConv, pendingHandoverByConv],
+  );
+
   const filteredConversations = useMemo(() => {
     if (chatFilter === 'archived') {
       return conversations.filter((c) => Boolean(c.archived_at));
     }
+    if (chatFilter === 'attention') {
+      return conversations.filter(isConversationNeedingAttention);
+    }
     return conversations.filter((c) => !c.archived_at);
-  }, [conversations, chatFilter]);
+  }, [conversations, chatFilter, convBadgeMap, runStatusByConv, pendingApprovalByConv, pendingChoiceByConv, pendingHandoverByConv]);
 
   const isHomeEmpty = view === 'chat' && messages.length === 0 && !pendingApproval && !pendingChoice;
   const changedCount = Object.keys(changedFiles).length;
   const isSignedIn = Boolean(googleAuthStatus?.signed_in);
 
-  const hasWindowTitlebar = isTauriEnvironment();
+  const isAndroidMobile = isAndroidWebView();
+  const hasWindowTitlebar = isTauriEnvironment() && !isAndroidMobile;
 
   return (
     <div
-      className={`studio-root${hasWindowTitlebar ? ' has-window-titlebar' : ''}`}
+      className={`studio-root${hasWindowTitlebar ? ' has-window-titlebar' : ''}${isAndroidMobile ? ' is-android-mobile' : ''}`}
+      data-platform={isAndroidMobile ? 'android' : hasWindowTitlebar ? 'desktop' : 'web'}
       data-privacy-blur={privacyBlur ? 'true' : 'false'}
       data-winter-theme="true"
     >
       <div className="winter-frost-vignette" aria-hidden="true" />
-      <SnowfallOverlay />
+      {!isAndroidMobile && <SnowfallOverlay />}
       <WindowTitleBar
         subtitle={
           view === 'chat'
@@ -6806,9 +6947,9 @@ export function App() {
           </button>
         </div>
 
-        {sidebarOpen && conversations.length > 0 && (
+        {sidebarOpen && (
           <div style={{ flex: 1, minHeight: 160, overflowY: 'auto', marginTop: 4, borderTop: '1px solid var(--border)', paddingTop: 6 }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 8px 6px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 8px 6px', gap: 6 }}>
               <div style={{ fontSize: 11, color: 'var(--text-subtle)' }}>{t('nav.chats')}</div>
               <div className="chat-filter-pills">
                 <button
@@ -6821,6 +6962,17 @@ export function App() {
                 </button>
                 <button
                   type="button"
+                  className={`chat-filter-pill ${chatFilter === 'attention' ? 'active' : ''} ${attentionConvCount > 0 ? 'has-attention' : ''}`}
+                  data-testid="chats-filter-attention"
+                  onClick={() => setChatFilter('attention')}
+                >
+                  {t('nav.attention')}
+                  {attentionConvCount > 0 && (
+                    <span className="chat-filter-count num-tabular">{attentionConvCount}</span>
+                  )}
+                </button>
+                <button
+                  type="button"
                   className={`chat-filter-pill ${chatFilter === 'archived' ? 'active' : ''}`}
                   data-testid="chats-filter-archived"
                   onClick={() => setChatFilter('archived')}
@@ -6829,6 +6981,11 @@ export function App() {
                 </button>
               </div>
             </div>
+            {filteredConversations.length === 0 && (
+              <div style={{ padding: '10px 8px', fontSize: 11.5, color: 'var(--text-subtle)' }}>
+                {chatFilter === 'archived' ? t('nav.emptyArchivedChats') : t('nav.emptyActiveChats')}
+              </div>
+            )}
             {filteredConversations.slice(0, 50).map((c) => {
               const bgBadge = convBadgeMap[c.id];
               return (
@@ -6895,51 +7052,75 @@ export function App() {
         )}
 
         <div style={{ marginTop: 'auto', display: 'grid', gap: 6, paddingTop: 6, borderTop: '1px solid var(--border)' }}>
-          <button
-            type="button"
-            className="account-dock"
-            data-testid="google-auth-btn"
-            onClick={() => setShowGoogleAuthModal(true)}
-            title="Sign in with Google"
-          >
-            {googleAuthStatus?.signed_in && googleAuthStatus.user ? (
-              googleAuthStatus.user.picture && !sidebarAvatarFailed ? (
-                <img
-                  src={googleAuthStatus.user.picture}
-                  alt={googleAuthStatus.user.name}
-                  referrerPolicy="no-referrer"
-                  onError={() => setSidebarAvatarFailed(true)}
-                  style={{ width: 26, height: 26, borderRadius: '50%', objectFit: 'cover', flexShrink: 0 }}
-                />
+          <div className={`sidebar-profile-row ${sidebarOpen ? '' : 'collapsed'}`}>
+            <button
+              type="button"
+              className="account-dock"
+              style={{ flex: 1, minWidth: 0 }}
+              data-testid="google-auth-btn"
+              onClick={() => setShowGoogleAuthModal(true)}
+              title="Sign in with Google"
+            >
+              {googleAuthStatus?.signed_in && googleAuthStatus.user ? (
+                googleAuthStatus.user.picture && !sidebarAvatarFailed ? (
+                  <img
+                    src={googleAuthStatus.user.picture}
+                    alt={googleAuthStatus.user.name}
+                    referrerPolicy="no-referrer"
+                    onError={() => setSidebarAvatarFailed(true)}
+                    style={{ width: 26, height: 26, borderRadius: '50%', objectFit: 'cover', flexShrink: 0 }}
+                  />
+                ) : (
+                  <span className="avatar-fallback">
+                    {googleAuthStatus.user.name.slice(0, 1).toUpperCase()}
+                  </span>
+                )
               ) : (
-                <span className="avatar-fallback">
-                  {googleAuthStatus.user.name.slice(0, 1).toUpperCase()}
-                </span>
-              )
-            ) : (
-              <span className="avatar-fallback">G</span>
-            )}
-            {sidebarOpen && (
-              <div style={{ minWidth: 0, flex: 1 }}>
-                <div
-                  className={googleAuthStatus?.signed_in && googleAuthStatus.user ? 'privacy-sensitive' : ''}
-                  style={{ fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                >
-                  {googleAuthStatus?.signed_in && googleAuthStatus.user
-                    ? googleAuthStatus.user.name
-                    : t('auth.signInGoogle')}
+                <span className="avatar-fallback">G</span>
+              )}
+              {sidebarOpen && (
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div
+                    className={googleAuthStatus?.signed_in && googleAuthStatus.user ? 'privacy-sensitive' : ''}
+                    style={{ fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                  >
+                    {googleAuthStatus?.signed_in && googleAuthStatus.user
+                      ? googleAuthStatus.user.name
+                      : t('auth.signInGoogle')}
+                  </div>
+                  <div
+                    className={googleAuthStatus?.signed_in && googleAuthStatus.user ? 'privacy-sensitive' : ''}
+                    style={{ fontSize: 11, color: 'var(--text-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                  >
+                    {googleAuthStatus?.signed_in && googleAuthStatus.user
+                      ? googleAuthStatus.user.email
+                      : t('auth.desktopSignInDesc')}
+                  </div>
                 </div>
-                <div
-                  className={googleAuthStatus?.signed_in && googleAuthStatus.user ? 'privacy-sensitive' : ''}
-                  style={{ fontSize: 11, color: 'var(--text-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                >
-                  {googleAuthStatus?.signed_in && googleAuthStatus.user
-                    ? googleAuthStatus.user.email
-                    : t('auth.desktopSignInDesc')}
-                </div>
-              </div>
+              )}
+            </button>
+
+            {!isAndroidMobile && (
+            <button
+              type="button"
+              className={`profile-skydive-btn ${skydiveStandaloneOpen || skydiveWindowOpen || botComputerState?.skydive_live || botComputerState?.active ? 'is-active' : ''}`}
+              data-testid="profile-computer-use-btn"
+              aria-pressed={Boolean(skydiveStandaloneOpen || skydiveWindowOpen || botComputerState?.skydive_live || botComputerState?.active)}
+              title="DeepDive"
+              aria-label="DeepDive"
+              onClick={() => void handleOpenSkydiveApp()}
+            >
+              <SkydiveEmblem
+                size={18}
+                active={Boolean(skydiveStandaloneOpen || skydiveWindowOpen || botComputerState?.skydive_live || botComputerState?.active)}
+                animated={Boolean(botComputerState?.skydive_live || botComputerState?.active)}
+              />
+              {(skydiveStandaloneOpen || skydiveWindowOpen || botComputerState?.skydive_live || botComputerState?.active) && (
+                <span className="profile-skydive-dot" aria-hidden="true" />
+              )}
+            </button>
             )}
-          </button>
+          </div>
 
           <button
             type="button"
@@ -6967,6 +7148,8 @@ export function App() {
               {sidebarOpen ? <PanelLeftClose size={14} /> : <PanelLeftOpen size={14} />}
             </button>
 
+            {!isAndroidMobile && (
+            <>
             <button type="button" className="pill-btn" data-testid="pick-workspace-btn" onClick={handlePickWorkspace}>
               <FolderOpen size={14} />
               <span className={workspaceRoot ? 'privacy-sensitive' : ''}>
@@ -6996,28 +7179,16 @@ export function App() {
               )}
             </button>
 
-            <button
-              type="button"
-              className={`pill-btn ${showBrowserDock ? 'primary' : ''}`}
-              data-testid="toggle-browser-dock-btn"
-              aria-pressed={showBrowserDock}
-              title="Toggle live CDP Browser Dock & Session Handover"
-              onClick={() => {
-                setView('chat');
-                setBrowserDockOpen((prev) => !prev);
-              }}
-            >
-              <Globe size={14} />
-              <span>{t('topbar.browser')}</span>
-              {pendingHandover && <span className="bot-dot" />}
-            </button>
+
+            </>
+            )}
 
             <button
               type="button"
               className={`pill-btn ${phoneDockOpen ? 'primary' : ''}`}
               data-testid="toggle-phone-dock-btn"
               aria-pressed={phoneDockOpen}
-              title="Android Phone Bridge (USB ADB Auto-Install, Wi-Fi PIN, Cloud Relay)"
+              title={isAndroidMobile ? t('mobile.meshRemote') : 'Android Phone Bridge (USB ADB Auto-Install, Wi-Fi PIN, Cloud Relay)'}
               onClick={() => {
                 setView('chat');
                 setPhoneDockOpen((prev) => {
@@ -7030,7 +7201,7 @@ export function App() {
               }}
             >
               <Smartphone size={14} />
-              <span>{t('topbar.phone')}</span>
+              <span>{isAndroidMobile ? t('mobile.meshRemote') : t('topbar.phone')}</span>
               {phoneStatus && phoneStatus.devices.some((d) => d.preferred_transport !== 'offline') && (
                 <span className="badge ok num-tabular" style={{ marginLeft: 2 }}>
                   {phoneStatus.devices.find((d) => typeof d.battery_pct === 'number')?.battery_pct != null
@@ -7038,21 +7209,6 @@ export function App() {
                     : phoneStatus.devices.length}
                 </span>
               )}
-            </button>
-
-            <button
-              type="button"
-              className={`pill-btn ${computerMode || botComputerState?.skydive_live || botComputerState?.active ? 'primary' : ''}`}
-              data-testid="topbar-computer-btn"
-              aria-pressed={Boolean(computerMode || botComputerState?.skydive_live || botComputerState?.active)}
-              title="Toggle Real-Time Computer Use (Live desktop vision, instant OS cursor & Esc×2 abort)"
-              onClick={() => void handleToggleBotComputer()}
-            >
-              <SkydiveEmblem
-                size={15}
-                active={Boolean(computerMode || botComputerState?.skydive_live || botComputerState?.active)}
-              />
-              <span>{t('topbar.computerUse')}</span>
             </button>
           </div>
 
@@ -7069,6 +7225,8 @@ export function App() {
               <span>{privacyBlur ? t('topbar.privacyOn') : t('topbar.privacy')}</span>
             </button>
 
+            {!isAndroidMobile && (
+            <>
             <button
               type="button"
               className={`pill-btn ${petVisible ? 'primary' : ''}`}
@@ -7111,7 +7269,7 @@ export function App() {
               data-testid="right-tools-toggle-btn"
               aria-expanded={rightToolsOpen}
               aria-label={rightToolsOpen ? 'Hide Tools Sidebar' : 'Open Tools Sidebar'}
-              title="Toggle Tools Sidebar (Commands, Filmstrip, Checkpoints, Bot Computer, Region Snip)"
+              title="Toggle Tools Sidebar (Commands, Filmstrip, Checkpoints, Region Snip)"
               onClick={() => setRightToolsOpen((v) => !v)}
             >
               {rightToolsOpen ? <PanelRightClose size={14} /> : <PanelRightOpen size={14} />}
@@ -7122,6 +7280,8 @@ export function App() {
                 botComputerState?.active ||
                 Boolean(isolateWorktreeByConv[activeConvId])) && <span className="bot-dot" />}
             </button>
+            </>
+            )}
           </div>
         </header>
 
@@ -7337,45 +7497,7 @@ export function App() {
           <div className="chat-column">
             {view === 'chat' && (
               <>
-                <BotDesktopPanel
-                  client={client}
-                  state={botComputerState}
-                  busy={botDesktopBusy}
-                  fallbackBotName={activeBot?.name || 'Gemini'}
-                  onToggleSpeed={
-                    client
-                      ? async (next) => {
-                          const r = await client.setComputerCursorSpeed(next);
-                          if (r?.state) setBotComputerState(r.state);
-                        }
-                      : undefined
-                  }
-                  onToggleSkydiveLive={
-                    client
-                      ? async (enable) => {
-                          const r = enable ? await client.startSkydiveLive() : await client.stopSkydiveLive();
-                          if (r?.state) setBotComputerState(r.state);
-                        }
-                      : undefined
-                  }
-                  onLiveSteer={
-                    client && activeRunId
-                      ? async (note) => {
-                          await client.steerRun(activeRunId, note);
-                        }
-                      : undefined
-                  }
-                  onResumeTakeover={
-                    client
-                      ? async () => {
-                          const r = await client.resumeComputerTakeover();
-                          if (r?.state) setBotComputerState(r.state);
-                        }
-                      : undefined
-                  }
-                  onClose={handleCloseBotComputer}
-                />
-                {client && phoneDockOpen && (
+                {client && phoneDockOpen && !isAndroidMobile && (
                   <div className="browser-dock-wrap" data-testid="phone-dock-host">
                     <PhoneDockBar
                       client={client}
@@ -7398,12 +7520,49 @@ export function App() {
                     />
                   </div>
                 )}
-                {voiceLiveOpen && (
+                {isAndroidMobile && phoneDockOpen && (
+                  <div className="mobile-mesh-remote-bar" data-testid="mobile-mesh-remote-bar">
+                    <span>
+                      {phoneStatus && phoneStatus.devices.some((d) => d.preferred_transport !== 'offline')
+                        ? t('mobile.pcConnected')
+                        : t('mobile.pcDisconnected')}
+                    </span>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      {typeof (window as any)?.GeminiMinisAndroid?.openQrScanner === 'function' && (
+                        <button
+                          type="button"
+                          className="pill-btn primary"
+                          style={{ minHeight: 26, fontSize: 11.5 }}
+                          data-testid="mobile-scan-qr-btn"
+                          onClick={() => (window as any).GeminiMinisAndroid.openQrScanner()}
+                        >
+                          {t('mobile.scanQr')}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        style={{ width: 24, height: 24 }}
+                        aria-label="Close PC Remote"
+                        onClick={() => setPhoneDockOpen(false)}
+                      >
+                        <X size={13} />
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {isAndroidMobile && voiceLiveOpen && (
                   <div className="browser-dock-wrap" data-testid="voice-live-host">
                     <VoiceLivePanel
                       open={voiceLiveOpen}
                       client={client}
                       activeRunId={activeRunId}
+                      disableTts={Boolean(
+                        computerMode ||
+                          botComputerState?.active ||
+                          botComputerState?.skydive_live ||
+                          skydiveStandaloneOpen,
+                      )}
                       latestAssistantId={
                         [...messages].reverse().find((m) => m.role === 'assistant')?.id || null
                       }
@@ -7416,85 +7575,14 @@ export function App() {
                         await handleSendRef.current(undefined, spokenText);
                       }}
                       onBargeInStop={() => {
-                        if (activeRunId && client) {
-                          void client.req(`/api/runs/${activeRunId}/cancel`, { method: 'POST' }).catch(() => {});
+                        const rid = activeRunIdRef.current || activeRunId;
+                        if (rid && client) {
+                          void client
+                            .steerRun(rid, 'Pause current action and listen for updated instruction.')
+                            .catch(() => {});
                         }
                       }}
                       onClose={() => setVoiceLiveOpen(false)}
-                    />
-                  </div>
-                )}
-                {client && showBrowserDock && (
-                  <div className="browser-dock-wrap" data-testid="browser-dock-host">
-                    <BrowserDockBar
-                      client={browserDockClient || client}
-                      workspaceRoot={workspaceRoot}
-                      activeRunId={activeRunId}
-                      selectedProfileId={selectedBrowserProfileId}
-                      onSelectProfileId={setSelectedBrowserProfileId}
-                      autoVerify={autoVerify}
-                      onToggleAutoVerify={() => setAutoVerify((v) => !v)}
-                      pendingHandover={pendingHandover}
-                      onHandoverResumed={(resumedIds) => {
-                        const cid = activeConvIdRef.current;
-                        if (Array.isArray(resumedIds) && resumedIds.length > 0) {
-                          setPendingHandoverByConv((prev) => {
-                            const copy = { ...prev };
-                            for (const [k, v] of Object.entries(copy)) {
-                              if (v?.run_id && resumedIds.includes(v.run_id)) {
-                                copy[k] = null;
-                              }
-                            }
-                            copy[cid] = null;
-                            return copy;
-                          });
-                        } else {
-                          setPendingHandoverForConv(cid, null);
-                        }
-                        setRunStatusForConv(cid, (cur) => ({
-                          state: cur.state === 'waiting_handover' ? 'running' : cur.state,
-                          text: 'Browser handover resumed — continuing run',
-                        }));
-                      }}
-                      onElementPicked={(el, promptSnippet) => {
-                        const targetConvId = activeConvIdRef.current;
-                        if (promptSnippet) {
-                          setDraftByConv((prev) => {
-                            const existing = prev[targetConvId] ?? '';
-                            return {
-                              ...prev,
-                              [targetConvId]: existing
-                                ? `${existing.trimEnd()}\n${promptSnippet}`
-                                : promptSnippet,
-                            };
-                          });
-                        }
-                        const topHint = el?.matched_source_hints?.[0];
-                        if (topHint?.file) {
-                          setActiveCodeFile(topHint.file);
-                          setAiHighlightRange(
-                            topHint.line > 0
-                              ? { start: topHint.line, end: topHint.line + 12 }
-                              : null,
-                          );
-                          setRequestedCodeTab('code');
-                          setCodeTabNonce((n) => n + 1);
-                          setCodePanelOpen(true);
-                          if (client && workspaceRoot) {
-                            void refreshWorkspaceTree(client, workspaceRoot);
-                          }
-                        }
-                        composerInputRef.current?.focus();
-                      }}
-                      onSendPrompt={(promptStr) => {
-                        setCurrentDraft(promptStr);
-                        composerInputRef.current?.focus();
-                      }}
-                      onDispatchPrompt={(promptStr) => {
-                        void handleSend(undefined, promptStr);
-                      }}
-                      defaultUrl={previewDefaultUrl || undefined}
-                      compact
                     />
                   </div>
                 )}
@@ -8205,28 +8293,12 @@ export function App() {
                         </div>
                       )}
 
-                      {(nightshiftMode || browserMode || computerMode || imageMode || autoVerify) && (
+                      {(nightshiftMode || imageMode || autoVerify) && (
                         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
                           {nightshiftMode && (
                             <span className="composer-mode-chip" data-testid="nightshift-mode-active-chip">
                               <Moon size={11} /> {t('composer.nightshift')}
                               <button type="button" className="attachment-remove-btn" aria-label="Exit Nightshift" onClick={() => setNightshiftMode(false)}>
-                                <X size={11} />
-                              </button>
-                            </span>
-                          )}
-                          {browserMode && (
-                            <span className="composer-mode-chip" data-testid="browser-mode-active-chip">
-                              {t('composer.browser')}
-                              <button type="button" className="attachment-remove-btn" aria-label="Exit Browser" onClick={() => setBrowserMode(false)}>
-                                <X size={11} />
-                              </button>
-                            </span>
-                          )}
-                          {computerMode && (
-                            <span className="composer-mode-chip" data-testid="computer-mode-active-chip">
-                              {t('composer.computer')}
-                              <button type="button" className="attachment-remove-btn" aria-label="Exit Computer Use" onClick={() => setComputerMode(false)}>
                                 <X size={11} />
                               </button>
                             </span>
@@ -8474,6 +8546,15 @@ export function App() {
                               { value: 'full_access', label: t('composer.fullAccess') },
                             ]}
                           />
+                          {permissionProfile === 'full_access' && (
+                            <span
+                              className="full-access-pill"
+                              data-testid="full-access-indicator-pill"
+                              title="Non-destructive actions run without prompting. Destructive OS and secret protections remain enforced."
+                            >
+                              {t('composer.fullAccessIndicator')}
+                            </span>
+                          )}
 
                           <div ref={modelPopoverRef} style={{ position: 'relative' }}>
                             <button
@@ -8656,7 +8737,7 @@ export function App() {
                         </div>
 
                         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                          <button
+                          {isAndroidMobile && (<button
                             type="button"
                             className={`pill-btn ${voiceLiveOpen ? 'primary' : ''}`}
                             style={{ minHeight: 28, padding: '0 9px', fontSize: 11.5 }}
@@ -8666,14 +8747,20 @@ export function App() {
                           >
                             <Waves size={13} />
                             <span>{t('composer.liveVoice')}</span>
-                          </button>
+                          </button>)}
 
                           <button
                             type="button"
                             className={`mic-btn ${isRecordingVoice ? 'recording' : ''}`}
                             data-testid="voice-mic-btn"
-                            disabled={voiceBusy || Boolean(activeRunId) || sendingConvIdState === activeConvId}
-                            title={isRecordingVoice ? 'Click to stop & transcribe voice' : 'Speak prompt (Voice STT)'}
+                            disabled={voiceBusy || sendingConvIdState === activeConvId}
+                            title={
+                              isRecordingVoice
+                                ? 'Click to stop & transcribe voice'
+                                : activeRunId
+                                  ? 'Steer active run with voice'
+                                  : 'Speak prompt (Voice STT)'
+                            }
                             onClick={() => void handleToggleRecordingVoice()}
                           >
                             {isRecordingVoice ? <MicOff size={14} /> : <Mic size={14} />}
@@ -8879,7 +8966,7 @@ export function App() {
         )}
           </div>
 
-          {codePanelOpen && client && (
+          {codePanelOpen && client && !isAndroidMobile && (
             <>
               <div
                 role="separator"
@@ -8989,7 +9076,7 @@ export function App() {
         </div>
       </main>
 
-      {rightToolsOpen && (
+      {rightToolsOpen && !isAndroidMobile && (
         <aside className="right-tools-sidebar" data-testid="right-tools-sidebar" aria-label="Workspace & Desktop Tools">
           <div className="right-tools-header">
             <span>Tools</span>
@@ -9127,20 +9214,7 @@ export function App() {
           )}
 
           <div className="right-tools-section-label">Desktop &amp; Capture</div>
-          <button
-            type="button"
-            className={`nav-btn ${computerMode || botComputerState?.active || botComputerState?.skydive_live ? 'active' : ''}`}
-            data-testid="tools-computer-btn"
-            onClick={() => void handleToggleBotComputer()}
-            title="Toggle Real-Time Computer Use (Live desktop vision, instant OS cursor & Esc×2 abort)"
-          >
-            <SkydiveEmblem
-              size={14}
-              active={Boolean(computerMode || botComputerState?.active || botComputerState?.skydive_live)}
-            />
-            <span style={{ flex: 1 }}>{t('topbar.computerUse')}</span>
-            {(computerMode || botComputerState?.active || botComputerState?.skydive_live) && <span className="bot-dot" />}
-          </button>
+
 
           <button
             type="button"
@@ -9293,7 +9367,7 @@ export function App() {
         />
       )}
 
-      {screenAnnotateOpen && (
+      {!isAndroidMobile && screenAnnotateOpen && (
         <ScreenAnnotateOverlay
           onCloseInApp={() => setScreenAnnotateOpen(false)}
           onSubmitInApp={(p) => {
@@ -9317,7 +9391,7 @@ export function App() {
         />
       )}
 
-      {!isTauriEnvironment() && activeScreenGuide && activeScreenGuide.active !== false && (
+      {!isAndroidMobile && !isTauriEnvironment() && activeScreenGuide && activeScreenGuide.active !== false && (
         <ScreenGuideOverlay
           mode="combined"
           initialGuide={activeScreenGuide}
@@ -9549,6 +9623,11 @@ export function App() {
             </div>
           </div>
         </div>
+      )}
+      {!isAndroidMobile && skydiveStandaloneOpen && (
+        <DeepDiveWindow client={client}
+          onClose={() => setSkydiveStandaloneOpen(false)}
+        />
       )}
       </div>
     </div>

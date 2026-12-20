@@ -23,6 +23,7 @@ import { recordCloudChatAudit } from './chatAudit.js';
 import {
   AdminRoutingStore,
   dispatchMultiProviderChat,
+  providerFailureMessage,
   ProviderCircuitBreaker,
   sanitizeProviderErrorText,
 } from './upstreamRouter.js';
@@ -2592,6 +2593,7 @@ export class CloudRunManager {
             const dispatchPromise = dispatchMultiProviderChat({
               fetchFn: this.fetchFn,
               body: bodyPayload,
+              firstOutputTimeoutMs: this.getChunkStallTimeoutMs(),
               requestedModel: inputMeta.modelId,
               effectiveEffort: effectiveCloudEffort,
               hasImages: hasImageUrlParts(state.messages),
@@ -2620,7 +2622,7 @@ export class CloudRunManager {
             if (!dispatch.upstreamResp.ok) {
               const errTxt = await dispatch.upstreamResp.text().catch(() => '');
               throw new Error(
-                `Cloud AI error (${dispatch.upstreamResp.status}): ${sanitizeProviderErrorText(errTxt.slice(0, 400))}`,
+                providerFailureMessage(dispatch.upstreamResp.status, errTxt),
               );
             }
 
@@ -5151,7 +5153,7 @@ export class CloudRunManager {
               ? await dispatch.upstreamResp.text().catch(() => '')
               : String(dispatch.lastNetworkErr?.message || dispatch.lastNetworkErr || 'network error');
             throw Object.assign(
-              new Error(`Upstream error (${dispatch.upstreamResp?.status || 'net'}): ${sanitizeProviderErrorText(txt.slice(0, 300))}`),
+              new Error(providerFailureMessage(dispatch.upstreamResp?.status || 502, txt)),
               { statusCode: 502 },
             );
           }
@@ -5187,6 +5189,7 @@ export class CloudRunManager {
                     if (dataStr && dataStr !== '[DONE]') {
                       try {
                         const parsed = JSON.parse(dataStr) as any;
+                        if (parsed?.error) throw new Error(providerFailureMessage(502, String(parsed.error.message || parsed.error)));
                         if (parsed?.usage) usage = parsed.usage;
                         const fr = parsed?.choices?.[0]?.finish_reason;
                         if (typeof fr === 'string' && fr) finishReason = fr;
@@ -5217,7 +5220,9 @@ export class CloudRunManager {
                             }
                           }
                         }
-                      } catch {}
+                      } catch (err) {
+                        if (!(err instanceof SyntaxError)) throw err;
+                      }
                     }
                   }
                   nlIdx = lineBuf.indexOf('\n');

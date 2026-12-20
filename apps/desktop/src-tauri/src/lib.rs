@@ -12,7 +12,258 @@ use tauri_plugin_shell::ShellExt;
 
 pub const HANDS_FREE_HOTKEY_LABEL: &str = "Ctrl+Shift+Space";
 pub const SCREEN_GUIDE_HOTKEY_LABEL: &str = "Alt+X";
+pub const SKYDIVE_WINDOW_LABEL: &str = "skydive";
+pub const SKYDIVE_WINDOW_URL: &str = "index.html?window=skydive";
+pub const SKYDIVE_WINDOW_W: f64 = 64.0;
+pub const SKYDIVE_WINDOW_H: f64 = 64.0;
+
+pub fn compute_skydive_window_position(
+    mon_x: i32,
+    mon_y: i32,
+    mon_w: u32,
+    mon_h: u32,
+    scale: f64,
+    win_w: f64,
+    win_h: f64,
+) -> (i32, i32) {
+    let sf = if scale > 0.0 && scale.is_finite() {
+        scale
+    } else {
+        1.0
+    };
+    let phys_w = (win_w * sf).round();
+    let phys_h = (win_h * sf).round();
+    let raw_x = mon_x as f64 + ((mon_w as f64 - phys_w) / 2.0).max(16.0 * sf);
+    let raw_y = mon_y as f64 + (16.0 * sf).round();
+    let max_x = mon_x as f64 + (mon_w as f64 - phys_w).max(0.0);
+    let max_y = mon_y as f64 + (mon_h as f64 - phys_h).max(0.0);
+    (
+        raw_x.clamp(mon_x as f64, max_x.max(mon_x as f64)).round() as i32,
+        raw_y.clamp(mon_y as f64, max_y.max(mon_y as f64)).round() as i32,
+    )
+}
 pub static OVERLAY_ACTIVE_GLOBAL: AtomicBool = AtomicBool::new(false);
+pub static ANY_RUN_OR_COMPUTER_ACTIVE_GLOBAL: AtomicBool = AtomicBool::new(false);
+pub static DEEPDIVE_ORB_PARKED: AtomicBool = AtomicBool::new(false);
+pub static DEEPDIVE_USER_VISIBLE: AtomicBool = AtomicBool::new(false);
+pub static DEEPDIVE_OVERLAY_VISIBLE: AtomicBool = AtomicBool::new(false);
+pub static DEEPDIVE_HIDDEN_FOR_CAPTURE: AtomicBool = AtomicBool::new(false);
+pub static DEEPDIVE_WAS_EXPANDED: AtomicBool = AtomicBool::new(false);
+
+pub fn should_restore_skydive_orb(
+    user_visible: bool,
+    orb_parked: bool,
+    hidden_for_capture: bool,
+) -> bool {
+    user_visible && !orb_parked && !hidden_for_capture
+}
+
+pub fn compute_deepdive_surface_size(
+    expanded: bool,
+    has_approval: bool,
+    mon_w: u32,
+    mon_h: u32,
+    scale: f64,
+) -> (u32, u32) {
+    let sf = if scale > 0.0 && scale.is_finite() {
+        scale
+    } else {
+        1.0
+    };
+    if !expanded {
+        let s = (SKYDIVE_WINDOW_W * sf).round().max(1.0) as u32;
+        return (s.min(mon_w.max(s)), s.min(mon_h.max(s)));
+    }
+    let logical_mon_w = (mon_w as f64 / sf).max(1.0);
+    let logical_w = 440.0_f64.min((logical_mon_w - 32.0).max(260.0));
+    let logical_h = if has_approval { 212.0 } else { 116.0 };
+    let w = (logical_w * sf).round().max(1.0) as u32;
+    let h = (logical_h * sf).round().max(1.0) as u32;
+    (
+        if mon_w > 0 { w.min(mon_w) } else { w },
+        if mon_h > 0 { h.min(mon_h) } else { h },
+    )
+}
+
+pub fn project_deepdive_point(
+    point: [f64; 2],
+    physical: bool,
+    mon_x: i32,
+    mon_y: i32,
+    mon_w: u32,
+    mon_h: u32,
+) -> [f64; 2] {
+    if physical {
+        let w = mon_w.max(1) as f64;
+        let h = mon_h.max(1) as f64;
+        [
+            ((point[0] - mon_x as f64) * 1000.0 / w).clamp(0.0, 1000.0),
+            ((point[1] - mon_y as f64) * 1000.0 / h).clamp(0.0, 1000.0),
+        ]
+    } else {
+        [point[0].clamp(0.0, 1000.0), point[1].clamp(0.0, 1000.0)]
+    }
+}
+
+pub fn normalize_deepdive_annotation(
+    ann: Option<serde_json::Value>,
+    text: &str,
+    norm_xy: [f64; 2],
+    physical: bool,
+    origin: (i32, i32),
+    screen: (u32, u32),
+    region: Option<&str>,
+) -> Option<serde_json::Value> {
+    let mw = screen.0.max(1) as f64;
+    let mh = screen.1.max(1) as f64;
+    let proj_x = |v: f64| {
+        if physical {
+            ((v - origin.0 as f64) * 1000.0 / mw).clamp(0.0, 1000.0)
+        } else {
+            v.clamp(0.0, 1000.0)
+        }
+    };
+    let proj_y = |v: f64| {
+        if physical {
+            ((v - origin.1 as f64) * 1000.0 / mh).clamp(0.0, 1000.0)
+        } else {
+            v.clamp(0.0, 1000.0)
+        }
+    };
+    let proj_w = |v: f64| {
+        if physical {
+            (v * 1000.0 / mw).clamp(0.0, 1000.0)
+        } else {
+            v.clamp(0.0, 1000.0)
+        }
+    };
+    let proj_h = |v: f64| {
+        if physical {
+            (v * 1000.0 / mh).clamp(0.0, 1000.0)
+        } else {
+            v.clamp(0.0, 1000.0)
+        }
+    };
+
+    if let Some(mut val) = ann {
+        if let Some(obj) = val.as_object_mut() {
+            let anchor_x = obj
+                .get("anchor")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_f64());
+            let anchor_y = obj
+                .get("anchor")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.get(1))
+                .and_then(|v| v.as_f64());
+            if let Some(x) = obj.get("x").and_then(|v| v.as_f64()).or(anchor_x) {
+                let nx = proj_x(x);
+                obj.insert("x".into(), serde_json::json!(nx));
+                if obj.contains_key("anchor") {
+                    let ny = obj
+                        .get("y")
+                        .and_then(|v| v.as_f64())
+                        .or(anchor_y)
+                        .map(proj_y)
+                        .unwrap_or(norm_xy[1]);
+                    obj.insert("anchor".into(), serde_json::json!([nx, ny]));
+                }
+            } else {
+                obj.insert("x".into(), serde_json::json!(norm_xy[0]));
+            }
+            if let Some(y) = obj.get("y").and_then(|v| v.as_f64()).or(anchor_y) {
+                obj.insert("y".into(), serde_json::json!(proj_y(y)));
+            } else {
+                obj.insert("y".into(), serde_json::json!(norm_xy[1]));
+            }
+            let had_w = obj.contains_key("w");
+            let had_h = obj.contains_key("h");
+            if let Some(w) = obj.get("w").and_then(|v| v.as_f64()) {
+                obj.insert("w".into(), serde_json::json!(proj_w(w)));
+            }
+            if let Some(h) = obj.get("h").and_then(|v| v.as_f64()) {
+                obj.insert("h".into(), serde_json::json!(proj_h(h)));
+            }
+            if let Some(rect_arr) = obj.get("rect").and_then(|v| v.as_array()).cloned() {
+                if rect_arr.len() == 4 {
+                    if let (Some(rx), Some(ry), Some(rw), Some(rh)) = (
+                        rect_arr[0].as_f64(),
+                        rect_arr[1].as_f64(),
+                        rect_arr[2].as_f64(),
+                        rect_arr[3].as_f64(),
+                    ) {
+                        let nrx = proj_x(rx);
+                        let nry = proj_y(ry);
+                        let nrw = proj_w(rw);
+                        let nrh = proj_h(rh);
+                        obj.insert("rect".into(), serde_json::json!([nrx, nry, nrw, nrh]));
+                        if !had_w {
+                            obj.insert("w".into(), serde_json::json!(nrw));
+                        }
+                        if !had_h {
+                            obj.insert("h".into(), serde_json::json!(nrh));
+                        }
+                    }
+                }
+            }
+            obj.insert("physical".into(), serde_json::json!(false));
+            if !obj.contains_key("text") && !text.is_empty() {
+                obj.insert("text".into(), serde_json::json!(text));
+            }
+            if !obj.contains_key("region") {
+                if let Some(r) = region {
+                    obj.insert("region".into(), serde_json::json!(r));
+                }
+            }
+            if !obj.contains_key("kind") {
+                obj.insert("kind".into(), serde_json::json!("label"));
+            }
+        }
+        return Some(val);
+    }
+
+    if !text.is_empty() {
+        return Some(serde_json::json!({
+            "kind": "answer",
+            "text": text,
+            "x": norm_xy[0],
+            "y": norm_xy[1],
+            "region": region.unwrap_or("top"),
+        }));
+    }
+    None
+}
+
+pub fn should_monitor_double_escape(overlay_active: bool, any_run_or_computer_active: bool) -> bool {
+    overlay_active || any_run_or_computer_active
+}
+
+pub fn extract_any_active_flag(body: &serde_json::Value) -> Option<bool> {
+    if let Some(v) = body
+        .get("any_active_run")
+        .or_else(|| body.get("any_active"))
+        .or_else(|| body.get("has_active_run"))
+        .and_then(|v| v.as_bool())
+    {
+        return Some(v || body.get("active").and_then(|x| x.as_bool()).unwrap_or(false)
+            || body.get("skydive_live").and_then(|x| x.as_bool()).unwrap_or(false));
+    }
+    if let Some(runs) = body.get("active_runs").and_then(|v| v.as_u64()) {
+        return Some(runs > 0);
+    }
+    if let Some(runs) = body.get("active_runs").and_then(|v| v.as_array()) {
+        return Some(!runs.is_empty());
+    }
+    let st = extract_overlay_state_value(body).unwrap_or(body);
+    let active = st.get("active").and_then(|v| v.as_bool());
+    let skydive = st.get("skydive_live").and_then(|v| v.as_bool());
+    let any_nested = st.get("any_active_run").and_then(|v| v.as_bool());
+    if active.is_some() || skydive.is_some() || any_nested.is_some() {
+        return Some(any_nested.unwrap_or(false) || active.unwrap_or(false) || skydive.unwrap_or(false) || should_show_overlay(st));
+    }
+    None
+}
 
 /// Detects rapid double-Escape presses within a configurable window (Skydive-style emergency abort).
 #[derive(Debug, Default)]
@@ -388,6 +639,67 @@ fn exclude_window_from_capture(win: &WebviewWindow) {
 #[cfg(not(windows))]
 fn exclude_window_from_capture(_win: &WebviewWindow) {}
 
+#[cfg(windows)]
+fn set_window_noactivate(win: &WebviewWindow, noactivate: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_NOACTIVATE,
+    };
+    if let Ok(hwnd) = win.hwnd() {
+        unsafe {
+            let h = hwnd.0 as windows_sys::Win32::Foundation::HWND;
+            let cur = GetWindowLongPtrW(h, GWL_EXSTYLE);
+            let next = if noactivate {
+                cur | (WS_EX_NOACTIVATE as isize)
+            } else {
+                cur & !(WS_EX_NOACTIVATE as isize)
+            };
+            if next != cur {
+                SetWindowLongPtrW(h, GWL_EXSTYLE, next);
+                let _ = SetWindowPos(
+                    h,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn set_window_noactivate(_win: &WebviewWindow, _noactivate: bool) {}
+
+#[cfg(windows)]
+fn show_window_noactivate(win: &WebviewWindow) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNA};
+    set_window_noactivate(win, true);
+    if let Ok(hwnd) = win.hwnd() {
+        unsafe {
+            let h = hwnd.0 as windows_sys::Win32::Foundation::HWND;
+            let _ = ShowWindow(h, SW_SHOWNA);
+        }
+        return true;
+    }
+    false
+}
+
+#[cfg(not(windows))]
+fn show_window_noactivate(win: &WebviewWindow) -> bool {
+    win.show().is_ok()
+}
+
+fn enforce_overlay_clickthrough_noactivate(overlay: &WebviewWindow) {
+    exclude_window_from_capture(overlay);
+    let _ = overlay.set_ignore_cursor_events(true);
+    // Re-apply WS_EX_NOACTIVATE AFTER set_ignore_cursor_events(true) so Tauri's GWL_EXSTYLE update
+    // does not drop the non-activating flag on Windows.
+    set_window_noactivate(overlay, true);
+}
+
 fn lock_recover<'a, T>(m: &'a Mutex<T>) -> std::sync::MutexGuard<'a, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -427,10 +739,12 @@ fn spawn_sidecar_process(app: &tauri::AppHandle, conn_state: &RuntimeConnection)
         .shell()
         .sidecar("gemini-bots-runtime")
         .map_err(|e| format!("Failed to resolve sidecar command: {e}"))?;
-    let data_dir = app
-        .path()
-        .app_local_data_dir()
-        .unwrap_or_else(|_| std::env::temp_dir().join("GeminiBots"));
+    // Honor the runtime's explicit data root for isolated desktop sessions.
+    let data_dir = std::env::var_os("GEMINI_BOTS_DATA_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| app.path().app_local_data_dir().ok())
+        .unwrap_or_else(|| std::env::temp_dir().join("GeminiBots"));
     let _ = std::fs::create_dir_all(&data_dir);
     let (_rx, child) = sidecar
         .env("GEMINI_BOTS_RUNTIME_PORT", port_str)
@@ -492,25 +806,14 @@ async fn shutdown_connection_and_wait(state: &RuntimeConnection, app: Option<&ta
 async fn shutdown_connection_and_wait_opts(
     state: &RuntimeConnection,
     app: Option<&tauri::AppHandle>,
-    close_companion_windows: bool,
+    _close_companion_windows: bool,
 ) {
-    // 1) Mark quitting and hide/close companion windows safely (before waiting on lock so UI hides immediately).
+    // 1) Mark quitting and hide main + companion windows immediately.
+    // Never call win.close() from background async teardown on Windows WebView2 (risks COM STA deadlock);
+    // app.exit(0) destroys all windows cleanly on the main UI thread.
     state.quitting.store(true, Ordering::SeqCst);
     if let Some(app_h) = app {
-        for label in [
-            "pet",
-            "computer-overlay",
-            "screen-annotate",
-            "screen-guide-highlight",
-            "screen-guide-hud",
-        ] {
-            if let Some(win) = app_h.get_webview_window(label) {
-                let _ = win.hide();
-                if close_companion_windows {
-                    let _ = win.close();
-                }
-            }
-        }
+        hide_all_app_windows(app_h);
     }
 
     // Serialize shutdown so concurrent callers (e.g. Quit + RunEvent::Exit) cannot skip graceful wait
@@ -534,12 +837,12 @@ async fn shutdown_connection_and_wait_opts(
     #[cfg(windows)]
     let proc_handle = pid_opt.and_then(open_process_for_sync).map(Arc::new);
 
-    // 2) Attempt graceful HTTP shutdown with 6500ms timeout (allows auto Cloud handoff + WAL checkpoint).
+    // 2) Attempt graceful HTTP shutdown with 3500ms timeout (allows 2400ms auto Cloud handoff + WAL checkpoint).
     let mut graceful_ok = false;
     if !state.shutdown_http_sent.swap(true, Ordering::SeqCst) && !state.base_url.is_empty() {
         if let Ok(client) = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_millis(400))
-            .timeout(std::time::Duration::from_millis(6500))
+            .timeout(std::time::Duration::from_millis(3500))
             .build()
         {
             let url = format!("{}/api/system/shutdown", state.base_url);
@@ -560,7 +863,7 @@ async fn shutdown_connection_and_wait_opts(
         if let Some(ref h_arc) = proc_handle {
             let h_wait = h_arc.clone();
             let exited_gracefully = tokio::task::spawn_blocking(move || {
-                wait_for_handle_exit(&h_wait, 650)
+                wait_for_handle_exit(&h_wait, 1500)
             })
             .await
             .unwrap_or(false);
@@ -605,9 +908,53 @@ async fn shutdown_connection_and_wait_opts(
     .await;
 }
 
+pub const COMPANION_WINDOW_LABELS: &[&str] = &[
+    "pet",
+    SKYDIVE_WINDOW_LABEL,
+    "computer-overlay",
+    "screen-annotate",
+    "screen-guide-highlight",
+    "screen-guide-hud",
+];
+
+fn hide_all_app_windows(app_h: &tauri::AppHandle) {
+    for label in std::iter::once(&"main").chain(COMPANION_WINDOW_LABELS.iter()) {
+        if let Some(win) = app_h.get_webview_window(label) {
+            let _ = win.hide();
+        }
+    }
+}
+
+pub fn should_start_clean_exit(quitting: &AtomicBool) -> bool {
+    !quitting.swap(true, Ordering::SeqCst)
+}
+
+pub fn trigger_clean_app_exit(app: tauri::AppHandle) {
+    let state = app.state::<Arc<RuntimeConnection>>().inner().clone();
+    // Hide all windows synchronously so X / Quit feels instant (<20ms).
+    hide_all_app_windows(&app);
+    if !should_start_clean_exit(&state.quitting) {
+        return;
+    }
+
+    // Failsafe watchdog guarantees the process cannot hang forever on WebView2 COM teardown;
+    // Windows JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE reaps gemini-bots-runtime.exe automatically.
+    let _ = std::thread::Builder::new()
+        .name("exit-watchdog".to_string())
+        .spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(5500));
+            std::process::exit(0);
+        });
+
+    tauri::async_runtime::spawn(async move {
+        shutdown_sidecar_and_wait(&app).await;
+        app.exit(0);
+    });
+}
+
 pub async fn shutdown_sidecar_and_wait(app: &tauri::AppHandle) {
     let state = app.state::<Arc<RuntimeConnection>>().inner().clone();
-    shutdown_connection_and_wait_opts(&state, Some(app), true).await;
+    shutdown_connection_and_wait_opts(&state, Some(app), false).await;
 }
 
 fn extract_overlay_state_value(body: &serde_json::Value) -> Option<&serde_json::Value> {
@@ -625,6 +972,28 @@ fn extract_overlay_state_value(body: &serde_json::Value) -> Option<&serde_json::
 }
 
 fn should_show_overlay(st: &serde_json::Value) -> bool {
+    let skydive_live = st
+        .get("skydive_live")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let has_caption = st
+        .get("caption")
+        .and_then(|v| v.get("text"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|t| !t.trim().is_empty());
+    let has_annotations = st
+        .get("annotations")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| !arr.is_empty());
+    if skydive_live && !has_caption && !has_annotations {
+        // The composer owns all persistent Skydive chrome. Show the transparent
+        // overlay only for click receipts, annotations and timed captions.
+        return matches!(st.get("cursor_action").and_then(|v| v.as_str()),
+            Some("click" | "double_click" | "right_click"));
+    }
+    if has_caption || has_annotations {
+        return true;
+    }
     let glow_mode = st
         .get("glow_mode")
         .and_then(|v| v.as_str())
@@ -634,7 +1003,7 @@ fn should_show_overlay(st: &serde_json::Value) -> bool {
     let is_terminal_phase = matches!(phase, "idle" | "done" | "error");
     glow_mode == "blue"
         && !is_terminal_phase
-        && (active || matches!(phase, "planning" | "executing" | "verifying"))
+        && (active || matches!(phase, "planning" | "executing" | "verifying" | "listening"))
 }
 
 fn enrich_overlay_payload(
@@ -688,11 +1057,13 @@ fn enrich_overlay_payload(
             }
         }
 
+        // Never emit takeover pause or a full-screen blue border frame in DeepDive RC.
+        obj.insert("paused_by_user_takeover".into(), serde_json::json!(false));
+        obj.insert("glow_mode".into(), serde_json::json!("none"));
+
         if force_hide {
             obj.insert("active".into(), serde_json::json!(false));
-            obj.insert("glow_mode".into(), serde_json::json!("none"));
         } else {
-            obj.insert("glow_mode".into(), serde_json::json!("blue"));
             if let Some((px, py, width, height, scale)) = mon_bounds {
                 obj.insert("mon_x".into(), serde_json::json!(px));
                 obj.insert("mon_y".into(), serde_json::json!(py));
@@ -760,6 +1131,9 @@ fn process_overlay_state_value(
     last_emitted: &mut Option<serde_json::Value>,
 ) {
     let should_show = should_show_overlay(st);
+    if let Some(any_active) = extract_any_active_flag(st) {
+        ANY_RUN_OR_COMPUTER_ACTIVE_GLOBAL.store(any_active || should_show, Ordering::SeqCst);
+    }
     let Some(overlay) = poll_app.get_webview_window("computer-overlay") else {
         return;
     };
@@ -806,10 +1180,10 @@ fn process_overlay_state_value(
         let payload = enrich_overlay_payload(st, mon_bounds, false);
         OVERLAY_ACTIVE_GLOBAL.store(true, Ordering::SeqCst);
 
-        if !*was_visible {
-            exclude_window_from_capture(&overlay);
-            let _ = overlay.show();
-            let _ = overlay.set_ignore_cursor_events(true);
+        if !*was_visible && !DEEPDIVE_HIDDEN_FOR_CAPTURE.load(Ordering::SeqCst) {
+            enforce_overlay_clickthrough_noactivate(&overlay);
+            let _ = show_window_noactivate(&overlay);
+            enforce_overlay_clickthrough_noactivate(&overlay);
             *was_visible = true;
         }
         if last_emitted.as_ref() != Some(&payload) {
@@ -820,8 +1194,10 @@ fn process_overlay_state_value(
         OVERLAY_ACTIVE_GLOBAL.store(false, Ordering::SeqCst);
         let payload = enrich_overlay_payload(st, None, true);
         let _ = overlay.emit("computer-overlay-state", payload);
-        let _ = overlay.hide();
-        let _ = overlay.set_ignore_cursor_events(true);
+        if !DEEPDIVE_OVERLAY_VISIBLE.load(Ordering::SeqCst) {
+            let _ = overlay.hide();
+        }
+        enforce_overlay_clickthrough_noactivate(&overlay);
         *was_visible = false;
         *last_monitor_bounds = None;
         *last_emitted = None;
@@ -870,17 +1246,436 @@ fn is_pet_visible(app: tauri::AppHandle) -> bool {
         .unwrap_or(false)
 }
 
+fn emit_skydive_visibility(app: &tauri::AppHandle, visible: bool) {
+    let payload = serde_json::json!({ "visible": visible });
+    if let Some(win) = app.get_webview_window(SKYDIVE_WINDOW_LABEL) {
+        let _ = win.emit("skydive-window-visibility", payload.clone());
+    }
+    let _ = app.emit("skydive-window-visibility", payload);
+}
+
+fn position_skydive_window(app: &tauri::AppHandle, win: &WebviewWindow, only_if_offscreen: bool) {
+    let target_mon = resolve_overlay_monitor(app, None);
+    let Some(ref mon) = target_mon else {
+        return;
+    };
+    let pos = mon.position();
+    let sz = mon.size();
+    let sf = mon.scale_factor();
+
+    if only_if_offscreen {
+        if let Ok(cur) = win.outer_position() {
+            let inside = cur.x >= pos.x - 16
+                && cur.x < pos.x + sz.width as i32 - 48
+                && cur.y >= pos.y - 16
+                && cur.y < pos.y + sz.height as i32 - 48;
+            if inside {
+                return;
+            }
+        }
+    }
+
+    let (px, py) = compute_skydive_window_position(
+        pos.x,
+        pos.y,
+        sz.width,
+        sz.height,
+        sf,
+        SKYDIVE_WINDOW_W,
+        SKYDIVE_WINDOW_H,
+    );
+    let _ = win.set_position(PhysicalPosition::new(px, py));
+}
+
+fn clear_and_hide_skydive(app: &tauri::AppHandle) {
+    DEEPDIVE_USER_VISIBLE.store(false, Ordering::SeqCst);
+    DEEPDIVE_ORB_PARKED.store(false, Ordering::SeqCst);
+    DEEPDIVE_OVERLAY_VISIBLE.store(false, Ordering::SeqCst);
+    DEEPDIVE_WAS_EXPANDED.store(false, Ordering::SeqCst);
+    if let Some(layer) = app.get_webview_window("computer-overlay") {
+        let _ = layer.emit("deepdive-overlay", serde_json::Value::Null);
+        let _ = layer.emit("deepdive-ink", serde_json::Value::Null);
+        if !OVERLAY_ACTIVE_GLOBAL.load(Ordering::SeqCst) {
+            let _ = layer.hide();
+        }
+    }
+    emit_skydive_visibility(app, false);
+    if let Some(win) = app.get_webview_window(SKYDIVE_WINDOW_LABEL) {
+        set_window_noactivate(&win, true);
+        let _ = win.hide();
+    }
+}
+
+fn ensure_and_show_skydive_window(app: &tauri::AppHandle) -> Result<(), String> {
+    DEEPDIVE_USER_VISIBLE.store(true, Ordering::SeqCst);
+    DEEPDIVE_ORB_PARKED.store(false, Ordering::SeqCst);
+    DEEPDIVE_WAS_EXPANDED.store(false, Ordering::SeqCst);
+    if let Some(existing) = app.get_webview_window(SKYDIVE_WINDOW_LABEL) {
+        // Dispatch once to the window thread. Multiple synchronous monitor/position
+        // requests across threads can stall behind WebView2 during startup.
+        let handle = app.clone();
+        return app.run_on_main_thread(move || {
+            exclude_window_from_capture(&existing);
+            set_window_noactivate(&existing, true);
+            if let Some(mon) = resolve_overlay_monitor(&handle, None) {
+                let sz = mon.size();
+                let sf = mon.scale_factor();
+                let (w, h) = compute_deepdive_surface_size(false, false, sz.width, sz.height, sf);
+                let _ = existing.set_size(PhysicalSize::new(w, h));
+            }
+            position_skydive_window(&handle, &existing, true);
+            if should_restore_skydive_orb(
+                DEEPDIVE_USER_VISIBLE.load(Ordering::SeqCst),
+                DEEPDIVE_ORB_PARKED.load(Ordering::SeqCst),
+                DEEPDIVE_HIDDEN_FOR_CAPTURE.load(Ordering::SeqCst),
+            ) && show_window_noactivate(&existing)
+            {
+                emit_skydive_visibility(&handle, true);
+            }
+        }).map_err(|e| e.to_string());
+    }
+
+    let win = WebviewWindowBuilder::new(
+        app,
+        SKYDIVE_WINDOW_LABEL,
+        WebviewUrl::App(SKYDIVE_WINDOW_URL.into()),
+    )
+    .title("DeepDive")
+    .inner_size(SKYDIVE_WINDOW_W, SKYDIVE_WINDOW_H)
+    .min_inner_size(64.0, 64.0)
+    .decorations(false)
+    .transparent(true)
+    .shadow(false)
+    .always_on_top(true)
+    .skip_taskbar(false)
+    .resizable(true)
+    .focused(false)
+    .visible(false)
+    .build()
+    .map_err(|e| format!("Failed to open Skydive window: {e}"))?;
+
+    // Exclude Skydive's own floating window from DXGI/GDI screen captures BEFORE showing.
+    exclude_window_from_capture(&win);
+    set_window_noactivate(&win, true);
+    if let Some(mon) = resolve_overlay_monitor(app, None) {
+        let sz = mon.size();
+        let sf = mon.scale_factor();
+        let (w, h) = compute_deepdive_surface_size(false, false, sz.width, sz.height, sf);
+        let _ = win.set_size(PhysicalSize::new(w, h));
+    }
+    position_skydive_window(app, &win, false);
+    if !DEEPDIVE_HIDDEN_FOR_CAPTURE.load(Ordering::SeqCst) && show_window_noactivate(&win) {
+        emit_skydive_visibility(app, true);
+    }
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn deepdive_surface(
+    window: WebviewWindow,
+    expanded: bool,
+    text: String,
+    point: Option<[f64; 2]>,
+    physical: bool,
+    follow: bool,
+    pulse: bool,
+    park_orb: Option<bool>,
+    has_approval: Option<bool>,
+    annotation: Option<serde_json::Value>,
+    orb_state: Option<String>,
+    click_at_ms: Option<u64>,
+    action_seq: Option<u64>,
+    id: Option<String>,
+    region: Option<String>,
+) -> Result<(), String> {
+    if window.label() != SKYDIVE_WINDOW_LABEL {
+        return Err("Wrong window".into());
+    }
+    let app = window.app_handle().clone();
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+    let dispatch = app.clone();
+    dispatch
+        .run_on_main_thread(move || {
+            let result = (|| -> Result<(), String> {
+                let overlay = app
+                    .get_webview_window("computer-overlay")
+                    .ok_or_else(|| "No overlay".to_string())?;
+                let pos = window.outer_position().map_err(|e| e.to_string())?;
+                let size = window.outer_size().map_err(|e| e.to_string())?;
+                let mon = window
+                    .current_monitor()
+                    .map_err(|e| e.to_string())?
+                    .or_else(|| resolve_overlay_monitor(&app, None))
+                    .ok_or_else(|| "No monitor".to_string())?;
+                let m = mon.position();
+                let s = mon.size();
+                let scale = mon.scale_factor();
+
+                let should_park = park_orb.unwrap_or(follow || pulse);
+                DEEPDIVE_ORB_PARKED.store(should_park, Ordering::SeqCst);
+
+                let (w, h) = compute_deepdive_surface_size(
+                    expanded,
+                    has_approval.unwrap_or(false),
+                    s.width,
+                    s.height,
+                    scale,
+                );
+                let cx = pos.x + size.width as i32 / 2;
+                let x = (cx - w as i32 / 2).clamp(m.x, m.x + s.width.saturating_sub(w) as i32);
+                let y = pos.y.clamp(m.y, m.y + s.height.saturating_sub(h) as i32);
+
+                let was_expanded = DEEPDIVE_WAS_EXPANDED.swap(expanded, Ordering::SeqCst);
+                set_window_noactivate(&window, !expanded);
+                if size.width != w || size.height != h {
+                    window
+                        .set_size(PhysicalSize::new(w, h))
+                        .map_err(|e| e.to_string())?;
+                    window
+                        .set_position(PhysicalPosition::new(x, y))
+                        .map_err(|e| e.to_string())?;
+                }
+
+                // OpenSky Visibility + MarkVisibility coordination:
+                // strictly one orb on screen; restore "skydive" ONLY if user has not closed it.
+                if should_park {
+                    let _ = window.hide();
+                } else if should_restore_skydive_orb(
+                    DEEPDIVE_USER_VISIBLE.load(Ordering::SeqCst),
+                    false,
+                    DEEPDIVE_HIDDEN_FOR_CAPTURE.load(Ordering::SeqCst),
+                ) {
+                    exclude_window_from_capture(&window);
+                    if expanded {
+                        let _ = window.show();
+                        if !was_expanded {
+                            let _ = window.set_focus();
+                        }
+                    } else {
+                        let _ = show_window_noactivate(&window);
+                    }
+                }
+
+                let has_annotation = annotation.is_some();
+                let show_overlay = !text.is_empty() || follow || pulse || should_park || has_annotation;
+                if !show_overlay {
+                    DEEPDIVE_OVERLAY_VISIBLE.store(false, Ordering::SeqCst);
+                    let _ = overlay.emit("deepdive-overlay", serde_json::Value::Null);
+                    let _ = overlay.emit("deepdive-ink", serde_json::Value::Null);
+                    if !OVERLAY_ACTIVE_GLOBAL.load(Ordering::SeqCst) {
+                        let _ = overlay.hide();
+                    }
+                    return Ok(());
+                }
+
+                let ann_pt = annotation.as_ref().and_then(|a| {
+                    if let (Some(x), Some(y)) = (
+                        a.get("x").and_then(|v| v.as_f64()),
+                        a.get("y").and_then(|v| v.as_f64()),
+                    ) {
+                        return Some([x, y]);
+                    }
+                    let arr = a.get("anchor").and_then(|v| v.as_array())?;
+                    Some([arr.first()?.as_f64()?, arr.get(1)?.as_f64()?])
+                });
+                let explicit_pt = point.or(ann_pt);
+                let (raw_pt, pt_physical) = if follow {
+                    let cursor = app.cursor_position().map_err(|e| e.to_string())?;
+                    ([cursor.x, cursor.y], true)
+                } else if let Some(pt) = explicit_pt {
+                    (pt, physical)
+                } else {
+                    ([500.0, 118.0], false)
+                };
+
+                let monitor = if pt_physical {
+                    app.monitor_from_point(raw_pt[0], raw_pt[1])
+                        .ok()
+                        .flatten()
+                        .unwrap_or(mon)
+                } else {
+                    mon
+                };
+                let origin = monitor.position();
+                let screen = monitor.size();
+                let norm_xy = project_deepdive_point(
+                    raw_pt,
+                    pt_physical,
+                    origin.x,
+                    origin.y,
+                    screen.width,
+                    screen.height,
+                );
+                let normalized_ann = normalize_deepdive_annotation(
+                    annotation,
+                    &text,
+                    norm_xy,
+                    physical,
+                    (origin.x, origin.y),
+                    (screen.width, screen.height),
+                    region.as_deref(),
+                );
+                let pct_xy = [norm_xy[0] / 10.0, norm_xy[1] / 10.0];
+
+                DEEPDIVE_OVERLAY_VISIBLE.store(true, Ordering::SeqCst);
+                let need_bounds = overlay.outer_position().ok() != Some(*origin)
+                    || overlay.outer_size().ok() != Some(*screen);
+                if need_bounds {
+                    let _ = overlay.set_position(*origin);
+                    let _ = overlay.set_size(*screen);
+                }
+                enforce_overlay_clickthrough_noactivate(&overlay);
+                if !DEEPDIVE_HIDDEN_FOR_CAPTURE.load(Ordering::SeqCst)
+                    && !overlay.is_visible().unwrap_or(false)
+                {
+                    let _ = show_window_noactivate(&overlay);
+                    enforce_overlay_clickthrough_noactivate(&overlay);
+                }
+
+                let resolved_orb_state = orb_state
+                    .unwrap_or_else(|| if should_park || follow { "action".into() } else { "idle".into() });
+                let payload = serde_json::json!({
+                    "id": id,
+                    "text": text,
+                    "xy": pct_xy,
+                    "x": norm_xy[0],
+                    "y": norm_xy[1],
+                    "orb": should_park || follow || pulse,
+                    "orb_state": resolved_orb_state,
+                    "follow": follow,
+                    "pulse": pulse,
+                    "click_at_ms": click_at_ms,
+                    "action_seq": action_seq,
+                    "region": region,
+                    "monitor": {
+                        "x": origin.x,
+                        "y": origin.y,
+                        "width": screen.width,
+                        "height": screen.height,
+                        "scaleFactor": monitor.scale_factor(),
+                    },
+                    "annotation": normalized_ann,
+                });
+                overlay
+                    .emit("deepdive-overlay", payload)
+                    .map_err(|e| e.to_string())?;
+                let _ = overlay.emit(
+                    "deepdive-ink",
+                    serde_json::json!({
+                        "text": text,
+                        "xy": pct_xy,
+                        "follow": follow,
+                        "pulse": pulse,
+                        "click_at_ms": click_at_ms,
+                    }),
+                );
+                Ok(())
+            })();
+            let _ = tx.send(result);
+        })
+        .map_err(|e| e.to_string())?;
+    rx.await.map_err(|_| "deepdive_surface dropped".to_string())?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn deepdive_hide_for_capture(app: tauri::AppHandle, hidden: bool) -> Result<(), String> {
+    DEEPDIVE_HIDDEN_FOR_CAPTURE.store(hidden, Ordering::SeqCst);
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+    let dispatch = app.clone();
+    dispatch
+        .run_on_main_thread(move || {
+            if hidden {
+                if let Some(overlay) = app.get_webview_window("computer-overlay") {
+                    let _ = overlay.hide();
+                }
+                if let Some(win) = app.get_webview_window(SKYDIVE_WINDOW_LABEL) {
+                    let _ = win.hide();
+                }
+            } else {
+                if should_restore_skydive_orb(
+                    DEEPDIVE_USER_VISIBLE.load(Ordering::SeqCst),
+                    DEEPDIVE_ORB_PARKED.load(Ordering::SeqCst),
+                    false,
+                ) {
+                    if let Some(win) = app.get_webview_window(SKYDIVE_WINDOW_LABEL) {
+                        exclude_window_from_capture(&win);
+                        if DEEPDIVE_WAS_EXPANDED.load(Ordering::SeqCst) {
+                            let _ = win.show();
+                        } else {
+                            let _ = show_window_noactivate(&win);
+                        }
+                    }
+                }
+                if DEEPDIVE_OVERLAY_VISIBLE.load(Ordering::SeqCst)
+                    || OVERLAY_ACTIVE_GLOBAL.load(Ordering::SeqCst)
+                {
+                    if let Some(overlay) = app.get_webview_window("computer-overlay") {
+                        enforce_overlay_clickthrough_noactivate(&overlay);
+                        let _ = show_window_noactivate(&overlay);
+                        enforce_overlay_clickthrough_noactivate(&overlay);
+                    }
+                }
+            }
+            let _ = tx.send(Ok(()));
+        })
+        .map_err(|e| e.to_string())?;
+    rx.await
+        .map_err(|_| "deepdive_hide_for_capture dropped".to_string())?
+}
+
+#[tauri::command]
+async fn open_skydive_window(app: tauri::AppHandle) -> Result<(), String> {
+    ensure_and_show_skydive_window(&app)
+}
+
+#[tauri::command]
+async fn close_skydive_window(app: tauri::AppHandle) -> Result<(), String> {
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let dispatch = app.clone();
+    dispatch
+        .run_on_main_thread(move || {
+            clear_and_hide_skydive(&app);
+            let _ = tx.send(());
+        })
+        .map_err(|e| e.to_string())?;
+    let _ = rx.await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn toggle_skydive_window(app: tauri::AppHandle) -> Result<bool, String> {
+    let is_shown = DEEPDIVE_USER_VISIBLE.load(Ordering::SeqCst)
+        || app
+            .get_webview_window(SKYDIVE_WINDOW_LABEL)
+            .and_then(|w| w.is_visible().ok())
+            .unwrap_or(false);
+    if is_shown {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let dispatch = app.clone();
+        dispatch
+            .run_on_main_thread(move || {
+                clear_and_hide_skydive(&app);
+                let _ = tx.send(());
+            })
+            .map_err(|e| e.to_string())?;
+        let _ = rx.await;
+        return Ok(false);
+    }
+    ensure_and_show_skydive_window(&app)?;
+    Ok(true)
+}
+
 #[tauri::command]
 fn set_computer_overlay_visible(app: tauri::AppHandle, visible: bool) -> Result<bool, String> {
     OVERLAY_ACTIVE_GLOBAL.store(visible, Ordering::SeqCst);
     if let Some(overlay) = app.get_webview_window("computer-overlay") {
-        let _ = overlay.set_ignore_cursor_events(true);
         if visible {
-            exclude_window_from_capture(&overlay);
-            let _ = overlay.show();
-            let _ = overlay.set_ignore_cursor_events(true);
+            enforce_overlay_clickthrough_noactivate(&overlay);
+            let _ = show_window_noactivate(&overlay);
+            enforce_overlay_clickthrough_noactivate(&overlay);
         } else {
             let _ = overlay.hide();
+            enforce_overlay_clickthrough_noactivate(&overlay);
         }
         return Ok(visible);
     }
@@ -932,12 +1727,14 @@ fn get_active_screen_guide(
 }
 
 #[tauri::command]
-fn open_screen_guide(
+async fn open_screen_guide(
     app: tauri::AppHandle,
     state: tauri::State<'_, Arc<RuntimeConnection>>,
     guide: serde_json::Value,
 ) -> Result<(), String> {
-    *lock_recover(&state.active_guide) = Some(guide.clone());
+    {
+        *lock_recover(&state.active_guide) = Some(guide.clone());
+    }
 
     let step_idx = guide.get("current_step").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
     let step_pt = guide
@@ -1082,8 +1879,7 @@ async fn quit_app(
     state: tauri::State<'_, Arc<RuntimeConnection>>,
 ) -> Result<(), String> {
     let _ = state;
-    shutdown_sidecar_and_wait(&app).await;
-    app.exit(0);
+    trigger_clean_app_exit(app);
     Ok(())
 }
 
@@ -1122,6 +1918,11 @@ pub fn run() {
             open_main_window,
             set_pet_visible,
             is_pet_visible,
+            open_skydive_window,
+            deepdive_surface,
+            deepdive_hide_for_capture,
+            close_skydive_window,
+            toggle_skydive_window,
             set_computer_overlay_visible,
             open_screen_annotate,
             get_screen_annotate_capture,
@@ -1142,7 +1943,7 @@ pub fn run() {
             // 1. Spawn the bundled Rust runtime sidecar + attach Windows Job Object + pass parent PID
             let _ = spawn_sidecar_process(handle, &conn_state);
 
-            // 1b. Background Skydive-style Double-Escape emergency abort watcher while overlay is active
+            // 1b. Background Skydive-style Double-Escape emergency abort watcher while ANY run or computer session is active
             #[cfg(windows)]
             {
                 let esc_app = handle.clone();
@@ -1155,10 +1956,13 @@ pub fn run() {
                         if esc_conn.quitting.load(Ordering::SeqCst) {
                             break;
                         }
-                        if !OVERLAY_ACTIVE_GLOBAL.load(Ordering::Relaxed) {
+                        if !should_monitor_double_escape(
+                            OVERLAY_ACTIVE_GLOBAL.load(Ordering::Relaxed),
+                            ANY_RUN_OR_COMPUTER_ACTIVE_GLOBAL.load(Ordering::Relaxed),
+                        ) {
                             detector.reset();
                             was_down = false;
-                            std::thread::sleep(std::time::Duration::from_millis(220));
+                            std::thread::sleep(std::time::Duration::from_millis(180));
                             continue;
                         }
                         let is_down = unsafe {
@@ -1173,6 +1977,7 @@ pub fn run() {
                                 .unwrap_or(0);
                             if detector.record_press_at(now_ms) {
                                 OVERLAY_ACTIVE_GLOBAL.store(false, Ordering::SeqCst);
+                                ANY_RUN_OR_COMPUTER_ACTIVE_GLOBAL.store(false, Ordering::SeqCst);
                                 let _ = esc_app.emit(
                                     "computer-double-escape-abort",
                                     serde_json::json!({ "reason": "double_escape" }),
@@ -1248,14 +2053,86 @@ pub fn run() {
             .visible(false)
             .build()
             {
-                exclude_window_from_capture(&overlay);
                 if let Ok(Some(mon)) = app.primary_monitor() {
                     let sz = mon.size();
                     let pos = mon.position();
                     let _ = overlay.set_position(PhysicalPosition::new(pos.x, pos.y));
                     let _ = overlay.set_size(PhysicalSize::new(sz.width, sz.height));
                 }
-                let _ = overlay.set_ignore_cursor_events(true);
+                enforce_overlay_clickthrough_noactivate(&overlay);
+            }
+
+            // 2c. Pre-create hidden floating Skydive window in setup() so opening it NEVER deadlocks Windows WebView2 STA
+            if let Ok(skydive_win) = WebviewWindowBuilder::new(
+                handle,
+                SKYDIVE_WINDOW_LABEL,
+                WebviewUrl::App(SKYDIVE_WINDOW_URL.into()),
+            )
+            .title("DeepDive")
+            .inner_size(SKYDIVE_WINDOW_W, SKYDIVE_WINDOW_H)
+            .min_inner_size(64.0, 64.0)
+            .decorations(false)
+            .transparent(true)
+            .shadow(false)
+            .always_on_top(true)
+            .skip_taskbar(false)
+            .resizable(true)
+            .focused(false)
+            .visible(false)
+            .build()
+            {
+                exclude_window_from_capture(&skydive_win);
+                set_window_noactivate(&skydive_win, true);
+                if let Some(mon) = resolve_overlay_monitor(handle, None) {
+                    let sz = mon.size();
+                    let sf = mon.scale_factor();
+                    let (w, h) = compute_deepdive_surface_size(false, false, sz.width, sz.height, sf);
+                    let _ = skydive_win.set_size(PhysicalSize::new(w, h));
+                }
+                position_skydive_window(handle, &skydive_win, false);
+            }
+
+            // Lightweight background active-run poller so global Dual-Esc works for ANY active run (even without computer overlay)
+            {
+                let status_conn = conn_state.clone();
+                tauri::async_runtime::spawn(async move {
+                    let client = reqwest::Client::builder()
+                        .timeout(std::time::Duration::from_millis(800))
+                        .build()
+                        .unwrap_or_else(|_| reqwest::Client::new());
+                    let mut active_endpoint_supported = true;
+                    loop {
+                        if status_conn.quitting.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let url = if active_endpoint_supported {
+                            format!("{}/api/computer/active-status", status_conn.base_url)
+                        } else {
+                            format!("{}/api/computer/overlay-state", status_conn.base_url)
+                        };
+                        if let Ok(resp) = client
+                            .get(&url)
+                            .header("Authorization", format!("Bearer {}", status_conn.token))
+                            .send()
+                            .await
+                        {
+                            if resp.status() == reqwest::StatusCode::NOT_FOUND && active_endpoint_supported {
+                                active_endpoint_supported = false;
+                                continue;
+                            }
+                            if resp.status().is_success() {
+                                if let Ok(txt) = resp.text().await {
+                                    if let Ok(body) = serde_json::from_str::<serde_json::Value>(&txt) {
+                                        if let Some(any_active) = extract_any_active_flag(&body) {
+                                            ANY_RUN_OR_COMPUTER_ACTIVE_GLOBAL.store(any_active, Ordering::SeqCst);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+                    }
+                });
             }
 
             // Stream or poll lightweight runtime computer overlay state to drive the click-through Blue screen glow + multi-monitor Bot Cursor
@@ -1381,12 +2258,16 @@ pub fn run() {
                 });
             }
 
-            // 3. System Tray so closing the Studio keeps the Pet companion running cleanly on desktop
+            // 3. System Tray menu for quick reopen, Skydive, pet toggle, restart, and clean quit
             let show_item = MenuItem::with_id(handle, "show_studio", "Open Gemini Minis", true, None::<&str>)?;
+
             let toggle_pet_item = MenuItem::with_id(handle, "toggle_pet", "Toggle Desktop Pet", true, None::<&str>)?;
             let restart_item = MenuItem::with_id(handle, "restart_studio", "Restart Studio", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(handle, "quit_studio", "Quit Gemini Minis", true, None::<&str>)?;
-            let tray_menu = Menu::with_items(handle, &[&show_item, &toggle_pet_item, &restart_item, &quit_item])?;
+            let tray_menu = Menu::with_items(
+                handle,
+                &[&show_item, &toggle_pet_item, &restart_item, &quit_item],
+            )?;
 
             if let Some(icon) = app.default_window_icon().cloned() {
                 let state_for_menu = conn_state.clone();
@@ -1437,12 +2318,7 @@ pub fn run() {
                             });
                         }
                         "quit_studio" => {
-                            state_for_menu.quitting.store(true, Ordering::SeqCst);
-                            let h = app_h.clone();
-                            tauri::async_runtime::spawn(async move {
-                                shutdown_sidecar_and_wait(&h).await;
-                                h.exit(0);
-                            });
+                            trigger_clean_app_exit(app_h.clone());
                         }
                         _ => {}
                     })
@@ -1455,14 +2331,20 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if window.label() == "main" {
-                if let WindowEvent::CloseRequested { api, .. } = event {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let label = window.label();
+                if label == "main" {
+                    // Clicking X / Alt+F4 / Taskbar Close shuts down cleanly instead of silently hiding to tray.
+                    api.prevent_close();
+                    trigger_clean_app_exit(window.app_handle().clone());
+                } else if COMPANION_WINDOW_LABELS.contains(&label) {
                     let state = window.state::<Arc<RuntimeConnection>>();
                     if !state.quitting.load(Ordering::SeqCst) {
                         api.prevent_close();
-                        let _ = window.hide();
-                        if let Some(pet) = window.app_handle().get_webview_window("pet") {
-                            let _ = pet.show();
+                        if label == SKYDIVE_WINDOW_LABEL {
+                            clear_and_hide_skydive(window.app_handle());
+                        } else {
+                            let _ = window.hide();
                         }
                     }
                 }
@@ -1614,6 +2496,25 @@ mod tests {
             "updated_at": "2026-12-01T10:00:00Z"
         });
         assert!(should_show_overlay(&state));
+        assert!(should_show_overlay(&serde_json::json!({"skydive_live":true,"cursor_action":"click"})));
+        assert!(!should_show_overlay(&serde_json::json!({
+            "active": false,
+            "phase": "listening",
+            "glow_mode": "blue",
+            "skydive_live": true
+        })));
+        assert!(should_show_overlay(&serde_json::json!({
+            "active": false,
+            "phase": "idle",
+            "glow_mode": "none",
+            "caption": { "text": "Salom!" }
+        })));
+        assert!(!should_show_overlay(&serde_json::json!({
+            "active": false,
+            "phase": "idle",
+            "glow_mode": "none",
+            "skydive_live": false
+        })));
 
         let enriched = enrich_overlay_payload(&state, Some((1920, 0, 2560, 1440, 1.25)), false);
         assert_eq!(enriched["relative_cursor_x"], 300);
@@ -1630,6 +2531,9 @@ mod tests {
         let hidden = enrich_overlay_payload(&state, None, true);
         assert_eq!(hidden["active"], false);
         assert_eq!(hidden["glow_mode"], "none");
+        assert_eq!(hidden["paused_by_user_takeover"], false);
+        assert_eq!(enriched["glow_mode"], "none");
+        assert_eq!(enriched["paused_by_user_takeover"], false);
 
         // Split multi-byte UTF-8 sequence ('·' = [0xC2, 0xB7]) across two TCP chunks
         let full = "event: computer\r\ndata: {\"action_summary\":\"Atlas · click\"}\r\n\r\ndata: {\"phase\":\"done\"}";
@@ -1660,5 +2564,161 @@ mod tests {
         // Expired gap (>450ms) starts fresh window
         assert!(!det.record_press_at(2100));
         assert!(det.record_press_at(2400));
+    }
+
+    #[test]
+    fn dual_esc_monitors_any_active_run_or_computer_session() {
+        assert!(!should_monitor_double_escape(false, false));
+        assert!(should_monitor_double_escape(true, false));
+        assert!(should_monitor_double_escape(false, true));
+        assert!(should_monitor_double_escape(true, true));
+
+        assert_eq!(
+            extract_any_active_flag(&serde_json::json!({ "any_active_run": true })),
+            Some(true)
+        );
+        assert_eq!(
+            extract_any_active_flag(&serde_json::json!({ "any_active_run": false, "active": false, "skydive_live": false })),
+            Some(false)
+        );
+        assert_eq!(
+            extract_any_active_flag(&serde_json::json!({ "state": { "active": false, "skydive_live": true } })),
+            Some(true)
+        );
+        assert_eq!(
+            extract_any_active_flag(&serde_json::json!({ "active_runs": 2 })),
+            Some(true)
+        );
+        assert_eq!(
+            extract_any_active_flag(&serde_json::json!({ "active_runs": 0 })),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn skydive_standalone_window_config_and_placement_work() {
+        assert_eq!(SKYDIVE_WINDOW_LABEL, "skydive");
+        assert_eq!(SKYDIVE_WINDOW_URL, "index.html?window=skydive");
+
+        // 1920x1080 @ 1.0x -> centered horizontally at (928, 16)
+        assert_eq!(
+            compute_skydive_window_position(0, 0, 1920, 1080, 1.0, SKYDIVE_WINDOW_W, SKYDIVE_WINDOW_H),
+            (928, 16)
+        );
+
+        // 2560x1440 @ 1.25x -> 80x80 physical, 20px top margin
+        assert_eq!(
+            compute_skydive_window_position(0, 0, 2560, 1440, 1.25, SKYDIVE_WINDOW_W, SKYDIVE_WINDOW_H),
+            (1240, 20)
+        );
+
+        // Negative secondary monitor origin (-1920, 0)
+        assert_eq!(
+            compute_skydive_window_position(-1920, 0, 1920, 1080, 1.0, SKYDIVE_WINDOW_W, SKYDIVE_WINDOW_H),
+            (-992, 16)
+        );
+
+        let caps_txt = include_str!("../capabilities/default.json");
+        let caps: serde_json::Value = serde_json::from_str(caps_txt).expect("valid capabilities json");
+        let windows = caps["windows"].as_array().expect("windows array");
+        assert!(windows.iter().any(|w| w.as_str() == Some("skydive")));
+    }
+
+    #[test]
+    fn deepdive_visibility_sizing_and_multimonitor_projection_work() {
+        // Visibility + MarkVisibility: never restore orb after user Close or during capture hide.
+        assert!(should_restore_skydive_orb(true, false, false));
+        assert!(!should_restore_skydive_orb(false, false, false));
+        assert!(!should_restore_skydive_orb(true, true, false));
+        assert!(!should_restore_skydive_orb(true, false, true));
+
+        // Sizing: collapsed 64x64; expanded compact pill 440x116 (212 only with approval).
+        assert_eq!(compute_deepdive_surface_size(false, false, 1920, 1080, 1.0), (64, 64));
+        assert_eq!(compute_deepdive_surface_size(false, false, 2560, 1440, 1.25), (80, 80));
+        assert_eq!(compute_deepdive_surface_size(true, false, 1920, 1080, 1.0), (440, 116));
+        assert_eq!(compute_deepdive_surface_size(true, true, 1920, 1080, 1.0), (440, 212));
+        assert_eq!(compute_deepdive_surface_size(true, false, 360, 800, 1.0), (328, 116));
+        assert_eq!(compute_deepdive_surface_size(true, false, 2560, 1440, 1.25), (550, 145));
+
+        // Multi-monitor & DPI projection: both physical px and 0..1000 normalized.
+        assert_eq!(
+            project_deepdive_point([-960.0, 540.0], true, -1920, 0, 1920, 1080),
+            [500.0, 500.0]
+        );
+        assert_eq!(
+            project_deepdive_point([250.0, 750.0], false, -1920, 0, 1920, 1080),
+            [250.0, 750.0]
+        );
+        assert_eq!(
+            project_deepdive_point([1400.0, -50.0], false, 0, 0, 1920, 1080),
+            [1000.0, 0.0]
+        );
+
+        let ann = normalize_deepdive_annotation(
+            Some(serde_json::json!({ "kind": "box", "x": 1920.0, "y": 540.0, "w": 384.0, "h": 216.0 })),
+            "Save",
+            [500.0, 500.0],
+            true,
+            (1920, 0),
+            (1920, 1080),
+            Some("middle"),
+        )
+        .expect("annotation");
+        assert_eq!(ann["x"], 0.0);
+        assert_eq!(ann["y"], 500.0);
+        assert_eq!(ann["w"], 200.0);
+        assert_eq!(ann["h"], 200.0);
+        assert_eq!(ann["text"], "Save");
+        assert_eq!(ann["region"], "middle");
+        assert_eq!(ann["physical"], false);
+
+        let ann_rt = normalize_deepdive_annotation(
+            Some(serde_json::json!({
+                "kind": "label",
+                "text": "Mana shu tugma",
+                "anchor": [2400.0, 270.0],
+                "rect": [2304.0, 216.0, 192.0, 108.0],
+                "physical": true,
+            })),
+            "",
+            [500.0, 500.0],
+            true,
+            (1920, 0),
+            (1920, 1080),
+            None,
+        )
+        .expect("runtime annotation");
+        assert_eq!(ann_rt["x"], 250.0);
+        assert_eq!(ann_rt["y"], 250.0);
+        assert_eq!(ann_rt["w"], 100.0);
+        assert_eq!(ann_rt["h"], 100.0);
+        assert_eq!(ann_rt["anchor"], serde_json::json!([250.0, 250.0]));
+        assert_eq!(ann_rt["rect"], serde_json::json!([200.0, 200.0, 100.0, 100.0]));
+        assert_eq!(ann_rt["physical"], false);
+
+        let answer = normalize_deepdive_annotation(
+            None,
+            "Tayyor o‘zgartirildi",
+            [500.0, 118.0],
+            false,
+            (0, 0),
+            (1920, 1080),
+            Some("top"),
+        )
+        .expect("answer annotation");
+        assert_eq!(answer["kind"], "answer");
+        assert_eq!(answer["region"], "top");
+        assert_eq!(answer["text"], "Tayyor o‘zgartirildi");
+    }
+
+    #[test]
+    fn clean_exit_guard_runs_once_and_companion_labels_include_skydive() {
+        let quitting = AtomicBool::new(false);
+        assert!(should_start_clean_exit(&quitting));
+        assert!(!should_start_clean_exit(&quitting));
+        assert!(quitting.load(Ordering::SeqCst));
+        assert!(COMPANION_WINDOW_LABELS.contains(&SKYDIVE_WINDOW_LABEL));
+        assert!(COMPANION_WINDOW_LABELS.contains(&"computer-overlay"));
+        assert!(COMPANION_WINDOW_LABELS.contains(&"pet"));
     }
 }

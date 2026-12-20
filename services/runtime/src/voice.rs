@@ -470,36 +470,66 @@ pub async fn transcribe_audio(
     format_hint: Option<&str>,
     hint_lang: Option<&str>,
 ) -> Result<SttTranscriptionResult> {
+    transcribe_with_policy(db, audio_base64, format_hint, hint_lang, false).await
+}
+
+pub async fn transcribe_with_policy(
+    db: &Database, audio_base64: &str, format_hint: Option<&str>,
+    hint_lang: Option<&str>, deepdive: bool,
+) -> Result<SttTranscriptionResult> {
     let cleaned_b64 = audio_base64
         .trim()
         .split_once("base64,")
         .map(|(_, b)| b)
         .unwrap_or(audio_base64.trim());
     if cleaned_b64.is_empty() {
-        return Err(anyhow!("Recorded audio payload is empty"));
+        return Err(anyhow!(
+            "Recorded audio payload is empty. Check microphone permission and ensure an input device is selected."
+        ));
     }
     let decoded_bytes = B64
         .decode(cleaned_b64)
-        .map_err(|e| anyhow!("Invalid audio_base64 payload: {e}"))?;
+        .map_err(|e| anyhow!("Invalid audio_base64 payload (expected base64-encoded mic audio): {e}"))?;
     if decoded_bytes.is_empty() {
-        return Err(anyhow!("Decoded audio payload is empty"));
+        return Err(anyhow!(
+            "Decoded audio payload is empty. Retry recording and check microphone input level."
+        ));
     }
 
-    let fmt = format_hint.unwrap_or("wav").trim();
-    if fmt.eq_ignore_ascii_case("wav") {
+    let fmt = format_hint.unwrap_or("wav").trim().to_ascii_lowercase();
+    if fmt.is_empty() {
+        return Err(anyhow!(
+            "Missing audio format hint. Supported formats: wav, webm, ogg, mp3, m4a, flac, pcm."
+        ));
+    }
+    if !matches!(
+        fmt.as_str(),
+        "wav" | "webm" | "ogg" | "mp3" | "mpeg" | "m4a" | "flac" | "pcm"
+    ) {
+        return Err(anyhow!(
+            "Unsupported microphone audio format '{fmt}'. Supported formats: wav, webm, ogg, mp3, m4a, flac, pcm."
+        ));
+    }
+    if fmt == "wav" {
         if decoded_bytes.len() < 4 || &decoded_bytes[0..4] != b"RIFF" {
             return Err(anyhow!("Invalid WAV payload: missing RIFF header"));
         }
-        if decoded_bytes.len() >= 12 && &decoded_bytes[8..12] != b"WAVE" {
+        if decoded_bytes.len() < 12 || &decoded_bytes[8..12] != b"WAVE" {
             return Err(anyhow!("Invalid WAV payload: missing WAVE signature"));
+        }
+        if decoded_bytes.len() <= 44 {
+            return Err(anyhow!(
+                "Recorded WAV audio contains no samples (check microphone permission or selected input device)."
+            ));
         }
     }
 
     let cloud_signed_in = has_cloud_or_google_auth(db);
-    let custom_or_key = resolve_custom_openrouter_key(db);
-    let cf_stt_cfg = crate::image_gen::resolve_cloudflare_image_config(db);
+    if deepdive && !cloud_signed_in { return Err(anyhow!("HTTP 401")); }
+    let custom_or_key = if deepdive { None } else { resolve_custom_openrouter_key(db) };
+    let cf_stt_cfg = if deepdive { None } else { crate::image_gen::resolve_cloudflare_image_config(db) };
     if !cloud_signed_in && custom_or_key.is_none() && cf_stt_cfg.is_none() {
-        let transcript = build_offline_stt_transcript(&decoded_bytes, fmt, hint_lang);
+        let transcript = build_offline_stt_transcript(&decoded_bytes, &fmt, hint_lang);
         return Ok(SttTranscriptionResult {
             text: transcript,
             model_used: "offline-local-stt".to_string(),
@@ -512,10 +542,10 @@ pub async fn transcribe_audio(
         .map(|l| format!(" Language hint: {l}."))
         .unwrap_or_default();
 
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(20))
-        .timeout(Duration::from_secs(95))
-        .build()?;
+    static STT_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let client = STT_CLIENT.get_or_init(|| reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(20)).timeout(Duration::from_secs(95))
+        .build().unwrap_or_default()).clone();
 
     let mut last_err = String::new();
 
@@ -527,7 +557,7 @@ pub async fn transcribe_audio(
                     "audio_base64": cleaned_b64,
                     "format_hint": fmt,
                     "mime_format": fmt,
-                    "hint_lang": hint_lang,
+                    "hint_lang": hint_lang, "deepdive":deepdive,
                 });
                 let body_bytes = serde_json::to_vec(&body).unwrap_or_default();
                 let proof_headers =
@@ -541,7 +571,7 @@ pub async fn transcribe_audio(
                     .send()
                     .await;
                 if let Ok(ref r) = resp_res {
-                    if matches!(r.status().as_u16(), 401 | 403) {
+                    if !deepdive && matches!(r.status().as_u16(), 401 | 403) {
                         if let Ok(new_jwt) = force_refresh_cloud_access_token(db).await {
                             jwt = new_jwt;
                             let proof_headers_retry = build_cloud_proof_headers(
@@ -581,6 +611,7 @@ pub async fn transcribe_audio(
                             last_err = "Cloud transcription returned empty text".into();
                         } else {
                             let st = r.status();
+                            if deepdive { return Err(anyhow!("STT HTTP {st}")); }
                             let txt = r.text().await.unwrap_or_default();
                             if st.as_u16() == 429 {
                                 let (is_quota, msg) = format_cloud_429_message(&txt);
@@ -608,6 +639,7 @@ pub async fn transcribe_audio(
         }
     }
 
+    if deepdive { return Err(anyhow!("STT unavailable")); }
     if let Some(cf) = cf_stt_cfg {
         let mime = match fmt.to_ascii_lowercase().as_str() {
             "webm" => "audio/webm",
@@ -699,6 +731,7 @@ pub async fn transcribe_audio(
                         });
                     }
                 }
+                last_err = "OpenRouter STT returned an empty transcript (speak clearly or check microphone level)".into();
             }
             Ok(r) => {
                 let st = r.status();
@@ -714,7 +747,12 @@ pub async fn transcribe_audio(
         }
     }
 
-    Err(anyhow!("Speech transcription unavailable: {}", crate::providers::sanitize_studio_error(&last_err)))
+    let detail = if last_err.trim().is_empty() {
+        "No transcript returned. Check microphone level, format, or upstream STT connectivity.".to_string()
+    } else {
+        crate::providers::sanitize_studio_error(&last_err)
+    };
+    Err(anyhow!("Speech transcription unavailable: {detail}"))
 }
 
 fn extract_cloud_transcript_text(v: &Value) -> Option<String> {
@@ -782,6 +820,21 @@ mod tests {
             .is_err());
         let bad_wav = B64.encode(b"not a riff wav header payload");
         assert!(transcribe_audio(&db, &bad_wav, Some("wav"), None).await.is_err());
+
+        // Header-only WAV (no samples) gives actionable mic error
+        let header_only_wav = B64.encode(wrap_pcm16_as_wav(&[], 16_000, 1));
+        let err_empty = transcribe_audio(&db, &header_only_wav, Some("wav"), None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err_empty.contains("no samples") && err_empty.contains("microphone"), "{err_empty}");
+
+        // Unsupported format returns clear actionable error
+        let err_fmt = transcribe_audio(&db, &tts.data_url, Some("avi"), None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err_fmt.contains("Unsupported microphone audio format"), "{err_fmt}");
     }
 
     #[test]
