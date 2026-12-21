@@ -1366,6 +1366,52 @@ impl Database {
         let cnt: i64 = conn.query_row("SELECT COUNT(*) FROM deepdive_memory", [], |r| r.get(0))?;
         Ok(cnt.max(0) as usize)
     }
+
+    pub fn get_deepdive_voice_profile(&self) -> Result<Option<serde_json::Value>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("DB lock poison"))?;
+        let raw: Option<String> = match conn.query_row(
+            "SELECT value FROM settings WHERE scope = 'global' AND key = 'deepdive_voice_profile' LIMIT 1",
+            [],
+            |r| r.get(0),
+        ) {
+            Ok(v) => Some(v),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(e.into()),
+        };
+        match raw {
+            Some(text) => {
+                let val: serde_json::Value = serde_json::from_str(&text)
+                    .context("Failed to parse deepdive_voice_profile JSON")?;
+                Ok(Some(val))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn save_deepdive_voice_profile(&self, profile: &serde_json::Value) -> Result<()> {
+        if !profile.is_object() {
+            return Err(anyhow!("deepdive_voice_profile must be a JSON object"));
+        }
+        let encoded = serde_json::to_string(profile)
+            .context("Failed to serialize deepdive_voice_profile")?;
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().map_err(|_| anyhow!("DB lock poison"))?;
+        conn.execute(
+            "INSERT OR REPLACE INTO settings(scope, key, value, updated_at)
+             VALUES ('global', 'deepdive_voice_profile', ?1, ?2)",
+            params![encoded, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_deepdive_voice_profile(&self) -> Result<()> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("DB lock poison"))?;
+        conn.execute(
+            "DELETE FROM settings WHERE scope = 'global' AND key = 'deepdive_voice_profile'",
+            [],
+        )?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1719,5 +1765,36 @@ mod tests {
         assert!(remaining.contains(&"studio.db.bak.20261201000009".to_string()));
         assert!(!remaining.contains(&"studio.db.bak.20261201000001".to_string()));
         assert!(db_path.exists());
+    }
+
+    #[test]
+    fn deepdive_voice_profile_crud_works() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_with_migrations(&dir.path().join("studio.db")).unwrap();
+
+        assert_eq!(db.get_deepdive_voice_profile().unwrap(), None);
+
+        let err = db
+            .save_deepdive_voice_profile(&serde_json::json!(["not", "object"]))
+            .unwrap_err();
+        assert!(err.to_string().contains("object"));
+
+        let profile = serde_json::json!({
+            "speaker": "Kai",
+            "threshold": 0.42,
+            "enrolled_at": "2026-12-21T00:00:00Z"
+        });
+        db.save_deepdive_voice_profile(&profile).unwrap();
+        assert_eq!(db.get_deepdive_voice_profile().unwrap(), Some(profile));
+
+        let updated = serde_json::json!({
+            "speaker": "Kai",
+            "threshold": 0.55
+        });
+        db.save_deepdive_voice_profile(&updated).unwrap();
+        assert_eq!(db.get_deepdive_voice_profile().unwrap(), Some(updated));
+
+        db.clear_deepdive_voice_profile().unwrap();
+        assert_eq!(db.get_deepdive_voice_profile().unwrap(), None);
     }
 }

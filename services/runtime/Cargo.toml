@@ -1,6 +1,6 @@
 [package]
 name = "gemini-bots-runtime"
-version = "1.5.5"
+version = "1.5.6"
 edition = "2021"
 description = "Gemini Minis local agent runtime sidecar for Windows"
 
@@ -57,6 +57,8 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Memory",

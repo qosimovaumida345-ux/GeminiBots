@@ -23,8 +23,8 @@ android {
         applicationId = "uz.geminibots.companion"
         minSdk = 26
         targetSdk = 34
-        versionCode = 10505
-        versionName = "1.5.5"
+        versionCode = 10506
+        versionName = "1.5.6"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

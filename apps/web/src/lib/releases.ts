@@ -207,6 +207,7 @@ export function parseReleasePayload(payload: GitHubReleasePayload): ResolvedRele
 }
 
 export const DEFAULT_RELEASE_HIGHLIGHTS: string[] = [
+  'v1.5.6 Fast Calibrated Conversational Voice, Speaker Voiceprint Anti-Spoof, WASAPI Peak Meter, Post-Click Verification, Anti-Repeat Click Guard & Verified Typing: WebRTC AEC/NS + hysteresis VAD + silence trimming, 12-dim MFCC/F0 voiceprint with 3-step first-launch calibration wizard, Windows WASAPI speaker peak detection, 12s Groq STT failover & hallucination guard, before/after click verification, duplicate click blocker, and paced/clipboard-safe verified typing',
   'v1.5.5 Auto-Screen & Always-On Voice DeepDive, Skydive Multi-Mark Drawing, Silent web_search, Persistent Memory, Accurate Chromium Clicking & Bot Eye Fix: Removes manual screen/language pickers, keeps warm live mic auto-armed with Uzbek/RU/EN auto-detection, renders simultaneous box/circle/arrow/line/pointer/label/answer overlays, searches web in background without opening a browser, persists SQLite memory across restarts, fixes Chromium/Profile Picker clicks, and contains all 41 bot avatar eyes cleanly inside their silhouettes',
   'v1.5.4 Hybrid Gemini (AIza + AQ Vertex Express) Pool, Free 10 Min/Day DeepDive Quota & Fluid Orb Animations: Automatic AIza -> AI Studio and AQ. -> Vertex AI Express routing (Chat, Vision, Tools, SSE, Audio STT) with 404 model fallback & redaction, 10 min/day Free DeepDive limit (Pro 60m, Max 240m, Ultra 600m, Admin Unlimited), and state-driven orbital sheen, listening wave rings, dual click pulse & frosted glass pill',
   'v1.5.3 Multi-Key Groq & Gemini Uzbek STT/Vision Pool, Voice-First DeepDive Orb & Autonomous Full-Screen Agent: Automatic N-key round-robin failover for Groq Whisper-large-v3 (Uzbek bias) + Gemini Flash Audio/Vision + NIM, voice auto-minimize & auto-send with Listening/Thinking/Working orb pill, zero raw JSON leakage, removed old computer-overlay-hud, 10-step Win-Search loop with selective destructive/paid/security approval, and 3-tier independent AI pointer (orb decoupled from OS cursor)',
@@ -227,8 +228,8 @@ export const DEFAULT_RELEASE_HIGHLIGHTS: string[] = [
 
 export const INITIAL_RELEASE_INFO: ResolvedReleaseInfo = {
   status: 'loading',
-  tagName: 'v1.5.5',
-  releaseName: 'Gemini Minis v1.5.5',
+  tagName: 'v1.5.6',
+  releaseName: 'Gemini Minis v1.5.6',
   releaseUrl: RELEASES_FALLBACK_URL,
   publishedAt: null,
   installer: null,

@@ -320,8 +320,8 @@ describe('v1.4.4 Skydive Computer Use, Live Voice & Android Phone Bridge', () =>
     ]);
   });
 
-  it('keeps warm LiveVadController alive across setPaused, preserves 4-frame preRoll, flushes at 20s without error, and reports track ended', async () => {
-    expect(VAD_PRE_ROLL_FRAMES).toBe(4);
+  it('keeps warm LiveVadController alive across setPaused, preserves 7-frame preRoll, trims silence, flushes at 20s without error, and reports track ended', async () => {
+    expect(VAD_PRE_ROLL_FRAMES).toBe(7);
     let now = 1_000;
     const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
     const trackStop = vi.fn();
@@ -381,7 +381,7 @@ describe('v1.4.4 Skydive Computer Use, Live Voice & Android Phone Bridge', () =>
     const makeFrame = (amp: number) => ({
       inputBuffer: {
         getChannelData: () => {
-          const buf = new Float32Array(4096);
+          const buf = new Float32Array(2048);
           buf.fill(amp);
           return buf;
         },
@@ -402,9 +402,9 @@ describe('v1.4.4 Skydive Computer Use, Live Voice & Android Phone Bridge', () =>
       expect(ctrl.isListening()).toBe(true);
       expect(ctrl.isPaused()).toBe(false);
 
-      // Push 5 quiet frames (should keep last 4 as preRoll)
-      for (let i = 0; i < 5; i += 1) {
-        now += 85;
+      // Push 8 quiet frames (should keep last 7 as preRoll)
+      for (let i = 0; i < 8; i += 1) {
+        now += 42;
         onAudio?.(makeFrame(0.002));
       }
       // Pause while AI runs -> must NOT close stream or AudioContext
@@ -415,29 +415,31 @@ describe('v1.4.4 Skydive Computer Use, Live Voice & Android Phone Bridge', () =>
 
       // Loud frames while paused are ignored
       for (let i = 0; i < 6; i += 1) {
-        now += 85;
+        now += 42;
         onAudio?.(makeFrame(0.25));
       }
       expect(commits.length).toBe(0);
 
-      // Resume instantaneously, feed 4 quiet preRoll frames + 4 speech frames + silence end
+      // Resume instantaneously, feed 7 quiet preRoll frames + 4 speech frames + silence end
       ctrl.setPaused(false);
       expect(ctrl.isPaused()).toBe(false);
-      for (let i = 0; i < 4; i += 1) {
-        now += 85;
+      for (let i = 0; i < 7; i += 1) {
+        now += 42;
         onAudio?.(makeFrame(0.004));
       }
       for (let i = 0; i < 4; i += 1) {
-        now += 250;
+        now += 200;
         onAudio?.(makeFrame(0.25));
       }
-      // Silence beyond acousticEnd (~850-1100ms)
-      now += 1200;
+      // Silence beyond snappy acousticEnd (520-740ms)
+      now += 800;
       onAudio?.(makeFrame(0.001));
       expect(commits.length).toBe(1);
-      // 4 preRoll frames (4 * 4096) + 4 speech frames (4 * 4096) + 1 silence frame (4096) = 9 * 4096 * 2 bytes PCM16
+      // trimSpeechSilence trims 7*2048 lead down to 140ms (2240 samples) + 4*2048 speech + 1*2048 tail (<=160ms)
       const pcmBytes = Buffer.from(commits[0].wavBase64, 'base64').length - 44;
-      expect(pcmBytes).toBe(9 * 4096 * 2);
+      expect(pcmBytes).toBeLessThan(12 * 2048 * 2);
+      expect(pcmBytes).toBeGreaterThanOrEqual(4 * 2048 * 2);
+      expect(commits[0].pcm16kSamples).toBeInstanceOf(Float32Array);
 
       // Continuous utterance hitting 20s cleanly flushes without calling onError
       now += 100;

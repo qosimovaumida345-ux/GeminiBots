@@ -63,6 +63,7 @@ pub fn should_restore_skydive_orb(
 pub fn compute_deepdive_surface_size(
     expanded: bool,
     has_approval: bool,
+    has_calibration: bool,
     mon_w: u32,
     mon_h: u32,
     scale: f64,
@@ -79,7 +80,13 @@ pub fn compute_deepdive_surface_size(
     }
     let logical_mon_w = (mon_w as f64 / sf).max(1.0);
     let logical_w = 440.0_f64.min((logical_mon_w - 32.0).max(260.0));
-    let logical_h = if has_approval { 192.0 } else { 88.0 };
+    let logical_h = if has_calibration {
+        252.0
+    } else if has_approval {
+        192.0
+    } else {
+        88.0
+    };
     let w = (logical_w * sf).round().max(1.0) as u32;
     let h = (logical_h * sf).round().max(1.0) as u32;
     (
@@ -1430,7 +1437,7 @@ fn ensure_and_show_skydive_window(app: &tauri::AppHandle) -> Result<(), String> 
             if let Some(mon) = resolve_overlay_monitor(&handle, None) {
                 let sz = mon.size();
                 let sf = mon.scale_factor();
-                let (w, h) = compute_deepdive_surface_size(false, false, sz.width, sz.height, sf);
+                let (w, h) = compute_deepdive_surface_size(false, false, false, sz.width, sz.height, sf);
                 let _ = existing.set_size(PhysicalSize::new(w, h));
             }
             position_skydive_window(&handle, &existing, true);
@@ -1470,7 +1477,7 @@ fn ensure_and_show_skydive_window(app: &tauri::AppHandle) -> Result<(), String> 
     if let Some(mon) = resolve_overlay_monitor(app, None) {
         let sz = mon.size();
         let sf = mon.scale_factor();
-        let (w, h) = compute_deepdive_surface_size(false, false, sz.width, sz.height, sf);
+        let (w, h) = compute_deepdive_surface_size(false, false, false, sz.width, sz.height, sf);
         let _ = win.set_size(PhysicalSize::new(w, h));
     }
     position_skydive_window(app, &win, false);
@@ -1491,6 +1498,7 @@ async fn deepdive_surface(
     pulse: bool,
     park_orb: Option<bool>,
     has_approval: Option<bool>,
+    has_calibration: Option<bool>,
     annotation: Option<serde_json::Value>,
     annotations: Option<Vec<serde_json::Value>>,
     orb_state: Option<String>,
@@ -1499,6 +1507,7 @@ async fn deepdive_surface(
     id: Option<String>,
     region: Option<String>,
     status_label: Option<String>,
+    heard_text: Option<String>,
 ) -> Result<(), String> {
     if window.label() != SKYDIVE_WINDOW_LABEL {
         return Err("Wrong window".into());
@@ -1529,6 +1538,7 @@ async fn deepdive_surface(
                 let (w, h) = compute_deepdive_surface_size(
                     expanded,
                     has_approval.unwrap_or(false),
+                    has_calibration.unwrap_or(false),
                     s.width,
                     s.height,
                     scale,
@@ -1568,9 +1578,13 @@ async fn deepdive_surface(
                     }
                 }
 
+                let clean_heard_text = heard_text
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
                 let has_annotation = annotation.is_some();
                 let normalized_anns_present = annotations.as_ref().is_some_and(|a| !a.is_empty());
                 let show_overlay = !text.is_empty()
+                    || clean_heard_text.is_some()
                     || follow
                     || pulse
                     || should_park
@@ -1662,6 +1676,7 @@ async fn deepdive_surface(
                 let payload = serde_json::json!({
                     "id": id,
                     "text": text,
+                    "heard_text": clean_heard_text,
                     "xy": pct_xy,
                     "x": norm_xy[0],
                     "y": norm_xy[1],
@@ -2213,7 +2228,7 @@ pub fn run() {
                 if let Some(mon) = resolve_overlay_monitor(handle, None) {
                     let sz = mon.size();
                     let sf = mon.scale_factor();
-                    let (w, h) = compute_deepdive_surface_size(false, false, sz.width, sz.height, sf);
+                    let (w, h) = compute_deepdive_surface_size(false, false, false, sz.width, sz.height, sf);
                     let _ = skydive_win.set_size(PhysicalSize::new(w, h));
                 }
                 position_skydive_window(handle, &skydive_win, false);
@@ -2759,13 +2774,15 @@ mod tests {
         assert!(!should_restore_skydive_orb(true, true, false));
         assert!(!should_restore_skydive_orb(true, false, true));
 
-        // Sizing: collapsed 124x90 (fits 52px orb + status pill beneath); expanded compact pill 440x88 (192 only with approval).
-        assert_eq!(compute_deepdive_surface_size(false, false, 1920, 1080, 1.0), (124, 90));
-        assert_eq!(compute_deepdive_surface_size(false, false, 2560, 1440, 1.25), (155, 113));
-        assert_eq!(compute_deepdive_surface_size(true, false, 1920, 1080, 1.0), (440, 88));
-        assert_eq!(compute_deepdive_surface_size(true, true, 1920, 1080, 1.0), (440, 192));
-        assert_eq!(compute_deepdive_surface_size(true, false, 360, 800, 1.0), (328, 88));
-        assert_eq!(compute_deepdive_surface_size(true, false, 2560, 1440, 1.25), (550, 110));
+        // Sizing: collapsed 124x90 (fits 52px orb + status pill beneath); expanded compact pill 440x88 (192 approval, 252 calibration).
+        assert_eq!(compute_deepdive_surface_size(false, false, false, 1920, 1080, 1.0), (124, 90));
+        assert_eq!(compute_deepdive_surface_size(false, false, false, 2560, 1440, 1.25), (155, 113));
+        assert_eq!(compute_deepdive_surface_size(true, false, false, 1920, 1080, 1.0), (440, 88));
+        assert_eq!(compute_deepdive_surface_size(true, true, false, 1920, 1080, 1.0), (440, 192));
+        assert_eq!(compute_deepdive_surface_size(true, false, true, 1920, 1080, 1.0), (440, 252));
+        assert_eq!(compute_deepdive_surface_size(true, true, true, 1920, 1080, 1.0), (440, 252));
+        assert_eq!(compute_deepdive_surface_size(true, false, false, 360, 800, 1.0), (328, 88));
+        assert_eq!(compute_deepdive_surface_size(true, false, false, 2560, 1440, 1.25), (550, 110));
 
         // AI-only orb point resolution: never falls back to OS cursor.
         assert_eq!(resolve_deepdive_point(None, None, true), ([500.0, 56.0], false));

@@ -377,6 +377,34 @@
   }
 }
 
+.dd-overlay-heard-pill {
+  position: absolute;
+  left: 50%;
+  top: calc(100% + 4px);
+  transform: translateX(-50%);
+  max-width: min(360px, calc(100vw - 32px));
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(56, 189, 248, 0.42);
+  background: rgba(9, 22, 44, 0.92);
+  color: #e0f2fe;
+  font: 600 11.5px/1.25 var(--dd-font);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-shadow: 0 4px 14px rgba(2, 8, 20, 0.65);
+  pointer-events: none;
+  user-select: none;
+}
+
+.dd-overlay-heard-pill.has-status {
+  top: calc(100% + 28px);
+}
+
+.dd-overlay-heard-pill.is-standalone {
+  top: 96px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .dd-mark,
   .dd-svg-line,

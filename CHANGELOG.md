@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.5.6] - 2026-12-21
+
+### Added
+- **Speaker Voiceprint & Anti-PC-Audio Spoof Defense (`voiceProfile.ts`, `wasapi_meter.rs`)**: Lightweight `<3ms` pure-TS MFCC (12-dim L2-unit-normalized log-mel cepstral mean) + F0 pitch autocorrelation + spectral flatness speaker verification combined with WebRTC AEC/NS and a Windows WASAPI render output peak meter (`IAudioMeterInformation::GetPeakValue()`). Tightens matching automatically when PC speakers are active (`system_audio_peak > 0.04`) so YouTube/games/videos never falsely trigger or interrupt DeepDive.
+- **First-Launch 3-Step Voice Calibration & Verification Wizard**: Embedded inside DeepDive (`AudioLines` header button, `?dd_calibrate=1` preview): (1) 1.5s ambient room noise baseline, (2) 2 normal-volume Uzbek/RU/EN phrases with live level meter, (3) real STT transcription + voiceprint match check with **Save**, **Retry**, and **Skip**. Persisted locally in SQLite (`deepdive_voice_profile`).
+- **Real-Time Voice Feedback**: Live mic RMS reactive ring (`--dd-mic-level`) around the orb and immediate `"Siz: ..."` / `"You: ..."` `heard_text` pill displayed right as STT returns, cleared on answer/stop/close.
+- **Hard Runtime Anti-Repeat Click Guard (`RecentClickTracker`)**: Blocks duplicate clicks within `25` normalized units on the same foreground window and unchanged frame `dHash` after a previously verified click (`BLOCKED_DUPLICATE_CLICK`), and blocks >2 consecutive no-op clicks (`BLOCKED_REPEAT_NOOP`).
+
+### Changed
+- **Fast Conversational Low-Volume Voice Capture**: Enabled `echoCancellation: true`, `noiseSuppression: true`, `autoGainControl: true` (with fallback), lowered `ScriptProcessor` buffer to `2048` (`42ms`), fixed adaptive noise floor (`0.002..0.018`, `1.65x`, default `0.0065`), raised leading `preRoll` to `7` frames (`~300ms`), added dual-threshold hysteresis (`continueThreshold = startThreshold * 0.52`), trimmed leading/trailing WAV silence (`trimSpeechSilence`), and tuned `acousticEnd` to `520ms` / `740ms`.
+- **Fast Cloud STT Failover & Hallucination Guard**: Lowered Groq Whisper timeout to `12s` and Gemini Audio timeout to `15s`, and filtered short-clip Whisper silence hallucinations (`"Thank you."`, `"Thanks for watching."`, `"Subtitles by..."`, `"Субтитры сделал..."`) without affecting real Uzbek/RU/EN commands (`"Rahmat"`, `"Chrome ni och"`).
+
+### Fixed
+- **Real Post-Click Verification & Exact Coordinate Logging**: Captures before/after foreground window, UIA focus signature, local `32x24` GDI patch diff, and frame `dHash` (`140ms` + `220ms` retry), logging exact `click (x,y) -> VERIFIED (...)` or `NO_VISIBLE_CHANGE` in `step_history` (never empty `click ''`).
+- **Verified `type` Pipeline (`execute_verified_type`)**: Skips blind UIA `set_text` on Chromium/Electron/Telegram/modern apps, runs 2-phase inactive-window activation + focus-click, uses paced Unicode input (`send_unicode_text_paced`), verifies UIA readback or local visual diff, and retries once with clipboard-preserving `Ctrl+V` (`paste_text_preserving_clipboard`) before optional `Enter`.
+
 ## [1.5.5] - 2026-12-21
 
 ### Added

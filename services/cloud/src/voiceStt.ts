@@ -26,6 +26,32 @@ export const FALLBACK_CLOUDFLARE_STT_MODEL = '@cf/openai/whisper';
 export const UZBEK_STT_BIAS_PROMPT =
   "O'zbek, rus va ingliz tillarida kompyuter buyruqlari: Chrome, profil, tanla, chiz, belgilab ber, ko'rsat, ekran, brauzer, VS Code, Notepad, Telegram, Roblox, YouTube, Google, Best Friend, Snipe for Animals, scroll down, och, yop, yoz, yubor, qidir, bos, o'yin, to'xta.";
 
+const WHISPER_HALLUCINATION_SHORT_CLIP_MAX_BYTES = 96_000;
+const WHISPER_HALLUCINATION_PHRASES = new Set([
+  'thank you',
+  'thanks for watching',
+  'thank you for watching',
+  'subtitles by',
+  'amara.org',
+  'please subscribe',
+  'субтитры сделал',
+  'субтитры создавал',
+  'продолжение следует',
+  'редактор субтитров',
+  'dimatorzok',
+]);
+
+export function isLikelyWhisperHallucination(text: string, audioBytesLen: number): boolean {
+  if (audioBytesLen >= WHISPER_HALLUCINATION_SHORT_CLIP_MAX_BYTES) return false;
+  const normalized = text
+    .trim()
+    .toLowerCase()
+    .replace(/^[\p{P}\p{S}\s]+|[\p{P}\p{S}\s]+$/gu, '')
+    .replace(/\s+/g, ' ');
+  if (!normalized) return false;
+  return WHISPER_HALLUCINATION_PHRASES.has(normalized);
+}
+
 export interface CloudflareSttResult {
   text: string;
   model: string;
@@ -191,7 +217,7 @@ export async function transcribeAudioViaGroq(params: {
             Authorization: `Bearer ${groqKey}`,
           },
           body: form,
-          signal: AbortSignal.timeout(30_000),
+          signal: AbortSignal.timeout(12_000),
         });
 
         const rawText = await resp.text().catch(() => '');
@@ -205,6 +231,10 @@ export async function transcribeAudioViaGroq(params: {
         if (resp.ok) {
           const text = extractCloudflareWhisperText(parsed);
           if (text) {
+            if (isLikelyWhisperHallucination(text, audioBytes.byteLength)) {
+              lastErr = `Groq Whisper (${model}) discarded likely silent-clip hallucination`;
+              break;
+            }
             groqKeyPool.recordSuccess(groqKey);
             return {
               result: {
@@ -350,7 +380,7 @@ export async function transcribeAudioViaGemini(params: {
             'Content-Type': 'application/json',
           },
           body: payload,
-          signal: AbortSignal.timeout(30_000),
+          signal: AbortSignal.timeout(15_000),
         });
 
         const rawText = await resp.text().catch(() => '');
@@ -532,15 +562,20 @@ export async function transcribeAudioViaCloudflare(params: {
       if (resp.ok) {
         const text = extractCloudflareWhisperText(parsed);
         if (text) {
-          return {
-            result: {
-              text,
-              model: attempt.modelId,
-              provider: 'cloudflare-whisper',
-            },
-          };
+          if (isLikelyWhisperHallucination(text, audioBytes.byteLength)) {
+            lastErr = `${attempt.modelId} discarded likely silent-clip hallucination`;
+          } else {
+            return {
+              result: {
+                text,
+                model: attempt.modelId,
+                provider: 'cloudflare-whisper',
+              },
+            };
+          }
+        } else {
+          lastErr = `${attempt.modelId} returned empty speech transcript`;
         }
-        lastErr = `${attempt.modelId} returned empty speech transcript`;
       } else {
         lastStatus = resp.status;
         const msg =

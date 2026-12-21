@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   GEMINI_4_NIM_MODEL_MAP,
   callNimWithFallback,
@@ -42,6 +42,7 @@ import {
   DEFAULT_GROQ_STT_MODEL,
   FALLBACK_CLOUDFLARE_STT_MODEL,
   FALLBACK_GROQ_STT_MODEL,
+  isLikelyWhisperHallucination,
   normalizeSttLanguageCode,
   transcribeAudioViaCloudflare,
   transcribeAudioViaGemini,
@@ -1223,5 +1224,124 @@ describe('multi-key rotation, Gemini audio STT, and Uzbek accuracy', () => {
 
     geminiKeyPool.reset();
     groqKeyPool.reset();
+  });
+
+  it('guards against Whisper silent-clip hallucinations and uses fast STT timeouts', async () => {
+    const shortLen = 16_000;
+    const hallucinated = [
+      'Thank you.',
+      '  thank you!  ',
+      'Thanks for watching.',
+      'Thank you for watching!',
+      'Subtitles by...',
+      'Amara.org',
+      'Please subscribe!',
+      'Субтитры сделал.',
+      'Субтитры создавал',
+      '«Продолжение следует…»',
+      'Редактор субтитров',
+      'DimaTorzok',
+    ];
+    for (const phrase of hallucinated) {
+      expect(isLikelyWhisperHallucination(phrase, shortLen)).toBe(true);
+    }
+
+    const legitimate = [
+      'Rahmat',
+      'Chrome ni och',
+      'Salom',
+      'Telegram och',
+      'Roblox',
+      'Thank you for opening Chrome',
+    ];
+    for (const phrase of legitimate) {
+      expect(isLikelyWhisperHallucination(phrase, shortLen)).toBe(false);
+    }
+
+    expect(isLikelyWhisperHallucination('Thank you.', 96_000)).toBe(false);
+    expect(isLikelyWhisperHallucination('Thank you.', 120_000)).toBe(false);
+    expect(isLikelyWhisperHallucination('   ', shortLen)).toBe(false);
+
+    const shortB64 = Buffer.alloc(1024, 1).toString('base64');
+    groqKeyPool.reset();
+    geminiKeyPool.reset();
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout');
+    try {
+      // Groq skips silent-clip hallucination across models without burning extra keys and returns null
+      const groqModels: string[] = [];
+      const groqOnly = await transcribeAudioViaGroq({
+        audioBase64: shortB64,
+        format: 'wav',
+        env: { GROQ_API_KEYS: 'gsk_hal_1, gsk_hal_2' },
+        fetchFn: (async (_url: string, init?: RequestInit) => {
+          const form = init?.body as FormData;
+          groqModels.push(String(form.get('model') || ''));
+          return new Response(JSON.stringify({ text: 'Thank you.' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }) as unknown as typeof fetch,
+      });
+      expect(groqOnly.result).toBeNull();
+      expect(groqOnly.error).toContain('hallucination');
+      expect(groqModels).toEqual([DEFAULT_GROQ_STT_MODEL, FALLBACK_GROQ_STT_MODEL]);
+      expect(timeoutSpy).toHaveBeenCalledWith(12_000);
+
+      // Full cascade skips Groq hallucination and fails over to Gemini Audio (with 15s timeout)
+      timeoutSpy.mockClear();
+      const hosts: string[] = [];
+      const failoverOut = await transcribeAudioViaCloudflare({
+        audioBase64: shortB64,
+        format: 'wav',
+        env: {
+          GROQ_API_KEY: 'gsk_hal_cascade',
+          GEMINI_API_KEY: 'AIzaHalFallbackKey12345',
+        },
+        fetchFn: (async (url: string) => {
+          const host = new URL(String(url)).host;
+          hosts.push(host);
+          if (host === 'api.groq.com') {
+            return new Response(JSON.stringify({ text: 'Thanks for watching.' }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              candidates: [{ content: { parts: [{ text: 'Chrome ni och' }] } }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }) as unknown as typeof fetch,
+      });
+      expect(failoverOut.result).toEqual({
+        text: 'Chrome ni och',
+        model: DEFAULT_GEMINI_STT_MODELS[0],
+        provider: 'gemini-audio',
+      });
+      expect(hosts).toContain('api.groq.com');
+      expect(hosts).toContain('generativelanguage.googleapis.com');
+      expect(timeoutSpy).toHaveBeenCalledWith(12_000);
+      expect(timeoutSpy).toHaveBeenCalledWith(15_000);
+
+      // Cloudflare Whisper path also discards silent-clip hallucinations
+      const cfOnly = await transcribeAudioViaCloudflare({
+        audioBase64: shortB64,
+        format: 'wav',
+        cloudflareOnly: true,
+        env: {
+          CLOUDFLARE_ACCOUNT_ID: 'acc_hal',
+          CLOUDFLARE_API_TOKEN: 'cf_hal_tok',
+        },
+        fetchFn: (async () =>
+          Response.json({ result: { text: 'Продолжение следует...' } })) as unknown as typeof fetch,
+      });
+      expect(cfOnly.result).toBeNull();
+      expect(cfOnly.error).toContain('hallucination');
+    } finally {
+      timeoutSpy.mockRestore();
+      groqKeyPool.reset();
+      geminiKeyPool.reset();
+    }
   });
 });

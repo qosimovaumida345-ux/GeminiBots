@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ArrowUp, Check, GripVertical, Mic, MicOff, RotateCcw, Square, X } from 'lucide-react';
+import { ArrowUp, AudioLines, Check, GripVertical, Mic, MicOff, RotateCcw, Square, X } from 'lucide-react';
 import { closeSkydiveWindow, detectRuntimeConnection, isTauriEnvironment, RuntimeApiClient } from '../lib/runtime';
 import { useI18n } from '../lib/i18n';
 import {
@@ -14,7 +14,20 @@ import {
   type DeepDiveAnnotation,
   type DiveState,
 } from '../lib/deepDive';
-import { startLiveVadCapture, type LiveVadController } from '../lib/voiceRecorder';
+import {
+  buildVoiceProfile,
+  extractVoiceFeatures,
+  verifySpeakerAgainstProfile,
+  type DeepDiveVoiceProfile,
+  type SpeakerVerificationResult,
+  type VoiceClipFeatures,
+} from '../lib/voiceProfile';
+import {
+  captureAmbientNoiseFloor,
+  startLiveVadCapture,
+  type LiveVadController,
+  type RecordedVoiceClip,
+} from '../lib/voiceRecorder';
 import { SkydiveEmblem } from './SkydiveEmblem';
 import '../styles/deepDive.css';
 
@@ -66,7 +79,115 @@ const labels: Record<string, string[]> = {
   finish: ['Finish recording', 'Yozishni tugatish', 'Завершить запись'],
   budget: ['Session budget reached.', 'Sessiya limiti tugadi.', 'Лимит сессии исчерпан.'],
   limits: ['AI / voice', 'AI / ovoz', 'AI / голос'],
+  you_prefix: ['You: ', 'Siz: ', 'Вы: '],
+  calibrate: ['Voice test / calibration', 'Ovoz testi / kalibratsiya', 'Тест голоса / калибровка'],
+  cal_title: ['Voice Calibration', 'Ovoz kalibratsiyasi', 'Калибровка голоса'],
+  cal_ambient: [
+    '1. Measuring room noise (stay quiet for 1.5s)...',
+    '1. Xona shovqini o‘lchanmoqda (1.5s jim turing)...',
+    '1. Замер шума комнаты (тишина 1.5с)...',
+  ],
+  cal_enroll_1_label: ['2/3 · Sample 1 of 2 — speak normally:', '2/3 · 1-namuna — oddiy ovozda ayting:', '2/3 · Образец 1 из 2 — скажите обычно:'],
+  cal_enroll_2_label: ['2/3 · Sample 2 of 2 — speak normally:', '2/3 · 2-namuna — oddiy ovozda ayting:', '2/3 · Образец 2 из 2 — скажите обычно:'],
+  cal_prompt_1: ['Salom DeepDive, meni eshityapsanmi?', 'Salom DeepDive, meni eshityapsanmi?', 'Salom DeepDive, meni eshityapsanmi?'],
+  cal_prompt_2: ['Chrome ni ochib profilimni ko‘rsat', 'Chrome ni ochib profilimni ko‘rsat', 'Chrome ni ochib profilimni ko‘rsat'],
+  cal_testing: ['Checking voiceprint and transcription…', 'Ovoz mosligi va STT tekshirilmoqda…', 'Проверяю голос и распознавание…'],
+  cal_heard: ['Heard', 'Eshitildi', 'Услышано'],
+  cal_match: ['Voice match', 'Ovoz mosligi', 'Совпадение голоса'],
+  cal_save: ['Save and start', 'Saqlash va boshlash', 'Сохранить и начать'],
+  cal_retry: ['Retry', 'Qayta urinish', 'Повторить'],
+  cal_skip: ['Skip', 'O‘tkazib yuborish', 'Пропустить'],
+  cal_start: ['Start test', 'Testni boshlash', 'Начать тест'],
+  cal_ready_desc: [
+    'Quick 2-phrase setup tunes mic sensitivity and blocks speaker bleed.',
+    '2 ta qisqa ibora mikrofon sezgirligini sozlaydi va begona ovozni bloklaydi.',
+    '2 короткие фразы настроят микрофон и отсекут звук из динамиков.',
+  ],
+  gate_bleed: ['Ignored speaker bleed', 'Kalonka ovozi e’tiborsiz qoldirildi', 'Звук из динамиков пропущен'],
+  gate_mismatch: ['Voice did not match profile', 'Ovoz profilga mos kelmadi', 'Голос не совпал с профилем'],
+  gate_non_speech: ['Background noise ignored', 'Ortiqcha shovqin e’tiborsiz qoldirildi', 'Фоновый шум пропущен'],
 };
+
+const CALIBRATION_SKIP_STORAGE_KEY = 'dd_calibration_skipped';
+
+type CalibrationStep = 'idle' | 'ambient' | 'enroll_1' | 'enroll_2' | 'verify';
+
+function isValidVoiceProfile(raw: unknown): raw is DeepDiveVoiceProfile {
+  if (!raw || typeof raw !== 'object') return false;
+  const p = raw as Partial<DeepDiveVoiceProfile>;
+  return (
+    Array.isArray(p.cepstralMean) &&
+    p.cepstralMean.length === 12 &&
+    typeof p.startThreshold === 'number' &&
+    Number.isFinite(p.startThreshold) &&
+    typeof p.continueThreshold === 'number' &&
+    Number.isFinite(p.continueThreshold)
+  );
+}
+
+function readCalibrationPreviewParam(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return new URLSearchParams(window.location.search).get('dd_calibrate') === '1';
+  } catch {
+    return false;
+  }
+}
+
+function readCalibrationStepParam(): CalibrationStep {
+  if (typeof window === 'undefined') return 'enroll_1';
+  try {
+    const step = new URLSearchParams(window.location.search).get('dd_calibrate_step');
+    if (step === 'ambient' || step === 'enroll_1' || step === 'enroll_2' || step === 'verify') {
+      return step;
+    }
+    return 'enroll_1';
+  } catch {
+    return 'enroll_1';
+  }
+}
+
+function isCalibrationSkippedInSession(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.sessionStorage.getItem(CALIBRATION_SKIP_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export async function querySystemAudioPeak(client: RuntimeApiClient): Promise<number> {
+  let timerId: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const res = await Promise.race([
+      client.deepDive('audio_meter'),
+      new Promise<null>((resolve) => {
+        timerId = setTimeout(() => resolve(null), 150);
+      }),
+    ]);
+    const rawPeak = (res as { system_audio_peak?: number } | null)?.system_audio_peak ?? 0;
+    return Number.isFinite(rawPeak) && rawPeak > 0 ? Math.min(1, rawPeak) : 0;
+  } catch {
+    return 0;
+  } finally {
+    if (timerId !== undefined) clearTimeout(timerId);
+  }
+}
+
+export async function evaluatePreUploadSpeakerGate(params: {
+  client: RuntimeApiClient;
+  pcm16kSamples?: Float32Array;
+  durationMs?: number;
+  profile: DeepDiveVoiceProfile | null;
+}): Promise<SpeakerVerificationResult> {
+  const { client, pcm16kSamples, durationMs, profile } = params;
+  if (!pcm16kSamples || pcm16kSamples.length === 0) {
+    return { accepted: true, score: 1, reason: 'ok' };
+  }
+  const systemAudioPeak = await querySystemAudioPeak(client);
+  const features = extractVoiceFeatures(pcm16kSamples);
+  return verifySpeakerAgainstProfile(features, profile, { systemAudioPeak, durationMs });
+}
 
 export type VoiceTurnOutcome =
   | { kind: 'submitted'; state: DiveState }
@@ -86,10 +207,12 @@ export async function runDeepDiveVoiceTurn(params: {
   id: string;
   lang: string;
   wavBase64: string;
+  durationMs?: number;
   hwnd: number;
   profile: string;
   signal?: AbortSignal;
   onAudioCount?: () => void;
+  onTranscript?: (text: string) => void;
   onSubmitting?: () => void;
   onRefreshState?: (state: DiveState) => void;
   isCurrent?: () => boolean;
@@ -99,10 +222,12 @@ export async function runDeepDiveVoiceTurn(params: {
     id,
     lang,
     wavBase64,
+    durationMs,
     hwnd,
     profile,
     signal,
     onAudioCount,
+    onTranscript,
     onSubmitting,
     onRefreshState,
     isCurrent,
@@ -148,9 +273,10 @@ export async function runDeepDiveVoiceTurn(params: {
     return { kind: 'error', reason: 'stale' };
   }
   const cleanText = (res.text || '').trim();
-  if (!cleanText || isNoiseTranscript(cleanText)) {
+  if (!cleanText || isNoiseTranscript(cleanText, durationMs)) {
     return { kind: 'noise' };
   }
+  onTranscript?.(cleanText);
   onSubmitting?.();
   let started = await client.deepDive(
     'start',
@@ -203,6 +329,7 @@ type Props = {
   initialState?: DiveState;
   initialExpanded?: boolean;
   initialHint?: string;
+  initialCalibration?: boolean;
 };
 
 export function DeepDiveWindow({
@@ -211,34 +338,60 @@ export function DeepDiveWindow({
   initialState,
   initialExpanded,
   initialHint = '',
+  initialCalibration,
 }: Props) {
   const { locale } = useI18n();
   const tr = (key: string) => labels[key]?.[locale === 'uz' ? 1 : locale === 'ru' ? 2 : 0] || '';
+  const previewCalibrate = initialCalibration ?? readCalibrationPreviewParam();
   const [client, setClient] = useState(given);
   const [state, setState] = useState<DiveState>(initialState ?? { phase: 'connecting', id: '' });
   const [draft, setDraft] = useState('');
   const [voice, setVoice] = useState('');
+  const [heardText, setHeardText] = useState('');
+  const [gateNotice, setGateNotice] = useState('');
   const [micMuted, setMicMuted] = useState(false);
   const [micGeneration, setMicGeneration] = useState(0);
   const [review, setReview] = useState('');
   const [hint, setHint] = useState(initialHint);
-  const [visible, setVisible] = useState(!isTauriEnvironment() || !!onClose || !!initialState);
+  const [visible, setVisible] = useState(!isTauriEnvironment() || !!onClose || !!initialState || previewCalibrate);
   const [sending, setSending] = useState(false);
-  const [expanded, expand] = useState(initialExpanded ?? !isTauriEnvironment());
+  const [expanded, expand] = useState(previewCalibrate ? true : (initialExpanded ?? !isTauriEnvironment()));
   const [location, relocate] = useState(0);
   const [mark, setMark] = useState<{ xy: [number, number]; physical: boolean } | null>(null);
   const [pulseClock, setPulseClock] = useState(() => Date.now());
+  const [voiceProfile, setVoiceProfile] = useState<DeepDiveVoiceProfile | null>(null);
+  const [calibrationOpen, setCalibrationOpen] = useState(previewCalibrate);
+  const [calibrationStep, setCalibrationStep] = useState<CalibrationStep>(
+    previewCalibrate ? readCalibrationStepParam() : 'idle',
+  );
+  const [calLevel, setCalLevel] = useState(0);
+  const [calError, setCalError] = useState('');
+  const [calDraftProfile, setCalDraftProfile] = useState<DeepDiveVoiceProfile | null>(null);
+  const [calVerifyHeard, setCalVerifyHeard] = useState('');
+  const [calMatchPct, setCalMatchPct] = useState<number | null>(null);
+  const [calBusy, setCalBusy] = useState(false);
 
   const input = useRef<HTMLInputElement>(null);
+  const orbBtnRef = useRef<HTMLButtonElement>(null);
   const epoch = useRef(0);
   const micEpoch = useRef(0);
+  const calEpoch = useRef(0);
   const mic = useRef<LiveVadController | null>(null);
+  const calMic = useRef<LiveVadController | null>(null);
+  const calAmbientRef = useRef(0.0025);
+  const calFeat1Ref = useRef<VoiceClipFeatures | null>(null);
+  const calFeat2Ref = useRef<VoiceClipFeatures | null>(null);
+  const calSample2ClipRef = useRef<RecordedVoiceClip | null>(null);
+  const voiceProfileRef = useRef<DeepDiveVoiceProfile | null>(null);
+  const voiceProfileCheckedRef = useRef(false);
   const micStarting = useRef(false);
   const trackRetryTimer = useRef<number | undefined>(undefined);
+  const gateNoticeTimer = useRef<number | undefined>(undefined);
   const timer = useRef<number | undefined>(undefined);
   const audio = useRef<AbortController | null>(null);
   const down = useRef<[number, number]>([0, 0]);
   const micMutedRef = useRef(false);
+  const calibrationOpenRef = useRef(calibrationOpen);
   const clientRef = useRef(client);
   const visibleRef = useRef(visible);
   const stateIdRef = useRef(state.id);
@@ -253,10 +406,39 @@ export function DeepDiveWindow({
   visibleRef.current = visible;
   stateIdRef.current = state.id;
   micMutedRef.current = micMuted;
+  calibrationOpenRef.current = calibrationOpen;
+  voiceProfileRef.current = voiceProfile;
   sendingRef.current = sending;
   voiceRef.current = voice;
   busyRef.current = busy;
   fatalRef.current = fatal;
+
+  const setOrbMicLevel = (rms: number) => {
+    const el = orbBtnRef.current;
+    if (!el) return;
+    const norm = Math.max(0, Math.min(1, (rms - 0.0015) / 0.065));
+    el.style.setProperty('--dd-mic-level', norm.toFixed(3));
+  };
+
+  const showTransientGateNotice = (reason: SpeakerVerificationResult['reason']) => {
+    window.clearTimeout(gateNoticeTimer.current);
+    const key =
+      reason === 'system_audio_bleed'
+        ? 'gate_bleed'
+        : reason === 'non_speech'
+          ? 'gate_non_speech'
+          : 'gate_mismatch';
+    setGateNotice(key);
+    gateNoticeTimer.current = window.setTimeout(() => setGateNotice(''), 2600);
+  };
+
+  const stopCalibrationMic = () => {
+    calEpoch.current++;
+    const current = calMic.current;
+    calMic.current = null;
+    void current?.stop();
+    setCalLevel(0);
+  };
 
   const setMicMutedSync = (next: boolean) => {
     micMutedRef.current = next;
@@ -268,21 +450,30 @@ export function DeepDiveWindow({
     micStarting.current = false;
     window.clearTimeout(timer.current);
     window.clearTimeout(trackRetryTimer.current);
+    window.clearTimeout(gateNoticeTimer.current);
     audio.current?.abort();
     audio.current = null;
     const current = mic.current;
     mic.current = null;
     void current?.stop();
+    setOrbMicLevel(0);
     voiceRef.current = '';
     setVoice('');
   };
 
   const reset = () => {
     epoch.current++;
+    stopCalibrationMic();
+    setCalibrationOpen(previewCalibrate);
+    setCalibrationStep(previewCalibrate ? readCalibrationStepParam() : 'idle');
+    setCalError('');
+    setCalBusy(false);
     setMicMutedSync(false);
-    expand(initialExpanded ?? !isTauriEnvironment());
+    expand(previewCalibrate ? true : (initialExpanded ?? !isTauriEnvironment()));
     setMark(null);
     stopMic();
+    setHeardText('');
+    setGateNotice('');
     setReview('');
     setHint('');
     setDraft('');
@@ -398,6 +589,203 @@ export function DeepDiveWindow({
     return () => window.clearTimeout(id);
   }, [state.click_at_ms]);
 
+  // Clear heard-text pill once the AI returns an answer or reaches a terminal phase.
+  useEffect(() => {
+    if (
+      state.answer ||
+      state.phase === 'done' ||
+      state.phase === 'verified' ||
+      state.phase === 'check' ||
+      state.phase === 'error' ||
+      state.phase === 'stopped'
+    ) {
+      setHeardText('');
+    }
+  }, [state.answer, state.phase]);
+
+  // First-launch voice profile lookup & auto-open Calibration Wizard when unset.
+  useEffect(() => {
+    if (initialState || onClose || !visible || !client || voiceProfileCheckedRef.current) return;
+    voiceProfileCheckedRef.current = true;
+    let live = true;
+    void client
+      .deepDive('voice_profile_get')
+      .then((res) => {
+        if (!live) return;
+        const maybeProfile = (res as { profile?: unknown } | null)?.profile ?? null;
+        if (isValidVoiceProfile(maybeProfile)) {
+          voiceProfileRef.current = maybeProfile;
+          setVoiceProfile(maybeProfile);
+          mic.current?.setDynamicThresholds({
+            startThreshold: maybeProfile.startThreshold,
+            continueThreshold: maybeProfile.continueThreshold,
+          });
+        } else if (!isCalibrationSkippedInSession()) {
+          setCalibrationOpen(true);
+          expand(true);
+          setCalibrationStep('idle');
+        }
+      })
+      .catch(() => {
+        // Leave warm mic running with defaults if older runtime lacks voice_profile_get
+      });
+    return () => {
+      live = false;
+    };
+  }, [initialState, onClose, visible, client]);
+
+  const runCalibrationEnrollmentStep = async (step: 'enroll_1' | 'enroll_2', myCalTag: number) => {
+    setCalibrationStep(step);
+    setCalError('');
+    const baseStart = Math.max(0.0045, Math.min(0.015, calAmbientRef.current * 1.65));
+    try {
+      const ctrl = await startLiveVadCapture({
+        oneTurn: true,
+        silenceThreshold: baseStart,
+        continueThreshold: baseStart * 0.52,
+        minSpeechMs: 240,
+        onLevel: (rms) => {
+          if (calEpoch.current === myCalTag) {
+            setCalLevel(Math.max(0, Math.min(1, (rms - 0.001) / 0.07)));
+          }
+        },
+        onError: () => {
+          if (calEpoch.current === myCalTag) {
+            setCalError('repeat');
+          }
+        },
+        onSpeechCommit: async (clip) => {
+          if (calEpoch.current !== myCalTag) return;
+          stopCalibrationMic();
+          const postStopTag = calEpoch.current;
+          const samples = clip.pcm16kSamples;
+          if (!samples || samples.length < 800) {
+            setCalError('repeat');
+            return;
+          }
+          const features = extractVoiceFeatures(samples);
+          if (step === 'enroll_1') {
+            calFeat1Ref.current = features;
+            const nextTag = ++calEpoch.current;
+            void runCalibrationEnrollmentStep('enroll_2', nextTag);
+            return;
+          }
+          calFeat2Ref.current = features;
+          calSample2ClipRef.current = clip;
+          const draftProfile = buildVoiceProfile(
+            calAmbientRef.current,
+            calFeat1Ref.current ? [calFeat1Ref.current, features] : [features],
+          );
+          setCalDraftProfile(draftProfile);
+          const selfCheck = verifySpeakerAgainstProfile(features, draftProfile, { systemAudioPeak: 0 });
+          setCalMatchPct(Math.round(selfCheck.score * 100));
+          setCalibrationStep('verify');
+          setCalVerifyHeard('');
+          const activeClient = clientRef.current;
+          if (activeClient) {
+            setCalBusy(true);
+            try {
+              const stt = await activeClient.deepDive('audio', {
+                id: stateIdRef.current || '',
+                lang: 'auto',
+                audio: clip.wavBase64,
+              });
+              if (calEpoch.current === postStopTag) {
+                setCalVerifyHeard(sanitizeDeepDiveDisplayText(stt?.text || ''));
+              }
+            } catch {
+              if (calEpoch.current === postStopTag) {
+                setCalVerifyHeard('');
+              }
+            } finally {
+              if (calEpoch.current === postStopTag) {
+                setCalBusy(false);
+              }
+            }
+          }
+        },
+      });
+      if (calEpoch.current !== myCalTag) {
+        await ctrl.stop();
+        return;
+      }
+      calMic.current = ctrl;
+    } catch {
+      if (calEpoch.current === myCalTag) {
+        setCalError('permission');
+      }
+    }
+  };
+
+  const startCalibrationFlow = async () => {
+    stopCalibrationMic();
+    pauseWarmMic();
+    setCalibrationOpen(true);
+    calibrationOpenRef.current = true;
+    expand(true);
+    setCalError('');
+    setCalVerifyHeard('');
+    setCalMatchPct(null);
+    setCalDraftProfile(null);
+    calFeat1Ref.current = null;
+    calFeat2Ref.current = null;
+    calSample2ClipRef.current = null;
+    setCalibrationStep('ambient');
+    const myCalTag = calEpoch.current;
+    try {
+      const floor = await captureAmbientNoiseFloor(1500);
+      if (calEpoch.current !== myCalTag) return;
+      calAmbientRef.current = floor;
+      await runCalibrationEnrollmentStep('enroll_1', myCalTag);
+    } catch {
+      if (calEpoch.current === myCalTag) {
+        setCalError('permission');
+      }
+    }
+  };
+
+  const saveCalibrationProfile = async () => {
+    if (!calDraftProfile) return;
+    setCalBusy(true);
+    try {
+      if (clientRef.current) {
+        await clientRef.current.deepDive('voice_profile_save', { profile: calDraftProfile });
+      }
+      voiceProfileRef.current = calDraftProfile;
+      setVoiceProfile(calDraftProfile);
+      mic.current?.setDynamicThresholds({
+        startThreshold: calDraftProfile.startThreshold,
+        continueThreshold: calDraftProfile.continueThreshold,
+      });
+      try {
+        window.sessionStorage.removeItem(CALIBRATION_SKIP_STORAGE_KEY);
+      } catch {}
+      stopCalibrationMic();
+      setCalibrationOpen(false);
+      calibrationOpenRef.current = false;
+      setCalibrationStep('idle');
+      setCalError('');
+      if (!busyRef.current && !isFatalVoiceReason(state.reason)) {
+        expand(false);
+      }
+    } catch {
+      setCalError('unverified');
+    } finally {
+      setCalBusy(false);
+    }
+  };
+
+  const skipCalibration = () => {
+    stopCalibrationMic();
+    try {
+      window.sessionStorage.setItem(CALIBRATION_SKIP_STORAGE_KEY, '1');
+    } catch {}
+    setCalibrationOpen(false);
+    calibrationOpenRef.current = false;
+    setCalibrationStep('idle');
+    setCalError('');
+  };
+
   const close = async () => {
     reset();
     if (isTauriEnvironment() && !onClose) {
@@ -406,12 +794,14 @@ export function DeepDiveWindow({
         await invoke('deepdive_surface', {
           expanded: false,
           text: '',
+          heard_text: null,
           point: null,
           physical: false,
           follow: false,
           pulse: false,
           park_orb: false,
           has_approval: false,
+          has_calibration: false,
           annotation: null,
           annotations: null,
           orb_state: 'idle',
@@ -432,6 +822,7 @@ export function DeepDiveWindow({
   const pauseWarmMic = () => {
     window.clearTimeout(timer.current);
     mic.current?.setPaused(true);
+    setOrbMicLevel(0);
     voiceRef.current = '';
     setVoice('');
   };
@@ -455,10 +846,12 @@ export function DeepDiveWindow({
       setMark(null);
       setDraft('');
       setReview('');
+      setHeardText('');
       expand(false);
       setState((prev) => ({
         ...prev,
         answer: '',
+        heard_text: '',
         annotation: null,
         annotations: [],
         ink: undefined,
@@ -473,10 +866,12 @@ export function DeepDiveWindow({
     }
     if (op === 'start') {
       setMark(null);
+      setHeardText('');
       expand(false);
       setState({
         ...state,
         answer: '',
+        heard_text: '',
         annotation: null,
         annotations: [],
         ink: undefined,
@@ -544,7 +939,14 @@ export function DeepDiveWindow({
   const scheduleMicRestart = () => {
     window.clearTimeout(trackRetryTimer.current);
     trackRetryTimer.current = window.setTimeout(() => {
-      if (visibleRef.current && clientRef.current && stateIdRef.current && !micMutedRef.current && !fatalRef.current) {
+      if (
+        visibleRef.current &&
+        clientRef.current &&
+        stateIdRef.current &&
+        !micMutedRef.current &&
+        !calibrationOpenRef.current &&
+        !fatalRef.current
+      ) {
         setMicGeneration((n) => n + 1);
       }
     }, 450);
@@ -553,7 +955,16 @@ export function DeepDiveWindow({
   const startWarmMic = async () => {
     const activeClient = clientRef.current;
     const activeId = stateIdRef.current;
-    if (!activeClient || !visibleRef.current || !activeId || micMutedRef.current || fatalRef.current) return;
+    if (
+      !activeClient ||
+      !visibleRef.current ||
+      !activeId ||
+      micMutedRef.current ||
+      calibrationOpenRef.current ||
+      fatalRef.current
+    ) {
+      return;
+    }
     if (mic.current || micStarting.current) return;
     micStarting.current = true;
     const myMicEpoch = ++micEpoch.current;
@@ -568,9 +979,17 @@ export function DeepDiveWindow({
         setHint(why);
       }
     };
+    const activeProfile = voiceProfileRef.current;
     try {
       const ctrl = await startLiveVadCapture({
         oneTurn: false,
+        silenceThreshold: activeProfile?.startThreshold,
+        continueThreshold: activeProfile?.continueThreshold,
+        onLevel: (rms) => {
+          if (myMicEpoch === micEpoch.current) {
+            setOrbMicLevel(rms);
+          }
+        },
         onError: () => {
           if (myMicEpoch === micEpoch.current) {
             setHint('repeat');
@@ -579,9 +998,10 @@ export function DeepDiveWindow({
         onTrackEnded: () => {
           if (myMicEpoch !== micEpoch.current) return;
           mic.current = null;
+          setOrbMicLevel(0);
           voiceRef.current = '';
           setVoice('');
-          if (!micMutedRef.current && visibleRef.current && !fatalRef.current) {
+          if (!micMutedRef.current && !calibrationOpenRef.current && visibleRef.current && !fatalRef.current) {
             scheduleMicRestart();
           }
         },
@@ -589,6 +1009,7 @@ export function DeepDiveWindow({
           if (
             myMicEpoch !== micEpoch.current ||
             micMutedRef.current ||
+            calibrationOpenRef.current ||
             !visibleRef.current ||
             busyRef.current ||
             sendingRef.current ||
@@ -597,11 +1018,40 @@ export function DeepDiveWindow({
             return;
           }
           const capture = mic.current;
-          // Keep MediaStream/AudioContext warm: pause instead of closing on turn submit.
+          // Keep MediaStream/AudioContext warm: pause instead of closing on turn check/submit.
           capture?.setPaused(true);
+          setOrbMicLevel(0);
+          const turnEpoch = epoch.current;
+
+          // Pre-upload anti-spoof gate (<3ms DSP + 150ms WASAPI peak check) drops speaker bleed before STT.
+          if (clip.pcm16kSamples && clip.pcm16kSamples.length > 0) {
+            const verdict = await evaluatePreUploadSpeakerGate({
+              client: activeClient,
+              pcm16kSamples: clip.pcm16kSamples,
+              durationMs: clip.durationMs,
+              profile: voiceProfileRef.current,
+            });
+            if (myMicEpoch !== micEpoch.current || turnEpoch !== epoch.current) return;
+            if (!verdict.accepted) {
+              showTransientGateNotice(verdict.reason);
+              if (
+                mic.current &&
+                !micMutedRef.current &&
+                !calibrationOpenRef.current &&
+                !busyRef.current &&
+                !fatalRef.current &&
+                visibleRef.current
+              ) {
+                mic.current.setPaused(false);
+                voiceRef.current = 'listening';
+                setVoice('listening');
+              }
+              return;
+            }
+          }
+
           voiceRef.current = 'audio';
           setVoice('audio');
-          const turnEpoch = epoch.current;
           const abort = new AbortController();
           audio.current = abort;
           try {
@@ -610,10 +1060,15 @@ export function DeepDiveWindow({
               id: stateIdRef.current || activeId,
               lang: 'auto',
               wavBase64: clip.wavBase64,
+              durationMs: clip.durationMs,
               hwnd: 0,
               profile: '',
               signal: abort.signal,
-              isCurrent: () => myMicEpoch === micEpoch.current && turnEpoch === epoch.current && !micMutedRef.current,
+              isCurrent: () =>
+                myMicEpoch === micEpoch.current &&
+                turnEpoch === epoch.current &&
+                !micMutedRef.current &&
+                !calibrationOpenRef.current,
               onRefreshState: (refreshed) => {
                 if (myMicEpoch === micEpoch.current && turnEpoch === epoch.current) {
                   stateIdRef.current = refreshed.id;
@@ -621,6 +1076,11 @@ export function DeepDiveWindow({
                 }
               },
               onAudioCount: () => setState((s) => ({ ...s, audio: (s.audio || 0) + 1 })),
+              onTranscript: (text) => {
+                if (myMicEpoch === micEpoch.current && turnEpoch === epoch.current) {
+                  setHeardText(sanitizeDeepDiveDisplayText(text));
+                }
+              },
               onSubmitting: () => {
                 setDraft('');
                 setReview('');
@@ -670,6 +1130,7 @@ export function DeepDiveWindow({
               if (
                 mic.current &&
                 !micMutedRef.current &&
+                !calibrationOpenRef.current &&
                 !busyRef.current &&
                 !fatalRef.current &&
                 visibleRef.current
@@ -685,9 +1146,21 @@ export function DeepDiveWindow({
           }
         },
       });
-      if (myMicEpoch !== micEpoch.current || micMutedRef.current || !visibleRef.current || fatalRef.current) {
+      if (
+        myMicEpoch !== micEpoch.current ||
+        micMutedRef.current ||
+        calibrationOpenRef.current ||
+        !visibleRef.current ||
+        fatalRef.current
+      ) {
         await ctrl.stop();
         return;
+      }
+      if (voiceProfileRef.current) {
+        ctrl.setDynamicThresholds({
+          startThreshold: voiceProfileRef.current.startThreshold,
+          continueThreshold: voiceProfileRef.current.continueThreshold,
+        });
       }
       mic.current = ctrl;
       if (busyRef.current || sendingRef.current || voiceRef.current === 'audio') {
@@ -722,13 +1195,15 @@ export function DeepDiveWindow({
     }
   };
 
-  // Persistent always-on warm mic lifecycle: auto-arm on ready, pause while busy/STT/sending, instant resume on any non-busy phase.
+  // Persistent always-on warm mic lifecycle: auto-arm on ready, pause while busy/STT/sending/calibrating, instant resume on any non-busy phase.
   useEffect(() => {
-    if (!visible || !client || !state.id || micMuted || fatal) {
+    if (!visible || !client || !state.id || micMuted || fatal || calibrationOpen) {
       if (micMuted || fatal || !visible) {
         if (mic.current || micStarting.current || voiceRef.current) {
           stopMic();
         }
+      } else if (calibrationOpen && mic.current && !mic.current.isPaused()) {
+        pauseWarmMic();
       }
       return;
     }
@@ -741,6 +1216,7 @@ export function DeepDiveWindow({
       if (!mic.current.isPaused()) {
         mic.current.setPaused(true);
       }
+      setOrbMicLevel(0);
       if (voice === 'listening') {
         voiceRef.current = '';
         setVoice('');
@@ -755,11 +1231,13 @@ export function DeepDiveWindow({
       mic.current = null;
       scheduleMicRestart();
     }
-  }, [visible, client, state.id, state.phase, busy, sending, voice, micMuted, fatal, micGeneration]);
+  }, [visible, client, state.id, state.phase, busy, sending, voice, micMuted, fatal, calibrationOpen, micGeneration]);
 
   const p = state.proposal;
   const ready = canSubmit(draft, review, voice === 'audio') && !!state.id && !busy && !sending;
   const note = hint || review || state.reason || '';
+  const activeHeardText = sanitizeDeepDiveDisplayText(heardText || state.heard_text || '');
+  const formattedHeardText = activeHeardText ? `${tr('you_prefix')}${activeHeardText}` : '';
   const orbState = resolveOrbState(state.phase, voice, sending, state.orb_state);
   const statusPill = resolveOrbStatusLabel(orbState, state.phase, voice, state.status_label);
   const showConfirmedPulse = isFreshClickPulse(state.click_at_ms, pulseClock);
@@ -819,12 +1297,14 @@ export function DeepDiveWindow({
       await invoke('deepdive_surface', {
         expanded,
         text: answerText,
+        heard_text: formattedHeardText || null,
         point: aiPoint,
         physical: isPhysical,
         follow: false,
         pulse: showConfirmedPulse,
         park_orb: parkOrb,
         has_approval: state.phase === 'approval',
+        has_calibration: calibrationOpen,
         annotation,
         annotations: annotationsToSend,
         orb_state: orbState,
@@ -844,9 +1324,12 @@ export function DeepDiveWindow({
   }, [
     visible,
     expanded,
+    calibrationOpen,
+    formattedHeardText,
     state.phase,
     state.id,
     state.answer,
+    state.heard_text,
     state.annotation,
     state.annotations,
     state.ai_cursor,
@@ -866,6 +1349,7 @@ export function DeepDiveWindow({
 
   const orb = (
     <button
+      ref={orbBtnRef}
       type="button"
       aria-label="DeepDive"
       data-testid="deepdive-orb"
@@ -922,9 +1406,18 @@ export function DeepDiveWindow({
     );
   }
 
+  const showHeardInline = Boolean(formattedHeardText && !calibrationOpen && state.phase !== 'approval');
+  const panelClasses = [
+    'deepdive',
+    calibrationOpen ? 'has-calibration' : state.phase === 'approval' ? 'has-approval' : '',
+    showHeardInline ? 'has-heard' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+
   const panel = (
     <section
-      className={`deepdive ${state.phase === 'approval' ? 'has-approval' : ''}`}
+      className={panelClasses}
       aria-label="DeepDive"
       data-testid="deepdive-window"
     >
@@ -936,6 +1429,22 @@ export function DeepDiveWindow({
           {tr(voice || state.phase)}
         </span>
         <div className="dd-actions">
+          <button
+            type="button"
+            aria-label={tr('calibrate')}
+            title={tr('calibrate')}
+            data-testid="deepdive-calibrate"
+            aria-pressed={calibrationOpen}
+            onClick={() => {
+              if (calibrationOpen) {
+                skipCalibration();
+              } else {
+                void startCalibrationFlow();
+              }
+            }}
+          >
+            <AudioLines size={13} />
+          </button>
           <button
             type="button"
             aria-label={tr('clear_memory')}
@@ -951,7 +1460,7 @@ export function DeepDiveWindow({
             aria-label={tr('stop')}
             title={tr('stop')}
             data-testid="deepdive-stop"
-            disabled={!busy && voice !== 'audio' && !sending && !state.answer && !state.annotation && !(state.annotations?.length) && !review}
+            disabled={!busy && voice !== 'audio' && !sending && !state.answer && !state.annotation && !(state.annotations?.length) && !review && !heardText}
             onClick={() => void command('stop')}
           >
             <Square size={12} />
@@ -968,13 +1477,125 @@ export function DeepDiveWindow({
         </div>
       </header>
 
-      {note && tr(note) && (
+      {showHeardInline && (
+        <div className="dd-heard-pill" data-testid="deepdive-heard-text" role="status">
+          {formattedHeardText}
+        </div>
+      )}
+
+      {!showHeardInline && gateNotice && !calibrationOpen && (
+        <div className="dd-gate-note" data-testid="deepdive-gate-note" role="status">
+          {tr(gateNotice)}
+        </div>
+      )}
+
+      {note && tr(note) && !calibrationOpen && (
         <div className="dd-note" data-testid="deepdive-note" data-reason={note} role="status">
           {tr(note)}
         </div>
       )}
 
-      {p && state.phase === 'approval' && (
+      {calibrationOpen && (
+        <div
+          className="dd-calibration"
+          data-testid="dd-calibration"
+          data-step={calibrationStep}
+        >
+          <div className="dd-cal-head">
+            <b>{tr('cal_title')}</b>
+            <span className="dd-cal-steps" aria-hidden="true">
+              <i className={calibrationStep === 'ambient' ? 'is-active' : calibrationStep !== 'idle' ? 'is-done' : ''} />
+              <i className={calibrationStep === 'enroll_1' || calibrationStep === 'enroll_2' ? 'is-active' : calibrationStep === 'verify' ? 'is-done' : ''} />
+              <i className={calibrationStep === 'verify' ? 'is-active' : ''} />
+            </span>
+          </div>
+
+          {calibrationStep === 'idle' && (
+            <div className="dd-cal-body">{tr('cal_ready_desc')}</div>
+          )}
+
+          {calibrationStep === 'ambient' && (
+            <div className="dd-cal-body">{tr('cal_ambient')}</div>
+          )}
+
+          {(calibrationStep === 'enroll_1' || calibrationStep === 'enroll_2') && (
+            <div className="dd-cal-body">
+              <div className="dd-cal-label">
+                {calibrationStep === 'enroll_1' ? tr('cal_enroll_1_label') : tr('cal_enroll_2_label')}
+              </div>
+              <div className="dd-cal-prompt" data-testid="dd-cal-prompt">
+                “{calibrationStep === 'enroll_1' ? tr('cal_prompt_1') : tr('cal_prompt_2')}”
+              </div>
+              <div
+                className="dd-cal-meter"
+                aria-hidden="true"
+                style={{ '--dd-cal-level': calLevel.toFixed(3) } as React.CSSProperties}
+              >
+                <span className="dd-cal-meter-fill" />
+              </div>
+            </div>
+          )}
+
+          {calibrationStep === 'verify' && (
+            <div className="dd-cal-body">
+              <div className="dd-cal-verify" data-testid="dd-cal-verify">
+                {calBusy
+                  ? tr('cal_testing')
+                  : `${tr('cal_heard')}: «${calVerifyHeard || '—'}» · ${tr('cal_match')}: ${calMatchPct ?? 0}%`}
+              </div>
+            </div>
+          )}
+
+          {calError && tr(calError) && (
+            <div className="dd-cal-error" role="status">{tr(calError)}</div>
+          )}
+
+          <div className="dd-cal-actions">
+            {calibrationStep === 'idle' && (
+              <button
+                type="button"
+                className="dd-approve"
+                data-testid="dd-cal-start"
+                onClick={() => void startCalibrationFlow()}
+              >
+                {tr('cal_start')}
+              </button>
+            )}
+            {calibrationStep === 'verify' && (
+              <button
+                type="button"
+                className="dd-approve"
+                data-testid="dd-cal-save"
+                disabled={calBusy || !calDraftProfile}
+                onClick={() => void saveCalibrationProfile()}
+              >
+                <Check size={13} />
+                {tr('cal_save')}
+              </button>
+            )}
+            {calibrationStep !== 'idle' && (
+              <button
+                type="button"
+                className="dd-cancel"
+                data-testid="dd-cal-retry"
+                onClick={() => void startCalibrationFlow()}
+              >
+                {tr('cal_retry')}
+              </button>
+            )}
+            <button
+              type="button"
+              className="dd-cancel"
+              data-testid="dd-cal-skip"
+              onClick={skipCalibration}
+            >
+              {tr('cal_skip')}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {!calibrationOpen && p && state.phase === 'approval' && (
         <div className="dd-proposal" data-testid="dd-approval">
           <b>
             {p.action} · {state.subject}

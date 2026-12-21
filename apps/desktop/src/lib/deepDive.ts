@@ -24,6 +24,7 @@ export interface DeepDiveAnnotation {
 export interface DeepDiveOverlayPayload {
   id?: string | null;
   text?: string;
+  heard_text?: string;
   xy?: [number, number];
   x?: number;
   y?: number;
@@ -71,6 +72,9 @@ export type DiveState = {
   profiles?: { id: string; name: string }[];
   profile?: string;
   text?: string;
+  heard_text?: string;
+  has_voice_profile?: boolean;
+  system_audio_peak?: number;
 };
 
 const TERMINAL_ORB_PHASES = new Set([
@@ -102,8 +106,12 @@ export function resolveOrbStatusLabel(
 
 const NOISE_TAG_RE = /\[(?:noise|music|inaudible|silence|blank_audio|crosstalk|overlap)\]/giu;
 const STRAY_FILLER_RE = /^(?:u+h+|u+m+|e+|er+|a+h+|h+m+|m+|э+|а+|м+|гм)$/iu;
+const WHISPER_SILENCE_HALLUCINATION_RE =
+  /^(?:thank(?:s|\s+you)(?:\s+(?:so|very)\s+much)?(?:\s+for\s+watching)?|thanks\s+for\s+watching[\s,!.]*(?:please\s+)?subscribe|please\s+subscribe(?:\s+to\s+(?:my|our)\s+channel)?|subscribe|bye(?:\s+bye)?|applause|laughter|music|you|спасибо\s+за\s+просмотр|продолжение\s+следует|подписывайтесь(?:\s+на\s+канал)?|подпишись|до\s+свидания)$/iu;
+const WHISPER_SUBTITLE_ARTIFACT_RE =
+  /(?:subtitles\s+by|captions\s+by|transcribed\s+by|translated\s+by|amara\.org|продолжение\s+следует|субтитры\s+(?:сделал|создавал|подготовил|добавил|от)|редактор\s+субтитров|^субтитры\b)/iu;
 
-export function isNoiseTranscript(text: string): boolean {
+export function isNoiseTranscript(text: string, durationMs?: number): boolean {
   const trimmed = text.trim();
   if (!trimmed) return true;
   const withoutTags = trimmed.replace(NOISE_TAG_RE, ' ').trim();
@@ -113,6 +121,25 @@ export function isNoiseTranscript(text: string): boolean {
   const normalizedWord = withoutTags.replace(/[\p{P}\p{S}\s]+/gu, '');
   if (!normalizedWord) return true;
   if (!/\s/u.test(withoutTags) && STRAY_FILLER_RE.test(normalizedWord)) return true;
+  const normalizedPhrase = withoutTags
+    .replace(/[\p{P}\p{S}]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (WHISPER_SUBTITLE_ARTIFACT_RE.test(withoutTags) || WHISPER_SUBTITLE_ARTIFACT_RE.test(normalizedPhrase)) {
+    return true;
+  }
+  if (WHISPER_SILENCE_HALLUCINATION_RE.test(normalizedPhrase)) {
+    return true;
+  }
+  if (
+    typeof durationMs === 'number' &&
+    Number.isFinite(durationMs) &&
+    durationMs > 0 &&
+    durationMs < 240 &&
+    /^(?:ok|okay|yeah|hi|hey)$/iu.test(normalizedPhrase)
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -233,8 +260,8 @@ export function isFreshClickPulse(
 
 // Snappy turn boundary without cutting mid-sentence during brief pauses.
 export function acousticEnd(speechMs: number, weakTail: boolean, pauses: number) {
-  if (speechMs < 650 || weakTail || pauses > 0) return 1100;
-  return 850;
+  if (speechMs < 550 || weakTail || pauses > 0) return 740;
+  return 520;
 }
 
 export function reviewSpeech(text: string, uncertain = false): 'repeat' | 'continue' | 'review' {

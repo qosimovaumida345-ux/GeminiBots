@@ -5630,6 +5630,102 @@ pub fn send_unicode_text_global(text: &str) -> Result<()> {
     }
 }
 
+pub fn send_unicode_text_paced(text: &str) -> Result<()> {
+    #[cfg(windows)]
+    {
+        return win32_desktop::send_unicode_text_paced_impl(text);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        Err(anyhow!("Paced text injection is only supported on Windows"))
+    }
+}
+
+pub fn paste_text_preserving_clipboard(text: &str) -> Result<()> {
+    #[cfg(windows)]
+    {
+        return win32_desktop::paste_text_preserving_clipboard_impl(text);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        Err(anyhow!("Clipboard-safe paste is only supported on Windows"))
+    }
+}
+
+pub fn bring_window_to_foreground_for_input(hwnd: isize) -> bool {
+    #[cfg(windows)]
+    {
+        return win32_desktop::bring_window_to_foreground_for_input_impl(hwnd);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        false
+    }
+}
+
+pub fn capture_point_patch_signature(px: i32, py: i32, radius: i32) -> Option<Vec<u8>> {
+    #[cfg(windows)]
+    {
+        return win32_desktop::capture_point_patch_signature_impl(px, py, radius);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (px, py, radius);
+        None
+    }
+}
+
+const PATCH_CELL_DELTA_THRESHOLD: u8 = 8;
+
+/// Computes the fraction (`0.0..=1.0`) of downsampled patch cells that changed meaningfully.
+pub fn patch_diff_ratio(a: &[u8], b: &[u8]) -> f32 {
+    if a.is_empty() || a.len() != b.len() {
+        return 0.0;
+    }
+    let changed = a
+        .iter()
+        .zip(b.iter())
+        .filter(|(&x, &y)| x.abs_diff(y) >= PATCH_CELL_DELTA_THRESHOLD)
+        .count();
+    (changed as f32) / (a.len() as f32)
+}
+
+pub fn hamming_u64(a: u64, b: u64) -> u32 {
+    (a ^ b).count_ones()
+}
+
+/// Decodes a JPEG/image data URL (or raw base64) and computes its 64-bit 8x8 dHash.
+pub fn compute_jpeg_dhash(data_url: &str) -> Option<u64> {
+    let trimmed = data_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let b64_payload = if let Some((_, rest)) = trimmed.split_once(";base64,") {
+        rest
+    } else if trimmed.starts_with("data:") {
+        return None;
+    } else {
+        trimmed
+    };
+    let bytes = B64.decode(b64_payload.trim()).ok()?;
+    let img = image::load_from_memory(&bytes).ok()?;
+    let rgba = img.to_rgba8();
+    Some(compute_dhash_8x8_rgba(rgba.as_raw(), rgba.width(), rgba.height()))
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn read_clipboard_unicode_for_test() -> Result<String> {
+    win32_desktop::read_clipboard_unicode_impl()
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn write_clipboard_unicode_for_test(text: &str) -> Result<()> {
+    win32_desktop::write_clipboard_unicode_impl(text)
+}
+
 pub fn send_hotkey_global(keys: &[String]) -> Result<()> {
     #[cfg(windows)]
     {
@@ -9034,6 +9130,217 @@ mod win32_desktop {
         }
         flush_batch(&mut batch)?;
         Ok(())
+    }
+
+    pub(super) fn send_unicode_text_paced_impl(text: &str) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let flush_inputs = |inputs: &mut Vec<INPUT>| -> Result<()> {
+            if inputs.is_empty() {
+                return Ok(());
+            }
+            let sent = unsafe {
+                SendInput(
+                    inputs.len() as u32,
+                    inputs.as_ptr(),
+                    std::mem::size_of::<INPUT>() as i32,
+                )
+            };
+            if sent == 0 {
+                return Err(format_win32_input_error("Paced Unicode SendInput"));
+            }
+            inputs.clear();
+            Ok(())
+        };
+
+        let norm = text.replace("\r\n", "\n").replace('\r', "\n");
+        let mut chunk: Vec<INPUT> = Vec::with_capacity(16);
+        let mut chunk_chars = 0usize;
+        let mut utf16_buf = [0u16; 2];
+
+        for ch in norm.chars() {
+            if ch == '\n' || ch == '\t' {
+                if !chunk.is_empty() {
+                    flush_inputs(&mut chunk)?;
+                    chunk_chars = 0;
+                    std::thread::sleep(Duration::from_millis(8));
+                }
+                let vk = if ch == '\n' { VK_RETURN } else { VK_TAB };
+                let mut key_pair = vec![make_vk_input(vk, false), make_vk_input(vk, true)];
+                flush_inputs(&mut key_pair)?;
+                std::thread::sleep(Duration::from_millis(8));
+                continue;
+            }
+            for &mut unit in ch.encode_utf16(&mut utf16_buf) {
+                chunk.push(make_unicode_input(unit, false));
+                chunk.push(make_unicode_input(unit, true));
+            }
+            chunk_chars += 1;
+            if chunk_chars >= 4 {
+                flush_inputs(&mut chunk)?;
+                chunk_chars = 0;
+                std::thread::sleep(Duration::from_millis(8));
+            }
+        }
+        if !chunk.is_empty() {
+            flush_inputs(&mut chunk)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn paste_text_preserving_clipboard_impl(text: &str) -> Result<()> {
+        struct ClipboardRestoreGuard {
+            previous: Option<String>,
+        }
+        impl Drop for ClipboardRestoreGuard {
+            fn drop(&mut self) {
+                if let Some(ref prev) = self.previous {
+                    let _ = write_clipboard_unicode_impl(prev);
+                }
+            }
+        }
+
+        let has_unicode = unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT_ID) != 0 };
+        let previous = if has_unicode {
+            read_clipboard_unicode_impl().ok()
+        } else {
+            None
+        };
+        write_clipboard_unicode_impl(text)?;
+        let _restore_guard = ClipboardRestoreGuard { previous };
+        send_hotkey_combo(&["ctrl".into(), "v".into()])?;
+        std::thread::sleep(Duration::from_millis(65));
+        Ok(())
+    }
+
+    pub(super) fn bring_window_to_foreground_for_input_impl(raw_hwnd: isize) -> bool {
+        if raw_hwnd == 0 {
+            return false;
+        }
+        let hwnd = raw_hwnd as HWND;
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return false;
+            }
+            if IsIconic(hwnd) != 0 {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            for attempt in 0..3 {
+                bring_window_foreground_with_attach(hwnd);
+                if GetForegroundWindow() == hwnd {
+                    return true;
+                }
+                if attempt < 2 {
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+            }
+            GetForegroundWindow() == hwnd
+        }
+    }
+
+    pub(super) fn capture_point_patch_signature_impl(
+        px: i32,
+        py: i32,
+        radius: i32,
+    ) -> Option<Vec<u8>> {
+        const GRID_W: usize = 32;
+        const GRID_H: usize = 24;
+        let r = radius.clamp(16, 320);
+        unsafe {
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+            let left = px.saturating_sub(r).clamp(vx, vx + vw - 1);
+            let top = py.saturating_sub(r).clamp(vy, vy + vh - 1);
+            let right = px.saturating_add(r).clamp(left + 1, vx + vw);
+            let bottom = py.saturating_add(r).clamp(top + 1, vy + vh);
+            let w = (right - left).max(1) as u32;
+            let h = (bottom - top).max(1) as u32;
+
+            let hdc_screen = GetDC(ptr::null_mut());
+            if hdc_screen.is_null() {
+                return None;
+            }
+            let mem_dc = CreateCompatibleDC(hdc_screen);
+            if mem_dc.is_null() {
+                ReleaseDC(ptr::null_mut(), hdc_screen);
+                return None;
+            }
+            let bmp = CreateCompatibleBitmap(hdc_screen, w as i32, h as i32);
+            if bmp.is_null() {
+                DeleteDC(mem_dc);
+                ReleaseDC(ptr::null_mut(), hdc_screen);
+                return None;
+            }
+            let old = SelectObject(mem_dc, bmp);
+            let blt_ok = BitBlt(
+                mem_dc,
+                0,
+                0,
+                w as i32,
+                h as i32,
+                hdc_screen,
+                left,
+                top,
+                SRCCOPY,
+            );
+            let mut sig = None;
+            if blt_ok != 0 {
+                let mut bmi: BITMAPINFO = std::mem::zeroed();
+                bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                bmi.bmiHeader.biWidth = w as i32;
+                bmi.bmiHeader.biHeight = -(h as i32);
+                bmi.bmiHeader.biPlanes = 1;
+                bmi.bmiHeader.biBitCount = 32;
+                bmi.bmiHeader.biCompression = BI_RGB;
+                let mut bgrx = vec![0u8; (w as usize) * (h as usize) * 4];
+                let rows = GetDIBits(
+                    mem_dc,
+                    bmp,
+                    0,
+                    h,
+                    bgrx.as_mut_ptr() as *mut _,
+                    &mut bmi,
+                    DIB_RGB_COLORS,
+                );
+                if rows > 0 {
+                    let wu = w as usize;
+                    let hu = h as usize;
+                    let mut out = vec![0u8; GRID_W * GRID_H];
+                    for gy in 0..GRID_H {
+                        let y0 = (gy * hu) / GRID_H;
+                        let y1 = (((gy + 1) * hu) / GRID_H).max(y0 + 1).min(hu);
+                        for gx in 0..GRID_W {
+                            let x0 = (gx * wu) / GRID_W;
+                            let x1 = (((gx + 1) * wu) / GRID_W).max(x0 + 1).min(wu);
+                            let mut sum = 0u32;
+                            let mut cnt = 0u32;
+                            for yy in y0..y1 {
+                                let row_off = yy * wu * 4;
+                                for xx in x0..x1 {
+                                    let idx = row_off + xx * 4;
+                                    let b = bgrx[idx] as u32;
+                                    let g = bgrx[idx + 1] as u32;
+                                    let r_c = bgrx[idx + 2] as u32;
+                                    sum += (77 * r_c + 150 * g + 29 * b) >> 8;
+                                    cnt += 1;
+                                }
+                            }
+                            out[gy * GRID_W + gx] = if cnt > 0 { (sum / cnt) as u8 } else { 0 };
+                        }
+                    }
+                    sig = Some(out);
+                }
+            }
+            SelectObject(mem_dc, old);
+            DeleteObject(bmp);
+            DeleteDC(mem_dc);
+            ReleaseDC(ptr::null_mut(), hdc_screen);
+            sig
+        }
     }
 
     pub(super) fn make_vk_input(vk: u16, key_up: bool) -> INPUT {
@@ -13035,5 +13342,34 @@ mod tests {
         assert_eq!(telem["vision_skips"], 2);
         assert_eq!(telem["uia_vision_skips"], 1);
         assert_eq!(telem["dhash_dedup_hits"], 1);
+    }
+
+    #[test]
+    fn patch_diff_ratio_and_jpeg_dhash_helpers_work() {
+        assert_eq!(patch_diff_ratio(&[], &[]), 0.0);
+        assert_eq!(patch_diff_ratio(&[100, 100], &[100]), 0.0);
+        assert_eq!(patch_diff_ratio(&[100, 100, 100, 100], &[100, 104, 96, 107]), 0.0);
+        assert_eq!(patch_diff_ratio(&[100, 100, 100, 100], &[100, 100, 100, 140]), 0.25);
+        assert_eq!(patch_diff_ratio(&[0, 0], &[255, 255]), 1.0);
+
+        let mut rgba_a = vec![0u8; 32 * 16 * 4];
+        let mut rgba_b = vec![0u8; 32 * 16 * 4];
+        for y in 0..16usize {
+            for x in 0..32usize {
+                let i = (y * 32 + x) * 4;
+                let va = ((x * 7) as u8).min(255);
+                let vb = (255usize.saturating_sub(x * 7)) as u8;
+                rgba_a[i..i + 4].copy_from_slice(&[va, va, va, 255]);
+                rgba_b[i..i + 4].copy_from_slice(&[vb, vb, vb, 255]);
+            }
+        }
+        let (url_a, _, _, _) = encode_rgba_to_skydive_jpeg_data_url(&rgba_a, 32, 16, 32, 85).unwrap();
+        let (url_b, _, _, _) = encode_rgba_to_skydive_jpeg_data_url(&rgba_b, 32, 16, 32, 85).unwrap();
+        let ha = compute_jpeg_dhash(&url_a).expect("valid jpeg dhash a");
+        let hb = compute_jpeg_dhash(&url_b).expect("valid jpeg dhash b");
+        assert_eq!(hamming_u64(ha, ha), 0);
+        assert!(hamming_u64(ha, hb) > 20);
+        assert_eq!(compute_jpeg_dhash("not-an-image"), None);
+        assert_eq!(compute_jpeg_dhash("data:image/jpeg;base64,!!!"), None);
     }
 }

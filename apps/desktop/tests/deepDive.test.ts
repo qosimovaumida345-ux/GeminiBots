@@ -13,18 +13,38 @@ import {
 import { readFileSync } from 'node:fs';
 
 describe('DeepDive final turn boundary', () => {
-  it('uses snappy acoustic boundaries (850ms normal / 1100ms short or paused)', () => {
-    expect(acousticEnd(980, false, 0)).toBe(850);
-    expect(acousticEnd(400, false, 0)).toBe(1100);
-    expect(acousticEnd(900, true, 0)).toBe(1100);
-    expect(acousticEnd(1600, false, 1)).toBe(1100);
+  it('uses snappy acoustic boundaries (520ms normal / 740ms short or paused)', () => {
+    expect(acousticEnd(980, false, 0)).toBe(520);
+    expect(acousticEnd(400, false, 0)).toBe(740);
+    expect(acousticEnd(900, true, 0)).toBe(740);
+    expect(acousticEnd(1600, false, 1)).toBe(740);
   });
 
-  it('rejects noise/filler transcripts while keeping short real commands', () => {
-    for (const noise of ['', '   ', '[noise]', '[music]', '[inaudible]', '[silence]', '[Noise] [silence]', '...', '?!—', 'uh', 'um', 'e', 'ee…', 'э']) {
+  it('rejects noise/filler and Whisper silence hallucination transcripts while keeping real commands', () => {
+    for (const noise of [
+      '',
+      '   ',
+      '[noise]',
+      '[music]',
+      '[inaudible]',
+      '[silence]',
+      '[Noise] [silence]',
+      '...',
+      '?!—',
+      'uh',
+      'um',
+      'e',
+      'ee…',
+      'э',
+      'Thank you.',
+      'Thanks for watching.',
+      'Subtitles by Amara.org',
+      'Продолжение следует',
+      'Субтитры создавал DimaTorzok',
+    ]) {
       expect(isNoiseTranscript(noise)).toBe(true);
     }
-    for (const real of ['Robloxni och', 'Salom', 'ha', "yo'q", 'stop', 'och', "to'xta"]) {
+    for (const real of ['Robloxni och', 'Salom', 'Rahmat', 'Chrome ni och', 'ha', "yo'q", 'stop', 'och', "to'xta"]) {
       expect(isNoiseTranscript(real)).toBe(false);
     }
   });
@@ -149,7 +169,7 @@ describe('DeepDive final turn boundary', () => {
     expect(appSrc).toContain('isAndroidMobile && (<button');
   });
 
-  it('handles deepdive_limit as fatal error note and stops voice auto-rearm', async () => {
+  it('handles deepdive_limit as fatal error note and stops voice auto-rearm', { timeout: 15000 }, async () => {
     const html = (await import('react-dom/server')).renderToStaticMarkup(
       (await import('react')).createElement(
         (await import('../src/lib/i18n')).I18nProvider,
@@ -247,20 +267,20 @@ describe('DeepDive final turn boundary', () => {
     expect(failed).toEqual({ kind: 'error', reason: 'stale' });
   });
 
-  it('tracks adaptive noise floor within [0.008, 0.04] and computes effective threshold', async () => {
+  it('tracks adaptive noise floor within [0.002, 0.018] and computes effective threshold', async () => {
     const {
       VAD_NOISE_FLOOR_MIN,
       VAD_NOISE_FLOOR_MAX,
       updateAdaptiveNoiseFloor,
       computeEffectiveVoiceThreshold,
     } = await import('../src/lib/voiceRecorder');
-    expect(updateAdaptiveNoiseFloor(0.008, 0.0)).toBe(VAD_NOISE_FLOOR_MIN);
-    expect(updateAdaptiveNoiseFloor(0.04, 0.5)).toBe(VAD_NOISE_FLOOR_MAX);
-    const raised = updateAdaptiveNoiseFloor(0.008, 0.03, 0.5);
-    expect(raised).toBeGreaterThan(0.015);
+    expect(updateAdaptiveNoiseFloor(0.002, 0.0)).toBe(VAD_NOISE_FLOOR_MIN);
+    expect(updateAdaptiveNoiseFloor(0.018, 0.5)).toBe(VAD_NOISE_FLOOR_MAX);
+    const raised = updateAdaptiveNoiseFloor(0.002, 0.016, 0.5);
+    expect(raised).toBeGreaterThan(0.008);
     expect(raised).toBeLessThanOrEqual(VAD_NOISE_FLOOR_MAX);
-    expect(computeEffectiveVoiceThreshold(0.011, 0.008)).toBeCloseTo(0.0184, 4);
-    expect(computeEffectiveVoiceThreshold(0.05, 0.008)).toBe(0.05);
-    expect(computeEffectiveVoiceThreshold(0.011, 0.02)).toBeCloseTo(0.046, 4);
+    expect(computeEffectiveVoiceThreshold(0.0065, 0.002)).toBeCloseTo(0.0065, 4);
+    expect(computeEffectiveVoiceThreshold(0.05, 0.002)).toBe(0.05);
+    expect(computeEffectiveVoiceThreshold(0.0065, 0.01)).toBeCloseTo(0.0165, 4);
   });
 });

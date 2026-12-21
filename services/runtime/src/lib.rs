@@ -41,4 +41,5 @@ pub mod terminal_ws;
 pub mod tools;
 pub mod vault;
 pub mod voice;
+pub mod wasapi_meter;
 pub mod worktree;

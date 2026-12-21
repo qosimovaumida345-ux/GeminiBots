@@ -5,6 +5,7 @@ export interface RecordedVoiceClip {
   format?: 'wav' | 'webm' | string;
   durationMs: number;
   peakLevel?: number;
+  pcm16kSamples?: Float32Array;
 }
 
 export interface ActiveVoiceCapture {
@@ -34,19 +35,14 @@ export function normalizeSoftVoiceSamples(samples: Float32Array): Float32Array {
   return out;
 }
 
-function downsampleTo16kPcm16(samples: Float32Array, sourceRate: number): Int16Array {
+export function downsampleTo16kFloat(samples: Float32Array, sourceRate: number): Float32Array {
   const targetRate = 16000;
   if (sourceRate === targetRate) {
-    const out = new Int16Array(samples.length);
-    for (let i = 0; i < samples.length; i++) {
-      const clamped = Math.max(-1, Math.min(1, samples[i]));
-      out[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
-    }
-    return out;
+    return samples;
   }
   const ratio = sourceRate / targetRate;
   const outLength = Math.max(1, Math.round(samples.length / ratio));
-  const out = new Int16Array(outLength);
+  const out = new Float32Array(outLength);
   for (let i = 0; i < outLength; i++) {
     const start = Math.floor(i * ratio);
     const end = Math.min(samples.length, Math.floor((i + 1) * ratio));
@@ -56,11 +52,57 @@ function downsampleTo16kPcm16(samples: Float32Array, sourceRate: number): Int16A
       sum += samples[j];
       count++;
     }
-    const avg = count > 0 ? sum / count : samples[Math.min(start, samples.length - 1)] || 0;
-    const clamped = Math.max(-1, Math.min(1, avg));
+    out[i] = count > 0 ? sum / count : samples[Math.min(start, samples.length - 1)] || 0;
+  }
+  return out;
+}
+
+function floatToPcm16(samples: Float32Array): Int16Array {
+  const out = new Int16Array(samples.length);
+  for (let i = 0; i < samples.length; i++) {
+    const clamped = Math.max(-1, Math.min(1, samples[i]));
     out[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
   }
   return out;
+}
+
+export function trimSpeechSilence(samples16k: Float32Array, sampleRate = 16000): Float32Array {
+  if (samples16k.length === 0) return samples16k;
+  const frameLen = Math.max(1, Math.round(sampleRate * 0.01));
+  const numFrames = Math.ceil(samples16k.length / frameLen);
+  const frameRms = new Float32Array(numFrames);
+  let peakRms = 0;
+  for (let f = 0; f < numFrames; f++) {
+    const start = f * frameLen;
+    const end = Math.min(samples16k.length, start + frameLen);
+    let sumSq = 0;
+    for (let i = start; i < end; i++) {
+      const s = samples16k[i];
+      sumSq += s * s;
+    }
+    const rms = Math.sqrt(sumSq / Math.max(1, end - start));
+    frameRms[f] = rms;
+    if (rms > peakRms) peakRms = rms;
+  }
+  if (peakRms < 0.0001) return samples16k;
+
+  const activeGate = Math.max(0.0025, peakRms * 0.14);
+  let firstActive = -1;
+  let lastActive = -1;
+  for (let f = 0; f < numFrames; f++) {
+    if (frameRms[f] >= activeGate) {
+      if (firstActive === -1) firstActive = f;
+      lastActive = f;
+    }
+  }
+  if (firstActive === -1 || lastActive === -1) return samples16k;
+
+  const leadSamples = Math.round(sampleRate * 0.14);
+  const tailSamples = Math.round(sampleRate * 0.16);
+  const startIdx = Math.max(0, firstActive * frameLen - leadSamples);
+  const endIdx = Math.min(samples16k.length, (lastActive + 1) * frameLen + tailSamples);
+  if (endIdx <= startIdx) return samples16k;
+  return samples16k.slice(startIdx, endIdx);
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -99,13 +141,13 @@ function encodeWavBase64(pcm16: Int16Array, sampleRate = 16000): string {
 }
 
 async function openMicStreamWithFallback(): Promise<MediaStream> {
-  // Software echoCancellation/noiseSuppression on Windows drivers/headsets frequently gates out voice.
+  // Enable hardware/WebRTC AEC + NS + AGC first; fall back cleanly if driver rejects constraints.
   const presets: MediaStreamConstraints[] = [
     {
       audio: {
         channelCount: 1,
-        echoCancellation: false,
-        noiseSuppression: false,
+        echoCancellation: true,
+        noiseSuppression: true,
         autoGainControl: true,
       },
     },
@@ -282,8 +324,10 @@ export async function startVoiceCapture(): Promise<ActiveVoiceCapture> {
           );
         }
 
-        const normalized = normalizeSoftVoiceSamples(merged);
-        const pcm16 = downsampleTo16kPcm16(normalized, sampleRate);
+        const raw16k = downsampleTo16kFloat(merged, sampleRate);
+        const trimmed16k = trimSpeechSilence(raw16k, 16000);
+        const normalized = normalizeSoftVoiceSamples(trimmed16k);
+        const pcm16 = floatToPcm16(normalized);
         const wavBase64 = encodeWavBase64(pcm16, 16000);
         return {
           wavBase64,
@@ -291,6 +335,7 @@ export async function startVoiceCapture(): Promise<ActiveVoiceCapture> {
           format: 'wav',
           durationMs,
           peakLevel: peak,
+          pcm16kSamples: trimmed16k,
         };
       },
     };
@@ -378,6 +423,7 @@ export function splitVoiceSentences(text: string): string[] {
 export interface LiveVadOptions {
   oneTurn?: boolean;
   silenceThreshold?: number;
+  continueThreshold?: number;
   silenceDurationMs?: number;
   minSpeechMs?: number;
   onLevel?: (rms: number) => void;
@@ -394,12 +440,13 @@ export interface LiveVadController {
   getLevel: () => number;
   setPaused: (paused: boolean) => void;
   isPaused: () => boolean;
+  setDynamicThresholds: (next: { startThreshold: number; continueThreshold: number }) => void;
 }
 
-export const VAD_NOISE_FLOOR_MIN = 0.008;
-export const VAD_NOISE_FLOOR_MAX = 0.04;
-export const VAD_NOISE_FLOOR_MULT = 2.3;
-export const VAD_PRE_ROLL_FRAMES = 4;
+export const VAD_NOISE_FLOOR_MIN = 0.002;
+export const VAD_NOISE_FLOOR_MAX = 0.018;
+export const VAD_NOISE_FLOOR_MULT = 1.65;
+export const VAD_PRE_ROLL_FRAMES = 7;
 export const VAD_CONTINUOUS_MAX_MS = 20_000;
 
 export function updateAdaptiveNoiseFloor(current: number, rms: number, alpha = 0.08): number {
@@ -471,6 +518,68 @@ export function classifyMicError(err: unknown): MicErrorInfo {
   };
 }
 
+export async function captureAmbientNoiseFloor(durationMs = 1500): Promise<number> {
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+    throw new Error('Microphone recording is unavailable in this environment.');
+  }
+  const stream = await openMicStreamWithFallback();
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) {
+    stream.getTracks().forEach((t) => t.stop());
+    throw new Error('Web Audio API is unavailable.');
+  }
+  const audioCtx = new AudioCtx();
+  try {
+    if (audioCtx.state === 'suspended') {
+      await audioCtx.resume().catch(() => {});
+    }
+    const source = audioCtx.createMediaStreamSource(stream);
+    const processor = audioCtx.createScriptProcessor(2048, 1, 1);
+    const silentSink = audioCtx.createGain();
+    silentSink.gain.value = 0;
+
+    const rmsSamples: number[] = [];
+    processor.onaudioprocess = (ev) => {
+      const input = ev.inputBuffer.getChannelData(0);
+      let sumSq = 0;
+      for (let i = 0; i < input.length; i += 1) {
+        const s = input[i];
+        sumSq += s * s;
+      }
+      const rms = Math.sqrt(sumSq / Math.max(1, input.length));
+      if (Number.isFinite(rms) && rms >= 0) {
+        rmsSamples.push(rms);
+      }
+    };
+
+    source.connect(processor);
+    processor.connect(silentSink);
+    silentSink.connect(audioCtx.destination);
+
+    await new Promise<void>((resolve) => {
+      window.setTimeout(resolve, Math.max(200, durationMs));
+    });
+
+    try {
+      processor.disconnect();
+      source.disconnect();
+      silentSink.disconnect();
+    } catch {}
+
+    if (rmsSamples.length === 0) return VAD_NOISE_FLOOR_MIN;
+    rmsSamples.sort((a, b) => a - b);
+    const p75Idx = Math.min(rmsSamples.length - 1, Math.floor(rmsSamples.length * 0.75));
+    return Math.max(VAD_NOISE_FLOOR_MIN, Math.min(VAD_NOISE_FLOOR_MAX, rmsSamples[p75Idx]));
+  } finally {
+    stream.getTracks().forEach((t) => t.stop());
+    try {
+      await audioCtx.close();
+    } catch {}
+  }
+}
+
 export async function startLiveVadCapture(options: LiveVadOptions): Promise<LiveVadController> {
   if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
     throw new Error('Microphone recording is unavailable in this environment.');
@@ -480,8 +589,8 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
     stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         channelCount: 1,
-        echoCancellation: false,
-        noiseSuppression: false,
+        echoCancellation: true,
+        noiseSuppression: true,
         autoGainControl: true,
       },
     });
@@ -509,11 +618,12 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
   const source = audioCtx.createMediaStreamSource(stream);
   const analyser = audioCtx.createAnalyser();
   analyser.fftSize = 1024;
-  const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+  const processor = audioCtx.createScriptProcessor(2048, 1, 1);
   const silentSink = audioCtx.createGain();
   silentSink.gain.value = 0;
 
-  const silenceThreshold = options.silenceThreshold ?? 0.011;
+  let activeStartThreshold = options.silenceThreshold ?? 0.0065;
+  let activeContinueThreshold = options.continueThreshold ?? activeStartThreshold * 0.52;
   const minSpeechMs = options.minSpeechMs ?? 280;
   const sampleRate = audioCtx.sampleRate || 48000;
 
@@ -577,8 +687,10 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
     }
     const peak = computePeakAmplitude(merged);
     if (peak < 0.0002) return;
-    const normalized = normalizeSoftVoiceSamples(merged);
-    const pcm16 = downsampleTo16kPcm16(normalized, sampleRate);
+    const raw16k = downsampleTo16kFloat(merged, sampleRate);
+    const trimmed16k = trimSpeechSilence(raw16k, 16000);
+    const normalized = normalizeSoftVoiceSamples(trimmed16k);
+    const pcm16 = floatToPcm16(normalized);
     const wavBase64 = encodeWavBase64(pcm16, 16000);
     try {
       if (options.oneTurn) committed = true;
@@ -588,6 +700,7 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
         format: 'wav',
         durationMs: Math.max(1, durationMs),
         peakLevel: peak,
+        pcm16kSamples: trimmed16k,
       });
     } catch (err: any) {
       options.onError?.(err instanceof Error ? err : new Error(String(err)));
@@ -608,7 +721,13 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
 
     const now = Date.now();
     if (committed) return;
-    const effectiveThreshold = computeEffectiveVoiceThreshold(silenceThreshold, noiseFloor);
+    const startEffective = computeEffectiveVoiceThreshold(activeStartThreshold, noiseFloor);
+    // Dual-threshold hysteresis keeps quiet mid-sentence syllables and trailing words connected.
+    const continueEffective = Math.min(
+      startEffective,
+      Math.max(activeContinueThreshold, noiseFloor * 1.1),
+    );
+    const effectiveThreshold = inSpeech ? continueEffective : startEffective;
 
     if (inSpeech && options.oneTurn && now - speechStartedAt >= 18_000) {
       committed = true;
@@ -671,6 +790,19 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
         preRoll.length = 0;
       } else if (active && audioCtx.state === 'suspended') {
         void audioCtx.resume().catch(() => {});
+      }
+    },
+    setDynamicThresholds: (next: { startThreshold: number; continueThreshold: number }) => {
+      if (Number.isFinite(next.startThreshold) && next.startThreshold > 0) {
+        activeStartThreshold = Math.max(0.001, Math.min(0.2, next.startThreshold));
+      }
+      if (Number.isFinite(next.continueThreshold) && next.continueThreshold > 0) {
+        activeContinueThreshold = Math.max(
+          0.0005,
+          Math.min(activeStartThreshold, next.continueThreshold),
+        );
+      } else {
+        activeContinueThreshold = activeStartThreshold * 0.52;
       }
     },
     getLevel: () => (paused ? 0 : currentLevel),

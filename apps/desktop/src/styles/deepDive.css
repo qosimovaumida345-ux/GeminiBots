@@ -2,9 +2,13 @@
 .dd-backdrop .deepdive,.dd-backdrop .dd-orb{pointer-events:auto}
 .dd-backdrop .deepdive{width:min(440px,calc(100vw - 32px));height:88px;box-shadow:0 8px 34px #0007}
 .dd-backdrop .deepdive.has-approval{height:192px}
+.dd-backdrop .deepdive.has-calibration{height:252px}
 
 .deepdive{box-sizing:border-box;display:flex;flex-direction:column;gap:4px;width:100%;height:100%;overflow:hidden;padding:8px 12px;border-radius:22px;border:1px solid #3f5873;background:rgba(13,20,32,.95);color:#e6eef8;font:12.5px/1.35 Inter,'Segoe UI',sans-serif;color-scheme:dark;box-shadow:0 6px 26px rgba(0,8,24,.55)}
-.deepdive.has-approval{border-radius:18px;padding:9px 12px 10px}
+.deepdive.has-approval,.deepdive.has-calibration{border-radius:18px;padding:9px 12px 10px}
+.deepdive.has-heard{padding:5px 12px;gap:2px}
+.deepdive.has-heard header{min-height:26px}
+.deepdive.has-heard footer{min-height:30px}
 .deepdive header,.deepdive footer,.dd-actions,.dd-proposal-actions,.deepdive button{display:flex;align-items:center;gap:6px}
 .deepdive header{user-select:none;cursor:move;min-height:28px;flex-shrink:0}
 .deepdive header>:not(.dd-actions):not(.dd-orb){pointer-events:none}
@@ -21,6 +25,28 @@
 .dd-note{font-size:11px;line-height:1.25;color:#f2c996;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:0 2px;flex-shrink:0}
 .dd-note[data-reason="login_401"]{color:#f8b4b4}
 .dd-note[data-reason="limit_429"],.dd-note[data-reason="deepdive_limit"]{color:#fde68a}
+.dd-heard-pill{font-size:10.5px;line-height:1.2;height:15px;color:#bae6fd;background:rgba(14,34,60,.82);border:1px solid rgba(56,189,248,.32);border-radius:999px;padding:1px 8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex-shrink:0}
+.dd-gate-note{font-size:10.5px;line-height:1.2;color:#94a3b8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:0 4px;flex-shrink:0}
+
+.dd-calibration{display:flex;flex-direction:column;gap:7px;padding:8px 10px;border-radius:12px;border:1px solid rgba(56,189,248,.38);background:linear-gradient(180deg,rgba(16,30,52,.95),rgba(10,18,34,.96));color:#e6eef8;flex:1;min-height:0;overflow:hidden}
+.dd-cal-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.dd-cal-head b{font-size:12px;color:#f0f9ff;letter-spacing:-.1px}
+.dd-cal-steps{display:inline-flex;align-items:center;gap:4px}
+.dd-cal-steps i{width:14px;height:4px;border-radius:999px;background:rgba(148,163,184,.28);display:block;transition:background 180ms ease}
+.dd-cal-steps i.is-active{background:#38bdf8;box-shadow:0 0 8px rgba(56,189,248,.7)}
+.dd-cal-steps i.is-done{background:#10b981}
+.dd-cal-body{display:flex;flex-direction:column;gap:5px;font-size:11.5px;line-height:1.35;color:#cbd5e1;flex:1;min-height:0;justify-content:center}
+.dd-cal-label{font-size:10.5px;color:#93c5fd}
+.dd-cal-prompt{font-size:13px;font-weight:600;color:#f8fafc;padding:4px 8px;border-radius:8px;background:rgba(56,189,248,.1);border:1px solid rgba(56,189,248,.24)}
+.dd-cal-meter{height:6px;width:100%;border-radius:999px;background:rgba(148,163,184,.2);overflow:hidden;margin-top:2px}
+.dd-cal-meter-fill{display:block;height:100%;width:100%;border-radius:999px;background:linear-gradient(90deg,#22d3ee,#38bdf8,#10b981);transform-origin:left center;transform:scaleX(clamp(0.04,var(--dd-cal-level,0),1));transition:transform 60ms linear}
+.dd-cal-verify{font-size:12px;font-weight:600;color:#e0f2fe;padding:6px 8px;border-radius:8px;background:rgba(16,185,129,.12);border:1px solid rgba(16,185,129,.34);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dd-cal-error{font-size:11px;color:#fca5a5}
+.dd-cal-actions{display:flex;align-items:center;gap:6px;margin-top:auto}
+.dd-cal-actions button{min-height:26px;padding:0 10px;border-radius:8px;font-size:11.5px;font-weight:600}
+.dd-cal-actions button.dd-approve{background:#8dc4ff;color:#0b1f36}
+.dd-cal-actions button.dd-approve:enabled:hover{background:#bddcff}
+.dd-cal-actions button.dd-cancel{background:#233144;color:#d6e2f2}
 
 .dd-proposal{display:flex;flex-direction:column;gap:4px;padding:6px 8px;border-radius:11px;border:1px solid #355070;background:rgba(20,33,52,.92);color:#e6eef8;overflow:auto;flex:1;min-height:0}
 .dd-proposal b{color:#f5f9ff;font-size:12px}
@@ -63,15 +89,15 @@
 
 /* 4 distinct visual orb states */
 .dd-orb[data-orb-state="idle"]{filter:drop-shadow(0 2px 6px rgba(14,82,190,.42))}
-.dd-orb[data-orb-state="listening"]{filter:drop-shadow(0 0 10px rgba(56,189,248,.85));animation:dd-orb-listen 1.15s ease-in-out infinite}
+.dd-orb[data-orb-state="listening"]{filter:drop-shadow(0 0 calc(8px + var(--dd-mic-level,0) * 14px) rgba(56,189,248,calc(.68 + var(--dd-mic-level,0) * .32)));transform:scale(calc(1 + var(--dd-mic-level,0) * 0.09));transition:transform 65ms ease-out,filter 65ms ease-out;animation:dd-orb-listen 1.15s ease-in-out infinite}
 .dd-orb[data-orb-state="model"]{filter:drop-shadow(0 0 11px rgba(96,165,250,.9));animation:dd-orb-think 1.4s ease-in-out infinite}
 .dd-orb[data-orb-state="action"]{filter:drop-shadow(0 0 12px rgba(38,129,245,.95))}
 
-.dd-orb[data-orb-state="listening"]::after{content:'';position:absolute;inset:1px;border-radius:50%;border:2px solid rgba(72,202,255,.78);animation:dd-orb-ring 1.15s ease-out infinite;pointer-events:none}
+.dd-orb[data-orb-state="listening"]::after{content:'';position:absolute;inset:1px;border-radius:50%;border:2px solid rgba(72,202,255,calc(.58 + var(--dd-mic-level,0) * .42));scale:calc(0.92 + var(--dd-mic-level,0) * 0.24);animation:dd-orb-ring 1.15s ease-out infinite;pointer-events:none}
 .dd-orb[data-orb-state="model"]::after{content:'';position:absolute;inset:2px;border-radius:50%;border:2px solid transparent;border-top-color:#9be3fb;border-right-color:#38bdf8;animation:dd-orb-spin .9s linear infinite;pointer-events:none}
 .dd-orb[data-orb-state="action"]::after{content:'';position:absolute;inset:1px;border-radius:50%;border:2px solid rgba(56,189,248,.92);pointer-events:none}
 
-@keyframes dd-orb-listen{0%,100%{transform:scale(1)}50%{transform:scale(1.05)}}
+@keyframes dd-orb-listen{0%,100%{scale:1}50%{scale:1.03}}
 @keyframes dd-orb-think{0%,100%{transform:scale(1)}50%{transform:scale(.96)}}
 @keyframes dd-orb-ring{0%{transform:scale(.88);opacity:.9}100%{transform:scale(1.18);opacity:0}}
 @keyframes dd-orb-spin{to{transform:rotate(360deg)}}
@@ -85,7 +111,8 @@
 }
 
 html.skydive-window-mode .deepdive{border-radius:24px;background:rgba(13,22,36,.94);border:1px solid #446586}
-html.skydive-window-mode .deepdive.has-approval{border-radius:18px}
+html.skydive-window-mode .deepdive.has-approval,
+html.skydive-window-mode .deepdive.has-calibration{border-radius:18px}
 html.skydive-window-mode .deepdive footer{border-radius:18px}
 
 /* Crisp floating on-screen DeepDive annotations (no rectangular chat/answer panel) */

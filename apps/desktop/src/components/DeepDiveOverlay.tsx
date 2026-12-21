@@ -537,6 +537,10 @@ export const DeepDiveOverlay: React.FC<DeepDiveOverlayProps> = ({
     const vw = Math.max(1, dims.width);
     const vh = Math.max(1, dims.height);
     const fallbackText = sanitizeDeepDiveDisplayText(payload.annotation?.text ?? payload.text ?? '');
+    const rawHeard = sanitizeDeepDiveDisplayText(payload.heard_text ?? '');
+    const heardLabel = rawHeard
+      ? (/^(?:Siz|You|Вы):\s/i.test(rawHeard) ? rawHeard : `Siz: ${rawHeard}`)
+      : '';
     const orbState = toOrbState(payload.orb_state);
     const showOrb = Boolean(payload.orb || payload.follow || showPulse);
     const statusLabel = showOrb
@@ -602,6 +606,7 @@ export const DeepDiveOverlay: React.FC<DeepDiveOverlayProps> = ({
       vh,
       orbState,
       statusLabel,
+      heardLabel,
       showOrb,
       orbSize,
       orbX,
@@ -612,9 +617,9 @@ export const DeepDiveOverlay: React.FC<DeepDiveOverlayProps> = ({
 
   if (!payload || !view) return null;
 
-  const { vw, vh, orbState, statusLabel, showOrb, orbSize, orbX, orbY, marks } = view;
+  const { vw, vh, orbState, statusLabel, heardLabel, showOrb, orbSize, orbX, orbY, marks } = view;
   const hasVisibleMarks = marks.length > 0;
-  if (!showOrb && !hasVisibleMarks) return null;
+  if (!showOrb && !hasVisibleMarks && !heardLabel) return null;
 
   const arrowDefs: Array<{ id: string; color: string }> = [];
   const svgElements: React.ReactNode[] = [];
@@ -938,6 +943,15 @@ export const DeepDiveOverlay: React.FC<DeepDiveOverlayProps> = ({
               {statusLabel}
             </span>
           )}
+          {heardLabel && (
+            <span
+              className={`dd-overlay-heard-pill ${statusLabel ? 'has-status' : ''}`}
+              data-testid="deepdive-overlay-heard-text"
+              dir="auto"
+            >
+              {heardLabel}
+            </span>
+          )}
           {showPulse && clickAtMs !== null && (
             <>
               <span
@@ -953,6 +967,16 @@ export const DeepDiveOverlay: React.FC<DeepDiveOverlayProps> = ({
               />
             </>
           )}
+        </div>
+      )}
+      {!showOrb && heardLabel && (
+        <div
+          className="dd-overlay-heard-pill is-standalone"
+          data-testid="deepdive-overlay-heard-text"
+          dir="auto"
+          style={{ left: Math.round(vw / 2), top: 96 }}
+        >
+          {heardLabel}
         </div>
       )}
     </div>

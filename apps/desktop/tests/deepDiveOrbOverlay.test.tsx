@@ -4,7 +4,12 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { DeepDiveOverlay, readDeepDivePreviewFromSearch } from '../src/components/DeepDiveOverlay';
 import { DeepDiveInk } from '../src/components/DeepDiveInk';
-import { DeepDiveWindow, runDeepDiveVoiceTurn } from '../src/components/DeepDiveWindow';
+import {
+  DeepDiveWindow,
+  evaluatePreUploadSpeakerGate,
+  runDeepDiveVoiceTurn,
+} from '../src/components/DeepDiveWindow';
+import { buildVoiceProfile, extractVoiceFeatures } from '../src/lib/voiceProfile';
 import { ComputerOverlay } from '../src/components/ComputerOverlay';
 import { I18nProvider } from '../src/lib/i18n';
 import type { RuntimeApiClient } from '../src/lib/runtime';
@@ -346,6 +351,7 @@ describe('DeepDive orb & OpenSky overlay integration', () => {
 
     let audioCounted = 0;
     let submittingCount = 0;
+    let heardTranscript = '';
     const ok = await runDeepDiveVoiceTurn({
       client: mockClient,
       id: 't1',
@@ -356,12 +362,16 @@ describe('DeepDive orb & OpenSky overlay integration', () => {
       onAudioCount: () => {
         audioCounted += 1;
       },
+      onTranscript: (text) => {
+        heardTranscript = text;
+      },
       onSubmitting: () => {
         submittingCount += 1;
       },
     });
     expect(ok.kind).toBe('submitted');
     expect(audioCounted).toBe(1);
+    expect(heardTranscript).toBe('Robloxni och');
     expect(submittingCount).toBe(1);
     expect(calls).toEqual([
       { op: 'audio', payload: { id: 't1', lang: 'uz', audio: 'UklGRg==' } },
@@ -576,5 +586,86 @@ describe('DeepDive orb & OpenSky overlay integration', () => {
       />,
     );
     expect(badHtml).toBe('');
+  });
+
+  it('renders heard_text pill, calibration wizard via ?dd_calibrate=1, and blocks speaker bleed with zero STT call', async () => {
+    const overlayHeard = renderToStaticMarkup(
+      <DeepDiveOverlay
+        viewport={{ width: 1280, height: 720, scaleFactor: 1 }}
+        initialPayload={{
+          id: 't-heard',
+          orb: true,
+          orb_state: 'model',
+          status_label: 'Thinking',
+          heard_text: 'Chrome ni och',
+        }}
+      />,
+    );
+    expect(overlayHeard).toContain('data-testid="deepdive-overlay-heard-text"');
+    expect(overlayHeard).toContain('Siz: Chrome ni och');
+
+    const windowHeard = renderToStaticMarkup(
+      <I18nProvider>
+        <DeepDiveWindow
+          initialState={{ id: 't-heard', phase: 'thinking', heard_text: 'Chrome ni och' }}
+          initialExpanded
+        />
+      </I18nProvider>,
+    );
+    expect(windowHeard).toContain('data-testid="deepdive-heard-text"');
+    expect(windowHeard).toContain('You: Chrome ni och');
+    expect(windowHeard).toContain('data-testid="deepdive-calibrate"');
+
+    // ?dd_calibrate=1 preview opens Calibration Wizard card cleanly without runtime 43111.
+    const origWin = (globalThis as any).window;
+    (globalThis as any).window = {
+      location: { search: '?window=skydive&dd_calibrate=1' },
+    };
+    try {
+      const calHtml = renderToStaticMarkup(
+        <I18nProvider>
+          <DeepDiveWindow />
+        </I18nProvider>,
+      );
+      expect(calHtml).toContain('has-calibration');
+      expect(calHtml).toContain('data-testid="dd-calibration"');
+      expect(calHtml).toContain('Salom DeepDive, meni eshityapsanmi?');
+      expect(calHtml).toContain('data-testid="dd-cal-skip"');
+    } finally {
+      if (origWin === undefined) delete (globalThis as any).window;
+      else (globalThis as any).window = origWin;
+    }
+
+    // Speaker-bleed gate calls audio_meter only and makes zero STT ('audio') calls.
+    const synthTone = (f0: number, amp: number) => {
+      const buf = new Float32Array(16000 * 0.5);
+      for (let i = 0; i < buf.length; i += 1) {
+        const t = i / 16000;
+        buf[i] = amp * (0.6 * Math.sin(2 * Math.PI * f0 * t) + 0.4 * Math.sin(4 * Math.PI * f0 * t));
+      }
+      return buf;
+    };
+    const operatorProfile = buildVoiceProfile(0.0025, [
+      extractVoiceFeatures(synthTone(130, 0.08)),
+    ]);
+    const ops: string[] = [];
+    const mockClient = {
+      deepDive: async (op: string) => {
+        ops.push(op);
+        if (op === 'audio_meter') return { system_audio_peak: 0.22, speaker_active: true };
+        return { id: 't1', phase: 'ready', text: 'SHOULD_NOT_CALL_STT' };
+      },
+    } as unknown as RuntimeApiClient;
+
+    const bleedVerdict = await evaluatePreUploadSpeakerGate({
+      client: mockClient,
+      pcm16kSamples: synthTone(280, 0.014),
+      durationMs: 500,
+      profile: operatorProfile,
+    });
+    expect(bleedVerdict.accepted).toBe(false);
+    expect(bleedVerdict.reason).toBe('system_audio_bleed');
+    expect(ops).toEqual(['audio_meter']);
+    expect(ops).not.toContain('audio');
   });
 });
