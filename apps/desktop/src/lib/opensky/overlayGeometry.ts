@@ -47,7 +47,7 @@ export type OverlayRegion = 'top' | 'middle' | 'bottom' | 'left' | 'right';
 
 export type OrbState = 'idle' | 'listening' | 'model' | 'action';
 
-export type OverlayAnnotationKind = 'label' | 'box' | 'line' | 'answer';
+export type OverlayAnnotationKind = 'label' | 'box' | 'circle' | 'line' | 'arrow' | 'pointer' | 'answer';
 
 export type OverlayAnnotation = {
   id?: string;
@@ -55,8 +55,11 @@ export type OverlayAnnotation = {
   text?: string;
   x?: number;
   y?: number;
+  x2?: number;
+  y2?: number;
   w?: number;
   h?: number;
+  color?: string;
   region?: OverlayRegion;
   dir?: 'auto' | 'ltr' | 'rtl';
   ttl_ms?: number;
@@ -214,6 +217,34 @@ export function computeLineRect(
     top: normToPxY(rect.y, vh),
     width: normToPxX(rect.w, vw),
     height: normToPxY(rect.h, vh),
+  };
+}
+
+/**
+ * Convert an arbitrary-direction normalized segment into viewport coordinates
+ * plus a non-negative bounding rect suitable for caption placement (never clips negative dx/dy).
+ */
+export function computeVectorSegment(
+  from: NormPoint,
+  to: NormPoint,
+  vw: number,
+  vh: number,
+): { x1: number; y1: number; x2: number; y2: number; bounds: PxRect } {
+  const x1 = normToPxX(from.x, vw);
+  const y1 = normToPxY(from.y, vh);
+  const x2 = normToPxX(to.x, vw);
+  const y2 = normToPxY(to.y, vh);
+  return {
+    x1,
+    y1,
+    x2,
+    y2,
+    bounds: {
+      left: Math.min(x1, x2),
+      top: Math.min(y1, y2),
+      width: Math.abs(x2 - x1),
+      height: Math.abs(y2 - y1),
+    },
   };
 }
 

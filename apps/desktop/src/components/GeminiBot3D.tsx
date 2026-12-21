@@ -309,6 +309,70 @@ export const BOT_SHAPES: { id: BotShape; label: string; path: string }[] = [
   },
 ];
 
+export interface BotFaceMetrics {
+  eyeBaseY: number;
+  eyeSpacingHalf: number;
+  eyeScale: number;
+  maxGazeX: number;
+  maxGazeY: number;
+  browOffsetY: number;
+  blushOffsetX: number;
+  blushOffsetY: number;
+  mouthOffsetY: number;
+}
+
+const BOT_FACE_METRICS: Record<BotShape, BotFaceMetrics> = {
+  spark:         { eyeBaseY: 56, eyeSpacingHalf: 7.2,  eyeScale: 0.76, maxGazeX: 1.5, maxGazeY: 1.0, browOffsetY: 6.8, blushOffsetX: 11.4, blushOffsetY: 4.8, mouthOffsetY: 8.4 },
+  mini_bubble:   { eyeBaseY: 52, eyeSpacingHalf: 10.6, eyeScale: 0.88, maxGazeX: 2.2, maxGazeY: 1.4, browOffsetY: 8.2, blushOffsetX: 19.2, blushOffsetY: 8.2, mouthOffsetY: 11.4 },
+  mini_bloom:    { eyeBaseY: 50, eyeSpacingHalf: 10.4, eyeScale: 0.86, maxGazeX: 2.1, maxGazeY: 1.4, browOffsetY: 8.0, blushOffsetX: 18.8, blushOffsetY: 7.8, mouthOffsetY: 11.0 },
+  mini_star:     { eyeBaseY: 54, eyeSpacingHalf: 9.0,  eyeScale: 0.80, maxGazeX: 1.8, maxGazeY: 1.2, browOffsetY: 7.2, blushOffsetX: 15.6, blushOffsetY: 6.6, mouthOffsetY: 10.0 },
+  mini_kitty:    { eyeBaseY: 56, eyeSpacingHalf: 10.4, eyeScale: 0.86, maxGazeX: 2.2, maxGazeY: 1.4, browOffsetY: 8.2, blushOffsetX: 19.0, blushOffsetY: 8.2, mouthOffsetY: 11.4 },
+  mini_clover:   { eyeBaseY: 56, eyeSpacingHalf: 9.6,  eyeScale: 0.82, maxGazeX: 1.9, maxGazeY: 1.3, browOffsetY: 7.8, blushOffsetX: 17.4, blushOffsetY: 7.6, mouthOffsetY: 10.8 },
+  mini_bulb:     { eyeBaseY: 51, eyeSpacingHalf: 10.2, eyeScale: 0.86, maxGazeX: 2.1, maxGazeY: 1.4, browOffsetY: 8.0, blushOffsetX: 18.4, blushOffsetY: 7.8, mouthOffsetY: 11.2 },
+  mini_heart:    { eyeBaseY: 53, eyeSpacingHalf: 9.4,  eyeScale: 0.82, maxGazeX: 1.8, maxGazeY: 1.2, browOffsetY: 7.8, blushOffsetX: 16.8, blushOffsetY: 7.2, mouthOffsetY: 10.6 },
+  mini_totem:    { eyeBaseY: 52, eyeSpacingHalf: 9.6,  eyeScale: 0.78, maxGazeX: 1.9, maxGazeY: 1.1, browOffsetY: 7.2, blushOffsetX: 18.0, blushOffsetY: 6.4, mouthOffsetY: 9.8 },
+  orb:           { eyeBaseY: 55, eyeSpacingHalf: 11.0, eyeScale: 0.88, maxGazeX: 2.3, maxGazeY: 1.5, browOffsetY: 8.4, blushOffsetX: 19.8, blushOffsetY: 8.4, mouthOffsetY: 11.8 },
+  squircle:      { eyeBaseY: 55, eyeSpacingHalf: 11.2, eyeScale: 0.88, maxGazeX: 2.3, maxGazeY: 1.5, browOffsetY: 8.4, blushOffsetX: 20.2, blushOffsetY: 8.4, mouthOffsetY: 11.8 },
+  pebble:        { eyeBaseY: 55, eyeSpacingHalf: 11.4, eyeScale: 0.88, maxGazeX: 2.4, maxGazeY: 1.4, browOffsetY: 8.2, blushOffsetX: 20.6, blushOffsetY: 8.2, mouthOffsetY: 11.6 },
+  capsule:       { eyeBaseY: 55, eyeSpacingHalf: 10.0, eyeScale: 0.84, maxGazeX: 2.0, maxGazeY: 1.4, browOffsetY: 8.0, blushOffsetX: 17.6, blushOffsetY: 8.0, mouthOffsetY: 11.4 },
+  gem:           { eyeBaseY: 55, eyeSpacingHalf: 10.8, eyeScale: 0.86, maxGazeX: 2.2, maxGazeY: 1.4, browOffsetY: 8.2, blushOffsetX: 19.4, blushOffsetY: 8.0, mouthOffsetY: 11.4 },
+  crystal:       { eyeBaseY: 55, eyeSpacingHalf: 9.8,  eyeScale: 0.83, maxGazeX: 1.9, maxGazeY: 1.3, browOffsetY: 7.8, blushOffsetX: 17.4, blushOffsetY: 7.8, mouthOffsetY: 11.0 },
+  dome:          { eyeBaseY: 57, eyeSpacingHalf: 10.8, eyeScale: 0.88, maxGazeX: 2.2, maxGazeY: 1.5, browOffsetY: 8.2, blushOffsetX: 19.4, blushOffsetY: 8.4, mouthOffsetY: 11.8 },
+  cloud:         { eyeBaseY: 55, eyeSpacingHalf: 11.4, eyeScale: 0.88, maxGazeX: 2.4, maxGazeY: 1.5, browOffsetY: 8.2, blushOffsetX: 20.4, blushOffsetY: 8.4, mouthOffsetY: 11.6 },
+  clover:        { eyeBaseY: 55, eyeSpacingHalf: 10.6, eyeScale: 0.85, maxGazeX: 2.1, maxGazeY: 1.4, browOffsetY: 8.0, blushOffsetX: 19.0, blushOffsetY: 8.0, mouthOffsetY: 11.2 },
+  star:          { eyeBaseY: 56, eyeSpacingHalf: 8.8,  eyeScale: 0.78, maxGazeX: 1.7, maxGazeY: 1.1, browOffsetY: 7.4, blushOffsetX: 14.2, blushOffsetY: 5.4, mouthOffsetY: 9.6 },
+  teardrop:      { eyeBaseY: 62, eyeSpacingHalf: 9.8,  eyeScale: 0.84, maxGazeX: 2.0, maxGazeY: 1.3, browOffsetY: 7.8, blushOffsetX: 17.8, blushOffsetY: 7.8, mouthOffsetY: 11.2 },
+  shield:        { eyeBaseY: 53, eyeSpacingHalf: 10.2, eyeScale: 0.85, maxGazeX: 2.1, maxGazeY: 1.4, browOffsetY: 8.0, blushOffsetX: 18.2, blushOffsetY: 7.8, mouthOffsetY: 11.2 },
+  hexagon:       { eyeBaseY: 56, eyeSpacingHalf: 11.2, eyeScale: 0.88, maxGazeX: 2.3, maxGazeY: 1.5, browOffsetY: 8.2, blushOffsetX: 20.0, blushOffsetY: 8.2, mouthOffsetY: 11.4 },
+  prism:         { eyeBaseY: 57, eyeSpacingHalf: 10.0, eyeScale: 0.84, maxGazeX: 2.0, maxGazeY: 1.3, browOffsetY: 7.8, blushOffsetX: 17.6, blushOffsetY: 7.8, mouthOffsetY: 11.0 },
+  cat:           { eyeBaseY: 57, eyeSpacingHalf: 10.6, eyeScale: 0.86, maxGazeX: 2.2, maxGazeY: 1.4, browOffsetY: 8.2, blushOffsetX: 18.8, blushOffsetY: 8.0, mouthOffsetY: 11.4 },
+  fox:           { eyeBaseY: 55, eyeSpacingHalf: 10.4, eyeScale: 0.85, maxGazeX: 2.1, maxGazeY: 1.4, browOffsetY: 8.0, blushOffsetX: 18.4, blushOffsetY: 7.8, mouthOffsetY: 11.0 },
+  bunny:         { eyeBaseY: 59, eyeSpacingHalf: 10.4, eyeScale: 0.86, maxGazeX: 2.1, maxGazeY: 1.4, browOffsetY: 8.0, blushOffsetX: 18.4, blushOffsetY: 8.0, mouthOffsetY: 11.4 },
+  owl:           { eyeBaseY: 55, eyeSpacingHalf: 10.8, eyeScale: 0.88, maxGazeX: 2.2, maxGazeY: 1.4, browOffsetY: 8.2, blushOffsetX: 19.2, blushOffsetY: 8.2, mouthOffsetY: 13.8 },
+  alien:         { eyeBaseY: 54, eyeSpacingHalf: 10.8, eyeScale: 0.88, maxGazeX: 2.2, maxGazeY: 1.4, browOffsetY: 8.2, blushOffsetX: 19.2, blushOffsetY: 8.2, mouthOffsetY: 11.6 },
+  robot:         { eyeBaseY: 56, eyeSpacingHalf: 11.2, eyeScale: 0.88, maxGazeX: 2.3, maxGazeY: 1.5, browOffsetY: 8.4, blushOffsetX: 20.0, blushOffsetY: 8.4, mouthOffsetY: 11.8 },
+  crown:         { eyeBaseY: 63, eyeSpacingHalf: 10.2, eyeScale: 0.84, maxGazeX: 2.0, maxGazeY: 1.3, browOffsetY: 7.8, blushOffsetX: 18.6, blushOffsetY: 8.0, mouthOffsetY: 11.4 },
+  spiral:        { eyeBaseY: 55, eyeSpacingHalf: 10.8, eyeScale: 0.87, maxGazeX: 2.2, maxGazeY: 1.4, browOffsetY: 8.2, blushOffsetX: 19.4, blushOffsetY: 8.2, mouthOffsetY: 11.6 },
+  aurora_kite:   { eyeBaseY: 56, eyeSpacingHalf: 9.8,  eyeScale: 0.82, maxGazeX: 1.9, maxGazeY: 1.3, browOffsetY: 7.8, blushOffsetX: 17.0, blushOffsetY: 7.4, mouthOffsetY: 10.8 },
+  frost_flake:   { eyeBaseY: 57, eyeSpacingHalf: 9.8,  eyeScale: 0.82, maxGazeX: 1.9, maxGazeY: 1.3, browOffsetY: 7.8, blushOffsetX: 17.2, blushOffsetY: 7.6, mouthOffsetY: 10.8 },
+  nebula_orb:    { eyeBaseY: 56, eyeSpacingHalf: 11.0, eyeScale: 0.88, maxGazeX: 2.2, maxGazeY: 1.5, browOffsetY: 8.2, blushOffsetX: 19.6, blushOffsetY: 8.4, mouthOffsetY: 11.8 },
+  cyber_owl:     { eyeBaseY: 56, eyeSpacingHalf: 10.8, eyeScale: 0.86, maxGazeX: 2.2, maxGazeY: 1.4, browOffsetY: 8.2, blushOffsetX: 19.0, blushOffsetY: 8.2, mouthOffsetY: 11.6 },
+  mecha_helm:    { eyeBaseY: 55, eyeSpacingHalf: 10.6, eyeScale: 0.86, maxGazeX: 2.1, maxGazeY: 1.4, browOffsetY: 8.2, blushOffsetX: 18.8, blushOffsetY: 8.0, mouthOffsetY: 11.4 },
+  lotus_bloom:   { eyeBaseY: 55, eyeSpacingHalf: 10.8, eyeScale: 0.87, maxGazeX: 2.2, maxGazeY: 1.4, browOffsetY: 8.2, blushOffsetX: 19.2, blushOffsetY: 8.2, mouthOffsetY: 11.6 },
+  comet_drop:    { eyeBaseY: 58, eyeSpacingHalf: 10.4, eyeScale: 0.85, maxGazeX: 2.1, maxGazeY: 1.4, browOffsetY: 8.0, blushOffsetX: 18.4, blushOffsetY: 8.0, mouthOffsetY: 11.4 },
+  citadel_crest: { eyeBaseY: 57, eyeSpacingHalf: 10.8, eyeScale: 0.86, maxGazeX: 2.2, maxGazeY: 1.4, browOffsetY: 8.2, blushOffsetX: 19.2, blushOffsetY: 8.2, mouthOffsetY: 11.6 },
+  quantum_ring:  { eyeBaseY: 56, eyeSpacingHalf: 11.2, eyeScale: 0.88, maxGazeX: 2.3, maxGazeY: 1.5, browOffsetY: 8.4, blushOffsetX: 20.0, blushOffsetY: 8.4, mouthOffsetY: 11.8 },
+  valkyrie_wing: { eyeBaseY: 59, eyeSpacingHalf: 10.0, eyeScale: 0.83, maxGazeX: 1.9, maxGazeY: 1.3, browOffsetY: 7.8, blushOffsetX: 17.6, blushOffsetY: 7.8, mouthOffsetY: 11.2 },
+};
+
+export function getBotFaceMetrics(shape: BotShape): BotFaceMetrics {
+  return BOT_FACE_METRICS[shape] || BOT_FACE_METRICS.spark;
+}
+
+function clampGaze(value: number, limit: number): number {
+  return Math.max(-limit, Math.min(limit, value));
+}
+
 interface FinishPalette {
   id: BotFinish;
   label: string;
@@ -1204,18 +1268,25 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
     resolvedFinish === 'gemini_spark' ||
     resolvedFinish === 'ceramic_pearl' ||
     resolvedFinish === 'starlight_pearl';
-  const eyeBaseY =
-    shape === 'teardrop' || shape === 'mini_star'
-      ? 61
-      : shape === 'mini_heart'
-        ? 57
-        : shape === 'mini_totem'
-          ? 53
-          : shape === 'mini_bloom' || shape === 'mini_bulb'
-            ? 50
-            : 55;
-  const leftEyeX = isGlossyMiniShape ? 51 : 48;
-  const rightEyeX = isGlossyMiniShape ? 69 : 72;
+  const metrics = getBotFaceMetrics(shape);
+  const metricsRef = useRef<BotFaceMetrics>(metrics);
+  metricsRef.current = metrics;
+  const eyeBaseY = metrics.eyeBaseY;
+  const leftEyeX = 60 - metrics.eyeSpacingHalf;
+  const rightEyeX = 60 + metrics.eyeSpacingHalf;
+  const eyeBaseHalfW = (6.4 * metrics.eyeScale) / 2;
+  const visorW = Math.min(
+    54,
+    Math.max(32, (metrics.eyeSpacingHalf + eyeBaseHalfW + metrics.maxGazeX + 5.6) * 2),
+  );
+  const visorX = 60 - visorW / 2;
+  const visorH = Math.min(
+    24,
+    Math.max(16.5, 11.2 * metrics.eyeScale + metrics.maxGazeY * 2 + 6.8),
+  );
+  const visorY = eyeBaseY - visorH / 2;
+  const visorRx = visorH / 2;
+  const visorScanW = Math.max(12, visorW * 0.34);
   const santaTransform =
     shape === 'bunny'
       ? 'translate(0, 5.5) rotate(-3 60 22) scale(0.84)'
@@ -1273,13 +1344,14 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
     const onMove = (e: PointerEvent) => {
       const svg = svgRef.current;
       if (!svg) return;
+      const m = metricsRef.current;
       const rect = svg.getBoundingClientRect();
       const cx = rect.left + rect.width * 0.5;
       const cy = rect.top + rect.height * 0.5;
       const dx = Math.max(-1, Math.min(1, (e.clientX - cx) / 260));
       const dy = Math.max(-1, Math.min(1, (e.clientY - cy) / 220));
-      animRef.current.targetX = dx * 4.2;
-      animRef.current.targetY = dy * 2.8;
+      animRef.current.targetX = clampGaze(dx * m.maxGazeX, m.maxGazeX);
+      animRef.current.targetY = clampGaze(dy * m.maxGazeY, m.maxGazeY);
     };
     window.addEventListener('pointermove', onMove, { passive: true });
     return () => window.removeEventListener('pointermove', onMove);
@@ -1349,6 +1421,11 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
       const isCelebrating = celebratingRef.current;
 
       const curPalette = paletteRef.current;
+      const curMetrics = metricsRef.current;
+      const curLeftEyeX = 60 - curMetrics.eyeSpacingHalf;
+      const curRightEyeX = 60 + curMetrics.eyeSpacingHalf;
+      const curEyeBaseY = curMetrics.eyeBaseY;
+      const curMouthY = curEyeBaseY + curMetrics.mouthOffsetY;
 
       if (st.reducedMotion) {
         bodyGroupRef.current?.setAttribute('transform', 'translate(0, 0)');
@@ -1357,8 +1434,8 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
         visorGroupRef.current?.setAttribute('transform', 'translate(0, 0)');
         visorScanRef.current?.setAttribute('opacity', '0');
         shadowRef.current?.setAttribute('rx', '27');
-        leftEyeGroupRef.current?.setAttribute('transform', `translate(${leftEyeX}, ${eyeBaseY})`);
-        rightEyeGroupRef.current?.setAttribute('transform', `translate(${rightEyeX}, ${eyeBaseY})`);
+        leftEyeGroupRef.current?.setAttribute('transform', `translate(${curLeftEyeX}, ${curEyeBaseY})`);
+        rightEyeGroupRef.current?.setAttribute('transform', `translate(${curRightEyeX}, ${curEyeBaseY})`);
         santaPomGroupRef.current?.setAttribute('transform', 'rotate(0 78 12)');
         sparklesGroupRef.current?.setAttribute('opacity', '0');
         auraRingRef.current?.setAttribute('opacity', '0');
@@ -1366,7 +1443,7 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
         for (let i = 0; i < 3; i++) {
           const dot = thinkingDotRefs.current[i];
           if (dot) {
-            dot.setAttribute('cy', String(eyeBaseY + 16.6));
+            dot.setAttribute('cy', String(curMouthY));
             dot.setAttribute('opacity', i === 0 ? '1' : i === 1 ? '0.72' : '0.48');
           }
         }
@@ -1406,6 +1483,10 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
         }
       }
 
+      const gxLim = curMetrics.maxGazeX;
+      const gyLim = curMetrics.maxGazeY;
+      st.targetX = clampGaze(st.targetX, gxLim);
+      st.targetY = clampGaze(st.targetY, gyLim);
       st.curiosityTimer -= dt;
       if (st.curiosityTimer <= 0) {
         st.curiosityTimer = 2.6 + Math.random() * 3.2;
@@ -1413,33 +1494,37 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
           st.curiosityX = 0;
           st.curiosityY = 0;
         } else {
-          st.curiosityX = (Math.random() - 0.5) * 4.4;
-          st.curiosityY = (Math.random() - 0.5) * 2.2;
+          st.curiosityX = clampGaze((Math.random() - 0.5) * 2 * gxLim, gxLim);
+          st.curiosityY = clampGaze((Math.random() - 0.5) * 2 * gyLim, gyLim);
         }
       }
+      st.curiosityX = clampGaze(st.curiosityX, gxLim);
+      st.curiosityY = clampGaze(st.curiosityY, gyLim);
 
-      let desiredX = Math.abs(st.targetX) > 0.25 ? st.targetX : st.curiosityX;
-      let desiredY = Math.abs(st.targetY) > 0.25 ? st.targetY : st.curiosityY;
+      let desiredX = Math.abs(st.targetX) > 0.15 ? st.targetX : st.curiosityX;
+      let desiredY = Math.abs(st.targetY) > 0.15 ? st.targetY : st.curiosityY;
       if (m === 'sleeping') {
         desiredX = 0;
-        desiredY = 1.4;
+        desiredY = Math.min(gyLim, 0.9);
       } else if (m === 'thinking') {
-        desiredX = Math.sin(t * 2.4) * 3.8;
-        desiredY = -1.8 + Math.cos(t * 1.6) * 0.9;
+        desiredX = Math.sin(t * 2.4) * gxLim * 0.9;
+        desiredY = -gyLim * 0.65 + Math.cos(t * 1.6) * gyLim * 0.3;
       } else if (m === 'working') {
-        desiredX = Math.sin(t * 4.4) * 2.8;
-        desiredY = 0.8;
+        desiredX = Math.sin(t * 4.4) * gxLim * 0.78;
+        desiredY = gyLim * 0.4;
       } else if (m === 'waiting') {
-        desiredX = 2.2;
-        desiredY = -0.6;
+        desiredX = gxLim * 0.72;
+        desiredY = -gyLim * 0.35;
       } else if (isCelebrating || m === 'happy') {
-        desiredX = Math.sin(t * 3.2) * 1.4;
-        desiredY = -1.2;
+        desiredX = Math.sin(t * 3.2) * gxLim * 0.45;
+        desiredY = -gyLim * 0.5;
       }
+      desiredX = clampGaze(desiredX, gxLim);
+      desiredY = clampGaze(desiredY, gyLim);
 
       const lerp = 1 - Math.exp(-dt * 12);
-      st.gazeX += (desiredX - st.gazeX) * lerp;
-      st.gazeY += (desiredY - st.gazeY) * lerp;
+      st.gazeX = clampGaze(st.gazeX + (desiredX - st.gazeX) * lerp, gxLim);
+      st.gazeY = clampGaze(st.gazeY + (desiredY - st.gazeY) * lerp, gyLim);
 
       const desiredTilt =
         m === 'error'
@@ -1531,13 +1616,13 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
       );
       visorGroupRef.current?.setAttribute(
         'transform',
-        `translate(${(st.gazeX * 0.38).toFixed(2)}, ${(st.gazeY * 0.35).toFixed(2)})`,
+        `translate(${(st.gazeX * 0.3).toFixed(2)}, ${(st.gazeY * 0.25).toFixed(2)})`,
       );
 
       if (visorScanRef.current) {
         if (m === 'working' || m === 'thinking') {
           const cycle = (t * (m === 'working' ? 1.25 : 0.75)) % 1;
-          const scanX = 16 + cycle * 70;
+          const scanX = visorX - visorScanW + cycle * (visorW + visorScanW);
           visorScanRef.current.setAttribute('x', scanX.toFixed(2));
           visorScanRef.current.setAttribute('opacity', m === 'working' ? '0.92' : '0.68');
         } else {
@@ -1625,9 +1710,9 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
         shadowRef.current.setAttribute('fill-opacity', sOp);
       }
 
-      const lx = (leftEyeX + st.gazeX).toFixed(2);
-      const rx = (rightEyeX + st.gazeX).toFixed(2);
-      const ly = (eyeBaseY + st.gazeY).toFixed(2);
+      const lx = (curLeftEyeX + st.gazeX).toFixed(2);
+      const rx = (curRightEyeX + st.gazeX).toFixed(2);
+      const ly = (curEyeBaseY + st.gazeY).toFixed(2);
 
       const rightScale = m === 'waiting' ? Math.min(blinkScale, 0.45) : blinkScale;
       leftEyeGroupRef.current?.setAttribute(
@@ -1644,7 +1729,7 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
           const dot = thinkingDotRefs.current[i];
           if (dot) {
             const phase = t * 5.2 - i * 0.95;
-            const dotCy = eyeBaseY + 16.6 + Math.sin(phase) * 1.45;
+            const dotCy = curMouthY + Math.sin(phase) * 1.25;
             const dotOp = 0.42 + 0.56 * (0.5 + 0.5 * Math.sin(phase));
             dot.setAttribute('cy', dotCy.toFixed(2));
             dot.setAttribute('opacity', dotOp.toFixed(2));
@@ -1663,7 +1748,7 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
       document.removeEventListener('visibilitychange', onVisibility);
       io.disconnect();
     };
-  }, [eyeBaseY, leftEyeX, rightEyeX]);
+  }, [interactive, eyeBaseY, leftEyeX, rightEyeX, visorX, visorW, visorScanW, metrics.maxGazeX, metrics.maxGazeY, metrics.mouthOffsetY]);
 
   const triggerBounce = () => {
     const st = animRef.current;
@@ -1690,44 +1775,52 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
   const renderBrows = () => {
     if (!showDetailedFace) return null;
     const browStroke = isLightFinish ? 'rgba(15, 23, 42, 0.52)' : 'rgba(255, 255, 255, 0.72)';
-    const yTop = eyeBaseY - 9.5;
+    const yTop = eyeBaseY - metrics.browOffsetY;
+    const bw = 4.6 * metrics.eyeScale;
+    const lx1 = (leftEyeX - bw).toFixed(2);
+    const lx2 = (leftEyeX + bw).toFixed(2);
+    const rx1 = (rightEyeX - bw).toFixed(2);
+    const rx2 = (rightEyeX + bw).toFixed(2);
+    const lMid = leftEyeX.toFixed(2);
+    const rMid = rightEyeX.toFixed(2);
+    const s = metrics.eyeScale;
     if (effectiveMood === 'working') {
       return (
-        <g pointerEvents="none" stroke={browStroke} strokeWidth="1.6" strokeLinecap="round" fill="none">
-          <path d={`M 42 ${yTop - 0.5} L 53 ${yTop + 2.2}`} />
-          <path d={`M 78 ${yTop - 0.5} L 67 ${yTop + 2.2}`} />
+        <g pointerEvents="none" stroke={browStroke} strokeWidth={1.55 * s} strokeLinecap="round" fill="none">
+          <path d={`M ${lx1} ${(yTop - 0.5 * s).toFixed(2)} L ${lx2} ${(yTop + 2.0 * s).toFixed(2)}`} />
+          <path d={`M ${rx2} ${(yTop - 0.5 * s).toFixed(2)} L ${rx1} ${(yTop + 2.0 * s).toFixed(2)}`} />
         </g>
       );
     }
     if (effectiveMood === 'thinking') {
       return (
-        <g pointerEvents="none" stroke={browStroke} strokeWidth="1.5" strokeLinecap="round" fill="none">
-          <path d={`M 42 ${yTop - 0.8} Q 48 ${yTop - 3.6} 53 ${yTop - 0.4}`} />
-          <path d={`M 67 ${yTop + 0.6} L 78 ${yTop + 0.6}`} />
+        <g pointerEvents="none" stroke={browStroke} strokeWidth={1.45 * s} strokeLinecap="round" fill="none">
+          <path d={`M ${lx1} ${(yTop - 0.6 * s).toFixed(2)} Q ${lMid} ${(yTop - 3.2 * s).toFixed(2)} ${lx2} ${(yTop - 0.3 * s).toFixed(2)}`} />
+          <path d={`M ${rx1} ${(yTop + 0.5 * s).toFixed(2)} L ${rx2} ${(yTop + 0.5 * s).toFixed(2)}`} />
         </g>
       );
     }
     if (effectiveMood === 'waiting') {
       return (
-        <g pointerEvents="none" stroke={browStroke} strokeWidth="1.5" strokeLinecap="round" fill="none">
-          <path d={`M 42 ${yTop - 1} Q 48 ${yTop - 4} 54 ${yTop - 0.6}`} />
-          <path d={`M 67 ${yTop + 1} L 78 ${yTop + 1}`} />
+        <g pointerEvents="none" stroke={browStroke} strokeWidth={1.45 * s} strokeLinecap="round" fill="none">
+          <path d={`M ${lx1} ${(yTop - 0.8 * s).toFixed(2)} Q ${lMid} ${(yTop - 3.4 * s).toFixed(2)} ${lx2} ${(yTop - 0.5 * s).toFixed(2)}`} />
+          <path d={`M ${rx1} ${(yTop + 0.9 * s).toFixed(2)} L ${rx2} ${(yTop + 0.9 * s).toFixed(2)}`} />
         </g>
       );
     }
     if (effectiveMood === 'error') {
       return (
-        <g pointerEvents="none" stroke="#FCA5A5" strokeWidth="1.6" strokeLinecap="round" fill="none">
-          <path d={`M 42 ${yTop + 2} L 53 ${yTop - 1}`} />
-          <path d={`M 78 ${yTop + 2} L 67 ${yTop - 1}`} />
+        <g pointerEvents="none" stroke="#FCA5A5" strokeWidth={1.55 * s} strokeLinecap="round" fill="none">
+          <path d={`M ${lx1} ${(yTop + 1.8 * s).toFixed(2)} L ${lx2} ${(yTop - 0.9 * s).toFixed(2)}`} />
+          <path d={`M ${rx2} ${(yTop + 1.8 * s).toFixed(2)} L ${rx1} ${(yTop - 0.9 * s).toFixed(2)}`} />
         </g>
       );
     }
     if (effectiveMood === 'listening') {
       return (
-        <g pointerEvents="none" stroke={browStroke} strokeWidth="1.35" strokeLinecap="round" fill="none" opacity="0.82">
-          <path d={`M 43 ${yTop} Q 48 ${yTop - 2.6} 53 ${yTop}`} />
-          <path d={`M 67 ${yTop} Q 72 ${yTop - 2.6} 77 ${yTop}`} />
+        <g pointerEvents="none" stroke={browStroke} strokeWidth={1.3 * s} strokeLinecap="round" fill="none" opacity="0.82">
+          <path d={`M ${lx1} ${yTop.toFixed(2)} Q ${lMid} ${(yTop - 2.4 * s).toFixed(2)} ${lx2} ${yTop.toFixed(2)}`} />
+          <path d={`M ${rx1} ${yTop.toFixed(2)} Q ${rMid} ${(yTop - 2.4 * s).toFixed(2)} ${rx2} ${yTop.toFixed(2)}`} />
         </g>
       );
     }
@@ -1736,14 +1829,15 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
 
   const renderEyeUnit = (side: 'left' | 'right') => {
     const isLeft = side === 'left';
+    const s = metrics.eyeScale;
 
     if (effectiveMood === 'happy') {
       return (
         <path
-          d="M -5.6 2 Q 0 -5.2 5.6 2"
+          d={`M ${(-4.8 * s).toFixed(2)} ${(1.6 * s).toFixed(2)} Q 0 ${(-4.4 * s).toFixed(2)} ${(4.8 * s).toFixed(2)} ${(1.6 * s).toFixed(2)}`}
           fill="none"
           stroke={palette.eyeColor}
-          strokeWidth="3.5"
+          strokeWidth={3.1 * s}
           strokeLinecap="round"
         />
       );
@@ -1752,10 +1846,10 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
     if (effectiveMood === 'sleeping') {
       return (
         <path
-          d="M -5.2 -0.8 Q 0 4.6 5.2 -0.8"
+          d={`M ${(-4.6 * s).toFixed(2)} ${(-0.7 * s).toFixed(2)} Q 0 ${(3.8 * s).toFixed(2)} ${(4.6 * s).toFixed(2)} ${(-0.7 * s).toFixed(2)}`}
           fill="none"
           stroke={palette.eyeColor}
-          strokeWidth="2.9"
+          strokeWidth={2.7 * s}
           strokeLinecap="round"
         />
       );
@@ -1764,38 +1858,44 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
     if (effectiveMood === 'error') {
       return showDetailedFace ? (
         <path
-          d={isLeft ? 'M -4.2 -4.0 L 3.6 0 L -4.2 4.0' : 'M 4.2 -4.0 L -3.6 0 L 4.2 4.0'}
+          d={
+            isLeft
+              ? `M ${(-3.6 * s).toFixed(2)} ${(-3.4 * s).toFixed(2)} L ${(3.0 * s).toFixed(2)} 0 L ${(-3.6 * s).toFixed(2)} ${(3.4 * s).toFixed(2)}`
+              : `M ${(3.6 * s).toFixed(2)} ${(-3.4 * s).toFixed(2)} L ${(-3.0 * s).toFixed(2)} 0 L ${(3.6 * s).toFixed(2)} ${(3.4 * s).toFixed(2)}`
+          }
           fill="none"
           stroke="#FCA5A5"
-          strokeWidth="2.8"
+          strokeWidth={2.6 * s}
           strokeLinecap="round"
           strokeLinejoin="round"
         />
       ) : (
         <rect
-          x={-3.6}
-          y={-6}
-          width={7.2}
-          height={12}
-          rx={3.6}
+          x={-3.2 * s}
+          y={-5.0 * s}
+          width={6.4 * s}
+          height={10.0 * s}
+          rx={3.2 * s}
           fill={palette.eyeColor}
-          transform={`rotate(${isLeft ? -16 : 16})`}
+          transform={`rotate(${isLeft ? -15 : 15})`}
         />
       );
     }
 
-    const eyeH =
+    const baseW = 6.4;
+    const baseH =
       effectiveMood === 'listening'
-        ? 14.4
+        ? 11.2
         : effectiveMood === 'working'
-          ? 9.6
+          ? 8.2
           : effectiveMood === 'thinking'
-            ? 10.6
+            ? 8.8
             : effectiveMood === 'waiting' && !isLeft
-              ? 8.2
-              : 13.0;
-    const eyeW = effectiveMood === 'working' ? 8.6 : 7.8;
-    const rot = effectiveMood === 'working' ? (isLeft ? -3 : 3) : -3;
+              ? 7.4
+              : 10.2;
+    const eyeW = baseW * s;
+    const eyeH = baseH * s;
+    const rot = effectiveMood === 'working' ? (isLeft ? -3 : 3) : -2;
 
     if (!showDetailedFace) {
       return (
@@ -1812,58 +1912,52 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
     }
 
     const pupilFill = isLightFinish ? '#334155' : '#090E1A';
-    const irisRx = eyeW * 0.52;
+    const irisRx = eyeW * 0.5;
     const irisRy = eyeH * 0.5;
-    const pupilRx = eyeW * 0.25;
-    const pupilRy = Math.max(2.1, eyeH * 0.26);
+    const pupilRx = eyeW * 0.24;
+    const pupilRy = Math.max(1.5, eyeH * 0.26);
 
     return (
       <g transform={`rotate(${rot})`}>
         <ellipse cx={0} cy={0} rx={irisRx} ry={irisRy} fill={palette.eyeColor} />
-        <ellipse cx={0.2} cy={0.3} rx={pupilRx} ry={pupilRy} fill={pupilFill} />
-        <circle cx={-1.45} cy={-eyeH * 0.22} r={1.45} fill={palette.catchlight} />
-        <circle cx={1.35} cy={eyeH * 0.17} r={0.72} fill="#FFFFFF" opacity="0.78" />
+        <ellipse cx={eyeW * 0.03} cy={eyeH * 0.03} rx={pupilRx} ry={pupilRy} fill={pupilFill} />
+        <circle cx={-eyeW * 0.16} cy={-eyeH * 0.19} r={eyeW * 0.14} fill={palette.catchlight} />
+        <circle cx={eyeW * 0.15} cy={eyeH * 0.15} r={eyeW * 0.08} fill="#FFFFFF" opacity="0.82" />
       </g>
     );
   };
 
-  const renderEyes = () => {
-    const socketFill = isLightFinish ? 'rgba(100, 116, 139, 0.22)' : 'rgba(2, 6, 18, 0.58)';
-    return (
-      <>
-        {showDetailedFace && effectiveMood !== 'happy' && effectiveMood !== 'sleeping' && (
-          <g pointerEvents="none">
-            <ellipse cx={leftEyeX} cy={eyeBaseY} rx={6.2} ry={7.4} fill={socketFill} />
-            <ellipse cx={rightEyeX} cy={eyeBaseY} rx={6.2} ry={7.4} fill={socketFill} />
-          </g>
-        )}
-        <g ref={leftEyeGroupRef} transform={`translate(${leftEyeX}, ${eyeBaseY})`}>
-          {renderEyeUnit('left')}
-        </g>
-        <g ref={rightEyeGroupRef} transform={`translate(${rightEyeX}, ${eyeBaseY})`}>
-          {renderEyeUnit('right')}
-        </g>
-        {renderBrows()}
-      </>
-    );
-  };
+  const renderEyes = () => (
+    <>
+      <g ref={leftEyeGroupRef} transform={`translate(${leftEyeX}, ${eyeBaseY})`}>
+        {renderEyeUnit('left')}
+      </g>
+      <g ref={rightEyeGroupRef} transform={`translate(${rightEyeX}, ${eyeBaseY})`}>
+        {renderEyeUnit('right')}
+      </g>
+      {renderBrows()}
+    </>
+  );
 
   const renderMouth = () => {
     if (size < 40) return null;
-    const my = eyeBaseY;
+    const mouthY = eyeBaseY + metrics.mouthOffsetY;
+    const s = metrics.eyeScale;
+    const dotDx = 5.8 * s;
+    const dotR = Math.max(1.1, 1.38 * s);
     return (
       <g pointerEvents="none">
         {effectiveMood === 'happy' && (
           <path
-            d={`M 53.5 ${my + 14.8} Q 60 ${my + 21.4} 66.5 ${my + 14.8}`}
+            d={`M ${(60 - 5.8 * s).toFixed(2)} ${(mouthY - 1.2 * s).toFixed(2)} Q 60 ${(mouthY + 4.8 * s).toFixed(2)} ${(60 + 5.8 * s).toFixed(2)} ${(mouthY - 1.2 * s).toFixed(2)}`}
             fill="none"
             stroke={palette.eyeColor}
-            strokeWidth="2.2"
+            strokeWidth={2.05 * s}
             strokeLinecap="round"
           />
         )}
         {effectiveMood === 'listening' && (
-          <ellipse cx="60" cy={my + 16.8} rx="2.2" ry="2.6" fill={palette.eyeColor} opacity="0.88" />
+          <ellipse cx="60" cy={mouthY} rx={2.0 * s} ry={2.35 * s} fill={palette.eyeColor} opacity="0.88" />
         )}
         {effectiveMood === 'thinking' && (
           <g fill={palette.eyeColor} opacity="0.88">
@@ -1871,65 +1965,65 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
               ref={(el) => {
                 thinkingDotRefs.current[0] = el;
               }}
-              cx="53.5"
-              cy={my + 16.6}
-              r="1.45"
+              cx={(60 - dotDx).toFixed(2)}
+              cy={mouthY}
+              r={dotR}
             />
             <circle
               ref={(el) => {
                 thinkingDotRefs.current[1] = el;
               }}
               cx="60"
-              cy={my + 16.6}
-              r="1.45"
+              cy={mouthY}
+              r={dotR}
               opacity="0.72"
             />
             <circle
               ref={(el) => {
                 thinkingDotRefs.current[2] = el;
               }}
-              cx="66.5"
-              cy={my + 16.6}
-              r="1.45"
+              cx={(60 + dotDx).toFixed(2)}
+              cy={mouthY}
+              r={dotR}
               opacity="0.48"
             />
           </g>
         )}
         {effectiveMood === 'working' && (
           <path
-            d={`M 55.5 ${my + 16.2} Q 60 ${my + 18.2} 64.5 ${my + 16.2}`}
+            d={`M ${(60 - 4.2 * s).toFixed(2)} ${(mouthY - 0.4 * s).toFixed(2)} Q 60 ${(mouthY + 1.5 * s).toFixed(2)} ${(60 + 4.2 * s).toFixed(2)} ${(mouthY - 0.4 * s).toFixed(2)}`}
             fill="none"
             stroke={palette.eyeColor}
-            strokeWidth="1.9"
+            strokeWidth={1.8 * s}
             strokeLinecap="round"
             opacity="0.88"
           />
         )}
         {effectiveMood === 'waiting' && (
           <path
-            d={`M 56 ${my + 16.8} Q 60 ${my + 14.8} 64 ${my + 16.8}`}
+            d={`M ${(60 - 3.8 * s).toFixed(2)} ${(mouthY + 0.4 * s).toFixed(2)} Q 60 ${(mouthY - 1.4 * s).toFixed(2)} ${(60 + 3.8 * s).toFixed(2)} ${(mouthY + 0.4 * s).toFixed(2)}`}
             fill="none"
             stroke={palette.eyeColor}
-            strokeWidth="1.9"
+            strokeWidth={1.8 * s}
             strokeLinecap="round"
             opacity="0.86"
           />
         )}
         {effectiveMood === 'error' && (
           <path
-            d={`M 54 ${my + 19} Q 60 ${my + 14} 66 ${my + 19}`}
+            d={`M ${(60 - 5.2 * s).toFixed(2)} ${(mouthY + 2.0 * s).toFixed(2)} Q 60 ${(mouthY - 2.4 * s).toFixed(2)} ${(60 + 5.2 * s).toFixed(2)} ${(mouthY + 2.0 * s).toFixed(2)}`}
             fill="none"
             stroke="#FCA5A5"
-            strokeWidth="2.1"
+            strokeWidth={1.95 * s}
             strokeLinecap="round"
           />
         )}
         {effectiveMood === 'sleeping' && (
           <path
-            d={`M 57 ${my + 16.2} Q 60 ${my + 18.5} 63 ${my + 16.2}`}
+            d={`M ${(60 - 2.8 * s).toFixed(2)} ${(mouthY - 0.3 * s).toFixed(2)} Q 60 ${(mouthY + 1.8 * s).toFixed(2)} ${(60 + 2.8 * s).toFixed(2)} ${(mouthY - 0.3 * s).toFixed(2)}`}
             fill="none"
             stroke={palette.eyeColor}
-            strokeWidth="1.75"
+            strokeWidth={1.65 * s}
             strokeLinecap="round"
             opacity="0.8"
           />
@@ -2033,7 +2127,7 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
           <path d={shapePath} />
         </clipPath>
         <clipPath id={visorClipId}>
-          <rect x="34" y={eyeBaseY - 12} width="52" height="24" rx="12" />
+          <rect x={visorX} y={visorY} width={visorW} height={visorH} rx={visorRx} />
         </clipPath>
         {size > 56 && (
           <filter id={shadowFilterId} x="-18%" y="-18%" width="136%" height="142%">
@@ -2174,59 +2268,73 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
           </g>
         )}
 
-        {showVisor && (
-          <g ref={visorGroupRef} pointerEvents="none">
-            <rect
-              x="34"
-              y={eyeBaseY - 12}
-              width="52"
-              height="24"
-              rx="12"
-              fill={`url(#${visorGradId})`}
-            />
-            <g clipPath={`url(#${visorClipId})`}>
-              <polygon
-                points={`32,${eyeBaseY - 12} 58,${eyeBaseY - 12} 44,${eyeBaseY + 12} 28,${eyeBaseY + 12}`}
-                fill={`url(#${visorSheenId})`}
-              />
+        <g clipPath={`url(#${clipId})`}>
+          {showVisor && (
+            <g ref={visorGroupRef} pointerEvents="none">
               <rect
-                ref={visorScanRef}
-                x="16"
-                y={eyeBaseY - 12}
-                width="18"
-                height="24"
-                fill={`url(#${visorScanId})`}
-                opacity="0"
+                x={visorX}
+                y={visorY}
+                width={visorW}
+                height={visorH}
+                rx={visorRx}
+                fill={`url(#${visorGradId})`}
               />
-              <path
-                d={`M 38 ${eyeBaseY - 10.6} L 82 ${eyeBaseY - 10.6}`}
-                stroke="rgba(255, 255, 255, 0.22)"
-                strokeWidth="0.9"
-                strokeLinecap="round"
+              <g clipPath={`url(#${visorClipId})`}>
+                <polygon
+                  points={`${visorX - 2},${visorY} ${visorX + visorW * 0.48},${visorY} ${visorX + visorW * 0.22},${visorY + visorH} ${visorX - 6},${visorY + visorH}`}
+                  fill={`url(#${visorSheenId})`}
+                />
+                <rect
+                  ref={visorScanRef}
+                  x={visorX}
+                  y={visorY}
+                  width={visorScanW}
+                  height={visorH}
+                  fill={`url(#${visorScanId})`}
+                  opacity="0"
+                />
+                <path
+                  d={`M ${visorX + 4} ${visorY + 1.4} L ${visorX + visorW - 4} ${visorY + 1.4}`}
+                  stroke="rgba(255, 255, 255, 0.22)"
+                  strokeWidth="0.9"
+                  strokeLinecap="round"
+                />
+              </g>
+              <rect
+                x={visorX}
+                y={visorY}
+                width={visorW}
+                height={visorH}
+                rx={visorRx}
+                fill="none"
+                stroke={palette.visorStroke}
+                strokeWidth="1.15"
               />
             </g>
-            <rect
-              x="34"
-              y={eyeBaseY - 12}
-              width="52"
-              height="24"
-              rx="12"
-              fill="none"
-              stroke={palette.visorStroke}
-              strokeWidth="1.15"
-            />
-          </g>
-        )}
+          )}
 
-        {showBlush && (
-          <g pointerEvents="none" opacity={effectiveMood === 'happy' || effectiveMood === 'sleeping' ? 0.48 : 0.24}>
-            <ellipse cx="36.5" cy={eyeBaseY + 11.2} rx="4.6" ry="2.2" fill="#FB7185" />
-            <ellipse cx="83.5" cy={eyeBaseY + 11.2} rx="4.6" ry="2.2" fill="#FB7185" />
-          </g>
-        )}
+          {showBlush && (
+            <g pointerEvents="none" opacity={effectiveMood === 'happy' || effectiveMood === 'sleeping' ? 0.48 : 0.24}>
+              <ellipse
+                cx={60 - metrics.blushOffsetX}
+                cy={eyeBaseY + metrics.blushOffsetY}
+                rx={4.2 * metrics.eyeScale}
+                ry={2.0 * metrics.eyeScale}
+                fill="#FB7185"
+              />
+              <ellipse
+                cx={60 + metrics.blushOffsetX}
+                cy={eyeBaseY + metrics.blushOffsetY}
+                rx={4.2 * metrics.eyeScale}
+                ry={2.0 * metrics.eyeScale}
+                fill="#FB7185"
+              />
+            </g>
+          )}
 
-        {renderEyes()}
-        {renderMouth()}
+          {renderEyes()}
+          {renderMouth()}
+        </g>
 
         {/* Tailored Curved Plush Velvet Santa Hat */}
         {showFestiveHat !== false && (

@@ -24,7 +24,7 @@ export const DEFAULT_CLOUDFLARE_STT_MODEL = '@cf/openai/whisper-large-v3-turbo';
 export const FALLBACK_CLOUDFLARE_STT_MODEL = '@cf/openai/whisper';
 
 export const UZBEK_STT_BIAS_PROMPT =
-  "O'zbek, rus va ingliz tillarida kompyuter buyruqlari: Roblox, Telegram, Chrome, YouTube, Google, Notepad, VS Code, Best Friend, Snipe for Animals, scroll down, och, yop, yoz, yubor, qidir, bos, o'yin, to'xta.";
+  "O'zbek, rus va ingliz tillarida kompyuter buyruqlari: Chrome, profil, tanla, chiz, belgilab ber, ko'rsat, ekran, brauzer, VS Code, Notepad, Telegram, Roblox, YouTube, Google, Best Friend, Snipe for Animals, scroll down, och, yop, yoz, yubor, qidir, bos, o'yin, to'xta.";
 
 export interface CloudflareSttResult {
   text: string;

@@ -1,8 +1,20 @@
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
 use rusqlite::{params, Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeepDiveMemoryTurn {
+    pub id: String,
+    pub turn_index: i64,
+    pub user_text: String,
+    pub assistant_text: String,
+    pub actions_summary: String,
+    pub active_app: String,
+    pub created_at: String,
+}
 
 #[derive(Clone)]
 pub struct Database {
@@ -662,6 +674,17 @@ CREATE TABLE IF NOT EXISTS phone_devices (
     last_seen_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_phone_devices_seen ON phone_devices(last_seen_at DESC);
+
+CREATE TABLE IF NOT EXISTS deepdive_memory (
+    id TEXT PRIMARY KEY,
+    turn_index INTEGER NOT NULL,
+    user_text TEXT NOT NULL,
+    assistant_text TEXT NOT NULL DEFAULT '',
+    actions_summary TEXT NOT NULL DEFAULT '',
+    active_app TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_deepdive_memory_created ON deepdive_memory(created_at DESC, turn_index DESC);
 "#;
 
 impl Database {
@@ -1261,6 +1284,87 @@ impl Database {
         )?;
 
         Ok(())
+    }
+
+    pub fn append_deepdive_turn(
+        &self,
+        user_text: &str,
+        assistant_text: &str,
+        actions_summary: &str,
+        active_app: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("DB lock poison"))?;
+        let next_idx: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(turn_index), 0) + 1 FROM deepdive_memory",
+            [],
+            |r| r.get(0),
+        )?;
+        let id = format!("ddm_{}", uuid::Uuid::new_v4().simple());
+        let created_at = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO deepdive_memory(id, turn_index, user_text, assistant_text, actions_summary, active_app, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                id,
+                next_idx,
+                user_text,
+                assistant_text,
+                actions_summary,
+                active_app,
+                created_at
+            ],
+        )?;
+        conn.execute(
+            "DELETE FROM deepdive_memory
+             WHERE id NOT IN (
+                 SELECT id FROM deepdive_memory
+                 ORDER BY turn_index DESC
+                 LIMIT 50
+             )",
+            [],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_recent_deepdive_turns(&self, limit: usize) -> Result<Vec<DeepDiveMemoryTurn>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().map_err(|_| anyhow!("DB lock poison"))?;
+        let lim = i64::try_from(limit).unwrap_or(50);
+        let mut stmt = conn.prepare(
+            "SELECT id, turn_index, user_text, assistant_text, actions_summary, active_app, created_at
+             FROM deepdive_memory
+             ORDER BY turn_index DESC
+             LIMIT ?1",
+        )?;
+        let mut rows: Vec<DeepDiveMemoryTurn> = stmt
+            .query_map(params![lim], |r| {
+                Ok(DeepDiveMemoryTurn {
+                    id: r.get(0)?,
+                    turn_index: r.get(1)?,
+                    user_text: r.get(2)?,
+                    assistant_text: r.get(3)?,
+                    actions_summary: r.get(4)?,
+                    active_app: r.get(5)?,
+                    created_at: r.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.reverse();
+        Ok(rows)
+    }
+
+    pub fn clear_deepdive_memory(&self) -> Result<()> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("DB lock poison"))?;
+        conn.execute("DELETE FROM deepdive_memory", [])?;
+        Ok(())
+    }
+
+    pub fn count_deepdive_memory(&self) -> Result<usize> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("DB lock poison"))?;
+        let cnt: i64 = conn.query_row("SELECT COUNT(*) FROM deepdive_memory", [], |r| r.get(0))?;
+        Ok(cnt.max(0) as usize)
     }
 }
 

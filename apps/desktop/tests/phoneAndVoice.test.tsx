@@ -8,7 +8,7 @@ import { SkydiveEmblem } from '../src/components/SkydiveEmblem';
 import { VoiceLivePanel } from '../src/components/VoiceLivePanel';
 import { translate } from '../src/lib/i18n';
 import { RuntimeApiClient, type PhoneStatusSnapshot } from '../src/lib/runtime';
-import { splitVoiceSentences } from '../src/lib/voiceRecorder';
+import { splitVoiceSentences, startLiveVadCapture, VAD_PRE_ROLL_FRAMES, type RecordedVoiceClip } from '../src/lib/voiceRecorder';
 
 describe('v1.4.4 Skydive Computer Use, Live Voice & Android Phone Bridge', () => {
   it('provides Phone Dock, Live Voice & ADB i18n labels in EN, UZ, and RU', () => {
@@ -318,5 +318,146 @@ describe('v1.4.4 Skydive Computer Use, Live Voice & Android Phone Bridge', () =>
       ['/api/skydive/live-session/start', JSON.stringify({})],
       ['/api/skydive/live-session/stop', JSON.stringify({})],
     ]);
+  });
+
+  it('keeps warm LiveVadController alive across setPaused, preserves 4-frame preRoll, flushes at 20s without error, and reports track ended', async () => {
+    expect(VAD_PRE_ROLL_FRAMES).toBe(4);
+    let now = 1_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const trackStop = vi.fn();
+    const ctxClose = vi.fn(async () => {});
+    const ctxResume = vi.fn(async () => {});
+    const fakeTrack: { readyState: string; stop: () => void; onended: (() => void) | null } = {
+      readyState: 'live',
+      stop: trackStop,
+      onended: null,
+    };
+    const fakeStream = {
+      getAudioTracks: () => [fakeTrack],
+      getTracks: () => [fakeTrack],
+    };
+    let onAudio: ((ev: { inputBuffer: { getChannelData: (ch: number) => Float32Array } }) => void) | null = null;
+
+    class FakeAudioContext {
+      sampleRate = 16000;
+      state = 'running';
+      destination = {};
+      resume = ctxResume;
+      close = ctxClose;
+      createMediaStreamSource = () => ({ connect: () => {}, disconnect: () => {} });
+      createAnalyser = () => ({ fftSize: 1024, connect: () => {}, disconnect: () => {} });
+      createGain = () => ({ gain: { value: 0 }, connect: () => {}, disconnect: () => {} });
+      createScriptProcessor = () => {
+        const node = {
+          connect: () => {},
+          disconnect: () => {},
+          set onaudioprocess(fn: typeof onAudio) {
+            onAudio = fn;
+          },
+          get onaudioprocess() {
+            return onAudio;
+          },
+        };
+        return node;
+      };
+    }
+
+    const origNav = globalThis.navigator;
+    const origWin = (globalThis as any).window;
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        mediaDevices: {
+          getUserMedia: vi.fn(async () => fakeStream),
+        },
+      },
+    });
+    (globalThis as any).window = { AudioContext: FakeAudioContext };
+
+    const commits: RecordedVoiceClip[] = [];
+    const onError = vi.fn();
+    const onTrackEnded = vi.fn();
+
+    const makeFrame = (amp: number) => ({
+      inputBuffer: {
+        getChannelData: () => {
+          const buf = new Float32Array(4096);
+          buf.fill(amp);
+          return buf;
+        },
+      },
+    });
+
+    try {
+      const ctrl = await startLiveVadCapture({
+        oneTurn: false,
+        silenceThreshold: 0.011,
+        onSpeechCommit: (clip) => {
+          commits.push(clip);
+        },
+        onError,
+        onTrackEnded,
+      });
+
+      expect(ctrl.isListening()).toBe(true);
+      expect(ctrl.isPaused()).toBe(false);
+
+      // Push 5 quiet frames (should keep last 4 as preRoll)
+      for (let i = 0; i < 5; i += 1) {
+        now += 85;
+        onAudio?.(makeFrame(0.002));
+      }
+      // Pause while AI runs -> must NOT close stream or AudioContext
+      ctrl.setPaused(true);
+      expect(ctrl.isPaused()).toBe(true);
+      expect(trackStop).not.toHaveBeenCalled();
+      expect(ctxClose).not.toHaveBeenCalled();
+
+      // Loud frames while paused are ignored
+      for (let i = 0; i < 6; i += 1) {
+        now += 85;
+        onAudio?.(makeFrame(0.25));
+      }
+      expect(commits.length).toBe(0);
+
+      // Resume instantaneously, feed 4 quiet preRoll frames + 4 speech frames + silence end
+      ctrl.setPaused(false);
+      expect(ctrl.isPaused()).toBe(false);
+      for (let i = 0; i < 4; i += 1) {
+        now += 85;
+        onAudio?.(makeFrame(0.004));
+      }
+      for (let i = 0; i < 4; i += 1) {
+        now += 250;
+        onAudio?.(makeFrame(0.25));
+      }
+      // Silence beyond acousticEnd (~850-1100ms)
+      now += 1200;
+      onAudio?.(makeFrame(0.001));
+      expect(commits.length).toBe(1);
+      // 4 preRoll frames (4 * 4096) + 4 speech frames (4 * 4096) + 1 silence frame (4096) = 9 * 4096 * 2 bytes PCM16
+      const pcmBytes = Buffer.from(commits[0].wavBase64, 'base64').length - 44;
+      expect(pcmBytes).toBe(9 * 4096 * 2);
+
+      // Continuous utterance hitting 20s cleanly flushes without calling onError
+      now += 100;
+      onAudio?.(makeFrame(0.22));
+      now += 400;
+      onAudio?.(makeFrame(0.22));
+      now += 20_100;
+      onAudio?.(makeFrame(0.22));
+      expect(commits.length).toBe(2);
+      expect(onError).not.toHaveBeenCalled();
+
+      // Unplugged headset fires onTrackEnded once
+      fakeTrack.onended?.();
+      expect(onTrackEnded).toHaveBeenCalledTimes(1);
+      expect(ctrl.isListening()).toBe(false);
+    } finally {
+      nowSpy.mockRestore();
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: origNav });
+      if (origWin === undefined) delete (globalThis as any).window;
+      else (globalThis as any).window = origWin;
+    }
   });
 });

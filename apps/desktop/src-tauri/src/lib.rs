@@ -79,7 +79,7 @@ pub fn compute_deepdive_surface_size(
     }
     let logical_mon_w = (mon_w as f64 / sf).max(1.0);
     let logical_w = 440.0_f64.min((logical_mon_w - 32.0).max(260.0));
-    let logical_h = if has_approval { 212.0 } else { 116.0 };
+    let logical_h = if has_approval { 192.0 } else { 88.0 };
     let w = (logical_w * sf).round().max(1.0) as u32;
     let h = (logical_h * sf).round().max(1.0) as u32;
     (
@@ -118,6 +118,31 @@ pub fn project_deepdive_point(
         ]
     } else {
         [point[0].clamp(0.0, 1000.0), point[1].clamp(0.0, 1000.0)]
+    }
+}
+
+const VALID_ANNOTATION_KINDS: &[&str] = &[
+    "answer",
+    "label",
+    "box",
+    "circle",
+    "line",
+    "arrow",
+    "pointer",
+];
+
+fn sanitize_annotation_color(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 36 {
+        return None;
+    }
+    let ok = trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '#' | '(' | ')' | ',' | '.' | '%' | ' '));
+    if ok {
+        Some(trimmed.to_string())
+    } else {
+        None
     }
 }
 
@@ -166,7 +191,30 @@ pub fn normalize_deepdive_annotation(
                 v.clamp(0.0, 1000.0)
             }
         };
+        let proj_dw = |v: f64| {
+            if ann_physical {
+                (v * 1000.0 / mw).clamp(-1000.0, 1000.0)
+            } else {
+                v.clamp(-1000.0, 1000.0)
+            }
+        };
+        let proj_dh = |v: f64| {
+            if ann_physical {
+                (v * 1000.0 / mh).clamp(-1000.0, 1000.0)
+            } else {
+                v.clamp(-1000.0, 1000.0)
+            }
+        };
         if let Some(obj) = val.as_object_mut() {
+            let norm_kind = obj
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| VALID_ANNOTATION_KINDS.contains(&s.as_str()))
+                .unwrap_or_else(|| "label".to_string());
+            let is_vector = norm_kind == "line" || norm_kind == "arrow";
+            obj.insert("kind".into(), serde_json::json!(norm_kind));
+
             let anchor_x = obj
                 .get("anchor")
                 .and_then(|v| v.as_array())
@@ -197,13 +245,21 @@ pub fn normalize_deepdive_annotation(
             } else {
                 obj.insert("y".into(), serde_json::json!(norm_xy[1]));
             }
+            if let Some(x2) = obj.get("x2").and_then(|v| v.as_f64()) {
+                obj.insert("x2".into(), serde_json::json!(proj_x(x2)));
+            }
+            if let Some(y2) = obj.get("y2").and_then(|v| v.as_f64()) {
+                obj.insert("y2".into(), serde_json::json!(proj_y(y2)));
+            }
             let had_w = obj.contains_key("w");
             let had_h = obj.contains_key("h");
             if let Some(w) = obj.get("w").and_then(|v| v.as_f64()) {
-                obj.insert("w".into(), serde_json::json!(proj_w(w)));
+                let nw = if is_vector { proj_dw(w) } else { proj_w(w) };
+                obj.insert("w".into(), serde_json::json!(nw));
             }
             if let Some(h) = obj.get("h").and_then(|v| v.as_f64()) {
-                obj.insert("h".into(), serde_json::json!(proj_h(h)));
+                let nh = if is_vector { proj_dh(h) } else { proj_h(h) };
+                obj.insert("h".into(), serde_json::json!(nh));
             }
             if let Some(rect_arr) = obj.get("rect").and_then(|v| v.as_array()).cloned() {
                 if rect_arr.len() == 4 {
@@ -215,8 +271,8 @@ pub fn normalize_deepdive_annotation(
                     ) {
                         let nrx = proj_x(rx);
                         let nry = proj_y(ry);
-                        let nrw = proj_w(rw);
-                        let nrh = proj_h(rh);
+                        let nrw = if is_vector { proj_dw(rw) } else { proj_w(rw) };
+                        let nrh = if is_vector { proj_dh(rh) } else { proj_h(rh) };
                         obj.insert("rect".into(), serde_json::json!([nrx, nry, nrw, nrh]));
                         if !had_w {
                             obj.insert("w".into(), serde_json::json!(nrw));
@@ -227,6 +283,13 @@ pub fn normalize_deepdive_annotation(
                     }
                 }
             }
+            if let Some(raw_color) = obj.get("color").and_then(|v| v.as_str()).map(|s| s.to_string()) {
+                if let Some(safe) = sanitize_annotation_color(&raw_color) {
+                    obj.insert("color".into(), serde_json::json!(safe));
+                } else {
+                    obj.remove("color");
+                }
+            }
             obj.insert("physical".into(), serde_json::json!(false));
             if !obj.contains_key("text") && !text.is_empty() {
                 obj.insert("text".into(), serde_json::json!(text));
@@ -235,9 +298,6 @@ pub fn normalize_deepdive_annotation(
                 if let Some(r) = region {
                     obj.insert("region".into(), serde_json::json!(r));
                 }
-            }
-            if !obj.contains_key("kind") {
-                obj.insert("kind".into(), serde_json::json!("label"));
             }
         }
         return Some(val);
@@ -253,6 +313,36 @@ pub fn normalize_deepdive_annotation(
         }));
     }
     None
+}
+
+pub fn normalize_deepdive_annotations(
+    annotations: Option<Vec<serde_json::Value>>,
+    fallback_xy: [f64; 2],
+    physical: bool,
+    origin: (i32, i32),
+    screen: (u32, u32),
+    region: Option<&str>,
+) -> Vec<serde_json::Value> {
+    annotations
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|item| {
+            let item_text = item
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            normalize_deepdive_annotation(
+                Some(item),
+                &item_text,
+                fallback_xy,
+                physical,
+                origin,
+                screen,
+                region,
+            )
+        })
+        .collect()
 }
 
 pub fn should_monitor_double_escape(overlay_active: bool, any_run_or_computer_active: bool) -> bool {
@@ -1402,6 +1492,7 @@ async fn deepdive_surface(
     park_orb: Option<bool>,
     has_approval: Option<bool>,
     annotation: Option<serde_json::Value>,
+    annotations: Option<Vec<serde_json::Value>>,
     orb_state: Option<String>,
     click_at_ms: Option<u64>,
     action_seq: Option<u64>,
@@ -1478,7 +1569,13 @@ async fn deepdive_surface(
                 }
 
                 let has_annotation = annotation.is_some();
-                let show_overlay = !text.is_empty() || follow || pulse || should_park || has_annotation;
+                let normalized_anns_present = annotations.as_ref().is_some_and(|a| !a.is_empty());
+                let show_overlay = !text.is_empty()
+                    || follow
+                    || pulse
+                    || should_park
+                    || has_annotation
+                    || normalized_anns_present;
                 if !show_overlay {
                     DEEPDIVE_OVERLAY_VISIBLE.store(false, Ordering::SeqCst);
                     let _ = overlay.emit("deepdive-overlay", serde_json::Value::Null);
@@ -1489,16 +1586,19 @@ async fn deepdive_surface(
                     return Ok(());
                 }
 
-                let ann_pt = annotation.as_ref().and_then(|a| {
-                    if let (Some(x), Some(y)) = (
-                        a.get("x").and_then(|v| v.as_f64()),
-                        a.get("y").and_then(|v| v.as_f64()),
-                    ) {
-                        return Some([x, y]);
-                    }
-                    let arr = a.get("anchor").and_then(|v| v.as_array())?;
-                    Some([arr.first()?.as_f64()?, arr.get(1)?.as_f64()?])
-                });
+                let ann_pt = annotation
+                    .as_ref()
+                    .or_else(|| annotations.as_ref().and_then(|a| a.first()))
+                    .and_then(|a| {
+                        if let (Some(x), Some(y)) = (
+                            a.get("x").and_then(|v| v.as_f64()),
+                            a.get("y").and_then(|v| v.as_f64()),
+                        ) {
+                            return Some([x, y]);
+                        }
+                        let arr = a.get("anchor").and_then(|v| v.as_array())?;
+                        Some([arr.first()?.as_f64()?, arr.get(1)?.as_f64()?])
+                    });
                 let (raw_pt, pt_physical) = resolve_deepdive_point(point, ann_pt, physical);
                 let _ = follow;
 
@@ -1523,6 +1623,14 @@ async fn deepdive_surface(
                 let normalized_ann = normalize_deepdive_annotation(
                     annotation,
                     &text,
+                    norm_xy,
+                    physical,
+                    (origin.x, origin.y),
+                    (screen.width, screen.height),
+                    region.as_deref(),
+                );
+                let normalized_anns = normalize_deepdive_annotations(
+                    annotations,
                     norm_xy,
                     physical,
                     (origin.x, origin.y),
@@ -1573,6 +1681,7 @@ async fn deepdive_surface(
                         "scaleFactor": monitor.scale_factor(),
                     },
                     "annotation": normalized_ann,
+                    "annotations": normalized_anns,
                 });
                 overlay
                     .emit("deepdive-overlay", payload)
@@ -2650,13 +2759,13 @@ mod tests {
         assert!(!should_restore_skydive_orb(true, true, false));
         assert!(!should_restore_skydive_orb(true, false, true));
 
-        // Sizing: collapsed 124x90 (fits 52px orb + status pill beneath); expanded compact pill 440x116 (212 only with approval).
+        // Sizing: collapsed 124x90 (fits 52px orb + status pill beneath); expanded compact pill 440x88 (192 only with approval).
         assert_eq!(compute_deepdive_surface_size(false, false, 1920, 1080, 1.0), (124, 90));
         assert_eq!(compute_deepdive_surface_size(false, false, 2560, 1440, 1.25), (155, 113));
-        assert_eq!(compute_deepdive_surface_size(true, false, 1920, 1080, 1.0), (440, 116));
-        assert_eq!(compute_deepdive_surface_size(true, true, 1920, 1080, 1.0), (440, 212));
-        assert_eq!(compute_deepdive_surface_size(true, false, 360, 800, 1.0), (328, 116));
-        assert_eq!(compute_deepdive_surface_size(true, false, 2560, 1440, 1.25), (550, 145));
+        assert_eq!(compute_deepdive_surface_size(true, false, 1920, 1080, 1.0), (440, 88));
+        assert_eq!(compute_deepdive_surface_size(true, true, 1920, 1080, 1.0), (440, 192));
+        assert_eq!(compute_deepdive_surface_size(true, false, 360, 800, 1.0), (328, 88));
+        assert_eq!(compute_deepdive_surface_size(true, false, 2560, 1440, 1.25), (550, 110));
 
         // AI-only orb point resolution: never falls back to OS cursor.
         assert_eq!(resolve_deepdive_point(None, None, true), ([500.0, 56.0], false));
@@ -2758,6 +2867,52 @@ mod tests {
         assert_eq!(answer["kind"], "answer");
         assert_eq!(answer["region"], "top");
         assert_eq!(answer["text"], "Tayyor o‘zgartirildi");
+
+        let multi = normalize_deepdive_annotations(
+            Some(vec![
+                serde_json::json!({
+                    "kind": "arrow",
+                    "x": 2880.0,
+                    "y": 810.0,
+                    "x2": 2400.0,
+                    "y2": 270.0,
+                    "color": "#38BDF8",
+                    "physical": true,
+                    "text": "Shu yerga"
+                }),
+                serde_json::json!({
+                    "kind": "line",
+                    "x": 600.0,
+                    "y": 400.0,
+                    "w": -200.0,
+                    "h": -120.0,
+                    "color": "bad<script>"
+                }),
+                serde_json::json!({
+                    "kind": "circle",
+                    "x": 500.0,
+                    "y": 300.0,
+                    "w": 120.0,
+                    "h": 120.0
+                }),
+            ]),
+            [500.0, 500.0],
+            false,
+            (1920, 0),
+            (1920, 1080),
+            None,
+        );
+        assert_eq!(multi.len(), 3);
+        assert_eq!(multi[0]["kind"], "arrow");
+        assert_eq!(multi[0]["x"], 500.0);
+        assert_eq!(multi[0]["y"], 750.0);
+        assert_eq!(multi[0]["x2"], 250.0);
+        assert_eq!(multi[0]["y2"], 250.0);
+        assert_eq!(multi[0]["color"], "#38BDF8");
+        assert_eq!(multi[1]["w"], -200.0);
+        assert_eq!(multi[1]["h"], -120.0);
+        assert!(multi[1].get("color").is_none());
+        assert_eq!(multi[2]["kind"], "circle");
     }
 
     #[test]

@@ -5654,6 +5654,18 @@ pub fn send_wheel_atomic_restore(screen_x: i32, screen_y: i32, delta_y: i32) -> 
     }
 }
 
+pub fn send_mouse_action_atomic_restore(screen_x: i32, screen_y: i32, action: &str) -> Result<()> {
+    #[cfg(windows)]
+    {
+        return win32_desktop::send_mouse_action_atomic_restore_impl(screen_x, screen_y, action);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (screen_x, screen_y, action);
+        Err(anyhow!("Global mouse injection is only supported on Windows"))
+    }
+}
+
 pub fn open_external_url(raw_url: &str) -> Result<()> {
     let parsed = url::Url::parse(raw_url.trim())
         .map_err(|e| anyhow!("Invalid URL '{raw_url}': {e}"))?;
@@ -7934,6 +7946,25 @@ mod win32_desktop {
         Ok(())
     }
 
+    pub(super) fn send_mouse_action_atomic_restore_impl(
+        screen_x: i32,
+        screen_y: i32,
+        action: &str,
+    ) -> Result<()> {
+        let _ = send_real_mouse_move_and_action_smooth(
+            screen_x,
+            screen_y,
+            action,
+            0,
+            true,
+            None,
+            None,
+            0,
+            true,
+        )?;
+        Ok(())
+    }
+
     pub(super) fn send_vk_tap_global_impl(vk: u16) -> Result<()> {
         let inputs = [make_vk_input(vk, false), make_vk_input(vk, true)];
         let sent = unsafe {
@@ -7952,7 +7983,7 @@ mod win32_desktop {
     /// Moves the physical Win32 cursor smoothly via synchronous `SetCursorPos` steps (zero 0..65535 quantization),
     /// checking Stop (`abort_flag`), Escape delta, `steer_pending`, and active user drag (`GetAsyncKeyState`)
     /// on EVERY step, verifying exact final `(screen_x, screen_y)` and foreground/occlusion ownership before clicking.
-    /// When `restore_cursor` is true, performs an atomic instant `SetCursorPos -> SendInput -> sleep(4ms) -> restore orig`.
+    /// When `restore_cursor` is true, performs `SetCursorPos -> 8ms hover -> timed DOWN/UP -> 10ms -> restore orig`.
     /// Never pins the cursor and never sets `paused_by_user_takeover`.
     /// Returns `Ok(true)` if the action executed, `Ok(false)` if halted cleanly for `steer_pending`.
     fn send_real_mouse_move_and_action_smooth(
@@ -8023,6 +8054,8 @@ mod win32_desktop {
                     let _ = allow_uipi_fallback;
                     return Err(format_win32_input_error("Atomic SetCursorPos"));
                 }
+                // Let Chromium/WinUI settle hover hit-testing before button down.
+                std::thread::sleep(Duration::from_millis(8));
                 let make_btn = |flags: u32, data: u32| INPUT {
                     r#type: INPUT_MOUSE,
                     Anonymous: INPUT_0 {
@@ -8036,65 +8069,66 @@ mod win32_desktop {
                         },
                     },
                 };
-                let mut action_inputs: Vec<INPUT> = Vec::new();
-                match action {
-                    "click" | "type_text" | "set_text" => {
-                        action_inputs.push(make_btn(MOUSEEVENTF_LEFTDOWN, 0));
-                        action_inputs.push(make_btn(MOUSEEVENTF_LEFTUP, 0));
-                    }
-                    "double_click" => {
-                        action_inputs.push(make_btn(MOUSEEVENTF_LEFTDOWN, 0));
-                        action_inputs.push(make_btn(MOUSEEVENTF_LEFTUP, 0));
-                        action_inputs.push(make_btn(MOUSEEVENTF_LEFTDOWN, 0));
-                        action_inputs.push(make_btn(MOUSEEVENTF_LEFTUP, 0));
-                    }
-                    "right_click" => {
-                        action_inputs.push(make_btn(MOUSEEVENTF_RIGHTDOWN, 0));
-                        action_inputs.push(make_btn(MOUSEEVENTF_RIGHTUP, 0));
-                    }
-                    "scroll" => {
-                        let wheel = (-delta_y).clamp(-2400, 2400) as i32 as u32;
-                        action_inputs.push(make_btn(MOUSEEVENTF_WHEEL, wheel));
-                    }
-                    _ => {}
-                }
-                if !action_inputs.is_empty() {
-                    if let Err(e) = check_cancelled("before atomic button down") {
-                        if got_orig {
-                            let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(
-                                orig_pt.x, orig_pt.y,
-                            );
-                        }
-                        return Err(e);
-                    }
-                    if steer_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
-                        if got_orig {
-                            let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(
-                                orig_pt.x, orig_pt.y,
-                            );
-                        }
-                        return Ok(false);
-                    }
-                    if let Err(e) = check_target_ownership() {
-                        if got_orig {
-                            let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(
-                                orig_pt.x, orig_pt.y,
-                            );
-                        }
-                        return Err(e);
-                    }
-                    let sent_act = SendInput(
-                        action_inputs.len() as u32,
-                        action_inputs.as_ptr(),
-                        std::mem::size_of::<INPUT>() as i32,
-                    );
-                    std::thread::sleep(Duration::from_millis(4));
+                let restore_orig = || {
                     if got_orig {
                         let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(
                             orig_pt.x, orig_pt.y,
                         );
                     }
-                    if sent_act != action_inputs.len() as u32 {
+                };
+                let has_action = matches!(
+                    action,
+                    "click" | "type_text" | "set_text" | "double_click" | "right_click" | "scroll"
+                );
+                if has_action {
+                    if let Err(e) = check_cancelled("before atomic button down") {
+                        restore_orig();
+                        return Err(e);
+                    }
+                    if steer_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                        restore_orig();
+                        return Ok(false);
+                    }
+                    if let Err(e) = check_target_ownership() {
+                        restore_orig();
+                        return Err(e);
+                    }
+                    let send_one = |flags: u32, data: u32| -> u32 {
+                        let inp = make_btn(flags, data);
+                        SendInput(1, &inp, std::mem::size_of::<INPUT>() as i32)
+                    };
+                    let (sent_act, expected_act) = match action {
+                        "click" | "type_text" | "set_text" => {
+                            let s1 = send_one(MOUSEEVENTF_LEFTDOWN, 0);
+                            std::thread::sleep(Duration::from_millis(14));
+                            let s2 = send_one(MOUSEEVENTF_LEFTUP, 0);
+                            (s1 + s2, 2u32)
+                        }
+                        "double_click" => {
+                            let s1 = send_one(MOUSEEVENTF_LEFTDOWN, 0);
+                            std::thread::sleep(Duration::from_millis(12));
+                            let s2 = send_one(MOUSEEVENTF_LEFTUP, 0);
+                            std::thread::sleep(Duration::from_millis(24));
+                            let s3 = send_one(MOUSEEVENTF_LEFTDOWN, 0);
+                            std::thread::sleep(Duration::from_millis(12));
+                            let s4 = send_one(MOUSEEVENTF_LEFTUP, 0);
+                            (s1 + s2 + s3 + s4, 4u32)
+                        }
+                        "right_click" => {
+                            let s1 = send_one(MOUSEEVENTF_RIGHTDOWN, 0);
+                            std::thread::sleep(Duration::from_millis(14));
+                            let s2 = send_one(MOUSEEVENTF_RIGHTUP, 0);
+                            (s1 + s2, 2u32)
+                        }
+                        "scroll" => {
+                            let wheel = (-delta_y).clamp(-2400, 2400) as i32 as u32;
+                            (send_one(MOUSEEVENTF_WHEEL, wheel), 1u32)
+                        }
+                        _ => (0u32, 0u32),
+                    };
+                    std::thread::sleep(Duration::from_millis(10));
+                    restore_orig();
+                    if sent_act != expected_act {
                         let _ = allow_uipi_fallback;
                         return Err(format_win32_input_error("Atomic mouse action SendInput"));
                     }
@@ -8112,10 +8146,8 @@ mod win32_desktop {
                             );
                         }
                     }
-                } else if got_orig {
-                    let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(
-                        orig_pt.x, orig_pt.y,
-                    );
+                } else {
+                    restore_orig();
                 }
                 return Ok(true);
             }

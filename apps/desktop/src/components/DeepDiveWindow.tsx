@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ArrowUp, Check, GripVertical, Mic, Square, X } from 'lucide-react';
+import { ArrowUp, Check, GripVertical, Mic, MicOff, RotateCcw, Square, X } from 'lucide-react';
 import { closeSkydiveWindow, detectRuntimeConnection, isTauriEnvironment, RuntimeApiClient } from '../lib/runtime';
 import { useI18n } from '../lib/i18n';
 import {
@@ -15,7 +15,6 @@ import {
   type DiveState,
 } from '../lib/deepDive';
 import { startLiveVadCapture, type LiveVadController } from '../lib/voiceRecorder';
-import { StudioSelect } from './StudioSelect';
 import { SkydiveEmblem } from './SkydiveEmblem';
 import '../styles/deepDive.css';
 
@@ -54,6 +53,9 @@ const labels: Record<string, string[]> = {
   continue: ['Finish the sentence or add detail.', 'Gapni tugating yoki aniqlashtiring.', 'Закончите фразу или уточните.'],
   repeat: ['Unclear audio. Repeat one voice at a time.', 'Ovoz noaniq. Bittadan gapiring.', 'Неясная речь. Говорите по одному.'],
   mic: ['Voice mode', 'Ovozli rejim', 'Голосовой режим'],
+  mute: ['Mute mic', 'Mikrofonni o‘chirish', 'Выключить микрофон'],
+  unmute: ['Unmute mic', 'Mikrofonni yoqish', 'Включить микрофон'],
+  clear_memory: ['Clear memory', 'Xotirani tozalash', 'Очистить память'],
   permission: ['Check microphone access.', 'Mikrofon ruxsatini tekshiring.', 'Проверьте доступ к микрофону.'],
   off: ['No window shared', 'Oyna ulashilmagan', 'Без доступа к окну'],
   browser: ['New isolated browser', 'Yangi ajratilgan brauzer', 'Новый отдельный браузер'],
@@ -72,6 +74,13 @@ export type VoiceTurnOutcome =
   | { kind: 'fatal'; reason: string }
   | { kind: 'error'; reason: string };
 
+const isFatalVoiceReason = (reason?: string): boolean =>
+  reason === 'login_401' ||
+  reason === 'limit_429' ||
+  reason === 'deepdive_limit' ||
+  reason === 'budget' ||
+  reason === 'permission';
+
 export async function runDeepDiveVoiceTurn(params: {
   client: RuntimeApiClient;
   id: string;
@@ -82,11 +91,48 @@ export async function runDeepDiveVoiceTurn(params: {
   signal?: AbortSignal;
   onAudioCount?: () => void;
   onSubmitting?: () => void;
+  onRefreshState?: (state: DiveState) => void;
   isCurrent?: () => boolean;
 }): Promise<VoiceTurnOutcome> {
-  const { client, id, lang, wavBase64, hwnd, profile, signal, onAudioCount, onSubmitting, isCurrent } = params;
-  const res = await client.deepDive('audio', { id, lang, audio: wavBase64 }, signal);
+  const {
+    client,
+    id,
+    lang,
+    wavBase64,
+    hwnd,
+    profile,
+    signal,
+    onAudioCount,
+    onSubmitting,
+    onRefreshState,
+    isCurrent,
+  } = params;
+  let activeId = id;
+  let refreshedStale = false;
+
+  const refreshTurnId = async (): Promise<string | null> => {
+    if (refreshedStale) return null;
+    refreshedStale = true;
+    const status = await client.deepDive('status', {}, signal);
+    if (isCurrent && !isCurrent()) return null;
+    if (status?.id) {
+      activeId = status.id;
+      onRefreshState?.(status);
+      return status.id;
+    }
+    return null;
+  };
+
+  let res = await client.deepDive('audio', { id: activeId, lang, audio: wavBase64 }, signal);
   if (isCurrent && !isCurrent()) return { kind: 'noise' };
+  if (res.reason === 'stale') {
+    const freshId = await refreshTurnId();
+    if (isCurrent && !isCurrent()) return { kind: 'noise' };
+    if (freshId) {
+      res = await client.deepDive('audio', { id: freshId, lang, audio: wavBase64 }, signal);
+      if (isCurrent && !isCurrent()) return { kind: 'noise' };
+    }
+  }
   if (res.text) {
     onAudioCount?.();
   }
@@ -98,15 +144,18 @@ export async function runDeepDiveVoiceTurn(params: {
   ) {
     return { kind: 'fatal', reason: res.reason };
   }
+  if (res.reason === 'stale') {
+    return { kind: 'error', reason: 'stale' };
+  }
   const cleanText = (res.text || '').trim();
   if (!cleanText || isNoiseTranscript(cleanText)) {
     return { kind: 'noise' };
   }
   onSubmitting?.();
-  const started = await client.deepDive(
+  let started = await client.deepDive(
     'start',
     {
-      id,
+      id: activeId,
       text: cleanText,
       source: 'voice_auto',
       hwnd,
@@ -115,6 +164,24 @@ export async function runDeepDiveVoiceTurn(params: {
     signal,
   );
   if (isCurrent && !isCurrent()) return { kind: 'noise' };
+  if (!started.id && started.reason === 'stale') {
+    const freshId = await refreshTurnId();
+    if (isCurrent && !isCurrent()) return { kind: 'noise' };
+    if (freshId) {
+      started = await client.deepDive(
+        'start',
+        {
+          id: freshId,
+          text: cleanText,
+          source: 'voice_auto',
+          hwnd,
+          profile,
+        },
+        signal,
+      );
+      if (isCurrent && !isCurrent()) return { kind: 'noise' };
+    }
+  }
   if (!started.id) {
     const reason = started.reason || 'unverified';
     if (
@@ -151,69 +218,74 @@ export function DeepDiveWindow({
   const [state, setState] = useState<DiveState>(initialState ?? { phase: 'connecting', id: '' });
   const [draft, setDraft] = useState('');
   const [voice, setVoice] = useState('');
-  const [voiceMode, setVoiceMode] = useState(false);
+  const [micMuted, setMicMuted] = useState(false);
+  const [micGeneration, setMicGeneration] = useState(0);
   const [review, setReview] = useState('');
   const [hint, setHint] = useState(initialHint);
   const [visible, setVisible] = useState(!isTauriEnvironment() || !!onClose || !!initialState);
-  const [targets, setTargets] = useState<DiveState>();
-  const [target, setTarget] = useState('');
   const [sending, setSending] = useState(false);
-  const [lang, setLang] = useState(locale === 'ru' ? 'ru' : locale === 'en' ? 'en' : 'uz');
-  const [expanded, expand] = useState(initialExpanded ?? true);
+  const [expanded, expand] = useState(initialExpanded ?? !isTauriEnvironment());
   const [location, relocate] = useState(0);
   const [mark, setMark] = useState<{ xy: [number, number]; physical: boolean } | null>(null);
   const [pulseClock, setPulseClock] = useState(() => Date.now());
 
   const input = useRef<HTMLInputElement>(null);
   const epoch = useRef(0);
+  const micEpoch = useRef(0);
   const mic = useRef<LiveVadController | null>(null);
+  const micStarting = useRef(false);
+  const trackRetryTimer = useRef<number | undefined>(undefined);
   const timer = useRef<number | undefined>(undefined);
   const audio = useRef<AbortController | null>(null);
   const down = useRef<[number, number]>([0, 0]);
-  const voiceModeRef = useRef(false);
+  const micMutedRef = useRef(false);
   const clientRef = useRef(client);
   const visibleRef = useRef(visible);
   const stateIdRef = useRef(state.id);
-  const langRef = useRef(lang);
-  const targetRef = useRef(target);
   const sendingRef = useRef(sending);
+  const voiceRef = useRef(voice);
+  const fatalRef = useRef(false);
   const busy = activePhase(state.phase);
   const busyRef = useRef(busy);
+  const fatal = isFatalVoiceReason(hint) || isFatalVoiceReason(state.reason);
 
   clientRef.current = client;
   visibleRef.current = visible;
   stateIdRef.current = state.id;
-  langRef.current = lang;
-  targetRef.current = target;
+  micMutedRef.current = micMuted;
   sendingRef.current = sending;
+  voiceRef.current = voice;
   busyRef.current = busy;
+  fatalRef.current = fatal;
 
-  const setVoiceModeSync = (next: boolean) => {
-    voiceModeRef.current = next;
-    setVoiceMode(next);
+  const setMicMutedSync = (next: boolean) => {
+    micMutedRef.current = next;
+    setMicMuted(next);
   };
 
   const stopMic = () => {
+    micEpoch.current++;
+    micStarting.current = false;
     window.clearTimeout(timer.current);
+    window.clearTimeout(trackRetryTimer.current);
     audio.current?.abort();
     audio.current = null;
     const current = mic.current;
     mic.current = null;
     void current?.stop();
+    voiceRef.current = '';
     setVoice('');
   };
 
   const reset = () => {
     epoch.current++;
-    setVoiceModeSync(false);
-    expand(true);
+    setMicMutedSync(false);
+    expand(initialExpanded ?? !isTauriEnvironment());
     setMark(null);
     stopMic();
     setReview('');
     setHint('');
     setDraft('');
-    setTarget('');
-    setTargets(undefined);
     setSending(false);
     setState({ phase: 'connecting', id: '' });
   };
@@ -341,6 +413,7 @@ export function DeepDiveWindow({
           park_orb: false,
           has_approval: false,
           annotation: null,
+          annotations: null,
           orb_state: 'idle',
           click_at_ms: null,
           action_seq: null,
@@ -356,11 +429,22 @@ export function DeepDiveWindow({
     else await closeSkydiveWindow();
   };
 
+  const pauseWarmMic = () => {
+    window.clearTimeout(timer.current);
+    mic.current?.setPaused(true);
+    voiceRef.current = '';
+    setVoice('');
+  };
+
   const command = async (op: string) => {
     if (!client || (!state.id && op !== 'stop')) return;
     if (sending && op !== 'stop') return;
     const tag = ++epoch.current;
-    stopMic();
+    if (op === 'stop') {
+      audio.current?.abort();
+      audio.current = null;
+    }
+    pauseWarmMic();
     setSending(true);
     setHint('');
     if (op === 'approve') {
@@ -368,7 +452,6 @@ export function DeepDiveWindow({
       expand(false);
     }
     if (op === 'stop') {
-      setVoiceModeSync(false);
       setMark(null);
       setDraft('');
       setReview('');
@@ -377,6 +460,7 @@ export function DeepDiveWindow({
         ...prev,
         answer: '',
         annotation: null,
+        annotations: [],
         ink: undefined,
         ai_cursor: null,
         click_at_ms: undefined,
@@ -394,6 +478,7 @@ export function DeepDiveWindow({
         ...state,
         answer: '',
         annotation: null,
+        annotations: [],
         ink: undefined,
         ai_cursor: null,
         click_at_ms: undefined,
@@ -409,8 +494,8 @@ export function DeepDiveWindow({
         id: state.id,
         text: draft,
         source: review ? 'voice_reviewed' : 'typed',
-        hwnd: target.startsWith('w:') ? Number(target.slice(2)) : 0,
-        profile: target.startsWith('p:') ? target.slice(2) : '',
+        hwnd: 0,
+        profile: '',
       };
       const r = await client.deepDive(op, payload);
       if (epoch.current !== tag) return;
@@ -432,6 +517,19 @@ export function DeepDiveWindow({
     }
   };
 
+  const clearMemory = async () => {
+    if (!client || !state.id || sending) return;
+    const tag = epoch.current;
+    try {
+      const r = await client.deepDive('clear_context', { id: state.id });
+      if (tag !== epoch.current) return;
+      if (r?.id) setState(r);
+      else setState((prev) => ({ ...prev, memory_count: 0 }));
+    } catch {
+      if (tag === epoch.current) setHint('unverified');
+    }
+  };
+
   useEffect(() => {
     const esc = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !e.repeat && visible && !document.querySelector('[role=listbox]')) {
@@ -443,86 +541,97 @@ export function DeepDiveWindow({
     return () => window.removeEventListener('keydown', esc);
   });
 
-  const choose = async (value: string) => {
-    if (!client) return;
-    if (!value.startsWith('p:')) {
-      setTarget(value);
-      return;
-    }
-    const tag = epoch.current;
-    setSending(true);
-    try {
-      const res = await client.deepDive('browser', { id: state.id, profile: value.slice(2) });
-      if (epoch.current !== tag) return;
-      if (res.profile) {
-        const list = await client.deepDive('targets');
-        if (tag !== epoch.current) return;
-        setTarget('p:' + res.profile);
-        setTargets(list);
-        setHint('handover');
-      } else setHint(res.reason || 'unverified');
-    } catch {
-      if (epoch.current === tag) setHint('unverified');
-    } finally {
-      if (tag === epoch.current) setSending(false);
-    }
+  const scheduleMicRestart = () => {
+    window.clearTimeout(trackRetryTimer.current);
+    trackRetryTimer.current = window.setTimeout(() => {
+      if (visibleRef.current && clientRef.current && stateIdRef.current && !micMutedRef.current && !fatalRef.current) {
+        setMicGeneration((n) => n + 1);
+      }
+    }, 450);
   };
 
-  const startVoiceListening = async () => {
+  const startWarmMic = async () => {
     const activeClient = clientRef.current;
     const activeId = stateIdRef.current;
-    if (!activeClient || !visibleRef.current || !activeId || busyRef.current || sendingRef.current) return;
-    if (mic.current) return;
-    const tag = ++epoch.current;
-    setVoice('listening');
-    setHint('');
-    setReview('');
-    const stopWithError = (why: string) => {
-      if (tag === epoch.current) {
-        epoch.current++;
-        setVoiceModeSync(false);
+    if (!activeClient || !visibleRef.current || !activeId || micMutedRef.current || fatalRef.current) return;
+    if (mic.current || micStarting.current) return;
+    micStarting.current = true;
+    const myMicEpoch = ++micEpoch.current;
+    const canListenNow = !busyRef.current && !sendingRef.current && voiceRef.current !== 'audio';
+    if (canListenNow) {
+      voiceRef.current = 'listening';
+      setVoice('listening');
+    }
+    const stopWithFatal = (why: string) => {
+      if (myMicEpoch === micEpoch.current) {
         stopMic();
-        setSending(false);
         setHint(why);
       }
     };
     try {
       const ctrl = await startLiveVadCapture({
         oneTurn: false,
-        onError: () => stopWithError('repeat'),
-        onSpeechCommit: async (clip) => {
-          if (tag !== epoch.current || !voiceModeRef.current || busyRef.current || sendingRef.current) return;
-          const capture = mic.current;
+        onError: () => {
+          if (myMicEpoch === micEpoch.current) {
+            setHint('repeat');
+          }
+        },
+        onTrackEnded: () => {
+          if (myMicEpoch !== micEpoch.current) return;
           mic.current = null;
+          voiceRef.current = '';
+          setVoice('');
+          if (!micMutedRef.current && visibleRef.current && !fatalRef.current) {
+            scheduleMicRestart();
+          }
+        },
+        onSpeechCommit: async (clip) => {
+          if (
+            myMicEpoch !== micEpoch.current ||
+            micMutedRef.current ||
+            !visibleRef.current ||
+            busyRef.current ||
+            sendingRef.current ||
+            fatalRef.current
+          ) {
+            return;
+          }
+          const capture = mic.current;
+          // Keep MediaStream/AudioContext warm: pause instead of closing on turn submit.
+          capture?.setPaused(true);
+          voiceRef.current = 'audio';
           setVoice('audio');
-          await capture?.stop();
-          if (tag !== epoch.current || !voiceModeRef.current) return;
+          const turnEpoch = epoch.current;
           const abort = new AbortController();
           audio.current = abort;
-          const currentTarget = targetRef.current;
-          const hwnd = currentTarget.startsWith('w:') ? Number(currentTarget.slice(2)) : 0;
-          const profile = currentTarget.startsWith('p:') ? currentTarget.slice(2) : '';
           try {
             const outcome = await runDeepDiveVoiceTurn({
               client: activeClient,
               id: stateIdRef.current || activeId,
-              lang: langRef.current,
+              lang: 'auto',
               wavBase64: clip.wavBase64,
-              hwnd,
-              profile,
+              hwnd: 0,
+              profile: '',
               signal: abort.signal,
-              isCurrent: () => tag === epoch.current && voiceModeRef.current,
+              isCurrent: () => myMicEpoch === micEpoch.current && turnEpoch === epoch.current && !micMutedRef.current,
+              onRefreshState: (refreshed) => {
+                if (myMicEpoch === micEpoch.current && turnEpoch === epoch.current) {
+                  stateIdRef.current = refreshed.id;
+                  setState(refreshed);
+                }
+              },
               onAudioCount: () => setState((s) => ({ ...s, audio: (s.audio || 0) + 1 })),
               onSubmitting: () => {
-                setVoice('');
                 setDraft('');
                 setReview('');
                 setMark(null);
+                sendingRef.current = true;
                 setSending(true);
                 setState((prev) => ({
                   ...prev,
                   answer: '',
                   annotation: null,
+                  annotations: [],
                   ink: undefined,
                   ai_cursor: null,
                   click_at_ms: undefined,
@@ -534,84 +643,123 @@ export function DeepDiveWindow({
                 }));
               },
             });
-            if (tag !== epoch.current) return;
+            if (myMicEpoch !== micEpoch.current || turnEpoch !== epoch.current) return;
             if (outcome.kind === 'submitted') {
+              setHint('');
               setState(outcome.state);
             } else if (outcome.kind === 'fatal') {
-              stopWithError(outcome.reason);
+              stopWithFatal(outcome.reason);
               return;
             } else if (outcome.kind === 'error') {
-              setVoice('');
               setHint(outcome.reason);
               const status = await activeClient.deepDive('status').catch(() => null);
-              if (status && tag === epoch.current) setState(status);
-            } else {
-              // Noise or empty utterance in continuous voice mode: stay collapsed and re-arm.
-              setVoice('');
+              if (status && myMicEpoch === micEpoch.current && turnEpoch === epoch.current) {
+                stateIdRef.current = status.id;
+                setState(status);
+              }
             }
           } catch {
-            if (tag === epoch.current && voiceModeRef.current) {
-              setVoice('');
+            if (myMicEpoch === micEpoch.current && turnEpoch === epoch.current && !micMutedRef.current) {
               setHint('unverified');
             }
           } finally {
             if (audio.current === abort) audio.current = null;
-            if (tag === epoch.current) setSending(false);
+            if (myMicEpoch === micEpoch.current && turnEpoch === epoch.current) {
+              sendingRef.current = false;
+              setSending(false);
+              if (
+                mic.current &&
+                !micMutedRef.current &&
+                !busyRef.current &&
+                !fatalRef.current &&
+                visibleRef.current
+              ) {
+                mic.current.setPaused(false);
+                voiceRef.current = 'listening';
+                setVoice('listening');
+              } else if (voiceRef.current === 'audio') {
+                voiceRef.current = '';
+                setVoice('');
+              }
+            }
           }
         },
       });
-      if (tag !== epoch.current || !voiceModeRef.current) {
+      if (myMicEpoch !== micEpoch.current || micMutedRef.current || !visibleRef.current || fatalRef.current) {
         await ctrl.stop();
         return;
       }
       mic.current = ctrl;
+      if (busyRef.current || sendingRef.current || voiceRef.current === 'audio') {
+        ctrl.setPaused(true);
+      } else {
+        ctrl.setPaused(false);
+        voiceRef.current = 'listening';
+        setVoice('listening');
+      }
     } catch {
-      stopWithError('permission');
+      stopWithFatal('permission');
+    } finally {
+      if (myMicEpoch === micEpoch.current) {
+        micStarting.current = false;
+      }
     }
   };
 
   const toggleVoiceMode = async () => {
-    if (voiceModeRef.current || voice) {
-      setVoiceModeSync(false);
-      ++epoch.current;
+    if (!micMutedRef.current) {
+      setMicMutedSync(true);
       stopMic();
       return;
     }
-    if (!client || busy || sending || !visible || !state.id) return;
-    setVoiceModeSync(true);
-    expand(false);
-    await startVoiceListening();
+    setMicMutedSync(false);
+    if (hint === 'permission') setHint('');
+    if (!busyRef.current && !isFatalVoiceReason(state.reason)) {
+      expand(false);
+    }
+    if (clientRef.current && visibleRef.current && stateIdRef.current && !mic.current) {
+      await startWarmMic();
+    }
   };
 
+  // Persistent always-on warm mic lifecycle: auto-arm on ready, pause while busy/STT/sending, instant resume on any non-busy phase.
   useEffect(() => {
-    if (!voiceMode || voice || sending || !visible || !state.id) return;
-    if (!['ready', 'done', 'verified', 'check'].includes(state.phase)) return;
-    if (
-      hint === 'login_401' ||
-      hint === 'limit_429' ||
-      hint === 'deepdive_limit' ||
-      hint === 'permission' ||
-      hint === 'budget'
-    ) return;
-    const rearm = window.setTimeout(() => {
-      if (
-        voiceModeRef.current &&
-        !mic.current &&
-        !busyRef.current &&
-        !sendingRef.current &&
-        visibleRef.current &&
-        stateIdRef.current
-      ) {
-        void startVoiceListening();
+    if (!visible || !client || !state.id || micMuted || fatal) {
+      if (micMuted || fatal || !visible) {
+        if (mic.current || micStarting.current || voiceRef.current) {
+          stopMic();
+        }
       }
-    }, 220);
-    return () => window.clearTimeout(rearm);
-  }, [voiceMode, voice, sending, visible, state.id, state.phase, hint]);
+      return;
+    }
+    if (!mic.current) {
+      void startWarmMic();
+      return;
+    }
+    const shouldPause = busy || sending || voice === 'audio';
+    if (shouldPause) {
+      if (!mic.current.isPaused()) {
+        mic.current.setPaused(true);
+      }
+      if (voice === 'listening') {
+        voiceRef.current = '';
+        setVoice('');
+      }
+    } else if (mic.current.isListening()) {
+      mic.current.setPaused(false);
+      if (voice !== 'listening') {
+        voiceRef.current = 'listening';
+        setVoice('listening');
+      }
+    } else {
+      mic.current = null;
+      scheduleMicRestart();
+    }
+  }, [visible, client, state.id, state.phase, busy, sending, voice, micMuted, fatal, micGeneration]);
 
   const p = state.proposal;
-  const ready = canSubmit(draft, review, !!voice) && !!state.id && !busy && !sending;
+  const ready = canSubmit(draft, review, voice === 'audio') && !!state.id && !busy && !sending;
   const note = hint || review || state.reason || '';
-  const disabled = busy || sending || !!voice || !state.id;
   const orbState = resolveOrbState(state.phase, voice, sending, state.orb_state);
   const statusPill = resolveOrbStatusLabel(orbState, state.phase, voice, state.status_label);
   const showConfirmedPulse = isFreshClickPulse(state.click_at_ms, pulseClock);
@@ -643,18 +791,30 @@ export function DeepDiveWindow({
       const isPhysical = hasAiCursor
         ? false
         : Boolean(state.annotation?.physical ?? (state.subject === 'physical' || mark?.physical));
+      const rawAnnotations = Array.isArray(state.annotations) ? state.annotations : [];
+      const sanitizedAnnotations: DeepDiveAnnotation[] = rawAnnotations.map((item) => ({
+        ...item,
+        text: sanitizeDeepDiveDisplayText(item.text || ''),
+      }));
       const annotation: DeepDiveAnnotation | null = state.annotation
         ? { ...state.annotation, text: sanitizeDeepDiveDisplayText(state.annotation.text || '') }
-        : answerText
-          ? {
-              text: answerText,
-              kind: aiPoint ? 'label' : 'answer',
-              anchor: aiPoint,
-              physical: isPhysical,
-              region: 'top',
-              turn_id: state.id,
-            }
-          : null;
+        : sanitizedAnnotations[0] ??
+          (answerText
+            ? {
+                text: answerText,
+                kind: aiPoint ? 'label' : 'answer',
+                anchor: aiPoint,
+                physical: isPhysical,
+                region: 'top',
+                turn_id: state.id,
+              }
+            : null);
+      const annotationsToSend =
+        sanitizedAnnotations.length > 0
+          ? sanitizedAnnotations
+          : annotation
+            ? [annotation]
+            : [];
       if (!live) return;
       await invoke('deepdive_surface', {
         expanded,
@@ -666,6 +826,7 @@ export function DeepDiveWindow({
         park_orb: parkOrb,
         has_approval: state.phase === 'approval',
         annotation,
+        annotations: annotationsToSend,
         orb_state: orbState,
         status_label: statusPill || null,
         click_at_ms: state.click_at_ms ?? null,
@@ -687,6 +848,7 @@ export function DeepDiveWindow({
     state.id,
     state.answer,
     state.annotation,
+    state.annotations,
     state.ai_cursor,
     state.ink,
     state.status_label,
@@ -724,7 +886,7 @@ export function DeepDiveWindow({
       }}
       onContextMenu={(e) => {
         e.preventDefault();
-        if (voiceModeRef.current || busy) {
+        if (busy || voice === 'audio') {
           void command('stop');
         } else {
           void close();
@@ -736,7 +898,7 @@ export function DeepDiveWindow({
         expand(next);
         if (next) window.setTimeout(() => input.current?.focus(), 100);
       }}
-      title={voiceMode || busy ? tr('stop') : 'DeepDive'}
+      title={busy || voice === 'audio' ? tr('stop') : 'DeepDive'}
     >
       <SkydiveEmblem size={expanded ? 28 : 52} active animated={orbState !== 'idle'} state={orbState} />
     </button>
@@ -776,10 +938,20 @@ export function DeepDiveWindow({
         <div className="dd-actions">
           <button
             type="button"
+            aria-label={tr('clear_memory')}
+            title={tr('clear_memory')}
+            data-testid="deepdive-clear-memory"
+            disabled={sending || !state.id || (state.memory_count || 0) <= 0}
+            onClick={() => void clearMemory()}
+          >
+            <RotateCcw size={13} />
+          </button>
+          <button
+            type="button"
             aria-label={tr('stop')}
             title={tr('stop')}
             data-testid="deepdive-stop"
-            disabled={!busy && !voice && !voiceMode && !sending && !state.answer && !state.annotation && !review}
+            disabled={!busy && voice !== 'audio' && !sending && !state.answer && !state.annotation && !(state.annotations?.length) && !review}
             onClick={() => void command('stop')}
           >
             <Square size={12} />
@@ -834,55 +1006,6 @@ export function DeepDiveWindow({
         </div>
       )}
 
-      <div
-        className="dd-controls"
-        ref={(node) => {
-          if (node) node.inert = disabled;
-        }}
-      >
-        <div
-          className="dd-target"
-          title={tr('share')}
-          onPointerDown={() => {
-            if (!disabled) void client?.deepDive('targets').then(setTargets).catch(() => setHint('unverified'));
-          }}
-          onFocus={() => {
-            if (!disabled && !targets)
-              void client?.deepDive('targets').then(setTargets).catch(() => setHint('unverified'));
-          }}
-        >
-          <StudioSelect
-            ariaLabel={tr('share')}
-            placement="up"
-            compact
-            testId="dd-target"
-            value={target}
-            onChange={(v) => {
-              if (!disabled) void choose(v);
-            }}
-            options={[
-              { value: '', label: tr('off') },
-              { value: 'p:', label: tr('browser') },
-              ...(targets?.profiles || []).map((x, i) => ({ value: 'p:' + x.id, label: x.name + ' ' + (i + 1) })),
-              ...(targets?.windows || []).map((w) => ({ value: 'w:' + w.hwnd, label: w.title })),
-            ]}
-          />
-        </div>
-        <StudioSelect
-          placement="up"
-          compact
-          ariaLabel="STT"
-          value={lang}
-          onChange={(v) => {
-            if (!disabled) setLang(v);
-          }}
-          options={['uz', 'auto', 'ru', 'en'].map((value) => ({ value, label: value.toUpperCase() }))}
-        />
-        <span>
-          {tr('limits')} · {state.requests || 0}/60 · {state.audio || 0}/40
-        </span>
-      </div>
-
       <footer>
         <input
           type="text"
@@ -892,7 +1015,7 @@ export function DeepDiveWindow({
           data-testid="deepdive-input"
           ref={input}
           value={draft}
-          disabled={!!voice}
+          disabled={voice === 'audio'}
           onChange={(e) => {
             setDraft(e.target.value);
             if (review) setReview(e.target.value ? reviewSpeech(e.target.value) : '');
@@ -912,14 +1035,15 @@ export function DeepDiveWindow({
         )}
         <button
           type="button"
-          title={voiceMode || voice ? tr('stop') : tr('mic')}
-          aria-label={voiceMode || voice ? tr('stop') : tr('mic')}
+          title={micMuted ? tr('unmute') : tr('mute')}
+          aria-label={micMuted ? tr('unmute') : tr('mute')}
           data-testid="deepdive-mic"
-          aria-pressed={voiceMode || !!voice}
-          disabled={!state.id || (!voiceMode && !voice && (busy || sending))}
+          data-muted={micMuted ? 'true' : 'false'}
+          aria-pressed={!micMuted}
+          disabled={!state.id}
           onClick={() => void toggleVoiceMode()}
         >
-          <Mic size={15} />
+          {micMuted ? <MicOff size={15} /> : <Mic size={15} />}
         </button>
         <button
           type="button"

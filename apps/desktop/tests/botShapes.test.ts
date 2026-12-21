@@ -3,9 +3,11 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import {
   BOT_FINISHES,
+  BOT_MOODS,
   BOT_SHAPES,
   GeminiBot3D,
   SPARK_DEFAULT_AVATAR,
+  getBotFaceMetrics,
   getDefaultAvatarForBot,
   normalizeBotFinish,
 } from '../src/components/GeminiBot3D';
@@ -36,5 +38,89 @@ describe('GeminiBot3D catalog and finishes', () => {
     expect(normalizeBotFinish('aurora_borealis')).toBe('aurora_borealis');
     expect(normalizeBotFinish('cyber_neon')).toBe('cyber_neon');
     expect(normalizeBotFinish('obsidian_prism')).toBe('obsidian_prism');
+  });
+
+  it('keeps eye metrics bounded, clips face inside every body silhouette, and removes detached dark sockets across all 41 shapes', () => {
+    const narrowShapes = new Set([
+      'spark',
+      'star',
+      'mini_star',
+      'mini_heart',
+      'mini_totem',
+      'teardrop',
+      'mini_clover',
+      'crystal',
+      'aurora_kite',
+      'valkyrie_wing',
+      'crown',
+      'capsule',
+    ]);
+
+    for (const shapeEntry of BOT_SHAPES) {
+      const m = getBotFaceMetrics(shapeEntry.id);
+      const leftEyeX = 60 - m.eyeSpacingHalf;
+      const rightEyeX = 60 + m.eyeSpacingHalf;
+      const maxEyeRadiusX = (6.4 * m.eyeScale) / 2;
+
+      expect(m.eyeScale).toBeLessThanOrEqual(0.92);
+      expect(m.eyeScale).toBeGreaterThanOrEqual(0.72);
+      expect(m.maxGazeX).toBeLessThanOrEqual(2.6);
+      expect(m.maxGazeY).toBeLessThanOrEqual(1.8);
+
+      if (narrowShapes.has(shapeEntry.id)) {
+        expect(m.eyeScale).toBeLessThanOrEqual(0.86);
+        expect(m.maxGazeX).toBeLessThanOrEqual(2.4);
+        expect(m.maxGazeY).toBeLessThanOrEqual(1.6);
+      }
+
+      // Safe horizontal bounds accounting for max eye radius and full gaze excursion
+      expect(leftEyeX - maxEyeRadiusX - m.maxGazeX).toBeGreaterThanOrEqual(42);
+      expect(rightEyeX + maxEyeRadiusX + m.maxGazeX).toBeLessThanOrEqual(78);
+
+      for (const size of [26, 44, 64, 104, 136]) {
+        const html = renderToStaticMarkup(
+          React.createElement(GeminiBot3D, {
+            shape: shapeEntry.id,
+            finish: 'cobalt_glass',
+            mood: 'listening',
+            size,
+          }),
+        );
+        const clipMatch = html.match(/<clipPath id="(botClip_[^"]+)"/);
+        expect(clipMatch).toBeTruthy();
+        const bodyClipId = clipMatch![1];
+
+        // No static detached oversized dark sockets anywhere
+        expect(html).not.toMatch(/rx="6\.2"\s+ry="7\.4"/);
+        expect(html).not.toMatch(/ry="7\.4"\s+rx="6\.2"/);
+
+        // Eyes must sit inside a <g clip-path="url(#botClip_...)"> wrapper matching the body clipPath
+        const faceGroupRegex = new RegExp(
+          `<g clip-path="url\\(#${bodyClipId}\\)">(?:(?!<\\/g><g clip-path).)*translate\\(${leftEyeX}, ${m.eyeBaseY}\\)`,
+        );
+        expect(html).toMatch(faceGroupRegex);
+      }
+    }
+
+    // Verify all 8 moods render without detached sockets on spark and orb
+    for (const shape of ['spark', 'orb', 'crown', 'mini_totem'] as const) {
+      for (const mood of BOT_MOODS) {
+        const html = renderToStaticMarkup(
+          React.createElement(GeminiBot3D, {
+            shape,
+            finish: shape === 'spark' ? 'gemini_spark' : 'obsidian_prism',
+            mood,
+            size: 104,
+          }),
+        );
+        expect(html).not.toMatch(/rx="6\.2"\s+ry="7\.4"/);
+        const clipMatch = html.match(/<clipPath id="(botClip_[^"]+)"/);
+        expect(clipMatch).toBeTruthy();
+        const bodyClipId = clipMatch![1];
+        const m = getBotFaceMetrics(shape);
+        expect(html).toContain(`<g clip-path="url(#${bodyClipId})">`);
+        expect(html).toContain(`translate(${60 - m.eyeSpacingHalf}, ${m.eyeBaseY})`);
+      }
+    }
   });
 });

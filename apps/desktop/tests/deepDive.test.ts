@@ -117,6 +117,19 @@ describe('DeepDive final turn boundary', () => {
     expect(src).not.toContain('dd-answer');
     expect(src).not.toContain('dd-resume');
     expect(src).not.toContain('paused_by_user_takeover');
+    expect(src).not.toContain('StudioSelect');
+    expect(src).not.toContain('dd-target');
+    expect(src).not.toContain('dd-controls');
+    expect(src).not.toContain('ariaLabel="STT"');
+    expect(src).toContain("lang: 'auto'");
+    expect(src).toContain('hwnd: 0');
+    expect(src).toContain("profile: ''");
+    expect(src).toContain('deepdive-clear-memory');
+    expect(src).toContain("clear_context");
+    expect(src).toContain('annotations: annotationsToSend');
+    expect(src).toContain('setPaused(true)');
+    expect(src).toContain('setPaused(false)');
+    expect(src).toContain('onTrackEnded');
     expect(src).toContain('type="text"');
     expect(src).toContain('park_orb');
     expect(src).toContain('has_approval');
@@ -166,5 +179,88 @@ describe('DeepDive final turn boundary', () => {
       profile: '',
     });
     expect(outcome).toEqual({ kind: 'fatal', reason: 'deepdive_limit' });
+  });
+
+  it('refreshes turn ID once and retries seamlessly on stale audio or start responses', async () => {
+    const { runDeepDiveVoiceTurn } = await import('../src/components/DeepDiveWindow');
+    const calls: Array<{ op: string; id?: string }> = [];
+    let refreshedId = '';
+    const staleAudioClient = {
+      deepDive: async (op: string, payload: Record<string, unknown> = {}) => {
+        calls.push({ op, id: payload.id as string | undefined });
+        if (op === 'audio' && payload.id === 'old-1') {
+          return { id: 'fresh-2', phase: 'ready', reason: 'stale' };
+        }
+        if (op === 'status') {
+          return { id: 'fresh-2', phase: 'ready' };
+        }
+        if (op === 'audio' && payload.id === 'fresh-2') {
+          return { id: 'fresh-2', phase: 'ready', text: 'Notepadni och' };
+        }
+        if (op === 'start' && payload.id === 'fresh-2') {
+          return { id: 'fresh-2', phase: 'thinking' };
+        }
+        return { id: '', phase: 'error', reason: 'unverified' };
+      },
+    } as any;
+
+    const ok = await runDeepDiveVoiceTurn({
+      client: staleAudioClient,
+      id: 'old-1',
+      lang: 'auto',
+      wavBase64: 'UklGRg==',
+      hwnd: 0,
+      profile: '',
+      onRefreshState: (s) => {
+        refreshedId = s.id;
+      },
+    });
+    expect(ok).toEqual({ kind: 'submitted', state: { id: 'fresh-2', phase: 'thinking' } });
+    expect(refreshedId).toBe('fresh-2');
+    expect(calls).toEqual([
+      { op: 'audio', id: 'old-1' },
+      { op: 'status', id: undefined },
+      { op: 'audio', id: 'fresh-2' },
+      { op: 'start', id: 'fresh-2' },
+    ]);
+
+    // Stale loop guard: only retries once.
+    let statusCalls = 0;
+    const alwaysStaleClient = {
+      deepDive: async (op: string) => {
+        if (op === 'status') {
+          statusCalls += 1;
+          return { id: `fresh-${statusCalls}`, phase: 'ready' };
+        }
+        return { id: '', phase: 'error', reason: 'stale' };
+      },
+    } as any;
+    const failed = await runDeepDiveVoiceTurn({
+      client: alwaysStaleClient,
+      id: 'old-1',
+      lang: 'auto',
+      wavBase64: 'UklGRg==',
+      hwnd: 0,
+      profile: '',
+    });
+    expect(statusCalls).toBe(1);
+    expect(failed).toEqual({ kind: 'error', reason: 'stale' });
+  });
+
+  it('tracks adaptive noise floor within [0.008, 0.04] and computes effective threshold', async () => {
+    const {
+      VAD_NOISE_FLOOR_MIN,
+      VAD_NOISE_FLOOR_MAX,
+      updateAdaptiveNoiseFloor,
+      computeEffectiveVoiceThreshold,
+    } = await import('../src/lib/voiceRecorder');
+    expect(updateAdaptiveNoiseFloor(0.008, 0.0)).toBe(VAD_NOISE_FLOOR_MIN);
+    expect(updateAdaptiveNoiseFloor(0.04, 0.5)).toBe(VAD_NOISE_FLOOR_MAX);
+    const raised = updateAdaptiveNoiseFloor(0.008, 0.03, 0.5);
+    expect(raised).toBeGreaterThan(0.015);
+    expect(raised).toBeLessThanOrEqual(VAD_NOISE_FLOOR_MAX);
+    expect(computeEffectiveVoiceThreshold(0.011, 0.008)).toBeCloseTo(0.0184, 4);
+    expect(computeEffectiveVoiceThreshold(0.05, 0.008)).toBe(0.05);
+    expect(computeEffectiveVoiceThreshold(0.011, 0.02)).toBeCloseTo(0.046, 4);
   });
 });

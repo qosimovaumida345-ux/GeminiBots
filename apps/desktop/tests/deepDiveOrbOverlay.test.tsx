@@ -285,16 +285,29 @@ describe('DeepDive orb & OpenSky overlay integration', () => {
     expect(html).not.toContain('Esc × 2 to abort');
   });
 
-  it('defaults DeepDiveWindow expanded with 60/40 budget, shows collapsed orb status pills, and auto-submits voice turns', async () => {
+  it('defaults DeepDiveWindow expanded without manual selectors, shows Clear Memory & unmuted mic, and auto-submits voice turns', async () => {
     const defaultOpen = renderToStaticMarkup(
       <I18nProvider>
-        <DeepDiveWindow initialState={{ id: 't1', phase: 'ready' }} />
+        <DeepDiveWindow initialState={{ id: 't1', phase: 'ready', memory_count: 0 }} />
       </I18nProvider>,
     );
     expect(defaultOpen).toContain('data-testid="deepdive-input"');
     expect(defaultOpen).toContain('data-testid="deepdive-mic"');
-    expect(defaultOpen).toContain('0/60 · 0/40');
+    expect(defaultOpen).toContain('data-muted="false"');
+    expect(defaultOpen).toContain('data-testid="deepdive-clear-memory"');
+    expect(defaultOpen).toMatch(/data-testid="deepdive-clear-memory"[^>]*disabled=""/);
+    expect(defaultOpen).not.toContain('data-testid="dd-target"');
+    expect(defaultOpen).not.toContain('dd-controls');
+    expect(defaultOpen).not.toContain('aria-label="STT"');
+    expect(defaultOpen).not.toContain('0/60 · 0/40');
     expect(defaultOpen).not.toContain('0/12 · 0/6');
+
+    const withMemory = renderToStaticMarkup(
+      <I18nProvider>
+        <DeepDiveWindow initialState={{ id: 't1', phase: 'ready', memory_count: 3 }} />
+      </I18nProvider>,
+    );
+    expect(withMemory).not.toMatch(/data-testid="deepdive-clear-memory"[^>]*disabled=""/);
 
     const idleCollapsed = renderToStaticMarkup(
       <I18nProvider>
@@ -491,5 +504,77 @@ describe('DeepDive orb & OpenSky overlay integration', () => {
     );
     expect(approvalCollapsed).toContain('data-status="Approval"');
     expect(approvalCollapsed).toContain('>Approval</span>');
+  });
+
+  it('renders simultaneous multi-mark Skydive overlay (box, circle, arrow, line, pointer, label, answer) and negative-delta vectors', () => {
+    const demo = readDeepDivePreviewFromSearch('?window=computer-overlay&dd_preview=skydive_demo');
+    expect(demo?.orb).toBe(true);
+    expect(demo?.annotations?.length).toBe(7);
+
+    const demoHtml = renderToStaticMarkup(
+      <DeepDiveOverlay viewport={{ width: 1280, height: 720, scaleFactor: 1 }} initialPayload={demo} />,
+    );
+    expect(demoHtml).toContain('data-testid="dd-marks-svg"');
+    expect(demoHtml).toContain('viewBox="0 0 1280 720"');
+    expect(demoHtml).toContain('data-testid="dd-annotation-box"');
+    expect(demoHtml).toContain('data-testid="dd-annotation-circle"');
+    expect(demoHtml).toContain('data-testid="dd-annotation-arrow"');
+    expect(demoHtml).toContain('data-testid="dd-annotation-line"');
+    expect(demoHtml).toContain('data-testid="dd-annotation-pointer"');
+    expect(demoHtml).toContain('data-testid="dd-annotation-label"');
+    expect(demoHtml).toContain('data-testid="dd-annotation-answer"');
+    expect(demoHtml).toContain('marker-end="url(#dd-arrow-head-');
+    expect(demoHtml).toContain('Asosiy oyna');
+    expect(demoHtml).toContain('Shu yerga bosing');
+    expect(demoHtml).toContain('Boshlash nuqtasi');
+    expect(demoHtml).toContain('Mana shu tugma');
+    expect(demoHtml).toContain('deepdive-overlay-orb');
+    expect(demoHtml).toContain('>Working</span>');
+    expect(demoHtml).toContain('pointer-events:none');
+    expect(demoHtml).not.toMatch(/<input|<textarea|contenteditable/i);
+
+    // Negative dx/dy vector must preserve true start/end coordinates in full-viewport SVG (no clipping).
+    const negHtml = renderToStaticMarkup(
+      <DeepDiveOverlay
+        viewport={{ width: 1000, height: 500, scaleFactor: 1 }}
+        initialPayload={{
+          id: 'neg',
+          annotations: [
+            { kind: 'arrow', x: 800, y: 400, x2: 200, y2: 100, color: '#22d3ee', text: 'Chap yuqoriga' },
+            { kind: 'line', x: 700, y: 300, w: -300, h: -150, text: '' },
+          ],
+        }}
+      />,
+    );
+    expect(negHtml).toMatch(/data-testid="dd-annotation-arrow"[^>]*x1="800"[^>]*y1="200"[^>]*x2="200"[^>]*y2="50"/);
+    expect(negHtml).toMatch(/data-testid="dd-annotation-line"[^>]*x1="700"[^>]*y1="150"[^>]*x2="400"[^>]*y2="75"/);
+    expect(negHtml).toContain('stroke:#22d3ee');
+
+    // dd_marks JSON query preview parses cleanly and rejects raw tool JSON text.
+    const marksParam = encodeURIComponent(
+      JSON.stringify([
+        { kind: 'circle', x: 300, y: 300, text: 'Doira' },
+        { kind: 'pointer', x: 650, y: 420, text: 'Nuqta' },
+        { kind: 'answer', text: '{"thought":"secret","action":"click"}', region: 'bottom' },
+      ]),
+    );
+    const parsed = readDeepDivePreviewFromSearch(`?dd_marks=${marksParam}`);
+    expect(parsed?.annotations?.length).toBe(2);
+    const parsedHtml = renderToStaticMarkup(
+      <DeepDiveOverlay viewport={{ width: 1280, height: 720, scaleFactor: 1 }} initialPayload={parsed} />,
+    );
+    expect(parsedHtml).toContain('data-testid="dd-annotation-circle"');
+    expect(parsedHtml).toContain('data-testid="dd-annotation-pointer"');
+    expect(parsedHtml).not.toContain('secret');
+
+    // Invalid dd_marks JSON returns null cleanly.
+    expect(readDeepDivePreviewFromSearch('?dd_marks=%7Bbad')).toBeTruthy();
+    const badHtml = renderToStaticMarkup(
+      <DeepDiveOverlay
+        viewport={{ width: 1280, height: 720, scaleFactor: 1 }}
+        initialPayload={readDeepDivePreviewFromSearch('?dd_marks=%7Bbad')}
+      />,
+    );
+    expect(badHtml).toBe('');
   });
 });

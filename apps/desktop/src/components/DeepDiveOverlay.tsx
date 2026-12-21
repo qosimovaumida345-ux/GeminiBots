@@ -5,8 +5,8 @@ import {
   computeBoxRect,
   computeCaptionLayout,
   computeLabelLayout,
-  computeLineRect,
   computeTargetlessRegion,
+  computeVectorSegment,
   inside,
   normToPxX,
   normToPxY,
@@ -28,8 +28,18 @@ import '../styles/openskyOverlay.css';
 import '../styles/deepDive.css';
 
 const VALID_REGIONS = new Set<OverlayRegion>(['top', 'middle', 'bottom', 'left', 'right']);
-const VALID_KINDS = new Set<OverlayAnnotationKind>(['answer', 'label', 'box', 'line']);
+const VALID_KINDS = new Set<OverlayAnnotationKind>([
+  'answer',
+  'label',
+  'box',
+  'circle',
+  'line',
+  'arrow',
+  'pointer',
+]);
+const GEOMETRIC_KINDS = new Set<OverlayAnnotationKind>(['box', 'circle', 'line', 'arrow', 'pointer']);
 const VALID_ORB_STATES = new Set<OrbState>(['idle', 'listening', 'model', 'action']);
+const SAFE_COLOR_RE = /^(?:#[0-9a-fA-F]{3,8}|(?:rgba?|hsla?)\([\d.,\s%]+\)|[a-zA-Z]{3,20})$/;
 
 function toRegion(raw?: string | null): OverlayRegion {
   if (raw && VALID_REGIONS.has(raw as OverlayRegion)) return raw as OverlayRegion;
@@ -46,11 +56,115 @@ function toOrbState(raw?: string | null): OrbState {
   return 'idle';
 }
 
-function parseFiniteNum(raw: string | null): number | undefined {
-  if (raw === null || raw.trim() === '') return undefined;
+function toSafeColor(raw?: string | null): string | undefined {
+  if (!raw || typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  return SAFE_COLOR_RE.test(trimmed) ? trimmed : undefined;
+}
+
+function parseFiniteNum(raw: string | null | undefined): number | undefined {
+  if (raw === null || raw === undefined || raw.trim() === '') return undefined;
   const n = Number(raw);
   return Number.isFinite(n) ? n : undefined;
 }
+
+function toFiniteOptional(raw: unknown): number | undefined {
+  return typeof raw === 'number' && Number.isFinite(raw) ? raw : undefined;
+}
+
+function normalizePreviewMark(raw: unknown): DeepDiveAnnotation | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const kind = toKind(typeof r.kind === 'string' ? r.kind : undefined, 'label');
+  const text = sanitizeDeepDiveDisplayText(typeof r.text === 'string' ? r.text : '');
+  const x = toFiniteOptional(r.x);
+  const y = toFiniteOptional(r.y);
+  const x2 = toFiniteOptional(r.x2);
+  const y2 = toFiniteOptional(r.y2);
+  const w = toFiniteOptional(r.w);
+  const h = toFiniteOptional(r.h);
+  const rect =
+    Array.isArray(r.rect) &&
+    r.rect.length === 4 &&
+    r.rect.every((v) => typeof v === 'number' && Number.isFinite(v))
+      ? ([r.rect[0], r.rect[1], r.rect[2], r.rect[3]] as [number, number, number, number])
+      : undefined;
+  const anchor =
+    Array.isArray(r.anchor) &&
+    r.anchor.length === 2 &&
+    r.anchor.every((v) => typeof v === 'number' && Number.isFinite(v))
+      ? ([r.anchor[0], r.anchor[1]] as [number, number])
+      : undefined;
+  const color = toSafeColor(typeof r.color === 'string' ? r.color : undefined);
+  const region = typeof r.region === 'string' ? toRegion(r.region) : undefined;
+  if (!text && !GEOMETRIC_KINDS.has(kind)) return null;
+  return {
+    text,
+    kind,
+    x,
+    y,
+    x2,
+    y2,
+    w,
+    h,
+    rect,
+    anchor,
+    color,
+    region,
+  };
+}
+
+const SKYDIVE_DEMO_MARKS: DeepDiveAnnotation[] = [
+  {
+    kind: 'answer',
+    text: 'Skydive ko‘p belgili ko‘rsatma tayyor — barcha elementlar belgilandi.',
+    region: 'top',
+  },
+  {
+    kind: 'box',
+    x: 90,
+    y: 250,
+    w: 220,
+    h: 115,
+    text: 'Asosiy oyna',
+  },
+  {
+    kind: 'circle',
+    x: 455,
+    y: 280,
+    w: 115,
+    h: 115,
+    text: 'Tanlash',
+  },
+  {
+    kind: 'arrow',
+    x: 785,
+    y: 495,
+    x2: 575,
+    y2: 345,
+    text: 'Shu yerga bosing',
+  },
+  {
+    kind: 'line',
+    x: 730,
+    y: 265,
+    x2: 915,
+    y2: 200,
+    text: 'Bog‘lanish chizig‘i',
+  },
+  {
+    kind: 'pointer',
+    x: 200,
+    y: 665,
+    text: 'Boshlash nuqtasi',
+  },
+  {
+    kind: 'label',
+    x: 495,
+    y: 745,
+    text: 'Mana shu tugma',
+  },
+];
 
 function estimateTextBox(text: string, maxWidth = 460, fontSize = 16): { width: number; height: number } {
   const safeMax = Math.max(120, maxWidth);
@@ -108,15 +222,52 @@ export function readDeepDivePreviewFromSearch(search: string): DeepDiveOverlayPa
   if (!search) return null;
   const params = new URLSearchParams(search);
   const preview = params.get('dd_preview');
+  const marksRaw = params.get('dd_marks');
   const text = params.get('dd_text') || '';
   const hasAny =
     preview !== null ||
+    marksRaw !== null ||
     params.has('dd_text') ||
     params.has('dd_kind') ||
     params.has('dd_orb') ||
     params.has('dd_pulse') ||
     params.has('dd_status');
   if (!hasAny || preview === 'clear' || preview === 'none') return null;
+
+  if (preview === 'skydive_demo') {
+    const pulseParam = params.get('dd_pulse');
+    const pulse = pulseParam === '1' || pulseParam === 'true';
+    return {
+      id: 'skydive_demo',
+      text: SKYDIVE_DEMO_MARKS[0].text,
+      x: parseFiniteNum(params.get('dd_x')) ?? 500,
+      y: parseFiniteNum(params.get('dd_y')) ?? 56,
+      orb: params.get('dd_orb') !== '0' && params.get('dd_orb') !== 'false',
+      orb_state: toOrbState(params.get('dd_orb_state') || 'action'),
+      status_label: params.get('dd_status')?.trim() || 'Working',
+      pulse,
+      click_at_ms: pulse ? (parseFiniteNum(params.get('dd_click_at_ms')) ?? Date.now()) : null,
+      region: 'top',
+      annotation: SKYDIVE_DEMO_MARKS[0],
+      annotations: SKYDIVE_DEMO_MARKS.map((m) => ({ ...m })),
+    };
+  }
+
+  let parsedMarks: DeepDiveAnnotation[] | undefined;
+  if (marksRaw) {
+    try {
+      const parsed: unknown = JSON.parse(marksRaw);
+      const list = Array.isArray(parsed) ? parsed : [parsed];
+      const normalized = list
+        .map((item) => normalizePreviewMark(item))
+        .filter((item): item is DeepDiveAnnotation => item !== null);
+      if (normalized.length > 0) {
+        parsedMarks = normalized;
+      }
+    } catch {
+      // Ignore malformed preview JSON
+    }
+  }
 
   const orbParam = params.get('dd_orb');
   const pulseParam = params.get('dd_pulse');
@@ -128,8 +279,11 @@ export function readDeepDivePreviewFromSearch(search: string): DeepDiveOverlayPa
   const region = toRegion(params.get('dd_region'));
   const x = parseFiniteNum(params.get('dd_x'));
   const y = parseFiniteNum(params.get('dd_y'));
+  const x2 = parseFiniteNum(params.get('dd_x2'));
+  const y2 = parseFiniteNum(params.get('dd_y2'));
   const w = parseFiniteNum(params.get('dd_w'));
   const h = parseFiniteNum(params.get('dd_h'));
+  const color = toSafeColor(params.get('dd_color'));
   const explicitClickAt = parseFiniteNum(params.get('dd_click_at_ms'));
   const pulse = pulseParam === '1' || pulseParam === 'true' || preview === 'pulse';
   const orb =
@@ -141,21 +295,26 @@ export function readDeepDivePreviewFromSearch(search: string): DeepDiveOverlayPa
   const orbState = toOrbState(params.get('dd_orb_state') || (orb ? 'action' : 'idle'));
 
   const annotation: DeepDiveAnnotation | null =
-    text || kind === 'box' || kind === 'line'
-      ? {
-          text,
-          kind,
-          x: x ?? (kind === 'box' || kind === 'line' ? 320 : 500),
-          y: y ?? (kind === 'box' || kind === 'line' ? 360 : 120),
-          w: w ?? (kind === 'box' ? 220 : kind === 'line' ? 180 : undefined),
-          h: h ?? (kind === 'box' ? 90 : kind === 'line' ? 4 : undefined),
-          region,
-        }
-      : null;
+    parsedMarks && parsedMarks.length > 0
+      ? parsedMarks[0]
+      : text || GEOMETRIC_KINDS.has(kind)
+        ? {
+            text,
+            kind,
+            x: x ?? (kind === 'box' || kind === 'circle' || kind === 'line' || kind === 'arrow' ? 320 : 500),
+            y: y ?? (kind === 'box' || kind === 'circle' || kind === 'line' || kind === 'arrow' ? 360 : kind === 'pointer' ? 480 : 120),
+            x2: x2 ?? (kind === 'line' || kind === 'arrow' ? (w !== undefined ? (x ?? 320) + w : 520) : undefined),
+            y2: y2 ?? (kind === 'line' || kind === 'arrow' ? (h !== undefined ? (y ?? 360) + h : 300) : undefined),
+            w: w ?? (kind === 'box' || kind === 'circle' ? 180 : kind === 'line' || kind === 'arrow' ? 180 : undefined),
+            h: h ?? (kind === 'box' ? 90 : kind === 'circle' ? 120 : kind === 'line' || kind === 'arrow' ? 4 : undefined),
+            color,
+            region,
+          }
+        : null;
 
   return {
     id: preview || 'preview',
-    text,
+    text: text || annotation?.text || '',
     x: x ?? 500,
     y: y ?? (kind === 'answer' ? 56 : 180),
     orb,
@@ -165,6 +324,7 @@ export function readDeepDivePreviewFromSearch(search: string): DeepDiveOverlayPa
     click_at_ms: explicitClickAt ?? (pulse ? Date.now() : null),
     region,
     annotation,
+    annotations: parsedMarks ?? (annotation ? [annotation] : undefined),
   };
 }
 
@@ -172,45 +332,93 @@ function resolveAnnotationGeometry(
   ann: DeepDiveAnnotation,
   payload: DeepDiveOverlayPayload,
   monitor?: MonitorBounds,
+  allowPayloadFallback = true,
 ) {
   const isPhysical = Boolean(ann.physical && monitor);
   const toNormPoint = (px: number, py: number) =>
     isPhysical && monitor ? physicalToMonitorNorm({ x: px, y: py }, monitor) : { x: px, y: py };
 
-  const rawX = ann.x ?? (Array.isArray(ann.anchor) ? ann.anchor[0] : undefined) ?? payload.x ?? (payload.xy ? payload.xy[0] * 10 : undefined);
-  const rawY = ann.y ?? (Array.isArray(ann.anchor) ? ann.anchor[1] : undefined) ?? payload.y ?? (payload.xy ? payload.xy[1] * 10 : undefined);
+  const rawX =
+    ann.x ??
+    (Array.isArray(ann.anchor) ? ann.anchor[0] : undefined) ??
+    (Array.isArray(ann.rect) && ann.rect.length === 4 ? ann.rect[0] : undefined) ??
+    (allowPayloadFallback ? (payload.x ?? (payload.xy ? payload.xy[0] * 10 : undefined)) : undefined);
+  const rawY =
+    ann.y ??
+    (Array.isArray(ann.anchor) ? ann.anchor[1] : undefined) ??
+    (Array.isArray(ann.rect) && ann.rect.length === 4 ? ann.rect[1] : undefined) ??
+    (allowPayloadFallback ? (payload.y ?? (payload.xy ? payload.xy[1] * 10 : undefined)) : undefined);
   const pt = rawX !== undefined && rawY !== undefined ? toNormPoint(rawX, rawY) : { x: 500, y: 120 };
+
+  let endPoint: { x: number; y: number } | null = null;
+  if (ann.x2 !== undefined && ann.y2 !== undefined) {
+    endPoint = toNormPoint(ann.x2, ann.y2);
+  } else if (ann.w !== undefined || ann.h !== undefined) {
+    const dw = isPhysical && monitor ? ((ann.w ?? 0) * 1000) / Math.max(1, monitor.width) : (ann.w ?? 0);
+    const dh = isPhysical && monitor ? ((ann.h ?? 0) * 1000) / Math.max(1, monitor.height) : (ann.h ?? 0);
+    endPoint = { x: pt.x + dw, y: pt.y + dh };
+  } else if (Array.isArray(ann.rect) && ann.rect.length === 4) {
+    const [rx, ry, rw, rh] = ann.rect;
+    const startPt = toNormPoint(rx, ry);
+    const dw = isPhysical && monitor ? (rw * 1000) / Math.max(1, monitor.width) : rw;
+    const dh = isPhysical && monitor ? (rh * 1000) / Math.max(1, monitor.height) : rh;
+    endPoint = { x: startPt.x + dw, y: startPt.y + dh };
+  }
 
   let rect: { x: number; y: number; w: number; h: number } | null = null;
   if (ann.w !== undefined && ann.h !== undefined) {
     if (isPhysical && monitor) {
       const originPt = physicalToMonitorNorm({ x: rawX ?? 0, y: rawY ?? 0 }, monitor);
+      const nw = (ann.w * 1000) / Math.max(1, monitor.width);
+      const nh = (ann.h * 1000) / Math.max(1, monitor.height);
       rect = {
-        x: originPt.x,
-        y: originPt.y,
-        w: (ann.w * 1000) / Math.max(1, monitor.width),
-        h: (ann.h * 1000) / Math.max(1, monitor.height),
+        x: nw < 0 ? originPt.x + nw : originPt.x,
+        y: nh < 0 ? originPt.y + nh : originPt.y,
+        w: Math.abs(nw),
+        h: Math.abs(nh),
       };
     } else {
-      rect = { x: pt.x, y: pt.y, w: ann.w, h: ann.h };
+      rect = {
+        x: ann.w < 0 ? pt.x + ann.w : pt.x,
+        y: ann.h < 0 ? pt.y + ann.h : pt.y,
+        w: Math.abs(ann.w),
+        h: Math.abs(ann.h),
+      };
     }
+  } else if (ann.x2 !== undefined && ann.y2 !== undefined && endPoint) {
+    const minX = Math.min(pt.x, endPoint.x);
+    const minY = Math.min(pt.y, endPoint.y);
+    rect = {
+      x: minX,
+      y: minY,
+      w: Math.abs(endPoint.x - pt.x),
+      h: Math.abs(endPoint.y - pt.y),
+    };
   } else if (Array.isArray(ann.rect) && ann.rect.length === 4) {
     const [rx, ry, rw, rh] = ann.rect;
     if (isPhysical && monitor) {
       const originPt = physicalToMonitorNorm({ x: rx, y: ry }, monitor);
+      const nw = (rw * 1000) / Math.max(1, monitor.width);
+      const nh = (rh * 1000) / Math.max(1, monitor.height);
       rect = {
-        x: originPt.x,
-        y: originPt.y,
-        w: (rw * 1000) / Math.max(1, monitor.width),
-        h: (rh * 1000) / Math.max(1, monitor.height),
+        x: nw < 0 ? originPt.x + nw : originPt.x,
+        y: nh < 0 ? originPt.y + nh : originPt.y,
+        w: Math.abs(nw),
+        h: Math.abs(nh),
       };
     } else {
-      rect = { x: rx, y: ry, w: rw, h: rh };
+      rect = {
+        x: rw < 0 ? rx + rw : rx,
+        y: rh < 0 ? ry + rh : ry,
+        w: Math.abs(rw),
+        h: Math.abs(rh),
+      };
     }
   }
 
   return {
     point: pt,
+    endPoint,
     rect,
     hasExplicitAnchor:
       ann.x !== undefined ||
@@ -328,36 +536,62 @@ export const DeepDiveOverlay: React.FC<DeepDiveOverlayProps> = ({
     if (!payload) return null;
     const vw = Math.max(1, dims.width);
     const vh = Math.max(1, dims.height);
-    const text = sanitizeDeepDiveDisplayText(payload.annotation?.text ?? payload.text ?? '');
+    const fallbackText = sanitizeDeepDiveDisplayText(payload.annotation?.text ?? payload.text ?? '');
     const orbState = toOrbState(payload.orb_state);
     const showOrb = Boolean(payload.orb || payload.follow || showPulse);
     const statusLabel = showOrb
       ? resolveOrbStatusLabel(orbState, '', '', payload.status_label)
       : '';
 
-    const ann: DeepDiveAnnotation | null = payload.annotation
-      ? { ...payload.annotation, text }
-      : text
-        ? {
-            text,
-            kind: 'answer',
-            region: payload.region ?? 'top',
-          }
-        : null;
+    const rawList: DeepDiveAnnotation[] =
+      Array.isArray(payload.annotations) && payload.annotations.length > 0
+        ? payload.annotations
+        : payload.annotation
+          ? [payload.annotation]
+          : fallbackText
+            ? [
+                {
+                  text: fallbackText,
+                  kind: 'answer',
+                  region: payload.region ?? 'top',
+                },
+              ]
+            : [];
+
+    const marks = rawList
+      .map((item) => ({
+        ...item,
+        text: sanitizeDeepDiveDisplayText(item.text ?? ''),
+      }))
+      .filter((item) => {
+        const k = toKind(item.kind, 'answer');
+        return Boolean(item.text || GEOMETRIC_KINDS.has(k));
+      });
+
+    const primaryAnn = marks[0] ?? null;
+    const primaryKind = toKind(primaryAnn?.kind, 'answer');
+    const hasTopAnswer = marks.some(
+      (m) => toKind(m.kind, 'answer') === 'answer' && toRegion(m.region ?? payload.region) === 'top',
+    );
 
     const orbNormX = payload.x ?? (payload.xy ? payload.xy[0] * 10 : 500);
     const orbNormY =
-      payload.y ?? (payload.xy ? payload.xy[1] * 10 : toKind(ann?.kind, 'answer') === 'answer' ? 56 : 120);
+      payload.y ?? (payload.xy ? payload.xy[1] * 10 : primaryKind === 'answer' || hasTopAnswer ? 56 : 120);
     const orbSize = 42;
     const pillPadX = statusLabel ? Math.min(48, Math.floor(vw / 4)) : 8;
     const orbX = inside(normToPxX(orbNormX, vw) - orbSize / 2, vw - orbSize, pillPadX);
     let orbY = inside(normToPxY(orbNormY, vh) - orbSize / 2, vh - orbSize, 8);
-    if (toKind(ann?.kind, 'answer') === 'answer' && toRegion(ann?.region ?? payload.region) === 'top') {
+    if (hasTopAnswer) {
       const topClearance = 106;
       const pillReserve = statusLabel ? 30 : 12;
       const topClearY = topClearance - orbSize - pillReserve;
+      const firstTopAnswer = marks.find(
+        (m) => toKind(m.kind, 'answer') === 'answer' && toRegion(m.region ?? payload.region) === 'top',
+      );
       const hasExplicitCoord =
-        ann?.x !== undefined || ann?.y !== undefined || Array.isArray(ann?.anchor);
+        firstTopAnswer?.x !== undefined ||
+        firstTopAnswer?.y !== undefined ||
+        Array.isArray(firstTopAnswer?.anchor);
       if (!hasExplicitCoord && orbY + orbSize + pillReserve > topClearance) {
         orbY = Math.max(8, topClearY);
       }
@@ -366,41 +600,54 @@ export const DeepDiveOverlay: React.FC<DeepDiveOverlayProps> = ({
     return {
       vw,
       vh,
-      text,
       orbState,
       statusLabel,
       showOrb,
       orbSize,
       orbX,
       orbY,
-      ann,
+      marks,
     };
   }, [payload, dims, showPulse]);
 
   if (!payload || !view) return null;
 
-  const { vw, vh, orbState, statusLabel, showOrb, orbSize, orbX, orbY, ann } = view;
-  const annText = sanitizeDeepDiveDisplayText(ann?.text ?? '');
-  const hasVisibleMark = Boolean(ann && (annText || ann.kind === 'box' || ann.kind === 'line'));
-  if (!showOrb && !hasVisibleMark) return null;
+  const { vw, vh, orbState, statusLabel, showOrb, orbSize, orbX, orbY, marks } = view;
+  const hasVisibleMarks = marks.length > 0;
+  if (!showOrb && !hasVisibleMarks) return null;
 
-  const kind = toKind(ann?.kind, 'answer');
-  const region = toRegion(ann?.region ?? payload.region);
-  const geom = ann ? resolveAnnotationGeometry(ann, payload, payload.monitor) : null;
+  const arrowDefs: Array<{ id: string; color: string }> = [];
+  const svgElements: React.ReactNode[] = [];
+  const domElements: React.ReactNode[] = [];
+  const regionOffsets: Record<string, number> = {};
+  const allowFallback = marks.length === 1;
 
-  let renderedMark: React.ReactNode = null;
-  if (hasVisibleMark && ann && geom) {
+  marks.forEach((ann, idx) => {
+    const kind = toKind(ann.kind, 'answer');
+    const annText = ann.text;
+    const safeColor = toSafeColor(ann.color);
+    const region = toRegion(ann.region ?? payload.region);
+    const geom = resolveAnnotationGeometry(ann, payload, payload.monitor, allowFallback);
+    const key = `${kind}-${idx}`;
+
     if (kind === 'box' && geom.rect) {
       const box = computeBoxRect(geom.rect, vw, vh, 10, 4);
       const captionSize = estimateTextBox(annText, Math.min(360, vw - 32), 14);
       const caption = annText ? computeCaptionLayout(box, captionSize, vw, vh, 12, 8) : null;
-      renderedMark = (
-        <>
+      const boxStyle: React.CSSProperties = {
+        left: box.left,
+        top: box.top,
+        width: box.width,
+        height: box.height,
+        ...(safeColor ? { borderColor: safeColor, boxShadow: `0 0 0 2px var(--dd-outline), 0 0 22px ${safeColor}` } : {}),
+      };
+      domElements.push(
+        <React.Fragment key={key}>
           <div
             className="dd-mark dd-mark-box"
             data-testid="dd-annotation-box"
             data-annotation-kind="box"
-            style={{ left: box.left, top: box.top, width: box.width, height: box.height }}
+            style={boxStyle}
           />
           {caption && (
             <div
@@ -413,38 +660,139 @@ export const DeepDiveOverlay: React.FC<DeepDiveOverlayProps> = ({
               {annText}
             </div>
           )}
-        </>
+        </React.Fragment>,
       );
-    } else if (kind === 'line' && geom.rect) {
-      const line = computeLineRect(geom.rect, vw, vh);
-      const captionSize = estimateTextBox(annText, Math.min(360, vw - 32), 14);
-      const caption = annText ? computeCaptionLayout(line, captionSize, vw, vh, 12, 8) : null;
-      const svgW = Math.max(4, Math.abs(line.width));
-      const svgH = Math.max(4, Math.abs(line.height));
-      renderedMark = (
-        <>
+    } else if (kind === 'circle') {
+      const cx = geom.rect
+        ? normToPxX(geom.rect.x + geom.rect.w / 2, vw)
+        : normToPxX(geom.point.x, vw);
+      const cy = geom.rect
+        ? normToPxY(geom.rect.y + geom.rect.h / 2, vh)
+        : normToPxY(geom.point.y, vh);
+      const rx = geom.rect
+        ? Math.max(12, normToPxX(geom.rect.w / 2, vw) + 6)
+        : 44;
+      const ry = geom.rect
+        ? Math.max(12, normToPxY(geom.rect.h / 2, vh) + 6)
+        : 44;
+      svgElements.push(
+        <g key={key} className="dd-svg-mark-group">
+          <ellipse className="dd-svg-halo" cx={cx} cy={cy} rx={rx} ry={ry} />
+          <ellipse
+            className="dd-svg-circle"
+            data-testid="dd-annotation-circle"
+            data-annotation-kind="circle"
+            cx={cx}
+            cy={cy}
+            rx={rx}
+            ry={ry}
+            pathLength={1}
+            style={safeColor ? { stroke: safeColor } : undefined}
+          />
+        </g>,
+      );
+      if (annText) {
+        const captionSize = estimateTextBox(annText, Math.min(360, vw - 32), 14);
+        const anchorRect = { left: cx - rx, top: cy - ry, width: rx * 2, height: ry * 2 };
+        const caption = computeCaptionLayout(anchorRect, captionSize, vw, vh, 12, 8);
+        domElements.push(
           <div
-            className="dd-mark dd-mark-line"
-            data-testid="dd-annotation-line"
-            data-annotation-kind="line"
-            style={{ left: line.left, top: line.top, width: svgW, height: svgH }}
+            key={`${key}-cap`}
+            className="dd-mark dd-floating-answer dd-mark-anchor-caption"
+            data-testid="dd-annotation-text"
+            data-annotation-kind="circle"
+            dir="auto"
+            style={{ left: caption.left, top: caption.top, maxWidth: Math.min(360, vw - 32) }}
           >
-            <svg width={svgW} height={svgH} aria-hidden="true">
-              <line x1={0} y1={0} x2={line.width} y2={line.height} />
-            </svg>
+            {annText}
+          </div>,
+        );
+      }
+    } else if (kind === 'line' || kind === 'arrow') {
+      const endPt = geom.endPoint ?? { x: Math.min(1000, geom.point.x + 120), y: geom.point.y };
+      const seg = computeVectorSegment(geom.point, endPt, vw, vh);
+      const isArrow = kind === 'arrow';
+      const markerId = isArrow ? `dd-arrow-head-${idx}` : '';
+      if (isArrow) {
+        arrowDefs.push({ id: markerId, color: safeColor || '#38BDF8' });
+      }
+      svgElements.push(
+        <g key={key} className="dd-svg-mark-group">
+          <line className="dd-svg-halo" x1={seg.x1} y1={seg.y1} x2={seg.x2} y2={seg.y2} />
+          <line
+            className={isArrow ? 'dd-svg-arrow' : 'dd-svg-line'}
+            data-testid={isArrow ? 'dd-annotation-arrow' : 'dd-annotation-line'}
+            data-annotation-kind={kind}
+            x1={seg.x1}
+            y1={seg.y1}
+            x2={seg.x2}
+            y2={seg.y2}
+            pathLength={1}
+            markerEnd={isArrow ? `url(#${markerId})` : undefined}
+            style={safeColor ? { stroke: safeColor } : undefined}
+          />
+        </g>,
+      );
+      if (annText) {
+        const captionSize = estimateTextBox(annText, Math.min(360, vw - 32), 14);
+        const caption = computeCaptionLayout(seg.bounds, captionSize, vw, vh, 12, 8);
+        domElements.push(
+          <div
+            key={`${key}-cap`}
+            className="dd-mark dd-floating-answer dd-mark-anchor-caption"
+            data-testid="dd-annotation-text"
+            data-annotation-kind={kind}
+            dir="auto"
+            style={{ left: caption.left, top: caption.top, maxWidth: Math.min(360, vw - 32) }}
+          >
+            {annText}
+          </div>,
+        );
+      }
+    } else if (kind === 'pointer') {
+      const px = normToPxX(geom.point.x, vw);
+      const py = normToPxY(geom.point.y, vh);
+      const measured = annText ? estimateTextBox(annText, Math.min(320, vw - 32), 14) : null;
+      const layout =
+        annText && measured
+          ? computeLabelLayout(geom.point, annText, vw, vh, measured, { offset: 28, pad: 10 })
+          : null;
+      domElements.push(
+        <React.Fragment key={key}>
+          <div
+            className="dd-mark dd-mark-pointer"
+            data-testid="dd-annotation-pointer"
+            data-annotation-kind="pointer"
+            style={{ left: px, top: py }}
+          >
+            <span
+              className="dd-pointer-ring"
+              style={safeColor ? { borderColor: safeColor } : undefined}
+              aria-hidden="true"
+            />
+            <span
+              className="dd-pointer-ring is-delay"
+              style={safeColor ? { borderColor: safeColor } : undefined}
+              aria-hidden="true"
+            />
+            <span
+              className="dd-pointer-dot"
+              style={safeColor ? { borderColor: safeColor } : undefined}
+              aria-hidden="true"
+            />
           </div>
-          {caption && (
+          {layout && (
             <div
               className="dd-mark dd-floating-answer dd-mark-anchor-caption"
               data-testid="dd-annotation-text"
-              data-annotation-kind="line"
-              dir="auto"
-              style={{ left: caption.left, top: caption.top, maxWidth: Math.min(360, vw - 32) }}
+              data-annotation-kind="pointer"
+              dir={layout.dir}
+              style={{ left: layout.left, top: layout.top, maxWidth: Math.min(320, vw - 32) }}
             >
               {annText}
             </div>
           )}
-        </>
+        </React.Fragment>,
       );
     } else if (kind === 'label' && annText) {
       const measured = estimateTextBox(annText, Math.min(420, vw - 32), 14);
@@ -452,8 +800,9 @@ export const DeepDiveOverlay: React.FC<DeepDiveOverlayProps> = ({
         offset: showOrb ? (statusLabel ? 56 : 38) : 34,
         pad: 10,
       });
-      renderedMark = (
+      domElements.push(
         <div
+          key={key}
           className="dd-mark dd-mark-label"
           data-testid="dd-annotation-label"
           data-annotation-kind="label"
@@ -464,35 +813,47 @@ export const DeepDiveOverlay: React.FC<DeepDiveOverlayProps> = ({
             className="dd-floating-label"
             data-testid="dd-annotation-text"
             dir={layout.dir}
-            style={{ maxWidth: Math.min(420, vw - 32) }}
+            style={{
+              maxWidth: Math.min(420, vw - 32),
+              ...(safeColor ? { color: safeColor } : {}),
+            }}
           >
             {annText}
           </span>
-        </div>
+        </div>,
       );
     } else if (annText) {
       const maxW = Math.min(480, Math.max(160, vw - 32));
       const measured = estimateTextBox(annText, maxW, 17);
+      const stackOffset = regionOffsets[region] ?? 0;
       const placed = computeTargetlessRegion(region, vw, vh, measured, {
         orbClearance: 106,
         pad: 16,
         maxWidth: maxW,
         bottomClearance: 32,
       });
-      renderedMark = (
+      const topPx = inside(placed.top + stackOffset, vh - measured.height, 16);
+      regionOffsets[region] = stackOffset + measured.height + 10;
+      domElements.push(
         <div
+          key={key}
           className="dd-mark dd-floating-answer"
           data-testid="dd-annotation-answer"
           data-annotation-kind="answer"
           data-region={placed.region}
           dir="auto"
-          style={{ left: placed.left, top: placed.top, maxWidth: placed.maxWidth }}
+          style={{
+            left: placed.left,
+            top: topPx,
+            maxWidth: placed.maxWidth,
+            ...(safeColor ? { color: safeColor } : {}),
+          }}
         >
           {annText}
-        </div>
+        </div>,
       );
     }
-  }
+  });
 
   return (
     <div
@@ -501,7 +862,44 @@ export const DeepDiveOverlay: React.FC<DeepDiveOverlayProps> = ({
       aria-hidden="true"
       style={{ pointerEvents: 'none' }}
     >
-      {renderedMark}
+      {svgElements.length > 0 && (
+        <svg
+          className="dd-marks-svg"
+          data-testid="dd-marks-svg"
+          viewBox={`0 0 ${vw} ${vh}`}
+          width={vw}
+          height={vh}
+          aria-hidden="true"
+          style={{ pointerEvents: 'none' }}
+        >
+          {arrowDefs.length > 0 && (
+            <defs>
+              {arrowDefs.map((def) => (
+                <marker
+                  key={def.id}
+                  id={def.id}
+                  viewBox="0 0 12 12"
+                  refX="9"
+                  refY="6"
+                  markerWidth="7"
+                  markerHeight="7"
+                  orient="auto-start-reverse"
+                >
+                  <path
+                    d="M 1 1.5 L 10.5 6 L 1 10.5 L 3.2 6 Z"
+                    fill={def.color}
+                    stroke="rgba(242, 251, 255, 0.88)"
+                    strokeWidth="0.9"
+                    strokeLinejoin="round"
+                  />
+                </marker>
+              ))}
+            </defs>
+          )}
+          {svgElements}
+        </svg>
+      )}
+      {domElements}
       {showOrb && (
         <div
           className={`dd-orb-pointer ${showPulse ? 'dd-orb-tap is-tap' : ''}`}

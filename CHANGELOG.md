@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.5.5] - 2026-12-21
+
+### Added
+- **Skydive Multi-Mark Overlay (`annotations[]`)**: Full-viewport click-through SVG + DOM annotation engine supporting simultaneous `box`, `circle`, `line`, `arrow` (arbitrary angle with arrowhead draw-in), `pointer` beacon, `label`, and `answer` marks across `0..1000` normalized coordinates and multi-monitor DPI scaling. Added `?dd_preview=skydive_demo` and `?dd_marks=<json>` visual verification previews.
+- **Built-in Silent `web_search` in DeepDive**: Fast background lookup via DuckDuckGo/MediaWiki/GitHub (+ optional Tavily) directly inside DeepDive without opening a separate browser window; results flow straight into `step_history` with `settle_ms = 0`.
+- **Persistent SQLite Multi-Turn Memory (`deepdive_memory`)**: DeepDive now persists recent turns across `stop`, `close`, and app restarts (monotonic `turn_index`, pruned to last 50 turns), injects the last 12 turns into `conversation_history`, exposes `memory_count`, and adds a compact **Clear Memory** (`RotateCcw`) action via `clear_context`.
+
+### Changed
+- **Zero Manual Selectors & Always-On Warm Live Mic**: Completely removed manual screen/window (`dd-target`) and STT language (`UZ/AUTO/RU/EN`) dropdowns and `.dd-controls` from DeepDive. Always sees the live full screen + foreground UIA (`hwnd: 0`, `profile: ''`, `visible_windows` top 10), auto-detects spoken language (`lang: 'auto'`) with enriched Uzbek/RU/EN vocabulary hints, keeps a warm persistent `LiveVadController` paused/resumed instantaneously across turns with 4-frame `preRoll`, adaptive EMA noise floor, `acousticEnd`, `onTrackEnded` auto-recovery, and stale-ID retry.
+- **DeepDive Surface Size**: Compact expanded panel height reduced to `88px` (`192px` with approval). Default live Tauri launch stays collapsed as the floating orb.
+- **Budgets**: Raised DeepDive per-session budgets to `240` requests / `240` audio clips and checked stale turn ID before budget exhaustion.
+
+### Fixed
+- **Chromium / Modern App Clicking & Chrome Profile Picking**: Removed `"document"` from `snap_to_uia_center`, rejected snapping to oversized containers (`>45%` width / `>35%` height) or `>48px` drift, bypassed Tier-2 `PostMessageW` (and Tier-1 UIA invoke) on Chromium/Electron/WinUI/UWP/Qt/Games/Start Menu/taskbar/dialogs and `double_click`/`right_click`, verified actual window-at-point before Tier-3 atomic `real_mouse` clicks so Chrome Profile Picker and popups click reliably, tuned atomic `restore_cursor` press/release timings (`8ms` hover, `14ms` hold, `10ms` settle), and fixed `win_search` / `launch` alias matching and `scroll` / `type` focus timing.
+- **GeminiBot3D Eye Containment**: Exported `BotFaceMetrics` and `getBotFaceMetrics(shape)` across all 41 shapes, removed oversized static dark eye sockets (`rx=6.2, ry=7.4`), redesigned cohesive glossy oval/pill eyes with proportional pupils/catchlights, clamped gaze/curiosity/pointer offsets per shape, and wrapped the entire face group (`visor`, `blush`, `eyes`, `brows`, `mouth`) inside the body silhouette `clipPath` so eyes never protrude or overflow at any size or mood.
+
 ## [1.5.4] - 2026-12-21
 
 ### Hybrid Gemini (`AIza` + `AQ.` Vertex Express) Pool, Free 10 Min/Day DeepDive Quota & Fluid Orb Animations

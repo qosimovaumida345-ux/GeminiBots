@@ -115,6 +115,146 @@
     0 0 22px var(--dd-glow);
 }
 
+.dd-marks-svg {
+  inset: 0;
+  overflow: visible;
+  pointer-events: none;
+  position: fixed;
+  height: 100%;
+  width: 100%;
+}
+
+.dd-svg-mark-group {
+  pointer-events: none;
+}
+
+.dd-svg-halo {
+  fill: none;
+  stroke: rgba(3, 12, 28, 0.72);
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 7.5;
+  pointer-events: none;
+}
+
+.dd-svg-line,
+.dd-svg-arrow,
+.dd-svg-circle {
+  animation: dd-stroke-draw 420ms var(--dd-ease-out) forwards;
+  fill: none;
+  filter: drop-shadow(0 0 6px var(--dd-glow)) drop-shadow(0 0 1.5px var(--dd-outline));
+  pointer-events: none;
+  stroke: var(--dd-sky);
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 3.5;
+}
+
+.dd-svg-circle {
+  animation-duration: 500ms;
+  stroke-width: 3.2;
+}
+
+@keyframes dd-stroke-draw {
+  from {
+    opacity: 0.45;
+    stroke-dashoffset: 1;
+  }
+  to {
+    opacity: 1;
+    stroke-dashoffset: 0;
+  }
+}
+
+.dd-mark-pointer {
+  height: 0;
+  left: 0;
+  pointer-events: none;
+  position: absolute;
+  top: 0;
+  width: 0;
+}
+
+.dd-pointer-dot {
+  background: #e0f7ff;
+  border: 2.5px solid var(--dd-sky);
+  border-radius: 999px;
+  box-shadow:
+    0 0 0 2px rgba(3, 12, 28, 0.8),
+    0 0 14px var(--dd-glow);
+  height: 14px;
+  left: -7px;
+  pointer-events: none;
+  position: absolute;
+  top: -7px;
+  width: 14px;
+}
+
+.dd-overlay-root .dd-mark-pointer .dd-pointer-dot {
+  background: #e0f7ff;
+  border: 2.5px solid var(--dd-sky);
+  border-radius: 999px;
+  box-shadow:
+    0 0 0 2px rgba(3, 12, 28, 0.8),
+    0 0 14px var(--dd-glow);
+  height: 14px;
+  left: -7px;
+  margin: 0;
+  max-width: none;
+  padding: 0;
+  top: -7px;
+  width: 14px;
+}
+
+.dd-overlay-root .dd-mark-pointer .dd-pointer-ring {
+  background: transparent;
+  border: 2px solid var(--dd-sky);
+  border-radius: 999px;
+  box-shadow: 0 0 12px var(--dd-glow);
+  height: 44px;
+  left: -22px;
+  margin: 0;
+  max-width: none;
+  padding: 0;
+  top: -22px;
+  width: 44px;
+}
+
+.dd-overlay-root .dd-mark-pointer .dd-pointer-ring.is-delay {
+  border-color: rgba(155, 227, 251, 0.72);
+}
+
+.dd-pointer-ring {
+  animation: dd-pointer-radar 1.35s var(--dd-ease-out) infinite;
+  border: 2px solid var(--dd-sky);
+  border-radius: 999px;
+  box-shadow: 0 0 12px var(--dd-glow);
+  height: 44px;
+  left: -22px;
+  pointer-events: none;
+  position: absolute;
+  top: -22px;
+  width: 44px;
+}
+
+.dd-pointer-ring.is-delay {
+  animation-delay: 0.65s;
+  border-color: rgba(155, 227, 251, 0.72);
+}
+
+@keyframes dd-pointer-radar {
+  0% {
+    opacity: 0.92;
+    transform: scale(0.4);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.45);
+  }
+}
+
 .dd-mark-line svg {
   display: block;
   filter: drop-shadow(0 0 1.5px var(--dd-outline));
@@ -239,6 +379,11 @@
 
 @media (prefers-reduced-motion: reduce) {
   .dd-mark,
+  .dd-svg-line,
+  .dd-svg-arrow,
+  .dd-svg-circle,
+  .dd-pointer-ring,
+  .dd-pointer-ring.is-delay,
   .dd-orb-pointer,
   .dd-orb-pointer.is-tap,
   .dd-orb-wave,
@@ -246,6 +391,7 @@
   .dd-orb-pulse-ring,
   .dd-orb-pulse-ring.is-secondary {
     animation: none;
+    stroke-dashoffset: 0;
     transition: none;
   }
 }

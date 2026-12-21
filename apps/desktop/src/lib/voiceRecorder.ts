@@ -384,6 +384,7 @@ export interface LiveVadOptions {
   onSpeechStart?: () => void;
   onSpeechCommit?: (capture: RecordedVoiceClip) => void | Promise<void>;
   onError?: (err: Error) => void;
+  onTrackEnded?: () => void;
 }
 
 export interface LiveVadController {
@@ -391,6 +392,26 @@ export interface LiveVadController {
   stop: () => Promise<void>;
   isListening: () => boolean;
   getLevel: () => number;
+  setPaused: (paused: boolean) => void;
+  isPaused: () => boolean;
+}
+
+export const VAD_NOISE_FLOOR_MIN = 0.008;
+export const VAD_NOISE_FLOOR_MAX = 0.04;
+export const VAD_NOISE_FLOOR_MULT = 2.3;
+export const VAD_PRE_ROLL_FRAMES = 4;
+export const VAD_CONTINUOUS_MAX_MS = 20_000;
+
+export function updateAdaptiveNoiseFloor(current: number, rms: number, alpha = 0.08): number {
+  const safeRms = Number.isFinite(rms) && rms >= 0 ? rms : VAD_NOISE_FLOOR_MIN;
+  const base = Number.isFinite(current) ? current : VAD_NOISE_FLOOR_MIN;
+  const next = base * (1 - alpha) + safeRms * alpha;
+  return Math.max(VAD_NOISE_FLOOR_MIN, Math.min(VAD_NOISE_FLOOR_MAX, next));
+}
+
+export function computeEffectiveVoiceThreshold(silenceThreshold: number, noiseFloor: number): number {
+  const clampedFloor = Math.max(VAD_NOISE_FLOOR_MIN, Math.min(VAD_NOISE_FLOOR_MAX, noiseFloor));
+  return Math.max(silenceThreshold, clampedFloor * VAD_NOISE_FLOOR_MULT);
 }
 
 export type MicErrorKind = 'permission_denied' | 'no_device' | 'unavailable' | 'other';
@@ -493,12 +514,13 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
   silentSink.gain.value = 0;
 
   const silenceThreshold = options.silenceThreshold ?? 0.011;
-  const silenceDurationMs = options.silenceDurationMs ?? 780;
   const minSpeechMs = options.minSpeechMs ?? 280;
   const sampleRate = audioCtx.sampleRate || 48000;
 
   let active = true;
+  let paused = false;
   let currentLevel = 0;
+  let noiseFloor = VAD_NOISE_FLOOR_MIN;
   let inSpeech = false;
   let speechStartedAt = 0;
   let lastVoiceAt = 0;
@@ -508,7 +530,8 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
   let voiced = 0;
   let tail = 0;
   let committed = false;
-  const preRoll:Float32Array[]=[];
+  const preRoll: Float32Array[] = [];
+
   const resetUtteranceState = () => {
     inSpeech = false;
     speechStartedAt = 0;
@@ -518,17 +541,32 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
     voiced = 0;
     tail = 0;
   };
+
+  const primaryTrack = stream.getAudioTracks()[0] || null;
+  if (primaryTrack) {
+    primaryTrack.onended = () => {
+      if (!active) return;
+      active = false;
+      paused = false;
+      committed = true;
+      currentLevel = 0;
+      resetUtteranceState();
+      preRoll.length = 0;
+      options.onTrackEnded?.();
+    };
+  }
+
   const flushUtterance = (endedAt: number) => {
     if (options.oneTurn && committed) return;
     const durationMs = endedAt - speechStartedAt;
     const enough = inSpeech && voiced >= 2;
-    if (options.oneTurn && (!enough || durationMs < minSpeechMs)) {
+    if (!enough || durationMs < minSpeechMs) {
       resetUtteranceState();
       return;
     }
     const captured = chunks;
     resetUtteranceState();
-    if (durationMs < minSpeechMs || captured.length === 0) return;
+    if (captured.length === 0) return;
 
     const totalLen = captured.reduce((acc, c) => acc + c.length, 0);
     const merged = new Float32Array(totalLen);
@@ -543,7 +581,7 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
     const pcm16 = downsampleTo16kPcm16(normalized, sampleRate);
     const wavBase64 = encodeWavBase64(pcm16, 16000);
     try {
-      if (options.oneTurn) committed=true;
+      if (options.oneTurn) committed = true;
       void options.onSpeechCommit?.({
         wavBase64,
         audioBase64: wavBase64,
@@ -557,7 +595,7 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
   };
 
   processor.onaudioprocess = (ev) => {
-    if (!active) return;
+    if (!active || paused) return;
     const input = ev.inputBuffer.getChannelData(0);
     let sumSq = 0;
     for (let i = 0; i < input.length; i += 1) {
@@ -570,19 +608,27 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
 
     const now = Date.now();
     if (committed) return;
-    if (options.oneTurn && inSpeech && now-speechStartedAt >= 18_000) {
-      committed=true;
+    const effectiveThreshold = computeEffectiveVoiceThreshold(silenceThreshold, noiseFloor);
+
+    if (inSpeech && options.oneTurn && now - speechStartedAt >= 18_000) {
+      committed = true;
       options.onError?.(new Error('Turn too long'));
       return;
     }
-    if (rms >= silenceThreshold) {
-      if (inSpeech && now-lastVoiceAt>320) pauses++;
+    if (inSpeech && !options.oneTurn && now - speechStartedAt >= VAD_CONTINUOUS_MAX_MS) {
+      chunks.push(new Float32Array(input));
+      flushUtterance(now);
+      return;
+    }
+
+    if (rms >= effectiveThreshold) {
+      if (inSpeech && now - lastVoiceAt > 320) pauses++;
       voiced++;
-      tail=rms;
+      tail = rms;
       if (!inSpeech) {
         inSpeech = true;
         speechStartedAt = now;
-        chunks = options.oneTurn ? preRoll.splice(0) : [];
+        chunks = preRoll.splice(0);
         stopActiveAudio();
         options.onSpeechStart?.();
       }
@@ -590,13 +636,17 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
       chunks.push(new Float32Array(input));
     } else if (inSpeech) {
       chunks.push(new Float32Array(input));
-      const wait=options.oneTurn ? acousticEnd(lastVoiceAt-speechStartedAt,tail<silenceThreshold*1.35,pauses) : silenceDurationMs;
-      if (now - lastVoiceAt >= wait || now - speechStartedAt >= 18_000) {
+      const wait = acousticEnd(lastVoiceAt - speechStartedAt, tail < effectiveThreshold * 1.35, pauses);
+      const maxMs = options.oneTurn ? 18_000 : VAD_CONTINUOUS_MAX_MS;
+      if (now - lastVoiceAt >= wait) {
         flushUtterance(lastVoiceAt);
+      } else if (now - speechStartedAt >= maxMs) {
+        flushUtterance(now);
       }
-    } else if (options.oneTurn) {
+    } else {
+      noiseFloor = updateAdaptiveNoiseFloor(noiseFloor, rms);
       preRoll.push(new Float32Array(input));
-      if(preRoll.length>3)preRoll.shift();
+      if (preRoll.length > VAD_PRE_ROLL_FRAMES) preRoll.shift();
     }
   };
 
@@ -606,15 +656,34 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
   silentSink.connect(audioCtx.destination);
 
   return {
-    finish: () => { if(active && inSpeech)flushUtterance(lastVoiceAt); },
+    finish: () => {
+      if (active && !paused && inSpeech) flushUtterance(lastVoiceAt);
+    },
     isListening: () => active,
-    getLevel: () => currentLevel,
+    isPaused: () => paused,
+    setPaused: (nextPaused: boolean) => {
+      const flag = Boolean(nextPaused);
+      if (paused === flag) return;
+      paused = flag;
+      if (paused) {
+        currentLevel = 0;
+        resetUtteranceState();
+        preRoll.length = 0;
+      } else if (active && audioCtx.state === 'suspended') {
+        void audioCtx.resume().catch(() => {});
+      }
+    },
+    getLevel: () => (paused ? 0 : currentLevel),
     stop: async () => {
       if (!active) return;
       active = false;
+      paused = false;
       committed = true;
       resetUtteranceState();
       preRoll.length = 0;
+      if (primaryTrack) {
+        primaryTrack.onended = null;
+      }
       try {
         processor.disconnect();
         analyser.disconnect();

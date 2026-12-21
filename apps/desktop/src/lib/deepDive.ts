@@ -1,5 +1,5 @@
 export type DeepDiveOrbState = 'idle' | 'listening' | 'model' | 'action';
-export type DeepDiveAnnotationKind = 'answer' | 'label' | 'box' | 'line';
+export type DeepDiveAnnotationKind = 'answer' | 'label' | 'box' | 'circle' | 'line' | 'arrow' | 'pointer';
 export type DeepDiveAnnotationRegion = 'top' | 'middle' | 'bottom' | 'left' | 'right';
 
 export interface DeepDiveAnnotation {
@@ -9,8 +9,11 @@ export interface DeepDiveAnnotation {
   rect?: [number, number, number, number] | null;
   x?: number;
   y?: number;
+  x2?: number;
+  y2?: number;
   w?: number;
   h?: number;
+  color?: string;
   physical?: boolean;
   region?: DeepDiveAnnotationRegion | string;
   turn_id?: string;
@@ -40,6 +43,7 @@ export interface DeepDiveOverlayPayload {
     scaleFactor?: number;
   };
   annotation?: DeepDiveAnnotation | null;
+  annotations?: DeepDiveAnnotation[];
 }
 
 export type DiveState = {
@@ -53,6 +57,8 @@ export type DiveState = {
   click_at_ms?: number;
   action_seq?: number;
   annotation?: DeepDiveAnnotation | null;
+  annotations?: DeepDiveAnnotation[];
+  memory_count?: number;
   proposal?: { action: string; target: string; text?: string; expected: string; recipient?: string };
   subject?: string;
   reason?: string;
