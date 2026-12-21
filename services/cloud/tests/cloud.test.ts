@@ -132,6 +132,7 @@ describe('Cloud API: Auth, Tenant Isolation, Stripe Billing & Durable Scheduler'
   it('distinguishes /healthz and /readyz and enforces entitled models', async () => {
     const h = await app.inject({ method: 'GET', url: '/healthz' });
     expect(h.statusCode).toBe(200);
+    expect(h.json().version).toBe('1.5.8');
     const r = await app.inject({ method: 'GET', url: '/readyz' });
     expect(r.statusCode).toBe(200);
 
@@ -3571,14 +3572,14 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
         await app.inject({
           method: 'POST',
           url: '/v1/auth/google',
-          payload: { id_token: 'user_a', client_app: 'gemini-bots-desktop', client_version: '1.5.7' },
+          payload: { id_token: 'user_a', client_app: 'gemini-bots-desktop', client_version: '1.5.8' },
         })
       ).json();
       const authB = (
         await app.inject({
           method: 'POST',
           url: '/v1/auth/google',
-          payload: { id_token: 'user_b', client_app: 'gemini-bots-desktop', client_version: '1.5.7' },
+          payload: { id_token: 'user_b', client_app: 'gemini-bots-desktop', client_version: '1.5.8' },
         })
       ).json();
 
@@ -3592,7 +3593,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
           device_type: 'desktop',
           name: 'Kai-Windows11',
           model: 'Windows 11 x64',
-          app_version: '1.5.7',
+          app_version: '1.5.8',
           local_ip: '192.168.1.40',
           telemetry: { active_window: 'Visual Studio Code' },
         },
@@ -3608,7 +3609,7 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
           device_type: 'android',
           name: 'Pixel 9 Pro',
           model: 'Pixel 9 Pro',
-          app_version: '1.5.7',
+          app_version: '1.5.8',
           local_ip: '192.168.1.88',
           lan_port: 43219,
           telemetry: { battery_pct: 64, charging: true, torch_on: false },
@@ -3745,8 +3746,8 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
       return { ...cp, ...nimMod };
     });
 
-    expect(isOfficialClientHeader('gemini-bots-android/1.5.7')).toBe(true);
-    expect(isOfficialClientHeader('gemini-bots-desktop/1.5.7')).toBe(true);
+    expect(isOfficialClientHeader('gemini-bots-android/1.5.8')).toBe(true);
+    expect(isOfficialClientHeader('gemini-bots-desktop/1.5.8')).toBe(true);
     expect(normalizeCloudReasoningEffort('off')).toBe('off');
     expect(normalizeCloudReasoningEffort(undefined, { enable_thinking: false })).toBe('off');
 

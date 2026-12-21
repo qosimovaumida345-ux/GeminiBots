@@ -1,10 +1,14 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   buildVoiceProfile,
+  extractEnvelope10ms,
   extractVoiceFeatures,
   verifySpeakerAgainstProfile,
+  type DeepDiveVoiceProfile,
 } from '../src/lib/voiceProfile';
 import {
+  applyHighPass80Hz,
+  normalizeSoftVoiceSamples,
   startLiveVadCapture,
   trimSpeechSilence,
   VAD_NOISE_FLOOR_MAX,
@@ -22,11 +26,18 @@ function synthVoice(params: {
   durationSec?: number;
   tilt?: number;
   formantBias?: number;
+  harmonics?: number;
 }): Float32Array {
-  const { f0Hz, amplitude, durationSec = 0.65, tilt = 0.72, formantBias = 0 } = params;
+  const {
+    f0Hz,
+    amplitude,
+    durationSec = 0.65,
+    tilt = 0.72,
+    formantBias = 0,
+    harmonics = 10,
+  } = params;
   const len = Math.round(SAMPLE_RATE * durationSec);
   const out = new Float32Array(len);
-  const harmonics = 10;
   for (let i = 0; i < len; i += 1) {
     const t = i / SAMPLE_RATE;
     let s = 0;
@@ -59,7 +70,7 @@ function synthWhiteNoise(durationSec = 0.6, amplitude = 0.08): Float32Array {
 }
 
 describe('voiceProfile pure TS DSP anti-spoof & enrollment', () => {
-  it('extracts 12-dim L2-normalized cepstral vector and accurate F0 invariant to loudness', () => {
+  it('extracts 16-dim v2 L2-normalized cepstral vector, std, delta, band ratios, and accurate F0 invariant to loudness', () => {
     const quiet = synthVoice({ f0Hz: 130, amplitude: 0.03, tilt: 0.68 });
     const loud = synthVoice({ f0Hz: 130, amplitude: 0.24, tilt: 0.68 });
 
@@ -69,31 +80,39 @@ describe('voiceProfile pure TS DSP anti-spoof & enrollment', () => {
     const fLoud = extractVoiceFeatures(loud);
 
     expect(elapsedMs).toBeLessThan(80);
-    expect(fQuiet.cepstralMean).toHaveLength(12);
-    expect(fLoud.cepstralMean).toHaveLength(12);
+    expect(fQuiet.cepstralMean).toHaveLength(16);
+    expect(fLoud.cepstralMean).toHaveLength(16);
+    expect(fQuiet.cepstralStd).toHaveLength(16);
+    expect(fQuiet.deltaMean).toHaveLength(8);
     expect(fQuiet.f0MedianHz).toBeGreaterThan(122);
     expect(fQuiet.f0MedianHz).toBeLessThan(138);
     expect(fQuiet.voicedRatio).toBeGreaterThan(0.7);
+    expect(fQuiet.lowBandRatio).toBeGreaterThan(0.05);
+    expect(fQuiet.directnessRatio).toBeGreaterThanOrEqual(1);
     expect(fLoud.speechRms).toBeGreaterThan(fQuiet.speechRms * 5);
 
     const norm = Math.sqrt(fQuiet.cepstralMean.reduce((acc, v) => acc + v * v, 0));
     expect(norm).toBeCloseTo(1, 4);
 
     let dot = 0;
-    for (let i = 0; i < 12; i += 1) dot += fQuiet.cepstralMean[i] * fLoud.cepstralMean[i];
+    for (let i = 0; i < 16; i += 1) dot += fQuiet.cepstralMean[i] * fLoud.cepstralMean[i];
     expect(dot).toBeGreaterThan(0.95);
   });
 
-  it('builds a voice profile from 2 clips, accepts operator voice, and rejects noise/mismatch/speaker-bleed', () => {
+  it('builds a v2 voice profile from 3 clips, accepts operator voice, and rejects noise/mismatch/bleed/echo/phone-speaker', () => {
     const sample1 = extractVoiceFeatures(synthVoice({ f0Hz: 128, amplitude: 0.09, tilt: 0.65 }));
     const sample2 = extractVoiceFeatures(synthVoice({ f0Hz: 136, amplitude: 0.11, tilt: 0.68 }));
-    const profile = buildVoiceProfile(0.0028, [sample1, sample2]);
+    const sample3 = extractVoiceFeatures(synthVoice({ f0Hz: 131, amplitude: 0.10, tilt: 0.66 }));
+    const profile = buildVoiceProfile(0.0028, [sample1, sample2, sample3]);
 
-    expect(profile.cepstralMean).toHaveLength(12);
+    expect(profile.version).toBe(2);
+    expect(profile.cepstralMean).toHaveLength(16);
+    expect(profile.cepstralStd).toHaveLength(16);
+    expect(profile.deltaMean).toHaveLength(8);
     expect(profile.f0MedianHz).toBeGreaterThan(125);
     expect(profile.f0MedianHz).toBeLessThan(140);
-    expect(profile.f0ToleranceHz).toBeGreaterThanOrEqual(45);
-    expect(profile.f0ToleranceHz).toBeLessThanOrEqual(110);
+    expect(profile.f0ToleranceHz).toBeGreaterThanOrEqual(28);
+    expect(profile.f0ToleranceHz).toBeLessThanOrEqual(65);
     expect(profile.startThreshold).toBeGreaterThanOrEqual(0.0045);
     expect(profile.startThreshold).toBeLessThanOrEqual(0.016);
     expect(profile.continueThreshold).toBeCloseTo(profile.startThreshold * 0.52, 5);
@@ -104,10 +123,14 @@ describe('voiceProfile pure TS DSP anti-spoof & enrollment', () => {
     expect(accepted.accepted).toBe(true);
     expect(accepted.reason).toBe('ok');
     expect(accepted.score).toBeGreaterThan(0.85);
+    expect(accepted.mahalanobisCompat).toBeGreaterThan(0.8);
+    expect(accepted.channelCompat).toBeGreaterThan(0.8);
 
-    const soft = {...sameQuiet, f0MedianHz:218, speechRms:0.0035};
-    expect(verifySpeakerAgainstProfile(soft,profile,{systemAudioPeak:0.06,durationMs:320}).accepted).toBe(true);
-    expect(verifySpeakerAgainstProfile(soft,profile,{systemAudioPeak:0.2}).reason).toBe('system_audio_bleed');
+    // Loud PC/call audio rejects quiet operator speech as system_audio_bleed.
+    const soft = { ...sameQuiet, speechRms: 0.0035 };
+    expect(verifySpeakerAgainstProfile(soft, profile, { systemAudioPeak: 0.06, durationMs: 320 }).accepted).toBe(true);
+    expect(verifySpeakerAgainstProfile(soft, profile, { systemAudioPeak: 0.2 }).reason).toBe('system_audio_bleed');
+    expect(verifySpeakerAgainstProfile(soft, profile, { commActive: true }).reason).toBe('system_audio_bleed');
 
     // Pure broadband white noise rejected as non_speech regardless of profile.
     const noiseFeat = extractVoiceFeatures(synthWhiteNoise(0.6, 0.08));
@@ -117,15 +140,23 @@ describe('voiceProfile pure TS DSP anti-spoof & enrollment', () => {
     expect(noiseVerdict).toEqual({ accepted: false, score: 0, reason: 'non_speech' });
     expect(verifySpeakerAgainstProfile(noiseFeat, null).reason).toBe('non_speech');
 
-    // Different pitch & spectral timbre rejected as speaker_mismatch.
+    // Quiet-room other wideband speaker rejected (old pitchCompat < 0.04 loophole closed).
     const otherSpeaker = extractVoiceFeatures(
-      synthVoice({ f0Hz: 275, amplitude: 0.09, tilt: 0.9, formantBias: 2.5 }),
+      synthVoice({ f0Hz: 275, amplitude: 0.09, tilt: 0.96, formantBias: 1.5, harmonics: 28 }),
     );
     const mismatch = verifySpeakerAgainstProfile(otherSpeaker, profile, { systemAudioPeak: 0 });
     expect(mismatch.accepted).toBe(false);
     expect(mismatch.reason).toBe('speaker_mismatch');
 
-    // Speaker bleed when systemAudioPeak >= 0.12 boosts threshold to 0.72 and enforces energy gate.
+    // Subtle other wideband speaker (closer pitch, shifted timbre/formants) also rejected in quiet room via v2 Mahalanobis + channel.
+    const subtleOther = extractVoiceFeatures(
+      synthVoice({ f0Hz: 190, amplitude: 0.09, tilt: 0.96, formantBias: 1.2, harmonics: 28 }),
+    );
+    const subtleMismatch = verifySpeakerAgainstProfile(subtleOther, profile, { systemAudioPeak: 0, durationMs: 380 });
+    expect(subtleMismatch.accepted).toBe(false);
+    expect(subtleMismatch.reason).toBe('speaker_mismatch');
+
+    // Speaker bleed when systemAudioPeak >= 0.10 or windowMaxPeak >= 0.10 enforces score >= 0.74 & energy >= 1.2 * startThreshold.
     const quietBleed = extractVoiceFeatures(synthVoice({ f0Hz: 132, amplitude: 0.012, tilt: 0.66 }));
     const bleedWhilePlaying = verifySpeakerAgainstProfile(quietBleed, profile, {
       systemAudioPeak: 0.14,
@@ -137,6 +168,126 @@ describe('voiceProfile pure TS DSP anti-spoof & enrollment', () => {
     const uncalBleed = verifySpeakerAgainstProfile(quietBleed, null, { systemAudioPeak: 0.2 });
     expect(uncalBleed.accepted).toBe(false);
     expect(uncalBleed.reason).toBe('system_audio_bleed');
+
+    // PC loopback echo correlation rejects as pc_audio_echo even when uncalibrated.
+    expect(
+      verifySpeakerAgainstProfile(sameQuiet, null, { echoCorr: 0.52, loopbackRms: 0.02 }),
+    ).toEqual({ accepted: false, score: 0, reason: 'pc_audio_echo' });
+    expect(
+      verifySpeakerAgainstProfile(sameQuiet, profile, { echoCorr: 0.40, commActive: true, loopbackRms: 0.009 }),
+    ).toEqual({ accepted: false, score: 0, reason: 'pc_audio_echo' });
+    expect(
+      verifySpeakerAgainstProfile(sameQuiet, profile, { echoCorr: 0.42, commActive: false, loopbackRms: 0.02 }).accepted,
+    ).toBe(true);
+  });
+
+  it('rejects synthetic telephony-band phone speaker audio as external_speaker', () => {
+    // Harmonics strictly inside 300-3400 Hz (450, 900, 1350, 1800, 2250, 2700 Hz).
+    const len = Math.round(SAMPLE_RATE * 0.55);
+    const phoneClip = new Float32Array(len);
+    for (let i = 0; i < len; i += 1) {
+      const t = i / SAMPLE_RATE;
+      const env = Math.min(1, i / 200, (len - i) / 200);
+      phoneClip[i] =
+        env *
+        0.11 *
+        (0.32 * Math.sin(2 * Math.PI * 450 * t) +
+          0.28 * Math.sin(2 * Math.PI * 900 * t) +
+          0.22 * Math.sin(2 * Math.PI * 1350 * t) +
+          0.18 * Math.sin(2 * Math.PI * 1800 * t) +
+          0.12 * Math.sin(2 * Math.PI * 2250 * t));
+    }
+    const phoneFeat = extractVoiceFeatures(phoneClip);
+    expect(phoneFeat.telephonyBandRatio).toBeGreaterThanOrEqual(0.91);
+    expect(phoneFeat.lowBandRatio).toBeLessThan(0.032);
+    expect(phoneFeat.highBandRatio).toBeLessThan(0.035);
+
+    const uncal = verifySpeakerAgainstProfile(phoneFeat, null, { durationMs: 550 });
+    expect(uncal).toEqual({ accepted: false, score: 0.15, reason: 'external_speaker' });
+
+    const profile = buildVoiceProfile(0.0028, [
+      extractVoiceFeatures(synthVoice({ f0Hz: 130, amplitude: 0.09, tilt: 0.66 })),
+    ]);
+    const cal = verifySpeakerAgainstProfile(phoneFeat, profile, { durationMs: 550 });
+    expect(cal).toEqual({ accepted: false, score: 0.15, reason: 'external_speaker' });
+  });
+
+  it('maintains 100% backward compatibility with saved v1 12-dim voice profiles', () => {
+    const opFeat = extractVoiceFeatures(synthVoice({ f0Hz: 132, amplitude: 0.09, tilt: 0.66 }));
+    const raw12 = opFeat.cepstralMean.slice(0, 12);
+    const norm12 = Math.sqrt(raw12.reduce((acc, v) => acc + v * v, 0));
+    const v1Profile: DeepDiveVoiceProfile = {
+      version: 1,
+      cepstralMean: raw12.map((v) => v / norm12),
+      f0MedianHz: 132,
+      f0ToleranceHz: 45,
+      calibratedFloorRms: 0.0025,
+      speechRms: opFeat.speechRms,
+      startThreshold: 0.006,
+      continueThreshold: 0.0031,
+      createdAt: '2026-12-01T00:00:00.000Z',
+    };
+    const sameRes = verifySpeakerAgainstProfile(opFeat, v1Profile, { systemAudioPeak: 0 });
+    expect(sameRes.accepted).toBe(true);
+    expect(sameRes.reason).toBe('ok');
+    expect(sameRes.cepstralSim).toBeGreaterThan(0.99);
+
+    const otherFeat = extractVoiceFeatures(
+      synthVoice({ f0Hz: 245, amplitude: 0.09, tilt: 0.96, formantBias: 1.4, harmonics: 28 }),
+    );
+    const otherRes = verifySpeakerAgainstProfile(otherFeat, v1Profile, { systemAudioPeak: 0 });
+    expect(otherRes.accepted).toBe(false);
+    expect(otherRes.reason).toBe('speaker_mismatch');
+  });
+
+  it('extracts 10ms 5-channel envelope capped at 600 frames quickly', () => {
+    const voice1s = synthVoice({ f0Hz: 140, amplitude: 0.1, durationSec: 1.0 });
+    const t0 = performance.now();
+    const env1s = extractEnvelope10ms(voice1s);
+    const elapsed1s = performance.now() - t0;
+    expect(env1s.length).toBe(100);
+    expect(env1s[50]).toHaveLength(5);
+    expect(env1s[50][0]).toBeGreaterThan(0.02);
+    expect(env1s[50][1]).toBeGreaterThan(0.01); // 140 Hz & 280 Hz land in b0_80_300
+    expect(elapsed1s).toBeLessThan(25);
+
+    const longClip = new Float32Array(SAMPLE_RATE * 8); // 8s -> capped at 600 frames
+    longClip.fill(0.05);
+    expect(extractEnvelope10ms(longClip).length).toBe(600);
+    expect(extractEnvelope10ms(new Float32Array(0))).toEqual([]);
+  });
+
+  it('applies 80Hz high-pass filter and p98/RMS soft-tanh normalization ignoring isolated click spikes', () => {
+    // 20 Hz rumble + DC offset should be attenuated heavily; 1 kHz voice preserved.
+    const len = SAMPLE_RATE;
+    const rumble = new Float32Array(len);
+    const voice = new Float32Array(len);
+    for (let i = 0; i < len; i += 1) {
+      const t = i / SAMPLE_RATE;
+      rumble[i] = 0.25 + 0.15 * Math.sin(2 * Math.PI * 20 * t);
+      voice[i] = 0.15 * Math.sin(2 * Math.PI * 1000 * t);
+    }
+    const rmsOf = (buf: Float32Array, start = 4000) => {
+      let s = 0;
+      for (let i = start; i < buf.length; i += 1) s += buf[i] * buf[i];
+      return Math.sqrt(s / (buf.length - start));
+    };
+    const filtRumble = applyHighPass80Hz(rumble);
+    const filtVoice = applyHighPass80Hz(voice);
+    expect(rmsOf(filtRumble)).toBeLessThan(rmsOf(rumble) * 0.18);
+    expect(rmsOf(filtVoice)).toBeGreaterThan(rmsOf(voice) * 0.94);
+
+    // Quiet 0.02 speech with an isolated single-sample 0.95 click spike still gets boosted safely!
+    const quietWithClick = synthVoice({ f0Hz: 140, amplitude: 0.025, durationSec: 0.5 });
+    quietWithClick[1000] = 0.95;
+    const normed = normalizeSoftVoiceSamples(quietWithClick);
+    expect(rmsOf(normed, 500)).toBeGreaterThan(rmsOf(quietWithClick, 500) * 4);
+    expect(Math.abs(normed[1000])).toBeLessThan(1.0);
+    expect(Math.abs(normed[1000])).toBeGreaterThan(0.70);
+    for (let i = 0; i < normed.length; i += 1) {
+      expect(Number.isFinite(normed[i])).toBe(true);
+      expect(Math.abs(normed[i])).toBeLessThan(1.0);
+    }
   });
 
   it('trims leading and trailing silence keeping 180ms lead and 200ms tail', () => {

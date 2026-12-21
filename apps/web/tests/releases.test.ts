@@ -93,17 +93,17 @@ describe('GitHub Release asset selection', () => {
 
     const dualAssets: GitHubReleaseAsset[] = [
       {
-        name: 'Gemini.Minis_1.5.7_x64-setup.exe',
+        name: 'Gemini.Minis_1.5.8_x64-setup.exe',
         size: 50_000_000,
-        browser_download_url: 'https://github.com/qosimovaumida345-ux/GeminiBots/releases/download/v1.5.7/Gemini.Minis_1.5.7_x64-setup.exe',
+        browser_download_url: 'https://github.com/qosimovaumida345-ux/GeminiBots/releases/download/v1.5.8/Gemini.Minis_1.5.8_x64-setup.exe',
       },
       {
-        name: 'Gemini.Minis.Companion_1.5.7.apk',
+        name: 'Gemini.Minis.Companion_1.5.8.apk',
         size: 9_800_000,
-        browser_download_url: 'https://github.com/qosimovaumida345-ux/GeminiBots/releases/download/v1.5.7/Gemini.Minis.Companion_1.5.7.apk',
+        browser_download_url: 'https://github.com/qosimovaumida345-ux/GeminiBots/releases/download/v1.5.8/Gemini.Minis.Companion_1.5.8.apk',
       },
     ];
-    expect(selectAndroidApkAsset(dualAssets)?.name).toBe('Gemini.Minis.Companion_1.5.7.apk');
+    expect(selectAndroidApkAsset(dualAssets)?.name).toBe('Gemini.Minis.Companion_1.5.8.apk');
   });
 });
 
@@ -130,26 +130,26 @@ describe('Formatting & payload parsing', () => {
 
   it('parses full release payloads and handles missing installer fallback', () => {
     const parsed = parseReleasePayload({
-      tag_name: 'v1.5.7',
-      name: 'Gemini Minis v1.5.7',
-      html_url: 'https://github.com/qosimovaumida345-ux/GeminiBots/releases/tag/v1.5.7',
+      tag_name: 'v1.5.8',
+      name: 'Gemini Minis v1.5.8',
+      html_url: 'https://github.com/qosimovaumida345-ux/GeminiBots/releases/tag/v1.5.8',
       published_at: '2026-12-21T00:00:00Z',
       assets: [
         {
-          name: 'Gemini.Minis_1.5.7_x64-setup.exe',
+          name: 'Gemini.Minis_1.5.8_x64-setup.exe',
           size: 45_000_000,
-          browser_download_url: 'https://github.com/qosimovaumida345-ux/GeminiBots/releases/download/v1.5.7/Gemini.Minis_1.5.7_x64-setup.exe',
+          browser_download_url: 'https://github.com/qosimovaumida345-ux/GeminiBots/releases/download/v1.5.8/Gemini.Minis_1.5.8_x64-setup.exe',
         },
         {
-          name: 'Gemini.Minis.Companion_1.5.7.apk',
+          name: 'Gemini.Minis.Companion_1.5.8.apk',
           size: 9_800_000,
-          browser_download_url: 'https://github.com/qosimovaumida345-ux/GeminiBots/releases/download/v1.5.7/Gemini.Minis.Companion_1.5.7.apk',
+          browser_download_url: 'https://github.com/qosimovaumida345-ux/GeminiBots/releases/download/v1.5.8/Gemini.Minis.Companion_1.5.8.apk',
         },
       ],
     });
     expect(parsed.status).toBe('ready');
-    expect(parsed.tagName).toBe('v1.5.7');
-    expect(parsed.androidApk?.name).toBe('Gemini.Minis.Companion_1.5.7.apk');
+    expect(parsed.tagName).toBe('v1.5.8');
+    expect(parsed.androidApk?.name).toBe('Gemini.Minis.Companion_1.5.8.apk');
 
     const missingExe = parseReleasePayload({
       tag_name: 'v0.9.0',

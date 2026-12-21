@@ -564,7 +564,7 @@ pub async fn transcribe_with_policy(
                     build_cloud_proof_headers(db, "POST", "/v1/voice/transcribe", &body_bytes);
                 let mut resp_res = client
                     .post(&cloud_stt_url)
-                    .timeout(Duration::from_secs(if deepdive { 13 } else { 95 }))
+                    .timeout(Duration::from_secs(if deepdive { 15 } else { 95 }))
                     .headers(proof_headers)
                     .header(AUTHORIZATION, format!("Bearer {jwt}"))
                     .header(CONTENT_TYPE, "application/json")

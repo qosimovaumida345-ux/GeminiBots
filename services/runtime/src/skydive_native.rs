@@ -46,6 +46,29 @@ pub fn sanitize_readback_text(raw: String, max_chars: usize) -> String {
         .collect()
 }
 
+/// Normalizes readback text and keeps a head + tail window when exceeding `max_chars`
+/// so newly typed text at the end of long documents is preserved.
+pub fn sanitize_readback_window(raw: String, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let normalized = raw
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .trim_end_matches('\0')
+        .to_string();
+    let chars: Vec<char> = normalized.chars().collect();
+    if chars.len() <= max_chars {
+        return normalized;
+    }
+    let head_len = max_chars / 4;
+    let tail_len = max_chars - head_len;
+    let mut out = String::with_capacity(normalized.len().min(max_chars.saturating_mul(4)));
+    out.extend(&chars[..head_len]);
+    out.extend(&chars[chars.len() - tail_len..]);
+    out
+}
+
 /// Evaluates `GetAsyncKeyState` high bit (`0x8000`) for primary/secondary mouse buttons.
 pub fn is_mouse_button_state_down(lbutton_state: i16, rbutton_state: i16) -> bool {
     (lbutton_state as u16 & 0x8000) != 0 || (rbutton_state as u16 & 0x8000) != 0
@@ -393,7 +416,7 @@ mod win_impl {
     ) -> Option<String> {
         if let Ok(vp) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
             if let Ok(b) = vp.CurrentValue() {
-                let s = sanitize_readback_text(b.to_string(), max_chars);
+                let s = sanitize_readback_window(b.to_string(), max_chars);
                 if !s.is_empty() {
                     return Some(s);
                 }
@@ -401,9 +424,9 @@ mod win_impl {
         }
         if let Ok(tp) = el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) {
             if let Ok(range) = tp.DocumentRange() {
-                let limit = max_chars.min(i32::MAX as usize) as i32;
+                let limit = max_chars.max(65536).min(i32::MAX as usize) as i32;
                 if let Ok(b) = range.GetText(limit) {
-                    return Some(sanitize_readback_text(b.to_string(), max_chars));
+                    return Some(sanitize_readback_window(b.to_string(), max_chars));
                 }
             }
         }
@@ -1964,6 +1987,17 @@ mod tests {
         assert_eq!(normalize_uia_text("DeepDive check 0\r"), "DeepDive check 0");
         assert_eq!(normalize_uia_text("abc\0\0\n"), "abc");
         assert_eq!(sanitize_readback_text("a\r\nb\rcdef".into(), 4), "a\nb\n");
+        assert_eq!(sanitize_readback_window("short\r\ntext\0".into(), 32), "short\ntext");
+        let doc_over_512 = format!("HEAD-{}TAIL-MARKER-999", "x".repeat(700));
+        let win_512 = sanitize_readback_window(doc_over_512, 512);
+        assert_eq!(win_512.chars().count(), 512);
+        assert!(win_512.starts_with("HEAD-"));
+        assert!(win_512.ends_with("TAIL-MARKER-999"));
+        let doc_over_4096 = format!("START-{}END-MARKER-4096", "y".repeat(5000));
+        let win_4096 = sanitize_readback_window(doc_over_4096, 4096);
+        assert_eq!(win_4096.chars().count(), 4096);
+        assert!(win_4096.starts_with("START-"));
+        assert!(win_4096.ends_with("END-MARKER-4096"));
 
         // Active user drag guard checks high bit (0x8000 / negative i16)
         assert!(!is_mouse_button_state_down(0, 0));

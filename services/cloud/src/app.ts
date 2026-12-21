@@ -271,7 +271,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     return {
       ok: true,
       service: 'gemini-bots-cloud',
-      version: '1.5.7',
+      version: '1.5.8',
       cloud_runs_enabled: true,
       memory_rss_mb: mem.rss_mb,
       memory_pressure: mem.pressure,
@@ -1051,7 +1051,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     }
 
     let lastErr = '';
-    const deadlineMs = Date.now() + 10_000;
+    const deadlineMs = Date.now() + 13_000;
     let rateLimited = false;
     const samples = Buffer.from(cleanedB64, 'base64');
     const opus = body.deepdive && fmt === 'ogg' ? opusSeconds(samples) : undefined;

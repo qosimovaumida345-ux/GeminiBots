@@ -1078,7 +1078,7 @@ describe('multi-key rotation, Gemini audio STT, and Uzbek accuracy', () => {
       expect(resp1.json()).toMatchObject({
         text: 'Gemini DeepDive ok',
         provider: 'gemini-audio',
-        model_used: 'gemini-3.5-flash-lite',
+        model_used: 'gemini-3.8-flash',
       });
       expect(hitSequence).not.toContain('groq');
       expect(hitSequence).toContain('gemini');

@@ -79,6 +79,18 @@ export type DiveState = {
   heard_text?: string;
   has_voice_profile?: boolean;
   system_audio_peak?: number;
+  window_max_peak?: number;
+  window_p85_peak?: number;
+  comm_peak?: number;
+  comm_active?: boolean;
+  active_sessions?: number;
+  loopback_active?: boolean;
+  loopback_window_rms?: number;
+  echo_corr?: number;
+  best_lag_ms?: number;
+  echo_detected?: boolean;
+  speaker_active?: boolean;
+  visible?: boolean;
 };
 
 const TERMINAL_ORB_PHASES = new Set([

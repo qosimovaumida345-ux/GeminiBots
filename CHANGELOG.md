@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.5.8] - 2026-12-21
+
+### Added
+- **WASAPI Multi-Device Monitor & Real Loopback Echo Cross-Correlation (`wasapi_meter.rs`)**: Lazy background monitor (active only while DeepDive is open; `0` idle load when closed) polling ALL active `eRender` devices (`eConsole` + `eCommunications` + active playback/VoIP sessions via `IAudioSessionManager2`) and capturing shared-mode `AUDCLNT_STREAMFLAGS_LOOPBACK` 10ms 5-band envelopes into a 10s (~20 KB) ring buffer. Runs weighted normalized Pearson cross-correlation (`0..350ms` lag) before cloud STT and barge-in to deterministically block PC media/YouTube/Telegram/Discord/Zoom call audio (`pc_audio_echo`) even without voice calibration.
+- **Voiceprint v2 & External Phone-Speaker Forensics (`voiceProfile.ts`, `voiceRecorder.ts`)**: Added `applyHighPass80Hz`, histogram p98 + active-RMS `tanh` normalization (preventing click spikes from suppressing quiet Uzbek consonants), 16-dim MFCC mean + per-dim std (diagonal Mahalanobis compatibility), 8-dim delta-MFCC, tighter `28..65 Hz` F0 tolerance, `extractEnvelope10ms`, and telephony-band (`300–3400 Hz` + depleted `<260 Hz` chest) phone-speaker detection (`external_speaker`). Backward compatible with saved 12-dim `v1` profiles.
+- **3-Phrase Uzbek Calibration & Source Verification (`DeepDiveWindow.tsx`)**: Upgraded Calibration Wizard to 3 short Uzbek enrollment phrases with live meter, `Eshitildi`, `Ovoz mosligi %`, and `Manba: Jonli mikrofon`, plus localized rejection badges (`Karnay / Qo‘ng‘iroq ovozi`, `Telefon ovozi`, `Boshqa ovoz`, `Qayta ayting`) on both expanded panel and collapsed orb.
+- **Screen Share / Screenshot / Recording Visibility Toggle (`lib.rs`, `db.rs`, `DeepDiveWindow.tsx`)**: Changed default window display affinity to **`WDA_NONE` (`0x00`)** so DeepDive orb/panel and Skydive annotations are visible during Discord/Zoom/Telegram screen share, `Win+Shift+S`, `PrintScreen`, and OBS/Game Bar recordings with zero flicker. Added a 1-click `Eye` / `EyeOff` header toggle (`deepdive-capture-visibility`, persisted in SQLite `deepdive_visible_in_capture`) to switch to private `WDA_EXCLUDEFROMCAPTURE` (`0x11`) anytime.
+
+### Changed
+- **Uzbek Anti-Drift `gemini-3.8-flash` STT (`vertexExpress.ts`, `voiceStt.ts`, `app.ts`, `voice.rs`)**: Added `DEEPDIVE_STT_FLASH = ['gemini-3.8-flash', 'gemini-3.5-flash-lite']` (full-intelligence `gemini-3.8-flash` first for Uzbek accuracy), sent `thinkingConfig: { thinkingLevel: 'MINIMAL' }` for Gemini 3.x models (with clean HTTP `400` retry without `thinkingConfig`), raised DeepDive STT budgets (`6.5s` attempt, `9s` Gemini window, `12.5s` STT cascade, `13s` cloud route, `15s` Rust client), upgraded the Uzbek Latin anti-drift prompt with reference-only desktop lexicon, exported `normalizeUzbekTranscript` to fix accidental Turkish diacritic leaks while preserving Russian Cyrillic and English code-switching, and expanded Turkish/Uzbek silence hallucination filters.
+- **Self-Orb Vision Ignore Rule (`deepdive.rs`)**: Updated `POLICY` so the vision model ignores the visible top-center DeepDive orb and translucent cyan Skydive annotations.
+- **Non-PII Echo Telemetry (`deepdive_latency.rs`)**: Added `echo_corr`, `comm_active`, and `window_max_peak` to `[deepdive-timing]`.
+
 ## [1.5.7] - 2026-12-21
 
 ### Added

@@ -51,6 +51,15 @@ pub static DEEPDIVE_USER_VISIBLE: AtomicBool = AtomicBool::new(false);
 pub static DEEPDIVE_OVERLAY_VISIBLE: AtomicBool = AtomicBool::new(false);
 pub static DEEPDIVE_HIDDEN_FOR_CAPTURE: AtomicBool = AtomicBool::new(false);
 pub static DEEPDIVE_WAS_EXPANDED: AtomicBool = AtomicBool::new(false);
+pub static CAPTURE_VISIBLE_TO_OTHERS: AtomicBool = AtomicBool::new(true);
+
+pub fn capture_affinity_flag(visible_in_capture: bool) -> u32 {
+    if visible_in_capture {
+        0x00
+    } else {
+        0x11
+    }
+}
 
 pub fn should_restore_skydive_orb(
     user_visible: bool,
@@ -480,7 +489,7 @@ async fn open_screen_annotate_window_async(app: tauri::AppHandle) -> Result<(), 
 
     let target_mon = resolve_overlay_monitor(&app, None);
     if let Some(existing) = app.get_webview_window("screen-annotate") {
-        exclude_window_from_capture(&existing);
+        apply_window_capture_affinity(&existing);
         if let Some(ref mon) = target_mon {
             let sz = mon.size();
             let pos = mon.position();
@@ -509,7 +518,7 @@ async fn open_screen_annotate_window_async(app: tauri::AppHandle) -> Result<(), 
     .build()
     .map_err(|e| format!("Failed to open screen-annotate overlay: {e}"))?;
 
-    exclude_window_from_capture(&win);
+    apply_window_capture_affinity(&win);
     if let Some(ref mon) = target_mon {
         let sz = mon.size();
         let pos = mon.position();
@@ -742,19 +751,25 @@ fn taskkill_pid_tree(pid: u32) {
 }
 
 #[cfg(windows)]
-fn exclude_window_from_capture(win: &WebviewWindow) {
+fn apply_window_capture_affinity(win: &WebviewWindow) {
     if let Ok(hwnd) = win.hwnd() {
+        let affinity =
+            if capture_affinity_flag(CAPTURE_VISIBLE_TO_OTHERS.load(Ordering::SeqCst)) == 0x00 {
+                windows_sys::Win32::UI::WindowsAndMessaging::WDA_NONE
+            } else {
+                windows_sys::Win32::UI::WindowsAndMessaging::WDA_EXCLUDEFROMCAPTURE
+            };
         unsafe {
             let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetWindowDisplayAffinity(
                 hwnd.0 as windows_sys::Win32::Foundation::HWND,
-                windows_sys::Win32::UI::WindowsAndMessaging::WDA_EXCLUDEFROMCAPTURE,
+                affinity,
             );
         }
     }
 }
 
 #[cfg(not(windows))]
-fn exclude_window_from_capture(_win: &WebviewWindow) {}
+fn apply_window_capture_affinity(_win: &WebviewWindow) {}
 
 #[cfg(windows)]
 fn set_window_noactivate(win: &WebviewWindow, noactivate: bool) {
@@ -810,7 +825,7 @@ fn show_window_noactivate(win: &WebviewWindow) -> bool {
 }
 
 fn enforce_overlay_clickthrough_noactivate(overlay: &WebviewWindow) {
-    exclude_window_from_capture(overlay);
+    apply_window_capture_affinity(overlay);
     let _ = overlay.set_ignore_cursor_events(true);
     // Re-apply WS_EX_NOACTIVATE AFTER set_ignore_cursor_events(true) so Tauri's GWL_EXSTYLE update
     // does not drop the non-activating flag on Windows.
@@ -1432,7 +1447,7 @@ fn ensure_and_show_skydive_window(app: &tauri::AppHandle) -> Result<(), String> 
         // requests across threads can stall behind WebView2 during startup.
         let handle = app.clone();
         return app.run_on_main_thread(move || {
-            exclude_window_from_capture(&existing);
+            apply_window_capture_affinity(&existing);
             set_window_noactivate(&existing, true);
             if let Some(mon) = resolve_overlay_monitor(&handle, None) {
                 let sz = mon.size();
@@ -1472,7 +1487,7 @@ fn ensure_and_show_skydive_window(app: &tauri::AppHandle) -> Result<(), String> 
     .map_err(|e| format!("Failed to open Skydive window: {e}"))?;
 
     // Exclude Skydive's own floating window from DXGI/GDI screen captures BEFORE showing.
-    exclude_window_from_capture(&win);
+    apply_window_capture_affinity(&win);
     set_window_noactivate(&win, true);
     if let Some(mon) = resolve_overlay_monitor(app, None) {
         let sz = mon.size();
@@ -1567,7 +1582,7 @@ async fn deepdive_surface(
                     false,
                     DEEPDIVE_HIDDEN_FOR_CAPTURE.load(Ordering::SeqCst),
                 ) {
-                    exclude_window_from_capture(&window);
+                    apply_window_capture_affinity(&window);
                     if expanded {
                         let _ = window.show();
                         if !was_expanded {
@@ -1740,7 +1755,7 @@ async fn deepdive_hide_for_capture(app: tauri::AppHandle, hidden: bool) -> Resul
                     false,
                 ) {
                     if let Some(win) = app.get_webview_window(SKYDIVE_WINDOW_LABEL) {
-                        exclude_window_from_capture(&win);
+                        apply_window_capture_affinity(&win);
                         if DEEPDIVE_WAS_EXPANDED.load(Ordering::SeqCst) {
                             let _ = win.show();
                         } else {
@@ -1805,6 +1820,30 @@ async fn toggle_skydive_window(app: tauri::AppHandle) -> Result<bool, String> {
     }
     ensure_and_show_skydive_window(&app)?;
     Ok(true)
+}
+
+#[tauri::command]
+async fn set_capture_visibility(app: tauri::AppHandle, visible: bool) -> Result<bool, String> {
+    CAPTURE_VISIBLE_TO_OTHERS.store(visible, Ordering::SeqCst);
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let dispatch = app.clone();
+    dispatch
+        .run_on_main_thread(move || {
+            for label in COMPANION_WINDOW_LABELS {
+                if let Some(win) = app.get_webview_window(label) {
+                    apply_window_capture_affinity(&win);
+                }
+            }
+            let _ = tx.send(());
+        })
+        .map_err(|e| e.to_string())?;
+    let _ = rx.await;
+    Ok(visible)
+}
+
+#[tauri::command]
+fn get_capture_visibility() -> bool {
+    CAPTURE_VISIBLE_TO_OTHERS.load(Ordering::SeqCst)
 }
 
 #[tauri::command]
@@ -1911,7 +1950,7 @@ async fn open_screen_guide(
         .map_err(|e| format!("Failed to create guide highlight window: {e}"))?
     };
 
-    exclude_window_from_capture(&hl);
+    apply_window_capture_affinity(&hl);
     if let Some(ref mon) = target_mon {
         let sz = mon.size();
         let pos = mon.position();
@@ -1944,7 +1983,7 @@ async fn open_screen_guide(
         .map_err(|e| format!("Failed to create guide HUD window: {e}"))?
     };
 
-    exclude_window_from_capture(&hud);
+    apply_window_capture_affinity(&hud);
     if let Some(ref mon) = target_mon {
         let sf = mon.scale_factor();
         let sz = mon.size();
@@ -2065,6 +2104,8 @@ pub fn run() {
             deepdive_hide_for_capture,
             close_skydive_window,
             toggle_skydive_window,
+            set_capture_visibility,
+            get_capture_visibility,
             set_computer_overlay_visible,
             open_screen_annotate,
             get_screen_annotate_capture,
@@ -2168,7 +2209,7 @@ pub fn run() {
             .visible(false)
             .build()
             {
-                exclude_window_from_capture(&pet);
+                apply_window_capture_affinity(&pet);
                 if let Ok(Some(mon)) = app.primary_monitor() {
                     let sf = mon.scale_factor();
                     let sz = mon.size();
@@ -2223,7 +2264,7 @@ pub fn run() {
             .visible(false)
             .build()
             {
-                exclude_window_from_capture(&skydive_win);
+                apply_window_capture_affinity(&skydive_win);
                 set_window_noactivate(&skydive_win, true);
                 if let Some(mon) = resolve_overlay_monitor(handle, None) {
                     let sz = mon.size();
@@ -2941,5 +2982,12 @@ mod tests {
         assert!(COMPANION_WINDOW_LABELS.contains(&SKYDIVE_WINDOW_LABEL));
         assert!(COMPANION_WINDOW_LABELS.contains(&"computer-overlay"));
         assert!(COMPANION_WINDOW_LABELS.contains(&"pet"));
+    }
+
+    #[test]
+    fn capture_visibility_defaults_true_and_maps_win32_affinity_flags() {
+        assert!(CAPTURE_VISIBLE_TO_OTHERS.load(Ordering::SeqCst));
+        assert_eq!(capture_affinity_flag(true), 0x00);
+        assert_eq!(capture_affinity_flag(false), 0x11);
     }
 }

@@ -24,6 +24,9 @@ pub(super) struct Timing {
     pub llm_model: Option<String>,
     pub first_answer_ms: Option<u128>,
     pub total_ms: Option<u128>,
+    pub echo_corr: Option<f32>,
+    pub comm_active: bool,
+    pub window_max_peak: Option<f32>,
 }
 impl Timing {
     pub fn elapsed(&self) -> Option<u128> {

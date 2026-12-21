@@ -14,9 +14,10 @@
 .deepdive header>:not(.dd-actions):not(.dd-orb){pointer-events:none}
 .deepdive header strong{font-size:13px;letter-spacing:-.2px;color:#f3f8ff}
 .deepdive [role=status]{color:#99cdfb;font-size:11.5px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
-.dd-actions{margin-left:auto;gap:2px}
+.dd-actions{margin-left:auto;gap:1px;flex-shrink:0}
 .deepdive button,.deepdive input{font:inherit;color:inherit;border:none;cursor:pointer;background:transparent}
-.deepdive button{justify-content:center;border-radius:9px;min-width:26px;min-height:26px;padding:0 6px}
+.deepdive button{justify-content:center;border-radius:9px;min-width:24px;min-height:24px;padding:0 4px}
+.dd-actions button{min-width:24px;min-height:24px;padding:0 4px;flex-shrink:0}
 .deepdive button:disabled{opacity:.42;cursor:default}
 .deepdive button:enabled:hover{background:#29394d}
 .deepdive button:enabled:active{background:#384c65}
@@ -40,7 +41,7 @@
 .dd-cal-prompt{font-size:13px;font-weight:600;color:#f8fafc;padding:4px 8px;border-radius:8px;background:rgba(56,189,248,.1);border:1px solid rgba(56,189,248,.24)}
 .dd-cal-meter{height:6px;width:100%;border-radius:999px;background:rgba(148,163,184,.2);overflow:hidden;margin-top:2px}
 .dd-cal-meter-fill{display:block;height:100%;width:100%;border-radius:999px;background:linear-gradient(90deg,#22d3ee,#38bdf8,#10b981);transform-origin:left center;transform:scaleX(clamp(0.04,var(--dd-cal-level,0),1));transition:transform 60ms linear}
-.dd-cal-verify{font-size:12px;font-weight:600;color:#e0f2fe;padding:6px 8px;border-radius:8px;background:rgba(16,185,129,.12);border:1px solid rgba(16,185,129,.34);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dd-cal-verify{font-size:11.5px;font-weight:600;color:#e0f2fe;padding:6px 8px;border-radius:8px;background:rgba(16,185,129,.12);border:1px solid rgba(16,185,129,.34);overflow:hidden;overflow-wrap:anywhere;line-height:1.35}
 .dd-cal-error{font-size:11px;color:#fca5a5}
 .dd-cal-actions{display:flex;align-items:center;gap:6px;margin-top:auto}
 .dd-cal-actions button{min-height:26px;padding:0 10px;border-radius:8px;font-size:11.5px;font-weight:600}
@@ -189,4 +190,4 @@ html.skydive-window-mode .deepdive footer{border-radius:18px}
   }
 }
 
-.dd-float .dd-orb-pill.dd-gate-notice{white-space:normal;max-width:116px;line-height:12px;text-align:center;font-size:10px;padding:2px 4px;color:#ffe5ac;overflow:visible}
+.dd-float .dd-orb-pill.dd-gate-notice{white-space:normal;max-width:116px;line-height:11.5px;text-align:center;font-size:9.5px;padding:2px 5px;color:#ffe5ac;overflow:visible}

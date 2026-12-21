@@ -1,6 +1,18 @@
 import {describe,expect,it} from 'vitest';
 import {geminiKeyPool,groqKeyPool} from '../src/keyPool.js';
-import {transcribeAudioViaCloudflare,UZBEK_STT_BIAS_PROMPT,opusSeconds} from '../src/voiceStt.js';
+import {
+  DEEPDIVE_FLASH,
+  DEEPDIVE_STT_FLASH,
+  openAiChatBodyToGeminiGenerateContent,
+} from '../src/vertexExpress.js';
+import {
+  isLikelyWhisperHallucination,
+  normalizeUzbekTranscript,
+  transcribeAudioViaCloudflare,
+  transcribeAudioViaGemini,
+  UZBEK_STT_BIAS_PROMPT,
+  opusSeconds,
+} from '../src/voiceStt.js';
 import {ProviderCircuitBreaker,dispatchMultiProviderChat} from '../src/upstreamRouter.js';
 
 const cfg = {GEMINI_API_KEY:'AIza'+'fixture'.repeat(5), GROQ_API_KEY:'gsk_'+'fixture'.repeat(6)};
@@ -9,8 +21,10 @@ const mixed="Chrome’ni och, потом scroll down, лекин ёпма";
 const transcript=()=>Response.json({candidates:[{content:{parts:[{thought:true,text:'ignored'},{text:mixed}]}}]});
 
 describe('DeepDive routing with controlled HTTP',()=>{
- it.each(['studio','vertex'])('sends multilingual audio to %s before Whisper',async route=>{
+ it.each(['studio','vertex'])('sends multilingual audio to %s gemini-3.8-flash first with MINIMAL thinking and Uzbek lock',async route=>{
   geminiKeyPool.reset();
+  expect(DEEPDIVE_STT_FLASH).toEqual(['gemini-3.8-flash','gemini-3.5-flash-lite']);
+  expect(DEEPDIVE_FLASH).toEqual(['gemini-3.5-flash-lite','gemini-3.8-flash']);
   const calls:string[]=[];
   const env=route==='vertex'?{...cfg,GEMINI_API_KEY:'AQ.'+'fixture'.repeat(7)}:cfg;
   const out=await transcribeAudioViaCloudflare({...clip,env,fetchFn:async(url,init)=>{
@@ -19,24 +33,118 @@ describe('DeepDive routing with controlled HTTP',()=>{
     const parts=body.contents[0].parts;
     expect(parts[0].text).toContain('Primary language hint: uz');
     expect(parts[0].text).toContain('code-switching');
+    expect(parts[0].text).toContain('uz-UZ');
+    expect(parts[0].text).toContain('NEVER substitute Turkish');
+    expect(parts[0].text).toContain('Reference lexicon only — NEVER output unused words');
+    expect(parts[0].text).toContain('[noise]');
+    expect(body.generationConfig).toEqual({temperature:0,thinkingConfig:{thinkingLevel:'MINIMAL'}});
     expect((parts[1].inline_data??parts[1].inlineData).data).toBe(clip.audioBase64);
     return transcript();
   }});
   expect(calls).toHaveLength(1);
   expect(calls[0]).toContain(route==='vertex'?'aiplatform.googleapis.com':'generativelanguage.googleapis.com');
-  expect(out.result).toMatchObject({provider:'gemini-audio',model:'gemini-3.5-flash-lite',text:mixed});
+  expect(out.result).toMatchObject({provider:'gemini-audio',model:'gemini-3.8-flash',text:mixed});
  });
  it('caches model misses and keeps the endpoint scope',async()=>{
    geminiKeyPool.reset();let misses=0;
    const fetchFn:typeof fetch=async u=>{
-     if(String(u).includes('flash-lite')){misses++;return new Response(null,{status:404})}
+     if(String(u).includes('gemini-3.8-flash')){misses++;return new Response(null,{status:404})}
      return transcript();
    };
    for(let n=0;n<2;n++){
      const r=await transcribeAudioViaCloudflare({...clip,env:cfg,fetchFn});
-     expect(r.result?.model).toBe('gemini-3.8-flash');
+     expect(r.result?.model).toBe('gemini-3.5-flash-lite');
    }
    expect(misses).toBe(1);
+ });
+ it.each(['thinkingConfig','thinkingLevel'])('retries once on the same model/key when HTTP 400 mentions %s',async field=>{
+   geminiKeyPool.reset();
+   const calls:Array<{url:string;key:string|null;genCfg:any}>=[];
+   const out=await transcribeAudioViaGemini({
+     ...clip,
+     env:cfg,
+     fetchFn:async(url,init)=>{
+       const body=JSON.parse(String(init?.body));
+       const headers=new Headers(init?.headers);
+       calls.push({url:String(url),key:headers.get('x-goog-api-key'),genCfg:body.generationConfig});
+       if(calls.length===1){
+         return new Response(JSON.stringify({error:{message:`Unknown field: ${field}`}}),{status:400});
+       }
+       return transcript();
+     },
+   });
+   expect(out.result).toMatchObject({provider:'gemini-audio',model:'gemini-3.8-flash',text:mixed});
+   expect(calls).toHaveLength(2);
+   expect(calls[0].url).toBe(calls[1].url);
+   expect(calls[0].url).toContain('gemini-3.8-flash');
+   expect(calls[0].key).toBe(cfg.GEMINI_API_KEY);
+   expect(calls[1].key).toBe(cfg.GEMINI_API_KEY);
+   expect(calls[0].genCfg).toEqual({temperature:0,thinkingConfig:{thinkingLevel:'MINIMAL'}});
+   expect(calls[1].genCfg).toEqual({temperature:0});
+ });
+ it('sets thinkingConfig MINIMAL in openAiChatBodyToGeminiGenerateContent for reasoning_effort=off or deepdive',()=>{
+   const base={messages:[{role:'user',content:'hi'}]};
+   expect(openAiChatBodyToGeminiGenerateContent(base).generationConfig).toBeUndefined();
+   expect(openAiChatBodyToGeminiGenerateContent({...base,reasoning_effort:'off'}).generationConfig).toEqual({
+     thinkingConfig:{thinkingLevel:'MINIMAL'},
+   });
+   expect(openAiChatBodyToGeminiGenerateContent({...base,deepdive:true}).generationConfig).toEqual({
+     thinkingConfig:{thinkingLevel:'MINIMAL'},
+   });
+ });
+ it('normalizes Turkish diacritic leaks only for Uzbek words while keeping Cyrillic and English verbatim',()=>{
+   expect(normalizeUzbekTranscript("Ğayrat, Şahar çoy içdı, İsh yaxşı — потом Chrome scroll down, Roblox", 'uz-UZ'))
+     .toBe("G'ayrat, Shahar choy ichdi, Ish yaxshi — потом Chrome scroll down, Roblox");
+   expect(normalizeUzbekTranscript("oğil, çiqiştı", 'auto')).toBe("oğil, çiqiştı");
+   expect(normalizeUzbekTranscript("Teşekkürler, потом", 'ru')).toBe("Teşekkürler, потом");
+   // Mixed Cyrillic token stays untouched
+   expect(normalizeUzbekTranscript("приветş", 'uz')).toBe("приветş");
+ });
+ it('rejects Turkish and Uzbek silence hallucinations across providers before diacritic rewriting',async()=>{
+   const phrases=[
+     'abone ol',
+     'Abone olun!',
+     'izlediğiniz için teşekkürler',
+     'İZLEDİĞİNİZ İÇİN TEŞEKKÜRLER',
+     'teşekkürler.',
+     "obuna bo'ling",
+     'Obuna bo‘ling',
+     'obuna boling',
+     "e'tiboringiz uchun rahmat",
+     'etiboringiz uchun rahmat',
+   ];
+   for(const p of phrases){
+     expect(isLikelyWhisperHallucination(p, 16_000)).toBe(true);
+   }
+   geminiKeyPool.reset();groqKeyPool.reset();
+   const r=await transcribeAudioViaCloudflare({
+     ...clip,
+     env:{...cfg,CLOUDFLARE_ACCOUNT_ID:'acc_test',CLOUDFLARE_API_TOKEN:'cf_test'},
+     fetchFn:async(url)=>{
+       const u=String(url);
+       if(u.includes('googleapis')){
+         return Response.json({candidates:[{content:{parts:[{text:'izlediğiniz için teşekkürler'}]}}]})
+       }
+       if(u.includes('groq')){
+         return Response.json({text:'Teşekkürler!'});
+       }
+       return Response.json({result:{text:"Obuna bo'ling"}});
+     },
+   });
+   expect(r.result).toBeNull();
+ });
+ it('normalizes Turkish leaks in DeepDive Gemini, Groq, and Cloudflare transcripts',async()=>{
+   geminiKeyPool.reset();groqKeyPool.reset();
+   const leaked="Çiqiştı, потом Chrome’da";
+   const fixed="Chiqishti, потом Chrome’da";
+   const gem=await transcribeAudioViaCloudflare({...clip,env:cfg,fetchFn:async()=>Response.json({
+     candidates:[{content:{parts:[{text:leaked}]}}],
+   })});
+   expect(gem.result?.text).toBe(fixed);
+   const groq=await transcribeAudioViaCloudflare({...clip,env:{GROQ_API_KEY:cfg.GROQ_API_KEY},fetchFn:async()=>Response.json({text:leaked})});
+   expect(groq.result?.text).toBe(fixed);
+   const cf=await transcribeAudioViaCloudflare({...clip,env:{CLOUDFLARE_ACCOUNT_ID:'acc',CLOUDFLARE_API_TOKEN:'tok'},fetchFn:async()=>Response.json({result:{text:leaked}})});
+   expect(cf.result?.text).toBe(fixed);
  });
  it('falls back with uz and rejects echoed Whisper prompts',async()=>{
   geminiKeyPool.reset();groqKeyPool.reset();

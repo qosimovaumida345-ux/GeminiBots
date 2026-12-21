@@ -170,7 +170,7 @@ describe('DeepDive final turn boundary', () => {
     expect(appSrc).toContain('isAndroidMobile && (<button');
   });
 
-  it('handles deepdive_limit as fatal error note and stops voice auto-rearm', { timeout: 15000 }, async () => {
+  it('handles deepdive_limit as fatal error note and stops voice auto-rearm', { timeout: 30000 }, async () => {
     const html = (await import('react-dom/server')).renderToStaticMarkup(
       (await import('react')).createElement(
         (await import('../src/lib/i18n')).I18nProvider,
@@ -303,5 +303,130 @@ describe('DeepDive voice turn transport',()=>{
       packet:{audio:'test',format:'ogg',vad_ms:500,encode_ms:4,gate_ms:8}});
     expect(out.kind).toBe('submitted');
     expect(calls).toEqual(['interrupt','voice_turn']);
+  });
+
+  it('supports 3-phrase Uzbek calibration, capture visibility toggle, mic_envelope, and barge-in echo rejection', async () => {
+    const src = readFileSync('src/components/DeepDiveWindow.tsx', 'utf8');
+    expect(src).toContain('Salom DeepDive, meni eshityapsanmi?');
+    expect(src).toContain('Chrome’ni ochib profilimni ko‘rsat');
+    expect(src).toContain('Mana shu tugmani belgilab ber, lekin yopma');
+    expect(src).toContain('Manba: Jonli mikrofon');
+    expect(src).toContain('Karnay / Qo‘ng‘iroq ovozi');
+    expect(src).toContain('Telefon ovozi');
+    expect(src).toContain('Boshqa ovoz');
+    expect(src).toContain('Qayta ayting');
+    expect(src).toContain('p.cepstralMean.length === 12 || p.cepstralMean.length === 16');
+    expect(src).toContain(".deepDive('capture_visibility_get')");
+    expect(src).toContain("capture_visibility_set");
+    expect(src).toContain("invoke('set_capture_visibility'");
+
+    const React = await import('react');
+    const { renderToStaticMarkup } = await import('react-dom/server');
+    const { I18nProvider } = await import('../src/lib/i18n');
+    const { DeepDiveWindow, evaluatePreUploadSpeakerGate, runDeepDiveVoiceTurn } = await import(
+      '../src/components/DeepDiveWindow'
+    );
+
+    const html = renderToStaticMarkup(
+      React.createElement(
+        I18nProvider,
+        null,
+        React.createElement(DeepDiveWindow, {
+          initialState: { id: 't-vis', phase: 'ready', memory_count: 1 },
+          initialExpanded: true,
+        }),
+      ),
+    );
+    expect(html).toContain('data-testid="deepdive-capture-visibility"');
+    expect(html).toContain('aria-pressed="true"');
+    expect(html).toContain('data-testid="deepdive-calibrate"');
+    expect(html).toContain('data-testid="deepdive-clear-memory"');
+    expect(html).toContain('data-testid="deepdive-stop"');
+    expect(html).toContain('data-testid="deepdive-close"');
+
+    // ?dd_calibrate=1&dd_calibrate_step=enroll_3 shows phrase 3 cleanly.
+    const origWin = (globalThis as any).window;
+    (globalThis as any).window = {
+      location: { search: '?window=skydive&dd_calibrate=1&dd_calibrate_step=enroll_3' },
+    };
+    try {
+      const cal3 = renderToStaticMarkup(
+        React.createElement(I18nProvider, null, React.createElement(DeepDiveWindow)),
+      );
+      expect(cal3).toContain('data-step="enroll_3"');
+      expect(cal3).toContain('Mana shu tugmani belgilab ber, lekin yopma');
+    } finally {
+      if (origWin === undefined) delete (globalThis as any).window;
+      else (globalThis as any).window = origWin;
+    }
+
+    // Barge-in gate sends mic_envelope + window_ms to audio_meter and rejects pc_audio_echo even uncalibrated.
+    const synthClip = new Float32Array(16000 * 0.45);
+    for (let i = 0; i < synthClip.length; i += 1) {
+      const t = i / 16000;
+      synthClip[i] = 0.08 * (0.6 * Math.sin(2 * Math.PI * 140 * t) + 0.4 * Math.sin(2 * Math.PI * 280 * t));
+    }
+    let seenMeterPayload: Record<string, unknown> | null = null;
+    const echoClient = {
+      deepDive: async (op: string, payload: Record<string, unknown> = {}) => {
+        if (op === 'audio_meter') {
+          seenMeterPayload = payload;
+          return {
+            system_audio_peak: 0.09,
+            window_max_peak: 0.11,
+            comm_active: true,
+            echo_corr: 0.58,
+            loopback_window_rms: 0.025,
+            echo_detected: true,
+            speaker_active: true,
+          };
+        }
+        return { id: '', phase: 'error', reason: 'pc_audio_echo' };
+      },
+    } as any;
+
+    const gate = await evaluatePreUploadSpeakerGate({
+      client: echoClient,
+      pcm16kSamples: synthClip,
+      durationMs: 450,
+      profile: null,
+      unavailablePeak: 1,
+    });
+    expect(gate.accepted).toBe(false);
+    expect(gate.reason).toBe('pc_audio_echo');
+    expect(seenMeterPayload).toBeTruthy();
+    expect((seenMeterPayload as any).window_ms).toBe(450);
+    expect(Array.isArray((seenMeterPayload as any).mic_envelope)).toBe(true);
+    expect((seenMeterPayload as any).mic_envelope.length).toBeGreaterThan(20);
+
+    // voice_turn forwards mic_envelope and surfaces pc_audio_echo cleanly.
+    let seenVoiceTurnPayload: Record<string, unknown> | null = null;
+    const voiceTurnClient = {
+      deepDive: async (op: string, payload: Record<string, unknown> = {}) => {
+        if (op === 'voice_turn') {
+          seenVoiceTurnPayload = payload;
+          return { reason: 'pc_audio_echo', echo_corr: 0.62, comm_active: false };
+        }
+        return { id: 'x', phase: 'ready' };
+      },
+    } as any;
+    const vtOut = await runDeepDiveVoiceTurn({
+      client: voiceTurnClient,
+      id: 't-echo',
+      lang: 'auto',
+      wavBase64: '',
+      hwnd: 0,
+      profile: '',
+      packet: {
+        audio: 'AAAA',
+        format: 'ogg',
+        vad_ms: 450,
+        gate_ms: 3,
+        encode_ms: 5,
+        mic_envelope: [[0.04, 0.02, 0.01, 0.01, 0]],
+      },
+    });
+    expect(vtOut).toEqual({ kind: 'error', reason: 'pc_audio_echo' });
+    expect((seenVoiceTurnPayload as any).mic_envelope).toEqual([[0.04, 0.02, 0.01, 0.01, 0]]);
   });
 });

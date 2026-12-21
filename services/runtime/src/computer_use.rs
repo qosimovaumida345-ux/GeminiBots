@@ -9210,7 +9210,7 @@ mod win32_desktop {
         write_clipboard_unicode_impl(text)?;
         let _restore_guard = ClipboardRestoreGuard { previous };
         send_hotkey_combo(&["ctrl".into(), "v".into()])?;
-        std::thread::sleep(Duration::from_millis(65));
+        std::thread::sleep(Duration::from_millis(180));
         Ok(())
     }
 

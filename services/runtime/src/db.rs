@@ -1412,6 +1412,35 @@ impl Database {
         )?;
         Ok(())
     }
+
+    pub fn get_deepdive_capture_visible(&self) -> Result<bool> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("DB lock poison"))?;
+        let raw: Option<String> = match conn.query_row(
+            "SELECT value FROM settings WHERE scope = 'global' AND key = 'deepdive_visible_in_capture' LIMIT 1",
+            [],
+            |r| r.get(0),
+        ) {
+            Ok(v) => Some(v),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(e.into()),
+        };
+        Ok(match raw.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
+            Some(v) if v == "false" || v == "0" || v == "off" || v == "no" => false,
+            _ => true,
+        })
+    }
+
+    pub fn set_deepdive_capture_visible(&self, visible: bool) -> Result<()> {
+        let val = if visible { "true" } else { "false" };
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().map_err(|_| anyhow!("DB lock poison"))?;
+        conn.execute(
+            "INSERT OR REPLACE INTO settings(scope, key, value, updated_at)
+             VALUES ('global', 'deepdive_visible_in_capture', ?1, ?2)",
+            params![val, now],
+        )?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1796,5 +1825,23 @@ mod tests {
 
         db.clear_deepdive_voice_profile().unwrap();
         assert_eq!(db.get_deepdive_voice_profile().unwrap(), None);
+    }
+
+    #[test]
+    fn deepdive_capture_visible_defaults_true_and_persists() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("studio.db");
+        let db = Database::open_with_migrations(&db_path).unwrap();
+        assert!(db.get_deepdive_capture_visible().unwrap());
+
+        db.set_deepdive_capture_visible(false).unwrap();
+        assert!(!db.get_deepdive_capture_visible().unwrap());
+        drop(db);
+
+        let reopened = Database::open_with_migrations(&db_path).unwrap();
+        assert!(!reopened.get_deepdive_capture_visible().unwrap());
+
+        reopened.set_deepdive_capture_visible(true).unwrap();
+        assert!(reopened.get_deepdive_capture_visible().unwrap());
     }
 }

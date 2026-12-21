@@ -1,17 +1,29 @@
 export interface VoiceClipFeatures {
   cepstralMean: number[];
+  cepstralStd: number[];
+  deltaMean: number[];
   f0MedianHz: number;
   f0IqrHz: number;
   voicedRatio: number;
   spectralCentroidHz: number;
   spectralFlatness: number;
   speechRms: number;
+  lowBandRatio: number;
+  telephonyBandRatio: number;
+  highBandRatio: number;
+  directnessRatio: number;
   durationMs: number;
 }
 
 export interface DeepDiveVoiceProfile {
-  version: 1;
+  version: 1 | 2;
   cepstralMean: number[];
+  cepstralStd?: number[];
+  deltaMean?: number[];
+  lowBandRatio?: number;
+  telephonyBandRatio?: number;
+  highBandRatio?: number;
+  directnessRatio?: number;
   f0MedianHz: number;
   f0ToleranceHz: number;
   calibratedFloorRms: number;
@@ -25,13 +37,17 @@ export type SpeakerVerificationReason =
   | 'ok'
   | 'non_speech'
   | 'system_audio_bleed'
-  | 'speaker_mismatch';
+  | 'speaker_mismatch'
+  | 'pc_audio_echo'
+  | 'external_speaker';
 
 export interface SpeakerVerificationResult {
   accepted: boolean;
   score: number;
   cepstralSim?: number;
+  mahalanobisCompat?: number;
   pitchCompat?: number;
+  channelCompat?: number;
   reason: SpeakerVerificationReason;
 }
 
@@ -41,9 +57,24 @@ const HOP_LEN = 160; // 10ms @ 16kHz
 const FFT_SIZE = 512;
 const HALF_FFT = FFT_SIZE / 2;
 const NUM_MEL_BANDS = 20;
-const NUM_CEPSTRAL = 12;
+const NUM_CEPSTRAL = 16;
+const NUM_DELTA = 8;
+const MAX_ENVELOPE_FRAMES = 600;
 const MIN_MEL_HZ = 80;
 const MAX_MEL_HZ = 7600;
+const BIN_HZ = SAMPLE_RATE / FFT_SIZE;
+const LOW_BIN_START = Math.max(1, Math.round(80 / BIN_HZ)); // ~94 Hz
+const LOW_BIN_END = Math.round(260 / BIN_HZ); // ~250 Hz
+const TEL_BIN_START = Math.round(300 / BIN_HZ); // ~313 Hz
+const TEL_BIN_END = Math.round(3400 / BIN_HZ); // ~3406 Hz
+const HIGH_BIN_START = Math.round(3800 / BIN_HZ); // ~3813 Hz
+const HIGH_BIN_END = Math.min(HALF_FFT, Math.round(7600 / BIN_HZ)); // ~7594 Hz
+const ENV_B0_END = Math.round(300 / BIN_HZ);
+const ENV_B1_END = Math.round(1000 / BIN_HZ);
+const ENV_B2_END = Math.round(3000 / BIN_HZ);
+const ENV_B3_END = Math.min(HALF_FFT, Math.round(7000 / BIN_HZ));
+// Hamming window mean-square gain (~0.3974); one-sided spectrum scale matches time-domain RMS.
+const ENV_BAND_NORM = 2 / (FRAME_LEN * 0.3974);
 const MIN_F0_LAG = 42; // ~381 Hz
 const MAX_F0_LAG = 228; // ~70 Hz
 const PERIODIC_CORR_THRESHOLD = 0.35;
@@ -262,19 +293,89 @@ function estimateFrameF0(frame: Float32Array, len: number): number {
   return hz >= 70 && hz <= 380 ? hz : 0;
 }
 
+function emptyFeatures(durationMs: number): VoiceClipFeatures {
+  return {
+    cepstralMean: new Array(NUM_CEPSTRAL).fill(0),
+    cepstralStd: new Array(NUM_CEPSTRAL).fill(0),
+    deltaMean: new Array(NUM_DELTA).fill(0),
+    f0MedianHz: 0,
+    f0IqrHz: 0,
+    voicedRatio: 0,
+    spectralCentroidHz: 0,
+    spectralFlatness: 1,
+    speechRms: 0,
+    lowBandRatio: 0,
+    telephonyBandRatio: 0,
+    highBandRatio: 0,
+    directnessRatio: 1,
+    durationMs,
+  };
+}
+
+export function extractEnvelope10ms(samples16k: Float32Array): number[][] {
+  if (!samples16k || samples16k.length === 0) return [];
+  const totalFrames =
+    samples16k.length <= HOP_LEN
+      ? 1
+      : Math.min(MAX_ENVELOPE_FRAMES, Math.ceil(samples16k.length / HOP_LEN));
+  const out: number[][] = new Array(totalFrames);
+
+  for (let f = 0; f < totalFrames; f += 1) {
+    const offset = f * HOP_LEN;
+    const avail = Math.min(FRAME_LEN, samples16k.length - offset);
+    if (avail <= 0) {
+      out[f] = [0, 0, 0, 0, 0];
+      continue;
+    }
+
+    let mean = 0;
+    for (let n = 0; n < avail; n += 1) mean += samples16k[offset + n];
+    mean /= avail;
+
+    let sumSq = 0;
+    FFT_RE.fill(0);
+    FFT_IM.fill(0);
+    for (let n = 0; n < avail; n += 1) {
+      const centered = samples16k[offset + n] - mean;
+      sumSq += centered * centered;
+      FFT_RE[n] = centered * HAMMING_WINDOW[n];
+    }
+    const totalRms = Math.sqrt(sumSq / avail);
+    if (totalRms <= 1e-7) {
+      out[f] = [0, 0, 0, 0, 0];
+      continue;
+    }
+
+    fftInPlace(FFT_RE, FFT_IM);
+    let b0 = 0;
+    let b1 = 0;
+    let b2 = 0;
+    let b3 = 0;
+    for (let k = LOW_BIN_START; k <= ENV_B3_END; k += 1) {
+      const re = FFT_RE[k];
+      const im = FFT_IM[k];
+      const p = (re * re + im * im) / FFT_SIZE;
+      if (k <= ENV_B0_END) b0 += p;
+      else if (k <= ENV_B1_END) b1 += p;
+      else if (k <= ENV_B2_END) b2 += p;
+      else b3 += p;
+    }
+
+    out[f] = [
+      totalRms,
+      Math.sqrt(b0 * ENV_BAND_NORM),
+      Math.sqrt(b1 * ENV_BAND_NORM),
+      Math.sqrt(b2 * ENV_BAND_NORM),
+      Math.sqrt(b3 * ENV_BAND_NORM),
+    ];
+  }
+  return out;
+}
+
 export function extractVoiceFeatures(samples16k: Float32Array): VoiceClipFeatures {
   const durationMs = Math.round((samples16k.length / SAMPLE_RATE) * 1000);
   if (!samples16k || samples16k.length === 0) {
-    return {
-      cepstralMean: new Array(NUM_CEPSTRAL).fill(0),
-      f0MedianHz: 0,
-      f0IqrHz: 0,
-      voicedRatio: 0,
-      spectralCentroidHz: 0,
-      spectralFlatness: 1,
-      speechRms: 0,
-      durationMs: 0,
-    };
+    return emptyFeatures(0);
   }
 
   let clipPeak = 0;
@@ -285,12 +386,22 @@ export function extractVoiceFeatures(samples16k: Float32Array): VoiceClipFeature
   const frameGate = Math.max(0.002, clipPeak * 0.12);
 
   const cepSum = new Float64Array(NUM_CEPSTRAL);
+  const cepSqSum = new Float64Array(NUM_CEPSTRAL);
+  const deltaAbsSum = new Float64Array(NUM_DELTA);
+  const prevCep = new Float64Array(NUM_DELTA);
+  let hasPrevCep = false;
+  let deltaCount = 0;
   const f0Values: number[] = [];
+  const activeRmsList: number[] = [];
   let activeFrames = 0;
   let periodicFrames = 0;
   let centroidSum = 0;
   let flatnessSum = 0;
   let activeRmsSqSum = 0;
+  let lowPowerSum = 0;
+  let telPowerSum = 0;
+  let highPowerSum = 0;
+  let voicePowerSum = 0;
 
   const numFrames =
     samples16k.length < FRAME_LEN
@@ -308,10 +419,14 @@ export function extractVoiceFeatures(samples16k: Float32Array): VoiceClipFeature
       sumSq += s * s;
     }
     const rms = Math.sqrt(sumSq / avail);
-    if (rms <= frameGate) continue;
+    if (rms <= frameGate) {
+      hasPrevCep = false;
+      continue;
+    }
 
     activeFrames += 1;
     activeRmsSqSum += rms * rms;
+    activeRmsList.push(rms);
 
     // Remove DC offset and prepare frame buffer for autocorrelation & windowed FFT.
     let mean = 0;
@@ -338,7 +453,6 @@ export function extractVoiceFeatures(samples16k: Float32Array): VoiceClipFeature
     let weightedFreqSum = 0;
     let logPowerSum = 0;
     let powerSum = 0;
-    const binHz = SAMPLE_RATE / FFT_SIZE;
     for (let k = 1; k <= HALF_FFT; k += 1) {
       const re = FFT_RE[k];
       const im = FFT_IM[k];
@@ -346,9 +460,15 @@ export function extractVoiceFeatures(samples16k: Float32Array): VoiceClipFeature
       POWER_SPEC[k] = p;
       const mag = Math.sqrt(p);
       magSum += mag;
-      weightedFreqSum += k * binHz * mag;
+      weightedFreqSum += k * BIN_HZ * mag;
       logPowerSum += Math.log(Math.max(p, 1e-12));
       powerSum += p;
+      if (k >= LOW_BIN_START && k <= HIGH_BIN_END) {
+        voicePowerSum += p;
+        if (k <= LOW_BIN_END) lowPowerSum += p;
+        if (k >= TEL_BIN_START && k <= TEL_BIN_END) telPowerSum += p;
+        if (k >= HIGH_BIN_START) highPowerSum += p;
+      }
     }
 
     centroidSum += magSum > 1e-12 ? weightedFreqSum / magSum : 0;
@@ -372,40 +492,71 @@ export function extractVoiceFeatures(samples16k: Float32Array): VoiceClipFeature
         acc += row[m] * MEL_LOG_ENERGIES[m];
       }
       cepSum[c] += acc;
+      cepSqSum[c] += acc * acc;
+      if (c < NUM_DELTA) {
+        if (hasPrevCep) {
+          deltaAbsSum[c] += Math.abs(acc - prevCep[c]);
+        }
+        prevCep[c] = acc;
+      }
     }
+    if (hasPrevCep) deltaCount += 1;
+    hasPrevCep = true;
   }
 
   if (activeFrames === 0) {
-    return {
-      cepstralMean: new Array(NUM_CEPSTRAL).fill(0),
-      f0MedianHz: 0,
-      f0IqrHz: 0,
-      voicedRatio: 0,
-      spectralCentroidHz: 0,
-      spectralFlatness: 1,
-      speechRms: 0,
-      durationMs,
-    };
+    return emptyFeatures(durationMs);
   }
 
-  const cepAvg: number[] = new Array(NUM_CEPSTRAL);
+  const rawCepAvg: number[] = new Array(NUM_CEPSTRAL);
+  let rawNormSq = 0;
   for (let c = 0; c < NUM_CEPSTRAL; c += 1) {
-    cepAvg[c] = cepSum[c] / activeFrames;
+    const avg = cepSum[c] / activeFrames;
+    rawCepAvg[c] = avg;
+    rawNormSq += avg * avg;
   }
+  const rawNorm = Math.max(Math.sqrt(rawNormSq), 1e-6);
+  const cepstralStd: number[] = new Array(NUM_CEPSTRAL);
+  for (let c = 0; c < NUM_CEPSTRAL; c += 1) {
+    const mean = rawCepAvg[c];
+    const variance = Math.max(0, cepSqSum[c] / activeFrames - mean * mean);
+    cepstralStd[c] = clamp(Math.sqrt(variance) / rawNorm, 0.04, 0.8);
+  }
+
+  const rawDelta: number[] = new Array(NUM_DELTA);
+  let deltaNormSq = 0;
+  for (let c = 0; c < NUM_DELTA; c += 1) {
+    const v = deltaCount > 0 ? deltaAbsSum[c] / deltaCount : 0;
+    rawDelta[c] = v;
+    deltaNormSq += v * v;
+  }
+  const deltaMean = deltaNormSq > 1e-8 ? l2Normalize(rawDelta) : new Array(NUM_DELTA).fill(0);
 
   f0Values.sort((a, b) => a - b);
   const f0MedianHz = f0Values.length > 0 ? percentile(f0Values, 0.5) : 0;
   const f0IqrHz =
     f0Values.length >= 2 ? Math.max(0, percentile(f0Values, 0.75) - percentile(f0Values, 0.25)) : 0;
 
+  activeRmsList.sort((a, b) => a - b);
+  const medianRms = percentile(activeRmsList, 0.5);
+  const p90Rms = percentile(activeRmsList, 0.9);
+  const directnessRatio = medianRms > 1e-9 ? p90Rms / medianRms : 1;
+
+  const bandDenom = Math.max(voicePowerSum, 1e-12);
   return {
-    cepstralMean: l2Normalize(cepAvg),
+    cepstralMean: l2Normalize(rawCepAvg),
+    cepstralStd,
+    deltaMean,
     f0MedianHz,
     f0IqrHz,
     voicedRatio: clamp(periodicFrames / activeFrames, 0, 1),
     spectralCentroidHz: centroidSum / activeFrames,
     spectralFlatness: clamp(flatnessSum / activeFrames, 0, 1),
     speechRms: Math.sqrt(activeRmsSqSum / activeFrames),
+    lowBandRatio: clamp(lowPowerSum / bandDenom, 0, 1),
+    telephonyBandRatio: clamp(telPowerSum / bandDenom, 0, 1),
+    highBandRatio: clamp(highPowerSum / bandDenom, 0, 1),
+    directnessRatio,
     durationMs,
   };
 }
@@ -421,14 +572,54 @@ export function buildVoiceProfile(
     throw new Error('At least one voice sample is required to build a voice profile.');
   }
 
+  const normalizedClips = valid.map((item) => l2Normalize(item.cepstralMean));
   const cepAccum = new Array(NUM_CEPSTRAL).fill(0);
-  for (const item of valid) {
-    const norm = l2Normalize(item.cepstralMean);
+  for (const norm of normalizedClips) {
     for (let c = 0; c < NUM_CEPSTRAL; c += 1) {
       cepAccum[c] += norm[c];
     }
   }
-  const cepstralMean = l2Normalize(cepAccum.map((v) => v / valid.length));
+  const cepAvg = cepAccum.map((v) => v / valid.length);
+  const cepstralMean = l2Normalize(cepAvg);
+
+  // Combine intra-clip frame std and inter-clip spread in L2-normalized cepstral space.
+  const cepstralStd = new Array(NUM_CEPSTRAL).fill(0.08);
+  for (let c = 0; c < NUM_CEPSTRAL; c += 1) {
+    let interVar = 0;
+    let intraVar = 0;
+    for (let i = 0; i < valid.length; i += 1) {
+      const d = normalizedClips[i][c] - cepstralMean[c];
+      interVar += d * d;
+      const s = valid[i].cepstralStd?.[c] ?? 0.06;
+      intraVar += s * s;
+    }
+    interVar /= valid.length;
+    intraVar /= valid.length;
+    cepstralStd[c] = clamp(Math.sqrt(interVar + intraVar), 0.06, 0.8);
+  }
+
+  const deltaAccum = new Array(NUM_DELTA).fill(0);
+  let deltaSamples = 0;
+  for (const item of valid) {
+    if (Array.isArray(item.deltaMean) && item.deltaMean.length >= NUM_DELTA) {
+      for (let c = 0; c < NUM_DELTA; c += 1) {
+        deltaAccum[c] += item.deltaMean[c];
+      }
+      deltaSamples += 1;
+    }
+  }
+  const deltaRaw = deltaSamples > 0 ? deltaAccum.map((v) => v / deltaSamples) : new Array(NUM_DELTA).fill(0);
+  const deltaNormSq = deltaRaw.reduce((acc, v) => acc + v * v, 0);
+  const deltaMean = deltaNormSq > 1e-8 ? l2Normalize(deltaRaw) : new Array(NUM_DELTA).fill(0);
+
+  const avgField = (getter: (item: VoiceClipFeatures) => number, fallback: number) => {
+    const vals = valid.map(getter).filter((v) => Number.isFinite(v));
+    return vals.length > 0 ? vals.reduce((a, b) => a + b, 0) / vals.length : fallback;
+  };
+  const lowBandRatio = clamp(avgField((i) => i.lowBandRatio, 0), 0, 1);
+  const telephonyBandRatio = clamp(avgField((i) => i.telephonyBandRatio, 0), 0, 1);
+  const highBandRatio = clamp(avgField((i) => i.highBandRatio, 0), 0, 1);
+  const directnessRatio = Math.max(1, avgField((i) => i.directnessRatio, 1));
 
   const f0Samples = valid
     .map((item) => item.f0MedianHz)
@@ -438,7 +629,7 @@ export function buildVoiceProfile(
   const medianSpread = f0Samples.length >= 2 ? f0Samples[f0Samples.length - 1] - f0Samples[0] : 0;
   const avgIqr = valid.reduce((acc, item) => acc + Math.max(0, item.f0IqrHz || 0), 0) / valid.length;
   const combinedIqr = Math.max(avgIqr, medianSpread);
-  const f0ToleranceHz = clamp(Math.max(45, combinedIqr * 2.2), 45, 110);
+  const f0ToleranceHz = clamp(Math.max(28, combinedIqr * 2.0), 28, 65);
 
   const calibratedFloorRms = clamp(ambientFloorRms, 0.0015, 0.014);
   const speechRms =
@@ -447,8 +638,14 @@ export function buildVoiceProfile(
   const continueThreshold = startThreshold * 0.52;
 
   return {
-    version: 1,
+    version: 2,
     cepstralMean,
+    cepstralStd,
+    deltaMean,
+    lowBandRatio,
+    telephonyBandRatio,
+    highBandRatio,
+    directnessRatio,
     f0MedianHz,
     f0ToleranceHz,
     calibratedFloorRms,
@@ -462,31 +659,86 @@ export function buildVoiceProfile(
 export function verifySpeakerAgainstProfile(
   features: VoiceClipFeatures,
   profile: DeepDiveVoiceProfile | null,
-  opts?: { systemAudioPeak?: number; durationMs?: number },
+  opts?: {
+    systemAudioPeak?: number;
+    windowMaxPeak?: number;
+    commActive?: boolean;
+    echoCorr?: number;
+    loopbackRms?: number;
+    durationMs?: number;
+  },
 ): SpeakerVerificationResult {
+  const echoCorr = Number.isFinite(opts?.echoCorr) ? Math.max(0, opts?.echoCorr ?? 0) : 0;
+  const systemAudioPeak = Number.isFinite(opts?.systemAudioPeak)
+    ? Math.max(0, opts?.systemAudioPeak ?? 0)
+    : 0;
+  const windowMaxPeak = Number.isFinite(opts?.windowMaxPeak)
+    ? Math.max(0, opts?.windowMaxPeak ?? 0)
+    : 0;
+  const loopbackLevel = Number.isFinite(opts?.loopbackRms)
+    ? Math.max(0, opts?.loopbackRms ?? 0)
+    : windowMaxPeak;
+  const commActive = Boolean(opts?.commActive);
+
+  // 1. Live WASAPI loopback echo correlation rejects PC/call speaker bleed even uncalibrated.
+  if (
+    (echoCorr >= 0.46 && loopbackLevel > 0.008) ||
+    (commActive && echoCorr >= 0.38 && loopbackLevel > 0.005)
+  ) {
+    return { accepted: false, score: 0, reason: 'pc_audio_echo' };
+  }
+
   if (!features || (features.voicedRatio < 0.12 && features.spectralFlatness > 0.55)) {
     return { accepted: false, score: 0, reason: 'non_speech' };
   }
 
-  const systemAudioPeak = Number.isFinite(opts?.systemAudioPeak)
-    ? Math.max(0, opts?.systemAudioPeak ?? 0)
-    : 0;
+  // 2. External phone speakerphone forensics (band-limited 300-3400 Hz telephony energy).
+  const durationMs = opts?.durationMs ?? features.durationMs ?? 0;
+  const telRatio = Number.isFinite(features.telephonyBandRatio) ? features.telephonyBandRatio : 0;
+  const lowRatio = Number.isFinite(features.lowBandRatio) ? features.lowBandRatio : 1;
+  const highRatio = Number.isFinite(features.highBandRatio) ? features.highBandRatio : 1;
+  const lowGate =
+    profile?.lowBandRatio && profile.lowBandRatio > 0
+      ? Math.min(0.045, profile.lowBandRatio * 0.38)
+      : 0.032;
+  if (telRatio >= 0.91 && lowRatio < lowGate && highRatio < 0.035 && durationMs >= 320) {
+    return { accepted: false, score: 0.15, reason: 'external_speaker' };
+  }
+
+  const speakerActive = Math.max(systemAudioPeak, windowMaxPeak) >= 0.10 || commActive;
 
   if (profile === null) {
-    if (systemAudioPeak >= 0.12) {
+    if (Math.max(systemAudioPeak, windowMaxPeak) >= 0.12) {
       return { accepted: false, score: 0, reason: 'system_audio_bleed' };
     }
     return { accepted: true, score: 1, reason: 'ok' };
   }
 
-  const a = l2Normalize(features.cepstralMean);
-  const b = l2Normalize(profile.cepstralMean);
+  // Support both v1 (12-dim) and v2 (16-dim) profiles by normalizing across shared dimensions.
+  const dims = Math.min(features.cepstralMean.length, profile.cepstralMean.length);
+  const a = l2Normalize(features.cepstralMean.slice(0, dims));
+  const b = l2Normalize(profile.cepstralMean.slice(0, dims));
   let dot = 0;
-  const dims = Math.min(a.length, b.length);
   for (let i = 0; i < dims; i += 1) {
     dot += a[i] * b[i];
   }
   const cepstralSim = clamp((dot + 1) / 2, 0, 1);
+
+  const hasV2Std =
+    profile.version === 2 &&
+    Array.isArray(profile.cepstralStd) &&
+    profile.cepstralStd.length >= dims;
+  let mahalanobisCompat = cepstralSim;
+  if (hasV2Std) {
+    let mahaSq = 0;
+    for (let i = 0; i < dims; i += 1) {
+      const s = clamp(profile.cepstralStd![i], 0.06, 0.8);
+      const diff = (a[i] - b[i]) / s;
+      mahaSq += diff * diff;
+    }
+    const meanSq = dims > 0 ? mahaSq / dims : 0;
+    mahalanobisCompat = clamp(Math.exp(-0.5 * meanSq), 0, 1);
+  }
 
   let pitchCompat = 0.72;
   if (features.f0MedianHz > 0 && profile.f0MedianHz > 0) {
@@ -495,20 +747,44 @@ export function verifySpeakerAgainstProfile(
     pitchCompat = Math.exp(-0.5 * ((diff / tol) ** 2));
   }
 
-  const score = clamp(0.65 * cepstralSim + 0.35 * pitchCompat, 0, 1);
-  // Two enrollment phrases do not cover pitch changes in short mixed commands.
-  // In a quiet room keep the noise gate and reject only strong joint mismatches.
-  const speakerActive = systemAudioPeak >= 0.12;
-  const strongMismatch = (opts?.durationMs ?? 600) >= 500 &&
-    features.speechRms > 2 * profile.startThreshold && pitchCompat < 0.04 && cepstralSim < 0.82;
-  const tooQuietForBleed = speakerActive && features.speechRms < profile.startThreshold * 1.15;
+  const hasV2Bands =
+    profile.version === 2 &&
+    typeof profile.lowBandRatio === 'number' &&
+    typeof profile.telephonyBandRatio === 'number' &&
+    typeof profile.highBandRatio === 'number' &&
+    Number.isFinite(features.lowBandRatio) &&
+    Number.isFinite(features.telephonyBandRatio) &&
+    Number.isFinite(features.highBandRatio);
+  let channelCompat = 0.75;
+  if (hasV2Bands) {
+    const bandDelta =
+      Math.abs(features.lowBandRatio - profile.lowBandRatio!) +
+      Math.abs(features.telephonyBandRatio - profile.telephonyBandRatio!) +
+      Math.abs(features.highBandRatio - profile.highBandRatio!);
+    channelCompat = clamp(1 - bandDelta * 1.2, 0, 1);
+  }
 
-  if (tooQuietForBleed || (speakerActive ? score < 0.72 : strongMismatch)) {
+  const score = clamp(
+    0.42 * cepstralSim +
+      0.23 * mahalanobisCompat +
+      0.20 * pitchCompat +
+      0.15 * channelCompat,
+    0,
+    1,
+  );
+
+  const rejected = speakerActive
+    ? score < 0.74 || features.speechRms < profile.startThreshold * 1.2
+    : score < 0.62 || cepstralSim < 0.58;
+
+  if (rejected) {
     return {
       accepted: false,
       score,
       cepstralSim,
+      mahalanobisCompat,
       pitchCompat,
+      channelCompat,
       reason: speakerActive ? 'system_audio_bleed' : 'speaker_mismatch',
     };
   }
@@ -517,7 +793,9 @@ export function verifySpeakerAgainstProfile(
     accepted: true,
     score,
     cepstralSim,
+    mahalanobisCompat,
     pitchCompat,
+    channelCompat,
     reason: 'ok',
   };
 }

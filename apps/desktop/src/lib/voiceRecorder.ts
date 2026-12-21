@@ -23,15 +23,117 @@ export function computePeakAmplitude(samples: Float32Array): number {
   return peak;
 }
 
+export function applyHighPass80Hz(samples16k: Float32Array): Float32Array {
+  if (samples16k.length === 0) return samples16k;
+  const out = new Float32Array(samples16k.length);
+  let prevX = 0;
+  let prevY = 0;
+  for (let i = 0; i < samples16k.length; i += 1) {
+    const x = Number.isFinite(samples16k[i]) ? samples16k[i] : 0;
+    const y = 0.969 * (prevY + x - prevX);
+    out[i] = y;
+    prevX = x;
+    prevY = y;
+  }
+  return out;
+}
+
+function softLimitSample(value: number): number {
+  const abs = Math.abs(value);
+  if (abs <= 0.70) return value;
+  const compressed = 0.70 + 0.28 * Math.tanh((abs - 0.70) / 0.28);
+  return value < 0 ? -compressed : compressed;
+}
+
+function computeP98Amplitude(samples: Float32Array, maxAbs: number): number {
+  if (samples.length === 0 || maxAbs <= 0) return 0;
+  if (samples.length < 64) {
+    const absSorted = new Float32Array(samples.length);
+    for (let i = 0; i < samples.length; i += 1) {
+      absSorted[i] = Math.abs(samples[i]);
+    }
+    absSorted.sort();
+    const idx = Math.min(absSorted.length - 1, Math.floor(absSorted.length * 0.98));
+    return absSorted[idx];
+  }
+  const bins = 4096;
+  const counts = new Uint32Array(bins);
+  const invMax = (bins - 1) / maxAbs;
+  for (let i = 0; i < samples.length; i += 1) {
+    const abs = Math.abs(samples[i]);
+    const b = Math.min(bins - 1, Math.max(0, Math.floor(abs * invMax)));
+    counts[b] += 1;
+  }
+  const target = Math.ceil(samples.length * 0.98);
+  let accum = 0;
+  for (let b = 0; b < bins; b += 1) {
+    accum += counts[b];
+    if (accum >= target) {
+      return (b / (bins - 1)) * maxAbs;
+    }
+  }
+  return maxAbs;
+}
+
+function computeActiveFrameRms(samples: Float32Array, frameLen = 160): number {
+  if (samples.length === 0) return 0;
+  const numFrames = Math.ceil(samples.length / frameLen);
+  const frameRms: number[] = [];
+  for (let f = 0; f < numFrames; f += 1) {
+    const start = f * frameLen;
+    const end = Math.min(samples.length, start + frameLen);
+    let sumSq = 0;
+    for (let i = start; i < end; i += 1) {
+      const s = samples[i];
+      sumSq += s * s;
+    }
+    frameRms.push(Math.sqrt(sumSq / Math.max(1, end - start)));
+  }
+  if (frameRms.length === 0) return 0;
+  const sorted = frameRms.slice().sort((a, b) => a - b);
+  // Use p95 as reference so an isolated click/pop spike cannot poison the active gate.
+  const refIdx = Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95));
+  const refRms = sorted[refIdx];
+  if (refRms <= 0.00001) return 0;
+  const gate = Math.max(0.0005, refRms * 0.12);
+  const maxActive = Math.max(refRms * 2.5, gate);
+  let activeSqSum = 0;
+  let activeCount = 0;
+  for (let f = 0; f < frameRms.length; f += 1) {
+    const r = frameRms[f];
+    if (r >= gate && r <= maxActive) {
+      activeSqSum += r * r;
+      activeCount += 1;
+    }
+  }
+  if (activeCount === 0) return refRms;
+  return Math.sqrt(activeSqSum / activeCount);
+}
+
 export function normalizeSoftVoiceSamples(samples: Float32Array): Float32Array {
+  if (samples.length === 0) return samples;
   const peak = computePeakAmplitude(samples);
-  if (peak < 0.00003 || peak >= 0.35) {
+  if (peak < 0.00003) {
     return samples;
   }
-  const gain = Math.min(24, 0.65 / peak);
+  const p98 = computeP98Amplitude(samples, peak);
+  const activeRms = computeActiveFrameRms(samples);
+  if (p98 < 0.00003 && activeRms < 0.00001) {
+    return samples;
+  }
+  if (p98 >= 0.70 && activeRms >= 0.14) {
+    return samples;
+  }
+  const gainFromPeak = p98 > 0.00003 ? 0.70 / p98 : 24;
+  const gainFromRms = activeRms > 0.00001 ? 0.14 / activeRms : gainFromPeak;
+  const gain = Math.min(24, Math.max(1, Math.min(gainFromRms, gainFromPeak * 1.5)));
+  if (gain <= 1.01 && peak <= 0.98) {
+    return samples;
+  }
   const out = new Float32Array(samples.length);
-  for (let i = 0; i < samples.length; i++) {
-    out[i] = Math.max(-1, Math.min(1, samples[i] * gain));
+  for (let i = 0; i < samples.length; i += 1) {
+    const s = Number.isFinite(samples[i]) ? samples[i] : 0;
+    out[i] = softLimitSample(s * gain);
   }
   return out;
 }
@@ -327,7 +429,8 @@ export async function startVoiceCapture(): Promise<ActiveVoiceCapture> {
 
         const raw16k = downsampleTo16kFloat(merged, sampleRate);
         const trimmed16k = trimSpeechSilence(raw16k, 16000);
-        const normalized = normalizeSoftVoiceSamples(trimmed16k);
+        const filtered16k = applyHighPass80Hz(trimmed16k);
+        const normalized = normalizeSoftVoiceSamples(filtered16k);
         const pcm16 = floatToPcm16(normalized);
         const wavBase64 = encodeWavBase64(pcm16, 16000);
         return {
@@ -336,7 +439,7 @@ export async function startVoiceCapture(): Promise<ActiveVoiceCapture> {
           format: 'wav',
           durationMs,
           peakLevel: peak,
-          pcm16kSamples: trimmed16k,
+          pcm16kSamples: filtered16k,
         };
       },
     };
@@ -694,7 +797,8 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
     if (peak < 0.0002) return;
     const raw16k = downsampleTo16kFloat(merged, sampleRate);
     const trimmed16k = trimSpeechSilence(raw16k, 16000);
-    const normalized = normalizeSoftVoiceSamples(trimmed16k);
+    const filtered16k = applyHighPass80Hz(trimmed16k);
+    const normalized = normalizeSoftVoiceSamples(filtered16k);
     const pcm16 = floatToPcm16(normalized);
     const wavBase64 = encodeWavBase64(pcm16, 16000);
     try {
@@ -706,7 +810,7 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
         durationMs: Math.max(1, durationMs),
         peakLevel: peak,
         vadMs,
-        pcm16kSamples: trimmed16k,
+        pcm16kSamples: filtered16k,
       });
     } catch (err: any) {
       options.onError?.(err instanceof Error ? err : new Error(String(err)));
@@ -763,7 +867,7 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
         const recent = chunks.slice(-voiced);
         const joined = new Float32Array(recent.length * input.length);
         recent.forEach((part,i)=>joined.set(part,i*input.length));
-        options.onSpeechEvidence(downsampleTo16kFloat(joined,sampleRate));
+        options.onSpeechEvidence(applyHighPass80Hz(downsampleTo16kFloat(joined,sampleRate)));
       }
     } else if (inSpeech) {
       chunks.push(new Float32Array(input));
