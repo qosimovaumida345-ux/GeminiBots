@@ -473,7 +473,7 @@ export function verifySpeakerAgainstProfile(
     : 0;
 
   if (profile === null) {
-    if (systemAudioPeak > 0.08 && features.speechRms < 0.018) {
+    if (systemAudioPeak >= 0.12) {
       return { accepted: false, score: 0, reason: 'system_audio_bleed' };
     }
     return { accepted: true, score: 1, reason: 'ok' };
@@ -496,11 +496,14 @@ export function verifySpeakerAgainstProfile(
   }
 
   const score = clamp(0.65 * cepstralSim + 0.35 * pitchCompat, 0, 1);
-  const speakerActive = systemAudioPeak > 0.04;
-  const minScore = speakerActive ? 0.72 : 0.56;
+  // Two enrollment phrases do not cover pitch changes in short mixed commands.
+  // In a quiet room keep the noise gate and reject only strong joint mismatches.
+  const speakerActive = systemAudioPeak >= 0.12;
+  const strongMismatch = (opts?.durationMs ?? 600) >= 500 &&
+    features.speechRms > 2 * profile.startThreshold && pitchCompat < 0.04 && cepstralSim < 0.82;
   const tooQuietForBleed = speakerActive && features.speechRms < profile.startThreshold * 1.15;
 
-  if (score < minScore || tooQuietForBleed) {
+  if (tooQuietForBleed || (speakerActive ? score < 0.72 : strongMismatch)) {
     return {
       accepted: false,
       score,

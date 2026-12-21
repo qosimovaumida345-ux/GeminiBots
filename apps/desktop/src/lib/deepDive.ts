@@ -66,6 +66,10 @@ export type DiveState = {
   requests?: number;
   audio?: number;
   stt_ms?: number;
+  vad_ms?: number; gate_ms?: number; encode_ms?: number; upload_bytes?: number;
+  stt_provider?: string; stt_model?: string; capture_ms?: number; uia_ms?: number;
+  llm_ttft_ms?: number; llm_total_ms?: number; llm_provider?: string; llm_model?: string;
+  first_answer_ms?: number; total_ms?: number;
   first_ms?: number;
   tool_ms?: number;
   windows?: { hwnd: number; title: string }[];
@@ -261,7 +265,7 @@ export function isFreshClickPulse(
 // Snappy turn boundary without cutting mid-sentence during brief pauses.
 export function acousticEnd(speechMs: number, weakTail: boolean, pauses: number) {
   if (speechMs < 550 || weakTail || pauses > 0) return 740;
-  return 520;
+  return 480;
 }
 
 export function reviewSpeech(text: string, uncertain = false): 'repeat' | 'continue' | 'review' {

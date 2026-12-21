@@ -1,7 +1,7 @@
 import { resolveCloudflareImageConfig } from './imageGen.js';
 import type { DbAdapter } from './db.js';
 import {
-  VERTEX_EXPRESS_FALLBACK_MODELS,
+  VERTEX_EXPRESS_FALLBACK_MODELS, DEEPDIVE_FLASH, missingFlash,
   buildGeminiGenerateContentUrl,
   createVertexSseToOpenAiResponse,
   geminiGenerateContentToOpenAiJson,
@@ -1106,7 +1106,12 @@ export async function dispatchMultiProviderChat(params: {
   let attempts = 0;
   let transientRetryIdx = 0;
   const deep = ['high', 'xhigh', 'max', 'adaptive'].includes(params.effectiveEffort) && canonicalKey !== 'skydive-auto';
-  const deadline = Date.now() + (deep ? 65_000 : 30_000);
+  const rapid = Boolean(deepdive) || canonicalKey === 'skydive-auto';
+  if (rapid && !isPinned && !overrideModel) {
+    // Only re-order providers already allowed by account, admin, quota and breaker.
+    candidateProviders.sort((a,b) => Number(b === 'gemini_free') - Number(a === 'gemini_free'));
+  }
+  const deadline = Date.now() + (rapid ? 11_000 : deep ? 65_000 : 30_000);
 
   for (let pIdx = 0; pIdx < candidateProviders.length; pIdx++) {
     const provider = candidateProviders[pIdx];
@@ -1167,7 +1172,10 @@ export async function dispatchMultiProviderChat(params: {
     let providerErrSummary = '';
 
     // One attempt per configured free account per DeepDive turn.
-    if (deepdive) models = models.slice(0, 1);
+    if (rapid && provider === 'gemini_free' && !usableOverride) {
+      models = [...DEEPDIVE_FLASH];
+    }
+    if (deepdive || (rapid && provider === 'gemini_free')) models = models.slice(0, 1);
     for (let mIdx = 0; mIdx < models.length; mIdx++) {
       const modelId = models[mIdx];
       const hasMoreModels = mIdx + 1 < models.length;
@@ -1213,7 +1221,7 @@ export async function dispatchMultiProviderChat(params: {
           }
           params.signal.addEventListener('abort', onOuterAbort, { once: true });
         }
-        const attemptTimeoutMs = Math.min(remaining, params.firstOutputTimeoutMs ?? Infinity, deep ? 18_000 : 12_000);
+        const attemptTimeoutMs = Math.min(remaining, params.firstOutputTimeoutMs ?? Infinity, rapid ? 4500 : deep ? 18_000 : 12_000);
         const attemptTimer = setTimeout(() => {
           attemptController.abort(new Error(`Upstream attempt timed out after ${attemptTimeoutMs}ms`));
         }, attemptTimeoutMs);
@@ -1223,11 +1231,17 @@ export async function dispatchMultiProviderChat(params: {
         try {
           const isVertexKey = provider === 'gemini_free' && isVertexExpressKey(apiKey);
           const wantsStream = params.body.stream === true;
+          const endpoint = isVertexKey ? 'vertex/chat' : 'studio/chat';
           let activeModel = modelId;
+          if (rapid && provider === 'gemini_free' && !usableOverride) {
+            const available = DEEPDIVE_FLASH.find(m => !missingFlash(params.fetchFn, endpoint, m));
+            if (!available) break;
+            activeModel = available;
+          }
           let resp: Response;
 
           if (isVertexKey) {
-            const vertexCandidates = [
+            const vertexCandidates = rapid ? [activeModel] : [
               modelId,
               ...VERTEX_EXPRESS_FALLBACK_MODELS.filter((m) => m !== modelId),
             ];
@@ -1262,11 +1276,16 @@ export async function dispatchMultiProviderChat(params: {
                 'Content-Type': 'application/json',
                 ...(provider === 'opencode' ? { 'X-Title': 'Gemini Bots Studio' } : {}),
               },
-              body: JSON.stringify(payload),
+              body: JSON.stringify(activeModel === modelId ? payload : { ...payload, model: activeModel }),
               signal: attemptController.signal,
             });
           }
 
+          if (rapid && provider === 'gemini_free' && resp.status === 404 && !usableOverride) {
+            missingFlash(params.fetchFn, endpoint, activeModel, true);
+            const next = DEEPDIVE_FLASH.find(m => !missingFlash(params.fetchFn, endpoint, m));
+            if (next && !models.includes(next)) models.push(next);
+          }
           let checked: CheckedResponse | null = null;
           if (resp.ok) {
             const normalizedResp = isVertexKey

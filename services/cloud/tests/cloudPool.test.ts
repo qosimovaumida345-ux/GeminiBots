@@ -983,7 +983,7 @@ describe('multi-key rotation, Gemini audio STT, and Uzbek accuracy', () => {
     ]);
   });
 
-  it('uses Groq -> Gemini -> Cloudflare -> NIM Omni cascade on /v1/voice/transcribe with deepdive: true', async () => {
+  it('uses Gemini -> Groq -> Cloudflare -> NIM Omni cascade on /v1/voice/transcribe with deepdive: true', async () => {
     const keysToRestore = [
       'GROQ_API_KEY',
       'GROQ_API_KEYS',
@@ -1078,9 +1078,9 @@ describe('multi-key rotation, Gemini audio STT, and Uzbek accuracy', () => {
       expect(resp1.json()).toMatchObject({
         text: 'Gemini DeepDive ok',
         provider: 'gemini-audio',
-        model_used: 'gemini-3.8-flash',
+        model_used: 'gemini-3.5-flash-lite',
       });
-      expect(hitSequence).toContain('groq');
+      expect(hitSequence).not.toContain('groq');
       expect(hitSequence).toContain('gemini');
 
       // Now Gemini cools down -> DeepDive falls through to NIM Omni rotating nvapi_dd_1 -> nvapi_dd_2 before OpenRouter

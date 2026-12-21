@@ -543,9 +543,9 @@ pub async fn transcribe_with_policy(
         .unwrap_or_default();
 
     static STT_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    let client = STT_CLIENT.get_or_init(|| reqwest::Client::builder()
+    let client = if deepdive { crate::providers::SHARED_LLM_CLIENT.clone() } else { STT_CLIENT.get_or_init(|| reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(20)).timeout(Duration::from_secs(95))
-        .build().unwrap_or_default()).clone();
+        .build().unwrap_or_default()).clone() };
 
     let mut last_err = String::new();
 
@@ -564,6 +564,7 @@ pub async fn transcribe_with_policy(
                     build_cloud_proof_headers(db, "POST", "/v1/voice/transcribe", &body_bytes);
                 let mut resp_res = client
                     .post(&cloud_stt_url)
+                    .timeout(Duration::from_secs(if deepdive { 13 } else { 95 }))
                     .headers(proof_headers)
                     .header(AUTHORIZATION, format!("Bearer {jwt}"))
                     .header(CONTENT_TYPE, "application/json")
@@ -605,7 +606,12 @@ pub async fn transcribe_with_policy(
                                             .filter(|s| !s.is_empty())
                                             .unwrap_or("gemini-4-voice-stt")
                                             .to_string(),
-                                        upstream: "gemini_cloud".into(),
+                                        upstream: match v["provider"].as_str() {
+                                            Some(p @ ("gemini-audio" | "groq-whisper" | "cloudflare-whisper" | "nvidia_nim")) => {
+                                                p.to_owned()
+                                            }
+                                            _ => "gemini_cloud".into(),
+                                        },
                                     });
                                 }
                             }

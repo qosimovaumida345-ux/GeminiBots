@@ -13,8 +13,8 @@ import {
 import { readFileSync } from 'node:fs';
 
 describe('DeepDive final turn boundary', () => {
-  it('uses snappy acoustic boundaries (520ms normal / 740ms short or paused)', () => {
-    expect(acousticEnd(980, false, 0)).toBe(520);
+  it('uses snappy acoustic boundaries (480ms normal / 740ms short or paused)', () => {
+    expect(acousticEnd(980, false, 0)).toBe(480);
     expect(acousticEnd(400, false, 0)).toBe(740);
     expect(acousticEnd(900, true, 0)).toBe(740);
     expect(acousticEnd(1600, false, 1)).toBe(740);
@@ -141,7 +141,8 @@ describe('DeepDive final turn boundary', () => {
     expect(src).not.toContain('dd-target');
     expect(src).not.toContain('dd-controls');
     expect(src).not.toContain('ariaLabel="STT"');
-    expect(src).toContain("lang: 'auto'");
+    expect(src).toContain("lang: 'uz'");
+    expect(src).toContain("client.deepDive('voice_turn'");
     expect(src).toContain('hwnd: 0');
     expect(src).toContain("profile: ''");
     expect(src).toContain('deepdive-clear-memory');
@@ -282,5 +283,25 @@ describe('DeepDive final turn boundary', () => {
     expect(computeEffectiveVoiceThreshold(0.0065, 0.002)).toBeCloseTo(0.0065, 4);
     expect(computeEffectiveVoiceThreshold(0.05, 0.002)).toBe(0.05);
     expect(computeEffectiveVoiceThreshold(0.0065, 0.01)).toBeCloseTo(0.0165, 4);
+  });
+});
+describe('DeepDive voice turn transport',()=>{
+  it('stops a busy turn before submitting one final audio packet, never on rejected input', async()=>{
+    const {interruptForSpeech,runDeepDiveVoiceTurn}=await import('../src/components/DeepDiveWindow');
+    const calls:string[]=[];
+    let aborted=false;
+    const client={deepDive:async(op:string,p:any)=>{
+      calls.push(op);
+      if(op==='interrupt')return {phase:'stopped',id:'new'};
+      expect(p.id).toBe('new');expect(p.lang).toBe('uz');expect(p.format).toBe('ogg');
+      return {id:'run',phase:'thinking',heard_text:'Ойнани оч, потом scroll down'};
+    }} as any;
+    const stop=(accept:boolean)=>interruptForSpeech(client,'old',accept,()=>true,()=>{aborted=true});
+    expect(await stop(false)).toBeNull();expect(aborted).toBe(false);
+    const next=await stop(true);expect(aborted).toBe(true);
+    const out=await runDeepDiveVoiceTurn({client,id:next!.id,lang:'uz',wavBase64:'',hwnd:0,profile:'',
+      packet:{audio:'test',format:'ogg',vad_ms:500,encode_ms:4,gate_ms:8}});
+    expect(out.kind).toBe('submitted');
+    expect(calls).toEqual(['interrupt','voice_turn']);
   });
 });

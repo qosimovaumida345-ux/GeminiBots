@@ -7,6 +7,23 @@ export const VERTEX_EXPRESS_FALLBACK_MODELS = [
   'gemini-2.5-flash-lite',
 ] as const;
 
+// DeepDive uses a bounded list independent of ordinary chat and pinned models.
+// Cache only explicit 404s, not quota, auth or transient network errors.
+export const DEEPDIVE_FLASH = ['gemini-3.5-flash-lite', 'gemini-3.8-flash'] as const;
+const misses = new WeakMap<typeof fetch, Map<string, number>>();
+export function missingFlash(transport: typeof fetch, path: string, model: string, remember = false) {
+  let cache = misses.get(transport);
+  if (!cache) { cache = new Map(); misses.set(transport, cache); }
+  const id = path + '/' + model;
+  if (remember) {
+    if (cache.size >= 64) cache.clear();
+    cache.set(id, Date.now() + 15 * 60_000);
+  }
+  if ((cache.get(id) ?? 0) > Date.now()) return true;
+  cache.delete(id);
+  return false;
+}
+
 export function isVertexExpressKey(key: string): boolean {
   return String(key || '').trim().startsWith('AQ.');
 }

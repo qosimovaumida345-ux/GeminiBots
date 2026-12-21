@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.5.7] - 2026-12-21
+
+### Added
+- **Single-Hop DeepDive `voice_turn` & Ogg Opus Compression (`voiceRecorder.ts`, `deepdive.rs`, `voiceStt.ts`)**: Compresses recorded 16kHz speech with WebCodecs Ogg Opus (verified ~82.8% smaller base64 payload, with automatic WAV fallback and strict server-side frame duration validation `opusSeconds()`), sends one local `POST /api/deepdive` `op=voice_turn` instead of separate `audio` + `start` hops, and reuses `SHARED_LLM_CLIENT` HTTP keep-alive.
+- **Voice Barge-In (`interrupt`) & Collapsed Orb Gate Notice**: Active `audio`/`thinking`/`executing` turns can now be cleanly interrupted by accepted speech (`op=interrupt`, guarded against `approval`/calibration/mute and loud speaker bleed `peak >= 0.12`). Collapsed orb now shows concise localized rejection badges (`Karnay ovozi`, `Ovoz mos emas`, `Qayta ayting`).
+- **Safe Incremental Answer Streaming (`deepdive_latency.rs`)**: Incrementally extracts and displays only the root-level JSON `answer` string while blocking nested `thought`, unclosed escapes/surrogate pairs, and tool JSON fragments; lowered status polling interval from `120ms` to `65ms`.
+- **Non-PII Latency Telemetry (`[deepdive-timing]`)**: Logs and returns `vad_ms`, `gate_ms`, `encode_ms`, `upload_bytes`, `stt_ms`, `stt_provider`, `stt_model`, `capture_ms`, `uia_ms`, `uia_timeout`, `context_ms`, `llm_ttft_ms`, `llm_total_ms`, `llm_provider`, `llm_model`, `first_answer_ms`, and `total_ms` without storing audio or transcripts.
+
+### Changed
+- **Uzbek-First DeepDive STT Routing (`voiceStt.ts`, `vertexExpress.ts`)**: DeepDive now defaults `auto` to `uz` and tries Gemini Flash Audio (`gemini-3.5-flash-lite` -> `gemini-3.8-flash`) **first** across AI Studio and Vertex Express before falling back to Groq Whisper (`uz` hint + short bias prompt), Cloudflare Whisper, and NIM Omni, with a 15-minute endpoint-scoped `404` cache, bounded `4.5s`/`10s` cloud budgets (`13s` Rust), and Whisper prompt-echo rejection. Removed deprecated `gemini-2.5-flash`/`lite` from the DeepDive default path.
+- **Vision-First DeepDive LLM Routing (`upstreamRouter.ts`)**: Prioritizes `gemini_free` Flash (`gemini-3.5-flash-lite` -> `gemini-3.8-flash`) before NVIDIA NIM 120B VL for `deepdive`/`skydive-auto` requests (`4.5s` attempt timeout, `11s` initial route budget), while respecting pinned/override/account/quota/breaker rules.
+- **Parallel Capture & Bounded Foreground UIA**: Encodes screen frames at `960px` JPEG `q=58` (~33.6% smaller) in parallel with context collection and applies a `150ms` budget to automatic foreground UIA walks.
+- **Low-Volume Voice & Quiet-Room Calibration Tuning (`voiceRecorder.ts`, `voiceProfile.ts`, `deepDive.ts`)**: Increased `preRoll` from `7` to `9` blocks, lowered `minSpeechMs` to `210ms`, tuned normal `acousticEnd` to `480ms` (`740ms` short/weak/paused), widened silence trim padding (`180ms`/`200ms`), and relaxed quiet-room speaker matching while tightening loud speaker bleed filtering (`system_audio_peak >= 0.12`).
+
+### Fixed
+- **Runtime STT Provider Telemetry (`voice.rs`)**: Restored `synthesize_speech` TTS upstream labeling to `"gemini_cloud"` and moved the `gemini-audio` / `groq-whisper` / `cloudflare-whisper` / `nvidia_nim` provider passthrough to `transcribe_with_policy` so `[deepdive-timing]` records the real STT provider.
+- **Zero Rust Compiler Warnings (`deepdive.rs`)**: Removed `unused_mut` on `scope` in `snapshot_context`.
+
 ## [1.5.6] - 2026-12-21
 
 ### Added

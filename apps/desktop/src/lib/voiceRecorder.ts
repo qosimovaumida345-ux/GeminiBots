@@ -1,6 +1,7 @@
 import { acousticEnd } from './deepDive';
 export interface RecordedVoiceClip {
   wavBase64: string;
+  vadMs?: number;
   audioBase64?: string;
   format?: 'wav' | 'webm' | string;
   durationMs: number;
@@ -86,7 +87,7 @@ export function trimSpeechSilence(samples16k: Float32Array, sampleRate = 16000):
   }
   if (peakRms < 0.0001) return samples16k;
 
-  const activeGate = Math.max(0.0025, peakRms * 0.14);
+  const activeGate = Math.max(0.0012, Math.min(0.006, peakRms * 0.07));
   let firstActive = -1;
   let lastActive = -1;
   for (let f = 0; f < numFrames; f++) {
@@ -97,8 +98,8 @@ export function trimSpeechSilence(samples16k: Float32Array, sampleRate = 16000):
   }
   if (firstActive === -1 || lastActive === -1) return samples16k;
 
-  const leadSamples = Math.round(sampleRate * 0.14);
-  const tailSamples = Math.round(sampleRate * 0.16);
+  const leadSamples = Math.round(sampleRate * 0.18);
+  const tailSamples = Math.round(sampleRate * 0.20);
   const startIdx = Math.max(0, firstActive * frameLen - leadSamples);
   const endIdx = Math.min(samples16k.length, (lastActive + 1) * frameLen + tailSamples);
   if (endIdx <= startIdx) return samples16k;
@@ -421,6 +422,8 @@ export function splitVoiceSentences(text: string): string[] {
 }
 
 export interface LiveVadOptions {
+  onSpeechEvidence?: (samples16k: Float32Array) => void;
+  onDiscard?: () => void;
   oneTurn?: boolean;
   silenceThreshold?: number;
   continueThreshold?: number;
@@ -446,7 +449,7 @@ export interface LiveVadController {
 export const VAD_NOISE_FLOOR_MIN = 0.002;
 export const VAD_NOISE_FLOOR_MAX = 0.018;
 export const VAD_NOISE_FLOOR_MULT = 1.65;
-export const VAD_PRE_ROLL_FRAMES = 7;
+export const VAD_PRE_ROLL_FRAMES = 9;
 export const VAD_CONTINUOUS_MAX_MS = 20_000;
 
 export function updateAdaptiveNoiseFloor(current: number, rms: number, alpha = 0.08): number {
@@ -668,9 +671,11 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
 
   const flushUtterance = (endedAt: number) => {
     if (options.oneTurn && committed) return;
+    const vadMs = Math.max(0,Date.now()-endedAt);
     const durationMs = endedAt - speechStartedAt;
     const enough = inSpeech && voiced >= 2;
     if (!enough || durationMs < minSpeechMs) {
+      if(inSpeech) options.onDiscard?.();
       resetUtteranceState();
       return;
     }
@@ -700,6 +705,7 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
         format: 'wav',
         durationMs: Math.max(1, durationMs),
         peakLevel: peak,
+        vadMs,
         pcm16kSamples: trimmed16k,
       });
     } catch (err: any) {
@@ -753,6 +759,12 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
       }
       lastVoiceAt = now;
       chunks.push(new Float32Array(input));
+      if (options.onSpeechEvidence && voiced === Math.ceil(sampleRate * 0.32 / input.length)) {
+        const recent = chunks.slice(-voiced);
+        const joined = new Float32Array(recent.length * input.length);
+        recent.forEach((part,i)=>joined.set(part,i*input.length));
+        options.onSpeechEvidence(downsampleTo16kFloat(joined,sampleRate));
+      }
     } else if (inSpeech) {
       chunks.push(new Float32Array(input));
       const wait = acousticEnd(lastVoiceAt - speechStartedAt, tail < effectiveThreshold * 1.35, pauses);
@@ -828,4 +840,78 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
       } catch {}
     },
   };
+}
+
+// WebCodecs produces raw Opus packets. The speech APIs accept an Ogg stream,
+// with the final granule position trimming the encoder's look-ahead/padding.
+function opusPage(packet:Uint8Array, page:number, samples:number, flags:number) {
+  const count=Math.floor(packet.length/255)+1;
+  const bytes=new Uint8Array(27+count+packet.length);
+  const view=new DataView(bytes.buffer);
+  bytes.set([79,103,103,83,0,flags]);
+  view.setUint32(6,samples,true);
+  view.setUint32(14,1,true);
+  view.setUint32(18,page,true);
+  bytes[26]=count;
+  bytes.fill(255,27,27+count-1);
+  bytes[26+count]=packet.length%255;
+  bytes.set(packet,27+count);
+  let crc=0;
+  for(const byte of bytes){
+    crc^=byte<<24;
+    for(let i=0;i<8;i++) crc=(crc<<1)^((crc>>>31)*0x04c11db7);
+  }
+  view.setUint32(22,crc,true);
+  return bytes;
+}
+
+export async function compressVoiceClip(clip:RecordedVoiceClip){
+  const fallback={audio:clip.wavBase64,format:'wav'};
+  if(!clip.pcm16kSamples?.length||typeof AudioEncoder==='undefined')return fallback;
+  const packets:Uint8Array[]=[];
+  let failed=false;
+  let encoder:AudioEncoder|undefined;
+  let timer:ReturnType<typeof setTimeout>|undefined;
+  try{
+    const samples=normalizeSoftVoiceSamples(clip.pcm16kSamples);
+    encoder=new AudioEncoder({
+      output:chunk=>{
+        const part=new Uint8Array(chunk.byteLength);
+        chunk.copyTo(part);
+        packets.push(part);
+      },
+      error:()=>{failed=true},
+    });
+    encoder.configure({codec:'opus',sampleRate:16000,numberOfChannels:1,bitrate:32000});
+    // One 20 ms frame per page. Pad by at least the 6.5 ms Opus pre-skip.
+    for(let i=0;i<samples.length+104;i+=320){
+      const frame=new Float32Array(320);
+      frame.set(samples.subarray(i,i+320));
+      const block=new AudioData({format:'f32',sampleRate:16000,numberOfFrames:320,numberOfChannels:1,timestamp:i*62.5,data:frame});
+      try{encoder.encode(block)}finally{block.close()}
+    }
+    const ready=await Promise.race([encoder.flush().then(()=>true),new Promise<boolean>(r=>{timer=setTimeout(()=>r(false),250)})]);
+    const end=samples.length*3+312;
+    const count=Math.ceil(end/960);
+    if(!ready||failed||packets.length<count)return fallback;
+    const head=new Uint8Array(19);
+    head.set(new TextEncoder().encode('OpusHead'));
+    head.set([1,1,56,1,128,62],8);
+    const tags=new Uint8Array(16);
+    tags.set(new TextEncoder().encode('OpusTags'));
+    const pages=[opusPage(head,0,0,2),opusPage(tags,1,0,0)];
+    for(let i=0;i<count;i++){
+      const last=i===count-1;
+      pages.push(opusPage(packets[i],i+2,last?end:(i+1)*960,last?4:0));
+    }
+    const ogg=new Uint8Array(pages.reduce((n,p)=>n+p.length,0));
+    let offset=0;
+    for(const p of pages){ogg.set(p,offset);offset+=p.length}
+    const audio=bytesToBase64(ogg);
+    return audio.length<fallback.audio.length?{audio,format:'ogg'}:fallback;
+  }catch{return fallback}
+  finally{
+    clearTimeout(timer);
+    if(encoder&&encoder.state!=='closed')encoder.close();
+  }
 }

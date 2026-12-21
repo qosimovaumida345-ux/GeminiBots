@@ -105,6 +105,10 @@ describe('voiceProfile pure TS DSP anti-spoof & enrollment', () => {
     expect(accepted.reason).toBe('ok');
     expect(accepted.score).toBeGreaterThan(0.85);
 
+    const soft = {...sameQuiet, f0MedianHz:218, speechRms:0.0035};
+    expect(verifySpeakerAgainstProfile(soft,profile,{systemAudioPeak:0.06,durationMs:320}).accepted).toBe(true);
+    expect(verifySpeakerAgainstProfile(soft,profile,{systemAudioPeak:0.2}).reason).toBe('system_audio_bleed');
+
     // Pure broadband white noise rejected as non_speech regardless of profile.
     const noiseFeat = extractVoiceFeatures(synthWhiteNoise(0.6, 0.08));
     expect(noiseFeat.spectralFlatness).toBeGreaterThan(0.55);
@@ -121,7 +125,7 @@ describe('voiceProfile pure TS DSP anti-spoof & enrollment', () => {
     expect(mismatch.accepted).toBe(false);
     expect(mismatch.reason).toBe('speaker_mismatch');
 
-    // Speaker bleed when systemAudioPeak > 0.04 boosts threshold to 0.72 and enforces energy gate.
+    // Speaker bleed when systemAudioPeak >= 0.12 boosts threshold to 0.72 and enforces energy gate.
     const quietBleed = extractVoiceFeatures(synthVoice({ f0Hz: 132, amplitude: 0.012, tilt: 0.66 }));
     const bleedWhilePlaying = verifySpeakerAgainstProfile(quietBleed, profile, {
       systemAudioPeak: 0.14,
@@ -129,29 +133,29 @@ describe('voiceProfile pure TS DSP anti-spoof & enrollment', () => {
     expect(bleedWhilePlaying.accepted).toBe(false);
     expect(bleedWhilePlaying.reason).toBe('system_audio_bleed');
 
-    // Uncalibrated profile also rejects quiet speaker bleed when PC speakers are loud (> 0.08).
+    // Uncalibrated profile also rejects quiet speaker bleed when PC speakers are loud (>= 0.12).
     const uncalBleed = verifySpeakerAgainstProfile(quietBleed, null, { systemAudioPeak: 0.2 });
     expect(uncalBleed.accepted).toBe(false);
     expect(uncalBleed.reason).toBe('system_audio_bleed');
   });
 
-  it('trims leading and trailing silence keeping 140ms lead and 160ms tail', () => {
+  it('trims leading and trailing silence keeping 180ms lead and 200ms tail', () => {
     const total = SAMPLE_RATE * 2; // 2.0s
     const padded = new Float32Array(total);
     const speech = synthVoice({ f0Hz: 140, amplitude: 0.12, durationSec: 0.4 });
     padded.set(speech, SAMPLE_RATE * 0.8); // active from 0.8s to 1.2s
 
     const trimmed = trimSpeechSilence(padded, SAMPLE_RATE);
-    // Expected: (0.8 - 0.14) = 0.66s to (1.2 + 0.16) = 1.36s => ~0.70s (11200 samples)
-    expect(trimmed.length).toBeGreaterThanOrEqual(10500);
-    expect(trimmed.length).toBeLessThanOrEqual(12000);
+    // 400ms signal, plus 180ms before and 200ms after.
+    expect(trimmed.length).toBeGreaterThanOrEqual(12000);
+    expect(trimmed.length).toBeLessThanOrEqual(12600);
   });
 
   it('enables AEC/NS/AGC primary constraints, 2048 buffer, and dual-threshold hysteresis without cutting quiet syllables', async () => {
     expect(VAD_NOISE_FLOOR_MIN).toBe(0.002);
     expect(VAD_NOISE_FLOOR_MAX).toBe(0.018);
     expect(VAD_NOISE_FLOOR_MULT).toBe(1.65);
-    expect(VAD_PRE_ROLL_FRAMES).toBe(7);
+    expect(VAD_PRE_ROLL_FRAMES).toBe(9);
 
     let now = 5_000;
     const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);

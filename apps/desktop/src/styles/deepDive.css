@@ -188,3 +188,5 @@ html.skydive-window-mode .deepdive footer{border-radius:18px}
     transition:none!important;
   }
 }
+
+.dd-float .dd-orb-pill.dd-gate-notice{white-space:normal;max-width:116px;line-height:12px;text-align:center;font-size:10px;padding:2px 4px;color:#ffe5ac;overflow:visible}

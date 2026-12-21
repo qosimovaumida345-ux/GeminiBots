@@ -40,7 +40,7 @@ import {
   resolveCloudflareImageConfig,
   resolveImageApiConfig,
 } from './imageGen.js';
-import { transcribeAudioViaCloudflare } from './voiceStt.js';
+import { transcribeAudioViaCloudflare, opusSeconds } from './voiceStt.js';
 import {
   getGeminiApiKeys,
   getGroqApiKeys,
@@ -271,7 +271,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     return {
       ok: true,
       service: 'gemini-bots-cloud',
-      version: '1.5.6',
+      version: '1.5.7',
       cloud_runs_enabled: true,
       memory_rss_mb: mem.rss_mb,
       memory_pressure: mem.pressure,
@@ -600,6 +600,11 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       });
     }
 
+    if (body.deepdive && dispatch.provider && dispatch.upstreamModel &&
+        /^[a-zA-Z0-9._/@:-]{1,96}$/.test(dispatch.upstreamModel)) {
+      reply.header('X-Studio-Provider', dispatch.provider);
+      reply.header('X-Studio-Model', dispatch.upstreamModel);
+    }
     reply.header('X-Studio-Provider-Tier', dispatch.providerTier);
     reply.header('X-Studio-Failover-Count', String(dispatch.failoverCount));
     reply.header('X-Studio-Upstream-Latency-Ms', String(dispatch.latencyMs));
@@ -1046,18 +1051,25 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     }
 
     let lastErr = '';
+    const deadlineMs = Date.now() + 10_000;
+    let rateLimited = false;
+    const samples = Buffer.from(cleanedB64, 'base64');
+    const opus = body.deepdive && fmt === 'ogg' ? opusSeconds(samples) : undefined;
+    if (opus === null) return reply.code(400).send({error:'Invalid Ogg Opus voice clip'});
+    const pcmBytes = opus ? Math.ceil(opus * 32000) : samples.byteLength;
     const recordDeepDiveAudioUsage = async () => {
       if (!body.deepdive) return;
       const estimatedAudioSec = Math.max(
         3,
-        Math.min(60, Math.ceil(Buffer.from(cleanedB64, 'base64').byteLength / 32_000)),
+        Math.min(60, Math.ceil(pcmBytes / 32_000)),
       );
       await recordDailyDeepDiveSeconds(db, userId, { minSeconds: estimatedAudioSec });
     };
 
-    // Cascade: Groq Whisper v3 -> Gemini Flash Audio -> Cloudflare Whisper -> NIM Omni / OpenRouter
+    // DeepDive has its own bounded audio route. Ordinary dictation keeps its existing cascade.
     if (groqKeys.length > 0 || geminiKeys.length > 0 || cfConfigured) {
       const cfOut = await transcribeAudioViaCloudflare({
+        deepdive: body.deepdive,
         audioBase64: cleanedB64,
         format: fmt,
         hintLang: body.hint_lang,
@@ -1065,7 +1077,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
         fetchFn: fetchImpl,
       });
       if (cfOut.result) {
-        const usedTokens = Math.max(80, Math.ceil(cleanedB64.length / 120 + cfOut.result.text.length / 4));
+        const usedTokens = Math.max(80, Math.ceil((opus ? Math.ceil(pcmBytes / 3) * 4 : cleanedB64.length) / 120 + cfOut.result.text.length / 4));
         await recordDailyTokens(db, userId, usedTokens);
         await recordDeepDiveAudioUsage();
         return reply.send({
@@ -1075,6 +1087,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
           provider: cfOut.result.provider,
         });
       }
+      if (cfOut.status === 429) rateLimited = true;
       if (cfOut.error) {
         lastErr = cfOut.error;
       }
@@ -1125,7 +1138,8 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
       if (nimKeys.length === 0) return null;
       const nimBaseUrl = getProviderBaseUrl('nvidia_nim');
       const candidateNimKeys = nimKeyPool.getCandidateKeys(nimKeys);
-      for (const nimKey of candidateNimKeys) {
+      for (const nimKey of body.deepdive ? candidateNimKeys.slice(0,2) : candidateNimKeys) {
+        if (body.deepdive && Date.now() >= deadlineMs) break;
         try {
           const resp = await fetchImpl(`${nimBaseUrl}/chat/completions`, {
             method: 'POST',
@@ -1139,7 +1153,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
               max_tokens: 2048,
               messages,
             }),
-            signal: AbortSignal.timeout(45_000),
+            signal: AbortSignal.timeout(body.deepdive ? Math.max(1,Math.min(3000,deadlineMs-Date.now())) : 45_000),
           });
           if (resp.ok) {
             const jsonResp = (await resp.json()) as any;
@@ -1166,6 +1180,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
               resp.status === 403 ||
               resp.status >= 500
             ) {
+              if (resp.status === 429) rateLimited = true;
               nimKeyPool.recordFailure(
                 nimKey,
                 resp.status,
@@ -1186,12 +1201,9 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     if (body.deepdive) {
       const nimText = await tryNimOmniStt();
       if (nimText) {
-        return reply.send({ text: nimText, model: 'gemini-4-voice-stt', model_used: 'gemini-4-voice-stt' });
+        return reply.send({text:nimText,model:'gemini-4-voice-stt',provider:'nvidia_nim',model_used:'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning'});
       }
-      const deepOrText = await tryOpenRouterStt('nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free');
-      if (deepOrText) {
-        return reply.send({ text: deepOrText, model: 'gemini-4-voice-stt', model_used: 'gemini-4-voice-stt' });
-      }
+      return reply.code(rateLimited ? 429 : 503).send({error:rateLimited ? 'Speech rate limit reached' : 'DeepDive transcription temporarily unavailable'});
     } else {
       const firstOrText = await tryOpenRouterStt('nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free');
       if (firstOrText) {

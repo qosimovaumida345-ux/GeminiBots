@@ -320,8 +320,8 @@ describe('v1.4.4 Skydive Computer Use, Live Voice & Android Phone Bridge', () =>
     ]);
   });
 
-  it('keeps warm LiveVadController alive across setPaused, preserves 7-frame preRoll, trims silence, flushes at 20s without error, and reports track ended', async () => {
-    expect(VAD_PRE_ROLL_FRAMES).toBe(7);
+  it('keeps warm LiveVadController alive across setPaused, preserves 9-frame preRoll, trims silence, flushes at 20s without error, and reports track ended', async () => {
+    expect(VAD_PRE_ROLL_FRAMES).toBe(9);
     let now = 1_000;
     const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
     const trackStop = vi.fn();
@@ -402,8 +402,8 @@ describe('v1.4.4 Skydive Computer Use, Live Voice & Android Phone Bridge', () =>
       expect(ctrl.isListening()).toBe(true);
       expect(ctrl.isPaused()).toBe(false);
 
-      // Push 8 quiet frames (should keep last 7 as preRoll)
-      for (let i = 0; i < 8; i += 1) {
+      // Push 10 quiet frames (should keep last 9 as preRoll)
+      for (let i = 0; i < 10; i += 1) {
         now += 42;
         onAudio?.(makeFrame(0.002));
       }
@@ -420,10 +420,10 @@ describe('v1.4.4 Skydive Computer Use, Live Voice & Android Phone Bridge', () =>
       }
       expect(commits.length).toBe(0);
 
-      // Resume instantaneously, feed 7 quiet preRoll frames + 4 speech frames + silence end
+      // Resume instantaneously, feed 9 quiet preRoll frames + 4 speech frames + silence end
       ctrl.setPaused(false);
       expect(ctrl.isPaused()).toBe(false);
-      for (let i = 0; i < 7; i += 1) {
+      for (let i = 0; i < 9; i += 1) {
         now += 42;
         onAudio?.(makeFrame(0.004));
       }
@@ -435,7 +435,7 @@ describe('v1.4.4 Skydive Computer Use, Live Voice & Android Phone Bridge', () =>
       now += 800;
       onAudio?.(makeFrame(0.001));
       expect(commits.length).toBe(1);
-      // trimSpeechSilence trims 7*2048 lead down to 140ms (2240 samples) + 4*2048 speech + 1*2048 tail (<=160ms)
+      // trimSpeechSilence keeps at most 180ms of leading context and 200ms of tail.
       const pcmBytes = Buffer.from(commits[0].wavBase64, 'base64').length - 44;
       expect(pcmBytes).toBeLessThan(12 * 2048 * 2);
       expect(pcmBytes).toBeGreaterThanOrEqual(4 * 2048 * 2);

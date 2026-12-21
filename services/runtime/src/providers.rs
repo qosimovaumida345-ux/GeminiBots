@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-static SHARED_LLM_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+pub(crate) static SHARED_LLM_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(30))
         .pool_max_idle_per_host(12)
@@ -483,6 +483,8 @@ pub struct ToolDefinition {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompletionResult {
+    #[serde(skip)]
+    pub route: Option<(String, String)>,
     pub content: String,
     pub reasoning_summary: Option<String>,
     pub tool_calls: Vec<ToolCallSpec>,
@@ -2810,6 +2812,7 @@ where
                     }
                 });
                 return Ok(CompletionResult {
+                    route: None,
                     content: text,
                     reasoning_summary: reasoning,
                     tool_calls: out_tools,
@@ -2913,6 +2916,7 @@ where
             anthropic_splitter.flush(&mut text, &mut reasoning, &mut on_delta);
             extract_textual_tool_calls_and_sanitize(&anthropic_splitter.captured_tool_markup, &mut text, &mut out_tools);
             Ok(CompletionResult {
+                route: None,
                 content: text,
                 reasoning_summary: if reasoning.is_empty() { None } else { Some(reasoning) },
                 tool_calls: out_tools,
@@ -3193,6 +3197,7 @@ where
             gemini_splitter.flush(&mut text, &mut reasoning, &mut on_delta);
             extract_textual_tool_calls_and_sanitize(&gemini_splitter.captured_tool_markup, &mut text, &mut out_tools);
             Ok(CompletionResult {
+                route: None,
                 content: text,
                 reasoning_summary: if reasoning.is_empty() { None } else { Some(reasoning) },
                 tool_calls: out_tools,
@@ -3438,6 +3443,12 @@ where
             };
 
             let status = resp.status();
+            let route = if deepdive {
+                let label = |key: &str| resp.headers().get(key)?.to_str().ok()
+                    .filter(|s| s.len() <= 96 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-/:@".contains(&b)))
+                    .map(str::to_owned);
+                label("x-studio-provider").zip(label("x-studio-model"))
+            } else { None };
             let cloud_provider_tier = resp
                 .headers()
                 .get("x-studio-provider-tier")
@@ -3570,6 +3581,7 @@ where
                     ));
                 }
                 return Ok(CompletionResult {
+                    route: route,
                     content,
                     reasoning_summary: reasoning,
                     tool_calls: out_tools,
@@ -3725,6 +3737,7 @@ where
                 return Err(anyhow!("AI stream ended without content or tool calls (HTTP 502)"));
             }
             Ok(CompletionResult {
+                route: route,
                 content,
                 reasoning_summary: if reasoning.is_empty() { None } else { Some(reasoning) },
                 tool_calls: out_tools,

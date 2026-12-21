@@ -24,6 +24,7 @@ import {
 } from '../lib/voiceProfile';
 import {
   captureAmbientNoiseFloor,
+  compressVoiceClip,
   startLiveVadCapture,
   type LiveVadController,
   type RecordedVoiceClip,
@@ -103,6 +104,9 @@ const labels: Record<string, string[]> = {
     '2 ta qisqa ibora mikrofon sezgirligini sozlaydi va begona ovozni bloklaydi.',
     '2 короткие фразы настроят микрофон и отсекут звук из динамиков.',
   ],
+  gate_bleed_brief: ['Speaker audio','Karnay ovozi','Звук динамика'],
+  gate_mismatch_brief: ['Voice mismatch','Ovoz mos emas','Другой голос'],
+  gate_non_speech_brief: ['Repeat please','Qayta ayting','Повторите'],
   gate_bleed: ['Ignored speaker bleed', 'Kalonka ovozi e’tiborsiz qoldirildi', 'Звук из динамиков пропущен'],
   gate_mismatch: ['Voice did not match profile', 'Ovoz profilga mos kelmadi', 'Голос не совпал с профилем'],
   gate_non_speech: ['Background noise ignored', 'Ortiqcha shovqin e’tiborsiz qoldirildi', 'Фоновый шум пропущен'],
@@ -156,7 +160,7 @@ function isCalibrationSkippedInSession(): boolean {
   }
 }
 
-export async function querySystemAudioPeak(client: RuntimeApiClient): Promise<number> {
+export async function querySystemAudioPeak(client: RuntimeApiClient, unavailable = 0): Promise<number> {
   let timerId: ReturnType<typeof setTimeout> | undefined;
   try {
     const res = await Promise.race([
@@ -165,10 +169,10 @@ export async function querySystemAudioPeak(client: RuntimeApiClient): Promise<nu
         timerId = setTimeout(() => resolve(null), 150);
       }),
     ]);
-    const rawPeak = (res as { system_audio_peak?: number } | null)?.system_audio_peak ?? 0;
+    const rawPeak = (res as { system_audio_peak?: number } | null)?.system_audio_peak ?? unavailable;
     return Number.isFinite(rawPeak) && rawPeak > 0 ? Math.min(1, rawPeak) : 0;
   } catch {
-    return 0;
+    return unavailable;
   } finally {
     if (timerId !== undefined) clearTimeout(timerId);
   }
@@ -179,14 +183,26 @@ export async function evaluatePreUploadSpeakerGate(params: {
   pcm16kSamples?: Float32Array;
   durationMs?: number;
   profile: DeepDiveVoiceProfile | null;
+  peakDuringSpeech?: number;
 }): Promise<SpeakerVerificationResult> {
   const { client, pcm16kSamples, durationMs, profile } = params;
   if (!pcm16kSamples || pcm16kSamples.length === 0) {
     return { accepted: true, score: 1, reason: 'ok' };
   }
-  const systemAudioPeak = await querySystemAudioPeak(client);
+  const peak = querySystemAudioPeak(client);
   const features = extractVoiceFeatures(pcm16kSamples);
+  const systemAudioPeak = Math.max(params.peakDuringSpeech ?? 0, await peak);
   return verifySpeakerAgainstProfile(features, profile, { systemAudioPeak, durationMs });
+}
+
+export async function interruptForSpeech(
+  client: RuntimeApiClient, id:string, accepted:boolean, current:()=>boolean,
+  invalidate:()=>void,
+): Promise<DiveState | null> {
+  if(!accepted || !id || !current()) return null;
+  invalidate();
+  const stopped = await client.deepDive('interrupt',{id});
+  return current() && stopped.id && stopped.phase==='stopped' ? stopped : null;
 }
 
 export type VoiceTurnOutcome =
@@ -207,6 +223,7 @@ export async function runDeepDiveVoiceTurn(params: {
   id: string;
   lang: string;
   wavBase64: string;
+  packet?: {audio:string;format:string;vad_ms:number;gate_ms:number;encode_ms:number};
   durationMs?: number;
   hwnd: number;
   profile: string;
@@ -232,6 +249,19 @@ export async function runDeepDiveVoiceTurn(params: {
     onRefreshState,
     isCurrent,
   } = params;
+  if (params.packet) {
+    const next=await client.deepDive('voice_turn', {
+      id,lang,hwnd,profile,...params.packet,duration_ms:Math.round(durationMs??0)
+    },signal);
+    if (signal?.aborted || (isCurrent && !isCurrent())) return {kind:'noise'};
+    if (next.reason === 'noise') return {kind:'noise'};
+    if (!next.id) {
+      const reason=next.reason || 'unverified';
+      return isFatalVoiceReason(reason)?{kind:'fatal',reason}:{kind:'error',reason};
+    }
+    if(next.heard_text)onTranscript?.(next.heard_text);
+    return {kind:'submitted',state:next};
+  }
   let activeId = id;
   let refreshedStale = false;
 
@@ -400,6 +430,8 @@ export function DeepDiveWindow({
   const fatalRef = useRef(false);
   const busy = activePhase(state.phase);
   const busyRef = useRef(busy);
+  const phaseRef=useRef(state.phase);
+  phaseRef.current=state.phase;
   const fatal = isFatalVoiceReason(hint) || isFatalVoiceReason(state.reason);
 
   clientRef.current = client;
@@ -561,7 +593,7 @@ export function DeepDiveWindow({
         const r = await client.deepDive('status');
         if (live && tag === epoch.current) {
           setState(r);
-          poll = window.setTimeout(read, 120);
+          poll = window.setTimeout(read, r.phase === "thinking" ? 65 : 120);
         }
       } catch {
         if (live && tag === epoch.current) {
@@ -570,7 +602,7 @@ export function DeepDiveWindow({
         }
       }
     };
-    poll = window.setTimeout(read, 70);
+    poll = window.setTimeout(read, 40);
     return () => {
       live = false;
       window.clearTimeout(poll);
@@ -687,7 +719,7 @@ export function DeepDiveWindow({
             try {
               const stt = await activeClient.deepDive('audio', {
                 id: stateIdRef.current || '',
-                lang: 'auto',
+                lang: 'uz',
                 audio: clip.wavBase64,
               });
               if (calEpoch.current === postStopTag) {
@@ -835,7 +867,7 @@ export function DeepDiveWindow({
       audio.current?.abort();
       audio.current = null;
     }
-    pauseWarmMic();
+    if(op==='stop')pauseWarmMic();
     setSending(true);
     setHint('');
     if (op === 'approve') {
@@ -980,11 +1012,59 @@ export function DeepDiveWindow({
       }
     };
     const activeProfile = voiceProfileRef.current;
+    let speechPeak = 0;
+    let phrase = 0;
+    let interrupt:Promise<boolean>|null=null;
+    const alive=()=>myMicEpoch===micEpoch.current && !micMutedRef.current && !calibrationOpenRef.current && visibleRef.current && !fatalRef.current;
+    const working=()=>busyRef.current || sendingRef.current || voiceRef.current==='audio';
+    const threshold = Math.min(activeProfile?.startThreshold ?? .0065, .0055);
+    const cutIn=async(samples:Float32Array, number:number)=>{
+      const id=stateIdRef.current;
+      let tag=epoch.current;
+      const current=()=>alive() && number===phrase && tag===epoch.current;
+      const level=await querySystemAudioPeak(activeClient,1);
+      if(!current())return false;
+      speechPeak=Math.max(speechPeak,level);
+      const verdict=verifySpeakerAgainstProfile(extractVoiceFeatures(samples),voiceProfileRef.current,
+        {systemAudioPeak:speechPeak,durationMs:samples.length/16});
+      if(!current() || phaseRef.current==='approval'||!working())return false;
+      const next=await interruptForSpeech(activeClient,id,verdict.accepted && speechPeak<0.12,current,()=>{
+        tag=++epoch.current;
+        audio.current?.abort();
+        audio.current=null;
+      });
+      if(!current())return false;
+      if(!next){
+        if(audio.current===null && voiceRef.current==='audio'){
+          sendingRef.current=false;setSending(false);
+          voiceRef.current='';setVoice('');
+          const status=await activeClient.deepDive('status');
+          if(current())setState(status);
+        }
+        return false;
+      }
+      stateIdRef.current=next.id;
+      setState(next);busyRef.current=false;
+      sendingRef.current=false;setSending(false);
+      voiceRef.current='listening';setVoice('listening');
+      setHeardText('');setMark(null);setHint('');
+      return true;
+    };
     try {
       const ctrl = await startLiveVadCapture({
         oneTurn: false,
-        silenceThreshold: activeProfile?.startThreshold,
-        continueThreshold: activeProfile?.continueThreshold,
+        silenceThreshold: threshold, continueThreshold:threshold*.52, minSpeechMs:210,
+        onSpeechStart:()=>{
+          const seq=++phrase;
+          speechPeak=0;interrupt=null;
+          void querySystemAudioPeak(activeClient).then(v=>{if(alive()&&seq===phrase)speechPeak=Math.max(speechPeak,v)});
+        },
+        onDiscard:()=>{if(alive())showTransientGateNotice('non_speech')},
+        onSpeechEvidence:samples=>{
+          if(alive()&&working()&&phaseRef.current!=='approval') {
+            interrupt=cutIn(samples,phrase).catch(()=>{if(alive())setHint('unverified');return false});
+          }
+        },
         onLevel: (rms) => {
           if (myMicEpoch === micEpoch.current) {
             setOrbMicLevel(rms);
@@ -1006,56 +1086,36 @@ export function DeepDiveWindow({
           }
         },
         onSpeechCommit: async (clip) => {
-          if (
-            myMicEpoch !== micEpoch.current ||
-            micMutedRef.current ||
-            calibrationOpenRef.current ||
-            !visibleRef.current ||
-            busyRef.current ||
-            sendingRef.current ||
-            fatalRef.current
-          ) {
+          const number=phrase;
+          if(interrupt) await interrupt;
+          if(!alive()||phrase!==number)return;
+          if(working()) {
+            showTransientGateNotice(speechPeak>=0.12?'system_audio_bleed':'non_speech');
             return;
           }
-          const capture = mic.current;
-          // Keep MediaStream/AudioContext warm: pause instead of closing on turn check/submit.
-          capture?.setPaused(true);
           setOrbMicLevel(0);
           const turnEpoch = epoch.current;
-
-          // Pre-upload anti-spoof gate (<3ms DSP + 150ms WASAPI peak check) drops speaker bleed before STT.
-          if (clip.pcm16kSamples && clip.pcm16kSamples.length > 0) {
-            const verdict = await evaluatePreUploadSpeakerGate({
-              client: activeClient,
-              pcm16kSamples: clip.pcm16kSamples,
-              durationMs: clip.durationMs,
-              profile: voiceProfileRef.current,
-            });
-            if (myMicEpoch !== micEpoch.current || turnEpoch !== epoch.current) return;
-            if (!verdict.accepted) {
-              showTransientGateNotice(verdict.reason);
-              if (
-                mic.current &&
-                !micMutedRef.current &&
-                !calibrationOpenRef.current &&
-                !busyRef.current &&
-                !fatalRef.current &&
-                visibleRef.current
-              ) {
-                mic.current.setPaused(false);
-                voiceRef.current = 'listening';
-                setVoice('listening');
-              }
-              return;
-            }
+          const gateStart=performance.now();
+          const verdict = await evaluatePreUploadSpeakerGate({
+            client: activeClient, pcm16kSamples:clip.pcm16kSamples,
+            durationMs:clip.durationMs,profile:voiceProfileRef.current,peakDuringSpeech:speechPeak,
+          });
+          if(!alive()||turnEpoch!==epoch.current||number!==phrase)return;
+          if(!verdict.accepted){
+            showTransientGateNotice(verdict.reason);
+            return;
           }
-
+          const gate_ms=Math.round(performance.now()-gateStart);
           voiceRef.current = 'audio';
           setVoice('audio');
           const abort = new AbortController();
           audio.current = abort;
           try {
+            const encodeStart=performance.now();
+            const packed=await compressVoiceClip(clip);
+            if(!alive()||turnEpoch!==epoch.current)return;
             const outcome = await runDeepDiveVoiceTurn({
+              packet:{...packed,vad_ms:clip.vadMs??0,gate_ms,encode_ms:Math.round(performance.now()-encodeStart)},
               client: activeClient,
               id: stateIdRef.current || activeId,
               lang: 'auto',
@@ -1106,7 +1166,10 @@ export function DeepDiveWindow({
             if (myMicEpoch !== micEpoch.current || turnEpoch !== epoch.current) return;
             if (outcome.kind === 'submitted') {
               setHint('');
+              stateIdRef.current=outcome.state.id;
               setState(outcome.state);
+            } else if(outcome.kind==='noise'){
+              showTransientGateNotice('non_speech');
             } else if (outcome.kind === 'fatal') {
               stopWithFatal(outcome.reason);
               return;
@@ -1158,13 +1221,13 @@ export function DeepDiveWindow({
       }
       if (voiceProfileRef.current) {
         ctrl.setDynamicThresholds({
-          startThreshold: voiceProfileRef.current.startThreshold,
-          continueThreshold: voiceProfileRef.current.continueThreshold,
+          startThreshold: threshold,
+          continueThreshold: threshold*.52,
         });
       }
       mic.current = ctrl;
       if (busyRef.current || sendingRef.current || voiceRef.current === 'audio') {
-        ctrl.setPaused(true);
+        ctrl.setPaused(phaseRef.current==='approval');
       } else {
         ctrl.setPaused(false);
         voiceRef.current = 'listening';
@@ -1211,7 +1274,8 @@ export function DeepDiveWindow({
       void startWarmMic();
       return;
     }
-    const shouldPause = busy || sending || voice === 'audio';
+    // A pending confirmation is never interrupted by ambient audio.
+    const shouldPause = state.phase==='approval';
     if (shouldPause) {
       if (!mic.current.isPaused()) {
         mic.current.setPaused(true);
@@ -1223,7 +1287,9 @@ export function DeepDiveWindow({
       }
     } else if (mic.current.isListening()) {
       mic.current.setPaused(false);
-      if (voice !== 'listening') {
+      if(busy||sending||voice==='audio'){
+        if(voice==='listening'){voiceRef.current='';setVoice('')}
+      }else if (voice !== 'listening') {
         voiceRef.current = 'listening';
         setVoice('listening');
       }
@@ -1239,7 +1305,7 @@ export function DeepDiveWindow({
   const activeHeardText = sanitizeDeepDiveDisplayText(heardText || state.heard_text || '');
   const formattedHeardText = activeHeardText ? `${tr('you_prefix')}${activeHeardText}` : '';
   const orbState = resolveOrbState(state.phase, voice, sending, state.orb_state);
-  const statusPill = resolveOrbStatusLabel(orbState, state.phase, voice, state.status_label);
+  const statusPill = (gateNotice ? tr(gateNotice+'_brief') : '') || resolveOrbStatusLabel(orbState, state.phase, voice, state.status_label);
   const showConfirmedPulse = isFreshClickPulse(state.click_at_ms, pulseClock);
   const parkOrb = state.phase === 'executing' || showConfirmedPulse;
 
@@ -1394,7 +1460,7 @@ export function DeepDiveWindow({
         {orb}
         {statusPill && (
           <span
-            className="dd-orb-pill"
+            className={gateNotice?'dd-orb-pill dd-gate-notice':'dd-orb-pill'}
             data-testid="deepdive-orb-pill"
             data-orb-state={orbState}
             data-status={statusPill}

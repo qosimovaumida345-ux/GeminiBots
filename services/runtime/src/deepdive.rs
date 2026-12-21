@@ -1,5 +1,5 @@
-//! Single, ephemeral Windows autonomous assistant (DeepDive v1.5.6).
-//! Streams remain suppressed until parsed/sanitized so raw JSON never renders on screen.
+//! Single, ephemeral Windows autonomous assistant (DeepDive v1.5.7).
+//! Only safe text prefixes stream to the overlay. Actions require complete validated output.
 //! Normal user-requested actions auto-execute via 3-tier independent pointer;
 //! destructive, financial/Robux, and credential/security actions gate on approval.
 use super::{check_auth, AppState, HeaderMap, Json, State, StatusCode};
@@ -12,6 +12,9 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::time::sleep;
+#[path="deepdive_latency.rs"]
+mod latency;
+use latency::{Timing, visible_prefix};
 
 pub(crate) const MAX_AUTONOMOUS_STEPS: usize = 10;
 const MAX_REQUEST_BUDGET: u16 = 240;
@@ -206,6 +209,7 @@ fn phase_status_label(phase: &str) -> &'static str {
 
 #[derive(Default)]
 struct Turn {
+    timing: Timing,
     id: String,
     action_seq: u64,
     phase: &'static str,
@@ -248,7 +252,7 @@ impl Turn {
     }
 
     fn status(&self) -> Value {
-        json!({
+        let mut status = json!({
             "id": self.id,
             "action_seq": self.action_seq,
             "phase": self.phase,
@@ -270,10 +274,15 @@ impl Turn {
             "memory_count": self.memory_count,
             "requests": self.count,
             "audio": self.mic_count,
-        })
+        });
+        if let (Some(out), Ok(Value::Object(metrics))) = (status.as_object_mut(), serde_json::to_value(&self.timing)) {
+            out.extend(metrics);
+        }
+        status
     }
 
     fn set_phase(&mut self, phase: &'static str) {
+        if matches!(phase, "done" | "error" | "stopped" | "approval") { self.timing.finish(); }
         self.phase = phase;
         self.status_label = phase_status_label(phase);
     }
@@ -665,7 +674,7 @@ fn screen_grab_worker() -> &'static std::sync::mpsc::Sender<ScreenGrabJob> {
                     match job {
                         ScreenGrabJob::Capture { target_pt, reply } => {
                             let grabbed = cap
-                                .try_fast_screen_grab_jpeg_with_bounds(target_pt, 1280, 70)
+                                .try_fast_screen_grab_jpeg_with_bounds(target_pt, 960, 58)
                                 .map(|(data_url, mon_x, mon_y, mon_w, mon_h)| ScreenFrame {
                                     data_url,
                                     mon_x,
@@ -728,17 +737,44 @@ async fn capture_full_screen(target_hwnd: isize) -> Option<ScreenFrame> {
 }
 
 async fn snapshot(hwnd: isize, profile: &str) -> Result<Scope> {
-    snapshot_with_screen(hwnd, profile, false).await
+    snapshot_context(hwnd, profile, false, &mut Timing::default()).await
 }
 
-async fn snapshot_with_screen(
+async fn plan_snapshot(hwnd: isize, profile: &str, capture: bool) -> Result<(Scope,Timing)> {
+    let mut metrics=Timing::default();
+    let start=Instant::now();
+    let screen=async {
+        if !capture { return (None,None); }
+        let target=if hwnd==0 { native::get_foreground_window_meta().0 } else { hwnd };
+        let frame=capture_full_screen(target).await;
+        (frame,Some(start.elapsed().as_millis()))
+    };
+    let (context,(frame,elapsed))=tokio::join!(snapshot_context(hwnd,profile,capture,&mut metrics),screen);
+    let mut scope=context?;
+    if let Some(frame)=frame {
+        scope.mon_x = frame.mon_x;
+        scope.mon_y = frame.mon_y;
+        scope.mon_w = frame.mon_w.max(1);
+        scope.mon_h = frame.mon_h.max(1);
+        scope.frame = Some(frame);
+    }
+    metrics.capture_ms=elapsed;
+    metrics.context_ms=Some(start.elapsed().as_millis());
+    Ok((scope,metrics))
+}
+
+async fn snapshot_context(
     hwnd: isize,
     profile: &str,
     capture_screen: bool,
+    metrics: &mut Timing,
 ) -> Result<Scope> {
+    #[cfg_attr(test, allow(unused_mut))]
     let mut scope = if hwnd != 0 {
         let w = window(hwnd)?;
+        let ui_start=Instant::now();
         let snap = tokio::task::spawn_blocking(move || ui(hwnd)).await??;
+        metrics.uia_ms=Some(ui_start.elapsed().as_millis());
         let elems: Vec<Value> = snap
             .elements
             .iter()
@@ -808,10 +844,12 @@ async fn snapshot_with_screen(
             .find(|w| native::is_foreground_hwnd(w.hwnd) && allowed_window(w));
         if let Some(w) = fg_opt {
             let fg_hwnd = w.hwnd;
-            let elems: Vec<Value> = tokio::task::spawn_blocking(move || ui(fg_hwnd).ok())
-                .await
-                .ok()
-                .flatten()
+            let ui_start=Instant::now();
+            let tree = tokio::time::timeout(Duration::from_millis(150),
+                tokio::task::spawn_blocking(move || ui(fg_hwnd).ok())).await;
+            metrics.uia_ms=Some(ui_start.elapsed().as_millis());
+            metrics.uia_timeout=tree.is_err();
+            let elems: Vec<Value> = tree.ok().and_then(Result::ok).flatten()
                 .map(|snap| {
                     snap.elements
                         .iter()
@@ -855,15 +893,6 @@ async fn snapshot_with_screen(
         Scope::default()
     };
 
-    if capture_screen {
-        if let Some(frame) = capture_full_screen(scope.hwnd).await {
-            scope.mon_x = frame.mon_x;
-            scope.mon_y = frame.mon_y;
-            scope.mon_w = frame.mon_w.max(1);
-            scope.mon_h = frame.mon_h.max(1);
-            scope.frame = Some(frame);
-        }
-    }
     #[cfg(not(test))]
     {
         scope.visible_windows = desktop::get_visible_windows()
@@ -1998,6 +2027,7 @@ async fn call_model_step(
 ) -> Result<ModelPlanResponse> {
     match endpoint {
         PlanEndpoint::Studio => {
+            let mut buffer=String::new();
             let r = chat_completion_stream_with_options(
                 &state.db,
                 "gemini_studio",
@@ -2011,19 +2041,38 @@ async fn call_model_step(
                     disable_thinking: true,
                 },
                 |delta| {
-                    // Zero raw JSON leakage: suppress streaming straight into t.answer.
-                    // Only capture first-token latency until the full step is parsed & sanitized.
-                    if let StreamDelta::Content(chunk) = delta {
-                        if !chunk.is_empty() {
-                            let mut t = turn();
-                            if t.id == id && t.action_seq == seq && t.phase == "thinking" {
-                                t.first_ms.get_or_insert(start.elapsed().as_millis());
+                    let mut t=turn();
+                    if t.id != id || t.action_seq != seq || t.phase != "thinking" { return; }
+                    match delta {
+                        StreamDelta::Content(chunk) if !chunk.is_empty() => {
+                            t.timing.llm_ttft_ms.get_or_insert(start.elapsed().as_millis());
+                            if buffer.len()+chunk.len()<=65536 {
+                                buffer.push_str(&chunk);
+                                let prefix=visible_prefix(&buffer);
+                                if !prefix.is_empty(){
+                                    if t.timing.first_answer_ms.is_none(){t.timing.first_answer_ms=t.timing.elapsed();}
+                                    t.first_ms.get_or_insert(start.elapsed().as_millis());
+                                    t.answer=prefix;
+                                }
                             }
                         }
+                        StreamDelta::ToolCallProgress{..} => {
+                            t.timing.llm_ttft_ms.get_or_insert(start.elapsed().as_millis());
+                        }
+                        _=>{}
                     }
                 },
             )
             .await?;
+            {
+                let mut t=turn();
+                ensure!(t.id==id && t.action_seq==seq && t.phase=="thinking","stale");
+                t.timing.llm_total_ms.get_or_insert(start.elapsed().as_millis());
+                if let Some((provider,model))=r.route {
+                    t.timing.llm_provider.get_or_insert(provider);
+                    t.timing.llm_model.get_or_insert(model);
+                }
+            }
             Ok(ModelPlanResponse {
                 content: r.content,
                 tool_calls: r
@@ -3376,7 +3425,16 @@ async fn plan_and_run_loop(
         let scope = if let Some(ref s) = fixed_scope {
             s.clone()
         } else {
-            snapshot_with_screen(hwnd, &profile, capture_enabled).await?
+            let (scope,m)=plan_snapshot(hwnd, &profile, capture_enabled).await?;
+            let mut t=turn();
+            ensure!(t.id==id && t.action_seq==seq && t.phase=="thinking","stale");
+            if step_idx==0 {
+                t.timing.capture_ms=m.capture_ms;
+                t.timing.uia_ms=m.uia_ms;
+                t.timing.uia_timeout=m.uia_timeout;
+                t.timing.context_ms=m.context_ms;
+            }
+            scope
         };
 
         let payload_text = json!({
@@ -3429,7 +3487,10 @@ async fn plan_and_run_loop(
         };
 
         let Some(p) = extracted_proposal else {
-            let clean = sanitize_visible_answer(&response.content);
+            let raw = response.content.trim();
+            let clean = if raw.starts_with('{') || raw.starts_with("```json") {
+                visible_prefix(raw)
+            } else { sanitize_visible_answer(raw) };
             ensure!(current_seq(&id, "thinking", seq), "stale");
             ensure!(!clean.trim().is_empty(), "unclear");
             let mem_count = persist_completed_turn(&state, &input, &clean, &step_history, &scope);
@@ -4267,37 +4328,10 @@ async fn process(state: AppState, b: Value) -> Result<Value> {
             ensure!(turn().id == id, "stale");
             return Ok(json!({"profile":p.id}));
         }
-        "audio" => {
+        "close" | "stop" | "interrupt" => {
             {
                 let mut t = turn();
-                ensure!(t.id == id, "stale");
-                ensure!(t.mic_count < MAX_AUDIO_BUDGET, "budget");
-                ensure!(
-                    matches!(
-                        t.phase,
-                        "ready" | "done" | "stopped" | "verified" | "check" | "error"
-                    ),
-                    "stale"
-                );
-                t.mic_count += 1;
-            }
-            ensure!(state.google_auth.get_status(&state.db)?.signed_in, "401");
-            let clip = field("audio");
-            ensure!(!clip.is_empty() && clip.len() < MAX_AUDIO_PAYLOAD_LEN, "unclear");
-            let hint = field("lang");
-            let lang = match hint.as_str() {
-                "uz" | "ru" | "en" => Some(hint.as_str()),
-                _ => None,
-            };
-            let start = Instant::now();
-            let r = crate::voice::transcribe_with_policy(&state.db, &clip, Some("wav"), lang, true)
-                .await?;
-            ensure!(turn().id == id, "stale");
-            return Ok(json!({"text":r.text,"stt_ms":start.elapsed().as_millis()}));
-        }
-        "close" | "stop" => {
-            {
-                let mut t = turn();
+                if op=="interrupt" {ensure!(!id.is_empty() && id==t.id, "stale");}
                 if matches!(t.phase, "executing" | "thinking")
                     && state
                         .runs
@@ -4310,7 +4344,7 @@ async fn process(state: AppState, b: Value) -> Result<Value> {
                 }
                 t.cancel("stopped", "stop");
                 t.answer.clear();
-                t.previous.clear();
+                if op!="interrupt" {t.previous.clear();}
                 t.subject.clear();
                 if op == "close" {
                     t.count = 0;
@@ -4351,7 +4385,62 @@ async fn process(state: AppState, b: Value) -> Result<Value> {
                 .abort_handle(),
             );
         }
-        "start" => {
+        "audio" | "start" | "voice_turn" => {
+            let mut timing=Timing { start:Some(Instant::now()), ..Default::default() };
+            let (input,source)=if op=="start" {
+                (field("text"),field("source"))
+            } else {
+            {
+                let mut t = turn();
+                ensure!(t.id == id, "stale");
+                ensure!(t.mic_count < MAX_AUDIO_BUDGET, "budget");
+                ensure!(
+                    matches!(
+                        t.phase,
+                        "ready" | "done" | "stopped" | "verified" | "check" | "error"
+                    ),
+                    "stale"
+                );
+                t.mic_count += 1;
+            }
+            ensure!(state.google_auth.get_status(&state.db)?.signed_in, "401");
+            let clip = field("audio");
+            ensure!(!clip.is_empty() && clip.len() < MAX_AUDIO_PAYLOAD_LEN, "unclear");
+            let hint = field("lang");
+            let lang = match hint.as_str() {
+                "uz" | "ru" | "en" => Some(hint.as_str()),
+                _ => None,
+            };
+            let ms=|name:&str|b[name].as_u64().unwrap_or_default().min(60000);
+            timing.vad_ms=ms("vad_ms");
+            timing.gate_ms=ms("gate_ms");
+            timing.encode_ms=ms("encode_ms");
+            timing.upload_bytes=clip.len();
+            let format=match b["format"].as_str(){Some("ogg")=>"ogg",Some("wav")|None=>"wav",_=>bail!("unclear format")};
+            let lang=lang.or_else(||(op=="voice_turn").then_some("uz"));
+            let start=Instant::now();
+            let transcribe=crate::voice::transcribe_with_policy(&state.db,&clip,Some(format),lang,true);
+            tokio::pin!(transcribe);
+            let response=loop {
+                tokio::select! {
+                    result=&mut transcribe=>break result,
+                    _=sleep(Duration::from_millis(50))=>ensure!(turn().id==id,"stale"),
+                }
+            };
+            timing.stt_ms=Some(start.elapsed().as_millis());
+            ensure!(turn().id==id,"stale");
+            let r=match response {Ok(result)=>result,Err(e)=>{timing.finish();return Err(e)}};
+            timing.stt_provider=Some(r.upstream);
+            timing.stt_model=Some(r.model_used.chars().filter(|c|c.is_ascii_alphanumeric()||"._-/:@".contains(*c)).take(96).collect());
+            if op=="audio" {
+                return Ok(json!({"text":r.text,"stt_ms":timing.stt_ms,"stt_provider":timing.stt_provider,"stt_model":timing.stt_model}));
+            }
+            if !latency::acceptable_speech(&r.text,ms("duration_ms")) {
+                timing.finish();
+                return Ok(json!({"reason":"noise"}))
+            }
+            (r.text.trim().to_owned(),"voice_auto".to_owned())
+            };
             let mem_count = state.db.count_deepdive_memory().unwrap_or(0);
             let has_vp = state
                 .db
@@ -4365,8 +4454,6 @@ async fn process(state: AppState, b: Value) -> Result<Value> {
                 "stale"
             );
             ensure!(t.count < MAX_REQUEST_BUDGET, "budget");
-            let input = field("text");
-            let source = field("source");
             ensure!(
                 matches!(
                     source.as_str(),
@@ -4380,6 +4467,7 @@ async fn process(state: AppState, b: Value) -> Result<Value> {
             ensure!(hwnd == 0 || profile.is_empty(), "unclear");
             let history = compact(&t.previous, 600);
             t.cancel("thinking", "");
+            t.timing=timing;
             t.memory_count = mem_count;
             t.has_voice_profile = has_vp;
             t.heard_text = if source.starts_with("voice") {
