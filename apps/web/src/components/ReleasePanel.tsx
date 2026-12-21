@@ -342,14 +342,14 @@ export const ReleasePanel: React.FC<Props> = ({ release }) => {
           <div className="code-snippet-stack">
             <div className="code-snippet-label">Automatic USB ADB Install or Direct APK Sideload</div>
             <div className="code-snippet-box">
-              <code>{`adb install -r "${release.androidApk?.name || 'Gemini.Minis.Companion_1.5.8.apk'}"`}</code>
+              <code>{`adb install -r "${release.androidApk?.name || 'Gemini.Minis.Companion_1.5.9.apk'}"`}</code>
               <button
                 type="button"
                 className="code-copy-btn"
                 onClick={() =>
                   void copyCommand(
                     'apk-adb',
-                    `adb install -r "${release.androidApk?.name || 'Gemini.Minis.Companion_1.5.8.apk'}"`,
+                    `adb install -r "${release.androidApk?.name || 'Gemini.Minis.Companion_1.5.9.apk'}"`,
                   )
                 }
                 aria-label="Copy ADB install command"

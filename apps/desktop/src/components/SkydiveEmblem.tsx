@@ -9,17 +9,18 @@ interface SkydiveEmblemProps {
 }
 
 /**
- * 1:1 OpenAI Skydive 8-lobe scalloped Blossom/Cloud mark matching Skydive.xaml:150-245:
- * - Base #DDE4EE under resting silver-blue PigmentFill (#C8DEF1 -> #7A96C2 -> #B4C6DE)
- * - Active sky-blue EnergyFill (#9BE3FB -> #37A7FB -> #2681F5 -> #81BCF8)
- * - Double inner white sheen (#30FFFFFF 0.9x + #34FFFFFF 0.95x) + radial EdgeLight
- * - Steady centered deep-navy rounded DockedCursor (#1B4EA8 -> #0D2C74 -> #06143A)
+ * 1:1 OpenAI Skydive 7-lobe puffy cumulus cloud emblem:
+ * - True 7-arc scalloped cumulus silhouette with distinct inward creases
+ * - Volumetric backlit cloud shading: electric cyan upper-right glow + royal cobalt lower core
+ * - Thick frosted pure-white inner rim (feGaussianBlur inside cloud clipPath)
+ * - Plump rounded deep-navy cursor pointing up-left (~10:30) with zero outline stroke
+ * - No circular spinner ring slicing across the scalloped lobes
  */
-const BLOSSOM_OUTER_PATH =
-  'M60 11 C71 11 79 18 82 26 C92 27 99 35 98 46 C106 52 108 64 102 74 C103 84 95 93 84 94 C78 103 68 108 58 106 C48 109 36 105 31 96 C20 96 12 87 13 76 C6 68 7 55 15 48 C14 37 22 27 33 27 C39 17 49 11 60 11 Z';
+const CLOUD_7LOBE_PATH =
+  'M 47.95 22.91 A 18 18 0 0 1 80.93 28.29 A 17.2 17.2 0 0 1 98.35 56.55 A 17.8 17.8 0 0 1 86.95 88.19 A 18.2 18.2 0 0 1 54.93 97.46 A 17.4 17.4 0 0 1 26.86 79.8 A 17.6 17.6 0 0 1 24.24 46.58 A 17.8 17.8 0 0 1 47.95 22.91 Z';
 
 const DOCKED_CURSOR_PATH =
-  'M46.5 41.5 C46.5 36.8 51.6 33.9 55.7 36.2 L79.2 49.4 C83.4 51.8 83.4 57.9 79.2 60.2 L66.1 67.6 C64.2 68.7 62.7 70.3 61.8 72.3 L56.8 83.4 C54.7 88.0 47.9 86.7 47.6 81.6 Z';
+  'M 41.5 46.8 C 39.2 41.2 44.2 37.2 49.8 39.2 L 74.8 48.2 C 80.5 50.2 80.6 58.2 75.0 60.5 C 70.6 62.3 66.8 63.4 64.5 65.8 C 62.2 68.2 60.8 72.0 59.0 76.4 C 56.6 82.0 48.8 81.8 46.7 76.2 L 41.5 46.8 Z';
 
 export const SkydiveEmblem: React.FC<SkydiveEmblemProps> = ({
   size = 24,
@@ -29,13 +30,15 @@ export const SkydiveEmblem: React.FC<SkydiveEmblemProps> = ({
   className = '',
 }) => {
   const uid = useId().replace(/:/g, '');
-  const pigmentId = `skydive-pigment-${uid}`;
-  const energyId = `skydive-energy-${uid}`;
-  const edgeLightId = `skydive-edge-${uid}`;
-  const arrowId = `skydive-arrow-${uid}`;
+  const clipId = `skydive-clip-${uid}`;
+  const rimBlurId = `skydive-rim-blur-${uid}`;
+  const rimSoftId = `skydive-rim-soft-${uid}`;
   const haloGlowId = `skydive-glow-${uid}`;
-  const orbitArcId = `skydive-orbit-${uid}`;
+  const baseFillId = `skydive-base-${uid}`;
+  const aquaGlowId = `skydive-aqua-${uid}`;
+  const cobaltGlowId = `skydive-cobalt-${uid}`;
   const coreSheenId = `skydive-core-${uid}`;
+  const cursorGradId = `skydive-cursor-${uid}`;
 
   return (
     <svg
@@ -49,119 +52,128 @@ export const SkydiveEmblem: React.FC<SkydiveEmblemProps> = ({
       className={`skydive-emblem state-${state} ${active ? 'is-active' : 'is-resting'} ${animated ? 'is-animated' : ''} ${className}`.trim()}
     >
       <defs>
-        <radialGradient id={haloGlowId} cx="50%" cy="50%" r="52%">
-          <stop offset="40%" stopColor={active ? '#2681F5' : '#7A96C2'} stopOpacity={active ? '0.46' : '0.2'} />
-          <stop offset="76%" stopColor={active ? '#9BE3FB' : '#B4C6DE'} stopOpacity={active ? '0.2' : '0.08'} />
-          <stop offset="100%" stopColor={active ? '#2681F5' : '#7A96C2'} stopOpacity="0" />
+        <clipPath id={clipId}>
+          <path d={CLOUD_7LOBE_PATH} />
+        </clipPath>
+
+        <filter id={rimBlurId} x="-25%" y="-25%" width="150%" height="150%">
+          <feGaussianBlur stdDeviation="5.2" />
+        </filter>
+        <filter id={rimSoftId} x="-20%" y="-20%" width="140%" height="140%">
+          <feGaussianBlur stdDeviation="2.1" />
+        </filter>
+
+        {/* Soft atmospheric blue aura behind cloud (no circular border stroke) */}
+        <radialGradient id={haloGlowId} cx="50%" cy="50%" r="50%">
+          <stop
+            offset="48%"
+            stopColor={active ? '#38B6FF' : '#94C8F5'}
+            stopOpacity={active ? '0.42' : '0.22'}
+          />
+          <stop
+            offset="78%"
+            stopColor={active ? '#7FE8FF' : '#C7E3FA'}
+            stopOpacity={active ? '0.16' : '0.08'}
+          />
+          <stop
+            offset="100%"
+            stopColor={active ? '#2E8BFF' : '#94C8F5'}
+            stopOpacity="0"
+          />
         </radialGradient>
-        <linearGradient id={pigmentId} x1="60" y1="10" x2="60" y2="110" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#C8DEF1" />
-          <stop offset="18%" stopColor="#A9CBE1" />
-          <stop offset="32%" stopColor="#98BBD4" />
-          <stop offset="50%" stopColor="#88A7CB" />
-          <stop offset="68%" stopColor="#7A96C2" />
-          <stop offset="85%" stopColor="#93ADD3" />
-          <stop offset="100%" stopColor="#B4C6DE" />
-        </linearGradient>
-        <linearGradient id={energyId} x1="60" y1="10" x2="60" y2="110" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#9BE3FB" />
-          <stop offset="18%" stopColor="#63D3FB" />
-          <stop offset="32%" stopColor="#4ECAFB" />
-          <stop offset="50%" stopColor="#37A7FB" />
-          <stop offset="68%" stopColor="#2681F5" />
-          <stop offset="85%" stopColor="#4B9EF8" />
-          <stop offset="100%" stopColor="#81BCF8" />
-        </linearGradient>
-        <radialGradient id={edgeLightId} cx="50%" cy="50%" r="50%">
-          <stop offset="54%" stopColor="#FFFFFF" stopOpacity="0" />
-          <stop offset="100%" stopColor="#FFFFFF" stopOpacity="0.345" />
+
+        {/* Cloud interior base sky fill */}
+        <radialGradient id={baseFillId} cx="52%" cy="46%" r="58%">
+          <stop offset="0%" stopColor={active ? '#58D6FF' : '#A6DCF7'} />
+          <stop offset="56%" stopColor={active ? '#2F9EFF' : '#7CB6E6'} />
+          <stop offset="100%" stopColor={active ? '#3D78FF' : '#8AAFE0'} />
         </radialGradient>
-        <radialGradient id={coreSheenId} cx="50%" cy="42%" r="50%">
-          <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0.52" />
-          <stop offset="62%" stopColor="#9BE3FB" stopOpacity="0.18" />
-          <stop offset="100%" stopColor="#37A7FB" stopOpacity="0" />
+
+        {/* Upper-right electric cyan/aqua bloom */}
+        <radialGradient id={aquaGlowId} cx="64%" cy="30%" r="52%">
+          <stop offset="0%" stopColor={active ? '#C6FCFF' : '#E8FAFF'} stopOpacity={active ? '0.96' : '0.88'} />
+          <stop offset="42%" stopColor={active ? '#5CE4FF' : '#9EE2FA'} stopOpacity={active ? '0.78' : '0.58'} />
+          <stop offset="100%" stopColor="#32C8FF" stopOpacity="0" />
         </radialGradient>
-        <linearGradient id={orbitArcId} x1="10" y1="10" x2="110" y2="110" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#E0F7FF" stopOpacity="0.95" />
-          <stop offset="55%" stopColor="#38BDF8" stopOpacity="0.65" />
-          <stop offset="100%" stopColor="#2681F5" stopOpacity="0" />
-        </linearGradient>
-        <linearGradient id={arrowId} x1="42" y1="36" x2="82" y2="86" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#1B4EA8" />
-          <stop offset="55%" stopColor="#0D2C74" />
-          <stop offset="100%" stopColor="#06143A" />
+
+        {/* Lower-center royal cobalt / periwinkle glow behind cursor */}
+        <radialGradient id={cobaltGlowId} cx="48%" cy="68%" r="44%">
+          <stop offset="0%" stopColor={active ? '#244FF2' : '#587BE0'} stopOpacity={active ? '0.88' : '0.62'} />
+          <stop offset="52%" stopColor={active ? '#3E6CFF' : '#7A9BE8'} stopOpacity={active ? '0.56' : '0.35'} />
+          <stop offset="100%" stopColor="#3A64FF" stopOpacity="0" />
+        </radialGradient>
+
+        {/* Fluid breathing core shimmer */}
+        <radialGradient id={coreSheenId} cx="56%" cy="38%" r="46%">
+          <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0.58" />
+          <stop offset="58%" stopColor="#89F0FF" stopOpacity="0.24" />
+          <stop offset="100%" stopColor="#38B6FF" stopOpacity="0" />
+        </radialGradient>
+
+        {/* Deep-navy pillowy cursor gradient (zero stroke) */}
+        <linearGradient id={cursorGradId} x1="74" y1="42" x2="46" y2="80" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#0C4476" />
+          <stop offset="52%" stopColor="#041C5E" />
+          <stop offset="100%" stopColor="#010A3A" />
         </linearGradient>
       </defs>
 
-      <circle cx="60" cy="60" r="56" fill={`url(#${haloGlowId})`} />
+      <circle cx="60" cy="60" r="58" fill={`url(#${haloGlowId})`} />
 
-      {/* Rotating 8-lobe Skydive blossom body */}
+      {/* Gently rotating 7-lobe puffy Skydive cloud */}
       <g className="skydive-petal-rotor" style={{ transformOrigin: '60px 60px' }}>
-        <path d={BLOSSOM_OUTER_PATH} fill="#DDE4EE" />
+        <g clipPath={`url(#${clipId})`}>
+          <rect x="0" y="0" width="120" height="120" fill={`url(#${baseFillId})`} />
+          <circle cx="60" cy="60" r="56" fill={`url(#${aquaGlowId})`} />
+          <circle cx="60" cy="60" r="56" fill={`url(#${cobaltGlowId})`} />
+
+          {/* Thick luminous pure-white frosted backlit inner rim */}
+          <path
+            d={CLOUD_7LOBE_PATH}
+            fill="none"
+            stroke="#FFFFFF"
+            strokeWidth="15"
+            strokeLinejoin="round"
+            opacity="0.92"
+            filter={`url(#${rimBlurId})`}
+          />
+          <path
+            d={CLOUD_7LOBE_PATH}
+            fill="none"
+            stroke="#FFFFFF"
+            strokeWidth="6.5"
+            strokeLinejoin="round"
+            opacity="0.88"
+            filter={`url(#${rimSoftId})`}
+          />
+        </g>
+
+        {/* Crisp delicate outer sky-blue edge contour */}
         <path
-          d={BLOSSOM_OUTER_PATH}
-          fill={`url(#${active ? energyId : pigmentId})`}
-        />
-        {/* Double inner sheen matching Skydive.xaml lines 198-203 */}
-        <path
-          d={BLOSSOM_OUTER_PATH}
+          d={CLOUD_7LOBE_PATH}
           fill="none"
-          stroke="rgba(255, 255, 255, 0.24)"
-          strokeWidth="9"
-          strokeLinejoin="round"
-          transform="translate(60 60) scale(0.9) translate(-60 -60)"
-        />
-        <path
-          d={BLOSSOM_OUTER_PATH}
-          fill="none"
-          stroke="rgba(255, 255, 255, 0.34)"
-          strokeWidth="4.8"
-          strokeLinejoin="round"
-          transform="translate(60 60) scale(0.95) translate(-60 -60)"
-        />
-        {/* Radial EdgeLight + crisp outer rim */}
-        <path
-          d={BLOSSOM_OUTER_PATH}
-          fill={`url(#${edgeLightId})`}
-          stroke="rgba(255, 255, 255, 0.88)"
-          strokeWidth="2.4"
+          stroke={active ? 'rgba(166, 218, 255, 0.9)' : 'rgba(186, 218, 248, 0.82)'}
+          strokeWidth="1.5"
           strokeLinejoin="round"
         />
       </g>
 
-      {/* Luminous inner core pulse */}
+      {/* Luminous fluid core shimmer */}
       <circle
         className="skydive-core-sheen"
         cx="60"
         cy="60"
-        r="26"
+        r="28"
         fill={`url(#${coreSheenId})`}
         style={{ transformOrigin: '60px 60px' }}
       />
 
-      {/* Orbital specular highlight arc */}
-      <circle
-        className="skydive-orbit-arc"
-        cx="60"
-        cy="60"
-        r="50"
-        stroke={`url(#${orbitArcId})`}
-        strokeWidth="2.6"
-        strokeLinecap="round"
-        strokeDasharray="52 264"
-        fill="none"
-        style={{ transformOrigin: '60px 60px' }}
-      />
-
-      {/* Steady centered deep-navy DockedCursor */}
-      <g className="skydive-cursor-glyph" style={{ transformOrigin: '61px 60px' }}>
+      {/* Steady plump up-left deep-navy cursor (zero outline stroke) */}
+      <g className="skydive-cursor-glyph" style={{ transformOrigin: '59px 60px' }}>
         <path
           d={DOCKED_CURSOR_PATH}
-          transform="rotate(-12 61 60)"
-          fill={`url(#${arrowId})`}
-          stroke={active ? 'rgba(155, 227, 251, 0.52)' : 'rgba(200, 222, 241, 0.42)'}
-          strokeWidth="1.6"
-          strokeLinejoin="round"
+          fill={`url(#${cursorGradId})`}
+          stroke="none"
         />
       </g>
     </svg>

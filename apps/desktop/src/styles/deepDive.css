@@ -88,26 +88,18 @@
 .deepdive .dd-orb:enabled:hover,.dd-float .dd-orb:hover{background:#3d9fff1f}
 .dd-orb:focus-visible{outline:2px solid #52bcff}
 
-/* 4 distinct visual orb states */
-.dd-orb[data-orb-state="idle"]{filter:drop-shadow(0 2px 6px rgba(14,82,190,.42))}
-.dd-orb[data-orb-state="listening"]{filter:drop-shadow(0 0 calc(8px + var(--dd-mic-level,0) * 14px) rgba(56,189,248,calc(.68 + var(--dd-mic-level,0) * .32)));transform:scale(calc(1 + var(--dd-mic-level,0) * 0.09));transition:transform 65ms ease-out,filter 65ms ease-out;animation:dd-orb-listen 1.15s ease-in-out infinite}
-.dd-orb[data-orb-state="model"]{filter:drop-shadow(0 0 11px rgba(96,165,250,.9));animation:dd-orb-think 1.4s ease-in-out infinite}
-.dd-orb[data-orb-state="action"]{filter:drop-shadow(0 0 12px rgba(38,129,245,.95))}
+/* 4 distinct visual orb states — organic atmospheric bloom, zero hard circular rings slicing the cloud */
+.dd-orb[data-orb-state="idle"]{filter:drop-shadow(0 2px 8px rgba(36,138,255,.38))}
+.dd-orb[data-orb-state="listening"]{filter:drop-shadow(0 0 calc(10px + var(--dd-mic-level,0) * 16px) rgba(72,196,255,calc(.68 + var(--dd-mic-level,0) * .32)));transform:scale(calc(1 + var(--dd-mic-level,0) * 0.1));transition:transform 65ms ease-out,filter 65ms ease-out;animation:dd-orb-listen 1.25s ease-in-out infinite}
+.dd-orb[data-orb-state="model"]{filter:drop-shadow(0 0 13px rgba(82,168,255,.88)) drop-shadow(0 0 5px rgba(176,244,255,.55));animation:dd-orb-think 1.5s ease-in-out infinite}
+.dd-orb[data-orb-state="action"]{filter:drop-shadow(0 0 14px rgba(48,148,255,.94)) drop-shadow(0 0 6px rgba(190,248,255,.65))}
 
-.dd-orb[data-orb-state="listening"]::after{content:'';position:absolute;inset:1px;border-radius:50%;border:2px solid rgba(72,202,255,calc(.58 + var(--dd-mic-level,0) * .42));scale:calc(0.92 + var(--dd-mic-level,0) * 0.24);animation:dd-orb-ring 1.15s ease-out infinite;pointer-events:none}
-.dd-orb[data-orb-state="model"]::after{content:'';position:absolute;inset:2px;border-radius:50%;border:2px solid transparent;border-top-color:#9be3fb;border-right-color:#38bdf8;animation:dd-orb-spin .9s linear infinite;pointer-events:none}
-.dd-orb[data-orb-state="action"]::after{content:'';position:absolute;inset:1px;border-radius:50%;border:2px solid rgba(56,189,248,.92);pointer-events:none}
-
-@keyframes dd-orb-listen{0%,100%{scale:1}50%{scale:1.03}}
-@keyframes dd-orb-think{0%,100%{transform:scale(1)}50%{transform:scale(.96)}}
-@keyframes dd-orb-ring{0%{transform:scale(.88);opacity:.9}100%{transform:scale(1.18);opacity:0}}
-@keyframes dd-orb-spin{to{transform:rotate(360deg)}}
+@keyframes dd-orb-listen{0%,100%{scale:1}50%{scale:1.035}}
+@keyframes dd-orb-think{0%,100%{transform:scale(1)}50%{transform:scale(.965)}}
 
 @media (prefers-reduced-motion: reduce){
   .dd-orb[data-orb-state="listening"],
   .dd-orb[data-orb-state="model"],
-  .dd-orb[data-orb-state="listening"]::after,
-  .dd-orb[data-orb-state="model"]::after,
   .dd-orb-pill::before{animation:none!important}
 }
 
@@ -191,3 +183,19 @@ html.skydive-window-mode .deepdive footer{border-radius:18px}
 }
 
 .dd-float .dd-orb-pill.dd-gate-notice{white-space:normal;max-width:116px;line-height:11.5px;text-align:center;font-size:9.5px;padding:2px 5px;color:#ffe5ac;overflow:visible}
+
+/* GPU-only 5-bar Skydive microphone waveform driven by --dd-mic-level (transform: scaleY, zero reflow) */
+.dd-mic-wave{display:inline-flex;align-items:center;justify-content:center;gap:2px;height:12px;flex:0 0 auto;pointer-events:none}
+.dd-mic-wave i{display:block;width:2px;height:12px;border-radius:999px;background:linear-gradient(180deg,#e0f7ff 0%,#38bdf8 55%,#2681f5 100%);transform-origin:center;transform:scaleY(clamp(0.18,calc(0.22 + var(--dd-mic-level,0) * 0.78),1));transition:transform 70ms ease-out;will-change:transform}
+.dd-mic-wave i:nth-child(1){transform:scaleY(clamp(0.16,calc(0.20 + var(--dd-mic-level,0) * 0.56),0.86))}
+.dd-mic-wave i:nth-child(2){transform:scaleY(clamp(0.22,calc(0.32 + var(--dd-mic-level,0) * 0.68),1))}
+.dd-mic-wave i:nth-child(3){transform:scaleY(clamp(0.28,calc(0.42 + var(--dd-mic-level,0) * 0.58),1))}
+.dd-mic-wave i:nth-child(4){transform:scaleY(clamp(0.22,calc(0.30 + var(--dd-mic-level,0) * 0.70),1))}
+.dd-mic-wave i:nth-child(5){transform:scaleY(clamp(0.16,calc(0.20 + var(--dd-mic-level,0) * 0.52),0.84))}
+.dd-orb-pill[data-orb-state="listening"] .dd-mic-wave i{filter:drop-shadow(0 0 4px rgba(56,189,248,.85))}
+.dd-orb-pill:has(.dd-mic-wave)::before{display:none}
+.dd-orb-pill:has(.dd-mic-wave){max-width:148px;padding-left:8px}
+.deepdive header .dd-mic-wave{margin-left:2px}
+@media (prefers-reduced-motion: reduce){
+  .dd-mic-wave i{transition:none!important}
+}

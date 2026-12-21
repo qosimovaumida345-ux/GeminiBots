@@ -7242,65 +7242,57 @@ html[data-reduced-motion='true'] [data-winter-theme='true'] .modal-card {
 }
 
 .skydive-emblem.is-animated {
-  animation: skydive-cloud-breathe 2.6s ease-in-out infinite;
+  animation: skydive-cloud-breathe 3s ease-in-out infinite;
   transform-origin: center;
 }
 
-.skydive-emblem.is-animated .skydive-petal-rotor {
-  animation: skydive-petal-spin 7.5s linear infinite;
+.skydive-emblem .skydive-petal-rotor {
+  animation: skydive-petal-spin 18s linear infinite;
+}
+
+.skydive-emblem.state-listening .skydive-petal-rotor {
+  animation-duration: 9s;
+}
+
+.skydive-emblem.state-model .skydive-petal-rotor {
+  animation-duration: 4.2s;
+}
+
+.skydive-emblem.state-action .skydive-petal-rotor {
+  animation-duration: 2.6s;
+}
+
+.skydive-emblem.is-resting .skydive-petal-rotor {
+  animation-play-state: paused;
 }
 
 .skydive-emblem.is-active .skydive-petal-rotor {
-  filter: drop-shadow(0 0 3px rgba(155, 227, 251, 0.45));
-}
-
-.skydive-orbit-arc {
-  opacity: 0;
-  transition: opacity 220ms ease;
+  filter: drop-shadow(0 0 4px rgba(132, 232, 255, 0.42));
 }
 
 .skydive-core-sheen {
-  opacity: 0.25;
+  opacity: 0.28;
   transition: opacity 220ms ease;
-}
-
-.skydive-emblem.state-model .skydive-orbit-arc,
-.skydive-emblem.state-action .skydive-orbit-arc {
-  opacity: 0.92;
-  animation: skydive-orbit-spin 1.6s linear infinite;
-}
-
-.skydive-emblem.state-action .skydive-orbit-arc {
-  animation-duration: 1.05s;
 }
 
 .skydive-emblem.state-listening .skydive-core-sheen,
 .skydive-emblem.state-model .skydive-core-sheen {
-  opacity: 0.95;
-  animation: skydive-core-breathe 1.35s ease-in-out infinite;
+  opacity: 0.92;
+  animation: skydive-core-breathe 1.6s ease-in-out infinite;
 }
 
 .skydive-emblem.state-action .skydive-cursor-glyph {
   animation: skydive-cursor-pulse 0.85s ease-in-out infinite;
 }
 
-@keyframes skydive-orbit-spin {
-  from {
-    transform: rotate(0deg);
-  }
-  to {
-    transform: rotate(360deg);
-  }
-}
-
 @keyframes skydive-core-breathe {
   0%, 100% {
-    opacity: 0.35;
-    transform: scale(0.86);
+    opacity: 0.36;
+    transform: scale(0.88);
   }
   50% {
-    opacity: 1;
-    transform: scale(1.18);
+    opacity: 0.96;
+    transform: scale(1.16);
   }
 }
 
@@ -7309,7 +7301,7 @@ html[data-reduced-motion='true'] [data-winter-theme='true'] .modal-card {
     transform: translate(0, 0) scale(1);
   }
   50% {
-    transform: translate(1.2px, -1.2px) scale(1.06);
+    transform: translate(-1px, -1px) scale(1.05);
   }
 }
 
@@ -7327,7 +7319,7 @@ html[data-reduced-motion='true'] [data-winter-theme='true'] .modal-card {
     transform: scale(1) translateY(0);
   }
   50% {
-    transform: scale(1.06) translateY(-1px);
+    transform: scale(1.035) translateY(-1px);
   }
 }
 

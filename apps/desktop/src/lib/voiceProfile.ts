@@ -682,8 +682,8 @@ export function verifySpeakerAgainstProfile(
 
   // 1. Live WASAPI loopback echo correlation rejects PC/call speaker bleed even uncalibrated.
   if (
-    (echoCorr >= 0.46 && loopbackLevel > 0.008) ||
-    (commActive && echoCorr >= 0.38 && loopbackLevel > 0.005)
+    (echoCorr >= 0.54 && loopbackLevel > 0.015) ||
+    (commActive && echoCorr >= 0.46 && loopbackLevel > 0.01)
   ) {
     return { accepted: false, score: 0, reason: 'pc_audio_echo' };
   }
@@ -697,15 +697,21 @@ export function verifySpeakerAgainstProfile(
   const telRatio = Number.isFinite(features.telephonyBandRatio) ? features.telephonyBandRatio : 0;
   const lowRatio = Number.isFinite(features.lowBandRatio) ? features.lowBandRatio : 1;
   const highRatio = Number.isFinite(features.highBandRatio) ? features.highBandRatio : 1;
-  const lowGate =
-    profile?.lowBandRatio && profile.lowBandRatio > 0
-      ? Math.min(0.045, profile.lowBandRatio * 0.38)
-      : 0.032;
-  if (telRatio >= 0.91 && lowRatio < lowGate && highRatio < 0.035 && durationMs >= 320) {
+  // Only a calibrated profile with a strong real low end can prove a band-limited phone speaker;
+  // laptop microphones (weak low end) must never be false-rejected.
+  if (
+    profile?.lowBandRatio &&
+    profile.lowBandRatio >= 0.08 &&
+    telRatio >= 0.95 &&
+    lowRatio < Math.min(0.02, profile.lowBandRatio * 0.25) &&
+    highRatio < 0.02 &&
+    durationMs >= 450
+  ) {
     return { accepted: false, score: 0.15, reason: 'external_speaker' };
   }
 
-  const speakerActive = Math.max(systemAudioPeak, windowMaxPeak) >= 0.10 || commActive;
+  const effectivePeak = Math.max(systemAudioPeak, windowMaxPeak);
+  const speakerActive = effectivePeak >= 0.14 || (commActive && effectivePeak >= 0.06);
 
   if (profile === null) {
     if (Math.max(systemAudioPeak, windowMaxPeak) >= 0.12) {
@@ -732,7 +738,7 @@ export function verifySpeakerAgainstProfile(
   if (hasV2Std) {
     let mahaSq = 0;
     for (let i = 0; i < dims; i += 1) {
-      const s = clamp(profile.cepstralStd![i], 0.06, 0.8);
+      const s = clamp(profile.cepstralStd![i], 0.14, 0.8);
       const diff = (a[i] - b[i]) / s;
       mahaSq += diff * diff;
     }
@@ -774,8 +780,8 @@ export function verifySpeakerAgainstProfile(
   );
 
   const rejected = speakerActive
-    ? score < 0.74 || features.speechRms < profile.startThreshold * 1.2
-    : score < 0.62 || cepstralSim < 0.58;
+    ? score < 0.64 || features.speechRms < profile.startThreshold * 1.15
+    : score < 0.50 || cepstralSim < 0.46;
 
   if (rejected) {
     return {

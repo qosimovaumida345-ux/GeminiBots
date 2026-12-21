@@ -338,6 +338,26 @@ pub fn query_window_audio_state(window_ms: u64) -> SystemAudioWindowStats {
     }
 }
 
+/// A communications session is "active" only when audio is actually audible.
+/// Silent apps (browsers, games, messengers, music players paused) routinely hold an
+/// `AudioSessionStateActive` WASAPI session, so a session count alone must never flip
+/// `comm_active` on.
+pub(crate) fn compute_comm_active(active_sessions: u32, max_peak: f32, comm_peak: f32) -> bool {
+    let max_peak = if max_peak.is_finite() { max_peak } else { 0.0 };
+    let comm_peak = if comm_peak.is_finite() { comm_peak } else { 0.0 };
+    comm_peak > 0.025 || (active_sessions > 0 && max_peak > 0.035)
+}
+
+/// PC-audio echo decision. Quiet room noise (tiny loopback RMS, moderate correlation)
+/// must never be classified as `pc_audio_echo`.
+pub(crate) fn is_echo_detected(loopback_rms: f32, echo_corr: f32, comm_active: bool) -> bool {
+    if !loopback_rms.is_finite() || !echo_corr.is_finite() {
+        return false;
+    }
+    (loopback_rms > 0.015 && echo_corr >= 0.56)
+        || (comm_active && loopback_rms > 0.01 && echo_corr >= 0.48)
+}
+
 /// Evaluates a microphone 5-channel envelope against the buffered WASAPI loopback history.
 pub fn evaluate_mic_against_loopback(mic_env: &[[f32; 5]], window_ms: u64) -> EchoCorrelationResult {
     let win = window_ms.clamp(100, 10_000);
@@ -365,9 +385,7 @@ pub fn evaluate_mic_against_loopback(mic_env: &[[f32; 5]], window_ms: u64) -> Ec
 
     let (echo_corr, best_lag_ms, loopback_rms) =
         compute_envelope_correlation(mic_env, &loopback_env, DEFAULT_MAX_LAG_FRAMES);
-    let echo_detected = (loopback_rms > 0.008 && echo_corr >= 0.46)
-        || (stats.comm_active && loopback_rms > 0.005 && echo_corr >= 0.38)
-        || (stats.window_p85_peak >= 0.16 && echo_corr >= 0.36);
+    let echo_detected = is_echo_detected(loopback_rms, echo_corr, stats.comm_active);
 
     EchoCorrelationResult {
         echo_corr,
@@ -380,7 +398,7 @@ pub fn evaluate_mic_against_loopback(mic_env: &[[f32; 5]], window_ms: u64) -> Ec
 
 #[cfg(windows)]
 mod win32 {
-    use super::{history_guard, now_ms, LoopbackFrame, PeakSample};
+    use super::{compute_comm_active, history_guard, now_ms, LoopbackFrame, PeakSample};
     use std::collections::HashSet;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -935,7 +953,7 @@ mod win32 {
             }
 
             let ts = now_ms();
-            let comm_active = active_sessions > 0 || comm_peak > 0.01;
+            let comm_active = compute_comm_active(active_sessions, max_peak, comm_peak);
             {
                 let mut hist = history_guard();
                 hist.push_peak(PeakSample {
@@ -1044,6 +1062,28 @@ mod tests {
             ind_corr < 0.25,
             "expected low correlation for independent voice, got {ind_corr}"
         );
+    }
+
+    #[test]
+    fn silent_active_session_is_not_comm_active() {
+        // Roblox/Chrome/Telegram holding a silent active WASAPI session.
+        assert!(!compute_comm_active(3, 0.002, 0.0));
+        assert!(!compute_comm_active(1, 0.03, 0.02));
+        assert!(compute_comm_active(1, 0.08, 0.0));
+        assert!(compute_comm_active(0, 0.05, 0.05));
+        assert!(!compute_comm_active(0, 0.2, 0.0));
+        assert!(!compute_comm_active(2, f32::NAN, f32::NAN));
+    }
+
+    #[test]
+    fn quiet_room_noise_never_triggers_pc_audio_echo() {
+        assert!(!is_echo_detected(0.006, 0.50, false));
+        assert!(!is_echo_detected(0.009, 0.60, true));
+        assert!(!is_echo_detected(0.012, 0.50, false));
+        assert!(!is_echo_detected(0.02, 0.40, true));
+        assert!(is_echo_detected(0.02, 0.60, false));
+        assert!(is_echo_detected(0.012, 0.50, true));
+        assert!(!is_echo_detected(f32::NAN, 0.9, true));
     }
 
     #[test]

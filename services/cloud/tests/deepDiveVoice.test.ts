@@ -21,21 +21,22 @@ const mixed="Chrome’ni och, потом scroll down, лекин ёпма";
 const transcript=()=>Response.json({candidates:[{content:{parts:[{thought:true,text:'ignored'},{text:mixed}]}}]});
 
 describe('DeepDive routing with controlled HTTP',()=>{
- it.each(['studio','vertex'])('sends multilingual audio to %s gemini-3.8-flash first with MINIMAL thinking and Uzbek lock',async route=>{
+ it.each(['studio','vertex'])('sends multilingual audio to %s gemini-3.8-flash first with MINIMAL thinking and auto-detect prompt',async route=>{
   geminiKeyPool.reset();
   expect(DEEPDIVE_STT_FLASH).toEqual(['gemini-3.8-flash','gemini-3.5-flash-lite']);
-  expect(DEEPDIVE_FLASH).toEqual(['gemini-3.5-flash-lite','gemini-3.8-flash']);
+  expect(DEEPDIVE_FLASH).toEqual(['gemini-3.8-flash','gemini-3.5-flash-lite']);
   const calls:string[]=[];
   const env=route==='vertex'?{...cfg,GEMINI_API_KEY:'AQ.'+'fixture'.repeat(7)}:cfg;
   const out=await transcribeAudioViaCloudflare({...clip,env,fetchFn:async(url,init)=>{
     calls.push(String(url));
     const body=JSON.parse(String(init?.body));
     const parts=body.contents[0].parts;
-    expect(parts[0].text).toContain('Primary language hint: uz');
+    expect(parts[0].text).not.toContain('Primary language hint: uz');
+    expect(parts[0].text).toContain('Auto-detect Uzbek');
     expect(parts[0].text).toContain('code-switching');
     expect(parts[0].text).toContain('uz-UZ');
     expect(parts[0].text).toContain('NEVER substitute Turkish');
-    expect(parts[0].text).toContain('Reference lexicon only — NEVER output unused words');
+    expect(parts[0].text).toContain('Preserve app names');
     expect(parts[0].text).toContain('[noise]');
     expect(body.generationConfig).toEqual({temperature:0,thinkingConfig:{thinkingLevel:'MINIMAL'}});
     expect((parts[1].inline_data??parts[1].inlineData).data).toBe(clip.audioBase64);
@@ -95,7 +96,7 @@ describe('DeepDive routing with controlled HTTP',()=>{
  it('normalizes Turkish diacritic leaks only for Uzbek words while keeping Cyrillic and English verbatim',()=>{
    expect(normalizeUzbekTranscript("Ğayrat, Şahar çoy içdı, İsh yaxşı — потом Chrome scroll down, Roblox", 'uz-UZ'))
      .toBe("G'ayrat, Shahar choy ichdi, Ish yaxshi — потом Chrome scroll down, Roblox");
-   expect(normalizeUzbekTranscript("oğil, çiqiştı", 'auto')).toBe("oğil, çiqiştı");
+   expect(normalizeUzbekTranscript("oğil, çiqiştı", 'auto')).toBe("og'il, chiqishti");
    expect(normalizeUzbekTranscript("Teşekkürler, потом", 'ru')).toBe("Teşekkürler, потом");
    // Mixed Cyrillic token stays untouched
    expect(normalizeUzbekTranscript("приветş", 'uz')).toBe("приветş");
@@ -146,7 +147,7 @@ describe('DeepDive routing with controlled HTTP',()=>{
    const cf=await transcribeAudioViaCloudflare({...clip,env:{CLOUDFLARE_ACCOUNT_ID:'acc',CLOUDFLARE_API_TOKEN:'tok'},fetchFn:async()=>Response.json({result:{text:leaked}})});
    expect(cf.result?.text).toBe(fixed);
  });
- it('falls back with uz and rejects echoed Whisper prompts',async()=>{
+ it('falls back without forcing uz on auto and rejects echoed Whisper prompts',async()=>{
   geminiKeyPool.reset();groqKeyPool.reset();
   let lang:unknown, prompt:unknown;
   const r=await transcribeAudioViaCloudflare({...clip,env:cfg,fetchFn:async(url,init)=>{
@@ -155,19 +156,51 @@ describe('DeepDive routing with controlled HTTP',()=>{
     lang=form.get('language');prompt=form.get('prompt');
     return Response.json({text:UZBEK_STT_BIAS_PROMPT});
   }});
-  expect(lang).toBe('uz');expect(prompt).not.toContain('Notepad');expect(r.result).toBeNull();
+  expect(lang).toBeNull();expect(prompt).toBeNull();expect(r.result).toBeNull();
  });
- it('uses Gemini vision first with a real image part in the request shape',async()=>{
+ it('fails over DeepDive Gemini STT across >= 3 keys on 429/403',async()=>{
   geminiKeyPool.reset();
-  const urls:string[]=[];
+  const k1='AQ.'+'key1'.repeat(8), k2='AIza'+'key2'.repeat(8), k3='AIza'+'key3'.repeat(8);
+  const seen:string[]=[];
+  const out=await transcribeAudioViaGemini({
+    ...clip,
+    env:{GEMINI_API_KEYS:`${k1},${k2},${k3}`},
+    fetchFn:async(_url,init)=>{
+      const key=new Headers(init?.headers).get('x-goog-api-key')??'';
+      seen.push(key);
+      if(seen.length===1) return new Response('rate limit',{status:429});
+      if(seen.length===2) return new Response('forbidden',{status:403});
+      return transcript();
+    },
+  });
+  expect(seen).toEqual([k1,k2,k3]);
+  expect(out.result).toMatchObject({provider:'gemini-audio',model:'gemini-3.8-flash',text:mixed});
+ });
+ it('uses Gemini vision first on native generateContent with MINIMAL thinking and retries 400 without thinkingConfig',async()=>{
+  geminiKeyPool.reset();
+  const calls:Array<{url:string;genCfg:any}>=[];
   const r=await dispatchMultiProviderChat({
     env:{...cfg,NVIDIA_NIM_API_KEY:'fixture'},breaker:new ProviderCircuitBreaker(),
     requestedModel:'skydive-auto',effectiveEffort:'off',hasImages:true,
     body:{deepdive:true,messages:[{role:'user',content:[{type:'image_url',image_url:{url:'data:image/jpeg;base64,AAAA'}}]}]},
-    fetchFn:async(url)=>{urls.push(String(url));return Response.json({choices:[{message:{content:'OK'}}]})},
+    fetchFn:async(url,init)=>{
+      const body=JSON.parse(String(init?.body));
+      calls.push({url:String(url),genCfg:body.generationConfig});
+      if(calls.length===1){
+        return new Response(JSON.stringify({error:{message:'Unknown field: thinkingConfig'}}),{status:400});
+      }
+      return Response.json({candidates:[{content:{parts:[{text:'OK'}]}}],usageMetadata:{promptTokenCount:10,candidatesTokenCount:2,totalTokenCount:12}});
+    },
   });
-  expect(r.provider).toBe('gemini_free');expect(urls).toHaveLength(1);
-  expect(r.upstreamModel).toBe('gemini-3.5-flash-lite');
+  expect(r.provider).toBe('gemini_free');
+  expect(r.upstreamModel).toBe('gemini-3.8-flash');
+  expect(calls).toHaveLength(2);
+  expect(calls[0].url).toContain('generativelanguage.googleapis.com');
+  expect(calls[0].url).toContain('gemini-3.8-flash:generateContent');
+  expect(calls[0].genCfg).toEqual({thinkingConfig:{thinkingLevel:'MINIMAL'}});
+  expect(calls[1].genCfg).toBeUndefined();
+  const data=await r.upstreamResp?.json();
+  expect(data?.choices?.[0]?.message?.content).toBe('OK');
  });
  it('rejects invalid Opus data for duration accounting',()=>{expect(opusSeconds(Buffer.from('OggS'))).toBeNull()});
 });

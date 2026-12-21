@@ -48,6 +48,8 @@ const labels: Record<string, string[]> = {
   listening: ['Listening', 'Tinglayapman', 'Слушаю'],
   connecting: ['Connecting…', 'Ulanyapman…', 'Подключение…'],
   audio: ['Transcribing…', 'Nutqni o‘qiyapman…', 'Распознаю…'],
+  transcribing_pill: ['Transcribing…', 'Eshitilmoqda…', 'Распознаю…'],
+  backend_error: ['Error', 'Xatolik', 'Ошибка'],
   error: ['Attention', 'Diqqat', 'Внимание'],
   stop: ['Stop', 'To‘xtatish', 'Стоп'],
   close: ['Close', 'Yopish', 'Закрыть'],
@@ -123,6 +125,51 @@ const labels: Record<string, string[]> = {
 };
 
 const CALIBRATION_SKIP_STORAGE_KEY = 'dd_calibration_skipped';
+
+// Internal/benign reason codes that are state signals, not user-facing errors.
+const SILENT_NOTE_REASONS = new Set([
+  'noise',
+  'stale',
+  'ok',
+  'done',
+  'ready',
+  'idle',
+  'stopped',
+  'cancelled',
+  'interrupted',
+  'non_speech',
+  'listening',
+  'thinking',
+  'executing',
+]);
+
+export function humanizeBackendNote(note: string): string {
+  const clean = note
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/[_]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 160);
+  if (!clean) return '';
+  return clean.charAt(0).toUpperCase() + clean.slice(1);
+}
+
+export const MIC_CUTIN_MIN_SAMPLES = Math.round(16000 * 0.42);
+export const MIC_CUTIN_RMS_MULT = 1.45;
+export const MIC_CUTIN_MAX_SPEECH_PEAK = 0.14;
+
+export function resolveVoiceStartThreshold(startThreshold?: number | null): number {
+  const raw = typeof startThreshold === 'number' && Number.isFinite(startThreshold) ? startThreshold : 0.0065;
+  return Math.max(0.0045, Math.min(0.018, raw));
+}
+
+export function isSustainedCutInSpeech(samples: Float32Array, threshold: number): boolean {
+  if (samples.length < MIC_CUTIN_MIN_SAMPLES) return false;
+  let sumSq = 0;
+  for (let i = 0; i < samples.length; i += 1) sumSq += samples[i] * samples[i];
+  const clipRms = Math.sqrt(sumSq / samples.length);
+  return clipRms >= threshold * MIC_CUTIN_RMS_MULT;
+}
 
 type CalibrationStep = 'idle' | 'ambient' | 'enroll_1' | 'enroll_2' | 'enroll_3' | 'verify';
 
@@ -483,6 +530,15 @@ export function DeepDiveWindow({
 }: Props) {
   const { locale } = useI18n();
   const tr = (key: string) => labels[key]?.[locale === 'uz' ? 1 : locale === 'ru' ? 2 : 0] || '';
+  // Never hide an unexpected backend error: known keys are localized, unknown strings are shown readably.
+  const trNote = (key: string) => {
+    if (!key) return '';
+    const known = tr(key);
+    if (known) return known;
+    if (SILENT_NOTE_REASONS.has(key)) return '';
+    const readable = humanizeBackendNote(key);
+    return readable ? `${tr('backend_error')}: ${readable}` : '';
+  };
   const previewCalibrate = initialCalibration ?? readCalibrationPreviewParam();
   const [client, setClient] = useState(given);
   const [state, setState] = useState<DiveState>(initialState ?? { phase: 'connecting', id: '' });
@@ -515,6 +571,7 @@ export function DeepDiveWindow({
 
   const input = useRef<HTMLInputElement>(null);
   const orbBtnRef = useRef<HTMLButtonElement>(null);
+  const micLevelSmooth = useRef(0);
   const epoch = useRef(0);
   const micEpoch = useRef(0);
   const calEpoch = useRef(0);
@@ -562,8 +619,15 @@ export function DeepDiveWindow({
   const setOrbMicLevel = (rms: number) => {
     const el = orbBtnRef.current;
     if (!el) return;
-    const norm = Math.max(0, Math.min(1, (rms - 0.0015) / 0.065));
-    el.style.setProperty('--dd-mic-level', norm.toFixed(3));
+    const target = Math.max(0, Math.min(1, (rms - 0.0015) / 0.065));
+    // Fast attack / slower release keeps the GPU waveform smooth instead of flickering per frame.
+    const prev = micLevelSmooth.current;
+    const next = target === 0 ? 0 : prev + (target - prev) * (target > prev ? 0.65 : 0.22);
+    micLevelSmooth.current = next;
+    const value = next.toFixed(3);
+    el.style.setProperty('--dd-mic-level', value);
+    // The pill / header waveform is a sibling of the orb button; share the level on the common parent.
+    el.parentElement?.style.setProperty('--dd-mic-level', value);
   };
 
   const showTransientGateNotice = (reason: SpeakerVerificationResult['reason']) => {
@@ -1190,7 +1254,8 @@ export function DeepDiveWindow({
     let interrupt:Promise<boolean>|null=null;
     const alive=()=>myMicEpoch===micEpoch.current && !micMutedRef.current && !calibrationOpenRef.current && visibleRef.current && !fatalRef.current;
     const working=()=>busyRef.current || sendingRef.current || voiceRef.current==='audio';
-    const threshold = Math.min(activeProfile?.startThreshold ?? .0065, .0055);
+    const threshold = resolveVoiceStartThreshold(activeProfile?.startThreshold);
+    let committedSeq = 0;
     const cutIn = async (samples: Float32Array, number: number) => {
       const id = stateIdRef.current;
       let tag = epoch.current;
@@ -1203,7 +1268,8 @@ export function DeepDiveWindow({
         durationMs: samples.length / 16,
         profile: voiceProfileRef.current,
         peakDuringSpeech: speechPeak,
-        unavailablePeak: 1,
+        // Fail open: a 150ms meter RPC hiccup must never silently drop the operator's voice.
+        unavailablePeak: 0,
       });
       if (!current()) return false;
       speechPeak = Math.max(speechPeak, verdict.systemAudioPeak ?? 0);
@@ -1214,7 +1280,7 @@ export function DeepDiveWindow({
       const next = await interruptForSpeech(
         activeClient,
         id,
-        verdict.accepted && speechPeak < 0.12 && !verdict.echoDetected,
+        verdict.accepted && !verdict.echoDetected && speechPeak < MIC_CUTIN_MAX_SPEECH_PEAK,
         current,
         () => {
           tag = ++epoch.current;
@@ -1257,7 +1323,8 @@ export function DeepDiveWindow({
         },
         onDiscard:()=>{if(alive())showTransientGateNotice('non_speech')},
         onSpeechEvidence:samples=>{
-          if(alive()&&working()&&phaseRef.current!=='approval') {
+          // Brief clicks/breaths must never abort an active command: require sustained, clearly voiced speech.
+          if(alive()&&working()&&phaseRef.current!=='approval'&&isSustainedCutInSpeech(samples,threshold)) {
             interrupt=cutIn(samples,phrase).catch(()=>{if(alive())setHint('unverified');return false});
           }
         },
@@ -1282,11 +1349,11 @@ export function DeepDiveWindow({
           }
         },
         onSpeechCommit: async (clip) => {
-          const number=phrase;
+          const myCommit=++committedSeq;
           if(interrupt) await interrupt;
-          if(!alive()||phrase!==number)return;
+          if(!alive()||myCommit!==committedSeq)return;
           if(working()) {
-            showTransientGateNotice(speechPeak>=0.12?'system_audio_bleed':'non_speech');
+            showTransientGateNotice(speechPeak>=MIC_CUTIN_MAX_SPEECH_PEAK?'system_audio_bleed':'non_speech');
             return;
           }
           setOrbMicLevel(0);
@@ -1301,7 +1368,9 @@ export function DeepDiveWindow({
             profile: voiceProfileRef.current,
             peakDuringSpeech: speechPeak,
           });
-          if (!alive() || turnEpoch !== epoch.current || number !== phrase) return;
+          // Only a newer *committed* utterance supersedes this one; background noise that fires
+          // onSpeechStart during the gate check must never discard the finished sentence.
+          if (!alive() || turnEpoch !== epoch.current || myCommit !== committedSeq) return;
           if (!verdict.accepted) {
             showTransientGateNotice(verdict.reason);
             return;
@@ -1516,7 +1585,21 @@ export function DeepDiveWindow({
   const activeHeardText = sanitizeDeepDiveDisplayText(heardText || state.heard_text || '');
   const formattedHeardText = activeHeardText ? `${tr('you_prefix')}${activeHeardText}` : '';
   const orbState = resolveOrbState(state.phase, voice, sending, state.orb_state);
-  const statusPill = (gateNotice ? tr(gateNotice+'_brief') : '') || resolveOrbStatusLabel(orbState, state.phase, voice, state.status_label);
+  const statusPill =
+    (gateNotice ? tr(gateNotice + '_brief') : '') ||
+    (voice === 'audio' ? tr('transcribing_pill') : '') ||
+    resolveOrbStatusLabel(orbState, state.phase, voice, state.status_label);
+  const noteText = trNote(note);
+  const showMicWave = orbState === 'listening' && !micMuted;
+  const micWave = showMicWave ? (
+    <span className="dd-mic-wave" data-testid="deepdive-mic-wave" aria-hidden="true">
+      <i />
+      <i />
+      <i />
+      <i />
+      <i />
+    </span>
+  ) : null;
   const showConfirmedPulse = isFreshClickPulse(state.click_at_ms, pulseClock);
   const parkOrb = state.phase === 'executing' || showConfirmedPulse;
 
@@ -1676,6 +1759,7 @@ export function DeepDiveWindow({
             data-orb-state={orbState}
             data-status={statusPill}
           >
+            {micWave}
             {statusPill}
           </span>
         )}
@@ -1705,6 +1789,7 @@ export function DeepDiveWindow({
         <span role="status" data-testid="deepdive-state" data-orb-state={orbState}>
           {tr(voice || state.phase)}
         </span>
+        {micWave}
         <div className="dd-actions">
           <button
             type="button"
@@ -1776,9 +1861,9 @@ export function DeepDiveWindow({
         </div>
       )}
 
-      {note && tr(note) && !calibrationOpen && (
+      {note && noteText && !calibrationOpen && (
         <div className="dd-note" data-testid="deepdive-note" data-reason={note} role="status">
-          {tr(note)}
+          {noteText}
         </div>
       )}
 

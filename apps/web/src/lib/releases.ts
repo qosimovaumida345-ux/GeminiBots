@@ -207,6 +207,7 @@ export function parseReleasePayload(payload: GitHubReleasePayload): ResolvedRele
 }
 
 export const DEFAULT_RELEASE_HIGHLIGHTS: string[] = [
+  'v1.5.9 DeepDive Multilingual Auto-STT, Gemini 3.8 Flash Vision, Reliable Clicks & Skydive Waveform: Removes forced Uzbek lock so Uzbek/English/Russian auto-detect accurately with full Gemini/Groq key failover, prioritizes gemini-3.8-flash with MINIMAL thinking on both AI Studio AIza and Vertex AQ. keys, fixes WASAPI idle-session false voice rejections and self-cancelling barge-in/drop bugs, adds DeepDive 401 JWT auto-refresh, upgrades screen capture to 1280px q=68 in parallel with STT, fixes RecentClickTracker post-click dhash and inactive-window click activation, adds focus_window + smart launch settle + general desktop policy, and adds a live 5-bar GPU mic waveform with visible transcribing/error states',
   'v1.5.8 Uzbek gemini-3.8-flash Anti-Drift STT, WASAPI Loopback Echo Cross-Correlation, Phone-Speaker Forensics, Voiceprint v2 & Screen Share Visibility: Upgrades DeepDive STT to gemini-3.8-flash with MINIMAL thinking and strict Uzbek Latin anti-drift lock (Turkish diacritic normalization + extended hallucination guard), adds Windows WASAPI multi-device (eConsole + eCommunications + all active render endpoints) 10s loopback 5-band echo cross-correlation to deterministically block PC/VoIP call audio before STT, adds telephony-band phone-speaker forensics and 16-dim MFCC+Mahalanobis Voiceprint v2 with 3-phrase Uzbek calibration, and sets DeepDive/Skydive overlays visible by default (WDA_NONE) in screen share, screenshots, and recordings with a 1-click Eye/EyeOff privacy toggle',
   'v1.5.7 DeepDive Uzbek Gemini Audio-First STT, Ogg Opus Compression, Vision-First Routing, Streaming Answers & Barge-In: Prioritizes Gemini Flash Audio (uz hint, 404 model cache, prompt-echo rejection) over Whisper fallback, compresses voice clips with Ogg Opus (~82.8% smaller base64), merges local upload into single-hop voice_turn, prioritizes Gemini Flash vision before NIM 120B, runs parallel 960px screen capture + 150ms UIA budget, streams safe incremental answer prefixes without raw JSON, adds voice barge-in interrupt, quiet-room anti-spoof tuning + collapsed orb rejection badge, and non-PII [deepdive-timing] telemetry',
   'v1.5.6 Fast Calibrated Conversational Voice, Speaker Voiceprint Anti-Spoof, WASAPI Peak Meter, Post-Click Verification, Anti-Repeat Click Guard & Verified Typing: WebRTC AEC/NS + hysteresis VAD + silence trimming, 12-dim MFCC/F0 voiceprint with 3-step first-launch calibration wizard, Windows WASAPI speaker peak detection, 12s Groq STT failover & hallucination guard, before/after click verification, duplicate click blocker, and paced/clipboard-safe verified typing',
@@ -230,8 +231,8 @@ export const DEFAULT_RELEASE_HIGHLIGHTS: string[] = [
 
 export const INITIAL_RELEASE_INFO: ResolvedReleaseInfo = {
   status: 'loading',
-  tagName: 'v1.5.8',
-  releaseName: 'Gemini Minis v1.5.8',
+  tagName: 'v1.5.9',
+  releaseName: 'Gemini Minis v1.5.9',
   releaseUrl: RELEASES_FALLBACK_URL,
   publishedAt: null,
   installer: null,

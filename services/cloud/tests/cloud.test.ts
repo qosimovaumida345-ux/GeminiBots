@@ -782,6 +782,58 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
     }
   });
 
+  it('skips the NIM Omni STT fallback for ogg audio (wav/mp3 only) but still calls it for wav', async () => {
+    const db = await createDatabase();
+    for (const k of Object.keys(process.env)) {
+      if (/^(?:GEMINI_API_KEY|GOOGLE_API_KEY|GROQ_API_KEY)(?:S|_\d+)?$/.test(k)) delete process.env[k];
+    }
+    delete process.env.CLOUDFLARE_ACCOUNT_ID;
+    delete process.env.CLOUDFLARE_API_TOKEN;
+    let nimCalls = 0;
+    const app = await buildCloudApp(db, {
+      verifyGoogleToken: async () => ({ email: 'oggvoice@gmail.com', name: 'Ogg Voice' }),
+      fetchFn: async (input) => {
+        const url = String(input);
+        if (url === 'https://integrate.api.nvidia.com/v1/chat/completions') {
+          nimCalls++;
+          return Response.json({
+            choices: [{ message: { content: 'Nim wav transcript' } }],
+            usage: { total_tokens: 12 },
+          });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+    try {
+      const login = (
+        await app.inject({ method: 'POST', url: '/v1/auth/google', payload: { id_token: 'tok' } })
+      ).json();
+      const oggPayload = { audio_base64: 'T2dnUw==', format: 'ogg' };
+      const oggRes = await app.inject({
+        method: 'POST',
+        url: '/v1/voice/transcribe',
+        headers: proofHeaders(login, 'POST', '/v1/voice/transcribe', oggPayload),
+        payload: oggPayload,
+      });
+      expect(oggRes.statusCode).toBe(502);
+      expect(nimCalls).toBe(0);
+
+      const wavPayload = { audio_base64: 'UklGRg==', format: 'wav' };
+      const wavRes = await app.inject({
+        method: 'POST',
+        url: '/v1/voice/transcribe',
+        headers: proofHeaders(login, 'POST', '/v1/voice/transcribe', wavPayload),
+        payload: wavPayload,
+      });
+      expect(wavRes.statusCode).toBe(200);
+      expect(wavRes.json().text).toBe('Nim wav transcript');
+      expect(nimCalls).toBe(1);
+    } finally {
+      await app.close();
+      await db.close();
+    }
+  });
+
   it('estimates fallback SSE tokens when usage is omitted, resolves all Gemini 4 models, and handles voice TTS/STT + >1MiB bodies', async () => {
     const db = await createDatabase();
     let openrouterSttFailOnce = true;

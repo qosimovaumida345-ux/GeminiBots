@@ -1111,7 +1111,7 @@ export async function dispatchMultiProviderChat(params: {
     // Only re-order providers already allowed by account, admin, quota and breaker.
     candidateProviders.sort((a,b) => Number(b === 'gemini_free') - Number(a === 'gemini_free'));
   }
-  const deadline = Date.now() + (rapid ? 11_000 : deep ? 65_000 : 30_000);
+  const deadline = Date.now() + (rapid ? 18_000 : deep ? 65_000 : 30_000);
 
   for (let pIdx = 0; pIdx < candidateProviders.length; pIdx++) {
     const provider = candidateProviders[pIdx];
@@ -1221,7 +1221,7 @@ export async function dispatchMultiProviderChat(params: {
           }
           params.signal.addEventListener('abort', onOuterAbort, { once: true });
         }
-        const attemptTimeoutMs = Math.min(remaining, params.firstOutputTimeoutMs ?? Infinity, rapid ? 4500 : deep ? 18_000 : 12_000);
+        const attemptTimeoutMs = Math.min(remaining, params.firstOutputTimeoutMs ?? Infinity, rapid ? 8500 : deep ? 18_000 : 12_000);
         const attemptTimer = setTimeout(() => {
           attemptController.abort(new Error(`Upstream attempt timed out after ${attemptTimeoutMs}ms`));
         }, attemptTimeoutMs);
@@ -1231,6 +1231,8 @@ export async function dispatchMultiProviderChat(params: {
         try {
           const isVertexKey = provider === 'gemini_free' && isVertexExpressKey(apiKey);
           const wantsStream = params.body.stream === true;
+          const useNativeGemini =
+            provider === 'gemini_free' && (isVertexKey || (rapid && !env.GEMINI_OPENAI_BASE_URL));
           const endpoint = isVertexKey ? 'vertex/chat' : 'studio/chat';
           let activeModel = modelId;
           if (rapid && provider === 'gemini_free' && !usableOverride) {
@@ -1240,14 +1242,31 @@ export async function dispatchMultiProviderChat(params: {
           }
           let resp: Response;
 
-          if (isVertexKey) {
-            const vertexCandidates = rapid ? [activeModel] : [
+          if (useNativeGemini) {
+            const vertexCandidates = !isVertexKey || rapid ? [activeModel] : [
               modelId,
               ...VERTEX_EXPRESS_FALLBACK_MODELS.filter((m) => m !== modelId),
             ];
-            const vertexBody = JSON.stringify(
-              openAiChatBodyToGeminiGenerateContent(providerBody),
-            );
+            const nativeGeminiBody = openAiChatBodyToGeminiGenerateContent({
+              ...providerBody,
+              ...(deepdive ? { deepdive: true } : {}),
+              ...(rapid ? { reasoning_effort: 'off' } : {}),
+            });
+            const vertexBody = JSON.stringify(nativeGeminiBody);
+            let vertexBodyNoThinking: string | null = null;
+            const getBodyWithoutThinking = () => {
+              if (vertexBodyNoThinking === null) {
+                const clone: Record<string, unknown> = { ...nativeGeminiBody };
+                const gc = clone.generationConfig;
+                if (gc && typeof gc === 'object') {
+                  const { thinkingConfig: _drop, ...restCfg } = gc as Record<string, unknown>;
+                  if (Object.keys(restCfg).length > 0) clone.generationConfig = restCfg;
+                  else delete clone.generationConfig;
+                }
+                vertexBodyNoThinking = JSON.stringify(clone);
+              }
+              return vertexBodyNoThinking;
+            };
             resp = new Response('Vertex Express model unavailable', { status: 404 });
             for (const vModel of vertexCandidates) {
               activeModel = vModel;
@@ -1255,15 +1274,23 @@ export async function dispatchMultiProviderChat(params: {
                 stream: wantsStream,
                 env,
               });
-              resp = await params.fetchFn(vertexUrl, {
-                method: 'POST',
-                headers: {
-                  'x-goog-api-key': apiKey,
-                  'Content-Type': 'application/json',
-                },
-                body: vertexBody,
-                signal: attemptController.signal,
-              });
+              const sendNative = (bodyText: string) =>
+                params.fetchFn(vertexUrl, {
+                  method: 'POST',
+                  headers: {
+                    'x-goog-api-key': apiKey,
+                    'Content-Type': 'application/json',
+                  },
+                  body: bodyText,
+                  signal: attemptController.signal,
+                });
+              resp = await sendNative(vertexBody);
+              if (resp.status === 400 && vertexBody !== getBodyWithoutThinking()) {
+                const errText = await resp.clone().text().catch(() => '');
+                if (/thinking(?:Config|Level|_config|_level)/i.test(errText)) {
+                  resp = await sendNative(getBodyWithoutThinking());
+                }
+              }
               if (resp.status !== 404) {
                 break;
               }
@@ -1288,7 +1315,7 @@ export async function dispatchMultiProviderChat(params: {
           }
           let checked: CheckedResponse | null = null;
           if (resp.ok) {
-            const normalizedResp = isVertexKey
+            const normalizedResp = useNativeGemini
               ? wantsStream
                 ? createVertexSseToOpenAiResponse(resp, activeModel)
                 : Response.json(

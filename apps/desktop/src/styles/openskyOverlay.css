@@ -15,8 +15,8 @@
   --dd-radius-control: 8px;
   --dd-size-label: 14px;
   --dd-size-answer: 15px;
-  --dd-motion-quick: 200ms;
-  --dd-motion-arrive: 360ms;
+  --dd-motion-quick: 180ms;
+  --dd-motion-arrive: 200ms;
   --dd-ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
@@ -129,18 +129,21 @@
 }
 
 .dd-svg-halo {
+  animation: dd-stroke-draw 280ms var(--dd-ease-out) forwards;
   fill: none;
-  stroke: rgba(3, 12, 28, 0.72);
+  stroke: rgba(3, 12, 28, 0.45);
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
   stroke-linecap: round;
   stroke-linejoin: round;
-  stroke-width: 7.5;
+  stroke-width: 6.5;
   pointer-events: none;
 }
 
 .dd-svg-line,
 .dd-svg-arrow,
 .dd-svg-circle {
-  animation: dd-stroke-draw 420ms var(--dd-ease-out) forwards;
+  animation: dd-stroke-draw 280ms var(--dd-ease-out) forwards;
   fill: none;
   filter: drop-shadow(0 0 6px var(--dd-glow)) drop-shadow(0 0 1.5px var(--dd-outline));
   pointer-events: none;
@@ -153,7 +156,7 @@
 }
 
 .dd-svg-circle {
-  animation-duration: 500ms;
+  animation-duration: 340ms;
   stroke-width: 3.2;
 }
 
@@ -312,17 +315,18 @@
 
 .dd-orb-wave {
   animation: dd-orb-wave-expand 1.6s cubic-bezier(0.2, 0.7, 0.25, 1) infinite;
-  border: 2px solid rgba(56, 189, 248, 0.72);
+  background: radial-gradient(circle, rgba(96, 214, 255, 0.42) 0%, rgba(56, 189, 248, 0.16) 58%, transparent 76%);
+  border: none;
   border-radius: 999px;
-  box-shadow: 0 0 12px rgba(56, 189, 248, 0.38);
-  inset: -6px;
+  inset: -10px;
   pointer-events: none;
   position: absolute;
+  z-index: -1;
 }
 
 .dd-orb-wave.is-delay {
   animation-delay: 0.8s;
-  border-color: rgba(155, 227, 251, 0.56);
+  background: radial-gradient(circle, rgba(168, 240, 255, 0.36) 0%, rgba(56, 189, 248, 0.1) 58%, transparent 76%);
 }
 
 .dd-orb-pulse-ring {
@@ -407,6 +411,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .dd-mark,
+  .dd-svg-halo,
   .dd-svg-line,
   .dd-svg-arrow,
   .dd-svg-circle,

@@ -1136,6 +1136,8 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
 
     const tryNimOmniStt = async () => {
       if (nimKeys.length === 0) return null;
+      // NIM Omni accepts only wav/mp3 input_audio; ogg would burn ~3s on an HTTP 400.
+      if (fmt.toLowerCase() === 'ogg') return null;
       const nimBaseUrl = getProviderBaseUrl('nvidia_nim');
       const candidateNimKeys = nimKeyPool.getCandidateKeys(nimKeys);
       for (const nimKey of body.deepdive ? candidateNimKeys.slice(0,2) : candidateNimKeys) {

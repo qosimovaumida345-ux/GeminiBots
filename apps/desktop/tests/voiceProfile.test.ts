@@ -127,10 +127,12 @@ describe('voiceProfile pure TS DSP anti-spoof & enrollment', () => {
     expect(accepted.channelCompat).toBeGreaterThan(0.8);
 
     // Loud PC/call audio rejects quiet operator speech as system_audio_bleed.
+    // An idle comm session with zero loopback audio must NOT tighten thresholds.
     const soft = { ...sameQuiet, speechRms: 0.0035 };
     expect(verifySpeakerAgainstProfile(soft, profile, { systemAudioPeak: 0.06, durationMs: 320 }).accepted).toBe(true);
     expect(verifySpeakerAgainstProfile(soft, profile, { systemAudioPeak: 0.2 }).reason).toBe('system_audio_bleed');
-    expect(verifySpeakerAgainstProfile(soft, profile, { commActive: true }).reason).toBe('system_audio_bleed');
+    expect(verifySpeakerAgainstProfile(soft, profile, { commActive: true, systemAudioPeak: 0 }).accepted).toBe(true);
+    expect(verifySpeakerAgainstProfile(soft, profile, { commActive: true, systemAudioPeak: 0.08 }).reason).toBe('system_audio_bleed');
 
     // Pure broadband white noise rejected as non_speech regardless of profile.
     const noiseFeat = extractVoiceFeatures(synthWhiteNoise(0.6, 0.08));
@@ -156,10 +158,10 @@ describe('voiceProfile pure TS DSP anti-spoof & enrollment', () => {
     expect(subtleMismatch.accepted).toBe(false);
     expect(subtleMismatch.reason).toBe('speaker_mismatch');
 
-    // Speaker bleed when systemAudioPeak >= 0.10 or windowMaxPeak >= 0.10 enforces score >= 0.74 & energy >= 1.2 * startThreshold.
+    // Speaker bleed when systemAudioPeak >= 0.14 or windowMaxPeak >= 0.14 enforces score >= 0.64 & energy >= 1.15 * startThreshold.
     const quietBleed = extractVoiceFeatures(synthVoice({ f0Hz: 132, amplitude: 0.012, tilt: 0.66 }));
     const bleedWhilePlaying = verifySpeakerAgainstProfile(quietBleed, profile, {
-      systemAudioPeak: 0.14,
+      systemAudioPeak: 0.16,
     });
     expect(bleedWhilePlaying.accepted).toBe(false);
     expect(bleedWhilePlaying.reason).toBe('system_audio_bleed');
@@ -171,17 +173,55 @@ describe('voiceProfile pure TS DSP anti-spoof & enrollment', () => {
 
     // PC loopback echo correlation rejects as pc_audio_echo even when uncalibrated.
     expect(
-      verifySpeakerAgainstProfile(sameQuiet, null, { echoCorr: 0.52, loopbackRms: 0.02 }),
+      verifySpeakerAgainstProfile(sameQuiet, null, { echoCorr: 0.56, loopbackRms: 0.02 }),
     ).toEqual({ accepted: false, score: 0, reason: 'pc_audio_echo' });
     expect(
-      verifySpeakerAgainstProfile(sameQuiet, profile, { echoCorr: 0.40, commActive: true, loopbackRms: 0.009 }),
+      verifySpeakerAgainstProfile(sameQuiet, profile, { echoCorr: 0.48, commActive: true, loopbackRms: 0.012 }),
     ).toEqual({ accepted: false, score: 0, reason: 'pc_audio_echo' });
     expect(
-      verifySpeakerAgainstProfile(sameQuiet, profile, { echoCorr: 0.42, commActive: false, loopbackRms: 0.02 }).accepted,
+      verifySpeakerAgainstProfile(sameQuiet, profile, { echoCorr: 0.50, commActive: false, loopbackRms: 0.02 }).accepted,
     ).toBe(true);
   });
 
-  it('rejects synthetic telephony-band phone speaker audio as external_speaker', () => {
+  it('never false-rejects laptop microphones or cross-language English/Uzbek speech from the same operator', () => {
+    const profile = buildVoiceProfile(0.0028, [
+      extractVoiceFeatures(synthVoice({ f0Hz: 130, amplitude: 0.09, tilt: 0.66 })),
+    ]);
+
+    // Uncalibrated laptop mic with band-limited telephony ratio must NOT be rejected as external_speaker.
+    const len = Math.round(SAMPLE_RATE * 0.55);
+    const laptopClip = new Float32Array(len);
+    for (let i = 0; i < len; i += 1) {
+      const t = i / SAMPLE_RATE;
+      const env = Math.min(1, i / 200, (len - i) / 200);
+      laptopClip[i] =
+        env *
+        0.11 *
+        (0.32 * Math.sin(2 * Math.PI * 450 * t) +
+          0.28 * Math.sin(2 * Math.PI * 900 * t) +
+          0.22 * Math.sin(2 * Math.PI * 1350 * t) +
+          0.18 * Math.sin(2 * Math.PI * 1800 * t) +
+          0.12 * Math.sin(2 * Math.PI * 2250 * t));
+    }
+    const laptopFeat = extractVoiceFeatures(laptopClip);
+    expect(verifySpeakerAgainstProfile(laptopFeat, null, { durationMs: 550 }).accepted).toBe(true);
+
+    // Calibrated profile with weak low-end (< 0.08) is also a laptop mic and must NOT false-reject.
+    const weakLowProfile: DeepDiveVoiceProfile = { ...profile, lowBandRatio: 0.05 };
+    expect(verifySpeakerAgainstProfile(laptopFeat, weakLowProfile, { durationMs: 550 }).reason).not.toBe(
+      'external_speaker',
+    );
+
+    // Cross-language utterance (shifted pitch + slight timbre shift across Uzbek/English) stays accepted.
+    const crossLang = extractVoiceFeatures(
+      synthVoice({ f0Hz: 148, amplitude: 0.075, tilt: 0.72, formantBias: 0.15 }),
+    );
+    const crossRes = verifySpeakerAgainstProfile(crossLang, profile, { systemAudioPeak: 0 });
+    expect(crossRes.accepted).toBe(true);
+    expect(crossRes.reason).toBe('ok');
+  });
+
+  it('rejects synthetic telephony-band phone speaker audio only when calibrated profile has real low-end', () => {
     // Harmonics strictly inside 300-3400 Hz (450, 900, 1350, 1800, 2250, 2700 Hz).
     const len = Math.round(SAMPLE_RATE * 0.55);
     const phoneClip = new Float32Array(len);
@@ -198,12 +238,12 @@ describe('voiceProfile pure TS DSP anti-spoof & enrollment', () => {
           0.12 * Math.sin(2 * Math.PI * 2250 * t));
     }
     const phoneFeat = extractVoiceFeatures(phoneClip);
-    expect(phoneFeat.telephonyBandRatio).toBeGreaterThanOrEqual(0.91);
-    expect(phoneFeat.lowBandRatio).toBeLessThan(0.032);
-    expect(phoneFeat.highBandRatio).toBeLessThan(0.035);
+    expect(phoneFeat.telephonyBandRatio).toBeGreaterThanOrEqual(0.95);
+    expect(phoneFeat.lowBandRatio).toBeLessThan(0.02);
+    expect(phoneFeat.highBandRatio).toBeLessThan(0.02);
 
     const uncal = verifySpeakerAgainstProfile(phoneFeat, null, { durationMs: 550 });
-    expect(uncal).toEqual({ accepted: false, score: 0.15, reason: 'external_speaker' });
+    expect(uncal.accepted).toBe(true);
 
     const profile = buildVoiceProfile(0.0028, [
       extractVoiceFeatures(synthVoice({ f0Hz: 130, amplitude: 0.09, tilt: 0.66 })),

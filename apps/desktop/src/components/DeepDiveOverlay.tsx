@@ -682,7 +682,7 @@ export const DeepDiveOverlay: React.FC<DeepDiveOverlayProps> = ({
         : 44;
       svgElements.push(
         <g key={key} className="dd-svg-mark-group">
-          <ellipse className="dd-svg-halo" cx={cx} cy={cy} rx={rx} ry={ry} />
+          <ellipse className="dd-svg-halo" cx={cx} cy={cy} rx={rx} ry={ry} pathLength={1} />
           <ellipse
             className="dd-svg-circle"
             data-testid="dd-annotation-circle"
@@ -723,7 +723,7 @@ export const DeepDiveOverlay: React.FC<DeepDiveOverlayProps> = ({
       }
       svgElements.push(
         <g key={key} className="dd-svg-mark-group">
-          <line className="dd-svg-halo" x1={seg.x1} y1={seg.y1} x2={seg.x2} y2={seg.y2} />
+          <line className="dd-svg-halo" x1={seg.x1} y1={seg.y1} x2={seg.x2} y2={seg.y2} pathLength={1} />
           <line
             className={isArrow ? 'dd-svg-arrow' : 'dd-svg-line'}
             data-testid={isArrow ? 'dd-annotation-arrow' : 'dd-annotation-line'}

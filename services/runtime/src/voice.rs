@@ -572,7 +572,7 @@ pub async fn transcribe_with_policy(
                     .send()
                     .await;
                 if let Ok(ref r) = resp_res {
-                    if !deepdive && matches!(r.status().as_u16(), 401 | 403) {
+                    if matches!(r.status().as_u16(), 401 | 403) {
                         if let Ok(new_jwt) = force_refresh_cloud_access_token(db).await {
                             jwt = new_jwt;
                             let proof_headers_retry = build_cloud_proof_headers(
@@ -583,6 +583,7 @@ pub async fn transcribe_with_policy(
                             );
                             resp_res = client
                                 .post(&cloud_stt_url)
+                                .timeout(Duration::from_secs(if deepdive { 15 } else { 95 }))
                                 .headers(proof_headers_retry)
                                 .header(AUTHORIZATION, format!("Bearer {jwt}"))
                                 .header(CONTENT_TYPE, "application/json")

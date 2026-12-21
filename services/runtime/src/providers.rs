@@ -3372,7 +3372,7 @@ where
                         }
                     })?;
 
-                if !deepdive && effective_kind == "gemini_cloud" && !refreshed_cloud_auth {
+                if effective_kind == "gemini_cloud" && !refreshed_cloud_auth {
                     let code_u16 = r.status().as_u16();
                     if code_u16 == 401 {
                         refreshed_cloud_auth = true;

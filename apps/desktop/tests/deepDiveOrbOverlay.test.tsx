@@ -480,7 +480,7 @@ describe('DeepDive orb & OpenSky overlay integration', () => {
         }}
       />,
     );
-    expect(modelHtml).toContain('skydive-orbit-arc');
+    expect(modelHtml).not.toContain('skydive-orbit-arc');
     expect(modelHtml).toContain('skydive-core-sheen');
     expect(modelHtml).toContain('state-model');
     expect(modelHtml).not.toContain('data-testid="deepdive-orb-wave"');
