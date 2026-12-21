@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.5.10] - 2026-12-22
+
+### Added
+- **Explicit Session Setup, Language Priority & Permission Flow (`DeepDiveSetup.tsx`, `DeepDiveWindow.tsx`, `deepdive.rs`, `voice.rs`, `app.ts`)**: Every DeepDive launch opens the neutral dark zinc setup card asking for primary spoken language (`uz`/`ru`/`en` accessible `radiogroup` pills, zero native `<select>`), mixed-language chips, required session-only screen consent, and optional microphone consent. Runtime `command()` enforces `screen_consent` on `start`/`voice_turn` and `voice_consent` on `audio`/`voice_turn` before prefetch, quota, or STT; `spoken_languages` flows cleanly through `transcribe_with_languages` to Gemini & Whisper STT.
+- **Physical-Hotspot Rounded Skydive Agent Pointer (`DeepDiveOverlay.tsx`, `deepDive.css`, `deepdive.rs`, `deepDive.ts`)**: Pins the plump, rounded `#050608` / `2.6px #ffffff`-outlined Skydive SVG cursor (`dd-agent-pointer`, `viewBox="-4 -4 34 34"`, zero sharp tips or dangling badge) directly to physical `cursor_px` with a crisp white click ripple (`dd-agent-press`), flipping artwork cleanly at monitor edges without moving the tip hotspot. Added `?dd_preview=agent_pointer&dd_pulse=1` visual verification preview.
+
+### Fixed
+- **Verified Physical Click Dispatch & Focus/Popup Safety (`deepdive.rs`, `computer_use.rs`)**: Replaced `dispatch_three_tier_click` (removed 48px sibling UIA snapping and queued `PostMessage` false-positives) with `dispatch_verified_click` verifying exact target ownership/PID (preserving dynamic window titles like Chrome tabs and Telegram unread counts, plus titleless popup menus of visible allowed PIDs), added `70ms` post-activation settle before `pre` snapshot, added `still_at_target` `GetCursorPos` checks before button-down and second click of `double_click`, verified focus before `execute_verified_type` and native `Enter`, and dropped redundant `250ms` settle after verified clicks.
+- **Unified `VAD_CUT_IN_MS=420` Barge-In & Parallel Local Prep (`voiceRecorder.ts`, `DeepDiveWindow.tsx`, `deepdive_latency.rs`)**: Aligned recorder `onSpeechEvidence` with the `420ms` cut-in guard (fixing silent drops on 48kHz audio), added final-clip re-evaluation when a quiet opening missed the first window, overlapped local speaker verification and Opus encoding using `prepare_ms` (no double-counting), and stored `consentRef` so async closures never read stale permissions.
+- **4-Key Multilingual Gemini STT Failover & Balanced Deadlines (`voiceStt.ts`, `app.ts`)**: Restored `maxDeepDiveAttempts = min(6, max(4, candidateKeys.length))` so all 4 configured Gemini keys are tried before Groq fallback, tuned timeouts inside Rust's 15s client budget (`11s` app, `9.5s` cascade, `5.5s` Gemini sub-deadline, `4.5s` Gemini attempt, `3.5s` Groq attempt), and kept prefetched screenshots strictly within `600ms` freshness (no extra `250ms` wait).
+- **Standalone Dark Neutral Palette & Invariant Compliance (`deepDive.css`, `DeepDiveSetup.tsx`)**: Updated `html.skydive-window-mode .deepdive` to match the neutral zinc dark theme (`rgba(24,24,27,.96)` / `#48484f`) instead of overriding back to blue, and replaced `<select>` with accessible radio buttons to satisfy repo-wide desktop UI invariants.
+
 ## [1.5.9] - 2026-12-21
 
 ### Fixed

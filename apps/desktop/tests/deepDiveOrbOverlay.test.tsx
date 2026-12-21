@@ -356,6 +356,7 @@ describe('DeepDive orb & OpenSky overlay integration', () => {
       client: mockClient,
       id: 't1',
       lang: 'uz',
+      consent: { languages: ['uz', 'ru'], microphone: true },
       wavBase64: 'UklGRg==',
       hwnd: 123,
       profile: '',
@@ -374,8 +375,30 @@ describe('DeepDive orb & OpenSky overlay integration', () => {
     expect(heardTranscript).toBe('Robloxni och');
     expect(submittingCount).toBe(1);
     expect(calls).toEqual([
-      { op: 'audio', payload: { id: 't1', lang: 'uz', audio: 'UklGRg==' } },
-      { op: 'start', payload: { id: 't1', text: 'Robloxni och', source: 'voice_auto', hwnd: 123, profile: '' } },
+      {
+        op: 'audio',
+        payload: {
+          id: 't1',
+          lang: 'uz',
+          audio: 'UklGRg==',
+          voice_consent: true,
+          screen_consent: true,
+          spoken_languages: ['uz', 'ru'],
+        },
+      },
+      {
+        op: 'start',
+        payload: {
+          id: 't1',
+          text: 'Robloxni och',
+          source: 'voice_auto',
+          hwnd: 123,
+          profile: '',
+          voice_consent: true,
+          screen_consent: true,
+          spoken_languages: ['uz', 'ru'],
+        },
+      },
     ]);
 
     calls.length = 0;
@@ -667,5 +690,68 @@ describe('DeepDive orb & OpenSky overlay integration', () => {
     expect(bleedVerdict.reason).toBe('system_audio_bleed');
     expect(ops).toEqual(['audio_meter']);
     expect(ops).not.toContain('audio');
+  });
+
+  it('renders agent_pointer preview with rounded Skydive pointer, click ripple, no dangling badge, and corner flip pinned to hotspot', () => {
+    const preview = readDeepDivePreviewFromSearch(
+      '?window=computer-overlay&dd_preview=agent_pointer&dd_pulse=1&dd_click_at_ms=20000',
+    );
+    expect(preview).toEqual({
+      id: 'agent_pointer',
+      text: '',
+      x: 560,
+      y: 420,
+      orb: true,
+      follow: true,
+      orb_state: 'action',
+      status_label: 'Working',
+      pulse: true,
+      click_at_ms: 20000,
+    });
+
+    const normalHtml = renderToStaticMarkup(
+      <DeepDiveOverlay
+        viewport={{ width: 1000, height: 500, scaleFactor: 1 }}
+        nowMs={20_120}
+        initialPayload={preview}
+      />,
+    );
+    expect(normalHtml).toContain('data-testid="deepdive-agent-pointer"');
+    expect(normalHtml).toContain('translate3d(560px,210px,0)');
+    expect(normalHtml).toContain('scale(1,1)');
+    expect(normalHtml).toContain('viewBox="-4 -4 34 34"');
+    expect(normalHtml).toContain('fill="#050608"');
+    expect(normalHtml).toContain('stroke="#ffffff"');
+    expect(normalHtml).toContain('stroke-width="2.6"');
+    expect(normalHtml).toContain('stroke-linejoin="round"');
+    expect(normalHtml).toContain('stroke-linecap="round"');
+    expect(normalHtml).toContain('C -0.2 3.1 2.8 -0.4 7.2 1.2');
+    expect(normalHtml).not.toContain('dd-agent-sign');
+    expect(normalHtml).toContain('dd-agent-press');
+    expect(normalHtml).toContain('is-pressed');
+
+    const cornerHtml = renderToStaticMarkup(
+      <DeepDiveOverlay
+        viewport={{ width: 1000, height: 500, scaleFactor: 1 }}
+        nowMs={20_120}
+        initialPayload={{
+          id: 'agent_corner',
+          text: '',
+          x: 990,
+          y: 980,
+          orb: true,
+          follow: true,
+          orb_state: 'action',
+          status_label: 'Working',
+          pulse: false,
+          click_at_ms: null,
+        }}
+      />,
+    );
+    expect(cornerHtml).toContain('data-testid="deepdive-agent-pointer"');
+    expect(cornerHtml).toContain('translate3d(990px,490px,0)');
+    expect(cornerHtml).toContain('scale(-1,-1)');
+    expect(cornerHtml).not.toContain('dd-agent-sign');
+    expect(cornerHtml).not.toContain('dd-agent-press');
   });
 });

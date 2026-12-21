@@ -10,6 +10,8 @@ pub(super) struct Timing {
     pub vad_ms: u64,
     pub gate_ms: u64,
     pub encode_ms: u64,
+    // Elapsed wall time when the local speaker check and Opus overlap.
+    pub prepare_ms: Option<u64>,
     pub upload_bytes: usize,
     pub stt_ms: Option<u128>,
     pub stt_provider: Option<String>,
@@ -31,7 +33,7 @@ pub(super) struct Timing {
 impl Timing {
     pub fn elapsed(&self) -> Option<u128> {
         self.start.map(|s| {
-            s.elapsed().as_millis() + u128::from(self.vad_ms + self.gate_ms + self.encode_ms)
+            s.elapsed().as_millis() + u128::from(self.vad_ms + self.prepare_ms.unwrap_or(self.gate_ms + self.encode_ms))
         })
     }
     pub fn finish(&mut self) {
@@ -150,5 +152,44 @@ mod tests {
             assert!(!acceptable_speech(s, 950))
         }
         assert!(acceptable_speech("Chrome'ni och, потом scroll down", 1230));
+    }
+    #[test]
+    fn timing_elapsed_prefers_prepare_ms_without_double_counting() {
+        let none_timing = Timing {
+            vad_ms: 120,
+            gate_ms: 300,
+            encode_ms: 200,
+            prepare_ms: Some(340),
+            ..Default::default()
+        };
+        assert_eq!(none_timing.elapsed(), None);
+
+        let overlapped = Timing {
+            start: Some(Instant::now()),
+            vad_ms: 120,
+            gate_ms: 300,
+            encode_ms: 200,
+            prepare_ms: Some(340),
+            ..Default::default()
+        };
+        let overlapped_ms = overlapped.elapsed().expect("start is set");
+        assert!(
+            (460..600).contains(&overlapped_ms),
+            "expected ~460ms (vad_ms + prepare_ms), got {overlapped_ms}"
+        );
+
+        let sequential = Timing {
+            start: Some(Instant::now()),
+            vad_ms: 120,
+            gate_ms: 300,
+            encode_ms: 200,
+            prepare_ms: None,
+            ..Default::default()
+        };
+        let sequential_ms = sequential.elapsed().expect("start is set");
+        assert!(
+            (620..1000).contains(&sequential_ms),
+            "expected ~620ms (vad_ms + gate_ms + encode_ms), got {sequential_ms}"
+        );
     }
 }

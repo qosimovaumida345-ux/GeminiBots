@@ -53,6 +53,7 @@ export type DiveState = {
   orb_state?: DeepDiveOrbState;
   status_label?: string | null;
   ai_cursor?: [number, number] | null;
+  cursor_px?: [number, number] | null;
   answer?: string;
   ink?: [number, number];
   click_at_ms?: number;
@@ -66,7 +67,7 @@ export type DiveState = {
   requests?: number;
   audio?: number;
   stt_ms?: number;
-  vad_ms?: number; gate_ms?: number; encode_ms?: number; upload_bytes?: number;
+  vad_ms?: number; gate_ms?: number; encode_ms?: number; prepare_ms?: number; upload_bytes?: number;
   stt_provider?: string; stt_model?: string; capture_ms?: number; uia_ms?: number;
   llm_ttft_ms?: number; llm_total_ms?: number; llm_provider?: string; llm_model?: string;
   first_answer_ms?: number; total_ms?: number;

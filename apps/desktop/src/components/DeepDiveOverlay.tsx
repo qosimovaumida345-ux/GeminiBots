@@ -41,6 +41,11 @@ const GEOMETRIC_KINDS = new Set<OverlayAnnotationKind>(['box', 'circle', 'line',
 const VALID_ORB_STATES = new Set<OrbState>(['idle', 'listening', 'model', 'action']);
 const SAFE_COLOR_RE = /^(?:#[0-9a-fA-F]{3,8}|(?:rgba?|hsla?)\([\d.,\s%]+\)|[a-zA-Z]{3,20})$/;
 
+// Plump, G1-smooth rounded Skydive pointer (no sharp corners, no skinny tail).
+// Top-left rounded nose outer stroke sits directly on SVG (0, 0) = click hotspot.
+const SKYDIVE_AGENT_CURSOR_PATH =
+  'M 1.3 7.5 C -0.2 3.1 2.8 -0.4 7.2 1.2 L 22.6 6.8 C 27.0 8.4 26.8 13.6 22.2 14.9 C 18.4 16.0 15.8 18.8 14.6 22.8 C 13.3 27.3 8.1 27.4 6.6 23.0 Z';
+
 function toRegion(raw?: string | null): OverlayRegion {
   if (raw && VALID_REGIONS.has(raw as OverlayRegion)) return raw as OverlayRegion;
   return 'top';
@@ -250,6 +255,23 @@ export function readDeepDivePreviewFromSearch(search: string): DeepDiveOverlayPa
       region: 'top',
       annotation: SKYDIVE_DEMO_MARKS[0],
       annotations: SKYDIVE_DEMO_MARKS.map((m) => ({ ...m })),
+    };
+  }
+
+  if (preview === 'agent_pointer') {
+    const pulseParam = params.get('dd_pulse');
+    const pulse = pulseParam === '1' || pulseParam === 'true';
+    return {
+      id: 'agent_pointer',
+      text: '',
+      x: parseFiniteNum(params.get('dd_x')) ?? 560,
+      y: parseFiniteNum(params.get('dd_y')) ?? 420,
+      orb: true,
+      follow: true,
+      orb_state: 'action',
+      status_label: 'Working',
+      pulse,
+      click_at_ms: pulse ? (parseFiniteNum(params.get('dd_click_at_ms')) ?? Date.now()) : null,
     };
   }
 
@@ -581,6 +603,10 @@ export const DeepDiveOverlay: React.FC<DeepDiveOverlayProps> = ({
     const orbNormX = payload.x ?? (payload.xy ? payload.xy[0] * 10 : 500);
     const orbNormY =
       payload.y ?? (payload.xy ? payload.xy[1] * 10 : primaryKind === 'answer' || hasTopAnswer ? 56 : 120);
+    // The arrow's tip stays on the actual pixel even at monitor edges.
+    // Only the artwork flips. The status pill's layout must never move the tip.
+    const hotspotX = Math.min(vw - 1, Math.max(0, normToPxX(orbNormX, vw)));
+    const hotspotY = Math.min(vh - 1, Math.max(0, normToPxY(orbNormY, vh)));
     const orbSize = 42;
     const pillPadX = statusLabel ? Math.min(48, Math.floor(vw / 4)) : 8;
     const orbX = inside(normToPxX(orbNormX, vw) - orbSize / 2, vw - orbSize, pillPadX);
@@ -608,6 +634,7 @@ export const DeepDiveOverlay: React.FC<DeepDiveOverlayProps> = ({
       statusLabel,
       heardLabel,
       showOrb,
+      hotspotX, hotspotY,
       orbSize,
       orbX,
       orbY,
@@ -617,7 +644,7 @@ export const DeepDiveOverlay: React.FC<DeepDiveOverlayProps> = ({
 
   if (!payload || !view) return null;
 
-  const { vw, vh, orbState, statusLabel, heardLabel, showOrb, orbSize, orbX, orbY, marks } = view;
+  const { vw, vh, orbState, statusLabel, heardLabel, showOrb, hotspotX, hotspotY, orbSize, orbX, orbY, marks } = view;
   const hasVisibleMarks = marks.length > 0;
   if (!showOrb && !hasVisibleMarks && !heardLabel) return null;
 
@@ -905,7 +932,35 @@ export const DeepDiveOverlay: React.FC<DeepDiveOverlayProps> = ({
         </svg>
       )}
       {domElements}
-      {showOrb && (
+      {showOrb && payload?.follow && (
+        <div
+          className="dd-agent-pointer"
+          data-testid="deepdive-agent-pointer"
+          style={{ transform: `translate3d(${hotspotX}px,${hotspotY}px,0)` }}
+        >
+          {showPulse && <span className="dd-agent-press" key={clickAtMs} />}
+          <div style={{ transform: `scale(${hotspotX > vw - 36 ? -1 : 1},${hotspotY > vh - 36 ? -1 : 1})` }}>
+            <svg
+              className={showPulse ? 'is-pressed' : ''}
+              width="34"
+              height="34"
+              viewBox="-4 -4 34 34"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path
+                d={SKYDIVE_AGENT_CURSOR_PATH}
+                fill="#050608"
+                stroke="#ffffff"
+                strokeWidth="2.6"
+                strokeLinejoin="round"
+                strokeLinecap="round"
+              />
+            </svg>
+          </div>
+        </div>
+      )}
+      {showOrb && !payload?.follow && (
         <div
           className={`dd-orb-pointer ${showPulse ? 'dd-orb-tap is-tap' : ''}`}
           data-testid="deepdive-overlay-orb"

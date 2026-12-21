@@ -553,6 +553,8 @@ export const VAD_NOISE_FLOOR_MIN = 0.002;
 export const VAD_NOISE_FLOOR_MAX = 0.018;
 export const VAD_NOISE_FLOOR_MULT = 1.65;
 export const VAD_PRE_ROLL_FRAMES = 9;
+// The recorder and the interruption guard must use the same voiced duration.
+export const VAD_CUT_IN_MS = 420;
 export const VAD_CONTINUOUS_MAX_MS = 20_000;
 
 export function updateAdaptiveNoiseFloor(current: number, rms: number, alpha = 0.08): number {
@@ -863,7 +865,7 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
       }
       lastVoiceAt = now;
       chunks.push(new Float32Array(input));
-      if (options.onSpeechEvidence && voiced === Math.ceil(sampleRate * 0.32 / input.length)) {
+      if (options.onSpeechEvidence && voiced === Math.ceil(sampleRate * VAD_CUT_IN_MS / 1000 / input.length)) {
         const recent = chunks.slice(-voiced);
         const joined = new Float32Array(recent.length * input.length);
         recent.forEach((part,i)=>joined.set(part,i*input.length));

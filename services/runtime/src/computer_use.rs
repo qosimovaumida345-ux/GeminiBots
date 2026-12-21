@@ -8165,8 +8165,12 @@ mod win32_desktop {
                         },
                     },
                 };
+                let still_at_target = || {
+                    let mut actual = POINT { x: 0, y: 0 };
+                    GetCursorPos(&mut actual) != 0 && actual.x == screen_x && actual.y == screen_y
+                };
                 let restore_orig = || {
-                    if got_orig {
+                    if got_orig && still_at_target() {
                         let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(
                             orig_pt.x, orig_pt.y,
                         );
@@ -8189,6 +8193,9 @@ mod win32_desktop {
                         restore_orig();
                         return Err(e);
                     }
+                    if !still_at_target() {
+                        return Err(anyhow!("Cancelled: cursor moved before button down"));
+                    }
                     let send_one = |flags: u32, data: u32| -> u32 {
                         let inp = make_btn(flags, data);
                         SendInput(1, &inp, std::mem::size_of::<INPUT>() as i32)
@@ -8205,6 +8212,11 @@ mod win32_desktop {
                             std::thread::sleep(Duration::from_millis(12));
                             let s2 = send_one(MOUSEEVENTF_LEFTUP, 0);
                             std::thread::sleep(Duration::from_millis(24));
+                            check_cancelled("before second button down")?;
+                            check_target_ownership()?;
+                            if !still_at_target() {
+                                return Err(anyhow!("Cancelled: cursor moved before second button down"));
+                            }
                             let s3 = send_one(MOUSEEVENTF_LEFTDOWN, 0);
                             std::thread::sleep(Duration::from_millis(12));
                             let s4 = send_one(MOUSEEVENTF_LEFTUP, 0);

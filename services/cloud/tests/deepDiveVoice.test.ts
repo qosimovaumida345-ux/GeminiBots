@@ -176,6 +176,49 @@ describe('DeepDive routing with controlled HTTP',()=>{
   expect(seen).toEqual([k1,k2,k3]);
   expect(out.result).toMatchObject({provider:'gemini-audio',model:'gemini-3.8-flash',text:mixed});
  });
+ it('fails over DeepDive Gemini STT across 4 keys (3 AQ. + 1 AIza) on 429/403/429',async()=>{
+  geminiKeyPool.reset();
+  const k1='AQ.'+'k1'.repeat(16), k2='AQ.'+'k2'.repeat(16), k3='AQ.'+'k3'.repeat(16), k4='AIza'+'k4'.repeat(15);
+  const seen:string[]=[];
+  const out=await transcribeAudioViaGemini({
+    ...clip,
+    env:{GEMINI_API_KEYS:`${k1},${k2},${k3},${k4}`},
+    fetchFn:async(_url,init)=>{
+      const key=new Headers(init?.headers).get('x-goog-api-key')??'';
+      seen.push(key);
+      if(seen.length===1) return new Response('rate limit',{status:429});
+      if(seen.length===2) return new Response('forbidden',{status:403});
+      if(seen.length===3) return new Response('rate limit',{status:429});
+      return transcript();
+    },
+  });
+  expect(seen).toEqual([k1,k2,k3,k4]);
+  expect(out.result).toMatchObject({provider:'gemini-audio',model:'gemini-3.8-flash',text:mixed});
+ });
+ it('injects spokenLanguages into Gemini prompt and sends primary hintLang to Groq fallback',async()=>{
+  geminiKeyPool.reset();groqKeyPool.reset();
+  let geminiPrompt='';
+  let groqLang:unknown=null;
+  const out=await transcribeAudioViaCloudflare({
+    ...clip,
+    hintLang:'uz',
+    spokenLanguages:['uz','ru'],
+    env:cfg,
+    fetchFn:async(url,init)=>{
+      if(String(url).includes('googleapis')){
+        const body=JSON.parse(String(init?.body));
+        geminiPrompt=String(body.contents?.[0]?.parts?.[0]?.text??'');
+        return new Response('unavailable',{status:503});
+      }
+      const form=init?.body as FormData;
+      groqLang=form.get('language');
+      return Response.json({text:"Chrome'ni och"});
+    },
+  });
+  expect(geminiPrompt).toContain('Usual spoken languages in priority order: Uzbek (Latin or Cyrillic), Russian.');
+  expect(groqLang).toBe('uz');
+  expect(out.result).toMatchObject({provider:'groq-whisper',text:"Chrome'ni och"});
+ });
  it('uses Gemini vision first on native generateContent with MINIMAL thinking and retries 400 without thinkingConfig',async()=>{
   geminiKeyPool.reset();
   const calls:Array<{url:string;genCfg:any}>=[];

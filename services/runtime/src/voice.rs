@@ -477,6 +477,17 @@ pub async fn transcribe_with_policy(
     db: &Database, audio_base64: &str, format_hint: Option<&str>,
     hint_lang: Option<&str>, deepdive: bool,
 ) -> Result<SttTranscriptionResult> {
+    transcribe_with_languages(db, audio_base64, format_hint, hint_lang, deepdive, &[]).await
+}
+
+pub(crate) async fn transcribe_with_languages(
+    db: &Database,
+    audio_base64: &str,
+    format_hint: Option<&str>,
+    hint_lang: Option<&str>,
+    deepdive: bool,
+    spoken_languages: &[&str],
+) -> Result<SttTranscriptionResult> {
     let cleaned_b64 = audio_base64
         .trim()
         .split_once("base64,")
@@ -553,12 +564,15 @@ pub async fn transcribe_with_policy(
         match ensure_cloud_access_token(db).await {
             Ok(mut jwt) => {
                 let cloud_stt_url = format!("{}/v1/voice/transcribe", cloud_base_url());
-                let body = json!({
+                let mut body = json!({
                     "audio_base64": cleaned_b64,
                     "format_hint": fmt,
                     "mime_format": fmt,
                     "hint_lang": hint_lang, "deepdive":deepdive,
                 });
+                if deepdive && !spoken_languages.is_empty() {
+                    body["spoken_languages"] = json!(spoken_languages);
+                }
                 let body_bytes = serde_json::to_vec(&body).unwrap_or_default();
                 let proof_headers =
                     build_cloud_proof_headers(db, "POST", "/v1/voice/transcribe", &body_bytes);

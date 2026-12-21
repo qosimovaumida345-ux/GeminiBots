@@ -141,7 +141,11 @@ describe('DeepDive final turn boundary', () => {
     expect(src).not.toContain('dd-target');
     expect(src).not.toContain('dd-controls');
     expect(src).not.toContain('ariaLabel="STT"');
-    expect(src).toContain("lang: 'uz'");
+    expect(src).toContain('spoken_languages');
+    expect(src).toContain("activeConsent?.languages[0] ?? 'uz'");
+    expect(src).toContain('screen_consent');
+    expect(src).toContain('voice_consent');
+    expect(src).toContain("import { DeepDiveSetup, type DiveConsent } from './DeepDiveSetup';");
     expect(src).toContain("client.deepDive('voice_turn'");
     expect(src).toContain('hwnd: 0');
     expect(src).toContain("profile: ''");

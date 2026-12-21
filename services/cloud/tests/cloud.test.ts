@@ -834,6 +834,86 @@ describe('Cloud Proxy: Google Auth, Admin Unlimited, UZS Quota Tiers, AI/Voice P
     }
   });
 
+  it('validates spoken_languages on /v1/voice/transcribe (accepts up to 3 valid codes, rejects invalid or >3 with 400)', async () => {
+    const db = await createDatabase();
+    for (const k of Object.keys(process.env)) {
+      if (/^(?:GEMINI_API_KEY|GOOGLE_API_KEY|GROQ_API_KEY)(?:S|_\d+)?$/.test(k)) delete process.env[k];
+    }
+    delete process.env.CLOUDFLARE_ACCOUNT_ID;
+    delete process.env.CLOUDFLARE_API_TOKEN;
+    process.env.GEMINI_API_KEY = 'AIza' + 'spokenlang'.repeat(3);
+
+    let seenGeminiPrompt = '';
+    const app = await buildCloudApp(db, {
+      verifyGoogleToken: async () => ({ email: 'spokenlang@gmail.com', name: 'Spoken Lang' }),
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        if (url.includes('googleapis')) {
+          const body = JSON.parse(String(init?.body));
+          seenGeminiPrompt = String(body.contents?.[0]?.parts?.[0]?.text ?? '');
+          return Response.json({
+            candidates: [{ content: { parts: [{ text: 'Salom' }] } }],
+          });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+    try {
+      const login = (
+        await app.inject({ method: 'POST', url: '/v1/auth/google', payload: { id_token: 'tok' } })
+      ).json();
+
+      const validPayload = {
+        audio_base64: 'UklGRg==',
+        format: 'wav',
+        deepdive: true,
+        spoken_languages: ['uz', 'en'],
+      };
+      const validRes = await app.inject({
+        method: 'POST',
+        url: '/v1/voice/transcribe',
+        headers: proofHeaders(login, 'POST', '/v1/voice/transcribe', validPayload),
+        payload: validPayload,
+      });
+      expect(validRes.statusCode).toBe(200);
+      expect(validRes.json().text).toBe('Salom');
+      expect(seenGeminiPrompt).toContain(
+        'Usual spoken languages in priority order: Uzbek (Latin or Cyrillic), English.',
+      );
+
+      const invalidCodePayload = {
+        audio_base64: 'UklGRg==',
+        format: 'wav',
+        spoken_languages: ['tr'],
+      };
+      const invalidCodeRes = await app.inject({
+        method: 'POST',
+        url: '/v1/voice/transcribe',
+        headers: proofHeaders(login, 'POST', '/v1/voice/transcribe', invalidCodePayload),
+        payload: invalidCodePayload,
+      });
+      expect(invalidCodeRes.statusCode).toBe(400);
+      expect(invalidCodeRes.json().error).toBe('Invalid request payload');
+
+      const tooManyPayload = {
+        audio_base64: 'UklGRg==',
+        format: 'wav',
+        spoken_languages: ['uz', 'ru', 'en', 'uz'],
+      };
+      const tooManyRes = await app.inject({
+        method: 'POST',
+        url: '/v1/voice/transcribe',
+        headers: proofHeaders(login, 'POST', '/v1/voice/transcribe', tooManyPayload),
+        payload: tooManyPayload,
+      });
+      expect(tooManyRes.statusCode).toBe(400);
+      expect(tooManyRes.json().error).toBe('Invalid request payload');
+    } finally {
+      await app.close();
+      await db.close();
+    }
+  });
+
   it('estimates fallback SSE tokens when usage is omitted, resolves all Gemini 4 models, and handles voice TTS/STT + >1MiB bodies', async () => {
     const db = await createDatabase();
     let openrouterSttFailOnce = true;

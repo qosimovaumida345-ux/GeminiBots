@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ArrowUp, AudioLines, Check, Eye, EyeOff, GripVertical, Mic, MicOff, RotateCcw, Square, X } from 'lucide-react';
+import { ArrowUp, AudioLines, Check, Eye, EyeOff, GripVertical, Settings2, Mic, MicOff, RotateCcw, Square, X } from 'lucide-react';
 import { closeSkydiveWindow, detectRuntimeConnection, isTauriEnvironment, RuntimeApiClient } from '../lib/runtime';
 import { useI18n } from '../lib/i18n';
 import {
@@ -24,6 +24,7 @@ import {
   type VoiceClipFeatures,
 } from '../lib/voiceProfile';
 import {
+  VAD_CUT_IN_MS,
   captureAmbientNoiseFloor,
   compressVoiceClip,
   startLiveVadCapture,
@@ -31,9 +32,12 @@ import {
   type RecordedVoiceClip,
 } from '../lib/voiceRecorder';
 import { SkydiveEmblem } from './SkydiveEmblem';
+import { DeepDiveSetup, type DiveConsent } from './DeepDiveSetup';
 import '../styles/deepDive.css';
 
 const labels: Record<string, string[]> = {
+  screen_permission: ['Allow screen access in setup.', 'Sozlamada ekran ruxsatini bering.', 'Разрешите доступ к экрану.'],
+  setup: ['Languages and permissions', 'Tillar va ruxsatlar', 'Языки и разрешения'],
   ready: ['Ready', 'Tayyor', 'Готово'],
   idle: ['Ready', 'Tayyor', 'Готово'],
   thinking: ['Checking…', 'Tekshiryapman…', 'Проверяю…'],
@@ -124,7 +128,7 @@ const labels: Record<string, string[]> = {
   gate_non_speech: ['Say it again', 'Qayta ayting', 'Повторите ещё раз'],
 };
 
-const CALIBRATION_SKIP_STORAGE_KEY = 'dd_calibration_skipped';
+
 
 // Internal/benign reason codes that are state signals, not user-facing errors.
 const SILENT_NOTE_REASONS = new Set([
@@ -154,7 +158,7 @@ export function humanizeBackendNote(note: string): string {
   return clean.charAt(0).toUpperCase() + clean.slice(1);
 }
 
-export const MIC_CUTIN_MIN_SAMPLES = Math.round(16000 * 0.42);
+export const MIC_CUTIN_MIN_SAMPLES = Math.round(16000 * VAD_CUT_IN_MS / 1000);
 export const MIC_CUTIN_RMS_MULT = 1.45;
 export const MIC_CUTIN_MAX_SPEECH_PEAK = 0.14;
 
@@ -211,15 +215,6 @@ function readCalibrationStepParam(): CalibrationStep {
     return 'enroll_1';
   } catch {
     return 'enroll_1';
-  }
-}
-
-function isCalibrationSkippedInSession(): boolean {
-  if (typeof window === 'undefined') return false;
-  try {
-    return window.sessionStorage.getItem(CALIBRATION_SKIP_STORAGE_KEY) === '1';
-  } catch {
-    return false;
   }
 }
 
@@ -373,6 +368,7 @@ export async function runDeepDiveVoiceTurn(params: {
   client: RuntimeApiClient;
   id: string;
   lang: string;
+  consent?: DiveConsent;
   wavBase64: string;
   packet?: {
     audio: string;
@@ -380,6 +376,7 @@ export async function runDeepDiveVoiceTurn(params: {
     vad_ms: number;
     gate_ms: number;
     encode_ms: number;
+    prepare_ms?: number;
     mic_envelope?: number[][];
   };
   durationMs?: number;
@@ -407,10 +404,15 @@ export async function runDeepDiveVoiceTurn(params: {
     onRefreshState,
     isCurrent,
   } = params;
+  const permissions = {
+    voice_consent: params.consent?.microphone === true,
+    screen_consent: !!params.consent,
+    spoken_languages: params.consent?.languages,
+  };
   if (params.packet) {
-    const next=await client.deepDive('voice_turn', {
-      id,lang,hwnd,profile,...params.packet,duration_ms:Math.round(durationMs??0)
-    },signal);
+    const next = await client.deepDive('voice_turn', {
+      id, lang, hwnd, profile, ...params.packet, ...permissions, duration_ms: Math.round(durationMs ?? 0),
+    }, signal);
     if (signal?.aborted || (isCurrent && !isCurrent())) return {kind:'noise'};
     if (next.reason === 'noise') return {kind:'noise'};
     if (!next.id) {
@@ -436,13 +438,13 @@ export async function runDeepDiveVoiceTurn(params: {
     return null;
   };
 
-  let res = await client.deepDive('audio', { id: activeId, lang, audio: wavBase64 }, signal);
+  let res = await client.deepDive('audio', { id: activeId, lang, audio: wavBase64, ...permissions }, signal);
   if (isCurrent && !isCurrent()) return { kind: 'noise' };
   if (res.reason === 'stale') {
     const freshId = await refreshTurnId();
     if (isCurrent && !isCurrent()) return { kind: 'noise' };
     if (freshId) {
-      res = await client.deepDive('audio', { id: freshId, lang, audio: wavBase64 }, signal);
+      res = await client.deepDive('audio', { id: freshId, lang, audio: wavBase64, ...permissions }, signal);
       if (isCurrent && !isCurrent()) return { kind: 'noise' };
     }
   }
@@ -469,6 +471,7 @@ export async function runDeepDiveVoiceTurn(params: {
   let started = await client.deepDive(
     'start',
     {
+      ...permissions,
       id: activeId,
       text: cleanText,
       source: 'voice_auto',
@@ -485,6 +488,7 @@ export async function runDeepDiveVoiceTurn(params: {
       started = await client.deepDive(
         'start',
         {
+          ...permissions,
           id: freshId,
           text: cleanText,
           source: 'voice_auto',
@@ -546,7 +550,10 @@ export function DeepDiveWindow({
   const [voice, setVoice] = useState('');
   const [heardText, setHeardText] = useState('');
   const [gateNotice, setGateNotice] = useState('');
-  const [micMuted, setMicMuted] = useState(false);
+  // Only language preferences persist. Reopening the assistant requires a new grant.
+  const [consent, setConsent] = useState<DiveConsent | null>(null);
+  const [setupOpen, setSetupOpen] = useState(!initialState && !previewCalibrate);
+  const [micMuted, setMicMuted] = useState(!initialState);
   const [micGeneration, setMicGeneration] = useState(0);
   const [review, setReview] = useState('');
   const [hint, setHint] = useState(initialHint);
@@ -591,7 +598,8 @@ export function DeepDiveWindow({
   const timer = useRef<number | undefined>(undefined);
   const audio = useRef<AbortController | null>(null);
   const down = useRef<[number, number]>([0, 0]);
-  const micMutedRef = useRef(false);
+  const consentRef = useRef(consent);
+  const micMutedRef = useRef(micMuted);
   const calibrationOpenRef = useRef(calibrationOpen);
   const clientRef = useRef(client);
   const visibleRef = useRef(visible);
@@ -605,6 +613,7 @@ export function DeepDiveWindow({
   phaseRef.current=state.phase;
   const fatal = isFatalVoiceReason(hint) || isFatalVoiceReason(state.reason);
 
+  consentRef.current = consent;
   clientRef.current = client;
   visibleRef.current = visible;
   stateIdRef.current = state.id;
@@ -703,7 +712,10 @@ export function DeepDiveWindow({
     setCalibrationStep(previewCalibrate ? readCalibrationStepParam() : 'idle');
     setCalError('');
     setCalBusy(false);
-    setMicMutedSync(false);
+    consentRef.current = null;
+    setConsent(null);
+    setSetupOpen(!initialState && !previewCalibrate);
+    setMicMutedSync(true);
     expand(previewCalibrate ? true : (initialExpanded ?? !isTauriEnvironment()));
     setMark(null);
     stopMic();
@@ -838,36 +850,31 @@ export function DeepDiveWindow({
     }
   }, [state.answer, state.phase]);
 
-  // First-launch voice profile lookup & auto-open Calibration Wizard when unset.
+  // Load an existing profile only after the session microphone grant.
   useEffect(() => {
-    if (initialState || onClose || !visible || !client || voiceProfileCheckedRef.current) return;
-    voiceProfileCheckedRef.current = true;
+    if (!consent?.microphone || setupOpen || !visible || !client || voiceProfileCheckedRef.current) return;
     let live = true;
     void client
       .deepDive('voice_profile_get')
       .then((res) => {
         if (!live) return;
+        voiceProfileCheckedRef.current = true;
         const maybeProfile = (res as { profile?: unknown } | null)?.profile ?? null;
         if (isValidVoiceProfile(maybeProfile)) {
           voiceProfileRef.current = maybeProfile;
           setVoiceProfile(maybeProfile);
+          const threshold = resolveVoiceStartThreshold(maybeProfile.startThreshold);
           mic.current?.setDynamicThresholds({
-            startThreshold: maybeProfile.startThreshold,
-            continueThreshold: maybeProfile.continueThreshold,
+            startThreshold: threshold,
+            continueThreshold: threshold * .52,
           });
-        } else if (!isCalibrationSkippedInSession()) {
-          setCalibrationOpen(true);
-          expand(true);
-          setCalibrationStep('idle');
         }
       })
       .catch(() => {
-        // Leave warm mic running with defaults if older runtime lacks voice_profile_get
+        if (live) setHint('unverified');
       });
-    return () => {
-      live = false;
-    };
-  }, [initialState, onClose, visible, client]);
+    return () => { live = false; };
+  }, [visible, client, consent, setupOpen]);
 
   // Load persisted screen-share / recording visibility (defaults to true) and sync Tauri affinity.
   useEffect(() => {
@@ -953,9 +960,12 @@ export function DeepDiveWindow({
           if (activeClient) {
             setCalBusy(true);
             try {
+              const activeConsent = consentRef.current;
               const stt = await activeClient.deepDive('audio', {
                 id: stateIdRef.current || '',
-                lang: 'uz',
+                lang: activeConsent?.languages[0] ?? 'uz',
+                spoken_languages: activeConsent?.languages,
+                voice_consent: activeConsent?.microphone === true,
                 audio: clip.wavBase64,
               });
               if (calEpoch.current === postStopTag) {
@@ -986,6 +996,10 @@ export function DeepDiveWindow({
   };
 
   const startCalibrationFlow = async () => {
+    if (!consentRef.current?.microphone || setupOpen || micMutedRef.current) {
+      setSetupOpen(true);
+      return;
+    }
     stopCalibrationMic();
     pauseWarmMic();
     setCalibrationOpen(true);
@@ -1026,9 +1040,6 @@ export function DeepDiveWindow({
         startThreshold: calDraftProfile.startThreshold,
         continueThreshold: calDraftProfile.continueThreshold,
       });
-      try {
-        window.sessionStorage.removeItem(CALIBRATION_SKIP_STORAGE_KEY);
-      } catch {}
       stopCalibrationMic();
       setCalibrationOpen(false);
       calibrationOpenRef.current = false;
@@ -1046,9 +1057,6 @@ export function DeepDiveWindow({
 
   const skipCalibration = () => {
     stopCalibrationMic();
-    try {
-      window.sessionStorage.setItem(CALIBRATION_SKIP_STORAGE_KEY, '1');
-    } catch {}
     setCalibrationOpen(false);
     calibrationOpenRef.current = false;
     setCalibrationStep('idle');
@@ -1098,7 +1106,7 @@ export function DeepDiveWindow({
 
   const command = async (op: string) => {
     if (!client || (!state.id && op !== 'stop')) return;
-    if (sending && op !== 'stop') return;
+    if (op !== 'stop' && (sending || setupOpen || !consent)) return;
     const tag = ++epoch.current;
     if (op === 'stop') {
       audio.current?.abort();
@@ -1156,6 +1164,7 @@ export function DeepDiveWindow({
     try {
       const payload = {
         id: state.id,
+        screen_consent: !!consent,
         text: draft,
         source: review ? 'voice_reviewed' : 'typed',
         hwnd: 0,
@@ -1198,7 +1207,8 @@ export function DeepDiveWindow({
     const esc = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !e.repeat && visible && !document.querySelector('[role=listbox]')) {
         e.preventDefault();
-        void command('stop');
+        if (setupOpen) void close();
+        else void command('stop');
       }
     };
     window.addEventListener('keydown', esc);
@@ -1225,6 +1235,7 @@ export function DeepDiveWindow({
     const activeClient = clientRef.current;
     const activeId = stateIdRef.current;
     if (
+      !consent?.microphone || setupOpen ||
       !activeClient ||
       !visibleRef.current ||
       !activeId ||
@@ -1349,10 +1360,25 @@ export function DeepDiveWindow({
           }
         },
         onSpeechCommit: async (clip) => {
-          const myCommit=++committedSeq;
-          if(interrupt) await interrupt;
-          if(!alive()||myCommit!==committedSeq)return;
-          if(working()) {
+          const myCommit = ++committedSeq;
+          const committedPhrase = phrase;
+          if (interrupt) await interrupt;
+          if (!alive() || myCommit !== committedSeq) return;
+          // A quiet opening can miss the first evidence window. Re-evaluate
+          // the final clip with the same speaker and echo checks, once.
+          if (working() && !interrupt && committedPhrase === phrase &&
+              phaseRef.current !== 'approval' && clip.pcm16kSamples &&
+              (clip.durationMs ?? 0) >= VAD_CUT_IN_MS &&
+              isSustainedCutInSpeech(clip.pcm16kSamples, threshold)) {
+            try {
+              await cutIn(clip.pcm16kSamples, committedPhrase);
+            } catch {
+              if (alive()) setHint('unverified');
+              return;
+            }
+          }
+          if (!alive() || myCommit !== committedSeq) return;
+          if (working()) {
             showTransientGateNotice(speechPeak>=MIC_CUTIN_MAX_SPEECH_PEAK?'system_audio_bleed':'non_speech');
             return;
           }
@@ -1360,7 +1386,7 @@ export function DeepDiveWindow({
           const turnEpoch = epoch.current;
           const gateStart = performance.now();
           const micEnvelope = clip.pcm16kSamples ? extractEnvelope10ms(clip.pcm16kSamples) : undefined;
-          const verdict = await evaluatePreUploadSpeakerGate({
+          const gate = evaluatePreUploadSpeakerGate({
             client: activeClient,
             pcm16kSamples: clip.pcm16kSamples,
             micEnvelope,
@@ -1368,6 +1394,12 @@ export function DeepDiveWindow({
             profile: voiceProfileRef.current,
             peakDuringSpeech: speechPeak,
           });
+          // Encoding is local only. No network request before the gate accepts.
+          const encodeStart = performance.now();
+          const encoded = compressVoiceClip(clip).then(packed => ({
+            ...packed, encode_ms: Math.round(performance.now() - encodeStart),
+          }));
+          const verdict = await gate;
           // Only a newer *committed* utterance supersedes this one; background noise that fires
           // onSpeechStart during the gate check must never discard the finished sentence.
           if (!alive() || turnEpoch !== epoch.current || myCommit !== committedSeq) return;
@@ -1381,20 +1413,21 @@ export function DeepDiveWindow({
           const abort = new AbortController();
           audio.current = abort;
           try {
-            const encodeStart = performance.now();
-            const packed = await compressVoiceClip(clip);
-            if (!alive() || turnEpoch !== epoch.current) return;
+            const packed = await encoded;
+            if (!alive() || turnEpoch !== epoch.current || myCommit !== committedSeq) return;
+            const activeConsent = consentRef.current;
             const outcome = await runDeepDiveVoiceTurn({
               packet: {
                 ...packed,
                 vad_ms: clip.vadMs ?? 0,
                 gate_ms,
-                encode_ms: Math.round(performance.now() - encodeStart),
+                prepare_ms: Math.round(performance.now() - gateStart),
                 mic_envelope: micEnvelope,
               },
               client: activeClient,
               id: stateIdRef.current || activeId,
-              lang: 'auto',
+              lang: activeConsent?.languages[0] ?? 'uz',
+              consent: activeConsent ?? undefined,
               wavBase64: clip.wavBase64,
               durationMs: clip.durationMs,
               hwnd: 0,
@@ -1455,6 +1488,8 @@ export function DeepDiveWindow({
                 return;
               }
               setHint(outcome.reason);
+              if (outcome.reason === 'stale') showTransientGateNotice('non_speech');
+              else expand(true);
               const status = await activeClient.deepDive('status').catch(() => null);
               if (status && myMicEpoch === micEpoch.current && turnEpoch === epoch.current) {
                 stateIdRef.current = status.id;
@@ -1514,6 +1549,8 @@ export function DeepDiveWindow({
         setVoice('listening');
       }
     } catch {
+      if (myMicEpoch !== micEpoch.current) return;
+      setMicMutedSync(true);
       stopWithFatal('permission');
     } finally {
       if (myMicEpoch === micEpoch.current) {
@@ -1522,7 +1559,20 @@ export function DeepDiveWindow({
     }
   };
 
+  const openSetup = () => {
+    stopCalibrationMic();
+    stopMic();
+    setMicMutedSync(true);
+    setCalibrationOpen(false);
+    setSetupOpen(true);
+    expand(true);
+  };
+
   const toggleVoiceMode = async () => {
+    if (!consent?.microphone) {
+      openSetup();
+      return;
+    }
     if (!micMutedRef.current) {
       setMicMutedSync(true);
       stopMic();
@@ -1538,10 +1588,10 @@ export function DeepDiveWindow({
     }
   };
 
-  // Persistent always-on warm mic lifecycle: auto-arm on ready, pause while busy/STT/sending/calibrating, instant resume on any non-busy phase.
+  // Keep the granted microphone warm across turns. Never start it in setup.
   useEffect(() => {
-    if (!visible || !client || !state.id || micMuted || fatal || calibrationOpen) {
-      if (micMuted || fatal || !visible) {
+    if (!consent?.microphone || setupOpen || !visible || !client || !state.id || micMuted || fatal || calibrationOpen) {
+      if (!consent?.microphone || setupOpen || micMuted || fatal || !visible) {
         if (mic.current || micStarting.current || voiceRef.current) {
           stopMic();
         }
@@ -1577,7 +1627,7 @@ export function DeepDiveWindow({
       mic.current = null;
       scheduleMicRestart();
     }
-  }, [visible, client, state.id, state.phase, busy, sending, voice, micMuted, fatal, calibrationOpen, micGeneration]);
+  }, [visible, client, state.id, state.phase, busy, sending, voice, micMuted, fatal, calibrationOpen, micGeneration, setupOpen, consent]);
 
   const p = state.proposal;
   const ready = canSubmit(draft, review, voice === 'audio') && !!state.id && !busy && !sending;
@@ -1601,7 +1651,7 @@ export function DeepDiveWindow({
     </span>
   ) : null;
   const showConfirmedPulse = isFreshClickPulse(state.click_at_ms, pulseClock);
-  const parkOrb = state.phase === 'executing' || showConfirmedPulse;
+  const parkOrb = !setupOpen && (state.phase === 'executing' || showConfirmedPulse);
 
   useEffect(() => {
     if (
@@ -1623,10 +1673,11 @@ export function DeepDiveWindow({
     let live = true;
     const run = async () => {
       const { invoke } = await import('@tauri-apps/api/core');
-      const aiPoint = state.ai_cursor ?? state.ink ?? mark?.xy ?? state.annotation?.anchor ?? null;
+      const hotspot = parkOrb ? state.cursor_px : null;
+      const aiPoint = hotspot ?? state.ai_cursor ?? state.ink ?? mark?.xy ?? state.annotation?.anchor ?? null;
       const answerText = sanitizeDeepDiveDisplayText(state.answer || state.annotation?.text || '');
       const hasAiCursor = Array.isArray(state.ai_cursor) && state.ai_cursor.length === 2;
-      const isPhysical = hasAiCursor
+      const isPhysical = hotspot ? true : hasAiCursor
         ? false
         : Boolean(state.annotation?.physical ?? (state.subject === 'physical' || mark?.physical));
       const rawAnnotations = Array.isArray(state.annotations) ? state.annotations : [];
@@ -1655,16 +1706,16 @@ export function DeepDiveWindow({
             : [];
       if (!live) return;
       await invoke('deepdive_surface', {
-        expanded,
+        expanded: setupOpen || expanded,
         text: answerText,
         heard_text: formattedHeardText || null,
         point: aiPoint,
         physical: isPhysical,
-        follow: false,
+        follow: !!hotspot,
         pulse: showConfirmedPulse,
         park_orb: parkOrb,
         has_approval: state.phase === 'approval',
-        has_calibration: calibrationOpen,
+        has_calibration: setupOpen || calibrationOpen,
         annotation,
         annotations: annotationsToSend,
         orb_state: orbState,
@@ -1684,6 +1735,7 @@ export function DeepDiveWindow({
   }, [
     visible,
     expanded,
+    setupOpen,
     calibrationOpen,
     formattedHeardText,
     state.phase,
@@ -1693,6 +1745,7 @@ export function DeepDiveWindow({
     state.annotation,
     state.annotations,
     state.ai_cursor,
+    state.cursor_px,
     state.ink,
     state.status_label,
     state.click_at_ms,
@@ -1706,6 +1759,22 @@ export function DeepDiveWindow({
     showConfirmedPulse,
     onClose,
   ]);
+
+  if (setupOpen) {
+    const setup = (
+      <DeepDiveSetup locale={locale} initial={consent} onClose={() => void close()}
+        onAccept={choice => {
+          consentRef.current = choice;
+          setConsent(choice);
+          setHint('');
+          setSetupOpen(false);
+          setMicMutedSync(!choice.microphone);
+          expand(!choice.microphone || !!draft);
+        }}
+      />
+    );
+    return onClose ? <div className="dd-backdrop">{setup}</div> : setup;
+  }
 
   const orb = (
     <button
@@ -1791,6 +1860,9 @@ export function DeepDiveWindow({
         </span>
         {micWave}
         <div className="dd-actions">
+          <button type="button" aria-label={tr('setup')} title={tr('setup')}
+            disabled={busy || sending || voice === 'audio' || state.phase === 'approval'}
+            onClick={openSetup}><Settings2 size={14}/></button>
           <button
             type="button"
             aria-label={captureVisible ? tr('capture_visible') : tr('capture_hidden')}
@@ -1807,6 +1879,7 @@ export function DeepDiveWindow({
             title={tr('calibrate')}
             data-testid="deepdive-calibrate"
             aria-pressed={calibrationOpen}
+            disabled={busy || sending || voice === 'audio' || state.phase === 'approval'}
             onClick={() => {
               if (calibrationOpen) {
                 skipCalibration();
@@ -2043,7 +2116,7 @@ export function DeepDiveWindow({
           data-testid="deepdive-mic"
           data-muted={micMuted ? 'true' : 'false'}
           aria-pressed={!micMuted}
-          disabled={!state.id}
+          disabled={!state.id || calibrationOpen || (!consent?.microphone && (busy || sending))}
           onClick={() => void toggleVoiceMode()}
         >
           {micMuted ? <MicOff size={15} /> : <Mic size={15} />}

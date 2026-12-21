@@ -971,6 +971,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
         format_hint: z.string().nullable().optional(),
         prompt: z.string().nullable().optional(),
         hint_lang: z.string().nullable().optional(),
+        spoken_languages: z.array(z.enum(['uz', 'ru', 'en'])).max(3).optional(),
         deepdive: z.boolean().optional(),
       })
       .parse(req.body);
@@ -1051,7 +1052,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     }
 
     let lastErr = '';
-    const deadlineMs = Date.now() + 13_000;
+    const deadlineMs = Date.now() + 11_000;
     let rateLimited = false;
     const samples = Buffer.from(cleanedB64, 'base64');
     const opus = body.deepdive && fmt === 'ogg' ? opusSeconds(samples) : undefined;
@@ -1073,6 +1074,8 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
         audioBase64: cleanedB64,
         format: fmt,
         hintLang: body.hint_lang,
+        spokenLanguages: body.deepdive ? body.spoken_languages : undefined,
+        deadline: body.deepdive ? deadlineMs : undefined,
         customPrompt: body.prompt,
         fetchFn: fetchImpl,
       });

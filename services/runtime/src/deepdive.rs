@@ -134,6 +134,8 @@ struct Scope {
     url: String,
     controls: Value,
     visible_windows: Vec<Value>,
+    // Native identities stay local. Never send handles for other apps to the model.
+    visible_targets: Vec<(isize, u32)>,
     mon_x: i32,
     mon_y: i32,
     mon_w: u32,
@@ -153,6 +155,7 @@ impl Default for Scope {
             url: String::new(),
             controls: Value::Null,
             visible_windows: Vec::new(),
+            visible_targets: Vec::new(),
             mon_x: 0,
             mon_y: 0,
             mon_w: 1920,
@@ -215,6 +218,7 @@ struct Turn {
     phase: &'static str,
     status_label: &'static str,
     ai_cursor: Option<[f64; 2]>,
+    cursor_px: Option<[i32; 2]>,
     answer: String,
     ink: Option<[f64; 2]>,
     annotation: Option<Annotation>,
@@ -259,6 +263,7 @@ impl Turn {
             "orb_state": self.orb_state(),
             "status_label": self.status_label,
             "ai_cursor": self.ai_cursor,
+            "cursor_px": self.cursor_px,
             "click_at_ms": self.click_at_ms,
             "annotation": self.annotation,
             "annotations": self.annotations,
@@ -296,6 +301,7 @@ impl Turn {
         self.annotation = None;
         self.annotations.clear();
         self.ai_cursor = None;
+        self.cursor_px = None;
         self.click_at_ms = 0;
         self.proposal = None;
         self.heard_text.clear();
@@ -488,6 +494,26 @@ fn window_class_at_hwnd(hwnd: isize) -> String {
 #[cfg(not(windows))]
 fn window_class_at_hwnd(_hwnd: isize) -> String {
     String::new()
+}
+
+#[cfg(windows)]
+fn window_pid_at_hwnd(hwnd: isize) -> u32 {
+    if hwnd == 0 {
+        return 0;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+            hwnd as windows_sys::Win32::Foundation::HWND,
+            &mut pid,
+        );
+    }
+    pid
+}
+
+#[cfg(not(windows))]
+fn window_pid_at_hwnd(_hwnd: isize) -> u32 {
+    0
 }
 
 #[cfg(windows)]
@@ -917,10 +943,10 @@ async fn snapshot_context(
 
     #[cfg(not(test))]
     {
-        scope.visible_windows = desktop::get_visible_windows()
-            .into_iter()
-            .filter(allowed_window)
-            .take(10)
+        let visible = desktop::get_visible_windows();
+        scope.visible_targets = visible.iter().filter(|w| allowed_window(w))
+            .map(|w| (w.hwnd, w.pid)).collect();
+        scope.visible_windows = visible.into_iter().filter(allowed_window).take(10)
             .map(|w| {
                 json!({
                     "title": compact(&w.title, 96),
@@ -2352,11 +2378,32 @@ fn is_shell_or_desktop_class(cls: &str) -> bool {
     )
 }
 
-fn resolve_stt_lang(hint: &str) -> Option<&str> {
+fn resolve_stt_lang(hint: &str) -> Option<&'static str> {
     match hint.trim() {
-        "uz" | "ru" | "en" => Some(hint.trim()),
+        "uz" => Some("uz"),
+        "ru" => Some("ru"),
+        "en" => Some("en"),
         _ => None,
     }
+}
+
+fn parse_spoken_languages(v: Option<&Value>) -> Vec<&'static str> {
+    let mut spoken = Vec::with_capacity(3);
+    for code in v
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(resolve_stt_lang)
+    {
+        if !spoken.contains(&code) {
+            spoken.push(code);
+            if spoken.len() == 3 {
+                break;
+            }
+        }
+    }
+    spoken
 }
 
 async fn settle_foreground_after_launch(
@@ -2934,35 +2981,23 @@ struct StepExecResult {
 
 async fn perform_focus_click_at(
     state: &AppState,
-    scope: &Scope,
+    hwnd: isize,
     px: i32,
     py: i32,
 ) -> Result<u64> {
-    if scope.hwnd != 0
-        && native::is_foreground_hwnd(scope.hwnd)
-        && native::verify_point_belongs_to_hwnd(scope.hwnd, px, py)
-    {
-        let args = json!({
-            "action": "click",
-            "hwnd": scope.hwnd,
-            "screen_x": px,
-            "screen_y": py,
-            "desktop": true,
-            "mode": "win32_desktop",
-            "real_mouse": true,
-            "restore_cursor": true,
-            "keep_focus": true,
-            "skip_screenshot": true
-        });
-        let _ = state.runs.desktop.execute_action(&args).await?;
-        Ok(state.runs.desktop.overlay_state().click_at_ms)
-    } else {
-        tokio::task::spawn_blocking(move || {
-            desktop::send_mouse_action_atomic_restore(px, py, "click")
-        })
-        .await??;
-        Ok(native::now_epoch_ms_u64())
-    }
+    ensure!(
+        hwnd != 0 && native::is_foreground_hwnd(hwnd)
+            && native::verify_point_belongs_to_hwnd(hwnd, px, py),
+        "target changed: focus or occlusion changed"
+    );
+    state.runs.desktop.execute_action(&json!({
+        "action": "click", "hwnd": hwnd,
+        "screen_x": px, "screen_y": py,
+        "desktop": true, "mode": "win32_desktop",
+        "real_mouse": true, "restore_cursor": true,
+        "keep_focus": true, "skip_screenshot": true
+    })).await?;
+    Ok(native::now_epoch_ms_u64())
 }
 
 fn resolve_type_focus_hwnd(scope_hwnd: isize, hit_hwnd: isize) -> isize {
@@ -3011,6 +3046,11 @@ async fn execute_verified_type(
 
     let mut click_ms = 0u64;
     let mut target_pt: Option<(i32, i32)> = None;
+    let mut type_hwnd = if scope.hwnd == 0 {
+        native::get_foreground_window_meta().0
+    } else {
+        scope.hwnd
+    };
     let mut loc_label = "focused".to_string();
 
     if !p.target.trim().is_empty() || p.x.is_some() || p.y.is_some() {
@@ -3048,14 +3088,15 @@ async fn execute_verified_type(
         if scope.hwnd != 0 && is_blocked_window_meta(&scope.process_name, &scope.title) {
             bail!("target changed: protected window");
         }
-        if scope.hwnd == 0 && is_blocked_window_meta(&hit_proc, &hit_title) {
-            bail!("target changed: protected window");
-        }
+        ensure!(hit_hwnd != 0 && !is_blocked_window_meta(&hit_proc, &hit_title),
+            "target changed: protected window");
+        type_hwnd = resolve_type_focus_hwnd(scope.hwnd, hit_hwnd);
+        ensure!(hit_hwnd == type_hwnd, "target changed: occlusion changed");
 
         // Skip blind UIA set_text on modern direct-input / GPU game windows.
         let skip_uia =
             should_skip_uia_set_text(&scope.process_name, &scope.title, &hit_proc, &hit_title);
-        if !skip_uia && scope.hwnd != 0 {
+        if !skip_uia && scope.hwnd != 0 && p.press_enter != Some(true) {
             if let Some(rect) = rect_opt {
                 guard(id, seq, esc)?;
                 if let Ok(code) = native::try_uia_background_invoke(
@@ -3065,11 +3106,6 @@ async fn execute_verified_type(
                     Some(p.text.clone()),
                 ) {
                     if code == "uia_value_verified" {
-                        if p.press_enter == Some(true) {
-                            abortable_sleep(id, seq, esc, 80).await?;
-                            tokio::task::spawn_blocking(|| desktop::send_vk_tap_global(0x0D))
-                                .await??;
-                        }
                         return Ok(StepExecResult {
                             verified: true,
                             click_ms: 0,
@@ -3089,7 +3125,7 @@ async fn execute_verified_type(
         let fg_before = tokio::task::spawn_blocking(|| native::get_foreground_window_meta().0)
             .await
             .unwrap_or(0);
-        let focus_hwnd = resolve_type_focus_hwnd(scope.hwnd, hit_hwnd);
+        let focus_hwnd = type_hwnd;
         let was_inactive = focus_hwnd != 0 && focus_hwnd != fg_before;
         if was_inactive {
             let _ = tokio::task::spawn_blocking(move || {
@@ -3102,25 +3138,25 @@ async fn execute_verified_type(
                 bail!("target changed: protected window");
             }
         }
-        click_ms = perform_focus_click_at(state, scope, px, py).await?;
+        guard(id, seq, esc)?;
+        click_ms = perform_focus_click_at(state, type_hwnd, px, py).await?;
         abortable_sleep(id, seq, esc, 120).await?;
-        let (fg_after, focus_after) = tokio::task::spawn_blocking(|| {
-            let (fh, _) = native::get_foreground_window_meta();
-            (fh, probe_focused_uia())
-        })
-        .await
-        .unwrap_or((0, None));
-        if (was_inactive || fg_after != fg_before)
-            && !focus_after.as_ref().is_some_and(FocusProbe::is_editable)
-        {
-            click_ms = perform_focus_click_at(state, scope, px, py).await?;
-            abortable_sleep(id, seq, esc, 100).await?;
-        }
     }
 
+    if target_pt.is_none() {
+        window(type_hwnd)?;
+    }
+    let check_focus = || -> Result<()> {
+        guard(id, seq, esc)?;
+        ensure!(type_hwnd != 0 && native::is_foreground_hwnd(type_hwnd),
+            "target changed: focus");
+        Ok(())
+    };
     let snapshot_typing_state = |pt: Option<(i32, i32)>| async move {
         tokio::task::spawn_blocking(move || {
-            let val = probe_focused_uia().map(|f| f.value);
+            let val = probe_focused_uia()
+                .filter(|f| f.is_editable() || !f.value.is_empty())
+                .map(|f| f.value);
             let patch = pt.and_then(|(x, y)| desktop::capture_point_patch_signature(x, y, 120));
             (val, patch)
         })
@@ -3130,6 +3166,7 @@ async fn execute_verified_type(
 
     // Attempt 1: paced SendInput Unicode typing + bounded readback settle poll
     let (before_val, before_patch) = snapshot_typing_state(target_pt).await;
+    check_focus()?;
     let txt1 = p.text.clone();
     tokio::task::spawn_blocking(move || desktop::send_unicode_text_paced(&txt1)).await??;
     abortable_sleep(id, seq, esc, 120).await?;
@@ -3171,13 +3208,10 @@ async fn execute_verified_type(
         }
     }
 
-    // Attempt 2: fresh focus-click + clipboard-safe Ctrl+V fallback
+    // Do not re-click a moving target or send keystrokes into a different app.
     if verified_method.is_none() {
-        if let Some((px, py)) = target_pt {
-            click_ms = perform_focus_click_at(state, scope, px, py).await?;
-            abortable_sleep(id, seq, esc, 90).await?;
-        }
         let (retry_before_val, retry_before_patch) = snapshot_typing_state(target_pt).await;
+        check_focus()?;
         let txt2 = p.text.clone();
         tokio::task::spawn_blocking(move || desktop::paste_text_preserving_clipboard(&txt2))
             .await??;
@@ -3196,8 +3230,9 @@ async fn execute_verified_type(
         }
     }
 
-    if p.press_enter == Some(true) {
+    if verified_method.is_some() && p.press_enter == Some(true) {
         abortable_sleep(id, seq, esc, 80).await?;
+        check_focus()?;
         tokio::task::spawn_blocking(|| desktop::send_vk_tap_global(0x0D)).await??;
     }
 
@@ -3217,7 +3252,26 @@ async fn execute_verified_type(
     })
 }
 
-async fn dispatch_three_tier_click(
+fn is_known_click_target(
+    hit: isize,
+    hit_pid: u32,
+    scope_hwnd: isize,
+    scope_pid: u32,
+    visible_targets: &[(isize, u32)],
+    by_coords: bool,
+) -> bool {
+    if hit == scope_hwnd {
+        scope_pid == 0 || hit_pid == scope_pid
+    } else if by_coords {
+        visible_targets.contains(&(hit, hit_pid))
+            || (scope_pid != 0 && hit_pid == scope_pid)
+            || (hit_pid != 0 && visible_targets.iter().any(|(_, pid)| *pid == hit_pid))
+    } else {
+        false
+    }
+}
+
+async fn dispatch_verified_click(
     state: &AppState,
     id: &str,
     seq: u64,
@@ -3248,154 +3302,90 @@ async fn dispatch_three_tier_click(
         });
     }
 
-    // 2. Resolve physical coordinates + optional UIA rect
-    let (px, py, rect_opt, _ref_opt) = if let Some((nx, ny)) = parse_norm_xy(p) {
-        let (rx, ry) =
-            norm1000_to_physical_px(nx, ny, scope.mon_x, scope.mon_y, scope.mon_w, scope.mon_h);
-        snap_to_uia_center(rx, ry, scope)
+    // Coordinates refer to the captured monitor. A nearby UIA sibling must
+    // never move the hotspot. A ref, in contrast, must still identify the same control.
+    ensure!(scope.profile.is_empty(), "target changed: browser ref required");
+    let (px, py) = if let Some((nx, ny)) = parse_norm_xy(p) {
+        norm1000_to_physical_px(nx, ny, scope.mon_x, scope.mon_y, scope.mon_w, scope.mon_h)
     } else {
-        let snap = ui(scope.hwnd)?;
-        let el = snap
-            .elements
-            .iter()
-            .find(|e| e.ref_id == p.target)
+        let original = scope.controls.as_array()
+            .and_then(|items| items.iter().find(|item| item["ref"] == p.target))
             .ok_or(anyhow!("target changed"))?;
-        (
-            el.center_x,
-            el.center_y,
-            Some((el.left, el.top, el.right, el.bottom)),
-            Some(el.ref_id.clone()),
-        )
+        let hwnd = scope.hwnd;
+        let snap = tokio::task::spawn_blocking(move || ui(hwnd)).await??;
+        let el = snap.elements.iter().find(|e| e.ref_id == p.target)
+            .ok_or(anyhow!("target changed"))?;
+        ensure!(
+            original["name"] == compact(&el.name, 70)
+                && original["role"] == el.control_type
+                && original["bounds"] == json!([el.left, el.top, el.right, el.bottom]),
+            "element changed"
+        );
+        (el.center_x, el.center_y)
     };
 
-    let (hit_hwnd, hit_proc, hit_title, hit_cls) = if by_coords {
-        window_at_point_meta(px, py)
-    } else {
-        (
+    guard(id, seq, esc)?;
+    let (hit, process, title, class) = window_at_point_meta(px, py);
+    ensure!(hit != 0 && !is_blocked_window_meta(&process, &title), "target changed: protected window");
+    ensure!(by_coords || hit == scope.hwnd, "target changed: occlusion changed");
+    let shell = is_shell_or_desktop_class(&class) && window_class_at_hwnd(hit) == class;
+    if !shell {
+        let hit_pid = window(hit)
+            .map(|w| w.pid)
+            .unwrap_or_else(|_| window_pid_at_hwnd(hit));
+        let known = is_known_click_target(
+            hit,
+            hit_pid,
             scope.hwnd,
-            scope.process_name.clone(),
-            scope.title.clone(),
-            window_class_at_hwnd(scope.hwnd),
-        )
-    };
-    if by_coords && is_blocked_window_meta(&hit_proc, &hit_title) {
-        bail!("target changed: protected window");
-    }
-
-    // Activate an inactive target app window BEFORE capturing `pre` so Tier 3 clicks hit
-    // the actual target control instead of being eaten as a focus-activation click.
-    if by_coords
-        && hit_hwnd != 0
-        && !native::is_foreground_hwnd(hit_hwnd)
-        && !is_shell_or_desktop_class(&hit_cls)
-        && !is_blocked_window_meta(&hit_proc, &hit_title)
-    {
-        guard(id, seq, esc)?;
-        let _ = tokio::task::spawn_blocking(move || {
-            desktop::bring_window_to_foreground_for_input(hit_hwnd)
-        })
-        .await;
-        abortable_sleep(id, seq, esc, 80).await?;
-    }
-
-    let is_modern = is_modern_direct_input_process(&scope.process_name, &scope.title)
-        || is_modern_direct_input_process(&hit_proc, &hit_title);
-    let is_dialog = hit_cls == "#32770";
-    let skip_bg = is_gpu_game_process(&scope.process_name, &scope.title)
-        || is_start_menu_title(&scope.title)
-        || is_start_menu_title(&hit_title)
-        || is_modern
-        || is_dialog;
-
-    let rect_is_small = rect_opt.is_some_and(|(l, t, r, b)| {
-        let w = (r - l) as f64;
-        let h = (b - t) as f64;
-        w > 0.0
-            && h > 0.0
-            && w <= (scope.mon_w.max(1) as f64) * 0.45
-            && h <= (scope.mon_h.max(1) as f64) * 0.35
-    });
-
-    let verify_hwnd = if scope.hwnd != 0 { scope.hwnd } else { hit_hwnd };
-    let pre = capture_pre_action_probe(px, py, scope, true).await;
-    let mut click_ms = 0u64;
-    let mut dispatched = false;
-
-    // Tier 1: Background UIA Invoke/Toggle (0% cursor touch) — legacy small interactive controls only
-    if scope.hwnd != 0 && p.action == "click" && !skip_bg && rect_is_small {
-        if let Some(rect) = rect_opt {
+            scope.pid,
+            &scope.visible_targets,
+            by_coords,
+        );
+        ensure!(known, "target changed: window was not in snapshot");
+        if !native::is_foreground_hwnd(hit) {
             guard(id, seq, esc)?;
-            match native::try_uia_background_invoke(scope.hwnd, rect, "click", None) {
-                Ok(_) => dispatched = true,
-                Err(e) if e.to_string().starts_with("No UIA ") => {}
-                Err(_) => {}
-            }
+            let activated = tokio::task::spawn_blocking(move || {
+                desktop::bring_window_to_foreground_for_input(hit)
+            }).await?;
+            ensure!(activated && native::is_foreground_hwnd(hit), "target changed: focus");
+            abortable_sleep(id, seq, esc, 70).await?;
         }
     }
 
-    // Tier 2: Background PostMessageW (`real_mouse: false`) — NEVER on modern direct-input apps,
-    // Chrome Profile Picker, Start Menu, taskbar, dialogs, or double_click/right_click.
-    if !dispatched && scope.hwnd != 0 && !skip_bg && p.action == "click" {
-        guard(id, seq, esc)?;
-        if state
-            .runs
-            .desktop
-            .execute_action(&json!({
-                "action": p.action,
-                "hwnd": scope.hwnd,
-                "screen_x": px,
-                "screen_y": py,
-                "desktop": true,
-                "mode": "win32_desktop",
-                "real_mouse": false,
-                "keep_focus": true,
-                "skip_screenshot": true
-            }))
-            .await
-            .is_ok()
-        {
-            click_ms = state.runs.desktop.overlay_state().click_at_ms;
-            dispatched = true;
-        }
+    let pre = capture_pre_action_probe(px, py, scope, true).await;
+    guard(id, seq, esc)?;
+    let (current, current_process, current_title, current_class) = window_at_point_meta(px, py);
+    ensure!(
+        current == hit && current_class == class && current_process == process
+            && current_title == title && native::verify_point_belongs_to_hwnd(hit, px, py),
+        "target changed: focus or occlusion changed"
+    );
+    // Exactly one physical dispatch. A queued PostMessage is not proof of a click.
+    if shell {
+        let action = p.action.clone();
+        tokio::task::spawn_blocking(move || {
+            ensure!(native::verify_point_belongs_to_hwnd(hit, px, py), "target changed");
+            desktop::send_mouse_action_atomic_restore(px, py, &action)
+        }).await??;
+    } else {
+        ensure!(native::is_foreground_hwnd(hit), "target changed: focus");
+        state.runs.desktop.execute_action(&json!({
+            "action": p.action,
+            "hwnd": hit,
+            "screen_x": px, "screen_y": py,
+            "desktop": true, "mode": "win32_desktop",
+            "real_mouse": true, "restore_cursor": true,
+            "keep_focus": true, "skip_screenshot": true
+        })).await?;
     }
-
-    // Tier 3: Atomic `real_mouse: true, restore_cursor: true` (timed hover + hold + instant restore)
-    if !dispatched {
-        guard(id, seq, esc)?;
-        if scope.hwnd != 0
-            && native::is_foreground_hwnd(scope.hwnd)
-            && native::verify_point_belongs_to_hwnd(scope.hwnd, px, py)
-        {
-            let args = json!({
-                "action": p.action,
-                "hwnd": scope.hwnd,
-                "screen_x": px,
-                "screen_y": py,
-                "desktop": true,
-                "mode": "win32_desktop",
-                "real_mouse": true,
-                "restore_cursor": true,
-                "keep_focus": true,
-                "skip_screenshot": true
-            });
-            let _res = state.runs.desktop.execute_action(&args).await?;
-            click_ms = state.runs.desktop.overlay_state().click_at_ms;
-        } else {
-            if !by_coords
-                && scope.hwnd != 0
-                && !native::verify_point_belongs_to_hwnd(scope.hwnd, px, py)
-            {
-                bail!("target changed: occlusion changed");
-            }
-            let act = p.action.clone();
-            tokio::task::spawn_blocking(move || {
-                desktop::send_mouse_action_atomic_restore(px, py, &act)
-            })
-            .await??;
-            click_ms = native::now_epoch_ms_u64();
-        }
+    let click_ms = native::now_epoch_ms_u64();
+    {
+        let mut t = turn();
+        ensure!(t.id == id && t.action_seq == seq && t.phase == "executing", "stale");
+        t.cursor_px = Some([px, py]);
+        t.click_at_ms = click_ms;
     }
-
+    let verify_hwnd = hit;
     let outcome = verify_click_effect(id, seq, esc, &pre, verify_hwnd, true).await?;
     Ok(StepExecResult {
         verified: outcome.verified,
@@ -3623,7 +3613,7 @@ async fn execute_step_action(
             }
         }
         "click" | "double_click" | "right_click" => {
-            dispatch_three_tier_click(state, id, seq, scope, p, esc).await
+            dispatch_verified_click(state, id, seq, scope, p, esc).await
         }
         "type" => execute_verified_type(state, id, seq, scope, p, esc).await,
         "send" => {
@@ -3842,6 +3832,7 @@ async fn plan_and_run_loop(
                 compact(&clean, 240)
             );
             t.ai_cursor = None;
+            t.cursor_px = None;
             t.set_phase("done");
             return Ok(());
         };
@@ -3867,6 +3858,7 @@ async fn plan_and_run_loop(
             t.first_ms.get_or_insert(start.elapsed().as_millis());
             t.ink = legacy_ink;
             let first = anns.first().cloned();
+            t.cursor_px = None;
             t.ai_cursor = first.as_ref().and_then(|ann| {
                 ann.anchor.map(|[ax, ay]| {
                     if ann.physical {
@@ -3932,12 +3924,28 @@ async fn plan_and_run_loop(
             }
             t.memory_count = mem_count;
             t.ai_cursor = None;
+            t.cursor_px = None;
             t.set_phase("done");
             return Ok(());
         }
 
         let subject = validate(&p, &scope)?;
         let ai_cursor_norm = compute_ai_cursor_norm(&p, &scope);
+        let cursor_px = if scope.profile.is_empty()
+            && matches!(p.action.as_str(), "click" | "right_click" | "double_click" | "type" | "scroll")
+        {
+            ai_cursor_norm.map(|[nx, ny]| {
+                let (x, y) = norm1000_to_physical_px(nx, ny, scope.mon_x, scope.mon_y, scope.mon_w, scope.mon_h);
+                if p.action == "type" && parse_norm_xy(&p).is_some() {
+                    let (sx, sy, _, _) = snap_to_uia_center(x, y, &scope);
+                    [sx, sy]
+                } else {
+                    [x, y]
+                }
+            })
+        } else {
+            None
+        };
 
         if let Some(risk) = is_high_risk_action(&p, &scope) {
             let mut t = turn();
@@ -3946,6 +3954,8 @@ async fn plan_and_run_loop(
             t.answer.clear();
             t.subject = format!("{subject} ({risk})");
             t.ai_cursor = ai_cursor_norm;
+            t.cursor_px = cursor_px;
+            t.click_at_ms = 0;
             t.proposal = Some(p);
             t.scope = scope;
             t.loop_steps_done = step_idx;
@@ -3962,6 +3972,8 @@ async fn plan_and_run_loop(
             t.answer.clear();
             t.subject = subject.clone();
             t.ai_cursor = ai_cursor_norm;
+            t.cursor_px = cursor_px;
+            t.click_at_ms = 0;
             t.set_phase("executing");
         }
 
@@ -4212,7 +4224,8 @@ async fn plan_and_run_loop(
         }
 
         // Brief abortable settle before capturing the next frame (0ms for silent web_search).
-        let settle_ms = if is_web_search {
+        // Native click verification already waited for a UI change before returning.
+        let settle_ms = if is_web_search || (is_click_kind && verified) {
             0
         } else {
             #[cfg(test)]
@@ -4521,6 +4534,15 @@ pub(super) async fn command(
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_auth(&state, &headers)?;
+    // Session grants are explicit on each desktop request. Check before any
+    // prefetch, quota charge or STT dispatch (including the calibration clip).
+    let op = body["op"].as_str().unwrap_or_default();
+    if matches!(op, "start" | "voice_turn") && body["screen_consent"] != true {
+        return Ok(Json(json!({"phase":"error", "reason":"screen_permission"})));
+    }
+    if matches!(op, "audio" | "voice_turn") && body["voice_consent"] != true {
+        return Ok(Json(json!({"phase":"error", "reason":"permission"})));
+    }
     let result = process(state, body).await;
     Ok(Json(result.unwrap_or_else(
         |e| json!({"phase":"error","reason":reason(&e)}),
@@ -4554,8 +4576,6 @@ async fn process(state: AppState, b: Value) -> Result<Value> {
     let id = field("id");
     match op.as_str() {
         "status" => {
-            #[cfg(not(test))]
-            crate::wasapi_meter::ensure_monitor_running();
             let mem_count = state.db.count_deepdive_memory().unwrap_or(0);
             let has_vp = state
                 .db
@@ -4791,11 +4811,13 @@ async fn process(state: AppState, b: Value) -> Result<Value> {
             let clip = field("audio");
             ensure!(!clip.is_empty() && clip.len() < MAX_AUDIO_PAYLOAD_LEN, "unclear");
             let hint = field("lang");
-            let lang = resolve_stt_lang(&hint);
+            let spoken = parse_spoken_languages(b.get("spoken_languages"));
+            let lang = spoken.first().copied().or_else(|| resolve_stt_lang(&hint));
             let ms=|name:&str|b[name].as_u64().unwrap_or_default().min(60000);
             timing.vad_ms=ms("vad_ms");
             timing.gate_ms=ms("gate_ms");
             timing.encode_ms=ms("encode_ms");
+            timing.prepare_ms=b["prepare_ms"].as_u64().map(|ms| ms.min(60000));
             timing.upload_bytes=clip.len();
             let format=match b["format"].as_str(){Some("ogg")=>"ogg",Some("wav")|None=>"wav",_=>bail!("unclear format")};
             if op == "voice_turn" {
@@ -4822,13 +4844,14 @@ async fn process(state: AppState, b: Value) -> Result<Value> {
             let prefetch_task = (op == "voice_turn").then(|| {
                 tokio::spawn(async move {
                     let fg_before = native::get_foreground_window_meta().0;
+                    let captured = Instant::now();
                     capture_full_screen(fg_before)
                         .await
-                        .map(|frame| (fg_before, frame))
+                        .map(|frame| (fg_before, frame, captured))
                 })
             });
             let transcribe =
-                crate::voice::transcribe_with_policy(&state.db, &clip, Some(format), lang, true);
+                crate::voice::transcribe_with_languages(&state.db, &clip, Some(format), lang, true, &spoken);
             tokio::pin!(transcribe);
             let response = loop {
                 tokio::select! {
@@ -4862,11 +4885,14 @@ async fn process(state: AppState, b: Value) -> Result<Value> {
             }
             #[cfg(not(test))]
             let prefetched_frame: Option<(isize, ScreenFrame)> = match prefetch_task {
-                Some(task) => tokio::time::timeout(Duration::from_millis(250), task)
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .flatten(),
+                // A longer STT call can leave even the same HWND on another page.
+                Some(task) if task.is_finished() => task.await.ok().flatten()
+                    .filter(|(_, _, captured)| captured.elapsed() <= Duration::from_millis(600))
+                    .map(|(fg, frame, _)| (fg, frame)),
+                Some(task) => {
+                    task.abort();
+                    None
+                }
                 None => None,
             };
             #[cfg(test)]
@@ -6976,6 +7002,123 @@ mod tests {
         // Verify source no longer forces Uzbek on voice_turn.
         assert!(VALID_ACTIONS.contains(&"focus_window"));
         assert!(POLICY.contains("focus_window"));
+    }
+
+    #[test]
+    fn is_known_click_target_handles_dynamic_titles_popups_and_foreign_windows() {
+        let visible = vec![(101, 4000), (202, 5000)];
+        // Same HWND + PID (e.g., title changed from "New Tab" to "(1) YouTube") -> allowed.
+        assert!(is_known_click_target(101, 4000, 101, 4000, &visible, true));
+        assert!(is_known_click_target(101, 4000, 101, 4000, &visible, false));
+        // Same HWND when scope PID was unset (0) -> allowed.
+        assert!(is_known_click_target(101, 4000, 101, 0, &visible, true));
+        // Same HWND with swapped foreign PID -> rejected.
+        assert!(!is_known_click_target(101, 9999, 101, 4000, &visible, true));
+        // Owned popup / titleless dropdown of scope PID or visible PID on coord click -> allowed.
+        assert!(is_known_click_target(303, 4000, 101, 4000, &visible, true));
+        assert!(is_known_click_target(404, 5000, 101, 4000, &visible, true));
+        // Unknown foreign PID jumping in on coord click -> rejected.
+        assert!(!is_known_click_target(505, 9999, 101, 4000, &visible, true));
+        // Non-coord ref click hitting wrong HWND (even same PID) -> rejected.
+        assert!(!is_known_click_target(303, 4000, 101, 4000, &visible, false));
+        assert!(!is_known_click_target(202, 5000, 101, 4000, &visible, false));
+    }
+
+    #[test]
+    fn parse_spoken_languages_preserves_order_deduplicates_and_ignores_invalid() {
+        let mixed = json!(["fr", "ru", "ru", "en", "uz", "en", "auto"]);
+        assert_eq!(parse_spoken_languages(Some(&mixed)), vec!["ru", "en", "uz"]);
+        let pair = json!([" en ", "uz", 123, "unknown"]);
+        assert_eq!(parse_spoken_languages(Some(&pair)), vec!["en", "uz"]);
+        let invalid = json!(["de", "", "auto"]);
+        assert!(parse_spoken_languages(Some(&invalid)).is_empty());
+        assert!(parse_spoken_languages(Some(&json!("uz"))).is_empty());
+        assert!(parse_spoken_languages(None).is_empty());
+    }
+
+    #[tokio::test]
+    async fn command_enforces_explicit_consent_flags_for_desktop_ops() {
+        let _guard = TEST_TURN_LOCK.lock().await;
+        {
+            let mut t = turn();
+            t.cancel("ready", "");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = super::super::tests::test_app_state(dir.path());
+        state.auth_token = Some("deepdive-test-token".into());
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("Bearer deepdive-test-token"),
+        );
+
+        let start_res = command(
+            State(state.clone()),
+            headers.clone(),
+            Json(json!({"op": "start", "id": "t1", "text": "hello"})),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(start_res["phase"], "error");
+        assert_eq!(start_res["reason"], "screen_permission");
+
+        let audio_res = command(
+            State(state.clone()),
+            headers.clone(),
+            Json(json!({"op": "audio", "id": "t1"})),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(audio_res["phase"], "error");
+        assert_eq!(audio_res["reason"], "permission");
+
+        let vt_neither = command(
+            State(state.clone()),
+            headers.clone(),
+            Json(json!({"op": "voice_turn", "id": "t1"})),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(vt_neither["phase"], "error");
+        assert_eq!(vt_neither["reason"], "screen_permission");
+
+        let vt_screen_only = command(
+            State(state.clone()),
+            headers.clone(),
+            Json(json!({"op": "voice_turn", "id": "t1", "screen_consent": true})),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(vt_screen_only["phase"], "error");
+        assert_eq!(vt_screen_only["reason"], "permission");
+
+        let status_res = command(
+            State(state.clone()),
+            headers.clone(),
+            Json(json!({"op": "status"})),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_ne!(status_res["phase"], "error");
+        assert_ne!(status_res["reason"], "screen_permission");
+        assert_ne!(status_res["reason"], "permission");
+
+        let close_res = command(
+            State(state),
+            headers,
+            Json(json!({"op": "close"})),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_ne!(close_res["phase"], "error");
+        assert_ne!(close_res["reason"], "screen_permission");
+        assert_ne!(close_res["reason"], "permission");
     }
 
     #[cfg(windows)]
