@@ -290,6 +290,11 @@ export async function transcribeAudioViaGroq(params: {
               lastErr = `Groq Whisper (${model}) discarded likely silent-clip hallucination`;
               break;
             }
+            // Reject wrong-script output (e.g. Arabic/Urdu/Devanagari) when Uzbek was requested.
+            if (params.deepdive && lang === 'uz' && /[\p{Script=Arabic}\p{Script=Devanagari}\p{Script=Han}\p{Script=Hangul}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(rawTranscript)) {
+              lastErr = `Groq Whisper (${model}) returned wrong script for Uzbek speech`;
+              break;
+            }
             const text = params.deepdive ? normalizeUzbekTranscript(rawTranscript, lang) : rawTranscript;
             if (!text || (params.deepdive && isLikelyWhisperHallucination(text, audioBytes.byteLength))) {
               lastErr = `Groq Whisper (${model}) discarded likely silent-clip hallucination`;
@@ -484,7 +489,7 @@ export async function transcribeAudioViaGemini(params: {
       for (;;) {
         if (params.deepdive && (outerSignal?.aborted || Date.now() >= (params.deadline ?? Infinity))) break;
         const payload = makePayloadForKey(geminiKey, includeThinking, model);
-        const timeoutSignal = AbortSignal.timeout(sttTimeout(params.deadline, 15_000, 4000));
+        const timeoutSignal = AbortSignal.timeout(sttTimeout(params.deadline, 15_000, 3200));
         const signal = outerSignal ? AbortSignal.any([outerSignal, timeoutSignal]) : timeoutSignal;
         try {
           const resp = await fetchImpl(endpoint, {
@@ -607,11 +612,11 @@ export async function transcribeAudioViaGemini(params: {
   const maxDeepDiveAttempts = Math.min(6, Math.max(4, candidateKeys.length));
 
   if (params.deepdive && candidateKeys.length > 1) {
-    // Hedged launch: start key 0 immediately; only hedge key 1 if key 0 stalls past 2400ms
-    // (above healthy 1.5-1.8s Gemini Flash Lite latency so normal calls burn only 1 RPM),
-    // max 2 in flight, aborting losers on the first valid transcript.
+    // Hedged launch: start key 0 immediately; only hedge key 1 if key 0 stalls past 1900ms
+    // (above healthy 1.4-1.8s Gemini Flash Lite latency so normal calls burn only 1 RPM,
+    // while giving a backup key >3.5s inside the 5.5s Gemini window), max 2 in flight.
     // Fast HTTP errors (429/401/403/500) advance immediately, preserving deterministic failover order.
-    const HEDGE_DELAY_MS = 2400;
+    const HEDGE_DELAY_MS = 1900;
     const MAX_CONCURRENT = 2;
     const hedgeController = new AbortController();
     let nextIdx = 0;

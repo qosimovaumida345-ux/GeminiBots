@@ -409,9 +409,20 @@ describe('DeepDive routing with controlled HTTP',()=>{
    const elapsed=Date.now()-t0;
    expect(started).toEqual([k1,k2]);
    expect(abortedSlow).toBe(true);
-   expect(elapsed).toBeGreaterThanOrEqual(2200);
-   expect(elapsed).toBeLessThan(3500);
+   expect(elapsed).toBeGreaterThanOrEqual(1700);
+   expect(elapsed).toBeLessThan(3000);
    expect(out.result).toMatchObject({provider:'gemini-audio',model:'gemini-3.5-flash-lite',text:'Ey DeepDive, Telegramni ochvor.'});
+ });
+ it('rejects wrong-script Groq Whisper output when Uzbek is requested',async()=>{
+   geminiKeyPool.reset();groqKeyPool.reset();
+   const out=await transcribeAudioViaCloudflare({
+     ...clip,
+     hintLang:'uz',
+     spokenLanguages:['uz'],
+     env:{GROQ_API_KEY:cfg.GROQ_API_KEY},
+     fetchFn:async()=>Response.json({text:'ای جیب دایو تیلگرام ماجور'}),
+   });
+   expect(out.result).toBeNull();
  });
  it('routes pure EN/RU DeepDive speech to Groq first to preserve Gemini RPM for Uzbek',async()=>{
    geminiKeyPool.reset();groqKeyPool.reset();
