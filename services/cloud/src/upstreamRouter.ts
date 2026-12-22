@@ -1183,10 +1183,11 @@ export async function dispatchMultiProviderChat(params: {
   if (rapid && !isPinned && !overrideModel) {
     // Only re-order providers already allowed by account, admin, quota and breaker.
     if (deepdive) {
-      // Measured live on Render v1.5.10: groq_free (412ms, 3 keys) & cloudflare_ai gemma-4
-      // non-thinking (914ms, 300 RPM) avoid gemini_free 5.5s 504 timeouts.
+      // Measured live on Windows E2E: cloudflare_ai gemma-4 non-thinking (300 RPM, ~484-1450ms)
+      // avoids groq_free qwen/qwen3.8-27b (30 RPM) typing degeneration ("Salom 2222222222222")
+      // and hallucinated element refs, while staying far faster than gemini_free 5.5s 504 timeouts.
       const ddRank = (p: UpstreamProviderId) =>
-        p === 'groq_free' ? 3 : p === 'cloudflare_ai' ? 2 : p === 'gemini_free' ? 1 : 0;
+        p === 'cloudflare_ai' ? 3 : p === 'groq_free' ? 2 : p === 'gemini_free' ? 1 : 0;
       candidateProviders.sort((a, b) => ddRank(b) - ddRank(a));
     } else {
       candidateProviders.sort((a, b) => Number(b === 'gemini_free') - Number(a === 'gemini_free'));

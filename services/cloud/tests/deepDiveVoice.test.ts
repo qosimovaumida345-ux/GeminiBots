@@ -248,7 +248,7 @@ describe('DeepDive routing with controlled HTTP',()=>{
   const data=await r.upstreamResp?.json();
   expect(data?.choices?.[0]?.message?.content).toBe('OK');
  });
- it('ranks groq_free -> cloudflare_ai -> gemini_free for DeepDive when all three are configured',async()=>{
+ it('ranks cloudflare_ai -> groq_free -> gemini_free for DeepDive when all three are configured',async()=>{
   groqKeyPool.reset();geminiKeyPool.reset();
   const r=await dispatchMultiProviderChat({
     env:{...cfg,CLOUDFLARE_ACCOUNT_ID:'acc_test',CLOUDFLARE_API_TOKEN:'cf_test'},
@@ -258,11 +258,11 @@ describe('DeepDive routing with controlled HTTP',()=>{
     hasImages:true,
     body:{deepdive:true,messages:[{role:'user',content:[{type:'image_url',image_url:{url:'data:image/jpeg;base64,AAAA'}}]}]},
     fetchFn:async(url)=>{
-      expect(String(url)).toContain('api.groq.com');
+      expect(String(url)).toContain('api.cloudflare.com');
       return Response.json({choices:[{message:{content:'OK'},finish_reason:'stop'}]});
     },
   });
-  expect(r.provider).toBe('groq_free');
+  expect(r.provider).toBe('cloudflare_ai');
  });
  it('disables hidden thinking on Cloudflare Workers AI gemma-4 for DeepDive and retries cleanly on 400',async()=>{
   const calls:Array<{model:string;kwargs:any}>=[];
@@ -312,10 +312,10 @@ describe('DeepDive routing with controlled HTTP',()=>{
   expect(gemHealth?.last_status).toBe(404);
   expect(gemHealth?.fail_count).toBeGreaterThanOrEqual(1);
  });
- it('enables groq_free vision+tools for DeepDive and ranks it ahead of cloudflare_ai',async()=>{
+ it('enables groq_free vision+tools for DeepDive and keeps cloudflare_ai ranked ahead of groq_free',async()=>{
   groqKeyPool.reset();
   const r=await dispatchMultiProviderChat({
-    env:{GROQ_API_KEY:cfg.GROQ_API_KEY,CLOUDFLARE_ACCOUNT_ID:'acc_test',CLOUDFLARE_API_TOKEN:'cf_test'},
+    env:{GROQ_API_KEY:cfg.GROQ_API_KEY},
     breaker:new ProviderCircuitBreaker(),
     requestedModel:'skydive-auto',
     effectiveEffort:'off',
