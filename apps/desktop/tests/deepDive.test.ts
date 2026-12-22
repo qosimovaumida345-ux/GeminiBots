@@ -206,6 +206,24 @@ describe('DeepDive final turn boundary', () => {
     expect(outcome).toEqual({ kind: 'fatal', reason: 'deepdive_limit' });
   });
 
+  it('keeps setup languages and lossless audio together, without cloud retry on a missing model', async () => {
+    const { runDeepDiveVoiceTurn } = await import('../src/components/DeepDiveWindow');
+    const calls: unknown[] = [];
+    const outcome = await runDeepDiveVoiceTurn({
+      client: { deepDive: async (op: string, payload: unknown) => {
+        calls.push({ op, payload });
+        return { phase: 'error', reason: 'stt_unavailable' };
+      }} as any,
+      consent: { microphone: true, languages: ['en', 'uz'] },
+      id: 'local', lang: 'en', hwnd: 0, profile: '', wavBase64: 'pcm',
+      packet: { format: 'wav', audio: 'pcm', gate_ms: 1, vad_ms: 2, encode_ms: 0 },
+    });
+    expect(calls).toEqual([{op: 'voice_turn', payload: expect.objectContaining({
+      spoken_languages: ['en', 'uz'], voice_consent: true, format: 'wav', audio: 'pcm',
+    })}]);
+    expect(outcome).toEqual({kind: 'error', reason: 'stt_unavailable'});
+  });
+
   it('refreshes turn ID once and retries seamlessly on stale audio or start responses', async () => {
     const { runDeepDiveVoiceTurn } = await import('../src/components/DeepDiveWindow');
     const calls: Array<{ op: string; id?: string }> = [];
@@ -290,23 +308,83 @@ describe('DeepDive final turn boundary', () => {
   });
 });
 describe('DeepDive voice turn transport',()=>{
-  it('stops a busy turn before submitting one final audio packet, never on rejected input', async()=>{
-    const {interruptForSpeech,runDeepDiveVoiceTurn}=await import('../src/components/DeepDiveWindow');
-    const calls:string[]=[];
-    let aborted=false;
-    const client={deepDive:async(op:string,p:any)=>{
+  it('listens locally without interrupting and drains only addressed speech once, in order', async () => {
+    const { DeepDiveFollowUps } = await import('../src/lib/deepDiveFollowUps');
+    const queue = new DeepDiveFollowUps();
+    const calls: string[] = [];
+    const replies = [null, 'Ikkinchi tabni ko‘rsat', 'Then mark it'];
+    const client = {deepDive: async (op: string, p: any) => {
       calls.push(op);
-      if(op==='interrupt')return {phase:'stopped',id:'new'};
-      expect(p.id).toBe('new');expect(p.lang).toBe('uz');expect(p.format).toBe('ogg');
-      return {id:'run',phase:'thinking',heard_text:'Ойнани оч, потом scroll down'};
+      expect(p.listen_only).toBe(true);
+      return { text: replies.shift() };
     }} as any;
-    const stop=(accept:boolean)=>interruptForSpeech(client,'old',accept,()=>true,()=>{aborted=true});
-    expect(await stop(false)).toBeNull();expect(aborted).toBe(false);
-    const next=await stop(true);expect(aborted).toBe(true);
-    const out=await runDeepDiveVoiceTurn({client,id:next!.id,lang:'uz',wavBase64:'',hwnd:0,profile:'',
-      packet:{audio:'test',format:'ogg',vad_ms:500,encode_ms:4,gate_ms:8}});
-    expect(out.kind).toBe('submitted');
-    expect(calls).toEqual(['interrupt','voice_turn']);
+    let ready = 0;
+    const listen = () => queue.listen(client, {}, () => { ready++; }, () => { throw new Error('unexpected failure'); });
+    await Promise.all([listen(), listen(), listen()]);
+    expect(calls).toEqual(['audio', 'audio', 'audio']);
+    expect(ready).toBe(2);
+    for (const phase of ['thinking', 'executing', 'approval', 'stopped', 'error']) {
+      expect(queue.take(phase)).toBeUndefined();
+    }
+    expect(queue.take('done')).toBe('Ikkinchi tabni ko‘rsat');
+    expect(queue.take('verified')).toBe('Then mark it');
+    expect(queue.take('ready')).toBeUndefined();
+  });
+
+  it('discards a late transcription on stop, mute or close', async () => {
+    const { DeepDiveFollowUps } = await import('../src/lib/deepDiveFollowUps');
+    const queue = new DeepDiveFollowUps();
+    let finish!: (value: unknown) => void;
+    const client = { deepDive: () => new Promise(resolve => { finish = resolve; }) } as any;
+    let ready = false;
+    const job = queue.listen(client, {}, () => { ready = true; }, () => {});
+    await Promise.resolve();
+    queue.clear();
+    finish({ text: 'stale speech' });
+    await job;
+    expect(ready).toBe(false);
+    expect(queue.take('done')).toBeUndefined();
+  });
+
+  it('caps queued follow-ups at 3, expires items after 60s, and ignores stale session replies', async () => {
+    const { DeepDiveFollowUps } = await import('../src/lib/deepDiveFollowUps');
+    const queue = new DeepDiveFollowUps();
+    const realNow = Date.now;
+    let now = 1_000_000;
+    Date.now = () => now;
+    try {
+      let calls = 0;
+      const client = {
+        deepDive: async (_op: string, payload: Record<string, unknown>) => {
+          calls += 1;
+          expect(payload.listen_only).toBe(true);
+          if (calls === 1) return { phase: 'error', reason: 'stale' };
+          return { text: `cmd-${calls}` };
+        },
+      } as any;
+      let ready = 0;
+      let failures = 0;
+      await queue.listen(client, { id: 'old-id' }, () => { ready++; }, () => { failures++; });
+      await queue.listen(client, { id: 'cur-id' }, () => { ready++; }, () => { failures++; });
+      await queue.listen(client, { id: 'cur-id' }, () => { ready++; }, () => { failures++; });
+      await queue.listen(client, { id: 'cur-id' }, () => { ready++; }, () => { failures++; });
+      // Queue is now full (3 valid items); 5th call must not trigger wasted STT work.
+      const skipped = queue.listen(client, { id: 'cur-id' }, () => { ready++; }, () => { failures++; });
+      expect(skipped).toBeUndefined();
+      expect(calls).toBe(4);
+      expect(ready).toBe(3);
+      expect(failures).toBe(0);
+
+      // Advance past 60s TTL: expired commands are dropped cleanly.
+      now += 61_000;
+      expect(queue.take('done')).toBeUndefined();
+      // Fresh item is now accepted again after expiry pruning.
+      await queue.listen(client, { id: 'cur-id' }, () => { ready++; }, () => { failures++; });
+      expect(calls).toBe(5);
+      expect(queue.take('ready')).toBe('cmd-5');
+    } finally {
+      Date.now = realNow;
+    }
   });
 
   it('supports 3-phrase Uzbek calibration, capture visibility toggle, mic_envelope, and barge-in echo rejection', async () => {

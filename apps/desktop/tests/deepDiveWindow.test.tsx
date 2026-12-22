@@ -6,8 +6,6 @@ import { DeepDiveSetup } from '../src/components/DeepDiveSetup';
 import {
   DeepDiveWindow,
   humanizeBackendNote,
-  isSustainedCutInSpeech,
-  MIC_CUTIN_MIN_SAMPLES,
   resolveVoiceStartThreshold,
 } from '../src/components/DeepDiveWindow';
 import { I18nProvider } from '../src/lib/i18n';
@@ -22,27 +20,14 @@ describe('DeepDiveWindow v1.5.9 voice resilience, waveform & error visibility', 
     expect(resolveVoiceStartThreshold(0.05)).toBe(0.018);
   });
 
-  it('requires sustained >= 420ms clearly voiced speech before cut-in barge-in cancels a turn', () => {
-    const threshold = 0.008;
-    const tooShort = new Float32Array(MIC_CUTIN_MIN_SAMPLES - 1).fill(0.05);
-    expect(isSustainedCutInSpeech(tooShort, threshold)).toBe(false);
-
-    const tooQuiet = new Float32Array(MIC_CUTIN_MIN_SAMPLES).fill(threshold * 1.2);
-    expect(isSustainedCutInSpeech(tooQuiet, threshold)).toBe(false);
-
-    const sustainedLoud = new Float32Array(MIC_CUTIN_MIN_SAMPLES).fill(threshold * 1.6);
-    expect(isSustainedCutInSpeech(sustainedLoud, threshold)).toBe(true);
-  });
-
-  it('guards committed utterances with committedSeq and fails open on meter RPC timeout', () => {
-    const winSrc = readFileSync('src/components/DeepDiveWindow.tsx', 'utf8');
-    expect(winSrc).toContain('let committedSeq = 0;');
-    expect(winSrc).toMatch(/const\s+myCommit\s*=\s*\+\+committedSeq;/);
-    expect(winSrc).toContain('myCommit !== committedSeq');
-    expect(winSrc).not.toContain('number !== phrase');
-    expect(winSrc).not.toContain('unavailablePeak: 1');
-    expect(winSrc).toContain('unavailablePeak: 0');
-    expect(winSrc).toContain('isSustainedCutInSpeech(samples,threshold)');
+  it('keeps the active job running and checks the final clip before routing background speech', () => {
+    const src = readFileSync('src/components/DeepDiveWindow.tsx', 'utf8');
+    expect(src).not.toContain("deepDive('interrupt'");
+    expect(src).not.toContain('onSpeechEvidence:');
+    expect(src).toContain('const background = beganDuringWork || working()');
+    expect(src.indexOf('const verdict = await gate;')).toBeLessThan(src.indexOf('followUps.listen('));
+    expect(src).toContain('follow: showPointer');
+    expect(src).toContain('lastPointer.current');
   });
 
   it('renders the 5-bar GPU mic waveform when listening and hides it when idle', () => {

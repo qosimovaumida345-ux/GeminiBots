@@ -3326,7 +3326,9 @@ where
             }
 
             // Bounded retry for HTTP 401 (Cloud JWT refresh), 403 client proof upgrade, and HTTP 429
-            let req_header_timeout_secs: u64 = if opts.disable_thinking
+            let req_header_timeout_secs: u64 = if deepdive {
+                20
+            } else if opts.disable_thinking
                 || matches!(
                     opts.reasoning_effort.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
                     Some("off") | Some("low")

@@ -24,18 +24,19 @@ import {
   type VoiceClipFeatures,
 } from '../lib/voiceProfile';
 import {
-  VAD_CUT_IN_MS,
   captureAmbientNoiseFloor,
-  compressVoiceClip,
   startLiveVadCapture,
   type LiveVadController,
   type RecordedVoiceClip,
 } from '../lib/voiceRecorder';
 import { SkydiveEmblem } from './SkydiveEmblem';
 import { DeepDiveSetup, type DiveConsent } from './DeepDiveSetup';
+import { DeepDiveFollowUps } from '../lib/deepDiveFollowUps';
 import '../styles/deepDive.css';
 
 const labels: Record<string, string[]> = {
+  stt_loading: ['Preparing speech model…', 'Nutq modeli tayyorlanyapti…', 'Подготовка модели речи…'],
+  stt_unavailable: ['Speech model unavailable. Check internet and disk space, then unmute to retry.', 'Nutq modeli yuklanmadi. Internet va disk joyini tekshirib, mikrofonni qayta yoqing.', 'Модель речи недоступна. Проверьте сеть и место на диске, затем снова включите микрофон.'],
   screen_permission: ['Allow screen access in setup.', 'Sozlamada ekran ruxsatini bering.', 'Разрешите доступ к экрану.'],
   setup: ['Languages and permissions', 'Tillar va ruxsatlar', 'Языки и разрешения'],
   ready: ['Ready', 'Tayyor', 'Готово'],
@@ -69,6 +70,9 @@ const labels: Record<string, string[]> = {
   handover: ['Select an isolated browser. Handle login and CAPTCHA yourself.', 'Ajratilgan brauzerni tanlang. Login va CAPTCHA’ni o‘zingiz bajaring.', 'Выберите отдельный браузер. Вход и CAPTCHA вручную.'],
   clarify: ['Please specify the action and target.', 'Amal va nishonni aniqlashtiring.', 'Уточните действие и цель.'],
   unverified: ['Result not confirmed. Check before retrying.', 'Natija tasdiqlanmadi. Takrorlashdan oldin tekshiring.', 'Результат не подтверждён. Проверьте перед повтором.'],
+  timeout: ['AI response timed out. Try again.', 'AI javobi kechikdi. Qayta urinib ko‘ring.', 'Время ожидания ответа AI истекло. Повторите.'],
+  provider_unavailable: ['AI service temporarily unavailable. Try again.', 'AI xizmati vaqtincha ishlamayapti. Qayta urinib ko‘ring.', 'Сервис AI временно недоступен. Повторите.'],
+  max_steps: ['Stopped after max steps. Check the screen.', 'Maksimal qadamlar bajarildi. Ekranni tekshiring.', 'Достигнут лимит шагов. Проверьте экран.'],
   cancelled: ['Cancelled', 'Bekor qilindi', 'Отменено'],
   review: ['Check the transcript. Send only if you addressed DeepDive.', 'Matnni tekshiring. Faqat DeepDive’ga aytgan bo‘lsangiz yuboring.', 'Проверьте текст. Отправьте только свою команду для DeepDive.'],
   continue: ['Finish the sentence or add detail.', 'Gapni tugating yoki aniqlashtiring.', 'Закончите фразу или уточните.'],
@@ -142,6 +146,8 @@ const SILENT_NOTE_REASONS = new Set([
   'cancelled',
   'interrupted',
   'non_speech',
+  'observed',
+  'stop',
   'listening',
   'thinking',
   'executing',
@@ -158,21 +164,9 @@ export function humanizeBackendNote(note: string): string {
   return clean.charAt(0).toUpperCase() + clean.slice(1);
 }
 
-export const MIC_CUTIN_MIN_SAMPLES = Math.round(16000 * VAD_CUT_IN_MS / 1000);
-export const MIC_CUTIN_RMS_MULT = 1.45;
-export const MIC_CUTIN_MAX_SPEECH_PEAK = 0.14;
-
 export function resolveVoiceStartThreshold(startThreshold?: number | null): number {
   const raw = typeof startThreshold === 'number' && Number.isFinite(startThreshold) ? startThreshold : 0.0065;
   return Math.max(0.0045, Math.min(0.018, raw));
-}
-
-export function isSustainedCutInSpeech(samples: Float32Array, threshold: number): boolean {
-  if (samples.length < MIC_CUTIN_MIN_SAMPLES) return false;
-  let sumSq = 0;
-  for (let i = 0; i < samples.length; i += 1) sumSq += samples[i] * samples[i];
-  const clipRms = Math.sqrt(sumSq / samples.length);
-  return clipRms >= threshold * MIC_CUTIN_RMS_MULT;
 }
 
 type CalibrationStep = 'idle' | 'ambient' | 'enroll_1' | 'enroll_2' | 'enroll_3' | 'verify';
@@ -339,16 +333,6 @@ export async function evaluatePreUploadSpeakerGate(params: {
     systemAudioPeak,
     echoDetected: meter.echoDetected || verdict.reason === 'pc_audio_echo',
   };
-}
-
-export async function interruptForSpeech(
-  client: RuntimeApiClient, id:string, accepted:boolean, current:()=>boolean,
-  invalidate:()=>void,
-): Promise<DiveState | null> {
-  if(!accepted || !id || !current()) return null;
-  invalidate();
-  const stopped = await client.deepDive('interrupt',{id});
-  return current() && stopped.id && stopped.phase==='stopped' ? stopped : null;
 }
 
 export type VoiceTurnOutcome =
@@ -597,6 +581,9 @@ export function DeepDiveWindow({
   const gateNoticeTimer = useRef<number | undefined>(undefined);
   const timer = useRef<number | undefined>(undefined);
   const audio = useRef<AbortController | null>(null);
+  const [followUps] = useState(() => new DeepDiveFollowUps());
+  const [queueVersion, setQueueVersion] = useState(0);
+  const lastPointer = useRef<{ point: [number, number]; physical: boolean } | null>(null);
   const down = useRef<[number, number]>([0, 0]);
   const consentRef = useRef(consent);
   const micMutedRef = useRef(micMuted);
@@ -690,8 +677,10 @@ export function DeepDiveWindow({
   };
 
   const stopMic = () => {
+    followUps.clear();
     micEpoch.current++;
     micStarting.current = false;
+    setHint(current => current === 'stt_loading' ? '' : current);
     window.clearTimeout(timer.current);
     window.clearTimeout(trackRetryTimer.current);
     window.clearTimeout(gateNoticeTimer.current);
@@ -706,6 +695,7 @@ export function DeepDiveWindow({
   };
 
   const reset = () => {
+    lastPointer.current = null;
     epoch.current++;
     stopCalibrationMic();
     setCalibrationOpen(previewCalibrate);
@@ -808,7 +798,7 @@ export function DeepDiveWindow({
         const r = await client.deepDive('status');
         if (live && tag === epoch.current) {
           setState(r);
-          poll = window.setTimeout(read, r.phase === "thinking" ? 65 : 120);
+          poll = window.setTimeout(read, r.phase === "thinking" ? 100 : 80);
         }
       } catch {
         if (live && tag === epoch.current) {
@@ -996,6 +986,7 @@ export function DeepDiveWindow({
   };
 
   const startCalibrationFlow = async () => {
+    if (micStarting.current) return;
     if (!consentRef.current?.microphone || setupOpen || micMutedRef.current) {
       setSetupOpen(true);
       return;
@@ -1104,11 +1095,12 @@ export function DeepDiveWindow({
     setVoice('');
   };
 
-  const command = async (op: string) => {
+  const command = async (op: string, followUp?: string) => {
     if (!client || (!state.id && op !== 'stop')) return;
     if (op !== 'stop' && (sending || setupOpen || !consent)) return;
     const tag = ++epoch.current;
     if (op === 'stop') {
+      followUps.clear();
       audio.current?.abort();
       audio.current = null;
     }
@@ -1165,8 +1157,9 @@ export function DeepDiveWindow({
       const payload = {
         id: state.id,
         screen_consent: !!consent,
-        text: draft,
-        source: review ? 'voice_reviewed' : 'typed',
+        text: followUp ?? draft,
+        source: followUp ? 'voice_auto' : review ? 'voice_reviewed' : 'typed',
+        voice_consent: consent?.microphone === true,
         hwnd: 0,
         profile: '',
       };
@@ -1178,7 +1171,7 @@ export function DeepDiveWindow({
         if (tag === epoch.current) setState(status);
         return;
       }
-      if (op === 'start') {
+      if (op === 'start' && !followUp) {
         setDraft('');
         setReview('');
       }
@@ -1190,7 +1183,20 @@ export function DeepDiveWindow({
     }
   };
 
+  useEffect(() => {
+    if (!visible || setupOpen || micMuted || !consent?.microphone || fatal ||
+        ['error', 'stopped', 'approval'].includes(state.phase)) {
+      followUps.clear();
+      return;
+    }
+    if (!client || !state.id || sending || busy || voice === 'audio' || calibrationOpen || draft || review) return;
+    const next = followUps.take(state.phase);
+    if (next) void command('start', next);
+  }, [followUps, queueVersion, client, visible, setupOpen, micMuted, consent, fatal,
+      state.id, state.phase, sending, busy, voice, calibrationOpen, draft, review]);
+
   const clearMemory = async () => {
+    followUps.clear();
     if (!client || !state.id || sending) return;
     const tag = epoch.current;
     try {
@@ -1248,11 +1254,6 @@ export function DeepDiveWindow({
     if (mic.current || micStarting.current) return;
     micStarting.current = true;
     const myMicEpoch = ++micEpoch.current;
-    const canListenNow = !busyRef.current && !sendingRef.current && voiceRef.current !== 'audio';
-    if (canListenNow) {
-      voiceRef.current = 'listening';
-      setVoice('listening');
-    }
     const stopWithFatal = (why: string) => {
       if (myMicEpoch === micEpoch.current) {
         stopMic();
@@ -1262,83 +1263,36 @@ export function DeepDiveWindow({
     const activeProfile = voiceProfileRef.current;
     let speechPeak = 0;
     let phrase = 0;
-    let interrupt:Promise<boolean>|null=null;
+    let beganDuringWork = false;
     const alive=()=>myMicEpoch===micEpoch.current && !micMutedRef.current && !calibrationOpenRef.current && visibleRef.current && !fatalRef.current;
     const working=()=>busyRef.current || sendingRef.current || voiceRef.current==='audio';
     const threshold = resolveVoiceStartThreshold(activeProfile?.startThreshold);
     let committedSeq = 0;
-    const cutIn = async (samples: Float32Array, number: number) => {
-      const id = stateIdRef.current;
-      let tag = epoch.current;
-      const current = () => alive() && number === phrase && tag === epoch.current;
-      const micEnvelope = extractEnvelope10ms(samples);
-      const verdict = await evaluatePreUploadSpeakerGate({
-        client: activeClient,
-        pcm16kSamples: samples,
-        micEnvelope,
-        durationMs: samples.length / 16,
-        profile: voiceProfileRef.current,
-        peakDuringSpeech: speechPeak,
-        // Fail open: a 150ms meter RPC hiccup must never silently drop the operator's voice.
-        unavailablePeak: 0,
-      });
-      if (!current()) return false;
-      speechPeak = Math.max(speechPeak, verdict.systemAudioPeak ?? 0);
-      if (!current() || phaseRef.current === 'approval' || !working()) return false;
-      if (!verdict.accepted && (verdict.reason === 'pc_audio_echo' || verdict.reason === 'external_speaker')) {
-        showTransientGateNotice(verdict.reason);
-      }
-      const next = await interruptForSpeech(
-        activeClient,
-        id,
-        verdict.accepted && !verdict.echoDetected && speechPeak < MIC_CUTIN_MAX_SPEECH_PEAK,
-        current,
-        () => {
-          tag = ++epoch.current;
-          audio.current?.abort();
-          audio.current = null;
-        },
-      );
-      if (!current()) return false;
-      if (!next) {
-        if (audio.current === null && voiceRef.current === 'audio') {
-          sendingRef.current = false;
-          setSending(false);
-          voiceRef.current = '';
-          setVoice('');
-          const status = await activeClient.deepDive('status');
-          if (current()) setState(status);
-        }
-        return false;
-      }
-      stateIdRef.current = next.id;
-      setState(next);
-      busyRef.current = false;
-      sendingRef.current = false;
-      setSending(false);
-      voiceRef.current = 'listening';
-      setVoice('listening');
-      setHeardText('');
-      setMark(null);
-      setHint('');
-      return true;
-    };
     try {
+      // Do not record a command while a cold machine downloads the model.
+      // A later mute/close/setup change invalidates this continuation.
+      setHint('stt_loading');
+      const prepared = await activeClient.deepDive('prepare_stt', {
+        voice_consent: true, spoken_languages: consent.languages,
+      }).catch(() => null);
+      if (!alive()) return;
+      if (prepared?.phase !== 'ready') {
+        setMicMutedSync(true);
+        stopWithFatal('stt_unavailable');
+        expand(true);
+        return;
+      }
+      setHint(current => current === 'stt_loading' ? '' : current);
       const ctrl = await startLiveVadCapture({
         oneTurn: false,
         silenceThreshold: threshold, continueThreshold:threshold*.52, minSpeechMs:210,
         onSpeechStart:()=>{
           const seq=++phrase;
-          speechPeak=0;interrupt=null;
+          speechPeak = 0;
+          beganDuringWork = working();
           void querySystemAudioPeak(activeClient).then(v=>{if(alive()&&seq===phrase)speechPeak=Math.max(speechPeak,v)});
         },
         onDiscard:()=>{if(alive())showTransientGateNotice('non_speech')},
-        onSpeechEvidence:samples=>{
-          // Brief clicks/breaths must never abort an active command: require sustained, clearly voiced speech.
-          if(alive()&&working()&&phaseRef.current!=='approval'&&isSustainedCutInSpeech(samples,threshold)) {
-            interrupt=cutIn(samples,phrase).catch(()=>{if(alive())setHint('unverified');return false});
-          }
-        },
         onLevel: (rms) => {
           if (myMicEpoch === micEpoch.current) {
             setOrbMicLevel(rms);
@@ -1360,28 +1314,10 @@ export function DeepDiveWindow({
           }
         },
         onSpeechCommit: async (clip) => {
+          if (!alive() || phaseRef.current === 'approval') return;
+          // If a job finishes mid-sentence, that sentence still needs the name.
+          const background = beganDuringWork || working();
           const myCommit = ++committedSeq;
-          const committedPhrase = phrase;
-          if (interrupt) await interrupt;
-          if (!alive() || myCommit !== committedSeq) return;
-          // A quiet opening can miss the first evidence window. Re-evaluate
-          // the final clip with the same speaker and echo checks, once.
-          if (working() && !interrupt && committedPhrase === phrase &&
-              phaseRef.current !== 'approval' && clip.pcm16kSamples &&
-              (clip.durationMs ?? 0) >= VAD_CUT_IN_MS &&
-              isSustainedCutInSpeech(clip.pcm16kSamples, threshold)) {
-            try {
-              await cutIn(clip.pcm16kSamples, committedPhrase);
-            } catch {
-              if (alive()) setHint('unverified');
-              return;
-            }
-          }
-          if (!alive() || myCommit !== committedSeq) return;
-          if (working()) {
-            showTransientGateNotice(speechPeak>=MIC_CUTIN_MAX_SPEECH_PEAK?'system_audio_bleed':'non_speech');
-            return;
-          }
           setOrbMicLevel(0);
           const turnEpoch = epoch.current;
           const gateStart = performance.now();
@@ -1394,31 +1330,40 @@ export function DeepDiveWindow({
             profile: voiceProfileRef.current,
             peakDuringSpeech: speechPeak,
           });
-          // Encoding is local only. No network request before the gate accepts.
-          const encodeStart = performance.now();
-          const encoded = compressVoiceClip(clip).then(packed => ({
-            ...packed, encode_ms: Math.round(performance.now() - encodeStart),
-          }));
           const verdict = await gate;
-          // Only a newer *committed* utterance supersedes this one; background noise that fires
-          // onSpeechStart during the gate check must never discard the finished sentence.
-          if (!alive() || turnEpoch !== epoch.current || myCommit !== committedSeq) return;
+          if (!alive() || turnEpoch !== epoch.current || phaseRef.current === 'approval') return;
           if (!verdict.accepted) {
-            showTransientGateNotice(verdict.reason);
+            if (!background) showTransientGateNotice(verdict.reason);
             return;
           }
+          if (background || working()) {
+            const grant = consentRef.current;
+            if (!grant?.microphone || verdict.echoDetected) return;
+            void followUps.listen(activeClient, {
+              id: stateIdRef.current, voice_consent: true, spoken_languages: grant.languages,
+              audio: clip.wavBase64, format: 'wav', duration_ms: Math.round(clip.durationMs ?? 0),
+              mic_envelope: micEnvelope,
+            }, () => setQueueVersion(v => v + 1), reason => {
+              if (!alive()) return;
+              if (reason === 'stt_unavailable' || isFatalVoiceReason(reason)) {
+                setMicMutedSync(true);
+                stopWithFatal(reason);
+              } else setHint(reason);
+            });
+            return;
+          }
+          if (myCommit !== committedSeq) return;
           const gate_ms = Math.round(performance.now() - gateStart);
           voiceRef.current = 'audio';
           setVoice('audio');
           const abort = new AbortController();
           audio.current = abort;
           try {
-            const packed = await encoded;
-            if (!alive() || turnEpoch !== epoch.current || myCommit !== committedSeq) return;
             const activeConsent = consentRef.current;
             const outcome = await runDeepDiveVoiceTurn({
               packet: {
-                ...packed,
+                // Lossless mono 16 kHz PCM, sent only to the local sidecar.
+                audio: clip.wavBase64, format: 'wav', encode_ms: 0,
                 vad_ms: clip.vadMs ?? 0,
                 gate_ms,
                 prepare_ms: Math.round(performance.now() - gateStart),
@@ -1483,6 +1428,12 @@ export function DeepDiveWindow({
               stopWithFatal(outcome.reason);
               return;
             } else if (outcome.kind === 'error') {
+              if (outcome.reason === 'stt_unavailable') {
+                setMicMutedSync(true);
+                stopWithFatal(outcome.reason);
+                expand(true);
+                return;
+              }
               if (outcome.reason === 'pc_audio_echo' || outcome.reason === 'external_speaker') {
                 showTransientGateNotice(outcome.reason);
                 return;
@@ -1637,6 +1588,7 @@ export function DeepDiveWindow({
   const orbState = resolveOrbState(state.phase, voice, sending, state.orb_state);
   const statusPill =
     (gateNotice ? tr(gateNotice + '_brief') : '') ||
+    (hint === 'stt_loading' && !micMuted ? tr('stt_loading') : '') ||
     (voice === 'audio' ? tr('transcribing_pill') : '') ||
     resolveOrbStatusLabel(orbState, state.phase, voice, state.status_label);
   const noteText = trNote(note);
@@ -1673,13 +1625,18 @@ export function DeepDiveWindow({
     let live = true;
     const run = async () => {
       const { invoke } = await import('@tauri-apps/api/core');
-      const hotspot = parkOrb ? state.cursor_px : null;
+      const hotspot = state.cursor_px;
       const aiPoint = hotspot ?? state.ai_cursor ?? state.ink ?? mark?.xy ?? state.annotation?.anchor ?? null;
       const answerText = sanitizeDeepDiveDisplayText(state.answer || state.annotation?.text || '');
       const hasAiCursor = Array.isArray(state.ai_cursor) && state.ai_cursor.length === 2;
       const isPhysical = hotspot ? true : hasAiCursor
         ? false
         : Boolean(state.annotation?.physical ?? (state.subject === 'physical' || mark?.physical));
+      // Preserve the last real hotspot between steps. The parked position is
+      // display-only and never used for input or as an answer's anchor.
+      const showPointer = !setupOpen && !calibrationOpen && !!consent;
+      if (showPointer && aiPoint) lastPointer.current = { point: aiPoint, physical: isPhysical };
+      const pointer = showPointer ? lastPointer.current ?? { point: [560, 96], physical: false } : null;
       const rawAnnotations = Array.isArray(state.annotations) ? state.annotations : [];
       const sanitizedAnnotations: DeepDiveAnnotation[] = rawAnnotations.map((item) => ({
         ...item,
@@ -1709,9 +1666,9 @@ export function DeepDiveWindow({
         expanded: setupOpen || expanded,
         text: answerText,
         heard_text: formattedHeardText || null,
-        point: aiPoint,
-        physical: isPhysical,
-        follow: !!hotspot,
+        point: pointer?.point ?? aiPoint,
+        physical: pointer?.physical ?? isPhysical,
+        follow: showPointer,
         pulse: showConfirmedPulse,
         park_orb: parkOrb,
         has_approval: state.phase === 'approval',
@@ -1736,6 +1693,7 @@ export function DeepDiveWindow({
     visible,
     expanded,
     setupOpen,
+    consent,
     calibrationOpen,
     formattedHeardText,
     state.phase,

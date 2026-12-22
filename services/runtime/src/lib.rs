@@ -26,6 +26,8 @@ pub mod google_auth;
 pub mod harness;
 pub mod harness_v4;
 pub mod image_gen;
+#[cfg(windows)]
+mod local_stt;
 pub mod models;
 pub mod orchestrator;
 pub mod phone_bridge;

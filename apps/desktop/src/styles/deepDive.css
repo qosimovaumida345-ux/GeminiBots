@@ -216,8 +216,8 @@ html.skydive-window-mode .deepdive footer{border-radius:18px}
 .deepdive button.dd-setup-accept{min-height:30px;font-weight:600;flex:none}
 .deepdive.dd-setup button[aria-pressed=true]:enabled:hover,.dd-language-chips button[role="radio"][aria-checked="true"]:enabled:hover,.deepdive button.dd-setup-accept:enabled:hover,.deepdive button.dd-send:enabled:hover{background:#fff}
 .dd-agent-pointer,.dd-agent-pointer *{pointer-events:none}
-.dd-agent-pointer{position:absolute;left:0;top:0;width:0;height:0;z-index:5;will-change:transform;transition:transform 115ms cubic-bezier(.22,.8,.28,1)}
-.dd-agent-pointer>div{position:absolute;transform-origin:0 0;left:0;top:0}
+.dd-agent-pointer{position:absolute;left:0;top:0;width:0;height:0;z-index:5;will-change:transform;transition:transform 80ms cubic-bezier(.22,.8,.28,1)}
+.dd-agent-pointer>div{position:absolute;transform-origin:0 0;scale:.85;left:0;top:0}
 .dd-agent-pointer>div>svg{position:absolute;left:-4px;top:-4px;filter:drop-shadow(0 2px 3.5px rgba(0,0,0,.48));transform-origin:4px 4px;animation:dd-pointer-in .13s ease-out}
 .dd-agent-pointer>div>svg.is-pressed{animation:dd-pointer-press .22s ease-out}
 .dd-agent-press{position:absolute;inset:-13px;border:2px solid white;border-radius:50%;box-shadow:0 0 0 1px #18181b99;animation:dd-agent-ripple .36s ease-out both}

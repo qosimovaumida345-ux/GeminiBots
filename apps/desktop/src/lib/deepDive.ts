@@ -160,7 +160,7 @@ export function isNoiseTranscript(text: string, durationMs?: number): boolean {
   return false;
 }
 
-const TOOL_JSON_KEY_RE = /"(?:action|thought)"\s*:/i;
+const TOOL_JSON_KEY_RE = /"(?:action|thought|reasoning|tool_call|expected|deepdive_propose)"\s*:/i;
 
 function stripBareActionJsonObjects(input: string): string {
   let out = '';

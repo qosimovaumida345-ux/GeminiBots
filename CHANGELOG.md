@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.5.11] - 2026-12-22
+
+### Added
+- **Offline Local Multilingual STT (`local_stt.rs`, `deepdive.rs`, `DeepDiveWindow.tsx`)**: Integrates `sherpa-onnx = "=2.0.4"` statically on Windows with automatic SHA-256 verified downloads (334.5 MB cached in `%LOCALAPPDATA%\uz.geminibots.studio\models\deepdive\`) — NVIDIA Uzbek FastConformer INT8 for Uzbek, Whisper Base INT8 for English/Russian, and `SpokenLanguageIdentification` for mixed UZ+EN/RU without uploading setup session audio to cloud STT.
+- **Non-Interrupting Follow-Up Queue (`deepDiveFollowUps.ts`, `DeepDiveWindow.tsx`)**: Replaces automatic barge-in with local `listen_only` background listening (never consumes session mic budget), queueing explicit `DeepDive`-addressed follow-ups in a FIFO queue (max 3, 60s expiry, cleared on stop/mute/close) while ignoring unrelated speech.
+- **Strict Local Scroll Reflex & Single-Step `finish: true` Actions (`deepdive.rs`)**: Pure, non-negated, non-compound UZ/EN/RU `scroll down`/`up` commands execute directly on the active allowed window in `20–22 ms` (`local_reflex`, auth and window guards preserved). Added `finish: true` on `deepdive_propose` so single-step verified actions skip the `250 ms` settle, 2nd screenshot, and 2nd cloud LLM call.
+- **Upstream Latency Observability (`deepdive_latency.rs`, `providers.rs`)**: Logs `failover_count` and `upstream_latency_ms` in `[deepdive-timing]` and emits timing records on `verified` and `check` phases too.
+
+### Fixed
+- **~1.0–1.4s Real-Time DeepDive Latency & Zero Hidden-Thinking Overflow (`upstreamRouter.ts`, `vertexExpress.ts`, `voiceStt.ts`)**: Disabled Cloudflare Workers AI Gemma 4 hidden thinking via `chat_template_kwargs: { enable_thinking: false }` (dropping upstream from `5–21 s` to `484–508 ms` with zero `max_tokens=800` truncation), reordered `DEEPDIVE_FLASH` & `DEEPDIVE_STT_FLASH` to `['gemini-3.5-flash-lite', 'gemini-3.8-flash']` with model-aware `thinkingLevel` (`MINIMAL` for `flash-lite`, `LOW` for `gemini-3.8-flash`), enabled `groq_free` (`qwen/qwen3.8-27b`) for DeepDive vision+tools ranked `groq_free -> cloudflare_ai -> gemini_free -> nvidia_nim`, prevented `checkFirstOutput` from committing on reasoning-only SSE deltas in `rapid`+`off` mode, tightened `rapid` attempt/deadline timeouts (`5.5s` / `15s`), and recorded missing-route `404` status in `ProviderCircuitBreaker`.
+- **Leaner Vision Payload & Memory/Error Robustness (`deepdive.rs`, `DeepDiveWindow.tsx`)**: Reduced DeepDive capture to `1024px q=56`, UIA controls to top `35` named entries (`56`-char cap), `conversation_history` to `6` turns, compacted `POLICY`, classified empty `finish_reason == "length"` responses as `timeout`, fixed `compact_tail` so newest turns are preserved, persisted memory on approved resume completion, kept the `0.85x` rounded Skydive pointer (`80 ms`) visible across turns, and removed duplicate `get_visible_windows()` calls.
+
 ## [1.5.10] - 2026-12-22
 
 ### Added
