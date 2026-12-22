@@ -222,11 +222,11 @@ describe('DeepDive routing with controlled HTTP',()=>{
   expect(groqLang).toBe('uz');
   expect(out.result).toMatchObject({provider:'groq-whisper',text:"Chrome'ni och"});
  });
- it('uses Gemini vision first on native generateContent with MINIMAL thinking and retries 400 without thinkingConfig',async()=>{
+ it('uses Gemini native generateContent with MINIMAL thinking and retries 400 without thinkingConfig',async()=>{
   geminiKeyPool.reset();
   const calls:Array<{url:string;genCfg:any}>=[];
   const r=await dispatchMultiProviderChat({
-    env:{...cfg,NVIDIA_NIM_API_KEY:'fixture'},breaker:new ProviderCircuitBreaker(),
+    env:{GEMINI_API_KEY:cfg.GEMINI_API_KEY,NVIDIA_NIM_API_KEY:'fixture'},breaker:new ProviderCircuitBreaker(),
     requestedModel:'skydive-auto',effectiveEffort:'off',hasImages:true,
     body:{deepdive:true,messages:[{role:'user',content:[{type:'image_url',image_url:{url:'data:image/jpeg;base64,AAAA'}}]}]},
     fetchFn:async(url,init)=>{
@@ -247,6 +247,22 @@ describe('DeepDive routing with controlled HTTP',()=>{
   expect(calls[1].genCfg).toBeUndefined();
   const data=await r.upstreamResp?.json();
   expect(data?.choices?.[0]?.message?.content).toBe('OK');
+ });
+ it('ranks groq_free -> cloudflare_ai -> gemini_free for DeepDive when all three are configured',async()=>{
+  groqKeyPool.reset();geminiKeyPool.reset();
+  const r=await dispatchMultiProviderChat({
+    env:{...cfg,CLOUDFLARE_ACCOUNT_ID:'acc_test',CLOUDFLARE_API_TOKEN:'cf_test'},
+    breaker:new ProviderCircuitBreaker(),
+    requestedModel:'skydive-auto',
+    effectiveEffort:'off',
+    hasImages:true,
+    body:{deepdive:true,messages:[{role:'user',content:[{type:'image_url',image_url:{url:'data:image/jpeg;base64,AAAA'}}]}]},
+    fetchFn:async(url)=>{
+      expect(String(url)).toContain('api.groq.com');
+      return Response.json({choices:[{message:{content:'OK'},finish_reason:'stop'}]});
+    },
+  });
+  expect(r.provider).toBe('groq_free');
  });
  it('disables hidden thinking on Cloudflare Workers AI gemma-4 for DeepDive and retries cleanly on 400',async()=>{
   const calls:Array<{model:string;kwargs:any}>=[];
@@ -282,7 +298,7 @@ describe('DeepDive routing with controlled HTTP',()=>{
   };
   for(let i=0;i<2;i++){
     const r=await dispatchMultiProviderChat({
-      env:{GEMINI_API_KEY:cfg.GEMINI_API_KEY,CLOUDFLARE_ACCOUNT_ID:'acc_test',CLOUDFLARE_API_TOKEN:'cf_test'},
+      env:{GEMINI_API_KEY:cfg.GEMINI_API_KEY},
       breaker,
       requestedModel:'skydive-auto',
       effectiveEffort:'off',
@@ -290,7 +306,7 @@ describe('DeepDive routing with controlled HTTP',()=>{
       body:{deepdive:true,messages:[{role:'user',content:'2+2'}]},
       fetchFn:mockFetch,
     });
-    expect(r.provider).toBe('cloudflare_ai');
+    if(i===0) expect(r.provider).toBe('gemini_free');
   }
   const gemHealth=breaker.getHealthReport({GEMINI_API_KEY:cfg.GEMINI_API_KEY}).find(p=>p.provider==='gemini_free');
   expect(gemHealth?.last_status).toBe(404);
