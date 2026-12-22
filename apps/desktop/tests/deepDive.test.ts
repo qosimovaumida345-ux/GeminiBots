@@ -511,4 +511,58 @@ describe('DeepDive voice turn transport',()=>{
     expect(vtOut).toEqual({ kind: 'error', reason: 'pc_audio_echo' });
     expect((seenVoiceTurnPayload as any).mic_envelope).toEqual([[0.04, 0.02, 0.01, 0.01, 0]]);
   });
+
+  it('expires queued follow-ups after 10s and drops commands when foreground window or chat title changed', async () => {
+    const { DeepDiveFollowUps, FOLLOW_UP_TTL_MS, followUpContextMatches } = await import('../src/lib/deepDiveFollowUps');
+    expect(FOLLOW_UP_TTL_MS).toBe(10_000);
+    expect(followUpContextMatches({ hwnd: 10, title: '(1) Telegram' }, { hwnd: 10, title: '(2) Telegram' })).toBe(true);
+    expect(followUpContextMatches({ hwnd: 10, title: 'Akmal' }, { hwnd: 20, title: 'Akmal' })).toBe(false);
+    expect(followUpContextMatches({ hwnd: 10, title: 'Akmal' }, { hwnd: 10, title: 'Bobur' })).toBe(false);
+
+    const queue = new DeepDiveFollowUps();
+    const realNow = Date.now;
+    let now = 2_000_000;
+    Date.now = () => now;
+    try {
+      const client = {
+        deepDive: async () => ({ text: 'Salom yubor' }),
+      } as any;
+      await queue.listen(client, { id: 'c1' }, () => {}, () => {}, { hwnd: 10, title: 'Akmal' });
+      // Window changed before dequeue -> dropped cleanly with droppedForContext=true.
+      expect(queue.takeWithStatus('done', { hwnd: 20, title: 'Bobur' })).toEqual({ droppedForContext: true });
+
+      // Unread badge only change -> still accepted.
+      await queue.listen(client, { id: 'c1' }, () => {}, () => {}, { hwnd: 10, title: '(1) Akmal' });
+      expect(queue.takeWithStatus('done', { hwnd: 10, title: '(3) Akmal' })).toEqual({ text: 'Salom yubor', droppedForContext: false });
+
+      // Advance past 10s TTL (11s) -> expired and dropped.
+      await queue.listen(client, { id: 'c1' }, () => {}, () => {}, { hwnd: 10, title: 'Akmal' });
+      now += 11_000;
+      expect(queue.takeWithStatus('done', { hwnd: 10, title: 'Akmal' })).toEqual({});
+    } finally {
+      Date.now = realNow;
+    }
+  });
+
+  it('aborts hung RuntimeApiClient.deepDive requests on timeout', async () => {
+    const { RuntimeApiClient } = await import('../src/lib/runtime');
+    const origFetch = globalThis.fetch;
+    const client = new RuntimeApiClient({ baseUrl: 'http://127.0.0.1:43111', token: '' });
+    const origSetTimeout = globalThis.setTimeout;
+    // Speed up only the 2000ms audio_meter timeout inside the test without modifying prod code.
+    globalThis.setTimeout = ((fn: (...args: any[]) => void, ms?: number, ...rest: any[]) =>
+      origSetTimeout(fn, ms === 2000 ? 30 : ms, ...rest)) as typeof setTimeout;
+    globalThis.fetch = ((_url: any, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(init.signal?.reason ?? new DOMException('aborted', 'AbortError'));
+        });
+      })) as typeof fetch;
+    try {
+      await expect(client.deepDive('audio_meter')).rejects.toThrow(/timed out/i);
+    } finally {
+      globalThis.fetch = origFetch;
+      globalThis.setTimeout = origSetTimeout;
+    }
+  });
 });

@@ -2,11 +2,13 @@ import React from 'react';
 import { readFileSync } from 'node:fs';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import { DeepDiveSetup } from '../src/components/DeepDiveSetup';
+import { DeepDiveSetup, selectPrimaryLanguage } from '../src/components/DeepDiveSetup';
 import {
   DeepDiveWindow,
   humanizeBackendNote,
   resolveVoiceStartThreshold,
+  shouldAutoExpandForState,
+  shouldShowIdleListening,
 } from '../src/components/DeepDiveWindow';
 import { I18nProvider } from '../src/lib/i18n';
 
@@ -120,5 +122,44 @@ describe('DeepDiveWindow v1.5.9 voice resilience, waveform & error visibility', 
     expect(html).toContain('data-testid="dd-consent-screen"');
     expect(html).toContain('data-testid="dd-consent-mic"');
     expect(html).toMatch(/data-testid="dd-setup-accept"[^>]*disabled=""/);
+  });
+
+  it('clears secondary languages when switching primary language in DeepDiveSetup', () => {
+    expect(selectPrimaryLanguage('en')).toEqual(['en']);
+    expect(selectPrimaryLanguage('uz')).toEqual(['uz']);
+    expect(selectPrimaryLanguage('ru')).toEqual(['ru']);
+    const setupSrc = readFileSync('src/components/DeepDiveSetup.tsx', 'utf8');
+    expect(setupSrc).toContain('select(selectPrimaryLanguage(code))');
+    expect(setupSrc).not.toContain('[code, ...selected.filter(v => v !== code)]');
+  });
+
+  it('never masks error/check/verified/done/stopped behind Listening and shows collapsed error note', () => {
+    expect(shouldShowIdleListening('ready', '', '')).toBe(true);
+    expect(shouldShowIdleListening('listening', 'stt_loading', '')).toBe(true);
+    for (const phase of ['error', 'check', 'verified', 'done', 'stopped', 'approval', 'thinking', 'executing']) {
+      expect(shouldShowIdleListening(phase, '', '')).toBe(false);
+    }
+    for (const reason of ['timeout', 'provider_unavailable', 'unverified', 'clarify', 'max_steps', 'target_changed', 'stt_unavailable']) {
+      expect(shouldShowIdleListening('ready', reason, '')).toBe(false);
+      expect(shouldShowIdleListening('ready', '', reason)).toBe(false);
+      expect(shouldAutoExpandForState('ready', reason, '')).toBe(true);
+      expect(shouldAutoExpandForState('ready', '', reason)).toBe(true);
+    }
+    expect(shouldAutoExpandForState('error', '', '')).toBe(true);
+    expect(shouldAutoExpandForState('ready', 'observed', '')).toBe(false);
+
+    // Collapsed pill must surface error/timeout note instead of swallowing it.
+    const collapsedErr = renderToStaticMarkup(
+      <I18nProvider>
+        <DeepDiveWindow
+          initialState={{ id: 't-col-err', phase: 'error', reason: 'timeout' }}
+          initialExpanded={false}
+        />
+      </I18nProvider>,
+    );
+    expect(collapsedErr).toContain('data-testid="deepdive-note"');
+    expect(collapsedErr).toContain('data-reason="timeout"');
+    expect(collapsedErr).toContain('timed out');
+    expect(collapsedErr).not.toContain('Listening');
   });
 });

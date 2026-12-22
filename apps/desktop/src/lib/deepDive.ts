@@ -54,6 +54,9 @@ export type DiveState = {
   status_label?: string | null;
   ai_cursor?: [number, number] | null;
   cursor_px?: [number, number] | null;
+  suppress_overlay_pointer?: boolean;
+  fg_hwnd?: number;
+  fg_title?: string;
   answer?: string;
   ink?: [number, number];
   click_at_ms?: number;

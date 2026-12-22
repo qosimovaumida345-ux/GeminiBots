@@ -20,6 +20,10 @@ export function spokenLanguages(): Language[] {
 
 export type DiveConsent = { languages: Language[]; microphone: boolean };
 
+export function selectPrimaryLanguage(code: Language): Language[] {
+  return [code];
+}
+
 export function DeepDiveSetup({ locale, initial, onAccept, onClose }: {
   locale: string;
   initial: DiveConsent | null;
@@ -51,7 +55,7 @@ export function DeepDiveSetup({ locale, initial, onAccept, onClose }: {
                 role="radio"
                 aria-checked={primary === code}
                 data-testid={`dd-primary-lang-${code}`}
-                onClick={() => select([code, ...selected.filter(v => v !== code)])}
+                onClick={() => select(selectPrimaryLanguage(code))}
               >
                 {languages[code]}
               </button>

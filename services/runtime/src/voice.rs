@@ -578,7 +578,7 @@ pub(crate) async fn transcribe_with_languages(
                     build_cloud_proof_headers(db, "POST", "/v1/voice/transcribe", &body_bytes);
                 let mut resp_res = client
                     .post(&cloud_stt_url)
-                    .timeout(Duration::from_secs(if deepdive { 15 } else { 95 }))
+                    .timeout(Duration::from_secs(if deepdive { 8 } else { 95 }))
                     .headers(proof_headers)
                     .header(AUTHORIZATION, format!("Bearer {jwt}"))
                     .header(CONTENT_TYPE, "application/json")
@@ -597,7 +597,7 @@ pub(crate) async fn transcribe_with_languages(
                             );
                             resp_res = client
                                 .post(&cloud_stt_url)
-                                .timeout(Duration::from_secs(if deepdive { 15 } else { 95 }))
+                                .timeout(Duration::from_secs(if deepdive { 8 } else { 95 }))
                                 .headers(proof_headers_retry)
                                 .header(AUTHORIZATION, format!("Bearer {jwt}"))
                                 .header(CONTENT_TYPE, "application/json")
@@ -633,7 +633,17 @@ pub(crate) async fn transcribe_with_languages(
                             last_err = "Cloud transcription returned empty text".into();
                         } else {
                             let st = r.status();
-                            if deepdive { return Err(anyhow!("STT HTTP {st}")); }
+                            if deepdive {
+                                if st.as_u16() == 429 {
+                                    let txt = r.text().await.unwrap_or_default();
+                                    let (is_quota, msg) = format_cloud_429_message(&txt);
+                                    if is_quota {
+                                        return Err(anyhow!("{msg}"));
+                                    }
+                                    return Err(anyhow!("STT HTTP {st}: {msg}"));
+                                }
+                                return Err(anyhow!("STT HTTP {st}"));
+                            }
                             let txt = r.text().await.unwrap_or_default();
                             if st.as_u16() == 429 {
                                 let (is_quota, msg) = format_cloud_429_message(&txt);

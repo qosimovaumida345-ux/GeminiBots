@@ -4,13 +4,10 @@ use crate::voice::SttTranscriptionResult;
 use anyhow::{anyhow, ensure, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use sha2::{Digest, Sha256};
-use sherpa_onnx::{
-    OfflineRecognizer, OfflineRecognizerConfig, SpokenLanguageIdentification,
-    SpokenLanguageIdentificationConfig,
-};
+use sherpa_onnx::{OfflineRecognizer, OfflineRecognizerConfig};
 use std::{
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -77,14 +74,56 @@ static WHISPER: Model = Model {
     ready: OnceCell::const_new(),
 };
 
+const VERIFY_CACHE_MIN_BYTES: u64 = 1_048_576;
+
+fn verified_marker_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".verified");
+    PathBuf::from(os)
+}
+
+fn file_mtime_stamp(meta: &std::fs::Metadata) -> Option<(u64, u32)> {
+    let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    Some((modified.as_secs(), modified.subsec_nanos()))
+}
+
+fn expected_cache_stamp(size: u64, mtime: (u64, u32), sha256: &str) -> String {
+    format!("{size}:{}:{}:{sha256}", mtime.0, mtime.1)
+}
+
+async fn write_verified_cache(path: &Path, asset: &Asset) {
+    if asset.size < VERIFY_CACHE_MIN_BYTES {
+        return;
+    }
+    if let Ok(meta) = tokio::fs::metadata(path).await {
+        if meta.len() == asset.size {
+            if let Some(mtime) = file_mtime_stamp(&meta) {
+                let stamp = expected_cache_stamp(asset.size, mtime, asset.sha256);
+                let _ = tokio::fs::write(verified_marker_path(path), stamp).await;
+            }
+        }
+    }
+}
+
 async fn valid(path: &Path, asset: &Asset) -> Result<bool> {
     let mut file = match tokio::fs::File::open(path).await {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e.into()),
     };
-    if file.metadata().await?.len() != asset.size {
+    let meta = file.metadata().await?;
+    if meta.len() != asset.size {
         return Ok(false);
+    }
+    if asset.size >= VERIFY_CACHE_MIN_BYTES {
+        if let Some(mtime) = file_mtime_stamp(&meta) {
+            let expected = expected_cache_stamp(asset.size, mtime, asset.sha256);
+            if let Ok(saved) = tokio::fs::read_to_string(verified_marker_path(path)).await {
+                if saved.trim() == expected {
+                    return Ok(true);
+                }
+            }
+        }
     }
     let mut hash = Sha256::new();
     let mut buf = vec![0; 128 * 1024];
@@ -95,10 +134,12 @@ async fn valid(path: &Path, asset: &Asset) -> Result<bool> {
         }
         hash.update(&buf[..n]);
     }
-    Ok(hex::encode(hash.finalize()) == asset.sha256)
+    let ok = hex::encode(hash.finalize()) == asset.sha256;
+    if ok {
+        write_verified_cache(path, asset).await;
+    }
+    Ok(ok)
 }
-
-static LANGUAGE_ID: OnceCell<SpokenLanguageIdentification> = OnceCell::const_new();
 
 fn cpu_threads() -> i32 {
     std::thread::available_parallelism().map_or(1, |n| n.get().min(2) as i32)
@@ -133,8 +174,18 @@ impl Model {
         );
         // Same-volume atomic publish. A failed or cancelled download never
         // replaces a working model. TempPath also cleans up on early returns.
-        temp.persist(path)?;
+        temp.persist(&path)?;
+        write_verified_cache(&path, asset).await;
         Ok(())
+    }
+
+    fn all_files_present(&self, root: &Path) -> bool {
+        let dir = root.join("models").join("deepdive").join(self.revision);
+        self.files.iter().all(|asset| {
+            std::fs::metadata(dir.join(asset.name))
+                .map(|m| m.len() == asset.size)
+                .unwrap_or(false)
+        })
     }
 
     async fn prepare(&'static self, root: &Path) -> Result<()> {
@@ -171,8 +222,9 @@ impl Model {
             m.whisper.encoder = filename("base-encoder.int8.onnx");
             m.whisper.decoder = filename("base-decoder.int8.onnx");
             m.whisper.task = Some("transcribe".into());
-            // Audio is already endpointed. Avoid Whisper's 10 s of extra padding.
-            m.whisper.tail_paddings = 100;
+            // Audio is already endpointed, but Whisper Base needs ~1s of tail silence
+            // to emit <|endoftext|> instead of looping short phrases like "Open Roblox Open Roblox...".
+            m.whisper.tail_paddings = 16000;
             m.tokens = filename("base-tokens.txt");
         }
         OfflineRecognizer::create(&config).ok_or_else(|| anyhow!("stt_unavailable"))
@@ -191,34 +243,26 @@ pub(crate) async fn prepare(root: &Path, languages: &[&str]) -> Result<()> {
     };
     // Never forward download URLs, local paths or provider diagnostics to the UI.
     result.map_err(|_| anyhow!("stt_unavailable"))?;
-    if uz && multilingual {
-        LANGUAGE_ID
-            .get_or_try_init(|| async {
-                // Reuse the verified Whisper files, without decoding an entire
-                // second transcript for Uzbek. This is loaded only in mixed mode.
-                let dir = root.join("models").join("deepdive").join(WHISPER.revision);
-                tokio::task::spawn_blocking(move || {
-                    let mut config = SpokenLanguageIdentificationConfig::default();
-                    config.num_threads = cpu_threads();
-                    config.whisper.encoder = Some(
-                        dir.join("base-encoder.int8.onnx")
-                            .to_string_lossy()
-                            .into_owned(),
-                    );
-                    config.whisper.decoder = Some(
-                        dir.join("base-decoder.int8.onnx")
-                            .to_string_lossy()
-                            .into_owned(),
-                    );
-                    config.whisper.tail_paddings = 100;
-                    SpokenLanguageIdentification::create(&config)
-                        .ok_or_else(|| anyhow!("stt_unavailable"))
-                })
-                .await?
-            })
-            .await?;
-    }
     Ok(())
+}
+
+pub(crate) fn models_cached(root: &Path, languages: &[&str]) -> bool {
+    if languages.is_empty() {
+        return false;
+    }
+    let uz = languages.contains(&"uz");
+    let multilingual = languages.iter().any(|l| matches!(*l, "en" | "ru"));
+    if !uz && !multilingual {
+        return false;
+    }
+    (!uz || UZ.all_files_present(root)) && (!multilingual || WHISPER.all_files_present(root))
+}
+
+pub(crate) async fn prepare_if_cached(root: &Path, languages: &[&str]) -> bool {
+    if !models_cached(root, languages) {
+        return false;
+    }
+    prepare(root, languages).await.is_ok()
 }
 
 // Accept only the fixed PCM header produced by voiceRecorder.encodeWavBase64.
@@ -269,35 +313,72 @@ fn decode(
     stream.get_result().ok_or_else(|| anyhow!("unclear speech"))
 }
 
+fn collapse_repeated_phrases(input: &str) -> String {
+    let words: Vec<&str> = input.split_whitespace().collect();
+    if words.len() < 4 {
+        return input.trim().to_owned();
+    }
+    let norm = |w: &str| {
+        w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’' && c != 'ʻ')
+            .to_lowercase()
+    };
+    let normed: Vec<String> = words.iter().map(|w| norm(w)).collect();
+    for period in 1..=6 {
+        if words.len() < period * 2 {
+            continue;
+        }
+        let mut reps = 1usize;
+        let mut i = period;
+        while i < words.len() {
+            let chunk_len = period.min(words.len() - i);
+            let matches = (0..chunk_len).all(|j| !normed[j].is_empty() && normed[i + j] == normed[j]);
+            if !matches {
+                break;
+            }
+            if chunk_len == period {
+                reps += 1;
+            }
+            i += chunk_len;
+        }
+        if reps >= 2 && i == words.len() {
+            return words[..period].join(" ");
+        }
+    }
+    input.trim().to_owned()
+}
+
 fn recognize(samples: &[f32], languages: &[&str]) -> Result<SttTranscriptionResult> {
     let has_uz = languages.contains(&"uz");
-    let result = |text: String, model: &str| SttTranscriptionResult {
-        text: text.trim().to_owned(),
-        upstream: "local_cpu".into(),
-        model_used: model.into(),
+    let result = |text: String, model: &str| {
+        let cleaned = if model.starts_with("whisper-") {
+            collapse_repeated_phrases(&text)
+        } else {
+            text.trim().to_owned()
+        };
+        SttTranscriptionResult {
+            text: cleaned,
+            upstream: "local_cpu".into(),
+            model_used: model.into(),
+        }
     };
     ensure!(!languages.is_empty(), "unclear languages");
-    let detected;
-    let languages = if has_uz && languages.len() > 1 {
-        let detector = LANGUAGE_ID
-            .get()
-            .ok_or_else(|| anyhow!("stt_unavailable"))?;
-        let stream = detector.create_stream();
-        stream.accept_waveform(16000, &samples[..samples.len().min(16000 * 4)]);
-        let id = detector
-            .compute(&stream)
-            .ok_or_else(|| anyhow!("unclear language"))?;
-        // Whisper can label Uzbek as a different Turkic language. Accept only
-        // enabled EN/RU labels and leave other speech to the native UZ model.
-        detected = [match id.lang.as_str() {
-            "en" if languages.contains(&"en") => "en",
-            "ru" if languages.contains(&"ru") => "ru",
-            _ => "uz",
-        }];
-        &detected[..]
-    } else {
-        languages
-    };
+    if has_uz && languages.len() > 1 {
+        // Reuse the single loaded Whisper recognizer for language ID + EN/RU transcript,
+        // avoiding a duplicate 160 MB SpokenLanguageIdentification model session.
+        let prediction = decode(&WHISPER, samples, languages)?;
+        let detected = prediction.lang.as_str();
+        if matches!(detected, "en" | "ru") && languages.contains(&detected) {
+            return Ok(result(
+                prediction.text,
+                &format!("whisper-base-int8-{detected}"),
+            ));
+        }
+        // Whisper can label Uzbek as another Turkic language; route non-EN/RU to native UZ CTC.
+        return Ok(result(
+            decode(&UZ, samples, &["uz"])?.text,
+            "nemo-fastconformer-uz-int8",
+        ));
+    }
     if languages != ["uz"] {
         let prediction = decode(&WHISPER, samples, languages)?;
         let lang = if languages.len() == 1 {
@@ -323,20 +404,25 @@ pub(crate) async fn transcribe(
     languages: &[&'static str],
 ) -> Result<SttTranscriptionResult> {
     // A cancelled caller drops its result. Keep the permit inside the CPU job
-    // so barge-in cannot pile up several simultaneous model runs.
+    // so barge-in cannot pile up several simultaneous model runs, and bound waits
+    // so callers never hang indefinitely behind a slow or cancelled decode.
     static SLOT: Semaphore = Semaphore::const_new(1);
-    let permit = SLOT.acquire().await?;
+    let permit = tokio::time::timeout(Duration::from_secs(6), SLOT.acquire())
+        .await
+        .map_err(|_| anyhow!("timeout"))??;
     let samples = pcm(clip)?;
     ensure!(
         samples.len() >= 1600 && samples.iter().any(|x| x.abs() > 0.0001),
         "unclear audio"
     );
     let languages = languages.to_vec();
-    tokio::task::spawn_blocking(move || {
+    let handle = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         recognize(&samples, &languages)
-    })
-    .await?
+    });
+    tokio::time::timeout(Duration::from_secs(12), handle)
+        .await
+        .map_err(|_| anyhow!("timeout"))??
 }
 
 #[cfg(test)]
@@ -468,6 +554,48 @@ mod tests {
         let mut stereo = ext.clone();
         stereo[22] = 2;
         assert!(recorder_wav(&stereo).is_err());
+    }
+
+    #[test]
+    fn collapses_exact_whisper_phrase_loops() {
+        assert_eq!(
+            collapse_repeated_phrases("Open Roblox Open Roblox Open Roblox Open Roblox Open"),
+            "Open Roblox"
+        );
+        assert_eq!(
+            collapse_repeated_phrases("Open Telegram Open Telegram"),
+            "Open Telegram"
+        );
+        assert_eq!(
+            collapse_repeated_phrases("Open Telegram and check messages"),
+            "Open Telegram and check messages"
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_cache_stamp_and_models_cached_behave_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!models_cached(dir.path(), &["uz"]));
+        assert!(!models_cached(dir.path(), &["en"]));
+        assert!(!models_cached(dir.path(), &[]));
+        assert!(!prepare_if_cached(dir.path(), &["uz"]).await);
+
+        let large_path = dir.path().join("fake-large.onnx");
+        let asset = Asset {
+            name: "fake-large.onnx",
+            size: VERIFY_CACHE_MIN_BYTES,
+            sha256: "0000",
+        };
+        std::fs::write(&large_path, vec![0u8; VERIFY_CACHE_MIN_BYTES as usize]).unwrap();
+        let meta = std::fs::metadata(&large_path).unwrap();
+        let mtime = file_mtime_stamp(&meta).unwrap();
+        let stamp = expected_cache_stamp(asset.size, mtime, asset.sha256);
+        std::fs::write(verified_marker_path(&large_path), &stamp).unwrap();
+        // Matching size + mtime + stamp hits fast-path without re-hashing.
+        assert!(valid(&large_path, &asset).await.unwrap());
+        // Mismatched sha256 stamp invalidates fast-path and re-hashes (which fails).
+        std::fs::write(verified_marker_path(&large_path), "wrong").unwrap();
+        assert!(!valid(&large_path, &asset).await.unwrap());
     }
 
     #[tokio::test]

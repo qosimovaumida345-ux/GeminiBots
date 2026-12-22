@@ -110,6 +110,8 @@ function computeActiveFrameRms(samples: Float32Array, frameLen = 160): number {
   return Math.sqrt(activeSqSum / activeCount);
 }
 
+export const MAX_SOFT_VOICE_GAIN = 18;
+
 export function normalizeSoftVoiceSamples(samples: Float32Array): Float32Array {
   if (samples.length === 0) return samples;
   const peak = computePeakAmplitude(samples);
@@ -121,12 +123,16 @@ export function normalizeSoftVoiceSamples(samples: Float32Array): Float32Array {
   if (p98 < 0.00003 && activeRms < 0.00001) {
     return samples;
   }
+  // Never crank gain up on very faint room noise / hiss floors.
+  if (p98 < 0.006 && activeRms < 0.002) {
+    return samples;
+  }
   if (p98 >= 0.70 && activeRms >= 0.14) {
     return samples;
   }
-  const gainFromPeak = p98 > 0.00003 ? 0.70 / p98 : 24;
+  const gainFromPeak = p98 > 0.00003 ? 0.70 / p98 : MAX_SOFT_VOICE_GAIN;
   const gainFromRms = activeRms > 0.00001 ? 0.14 / activeRms : gainFromPeak;
-  const gain = Math.min(24, Math.max(1, Math.min(gainFromRms, gainFromPeak * 1.5)));
+  const gain = Math.min(MAX_SOFT_VOICE_GAIN, Math.max(1, Math.min(gainFromRms, gainFromPeak * 1.5)));
   if (gain <= 1.01 && peak <= 0.98) {
     return samples;
   }
@@ -140,22 +146,49 @@ export function normalizeSoftVoiceSamples(samples: Float32Array): Float32Array {
 
 export function downsampleTo16kFloat(samples: Float32Array, sourceRate: number): Float32Array {
   const targetRate = 16000;
-  if (sourceRate === targetRate) {
+  if (samples.length === 0 || sourceRate === targetRate || !Number.isFinite(sourceRate) || sourceRate <= 0) {
     return samples;
   }
   const ratio = sourceRate / targetRate;
   const outLength = Math.max(1, Math.round(samples.length / ratio));
   const out = new Float32Array(outLength);
-  for (let i = 0; i < outLength; i++) {
-    const start = Math.floor(i * ratio);
-    const end = Math.min(samples.length, Math.floor((i + 1) * ratio));
-    let sum = 0;
-    let count = 0;
-    for (let j = start; j < end; j++) {
-      sum += samples[j];
-      count++;
+  if (ratio < 1) {
+    // Linear interpolation for upsampling (<16 kHz inputs).
+    for (let i = 0; i < outLength; i += 1) {
+      const srcPos = i * ratio;
+      const idx = Math.floor(srcPos);
+      const frac = srcPos - idx;
+      const a = samples[Math.min(idx, samples.length - 1)] || 0;
+      const b = samples[Math.min(idx + 1, samples.length - 1)] || a;
+      out[i] = a + (b - a) * frac;
     }
-    out[i] = count > 0 ? sum / count : samples[Math.min(start, samples.length - 1)] || 0;
+    return out;
+  }
+  // Anti-aliased Blackman-windowed sinc low-pass resampler (~7.2 kHz cutoff at 16 kHz).
+  // Eliminates alternating 2/3-sample box-average jitter at 44.1 kHz.
+  const cutoff = (targetRate * 0.45) / sourceRate; // normalized to sourceRate (0..0.5)
+  const halfTaps = Math.max(6, Math.ceil(4 * ratio));
+  const twoCutoff = 2 * cutoff;
+  const denom = 2 * halfTaps;
+  for (let i = 0; i < outLength; i += 1) {
+    const center = i * ratio;
+    const minIdx = Math.max(0, Math.floor(center - halfTaps));
+    const maxIdx = Math.min(samples.length - 1, Math.ceil(center + halfTaps));
+    let acc = 0;
+    let wSum = 0;
+    for (let j = minIdx; j <= maxIdx; j += 1) {
+      const d = j - center;
+      const absD = Math.abs(d);
+      if (absD > halfTaps) continue;
+      const x = twoCutoff * d;
+      const sinc = Math.abs(x) < 1e-6 ? 1 : Math.sin(Math.PI * x) / (Math.PI * x);
+      const t = (d + halfTaps) / denom;
+      const window = 0.42 - 0.5 * Math.cos(2 * Math.PI * t) + 0.08 * Math.cos(4 * Math.PI * t);
+      const w = sinc * window;
+      acc += samples[j] * w;
+      wSum += w;
+    }
+    out[i] = wSum > 1e-8 ? acc / wSum : samples[Math.min(Math.round(center), samples.length - 1)] || 0;
   }
   return out;
 }
@@ -555,7 +588,8 @@ export const VAD_NOISE_FLOOR_MULT = 1.65;
 export const VAD_PRE_ROLL_FRAMES = 9;
 // The recorder and the interruption guard must use the same voiced duration.
 export const VAD_CUT_IN_MS = 420;
-export const VAD_CONTINUOUS_MAX_MS = 20_000;
+export const VAD_CONTINUOUS_MAX_MS = 10_000;
+export const VAD_STEADY_NOISE_RELEASE_MS = 1_800;
 
 export function updateAdaptiveNoiseFloor(current: number, rms: number, alpha = 0.08): number {
   const safeRms = Number.isFinite(rms) && rms >= 0 ? rms : VAD_NOISE_FLOOR_MIN;
@@ -742,6 +776,8 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
   let inSpeech = false;
   let speechStartedAt = 0;
   let lastVoiceAt = 0;
+  let lastStrongVoiceAt = 0;
+  let steadyNoiseSince = 0;
   let chunks: Float32Array[] = [];
 
   let pauses = 0;
@@ -754,6 +790,8 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
     inSpeech = false;
     speechStartedAt = 0;
     lastVoiceAt = 0;
+    lastStrongVoiceAt = 0;
+    steadyNoiseSince = 0;
     chunks = [];
     pauses = 0;
     voiced = 0;
@@ -859,9 +897,22 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
       if (!inSpeech) {
         inSpeech = true;
         speechStartedAt = now;
+        lastStrongVoiceAt = now;
+        steadyNoiseSince = 0;
         chunks = preRoll.splice(0);
         stopActiveAudio();
         options.onSpeechStart?.();
+      }
+      if (rms >= startEffective * 1.15) {
+        lastStrongVoiceAt = now;
+        steadyNoiseSince = 0;
+      } else {
+        if (steadyNoiseSince === 0) steadyNoiseSince = now;
+        if (!options.oneTurn && now - steadyNoiseSince >= VAD_STEADY_NOISE_RELEASE_MS) {
+          noiseFloor = updateAdaptiveNoiseFloor(noiseFloor, rms, 0.25);
+          flushUtterance(lastStrongVoiceAt || now);
+          return;
+        }
       }
       lastVoiceAt = now;
       chunks.push(new Float32Array(input));
@@ -872,6 +923,7 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
         options.onSpeechEvidence(applyHighPass80Hz(downsampleTo16kFloat(joined,sampleRate)));
       }
     } else if (inSpeech) {
+      steadyNoiseSince = 0;
       chunks.push(new Float32Array(input));
       const wait = acousticEnd(lastVoiceAt - speechStartedAt, tail < effectiveThreshold * 1.35, pauses);
       const maxMs = options.oneTurn ? 18_000 : VAD_CONTINUOUS_MAX_MS;

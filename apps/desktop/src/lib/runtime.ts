@@ -1185,7 +1185,47 @@ export class RuntimeApiClient {
   }
 
   async deepDive(op: string, payload: Record<string, unknown> = {}, signal?: AbortSignal): Promise<import('./deepDive').DiveState> {
-    return this.req('/api/deepdive', {method: 'POST', body: JSON.stringify({ ...payload, op }), signal});
+    const timeoutMs =
+      op === 'start' || op === 'voice_turn'
+        ? 25_000
+        : op === 'audio'
+          ? 15_000
+          : op === 'prepare_stt'
+            ? 12_000
+            : op === 'audio_meter'
+              ? 2_000
+              : 8_000;
+    const ctrl = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      ctrl.abort(new DOMException(`DeepDive ${op} timed out after ${timeoutMs}ms`, 'TimeoutError'));
+    }, timeoutMs);
+    const onOuterAbort = () => {
+      ctrl.abort(signal?.reason);
+    };
+    if (signal) {
+      if (signal.aborted) {
+        onOuterAbort();
+      } else {
+        signal.addEventListener('abort', onOuterAbort, { once: true });
+      }
+    }
+    try {
+      return await this.req('/api/deepdive', {
+        method: 'POST',
+        body: JSON.stringify({ ...payload, op }),
+        signal: ctrl.signal,
+      });
+    } catch (err) {
+      if (timedOut) {
+        throw new DOMException(`DeepDive ${op} timed out after ${timeoutMs}ms`, 'TimeoutError');
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onOuterAbort);
+    }
   }
 
   async getComputerState(): Promise<{ state: BotComputerState }> {

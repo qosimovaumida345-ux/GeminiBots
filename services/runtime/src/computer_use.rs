@@ -7249,6 +7249,25 @@ mod win32_desktop {
         profile_directory: Option<&str>,
         executable_path: Option<&str>,
     ) -> Result<(String, bool)> {
+        resolve_allowed_app_candidates_with_profile(
+            app_name,
+            url_or_arg,
+            profile_dir,
+            profile_directory,
+            executable_path,
+        )?
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("No launch candidate for '{app_name}'"))
+    }
+
+    pub fn resolve_allowed_app_candidates_with_profile(
+        app_name: &str,
+        url_or_arg: Option<&str>,
+        profile_dir: Option<&str>,
+        profile_directory: Option<&str>,
+        executable_path: Option<&str>,
+    ) -> Result<Vec<(String, bool)>> {
         let lower = app_name.trim().to_ascii_lowercase();
         let arg_clean = url_or_arg.unwrap_or("").trim();
         if app_name.contains('&') || app_name.contains('|') || app_name.contains(';') {
@@ -7262,17 +7281,17 @@ mod win32_desktop {
                 } else {
                     format!("notepad.exe \"{}\"", arg_clean.replace('"', ""))
                 };
-                return Ok((cmd, false));
+                return Ok(vec![(cmd, false)]);
             }
-            "calc" | "calculator" | "calc.exe" => return Ok(("calc.exe".to_string(), false)),
-            "mspaint" | "paint" => return Ok(("mspaint.exe".to_string(), false)),
+            "calc" | "calculator" | "calc.exe" => return Ok(vec![("calc.exe".to_string(), false)]),
+            "mspaint" | "paint" => return Ok(vec![("mspaint.exe".to_string(), false)]),
             "explorer" | "explorer.exe" => {
                 let cmd = if arg_clean.is_empty() {
                     "explorer.exe".to_string()
                 } else {
                     format!("explorer.exe \"{}\"", arg_clean.replace('"', ""))
                 };
-                return Ok((cmd, false));
+                return Ok(vec![(cmd, false)]);
             }
             "edge" | "msedge" | "msedge.exe" | "chrome" | "google chrome" | "chrome.exe" | "brave" | "browser" => {
                 let family = if lower.contains("edge") {
@@ -7339,42 +7358,54 @@ mod win32_desktop {
                 } else {
                     String::new()
                 };
-                return Ok((
+                return Ok(vec![(
                     format!("\"{exe}\" --new-window --no-first-run{extra_flags}{target_flag}"),
                     false,
-                ));
+                )]);
             }
             _ => {}
         }
 
-        // Dynamic discovery across Start Menu, Desktop shortcuts, Roblox, Registry App Paths, and PATH
+        // Dynamic discovery across Start Menu, Desktop shortcuts, Roblox, Registry App Paths, and PATH.
+        // Return all scored candidates so launch_app can skip stale shortcuts (e.g. old Roblox.lnk returning code 5).
         let discovered = discover_windows_apps_impl(Some(app_name));
-        if let Some(best) = discovered.into_iter().next() {
-            let tgt_lower = best.launch_target.to_ascii_lowercase();
+        let mut candidates: Vec<(String, bool)> = Vec::new();
+        for item in discovered {
+            let tgt_lower = item.launch_target.to_ascii_lowercase();
             let use_shell_execute = tgt_lower.ends_with(".lnk")
                 || tgt_lower.ends_with(".url")
                 || tgt_lower.ends_with(".appref-ms")
                 || tgt_lower.contains("://");
             if use_shell_execute {
-                return Ok((best.launch_target, true));
+                let pair = (item.launch_target, true);
+                if !candidates.contains(&pair) {
+                    candidates.push(pair);
+                }
+                continue;
             }
             let effective_arg = if !arg_clean.is_empty() {
                 Some(arg_clean.to_string())
             } else {
-                best.args.clone()
+                item.args.clone()
             };
             let cmd = match effective_arg {
-                Some(a) if !a.is_empty() => format!("\"{}\" {}", best.launch_target, a),
-                _ => format!("\"{}\"", best.launch_target),
+                Some(a) if !a.is_empty() => format!("\"{}\" {}", item.launch_target, a),
+                _ => format!("\"{}\"", item.launch_target),
             };
-            return Ok((cmd, false));
+            let pair = (cmd, false);
+            if !candidates.contains(&pair) {
+                candidates.push(pair);
+            }
+        }
+        if !candidates.is_empty() {
+            return Ok(candidates);
         }
 
         // Fallback direct executable/path string
         if arg_clean.is_empty() {
-            Ok((app_name.trim().to_string(), false))
+            Ok(vec![(app_name.trim().to_string(), false)])
         } else {
-            Ok((format!("{} {}", app_name.trim(), arg_clean), false))
+            Ok(vec![(format!("{} {}", app_name.trim(), arg_clean), false)])
         }
     }
 
@@ -10230,7 +10261,7 @@ mod win32_desktop {
             let before_pids: std::collections::HashSet<u32> =
                 before_wins.iter().map(|w| w.pid).collect();
 
-            let (resolved_target, use_shell_exec) = resolve_allowed_app_command_with_profile(
+            let candidates = resolve_allowed_app_candidates_with_profile(
                 app,
                 arg,
                 prof_dir_arg,
@@ -10238,10 +10269,22 @@ mod win32_desktop {
                 prof_exe_arg,
             )?;
             let mut spawned_pid = 0u32;
+            let mut launched = false;
+            let mut last_launch_err: Option<anyhow::Error> = None;
 
-            if use_shell_exec && !isolated {
-                shell_execute_open(&resolved_target, arg)?;
-            } else {
+            for (resolved_target, use_shell_exec) in candidates {
+                if use_shell_exec && !isolated {
+                    match shell_execute_open(&resolved_target, arg) {
+                        Ok(()) => {
+                            launched = true;
+                            break;
+                        }
+                        Err(e) => {
+                            last_launch_err = Some(e);
+                            continue;
+                        }
+                    }
+                }
                 let mut cmd_wide = to_wide(&resolved_target);
                 let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
                 si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
@@ -10273,24 +10316,31 @@ mod win32_desktop {
                 };
                 if spawned == 0 {
                     let err_code = std::io::Error::last_os_error();
-                    if !isolated && shell_execute_open(app, arg).is_ok() {
-                        // Opened via ShellExecuteW
-                    } else {
-                        return Err(anyhow!("Failed to launch app '{app}': {err_code}"));
-                    }
-                } else {
-                    spawned_pid = pi.dwProcessId;
-                    register_child_job(spawned_pid);
-                    if let Ok(mut pids) = pids_arc.lock() {
-                        if !pids.contains(&spawned_pid) {
-                            pids.push(spawned_pid);
-                        }
-                    }
-                    unsafe {
-                        CloseHandle(pi.hThread);
-                        CloseHandle(pi.hProcess);
+                    last_launch_err = Some(anyhow!("Failed to launch app '{app}': {err_code}"));
+                    continue;
+                }
+                spawned_pid = pi.dwProcessId;
+                register_child_job(spawned_pid);
+                if let Ok(mut pids) = pids_arc.lock() {
+                    if !pids.contains(&spawned_pid) {
+                        pids.push(spawned_pid);
                     }
                 }
+                unsafe {
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
+                }
+                launched = true;
+                break;
+            }
+            if !launched {
+                if !isolated && shell_execute_open(app, arg).is_ok() {
+                    launched = true;
+                }
+            }
+            if !launched {
+                return Err(last_launch_err
+                    .unwrap_or_else(|| anyhow!("Failed to launch app '{app}'")));
             }
 
             let app_lower = app.trim().to_ascii_lowercase();

@@ -1568,7 +1568,7 @@ export function App() {
   };
 
   const loadInitialData = async (api: RuntimeApiClient, syncActiveBotEffort = false) => {
-    const [provRes, modRes, botRes, convRes, setRes, authRes, wsRes, compRes, skRes, cloudRes] = await Promise.all([
+    const [provRes, modRes, botRes, convRes, setRes, authRes, wsRes, compRes, skRes] = await Promise.all([
       api.req<{ providers: ProviderConfig[] }>('/api/providers'),
       api.req<{ models: ModelMetadata[] }>('/api/models'),
       api.req<{ bots: BotProfile[] }>('/api/bots'),
@@ -1578,8 +1578,11 @@ export function App() {
       api.req<{ workspaces: { id?: string; name?: string; root_path: string }[] }>('/api/workspaces').catch(() => ({ workspaces: [] })),
       api.getComputerState().catch(() => ({ state: null })),
       api.req<{ skills: any[] }>('/api/skills').catch(() => ({ skills: [] })),
-      api.getCloudAccount().catch(() => null),
     ]);
+    // Do not block local auth/sidebar hydration (~10ms) behind the remote Render account fetch (~3.4s).
+    void api.getCloudAccount().then((cloudRes) => {
+      if (cloudRes) setCloudAccount(cloudRes);
+    }).catch(() => {});
 
     setProviders(provRes.providers);
     setModels(modRes.models);
@@ -1593,9 +1596,6 @@ export function App() {
     setConversations(convRes.conversations);
     setRecentWorkspaces(wsRes.workspaces || []);
     setInstalledSkills((skRes.skills || []).filter((s) => s.active_winner));
-    if (cloudRes) {
-      setCloudAccount(cloudRes);
-    }
     if (compRes?.state) {
       setBotComputerState(compRes.state);
     }

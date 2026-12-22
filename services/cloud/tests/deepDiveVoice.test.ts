@@ -352,5 +352,65 @@ describe('DeepDive routing with controlled HTTP',()=>{
   });
   expect(r.upstreamResp?.ok).toBe(false);
  });
+ it('aborts hung mid-stream SSE reads after streamIdleTimeoutMs',async()=>{
+  const enc=new TextEncoder();
+  const r=await dispatchMultiProviderChat({
+    env:{CLOUDFLARE_ACCOUNT_ID:'acc_test',CLOUDFLARE_API_TOKEN:'cf_test'},
+    breaker:new ProviderCircuitBreaker(),
+    requestedModel:'skydive-auto',
+    effectiveEffort:'off',
+    hasImages:true,
+    firstOutputTimeoutMs:500,
+    streamIdleTimeoutMs:60,
+    body:{deepdive:true,stream:true,messages:[{role:'user',content:'hi'}]},
+    fetchFn:async()=>{
+      const stream=new ReadableStream<Uint8Array>({
+        start(c){
+          c.enqueue(enc.encode('data: {"choices":[{"delta":{"content":"Hi"}}]}\n\n'));
+          // Intentionally never enqueue another chunk or close stream.
+        },
+      });
+      return new Response(stream,{headers:{'Content-Type':'text/event-stream'}});
+    },
+  });
+  expect(r.upstreamResp?.ok).toBe(true);
+  const reader=r.upstreamResp!.body!.getReader();
+  const first=await reader.read();
+  expect(first.done).toBe(false);
+  await expect(reader.read()).rejects.toThrow(/AI stream idle timed out/i);
+ });
+ it('hedges slow Gemini STT keys so a hanging key does not stall Uzbek transcription',async()=>{
+   geminiKeyPool.reset();
+   const k1='AQ.'+'slow'.repeat(8), k2='AIza'+'fast'.repeat(8);
+   const started:string[]=[];
+   let abortedSlow=false;
+   const t0=Date.now();
+   const out=await transcribeAudioViaGemini({
+     ...clip,
+     hintLang:'uz',
+     spokenLanguages:['uz','en'],
+     deadline:Date.now()+5500,
+     env:{GEMINI_API_KEYS:`${k1},${k2}`},
+     fetchFn:async(_url,init)=>{
+       const key=new Headers(init?.headers).get('x-goog-api-key')??'';
+       started.push(key);
+       if(key===k1){
+         return await new Promise<Response>((_resolve,reject)=>{
+           init?.signal?.addEventListener('abort',()=>{
+             abortedSlow=true;
+             reject(new DOMException('aborted','AbortError'));
+           },{once:true});
+         });
+       }
+       await new Promise(r=>setTimeout(r,20));
+       return Response.json({candidates:[{content:{parts:[{text:'Ey DeepDive, Telegramni ochvor.'}]}}]});
+     },
+   });
+   const elapsed=Date.now()-t0;
+   expect(started).toEqual([k1,k2]);
+   expect(abortedSlow).toBe(true);
+   expect(elapsed).toBeLessThan(2000);
+   expect(out.result).toMatchObject({provider:'gemini-audio',model:'gemini-3.5-flash-lite',text:'Ey DeepDive, Telegramni ochvor.'});
+ });
  it('rejects invalid Opus data for duration accounting',()=>{expect(opusSeconds(Buffer.from('OggS'))).toBeNull()});
 });

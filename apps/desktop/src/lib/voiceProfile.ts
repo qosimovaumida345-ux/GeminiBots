@@ -711,10 +711,17 @@ export function verifySpeakerAgainstProfile(
   }
 
   const effectivePeak = Math.max(systemAudioPeak, windowMaxPeak);
-  const speakerActive = effectivePeak >= 0.14 || (commActive && effectivePeak >= 0.06);
+  // Gate bleed rejection on actual WASAPI echo correlation when the meter provided it,
+  // so headphone playback with echoCorr ~= 0 never silently drops the operator's voice.
+  const hasEchoEvidence =
+    opts?.echoCorr === undefined
+      ? true
+      : echoCorr >= 0.25 || (commActive && echoCorr >= 0.20);
+  const speakerActive =
+    hasEchoEvidence && (effectivePeak >= 0.14 || (commActive && effectivePeak >= 0.06));
 
   if (profile === null) {
-    if (Math.max(systemAudioPeak, windowMaxPeak) >= 0.12) {
+    if (hasEchoEvidence && Math.max(systemAudioPeak, windowMaxPeak) >= 0.12) {
       return { accepted: false, score: 0, reason: 'system_audio_bleed' };
     }
     return { accepted: true, score: 1, reason: 'ok' };

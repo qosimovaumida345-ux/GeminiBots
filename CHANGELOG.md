@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.5.12] - 2026-12-22
+
+### Fixed
+- **Hedged Parallel Gemini DeepDive STT & Uzbek Accuracy (`voiceStt.ts`, `voice.rs`, `deepdive.rs`)**: Tested against real Uzbek and English Roblox/Telegram voice recordings; adds `900 ms` hedged parallel failover across up to 3 healthy Gemini keys (`5.5 s` Gemini window inside `7.8 s` cascade) so slow/stalled keys abort cleanly instead of falling through to garbled Whisper transcripts on Uzbek, adds `DeepDive` / `ochvor` / `ochib ber` / `o'yinga kir` reference lexicon entries, switches DeepDive audio to Cloud STT primary with automatic offline `sherpa-onnx` fallback, and stops `prepare_stt` from blocking signed-in sessions on 334.5 MB hashing.
+- **Offline Local Whisper Loop Fix (`local_stt.rs`)**: Sets `tail_paddings = 16000` (1.0 s silence at 16 kHz instead of 100 samples = 6.25 ms) and adds consecutive phrase-loop collapsing so `"Open Roblox"` and `"Open Telegram"` transcribe once without token-limit repetition.
+- **Stale Shortcut Launch Recovery & Process-First Window Focus (`computer_use.rs`, `deepdive.rs`)**: `resolve_allowed_app_candidates_with_profile` returns all scored Start Menu/Desktop/LocalAppData candidates so `launch_app` skips broken shortcuts (e.g., stale `Roblox.lnk` returning `ShellExecuteW code 5`) and launches valid `Roblox Player.lnk` / `RobloxPlayerBeta.exe`, with `win_search` fallback in `deepdive.rs`. Adds `roblox` aliases and prioritizes exact process matches in `match_window_for_focus` so unrelated call window titles never shadow `RobloxPlayerBeta.exe`.
+- **Reliable Click Verification, Safe Auto-Send & Follow-Up Context (`deepdive.rs`, `deepDiveFollowUps.ts`, `DeepDiveWindow.tsx`, `DeepDiveSetup.tsx`, `voiceProfile.ts`, `voiceRecorder.ts`, `providers.rs`, `upstreamRouter.ts`)**: Hides overlay pointer during pixel click/type verification (`suppress_overlay_pointer`), removes `click`/`double_click`/`right_click`/`type` from single-step `finish: true`, normalizes unread badge counters `(1) -> (2)`, adds automatic `verify_send_target_matches` and anti-duplicate-paste guard, tightens follow-up queue TTL to `10 s` tied to `{hwnd, title}`, allows leading `Ey`/`Hey`/`Salom` greetings in `addressed_follow_up`, stops idle `Listening` from masking errors, fixes `Uzbek -> English` setup toggle, upgrades `44.1 kHz` anti-aliased sinc resampling, gates uncalibrated WASAPI echo rejection on correlation evidence, and adds `12 s` rapid mid-stream SSE idle timeout.
+- **Instant Startup Auth Hydration (`App.tsx`)**: Moves `api.getCloudAccount()` out of the blocking initial `Promise.all` so local `/api/auth/google/status` renders signed-in sessions immediately without flashing `"Sign in with Google"`.
+
 ## [1.5.11] - 2026-12-22
 
 ### Added

@@ -928,11 +928,40 @@ function responseError(value: any): CheckedResponse | null {
 
 // Keep headers private until there is usable output. Network chunks may split UTF-8,
 // JSON or CRLF anywhere, and keepalives and role-only deltas are not success.
+export const DEFAULT_SSE_IDLE_TIMEOUT_MS = 45_000;
+export const RAPID_SSE_IDLE_TIMEOUT_MS = 12_000;
+
+async function readWithIdleTimeout<T>(
+  promise: Promise<T>,
+  idleTimeoutMs: number,
+  onTimeout: () => void,
+): Promise<T> {
+  if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs <= 0) {
+    return promise;
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`AI stream idle timed out after ${idleTimeoutMs}ms`));
+          queueMicrotask(onTimeout);
+        }, idleTimeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 async function checkFirstOutput(
   resp: Response,
   streaming: boolean,
   signal: AbortSignal,
   ignoreReasoningOnly = false,
+  idleTimeoutMs = DEFAULT_SSE_IDLE_TIMEOUT_MS,
+  onStreamEnd?: () => void,
 ): Promise<CheckedResponse> {
   const ct = (resp.headers.get('content-type') || '').toLowerCase();
   const invalid = (errorText: string): CheckedResponse => ({ ok: false, errorText, status: 502 });
@@ -1002,18 +1031,46 @@ async function checkFirstOutput(
         const delta = obj?.choices?.[0]?.delta;
         const hasReasoning = Boolean(delta?.reasoning || delta?.reasoning_content);
         if (!delta?.content && !delta?.tool_calls?.length && (ignoreReasoningOnly || !hasReasoning)) continue;
+        let streamClosed = false;
+        const cleanupStream = () => {
+          if (streamClosed) return;
+          streamClosed = true;
+          onStreamEnd?.();
+        };
         const body = new ReadableStream<Uint8Array>({
           start(controller) {
             for (const chunk of prefix) controller.enqueue(chunk);
             prefix.length = 0;
-            if (done) controller.close();
+            if (done) {
+              cleanupStream();
+              controller.close();
+            }
           },
           async pull(controller) {
-            const next = await reader.read();
-            if (next.done) controller.close();
-            else controller.enqueue(next.value);
+            try {
+              const next = await readWithIdleTimeout(
+                reader.read(),
+                idleTimeoutMs,
+                () => {
+                  cleanupStream();
+                  void reader.cancel('idle timeout').catch(() => {});
+                },
+              );
+              if (next.done) {
+                cleanupStream();
+                controller.close();
+              } else {
+                controller.enqueue(next.value);
+              }
+            } catch (err) {
+              cleanupStream();
+              controller.error(err);
+            }
           },
-          cancel: (reason) => reader.cancel(reason),
+          cancel: (reason) => {
+            cleanupStream();
+            return reader.cancel(reason);
+          },
         });
         committed = true;
         return { ok: true, response: new Response(body, { headers: { 'Content-Type': 'text/event-stream; charset=utf-8' } }) };
@@ -1040,6 +1097,7 @@ export async function dispatchMultiProviderChat(params: {
   rateLimiter?: ProviderRateLimiter;
   nowMs?: number;
   firstOutputTimeoutMs?: number;
+  streamIdleTimeoutMs?: number;
 }): Promise<MultiProviderDispatchResult> {
   const env = params.env ?? process.env;
   const nowMs = params.nowMs ?? Date.now();
@@ -1376,11 +1434,15 @@ export async function dispatchMultiProviderChat(params: {
                     ),
                   )
               : resp;
+            const idleTimeoutMs = params.streamIdleTimeoutMs
+              ?? (rapid ? RAPID_SSE_IDLE_TIMEOUT_MS : DEFAULT_SSE_IDLE_TIMEOUT_MS);
             checked = await checkFirstOutput(
               normalizedResp,
               wantsStream,
               attemptController.signal,
               rapid && params.effectiveEffort === 'off',
+              idleTimeoutMs,
+              () => params.signal?.removeEventListener('abort', onOuterAbort),
             );
           }
           const latencyMs = Date.now() - started;

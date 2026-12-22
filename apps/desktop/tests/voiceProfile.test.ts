@@ -8,13 +8,17 @@ import {
 } from '../src/lib/voiceProfile';
 import {
   applyHighPass80Hz,
+  downsampleTo16kFloat,
+  MAX_SOFT_VOICE_GAIN,
   normalizeSoftVoiceSamples,
   startLiveVadCapture,
   trimSpeechSilence,
+  VAD_CONTINUOUS_MAX_MS,
   VAD_NOISE_FLOOR_MAX,
   VAD_NOISE_FLOOR_MIN,
   VAD_NOISE_FLOOR_MULT,
   VAD_PRE_ROLL_FRAMES,
+  VAD_STEADY_NOISE_RELEASE_MS,
   type RecordedVoiceClip,
 } from '../src/lib/voiceRecorder';
 
@@ -442,6 +446,166 @@ describe('voiceProfile pure TS DSP anti-spoof & enrollment', () => {
       expect(commits[0].pcm16kSamples).toBeInstanceOf(Float32Array);
       expect((commits[0].pcm16kSamples?.length ?? 0) > 0).toBe(true);
 
+      await ctrl.stop();
+    } finally {
+      nowSpy.mockRestore();
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: origNav });
+      if (origWin === undefined) delete (globalThis as any).window;
+      else (globalThis as any).window = origWin;
+    }
+  });
+
+  it('does not silently drop speech on headphones when echoCorr is low, even uncalibrated', () => {
+    const profile = buildVoiceProfile(0.0028, [
+      extractVoiceFeatures(synthVoice({ f0Hz: 130, amplitude: 0.09, tilt: 0.66 })),
+    ]);
+    const operator = extractVoiceFeatures(synthVoice({ f0Hz: 132, amplitude: 0.05, tilt: 0.66 }));
+    const quietHeadphone = extractVoiceFeatures(synthVoice({ f0Hz: 132, amplitude: 0.012, tilt: 0.66 }));
+
+    // Uncalibrated + loud headphone render audio + echoCorr = 0 -> accepted!
+    expect(
+      verifySpeakerAgainstProfile(quietHeadphone, null, {
+        systemAudioPeak: 0.65,
+        windowMaxPeak: 0.65,
+        echoCorr: 0,
+      }).accepted,
+    ).toBe(true);
+    // Calibrated + loud headphone render audio + echoCorr = 0.05 -> accepted!
+    expect(
+      verifySpeakerAgainstProfile(operator, profile, {
+        systemAudioPeak: 0.55,
+        windowMaxPeak: 0.55,
+        echoCorr: 0.05,
+      }).accepted,
+    ).toBe(true);
+    // Real speaker bleed with correlation evidence (echoCorr = 0.35) -> still rejected!
+    expect(
+      verifySpeakerAgainstProfile(quietHeadphone, null, {
+        systemAudioPeak: 0.3,
+        windowMaxPeak: 0.3,
+        echoCorr: 0.35,
+      }).reason,
+    ).toBe('system_audio_bleed');
+  });
+
+  it('resamples 44.1 kHz with anti-aliasing, caps gain at 18x (skips faint hiss), and releases steady noise early', async () => {
+    expect(MAX_SOFT_VOICE_GAIN).toBe(18);
+    expect(VAD_CONTINUOUS_MAX_MS).toBe(10_000);
+    expect(VAD_STEADY_NOISE_RELEASE_MS).toBe(1_800);
+
+    // 44.1 kHz anti-aliased resampling: preserve 1 kHz voice, attenuate 14 kHz alias energy.
+    const rate = 44100;
+    const len = rate;
+    const voice44 = new Float32Array(len);
+    const high44 = new Float32Array(len);
+    for (let i = 0; i < len; i += 1) {
+      const t = i / rate;
+      voice44[i] = 0.2 * Math.sin(2 * Math.PI * 1000 * t);
+      high44[i] = 0.2 * Math.sin(2 * Math.PI * 14000 * t);
+    }
+    const rmsOf = (b: Float32Array, start = 200, end = b.length - 200) => {
+      let s = 0;
+      for (let i = start; i < end; i += 1) s += b[i] * b[i];
+      return Math.sqrt(s / Math.max(1, end - start));
+    };
+    const v16 = downsampleTo16kFloat(voice44, rate);
+    const h16 = downsampleTo16kFloat(high44, rate);
+    expect(v16.length).toBe(16000);
+    expect(rmsOf(v16)).toBeGreaterThan(rmsOf(voice44, 500, len - 500) * 0.9);
+    expect(rmsOf(h16)).toBeLessThan(rmsOf(high44, 500, len - 500) * 0.1);
+
+    // Very faint room hiss (amp 0.002) must NOT be amplified into loud static.
+    const tiny = synthVoice({ f0Hz: 140, amplitude: 0.002, durationSec: 0.5 });
+    const skipped = normalizeSoftVoiceSamples(tiny);
+    expect(skipped).toBe(tiny);
+
+    // Quiet real speech (amp 0.009) is capped at MAX_SOFT_VOICE_GAIN (18x), never 24x.
+    const quietSpeech = synthVoice({ f0Hz: 140, amplitude: 0.009, durationSec: 0.5 });
+    const boosted = normalizeSoftVoiceSamples(quietSpeech);
+    const ratio = rmsOf(boosted, 400, boosted.length - 400) / rmsOf(quietSpeech, 400, quietSpeech.length - 400);
+    expect(ratio).toBeLessThanOrEqual(18.05);
+    expect(ratio).toBeGreaterThan(10);
+
+    // Short 150ms utterance commits when minSpeechMs=120, and steady near-threshold noise releases cleanly.
+    let now = 20_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const origNav = globalThis.navigator;
+    const origWin = (globalThis as any).window;
+    let onAudio: ((ev: { inputBuffer: { getChannelData: (ch: number) => Float32Array } }) => void) | null = null;
+    class FakeAudioCtx {
+      sampleRate = 16000;
+      state = 'running';
+      destination = {};
+      resume = vi.fn(async () => {});
+      close = vi.fn(async () => {});
+      createMediaStreamSource = () => ({ connect: () => {}, disconnect: () => {} });
+      createAnalyser = () => ({ fftSize: 1024, connect: () => {}, disconnect: () => {} });
+      createGain = () => ({ gain: { value: 0 }, connect: () => {}, disconnect: () => {} });
+      createScriptProcessor = () => ({
+        connect: () => {},
+        disconnect: () => {},
+        set onaudioprocess(fn: typeof onAudio) {
+          onAudio = fn;
+        },
+        get onaudioprocess() {
+          return onAudio;
+        },
+      });
+    }
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        mediaDevices: {
+          getUserMedia: vi.fn(async () => ({
+            getAudioTracks: () => [{ readyState: 'live', stop: vi.fn(), onended: null }],
+            getTracks: () => [{ readyState: 'live', stop: vi.fn(), onended: null }],
+          })),
+        },
+      },
+    });
+    (globalThis as any).window = { AudioContext: FakeAudioCtx };
+    const commits: RecordedVoiceClip[] = [];
+    const makeFrame = (amp: number) => ({
+      inputBuffer: {
+        getChannelData: () => {
+          const buf = new Float32Array(2048);
+          buf.fill(amp);
+          return buf;
+        },
+      },
+    });
+    try {
+      const ctrl = await startLiveVadCapture({
+        oneTurn: false,
+        silenceThreshold: 0.01,
+        continueThreshold: 0.0052,
+        minSpeechMs: 120,
+        onSpeechCommit: (clip) => {
+          commits.push(clip);
+        },
+      });
+      // Short command ("och"): 3 frames spanning 150ms > 120ms -> commits on silence!
+      now += 75;
+      onAudio?.(makeFrame(0.03));
+      now += 75;
+      onAudio?.(makeFrame(0.03));
+      now += 75;
+      onAudio?.(makeFrame(0.03));
+      now += 900;
+      onAudio?.(makeFrame(0.0005));
+      expect(commits.length).toBe(1);
+
+      // Steady near-threshold noise (0.007 < startEffective * 1.15) after brief trigger releases after 1.8s.
+      now += 100;
+      onAudio?.(makeFrame(0.011));
+      for (let i = 0; i < 20; i += 1) {
+        now += 100;
+        onAudio?.(makeFrame(0.007));
+      }
+      // Steady noise released without waiting 10s or 20s; let next quiet frame verify clean state.
+      now += 100;
+      onAudio?.(makeFrame(0.0005));
+      expect(commits.length).toBe(1);
       await ctrl.stop();
     } finally {
       nowSpy.mockRestore();

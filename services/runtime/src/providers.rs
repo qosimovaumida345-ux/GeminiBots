@@ -2508,6 +2508,26 @@ where
     .await
 }
 
+async fn next_sse_chunk_with_timeout<S, T>(
+    byte_stream: &mut S,
+    idle_timeout: Duration,
+    model_id: &str,
+) -> Result<Option<T>>
+where
+    S: futures::Stream<Item = Result<T, reqwest::Error>> + Unpin,
+{
+    use futures::StreamExt;
+    match tokio::time::timeout(idle_timeout, byte_stream.next()).await {
+        Ok(Some(Ok(bytes))) => Ok(Some(bytes)),
+        Ok(Some(Err(err))) => Err(anyhow!(err)),
+        Ok(None) => Ok(None),
+        Err(_) => Err(anyhow!(
+            "AI stream timed out after {}s with no data ({model_id})",
+            idle_timeout.as_secs()
+        )),
+    }
+}
+
 pub async fn chat_completion_stream_with_options<F>(
     db: &Database,
     provider_id: &str,
@@ -3696,8 +3716,17 @@ where
                 collapsed
             };
 
-            while let Some(chunk) = byte_stream.next().await {
-                let bytes = chunk?;
+            let stream_idle_timeout = Duration::from_secs(if deepdive { 12 } else { 45 });
+            loop {
+                let Some(bytes) = next_sse_chunk_with_timeout(
+                    &mut byte_stream,
+                    stream_idle_timeout,
+                    &model_id,
+                )
+                .await?
+                else {
+                    break;
+                };
                 raw_buf.extend_from_slice(&bytes);
                 while let Some(nl) = raw_buf.iter().position(|&b| b == b'\n') {
                     let line_bytes: Vec<u8> = raw_buf.drain(..=nl).collect();
@@ -4154,5 +4183,17 @@ mod tests {
         let r_gem = chat_completion(&db, "p_gem", "gemini-2.5-flash", &msg, &[], 64).await.unwrap();
         assert_eq!(r_gem.content, "ok-gem");
         assert_eq!(gem_hits.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn next_sse_chunk_with_timeout_aborts_stalled_stream() {
+        let mut stalled = futures::stream::pending::<Result<bytes::Bytes, reqwest::Error>>();
+        let err = next_sse_chunk_with_timeout(&mut stalled, Duration::from_millis(60), "skydive-auto")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("AI stream timed out"),
+            "unexpected error: {err}"
+        );
     }
 }
