@@ -607,11 +607,12 @@ export async function transcribeAudioViaGemini(params: {
   const maxDeepDiveAttempts = Math.min(6, Math.max(4, candidateKeys.length));
 
   if (params.deepdive && candidateKeys.length > 1) {
-    // Hedged launch: start key 0 immediately; if a key hangs past 900ms, launch the next
-    // healthy key concurrently (max 3 in flight) and abort losers on the first valid transcript.
+    // Hedged launch: start key 0 immediately; only hedge key 1 if key 0 stalls past 2400ms
+    // (above healthy 1.5-1.8s Gemini Flash Lite latency so normal calls burn only 1 RPM),
+    // max 2 in flight, aborting losers on the first valid transcript.
     // Fast HTTP errors (429/401/403/500) advance immediately, preserving deterministic failover order.
-    const HEDGE_DELAY_MS = 900;
-    const MAX_CONCURRENT = 3;
+    const HEDGE_DELAY_MS = 2400;
+    const MAX_CONCURRENT = 2;
     const hedgeController = new AbortController();
     let nextIdx = 0;
     let inFlight = 0;
@@ -711,16 +712,15 @@ export async function transcribeAudioViaCloudflare(params: {
   // Keep ordinary dictation independent from the bounded DeepDive route.
   // Reserve time for fallback and the return trip within the runtime HTTP budget.
   const deadline = params.deepdive ? Math.min(params.deadline ?? Infinity, Date.now() + 7800) : undefined;
-  if (params.deepdive && !params.cloudflareOnly && getGeminiApiKeys(env).length) {
-    const out = await transcribeAudioViaGemini({ ...params, deadline: Math.min(deadline ?? Infinity, Date.now() + 5500) });
-    if (out.result) return out;
-    lastErr = out.error ?? '';
-    lastStatus = out.status;
-  }
-  // 1. Groq Whisper (whisper-large-v3 -> whisper-large-v3-turbo) across all Groq keys.
-  if (!params.cloudflareOnly && getGroqApiKeys(env).length > 0) {
-    const groqOut = await transcribeAudioViaGroq({
-      deepdive: params.deepdive, deadline,
+  const normHint = normalizeSttLanguageCode(params.hintLang);
+  const needsUzbek = normHint === 'uz'
+    || (params.spokenLanguages?.includes('uz') ?? false)
+    || (!normHint && !params.spokenLanguages?.length);
+  if (params.deepdive && !needsUzbek && !params.cloudflareOnly && getGroqApiKeys(env).length > 0) {
+    // Pure EN/RU saves scarce Gemini free-tier RPM strictly for Uzbek/mixed speech.
+    const groqFirst = await transcribeAudioViaGroq({
+      deepdive: true,
+      deadline: Math.min(deadline ?? Infinity, Date.now() + 3500),
       audioBase64: cleanBase64,
       format: params.format,
       hintLang: params.hintLang,
@@ -728,11 +728,34 @@ export async function transcribeAudioViaCloudflare(params: {
       fetchFn: fetchImpl,
       env,
     });
-    if (groqOut.result) {
-      return groqOut;
+    if (groqFirst.result) return groqFirst;
+    if (groqFirst.error) lastErr = groqFirst.error;
+    if (groqFirst.status !== undefined) lastStatus = groqFirst.status;
+  }
+  if (params.deepdive && !params.cloudflareOnly && getGeminiApiKeys(env).length) {
+    const out = await transcribeAudioViaGemini({ ...params, deadline: Math.min(deadline ?? Infinity, Date.now() + 5500) });
+    if (out.result) return out;
+    lastErr = out.error ?? '';
+    lastStatus = out.status;
+  }
+  // 1. Groq Whisper (whisper-large-v3 -> whisper-large-v3-turbo) across all Groq keys.
+  if (needsUzbek || !params.deepdive) {
+    if (!params.cloudflareOnly && getGroqApiKeys(env).length > 0) {
+      const groqOut = await transcribeAudioViaGroq({
+        deepdive: params.deepdive, deadline,
+        audioBase64: cleanBase64,
+        format: params.format,
+        hintLang: params.hintLang,
+        customPrompt: params.customPrompt,
+        fetchFn: fetchImpl,
+        env,
+      });
+      if (groqOut.result) {
+        return groqOut;
+      }
+      if (groqOut.error) lastErr = groqOut.error;
+      if (groqOut.status !== undefined) lastStatus = groqOut.status;
     }
-    if (groqOut.error) lastErr = groqOut.error;
-    if (groqOut.status !== undefined) lastStatus = groqOut.status;
   }
 
   // 2. Google Gemini Flash Audio (gemini-3.8-flash -> gemini-3.5-flash-lite) across all Gemini keys.

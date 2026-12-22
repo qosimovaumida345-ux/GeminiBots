@@ -409,8 +409,26 @@ describe('DeepDive routing with controlled HTTP',()=>{
    const elapsed=Date.now()-t0;
    expect(started).toEqual([k1,k2]);
    expect(abortedSlow).toBe(true);
-   expect(elapsed).toBeLessThan(2000);
+   expect(elapsed).toBeGreaterThanOrEqual(2200);
+   expect(elapsed).toBeLessThan(3500);
    expect(out.result).toMatchObject({provider:'gemini-audio',model:'gemini-3.5-flash-lite',text:'Ey DeepDive, Telegramni ochvor.'});
+ });
+ it('routes pure EN/RU DeepDive speech to Groq first to preserve Gemini RPM for Uzbek',async()=>{
+   geminiKeyPool.reset();groqKeyPool.reset();
+   const seen:string[]=[];
+   const out=await transcribeAudioViaCloudflare({
+     ...clip,
+     hintLang:'en',
+     spokenLanguages:['en'],
+     env:cfg,
+     fetchFn:async(url)=>{
+       seen.push(String(url));
+       return Response.json({text:'Open Roblox'});
+     },
+   });
+   expect(seen).toHaveLength(1);
+   expect(seen[0]).toContain('api.groq.com');
+   expect(out.result).toMatchObject({provider:'groq-whisper',text:'Open Roblox'});
  });
  it('rejects invalid Opus data for duration accounting',()=>{expect(opusSeconds(Buffer.from('OggS'))).toBeNull()});
 });
