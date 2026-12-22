@@ -9,8 +9,8 @@ export const VERTEX_EXPRESS_FALLBACK_MODELS = [
 
 // DeepDive uses a bounded list independent of ordinary chat and pinned models.
 // Cache only explicit 404s, not quota, auth or transient network errors.
-export const DEEPDIVE_FLASH = ['gemini-3.8-flash', 'gemini-3.5-flash-lite'] as const;
-export const DEEPDIVE_STT_FLASH = ['gemini-3.8-flash', 'gemini-3.5-flash-lite'] as const;
+export const DEEPDIVE_FLASH = ['gemini-3.5-flash-lite', 'gemini-3.8-flash'] as const;
+export const DEEPDIVE_STT_FLASH = ['gemini-3.5-flash-lite', 'gemini-3.8-flash'] as const;
 const misses = new WeakMap<typeof fetch, Map<string, number>>();
 export function missingFlash(transport: typeof fetch, path: string, model: string, remember = false) {
   let cache = misses.get(transport);
@@ -135,8 +135,24 @@ function pushMergedContent(contents: GeminiContent[], role: 'user' | 'model', pa
   }
 }
 
+export function defaultFastThinkingConfig(model?: string): Record<string, unknown> {
+  const m = (model || '').trim().toLowerCase();
+  if (m.includes('flash-lite') || !m) {
+    return { thinkingLevel: 'MINIMAL' };
+  }
+  if (m.startsWith('gemini-3.')) {
+    // gemini-3.8-flash rejects MINIMAL with HTTP 400 and falls back to MEDIUM if stripped.
+    return { thinkingLevel: 'LOW' };
+  }
+  if (m.includes('2.5-flash')) {
+    return { thinkingBudget: 0 };
+  }
+  return { thinkingLevel: 'MINIMAL' };
+}
+
 export function openAiChatBodyToGeminiGenerateContent(
   body: Record<string, unknown>,
+  opts?: { model?: string },
 ): Record<string, unknown> {
   const messages = Array.isArray(body.messages) ? (body.messages as Array<Record<string, unknown>>) : [];
   const systemTexts: string[] = [];
@@ -298,7 +314,9 @@ export function openAiChatBodyToGeminiGenerateContent(
     (body.reasoning_effort === 'off' || body.deepdive === true) &&
     generationConfig.thinkingConfig === undefined
   ) {
-    generationConfig.thinkingConfig = { thinkingLevel: 'MINIMAL' };
+    generationConfig.thinkingConfig = defaultFastThinkingConfig(
+      opts?.model ?? (typeof body.model === 'string' ? body.model : undefined),
+    );
   }
   if (Object.keys(generationConfig).length > 0) {
     out.generationConfig = generationConfig;

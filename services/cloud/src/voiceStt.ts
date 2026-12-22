@@ -415,12 +415,18 @@ export async function transcribeAudioViaGemini(params: {
     'Handle Uzbek (Latin and Cyrillic), Russian, and English code-switching, computer commands, and phonetic slang cleanly. ' +
     `Return ONLY the transcript text with zero quotes, zero JSON, zero markdown, and zero commentary.${biasClause}${preferences}`;
 
-  const makePayloadForKey = (apiKey: string, includeMinimalThinking: boolean) => {
+  const makePayloadForKey = (
+    apiKey: string,
+    includeThinking: boolean,
+    model: string,
+  ) => {
     const generationConfig: Record<string, unknown> = {
       temperature: 0,
     };
-    if (includeMinimalThinking) {
-      generationConfig.thinkingConfig = { thinkingLevel: 'MINIMAL' };
+    if (includeThinking) {
+      generationConfig.thinkingConfig = model.toLowerCase().includes('flash-lite')
+        ? { thinkingLevel: 'MINIMAL' }
+        : { thinkingLevel: 'LOW' };
     }
     return JSON.stringify({
       contents: [
@@ -475,7 +481,7 @@ export async function transcribeAudioViaGemini(params: {
       let moveToNextKey = false;
       for (;;) {
         if (params.deepdive && Date.now() >= (params.deadline ?? Infinity)) break;
-        const payload = makePayloadForKey(geminiKey, includeThinking);
+        const payload = makePayloadForKey(geminiKey, includeThinking, model);
         try {
           const resp = await fetchImpl(endpoint, {
             method: 'POST',

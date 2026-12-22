@@ -783,12 +783,21 @@ function buildOpenAiCompatiblePayload(
   upstreamModel: string,
   effectiveEffort: StudioReasoningEffort,
   provider?: UpstreamProviderId,
+  opts?: { rapid?: boolean },
 ): Record<string, unknown> {
   const payload: Record<string, unknown> = { ...body };
   delete payload.chat_template_kwargs;
   delete payload.enable_thinking;
   payload.model = upstreamModel;
   applySafeSamplingDefaults(payload);
+  // Cloudflare Workers AI Gemma 4 enables hidden thinking by default; disable it for rapid/off calls.
+  if (
+    provider === 'cloudflare_ai' &&
+    upstreamModel.toLowerCase().includes('gemma-4') &&
+    (effectiveEffort === 'off' || opts?.rapid === true)
+  ) {
+    payload.chat_template_kwargs = { enable_thinking: false };
+  }
   const minOutputFloor =
     upstreamModel === 'glm-5.3-flash' || upstreamModel === 'z-ai/glm-5.3-flash'
       ? GLM_FLASH_MIN_OUTPUT_TOKENS
@@ -919,7 +928,12 @@ function responseError(value: any): CheckedResponse | null {
 
 // Keep headers private until there is usable output. Network chunks may split UTF-8,
 // JSON or CRLF anywhere, and keepalives and role-only deltas are not success.
-async function checkFirstOutput(resp: Response, streaming: boolean, signal: AbortSignal): Promise<CheckedResponse> {
+async function checkFirstOutput(
+  resp: Response,
+  streaming: boolean,
+  signal: AbortSignal,
+  ignoreReasoningOnly = false,
+): Promise<CheckedResponse> {
   const ct = (resp.headers.get('content-type') || '').toLowerCase();
   const invalid = (errorText: string): CheckedResponse => ({ ok: false, errorText, status: 502 });
   if (!resp.body || ct.includes('text/html')) {
@@ -986,7 +1000,8 @@ async function checkFirstOutput(resp: Response, streaming: boolean, signal: Abor
         const error = responseError(obj);
         if (error) return error;
         const delta = obj?.choices?.[0]?.delta;
-        if (!delta?.content && !delta?.reasoning && !delta?.reasoning_content && !delta?.tool_calls?.length) continue;
+        const hasReasoning = Boolean(delta?.reasoning || delta?.reasoning_content);
+        if (!delta?.content && !delta?.tool_calls?.length && (ignoreReasoningOnly || !hasReasoning)) continue;
         const body = new ReadableStream<Uint8Array>({
           start(controller) {
             for (const chunk of prefix) controller.enqueue(chunk);
@@ -1048,7 +1063,7 @@ export async function dispatchMultiProviderChat(params: {
         p === 'nvidia_nim' ||
         p === 'gemini_free' ||
         p === 'cloudflare_ai' ||
-        (!params.hasImages && p === 'groq_free')) &&
+        p === 'groq_free') &&
       Boolean(getProviderApiKey(p, env)),
   );
 
@@ -1109,9 +1124,15 @@ export async function dispatchMultiProviderChat(params: {
   const rapid = Boolean(deepdive) || canonicalKey === 'skydive-auto';
   if (rapid && !isPinned && !overrideModel) {
     // Only re-order providers already allowed by account, admin, quota and breaker.
-    candidateProviders.sort((a,b) => Number(b === 'gemini_free') - Number(a === 'gemini_free'));
+    if (deepdive) {
+      const ddRank = (p: UpstreamProviderId) =>
+        p === 'gemini_free' ? 3 : p === 'groq_free' ? 2 : p === 'cloudflare_ai' ? 1 : 0;
+      candidateProviders.sort((a, b) => ddRank(b) - ddRank(a));
+    } else {
+      candidateProviders.sort((a, b) => Number(b === 'gemini_free') - Number(a === 'gemini_free'));
+    }
   }
-  const deadline = Date.now() + (rapid ? 18_000 : deep ? 65_000 : 30_000);
+  const deadline = Date.now() + (rapid ? 15_000 : deep ? 65_000 : 30_000);
 
   for (let pIdx = 0; pIdx < candidateProviders.length; pIdx++) {
     const provider = candidateProviders[pIdx];
@@ -1193,7 +1214,7 @@ export async function dispatchMultiProviderChat(params: {
       const payload =
         provider === 'nvidia_nim'
           ? buildNimUpstreamPayload(providerBody, modelId, params.effectiveEffort)
-          : buildOpenAiCompatiblePayload(providerBody, modelId, params.effectiveEffort, provider);
+          : buildOpenAiCompatiblePayload(providerBody, modelId, params.effectiveEffort, provider, { rapid });
 
       let breakModelLoop = false;
 
@@ -1221,7 +1242,7 @@ export async function dispatchMultiProviderChat(params: {
           }
           params.signal.addEventListener('abort', onOuterAbort, { once: true });
         }
-        const attemptTimeoutMs = Math.min(remaining, params.firstOutputTimeoutMs ?? Infinity, rapid ? 8500 : deep ? 18_000 : 12_000);
+        const attemptTimeoutMs = Math.min(remaining, params.firstOutputTimeoutMs ?? Infinity, rapid ? 5500 : deep ? 18_000 : 12_000);
         const attemptTimer = setTimeout(() => {
           attemptController.abort(new Error(`Upstream attempt timed out after ${attemptTimeoutMs}ms`));
         }, attemptTimeoutMs);
@@ -1237,7 +1258,11 @@ export async function dispatchMultiProviderChat(params: {
           let activeModel = modelId;
           if (rapid && provider === 'gemini_free' && !usableOverride) {
             const available = DEEPDIVE_FLASH.find(m => !missingFlash(params.fetchFn, endpoint, m));
-            if (!available) break;
+            if (!available) {
+              providerErroredStatus = 404;
+              providerErrSummary = 'DeepDive Flash models unavailable (404)';
+              break;
+            }
             activeModel = available;
           }
           let resp: Response;
@@ -1247,11 +1272,14 @@ export async function dispatchMultiProviderChat(params: {
               modelId,
               ...VERTEX_EXPRESS_FALLBACK_MODELS.filter((m) => m !== modelId),
             ];
-            const nativeGeminiBody = openAiChatBodyToGeminiGenerateContent({
-              ...providerBody,
-              ...(deepdive ? { deepdive: true } : {}),
-              ...(rapid ? { reasoning_effort: 'off' } : {}),
-            });
+            const nativeGeminiBody = openAiChatBodyToGeminiGenerateContent(
+              {
+                ...providerBody,
+                ...(deepdive ? { deepdive: true } : {}),
+                ...(rapid ? { reasoning_effort: 'off' } : {}),
+              },
+              { model: activeModel },
+            );
             const vertexBody = JSON.stringify(nativeGeminiBody);
             let vertexBodyNoThinking: string | null = null;
             const getBodyWithoutThinking = () => {
@@ -1296,6 +1324,8 @@ export async function dispatchMultiProviderChat(params: {
               }
             }
           } else {
+            const compatPayload =
+              activeModel === modelId ? payload : { ...payload, model: activeModel };
             resp = await params.fetchFn(`${baseUrl}/chat/completions`, {
               method: 'POST',
               headers: {
@@ -1303,9 +1333,28 @@ export async function dispatchMultiProviderChat(params: {
                 'Content-Type': 'application/json',
                 ...(provider === 'opencode' ? { 'X-Title': 'Gemini Bots Studio' } : {}),
               },
-              body: JSON.stringify(activeModel === modelId ? payload : { ...payload, model: activeModel }),
+              body: JSON.stringify(compatPayload),
               signal: attemptController.signal,
             });
+            if (
+              resp.status === 400 &&
+              provider === 'cloudflare_ai' &&
+              compatPayload.chat_template_kwargs !== undefined
+            ) {
+              const cfErr = await resp.clone().text().catch(() => '');
+              if (/chat_template_kwargs|enable_thinking/i.test(cfErr)) {
+                const { chat_template_kwargs: _drop, ...fallbackPayload } = compatPayload;
+                resp = await params.fetchFn(`${baseUrl}/chat/completions`, {
+                  method: 'POST',
+                  headers: {
+                    Authorization: `Bearer ${apiKey}`,
+                    'Content-Type': 'application/json',
+                  },
+                  body: JSON.stringify(fallbackPayload),
+                  signal: attemptController.signal,
+                });
+              }
+            }
           }
 
           if (rapid && provider === 'gemini_free' && resp.status === 404 && !usableOverride) {
@@ -1325,7 +1374,12 @@ export async function dispatchMultiProviderChat(params: {
                     ),
                   )
               : resp;
-            checked = await checkFirstOutput(normalizedResp, wantsStream, attemptController.signal);
+            checked = await checkFirstOutput(
+              normalizedResp,
+              wantsStream,
+              attemptController.signal,
+              rapid && params.effectiveEffort === 'off',
+            );
           }
           const latencyMs = Date.now() - started;
           if (checked?.ok) {
@@ -1399,7 +1453,7 @@ export async function dispatchMultiProviderChat(params: {
               Date.now(),
             );
             if (hasMoreKeys) continue;
-            if ((hasMoreProviders || hasMoreModels) && !params.signal?.aborted) {
+            if (!rapid && (hasMoreProviders || hasMoreModels) && !params.signal?.aborted) {
               const delayMs = computeBackoffDelayMs(
                 transientRetryIdx,
                 resp.headers.get('retry-after'),
@@ -1467,7 +1521,7 @@ export async function dispatchMultiProviderChat(params: {
 
     if (
       !params.signal?.aborted &&
-      ([401, 402, 403, 429].includes(providerErroredStatus) ||
+      ([401, 402, 403, 404, 429].includes(providerErroredStatus) ||
         providerErroredStatus >= 500 ||
         (providerErroredStatus === 0 && providerErrSummary))
     ) {

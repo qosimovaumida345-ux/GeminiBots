@@ -21,10 +21,10 @@ const mixed="Chrome’ni och, потом scroll down, лекин ёпма";
 const transcript=()=>Response.json({candidates:[{content:{parts:[{thought:true,text:'ignored'},{text:mixed}]}}]});
 
 describe('DeepDive routing with controlled HTTP',()=>{
- it.each(['studio','vertex'])('sends multilingual audio to %s gemini-3.8-flash first with MINIMAL thinking and auto-detect prompt',async route=>{
+ it.each(['studio','vertex'])('sends multilingual audio to %s gemini-3.5-flash-lite first with MINIMAL thinking and auto-detect prompt',async route=>{
   geminiKeyPool.reset();
-  expect(DEEPDIVE_STT_FLASH).toEqual(['gemini-3.8-flash','gemini-3.5-flash-lite']);
-  expect(DEEPDIVE_FLASH).toEqual(['gemini-3.8-flash','gemini-3.5-flash-lite']);
+  expect(DEEPDIVE_STT_FLASH).toEqual(['gemini-3.5-flash-lite','gemini-3.8-flash']);
+  expect(DEEPDIVE_FLASH).toEqual(['gemini-3.5-flash-lite','gemini-3.8-flash']);
   const calls:string[]=[];
   const env=route==='vertex'?{...cfg,GEMINI_API_KEY:'AQ.'+'fixture'.repeat(7)}:cfg;
   const out=await transcribeAudioViaCloudflare({...clip,env,fetchFn:async(url,init)=>{
@@ -44,17 +44,17 @@ describe('DeepDive routing with controlled HTTP',()=>{
   }});
   expect(calls).toHaveLength(1);
   expect(calls[0]).toContain(route==='vertex'?'aiplatform.googleapis.com':'generativelanguage.googleapis.com');
-  expect(out.result).toMatchObject({provider:'gemini-audio',model:'gemini-3.8-flash',text:mixed});
+  expect(out.result).toMatchObject({provider:'gemini-audio',model:'gemini-3.5-flash-lite',text:mixed});
  });
  it('caches model misses and keeps the endpoint scope',async()=>{
    geminiKeyPool.reset();let misses=0;
    const fetchFn:typeof fetch=async u=>{
-     if(String(u).includes('gemini-3.8-flash')){misses++;return new Response(null,{status:404})}
+     if(String(u).includes('gemini-3.5-flash-lite')){misses++;return new Response(null,{status:404})}
      return transcript();
    };
    for(let n=0;n<2;n++){
      const r=await transcribeAudioViaCloudflare({...clip,env:cfg,fetchFn});
-     expect(r.result?.model).toBe('gemini-3.5-flash-lite');
+     expect(r.result?.model).toBe('gemini-3.8-flash');
    }
    expect(misses).toBe(1);
  });
@@ -74,23 +74,26 @@ describe('DeepDive routing with controlled HTTP',()=>{
        return transcript();
      },
    });
-   expect(out.result).toMatchObject({provider:'gemini-audio',model:'gemini-3.8-flash',text:mixed});
+   expect(out.result).toMatchObject({provider:'gemini-audio',model:'gemini-3.5-flash-lite',text:mixed});
    expect(calls).toHaveLength(2);
    expect(calls[0].url).toBe(calls[1].url);
-   expect(calls[0].url).toContain('gemini-3.8-flash');
+   expect(calls[0].url).toContain('gemini-3.5-flash-lite');
    expect(calls[0].key).toBe(cfg.GEMINI_API_KEY);
    expect(calls[1].key).toBe(cfg.GEMINI_API_KEY);
    expect(calls[0].genCfg).toEqual({temperature:0,thinkingConfig:{thinkingLevel:'MINIMAL'}});
    expect(calls[1].genCfg).toEqual({temperature:0});
  });
- it('sets thinkingConfig MINIMAL in openAiChatBodyToGeminiGenerateContent for reasoning_effort=off or deepdive',()=>{
+ it('sets model-aware thinkingConfig in openAiChatBodyToGeminiGenerateContent (MINIMAL for lite, LOW for gemini-3.8-flash)',()=>{
    const base={messages:[{role:'user',content:'hi'}]};
    expect(openAiChatBodyToGeminiGenerateContent(base).generationConfig).toBeUndefined();
    expect(openAiChatBodyToGeminiGenerateContent({...base,reasoning_effort:'off'}).generationConfig).toEqual({
      thinkingConfig:{thinkingLevel:'MINIMAL'},
    });
-   expect(openAiChatBodyToGeminiGenerateContent({...base,deepdive:true}).generationConfig).toEqual({
+   expect(openAiChatBodyToGeminiGenerateContent({...base,deepdive:true},{model:'gemini-3.5-flash-lite'}).generationConfig).toEqual({
      thinkingConfig:{thinkingLevel:'MINIMAL'},
+   });
+   expect(openAiChatBodyToGeminiGenerateContent({...base,deepdive:true},{model:'gemini-3.8-flash'}).generationConfig).toEqual({
+     thinkingConfig:{thinkingLevel:'LOW'},
    });
  });
  it('normalizes Turkish diacritic leaks only for Uzbek words while keeping Cyrillic and English verbatim',()=>{
@@ -174,7 +177,7 @@ describe('DeepDive routing with controlled HTTP',()=>{
     },
   });
   expect(seen).toEqual([k1,k2,k3]);
-  expect(out.result).toMatchObject({provider:'gemini-audio',model:'gemini-3.8-flash',text:mixed});
+  expect(out.result).toMatchObject({provider:'gemini-audio',model:'gemini-3.5-flash-lite',text:mixed});
  });
  it('fails over DeepDive Gemini STT across 4 keys (3 AQ. + 1 AIza) on 429/403/429',async()=>{
   geminiKeyPool.reset();
@@ -193,7 +196,7 @@ describe('DeepDive routing with controlled HTTP',()=>{
     },
   });
   expect(seen).toEqual([k1,k2,k3,k4]);
-  expect(out.result).toMatchObject({provider:'gemini-audio',model:'gemini-3.8-flash',text:mixed});
+  expect(out.result).toMatchObject({provider:'gemini-audio',model:'gemini-3.5-flash-lite',text:mixed});
  });
  it('injects spokenLanguages into Gemini prompt and sends primary hintLang to Groq fallback',async()=>{
   geminiKeyPool.reset();groqKeyPool.reset();
@@ -236,14 +239,102 @@ describe('DeepDive routing with controlled HTTP',()=>{
     },
   });
   expect(r.provider).toBe('gemini_free');
-  expect(r.upstreamModel).toBe('gemini-3.8-flash');
+  expect(r.upstreamModel).toBe('gemini-3.5-flash-lite');
   expect(calls).toHaveLength(2);
   expect(calls[0].url).toContain('generativelanguage.googleapis.com');
-  expect(calls[0].url).toContain('gemini-3.8-flash:generateContent');
+  expect(calls[0].url).toContain('gemini-3.5-flash-lite:generateContent');
   expect(calls[0].genCfg).toEqual({thinkingConfig:{thinkingLevel:'MINIMAL'}});
   expect(calls[1].genCfg).toBeUndefined();
   const data=await r.upstreamResp?.json();
   expect(data?.choices?.[0]?.message?.content).toBe('OK');
+ });
+ it('disables hidden thinking on Cloudflare Workers AI gemma-4 for DeepDive and retries cleanly on 400',async()=>{
+  const calls:Array<{model:string;kwargs:any}>=[];
+  const r=await dispatchMultiProviderChat({
+    env:{CLOUDFLARE_ACCOUNT_ID:'acc_test',CLOUDFLARE_API_TOKEN:'cf_test'},
+    breaker:new ProviderCircuitBreaker(),
+    requestedModel:'skydive-auto',
+    effectiveEffort:'off',
+    hasImages:true,
+    body:{deepdive:true,messages:[{role:'user',content:'2+2'}]},
+    fetchFn:async(_url,init)=>{
+      const body=JSON.parse(String(init?.body));
+      calls.push({model:body.model,kwargs:body.chat_template_kwargs});
+      if(calls.length===1){
+        return new Response(JSON.stringify({error:{message:'Unsupported field: chat_template_kwargs'}}),{status:400});
+      }
+      return Response.json({choices:[{message:{content:'4'},finish_reason:'stop'}]});
+    },
+  });
+  expect(r.provider).toBe('cloudflare_ai');
+  expect(r.upstreamModel).toBe('@cf/google/gemma-4-26b-a4b-it');
+  expect(calls).toEqual([
+    {model:'@cf/google/gemma-4-26b-a4b-it',kwargs:{enable_thinking:false}},
+    {model:'@cf/google/gemma-4-26b-a4b-it',kwargs:undefined},
+  ]);
+ });
+ it('records gemini_free 404 health when both DeepDive Flash routes are missing in cache',async()=>{
+  geminiKeyPool.reset();
+  const breaker=new ProviderCircuitBreaker();
+  const mockFetch:typeof fetch=async u=>{
+    if(String(u).includes('googleapis.com')) return new Response('not found',{status:404});
+    return Response.json({choices:[{message:{content:'4'},finish_reason:'stop'}]});
+  };
+  for(let i=0;i<2;i++){
+    const r=await dispatchMultiProviderChat({
+      env:{GEMINI_API_KEY:cfg.GEMINI_API_KEY,CLOUDFLARE_ACCOUNT_ID:'acc_test',CLOUDFLARE_API_TOKEN:'cf_test'},
+      breaker,
+      requestedModel:'skydive-auto',
+      effectiveEffort:'off',
+      hasImages:true,
+      body:{deepdive:true,messages:[{role:'user',content:'2+2'}]},
+      fetchFn:mockFetch,
+    });
+    expect(r.provider).toBe('cloudflare_ai');
+  }
+  const gemHealth=breaker.getHealthReport({GEMINI_API_KEY:cfg.GEMINI_API_KEY}).find(p=>p.provider==='gemini_free');
+  expect(gemHealth?.last_status).toBe(404);
+  expect(gemHealth?.fail_count).toBeGreaterThanOrEqual(1);
+ });
+ it('enables groq_free vision+tools for DeepDive and ranks it ahead of cloudflare_ai',async()=>{
+  groqKeyPool.reset();
+  const r=await dispatchMultiProviderChat({
+    env:{GROQ_API_KEY:cfg.GROQ_API_KEY,CLOUDFLARE_ACCOUNT_ID:'acc_test',CLOUDFLARE_API_TOKEN:'cf_test'},
+    breaker:new ProviderCircuitBreaker(),
+    requestedModel:'skydive-auto',
+    effectiveEffort:'off',
+    hasImages:true,
+    body:{deepdive:true,messages:[{role:'user',content:[{type:'image_url',image_url:{url:'data:image/jpeg;base64,AAAA'}}]}]},
+    fetchFn:async(url)=>{
+      expect(String(url)).toContain('api.groq.com');
+      return Response.json({choices:[{message:{content:'OK'},finish_reason:'stop'}]});
+    },
+  });
+  expect(r.provider).toBe('groq_free');
+  expect(r.upstreamModel).toBe('qwen/qwen3.8-27b');
+ });
+ it('does not commit rapid/off stream on reasoning-only deltas before visible content or tool call',async()=>{
+  const enc=new TextEncoder();
+  const r=await dispatchMultiProviderChat({
+    env:{CLOUDFLARE_ACCOUNT_ID:'acc_test',CLOUDFLARE_API_TOKEN:'cf_test'},
+    breaker:new ProviderCircuitBreaker(),
+    requestedModel:'skydive-auto',
+    effectiveEffort:'off',
+    hasImages:true,
+    firstOutputTimeoutMs:250,
+    body:{deepdive:true,stream:true,messages:[{role:'user',content:'hi'}]},
+    fetchFn:async()=>{
+      const stream=new ReadableStream<Uint8Array>({
+        start(c){
+          c.enqueue(enc.encode('data: {"choices":[{"delta":{"reasoning_content":"still thinking"}}]}\n\n'));
+          c.enqueue(enc.encode('data: [DONE]\n\n'));
+          c.close();
+        },
+      });
+      return new Response(stream,{headers:{'Content-Type':'text/event-stream'}});
+    },
+  });
+  expect(r.upstreamResp?.ok).toBe(false);
  });
  it('rejects invalid Opus data for duration accounting',()=>{expect(opusSeconds(Buffer.from('OggS'))).toBeNull()});
 });
