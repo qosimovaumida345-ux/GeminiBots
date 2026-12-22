@@ -9132,7 +9132,6 @@ mod win32_desktop {
                 return Err(format_win32_input_error("Unicode text SendInput"));
             }
             batch.clear();
-            std::thread::sleep(Duration::from_millis(4));
             Ok(())
         };
 
@@ -9152,26 +9151,27 @@ mod win32_desktop {
 
         let norm = text.replace("\r\n", "\n");
         let mut utf16_buf = [0u16; 2];
-        for ch in norm.chars() {
-            let mut char_inputs: Vec<INPUT> = Vec::with_capacity(4);
+        for (idx, ch) in norm.chars().enumerate() {
+            if idx > 0 {
+                // Windows 11 RichEditD2DPT / TextInputHost can overwrite queued VK_PACKET
+                // characters with the final character when multiple Unicode events arrive
+                // inside one batch or without a short drain gap (e.g. "Salom 2222222222222").
+                std::thread::sleep(Duration::from_millis(10));
+            }
             if ch == '\n' {
-                char_inputs.push(make_vk_input(VK_RETURN, false));
-                char_inputs.push(make_vk_input(VK_RETURN, true));
+                batch.push(make_vk_input(VK_RETURN, false));
+                batch.push(make_vk_input(VK_RETURN, true));
             } else if ch == '\t' {
-                char_inputs.push(make_vk_input(VK_TAB, false));
-                char_inputs.push(make_vk_input(VK_TAB, true));
+                batch.push(make_vk_input(VK_TAB, false));
+                batch.push(make_vk_input(VK_TAB, true));
             } else {
                 for &mut unit in ch.encode_utf16(&mut utf16_buf) {
-                    char_inputs.push(make_unicode_input(unit, false));
-                    char_inputs.push(make_unicode_input(unit, true));
+                    batch.push(make_unicode_input(unit, false));
+                    batch.push(make_unicode_input(unit, true));
                 }
             }
-            if !batch.is_empty() && batch.len() + char_inputs.len() > 40 {
-                flush_batch(&mut batch)?;
-            }
-            batch.extend(char_inputs);
+            flush_batch(&mut batch)?;
         }
-        flush_batch(&mut batch)?;
         Ok(())
     }
 
@@ -9198,35 +9198,25 @@ mod win32_desktop {
         };
 
         let norm = text.replace("\r\n", "\n").replace('\r', "\n");
-        let mut chunk: Vec<INPUT> = Vec::with_capacity(16);
-        let mut chunk_chars = 0usize;
+        let mut chunk: Vec<INPUT> = Vec::with_capacity(4);
         let mut utf16_buf = [0u16; 2];
 
-        for ch in norm.chars() {
+        for (idx, ch) in norm.chars().enumerate() {
+            if idx > 0 {
+                // One Unicode scalar per SendInput + 10ms gap prevents Windows 11 RichEdit /
+                // TextInputHost VK_PACKET races where buffered chars collapse to the last char.
+                std::thread::sleep(Duration::from_millis(10));
+            }
             if ch == '\n' || ch == '\t' {
-                if !chunk.is_empty() {
-                    flush_inputs(&mut chunk)?;
-                    chunk_chars = 0;
-                    std::thread::sleep(Duration::from_millis(8));
-                }
                 let vk = if ch == '\n' { VK_RETURN } else { VK_TAB };
                 let mut key_pair = vec![make_vk_input(vk, false), make_vk_input(vk, true)];
                 flush_inputs(&mut key_pair)?;
-                std::thread::sleep(Duration::from_millis(8));
                 continue;
             }
             for &mut unit in ch.encode_utf16(&mut utf16_buf) {
                 chunk.push(make_unicode_input(unit, false));
                 chunk.push(make_unicode_input(unit, true));
             }
-            chunk_chars += 1;
-            if chunk_chars >= 4 {
-                flush_inputs(&mut chunk)?;
-                chunk_chars = 0;
-                std::thread::sleep(Duration::from_millis(8));
-            }
-        }
-        if !chunk.is_empty() {
             flush_inputs(&mut chunk)?;
         }
         Ok(())

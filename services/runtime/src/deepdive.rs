@@ -3531,11 +3531,22 @@ async fn execute_verified_type(
         .unwrap_or((None, None))
     };
 
-    // Attempt 1: paced SendInput Unicode typing + bounded readback settle poll
+    // Attempt 1: clipboard-safe Ctrl+V paste (immune to the Windows 11 RichEdit / TextInputHost
+    // KEYEVENTF_UNICODE VK_PACKET race that turns "Salom DeepDive 1512" into "Salom 2222222222222").
+    // Fall back to paced SendInput if clipboard access fails.
     let (before_val, before_patch) = snapshot_typing_state(target_pt).await;
     check_focus()?;
     let txt1 = p.text.clone();
-    tokio::task::spawn_blocking(move || desktop::send_unicode_text_paced(&txt1)).await??;
+    let used_clipboard = tokio::task::spawn_blocking(move || {
+        match desktop::paste_text_preserving_clipboard(&txt1) {
+            Ok(()) => Ok::<bool, anyhow::Error>(true),
+            Err(_) => {
+                desktop::send_unicode_text_paced(&txt1)?;
+                Ok(false)
+            }
+        }
+    })
+    .await??;
     abortable_sleep(id, seq, esc, 120).await?;
     let max_polls = (6 + p.text.chars().count() / 20).min(18);
     let mut prev_len = before_val.as_deref().map(str::len).unwrap_or(0);
@@ -3600,8 +3611,14 @@ async fn execute_verified_type(
         ) {
             check_focus()?;
             let txt2 = p.text.clone();
-            tokio::task::spawn_blocking(move || desktop::paste_text_preserving_clipboard(&txt2))
-                .await??;
+            tokio::task::spawn_blocking(move || {
+                if used_clipboard {
+                    desktop::send_unicode_text_paced(&txt2)
+                } else {
+                    desktop::paste_text_preserving_clipboard(&txt2)
+                }
+            })
+            .await??;
             abortable_sleep(id, seq, esc, 150).await?;
             let (retry_after_val, retry_after_patch) = snapshot_typing_state(target_pt).await;
             if verify_type_effect(
@@ -3613,7 +3630,11 @@ async fn execute_verified_type(
             )
             .is_some()
             {
-                verified_method = Some("clipboard_fallback");
+                verified_method = Some(if used_clipboard {
+                    "sendinput_fallback"
+                } else {
+                    "clipboard_fallback"
+                });
             }
         }
     }
