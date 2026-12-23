@@ -590,6 +590,55 @@ mod win_impl {
         })
     }
 
+    /// Invoke only an exact element previously identified by a native reference.
+    /// Ok(false) is reserved for a pre-dispatch capability miss. A provider error
+    /// after dispatch is ambiguous and must never cause a second physical click.
+    pub fn click_exact_ref(
+        hwnd: isize, bounds: [i32;4], expected: &str, check: impl Fn() -> Result<()>,
+    ) -> Result<bool> {
+        use windows::Win32::System::Com::CoUninitialize;
+        use windows::Win32::UI::Accessibility::{
+            IUIAutomationSelectionItemPattern, UIA_SelectionItemPatternId,
+        };
+        struct Apartment;
+        impl Drop for Apartment {
+            fn drop(&mut self) { unsafe { CoUninitialize(); } }
+        }
+        unsafe {
+            if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() { return Ok(false); }
+            let _apartment = Apartment;
+            let auto: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+            let [l,t,r,b] = bounds;
+            let (x,y)=(l+(r-l)/2,t+(b-t)/2);
+            let el = auto.ElementFromPoint(windows::Win32::Foundation::POINT{x,y})?;
+            let validate = || -> Result<()> {
+                let rect = el.CurrentBoundingRectangle()?;
+                if [rect.left,rect.top,rect.right,rect.bottom] != bounds ||
+                    el.CurrentName()?.to_string().trim() != expected ||
+                    el.CurrentIsPassword()?.as_bool() || !el.CurrentIsEnabled()?.as_bool() ||
+                    el.CurrentIsOffscreen()?.as_bool() ||
+                    !is_foreground_hwnd(hwnd) || !verify_point_belongs_to_hwnd(hwnd,x,y) {
+                    return Err(anyhow!("target changed"));
+                }
+                check()
+            };
+            if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
+                validate()?;
+                p.Invoke()?;
+            } else if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) {
+                validate()?;
+                p.Toggle()?;
+            } else if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) {
+                validate()?;
+                p.Select()?;
+            } else {
+                validate()?;
+                return Ok(false);
+            }
+            Ok(true)
+        }
+    }
+
     unsafe fn run_uia_pattern_at_rect(
         auto_opt: Option<&IUIAutomation>,
         raw_hwnd: isize,
@@ -822,6 +871,12 @@ mod win_impl {
             }
             fg == target || IsChild(target, fg) != 0 || GetAncestor(fg, GA_ROOT) == target
         }
+    }
+
+    pub fn physical_cursor() -> Option<(i32,i32)> {
+        let mut point = windows_sys::Win32::Foundation::POINT {x:0,y:0};
+        let ok = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) };
+        (ok != 0).then_some((point.x,point.y))
     }
 
     pub fn is_user_mouse_button_down() -> bool {
@@ -1526,7 +1581,7 @@ mod win_impl {
 
 #[cfg(windows)]
 pub use win_impl::{
-    clear_ll_takeover, dwm_window_bounds, escape_press_count, get_foreground_window_meta,
+    physical_cursor, click_exact_ref, clear_ll_takeover, dwm_window_bounds, escape_press_count, get_foreground_window_meta,
     get_virtual_desktop_bounds, hooks_ready, is_foreground_hwnd, is_user_mouse_button_down,
     last_escape_press_ms, poll_ll_takeover_triggered, read_uia_text_at_rect,
     set_takeover_watch_enabled, snapshot_uia_tree_fast, try_uia_background_invoke,

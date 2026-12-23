@@ -1,3 +1,4 @@
+import { watchMotion, motionFrame, cancelMotion } from '../lib/motionClock';
 import React, { useEffect, useRef } from 'react';
 import { isAndroidWebView } from '../lib/platform';
 
@@ -219,7 +220,7 @@ function createSnowflakeSprites(): HTMLCanvasElement[] {
 }
 
 function createFlakes(width: number, height: number, subtle: boolean): SnowflakeParticle[] {
-  const count = subtle ? 14 : 28;
+  const count = subtle ? 10 : Math.min(24, Math.max(10, Math.round(width * height / 84000)));
   const flakes: SnowflakeParticle[] = [];
   for (let i = 0; i < count; i++) {
     const depth = (i % 3) as 0 | 1 | 2;
@@ -448,7 +449,7 @@ export const SnowfallOverlay: React.FC<SnowfallOverlayProps> = ({
   className = '',
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const shouldSkip = !enabled || isAndroidWebView() || isReducedMotionActive();
+  const shouldSkip = !enabled || isAndroidWebView();
 
   useEffect(() => {
     if (shouldSkip) return;
@@ -528,17 +529,7 @@ export const SnowfallOverlay: React.FC<SnowfallOverlayProps> = ({
       return cachedComposerRect;
     };
 
-    const mutObs =
-      !subtle && typeof MutationObserver !== 'undefined' && document.body
-        ? new MutationObserver(() => {
-            if (!cachedComposerEl || !cachedComposerEl.isConnected) {
-              measureComposerRect();
-            }
-          })
-        : null;
-    if (mutObs && document.body) {
-      mutObs.observe(document.body, { childList: true, subtree: true });
-    }
+    let nextMeasurement = 0;
     if (!subtle) {
       measureComposerRect();
     }
@@ -571,7 +562,7 @@ export const SnowfallOverlay: React.FC<SnowfallOverlayProps> = ({
 
     let rafId = 0;
     let prevMs = performance.now();
-    const minFrameMs = 1000 / 24;
+    const minFrameMs = 1000 / (subtle || navigator.hardwareConcurrency <= 4 ? 15 : 24);
 
     const tick = (nowMs: number) => {
       if (document.hidden) {
@@ -579,12 +570,16 @@ export const SnowfallOverlay: React.FC<SnowfallOverlayProps> = ({
         return;
       }
       if (nowMs - prevMs < minFrameMs) {
-        rafId = window.requestAnimationFrame(tick);
+        rafId = motionFrame(tick);
         return;
       }
       const dt = Math.min(0.06, Math.max(0.016, (nowMs - prevMs) / 1000));
       prevMs = nowMs;
       const tSec = nowMs / 1000;
+      if (!subtle && !cachedComposerEl?.isConnected && nowMs > nextMeasurement) {
+        nextMeasurement = nowMs + 800;
+        measureComposerRect();
+      }
       const compRect = !subtle && cachedComposerEl?.isConnected ? cachedComposerRect : null;
       const windGust = Math.sin(tSec * 0.32) * 14 + Math.cos(tSec * 0.71) * 6;
 
@@ -669,34 +664,28 @@ export const SnowfallOverlay: React.FC<SnowfallOverlayProps> = ({
           ctx.fill();
         }
       }
-      rafId = window.requestAnimationFrame(tick);
+      rafId = motionFrame(tick);
     };
 
     const startIfVisible = () => {
       if (document.hidden || rafId) return;
       prevMs = performance.now();
-      rafId = window.requestAnimationFrame(tick);
-    };
-
-    const onVisibility = () => {
-      if (document.hidden && rafId) {
-        window.cancelAnimationFrame(rafId);
-        rafId = 0;
-      } else if (!document.hidden && !isReducedMotionActive()) {
-        startIfVisible();
-      }
+      rafId = motionFrame(tick);
     };
 
     window.addEventListener('resize', handleResize);
-    document.addEventListener('visibilitychange', onVisibility);
-    startIfVisible();
-
+    const unwatch = watchMotion(canvas, (visible, reduced) => {
+      if (!visible || reduced || isReducedMotionActive()) {
+        cancelMotion(rafId);
+        rafId = 0;
+        if (reduced) ctx?.clearRect(0, 0, width, height);
+      } else startIfVisible();
+    });
     return () => {
-      if (rafId) window.cancelAnimationFrame(rafId);
+      cancelMotion(rafId);
+      unwatch();
       composerObserver?.disconnect();
-      mutObs?.disconnect();
       window.removeEventListener('resize', handleResize);
-      document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [shouldSkip, subtle]);
 

@@ -44,10 +44,7 @@ export { hljs };
 const MAX_HIGHLIGHT_CACHE = 128;
 const highlightCache = new Map<string, string>();
 let streamingHighlightDisabled = false;
-let lastStreamRenderAtMs = 0;
-let lastStreamRenderKey = '';
-let lastStreamRenderHtml = '';
-const STREAM_RENDER_THROTTLE_MS = 80;
+
 
 const MENTION_PATTERN_BASE = '[A-Za-z][A-Za-z0-9_-]{0,48}';
 
@@ -442,19 +439,6 @@ export function renderSafeMarkdown(
   isStreaming = false,
   knownBotNames: string[] = [],
 ): string {
-  const namesKey = knownBotNames.length > 0 ? knownBotNames.join('\0') : '';
-  const now = Date.now();
-  // Lightweight streaming fast-path: throttle heavy markdown-it parses during rapid token chunks
-  if (
-    isStreaming &&
-    raw.length > 1800 &&
-    lastStreamRenderHtml &&
-    lastStreamRenderKey === namesKey &&
-    now - lastStreamRenderAtMs < STREAM_RENDER_THROTTLE_MS &&
-    raw.length - lastStreamRenderHtml.length < 400
-  ) {
-    return lastStreamRenderHtml;
-  }
 
   const stabilized = stabilizeStreamingMarkdown(raw, isStreaming);
   const prevFlag = streamingHighlightDisabled;
@@ -483,13 +467,7 @@ export function renderSafeMarkdown(
           .replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, '')
           .replace(/<\/?(button|form|iframe|object|embed|style|textarea|select)[^>]*>/gi, '');
 
-  if (isStreaming) {
-    lastStreamRenderAtMs = now;
-    lastStreamRenderKey = namesKey;
-    lastStreamRenderHtml = sanitized;
-  } else if (lastStreamRenderKey === namesKey) {
-    lastStreamRenderHtml = '';
-  }
+
   return sanitized;
 }
 

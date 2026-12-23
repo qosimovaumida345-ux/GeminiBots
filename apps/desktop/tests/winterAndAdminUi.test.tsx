@@ -22,7 +22,7 @@ import { I18nProvider } from '../src/lib/i18n';
 import { RuntimeApiClient } from '../src/lib/runtime';
 
 describe('Winter Theme UI, Santa Hats on Bots, Upgraded Drawers, Admin Console & H3 Client APIs', () => {
-  it('renders always-on SnowfallOverlay canvas and festive red Santa hats on GeminiBot3D bots', () => {
+  it('renders enabled SnowfallOverlay canvas and festive red Santa hats on GeminiBot3D bots', () => {
     const enabledHtml = renderToStaticMarkup(React.createElement(SnowfallOverlay, {}));
     expect(enabledHtml).toContain('data-testid="snowfall-overlay-canvas"');
     expect(enabledHtml).toContain('pointer-events:none');
@@ -48,7 +48,7 @@ describe('Winter Theme UI, Santa Hats on Bots, Upgraded Drawers, Admin Console &
     const appSource = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
     expect(appSource).not.toContain('winter-snow-toggle');
     expect(appSource).toContain('winter-frost-vignette');
-    expect(appSource).toContain('data-winter-theme="true"');
+    expect(appSource).toContain('data-winter-theme={String(winter)}');
   });
 
   it('renders upgraded ThinkingDrawer with sanitized route pills, cache ratio, shimmer rail, and zero vendor leaks', () => {

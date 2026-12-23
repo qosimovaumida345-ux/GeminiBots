@@ -161,6 +161,7 @@ pub fn build_gemini_live_audio_msg(raw_pcm16_base64: &str) -> Value {
 
 pub struct GeminiLiveSessionManager {
     active: Arc<AtomicBool>,
+    generation: Arc<std::sync::atomic::AtomicU64>,
     active_task_cancel: std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>,
     events_tx: broadcast::Sender<LiveBridgeServerMsg>,
 }
@@ -176,6 +177,7 @@ impl GeminiLiveSessionManager {
         let (events_tx, _) = broadcast::channel(128);
         Self {
             active: Arc::new(AtomicBool::new(false)),
+            generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             active_task_cancel: std::sync::Mutex::new(None),
             events_tx,
         }
@@ -191,8 +193,9 @@ impl GeminiLiveSessionManager {
 
     /// Synchronous, non-blocking abort handle safe to invoke from `abort_active_runs` / `cancel_run`.
     pub fn request_abort(&self) {
-        self.active.store(false, Ordering::SeqCst);
         if let Ok(mut guard) = self.active_task_cancel.lock() {
+            self.generation.fetch_add(1, Ordering::SeqCst);
+            self.active.store(false, Ordering::SeqCst);
             if let Some(tx) = guard.take() {
                 let _ = tx.send(true);
             }
@@ -210,7 +213,15 @@ impl GeminiLiveSessionManager {
         phone_bridge: Arc<PhoneBridge>,
         system_instruction: String,
     ) -> Result<(tokio::sync::mpsc::Sender<LiveBridgeClientMsg>, String)> {
-        self.stop().await;
+        let generation = Arc::clone(&self.generation);
+        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+        let session = {
+            let mut lock = self.active_task_cancel.lock().map_err(|_| anyhow!("Live unavailable"))?;
+            let n = generation.fetch_add(1, Ordering::SeqCst) + 1;
+            self.active.store(false, Ordering::SeqCst);
+            if let Some(old) = lock.replace(cancel_tx) { let _ = old.send(true); }
+            n
+        };
         if gemini_api_key.trim().is_empty() {
             return Err(anyhow!("Google Gemini API key missing for Gemini Live WebSocket"));
         }
@@ -226,23 +237,59 @@ impl GeminiLiveSessionManager {
                     .parse()
                     .map_err(|_| anyhow!("Invalid Gemini API key header"))?,
             );
-            if let Ok((ws, _)) = tokio_tungstenite::connect_async(req).await {
+            let setup = build_gemini_live_setup_payload(model, &system_instruction);
+            let handshake = async {
+                let (mut ws, _) = tokio_tungstenite::connect_async(req).await
+                    .map_err(|_| anyhow!("Live connection unavailable"))?;
+                ws.send(Message::Text(setup.to_string())).await
+                    .map_err(|_| anyhow!("Live setup unavailable"))?;
+                while let Some(Ok(frame)) = ws.next().await {
+                    let bytes = match frame {
+                        Message::Text(text) => text.into_bytes(),
+                        Message::Binary(data) => data,
+                        Message::Ping(_) => { ws.flush().await?; continue; }
+                        Message::Close(Some(c)) if c.reason.to_ascii_lowercase().contains("model")
+                            && c.reason.to_ascii_lowercase().contains("not found") => return Ok(None),
+                        Message::Close(_) => break,
+                        _ => continue,
+                    };
+                    let msg: serde_json::Value = serde_json::from_slice(&bytes)
+                        .map_err(|_| anyhow!("Invalid Live setup response"))?;
+                    if msg.get("setupComplete").is_some_and(|v| v.is_object()) {
+                        return Ok(Some(ws));
+                    }
+                    if let Some(err) = msg.get("error") {
+                        let message = err["message"].as_str().unwrap_or_default().to_ascii_lowercase();
+                        if err["code"].as_u64() == Some(404) ||
+                            (err["code"].as_u64() == Some(400) && message.contains("model") &&
+                             (message.contains("not supported") || message.contains("not found"))) {
+                            return Ok(None);
+                        }
+                        return Err(anyhow!("Live setup rejected"));
+                    }
+                }
+                Err(anyhow!("Live closed before setup"))
+            };
+            let accepted = tokio::select! {
+                _ = cancel_rx.changed() => return Err(anyhow!("Live cancelled")),
+                result = tokio::time::timeout(std::time::Duration::from_secs(5), handshake) =>
+                    result.map_err(|_| anyhow!("Live setup timed out"))??,
+            };
+            if let Some(ws) = accepted {
                 used_model = model.to_string();
                 connected_ws = Some(ws);
                 break;
             }
         }
-        let ws = connected_ws.ok_or_else(|| anyhow!("Failed connecting to Gemini Live BidiGenerateContent WebSocket"))?;
-        let (mut sink, mut stream) = ws.split();
-        let setup_msg = build_gemini_live_setup_payload(&used_model, &system_instruction);
-        sink.send(Message::Text(setup_msg.to_string())).await?;
+        let ws = connected_ws.ok_or_else(|| anyhow!("No compatible Live model"))?;
+        let (sink, mut stream) = ws.split();
 
         let (client_tx, mut client_rx) = tokio::sync::mpsc::channel::<LiveBridgeClientMsg>(64);
-        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
-        if let Ok(mut guard) = self.active_task_cancel.lock() {
-            *guard = Some(cancel_tx);
+        {
+            let _lock = self.active_task_cancel.lock().map_err(|_| anyhow!("Live unavailable"))?;
+            if session != generation.load(Ordering::SeqCst) { return Err(anyhow!("Live cancelled")); }
+            self.active.store(true, Ordering::SeqCst);
         }
-        self.active.store(true, Ordering::SeqCst);
         desktop.start_skydive_live_feed();
         let events_tx = self.events_tx.clone();
         let _ = events_tx.send(LiveBridgeServerMsg::Ready {
@@ -257,8 +304,12 @@ impl GeminiLiveSessionManager {
             frame_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut last_frame_seq: Option<u64> = None;
             let mut pending_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            let serial = Arc::new(tokio::sync::Mutex::new(()));
 
             loop {
+                if generation.load(Ordering::SeqCst)!=session {break;}
+                pending_handles.retain(|h| !h.is_finished());
                 tokio::select! {
                     _ = cancel_rx.changed() => {
                         if *cancel_rx.borrow() {
@@ -270,16 +321,21 @@ impl GeminiLiveSessionManager {
                             last_frame_seq = Some(snap.frame_seq);
                             if let Some((_, b64)) = snap.data_url.split_once(";base64,") {
                                 let msg = build_gemini_live_video_frame_msg(b64);
-                                let _ = sink.lock().await.send(Message::Text(msg.to_string())).await;
+                                if !matches!(tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                                sink.lock().await.send(Message::Text(msg.to_string())).await
+                            }).await, Ok(Ok(()))) {break;}
                             }
                         }
                     }
-                    Some(cmsg) = client_rx.recv() => {
+                    incoming = client_rx.recv() => {
+                        let Some(cmsg) = incoming else {break};
                         match cmsg {
                             LiveBridgeClientMsg::AudioPcm16 { base64_pcm } => {
                                 desktop.touch_skydive_activity();
                                 let msg = build_gemini_live_audio_msg(&base64_pcm);
-                                let _ = sink.lock().await.send(Message::Text(msg.to_string())).await;
+                                if !matches!(tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                                sink.lock().await.send(Message::Text(msg.to_string())).await
+                            }).await, Ok(Ok(()))) {break;}
                             }
                             LiveBridgeClientMsg::TextTurn { text } => {
                                 desktop.touch_skydive_activity();
@@ -289,7 +345,9 @@ impl GeminiLiveSessionManager {
                                         "turnComplete": true
                                     }
                                 });
-                                let _ = sink.lock().await.send(Message::Text(payload.to_string())).await;
+                                if !matches!(tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                                sink.lock().await.send(Message::Text(payload.to_string())).await
+                            }).await, Ok(Ok(()))) {break;}
                             }
                             LiveBridgeClientMsg::CancelAll => {
                                 for h in pending_handles.drain(..) {
@@ -300,8 +358,8 @@ impl GeminiLiveSessionManager {
                             LiveBridgeClientMsg::Stop => break,
                         }
                     }
-                    Some(ws_res) = stream.next() => {
-                        let Ok(msg) = ws_res else { break; };
+                    incoming = stream.next() => {
+                        let Some(Ok(msg)) = incoming else { break; };
                         let txt = match msg {
                             Message::Text(t) => t.to_string(),
                             Message::Binary(b) => String::from_utf8_lossy(&b).to_string(),
@@ -340,19 +398,26 @@ impl GeminiLiveSessionManager {
                         if let Some(fcalls) = val.get("toolCall").and_then(|t| t.get("functionCalls")).and_then(|a| a.as_array()) {
                             for fc in fcalls {
                                 let id = fc.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                let name = fc.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                    if id.is_empty() || seen.len() >= 512 || !seen.insert(id.clone()) { continue; }
+                                    if pending_handles.len() >= 4 { continue; }
+                                    let name = fc.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
                                 let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
                                 let d_clone = Arc::clone(&desktop);
                                 let p_clone = Arc::clone(&phone_bridge);
                                 let sink_clone = Arc::clone(&sink);
                                 let ev_clone = events_tx.clone();
-                                let h = tokio::spawn(async move {
+                                    let sequence = Arc::clone(&serial);
+                                    let current = Arc::clone(&generation);
+                                    let h = tokio::spawn(async move {
+                                        let _permit = sequence.lock().await;
+                                        if current.load(Ordering::SeqCst)!=session {return;}
                                     let res = dispatch_gemini_live_tool(&d_clone, &p_clone, &name, &args).await;
                                     let (ok, resp_val, summary) = match res {
                                         Ok(v) => (true, v.clone(), v.to_string().chars().take(120).collect()),
                                         Err(e) => (false, json!({ "ok": false, "error": e.to_string() }), e.to_string()),
                                     };
-                                    let _ = ev_clone.send(LiveBridgeServerMsg::ToolExecuted { name: name.clone(), ok, summary });
+                                        if current.load(Ordering::SeqCst)!=session {return;}
+                                        let _ = ev_clone.send(LiveBridgeServerMsg::ToolExecuted { name: name.clone(), ok, summary });
                                     let tool_resp = json!({
                                         "toolResponse": {
                                             "functionResponses": [{
@@ -373,7 +438,7 @@ impl GeminiLiveSessionManager {
             for h in pending_handles.drain(..) {
                 h.abort();
             }
-            active_flag_inner.store(false, Ordering::SeqCst);
+            if generation.load(Ordering::SeqCst)==session { active_flag_inner.store(false, Ordering::SeqCst); }
         });
 
         Ok((client_tx, used_model))

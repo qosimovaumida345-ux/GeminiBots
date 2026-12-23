@@ -1,3 +1,4 @@
+import { ComposerInput } from './components/ComposerInput';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
@@ -696,6 +697,20 @@ export function persistPermissionProfile(next: PermissionProfile): void {
   } catch {}
 }
 
+const RosterRow = React.memo(function RosterRow({ id, name, role, shape, finish, selected, expanded, mood, choose }: {
+  id: string; name: string; role: string; shape: BotAvatarConfig['shape']; finish: BotAvatarConfig['finish'];
+  selected: boolean; expanded: boolean; mood: BotMood; choose: (id:string)=>void;
+}) {
+  return <div className="bot-roster-row">
+    <button type="button" className={`bot-roster-item ${selected ? 'active' : ''}`}
+      style={{flex:1,minWidth:0}} title={`${name} (${role})`} onClick={() => choose(id)}>
+      <GeminiBot3D shape={shape} finish={normalizeBotFinish(finish)} mood={mood} animateSmall={selected} size={26}/>
+      {expanded && <><span style={{flex:1,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{name}</span>
+      {selected && <span className="bot-dot"/>}</>}
+    </button>
+  </div>;
+});
+
 export function App() {
   const { t, locale, setLocale } = useI18n();
   const [client, setClient] = useState<RuntimeApiClient | null>(null);
@@ -714,6 +729,13 @@ export function App() {
   const [fontMode, setFontMode] = useState<'sans' | 'serif' | 'mono'>('sans');
   const [fontSize, setFontSize] = useState<string>('14px');
   const [reducedMotion, setReducedMotion] = useState(false);
+  const [winter, setWinter] = useState(() => typeof localStorage === 'undefined' || localStorage.getItem('minis.winter') !== 'off');
+  const policyTail = useRef(Promise.resolve());
+  const policySequence = useRef(0);
+  type PolicyEdit = { execution_mode?: ExecutionMode; permission_profile?: PermissionProfile };
+  const [policyRequest, setPolicyRequest] = useState<{ run: string; conv: string; patch: PolicyEdit; failed: boolean } | null>(null);
+  const metadataTail = useRef(Promise.resolve());
+  const avatarTail = useRef(Promise.resolve());
 
   const [providers, setProviders] = useState<ProviderConfig[]>([]);
   const [models, setModels] = useState<ModelMetadata[]>([]);
@@ -731,7 +753,13 @@ export function App() {
   const [conversations, setConversations] = useState<any[]>([]);
   const [activeConvId, setActiveConvId] = useState<string>('conv_default');
   const [messagesByConv, setMessagesByConv] = useState<Record<string, ChatMessage[]>>({});
-  const [draftByConv, setDraftByConv] = useState<Record<string, string>>({});
+  const drafts = useRef<Record<string, string>>({});
+  const [, refreshDraft] = React.useReducer((v: number) => v + 1, 0);
+  const draftByConv = drafts.current;
+  const setDraftByConv = (next: React.SetStateAction<Record<string,string>>) => {
+    drafts.current = typeof next === 'function' ? next(drafts.current) : next;
+    refreshDraft();
+  };
   const [attachmentsByConv, setAttachmentsByConv] = useState<Record<string, DraftAttachment[]>>({});
 
   const [workspaceRoot, setWorkspaceRoot] = useState<string | null>(null);
@@ -2342,16 +2370,24 @@ export function App() {
 
   useEffect(() => {
     if (!client) return;
+    let busy = false, disposed = false;
     const timer = window.setInterval(async () => {
+      if (busy || disposed || document.hidden) return;
+      busy = true;
+      try {
       const tracked = Array.from(backgroundRunsRef.current.entries());
       if (tracked.length === 0) return;
       for (const [convId, entry] of tracked) {
+        if (disposed || document.hidden) break;
+        if (backgroundRunsRef.current.get(convId) !== entry) continue;
         if (activeConvIdRef.current === convId) {
           backgroundRunsRef.current.delete(convId);
           continue;
         }
         try {
           const snap = await client.getRun(entry.runId);
+          if (disposed || document.hidden || activeConvIdRef.current === convId ||
+              backgroundRunsRef.current.get(convId) !== entry) continue;
           const runObj = snap?.run || snap;
           const st = String(runObj?.status || '').toLowerCase();
           if (!st) continue;
@@ -2460,8 +2496,9 @@ export function App() {
           // Run may not exist on mocked tests or network hiccup
         }
       }
+      } finally { busy = false; }
     }, 2000);
-    return () => window.clearInterval(timer);
+    return () => { disposed = true; window.clearInterval(timer); };
   }, [client]);
 
   useEffect(() => {
@@ -2575,68 +2612,82 @@ export function App() {
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', 'dark');
-    document.documentElement.setAttribute('data-winter-theme', 'true');
+    document.documentElement.setAttribute('data-winter-theme', String(winter));
     document.documentElement.setAttribute('data-font', fontMode);
     document.documentElement.setAttribute('data-reduced-motion', String(reducedMotion));
+    localStorage.setItem('minis.reducedMotion',String(reducedMotion));
     document.documentElement.style.setProperty('--prose-size', fontSize);
-  }, [fontMode, fontSize, reducedMotion]);
+  }, [fontMode, fontSize, reducedMotion, winter]);
 
+  const scrollTimer = useRef<number | undefined>(undefined);
+  const finishScroll = () => {
+    window.clearTimeout(scrollTimer.current);
+    if (!programmaticScrollRef.current) return;
+    programmaticScrollRef.current = false;
+    const el = messagesScrollRef.current;
+    if (el && shouldAutoScrollRef.current) el.scrollTop = el.scrollHeight;
+  };
+  const deferScrollEnd = (delay: number) => {
+    window.clearTimeout(scrollTimer.current);
+    scrollTimer.current = window.setTimeout(finishScroll, delay);
+  };
+  const releaseScroll = () => {
+    if (!programmaticScrollRef.current) return;
+    programmaticScrollRef.current = false;
+    window.clearTimeout(scrollTimer.current);
+    const el = messagesScrollRef.current;
+    if (el) el.scrollTo({ top: el.scrollTop, behavior: 'instant' });
+    shouldAutoScrollRef.current = false;
+    setShowJumpToBottom(true);
+  };
   const scrollMessagesToBottom = (smooth = true) => {
     shouldAutoScrollRef.current = true;
     setShowJumpToBottom(false);
     const el = messagesScrollRef.current;
-    if (el) {
-      programmaticScrollRef.current = true;
-      el.scrollTo({
-        top: el.scrollHeight,
-        behavior: smooth && !reducedMotion ? 'smooth' : 'auto',
-      });
-      window.requestAnimationFrame(() => {
-        programmaticScrollRef.current = false;
-      });
-    } else {
-      messagesEndRef.current?.scrollIntoView({ behavior: smooth && !reducedMotion ? 'smooth' : 'auto' });
-    }
+    const animate = smooth && !reducedMotion;
+    if (!el) return messagesEndRef.current?.scrollIntoView({ behavior: animate ? 'smooth' : 'auto' });
+    programmaticScrollRef.current = animate;
+    el.scrollTo({ top: el.scrollHeight, behavior: animate ? 'smooth' : 'instant' });
+    if (animate) deferScrollEnd(800);
   };
-
   const handleMessagesScroll = () => {
-    if (programmaticScrollRef.current) return;
+    if (programmaticScrollRef.current) return deferScrollEnd(160);
     const el = messagesScrollRef.current;
     if (!el) return;
-    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    if (distFromBottom <= 52) {
-      shouldAutoScrollRef.current = true;
-      if (showJumpToBottom) setShowJumpToBottom(false);
-    } else {
-      shouldAutoScrollRef.current = false;
-      if (!showJumpToBottom) setShowJumpToBottom(true);
-    }
+    const anchored = el.scrollHeight - el.scrollTop - el.clientHeight <= 52;
+    shouldAutoScrollRef.current = anchored;
+    setShowJumpToBottom(!anchored);
   };
-
   const handleMessagesWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    releaseScroll();
     if (e.deltaY < 0) {
       shouldAutoScrollRef.current = false;
-      if (!showJumpToBottom) setShowJumpToBottom(true);
+      setShowJumpToBottom(true);
     }
   };
-
   useEffect(() => {
     shouldAutoScrollRef.current = true;
     setShowJumpToBottom(false);
-  }, [activeConvId]);
-
-  useEffect(() => {
-    if (!shouldAutoScrollRef.current) return;
     const el = messagesScrollRef.current;
-    if (el) {
-      programmaticScrollRef.current = true;
-      el.scrollTop = el.scrollHeight;
-      window.requestAnimationFrame(() => {
-        programmaticScrollRef.current = false;
-      });
-    } else {
-      messagesEndRef.current?.scrollIntoView({ behavior: 'auto' });
-    }
+    const key = (e: KeyboardEvent) => {
+      if (!e.isComposing && ['PageUp','PageDown','Home','End','ArrowUp','ArrowDown'].includes(e.key)) releaseScroll();
+    };
+    el?.addEventListener('pointerdown', releaseScroll);
+    el?.addEventListener('scrollend', finishScroll);
+    window.addEventListener('keydown', key);
+    return () => {
+      programmaticScrollRef.current = false;
+      window.clearTimeout(scrollTimer.current);
+      el?.removeEventListener('pointerdown', releaseScroll);
+      el?.removeEventListener('scrollend', finishScroll);
+      window.removeEventListener('keydown', key);
+    };
+  }, [activeConvId, view]);
+  useEffect(() => {
+    if (!shouldAutoScrollRef.current || programmaticScrollRef.current) return;
+    const el = messagesScrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+    else messagesEndRef.current?.scrollIntoView({ behavior: 'auto' });
   }, [messages, runEvents, pendingApproval, reducedMotion]);
 
   const activeModelMeta = useMemo(
@@ -2761,28 +2812,28 @@ export function App() {
     convId: string,
     patch: { workspace_root?: string | null; provider_id?: string; model_id?: string; bot_id?: string },
   ) => {
-    await api
-      .req(`/api/conversations/${convId}`, {
-        method: 'PATCH',
-        body: JSON.stringify(patch),
-      })
-      .catch(() => {});
-    setConversations((prev) =>
-      prev.map((c) => (c.id === convId ? { ...c, ...patch } : c)),
-    );
+    metadataTail.current = metadataTail.current.then(async () => {
+      try {
+        await api.req(`/api/conversations/${convId}`, { method: 'PATCH', body: JSON.stringify(patch) });
+        setConversations(prev => prev.map(c => c.id === convId ? { ...c, ...patch } : c));
+      } catch {
+        setRunStatusForConv(convId, cur => ({ ...cur, text: 'Conversation settings were not saved. Select again to retry.' }));
+      }
+    });
+    await metadataTail.current;
   };
 
-  const handleAvatarChange = async (botId: string, next: BotAvatarConfig) => {
-    setAvatarMap((prev) => ({ ...prev, [botId]: next }));
-    if (!client) return;
-    await client.req('/api/settings', {
-      method: 'PUT',
-      body: JSON.stringify({
-        scope: 'global',
-        key: `bot_avatar:${botId}`,
-        value: JSON.stringify(next),
-      }),
+  const handleAvatarChange = (botId: string, next: BotAvatarConfig) => {
+    const write = avatarTail.current.then(async () => {
+      if (!client) throw new Error('Runtime unavailable');
+      await client.req('/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ scope: 'global', key: `bot_avatar:${botId}`, value: JSON.stringify(next) }),
+      });
+      setAvatarMap(prev => ({ ...prev, [botId]: next }));
     });
+    avatarTail.current = write.catch(() => undefined); // Caller handles the individual failed write.
+    return write;
   };
 
   const handleSaveModelPref = async (modelId: string, pref: ModelPreference) => {
@@ -4410,7 +4461,7 @@ export function App() {
       overrideAttachments !== undefined
         ? overrideAttachments
         : (attachmentsByConv[sendingConvId] ?? []);
-    const rawDraft = typeof overridePrompt === 'string' ? overridePrompt : currentDraft;
+    const rawDraft = typeof overridePrompt === 'string' ? overridePrompt : drafts.current[activeConvId] ?? '';
     if (
       !client ||
       (!rawDraft.trim() && convAttachments.length === 0) ||
@@ -4956,7 +5007,7 @@ export function App() {
   const handleSteer = async () => {
     const convId = activeConvIdRef.current;
     const steeringRunId = activeRunIdByConvRef.current[convId] || activeRunId;
-    const note = (draftByConv[convId] ?? currentDraft ?? '').trim();
+    const note = (drafts.current[convId] ?? currentDraft ?? '').trim();
     if (!client || !steeringRunId || !note) return;
     try {
       await client.steerRun(steeringRunId, note);
@@ -5278,9 +5329,11 @@ export function App() {
       const liveRunId = activeRunIdByConvRef.current[c.id];
       const hasLiveBgStream = Boolean(liveRunId && sseUnsubsByConvRef.current.has(c.id));
       if (hasLiveBgStream && liveRunId) {
-        const liveSnap = await client.getRun(liveRunId).catch(() => null);
+        const policyVersion = policySequence.current;
+      const liveSnap = await client.getRun(liveRunId).catch(() => null);
         if (convSelectionSeqRef.current !== selectSeq || activeConvIdRef.current !== c.id) return;
-        const liveSt = String(liveSnap?.run?.status || '').toLowerCase();
+        if (policyVersion === policySequence.current && activeRunIdByConvRef.current[c.id] === liveRunId) adoptRunPolicy(liveSnap?.run);
+      const liveSt = String(liveSnap?.run?.status || '').toLowerCase();
         if (liveSt === 'completed' || liveSt === 'failed' || liveSt === 'canceled') {
           closeStreamForConv(c.id);
           backgroundRunsRef.current.delete(c.id);
@@ -5396,6 +5449,7 @@ export function App() {
           setEventsForConv(c.id, evSnap.events.slice(-250));
         }
         const runObj = runSnap?.run || runningRun;
+        if (runSnap?.run && !policyRequest) adoptRunPolicy(runSnap.run);
         const runSt = isCloudActive
           ? 'running'
           : String(runObj?.status || runningRun.status || '').toLowerCase();
@@ -6038,7 +6092,12 @@ export function App() {
       handleChangeReasoningEffort(bot.reasoning_effort as ReasoningEffort);
     }
   };
-
+  const selectBotRef = useRef(handleSelectBot);
+  selectBotRef.current = handleSelectBot;
+  const chooseRoster = React.useCallback((id:string) => {
+    selectBotRef.current(id);
+    setView('chat');
+  }, []);
   const runCompareArena = async (
     promptStr: string,
     overrideA = compareCandidateA,
@@ -6233,52 +6292,68 @@ export function App() {
     await client.ackExternalEdits(workspaceRoot).catch(() => {});
   };
 
-  const handleChangeExecutionMode = (nextMode: ExecutionMode) => {
-    setExecutionMode(nextMode);
-    if (nextMode === 'plan_only') {
-      setGoalMode(false);
+  function adoptRunPolicy(run: {execution_mode?:ExecutionMode; permission_profile?:PermissionProfile} | undefined) {
+    if (run?.execution_mode === 'plan_only' || run?.execution_mode === 'execute') {
+      setExecutionMode(run.execution_mode);
+      if (run.execution_mode === 'plan_only') setGoalMode(false);
     }
-    if (client && activeRunId) {
-      void client
-        .updateRunPolicy(activeRunId, { execution_mode: nextMode })
-        .then(() => {
-          setRunStatusText(`Live mode updated: ${nextMode === 'plan_only' ? 'Plan Only' : 'Execute'}`);
-        })
-        .catch(() => {});
+    const permission = run?.permission_profile;
+    if (permission === 'ask_every_time' || permission === 'auto_approve' || permission === 'full_access') {
+      setPermissionProfile(permission);
     }
-  };
-
-  const handleChangePermissionProfile = (nextPerm: PermissionProfile) => {
-    const convId = activeConvIdRef.current;
-    setPermissionProfile(nextPerm);
-    persistPermissionProfile(nextPerm);
-    if (client && activeRunId) {
-      if (nextPerm === 'auto_approve' || nextPerm === 'full_access') {
-        if (pendingApprovalByConvRef.current[convId]) {
-          setPendingApprovalForConv(convId, null);
-          setRunStatusForConv(convId, {
-            state: 'running',
-            text: 'Access upgraded live — resuming agent...',
+  }
+  const requestPolicy = (patch: PolicyEdit) => {
+    const conv = activeConvId;
+    const run = activeRunId;
+    const commit = (effective: PolicyEdit) => {
+      if (effective.execution_mode) {
+        setExecutionMode(effective.execution_mode);
+        if (effective.execution_mode === 'plan_only') setGoalMode(false);
+      }
+      if (effective.permission_profile) {
+        setPermissionProfile(effective.permission_profile);
+        persistPermissionProfile(effective.permission_profile);
+      }
+    };
+    const seq = ++policySequence.current;
+    if (!run) {
+      setPolicyRequest(null);
+      commit(patch);
+      return;
+    }
+    const current = () => activeConvIdRef.current === conv && activeRunIdRef.current === run;
+    setPolicyRequest({ run, conv, patch, failed: false });
+    policyTail.current = policyTail.current.then(async () => {
+      if (!current()) {
+        if (seq === policySequence.current) setPolicyRequest(null);
+        return;
+      }
+      try {
+        if (!client) throw new Error('Runtime unavailable');
+        const ack = await client.updateRunPolicy(run, patch);
+        if (!ack.ok) throw new Error('Policy rejected');
+        if (current()) commit(ack);
+        if (seq === policySequence.current) setPolicyRequest(null);
+        // Some providers resolve a pending request as part of a live policy edit.
+        const pending = pendingApprovalByConvRef.current[conv];
+        if (pending && current()) {
+          void client.getRun(run).then(snap => {
+            if (!current() || seq !== policySequence.current || pendingApprovalByConvRef.current[conv] !== pending) return;
+            if (snap?.pending_approval === null && snap?.run?.status === 'running') {
+              setPendingApprovalForConv(conv,null);
+              setRunStatusForConv(conv,{state:'running',text:'Running'});
+            }
+          }).catch(() => {
+            if (current() && seq === policySequence.current) setRunStatusText('Access saved. Approval status is awaiting confirmation.');
           });
         }
+      } catch {
+        if (seq === policySequence.current) setPolicyRequest(current() ? { run, conv, patch, failed: true } : null);
       }
-      void client
-        .updateRunPolicy(activeRunId, { permission_profile: nextPerm })
-        .then(() => {
-          setRunStatusForConv(convId, (cur) => ({
-            ...cur,
-            text: `Access updated live: ${
-              nextPerm === 'full_access'
-                ? 'Full Access'
-                : nextPerm === 'auto_approve'
-                  ? 'Auto Approve'
-                  : 'Ask Every Time'
-            }`,
-          }));
-        })
-        .catch(() => {});
-    }
+    });
   };
+  const handleChangeExecutionMode = (execution_mode: ExecutionMode) => requestPolicy({ execution_mode });
+  const handleChangePermissionProfile = (permission_profile: PermissionProfile) => requestPolicy({ permission_profile });
 
   const tileStudioWindowLeftHalf = async () => {
     if (!isTauriEnvironment()) return;
@@ -6713,6 +6788,7 @@ export function App() {
     if (c.archived_at) return false;
     const badge = convBadgeMap[c.id];
     const runSt = runStatusByConv[c.id]?.state;
+    if (queuedRunsByConv[c.id]?.length) return true;
     return (
       badge === 'running' ||
       badge === 'queued' ||
@@ -6732,7 +6808,7 @@ export function App() {
 
   const attentionConvCount = useMemo(
     () => conversations.filter(isConversationNeedingAttention).length,
-    [conversations, convBadgeMap, runStatusByConv, pendingApprovalByConv, pendingChoiceByConv, pendingHandoverByConv],
+    [conversations, convBadgeMap, runStatusByConv, queuedRunsByConv, pendingApprovalByConv, pendingChoiceByConv, pendingHandoverByConv],
   );
 
   const filteredConversations = useMemo(() => {
@@ -6743,7 +6819,7 @@ export function App() {
       return conversations.filter(isConversationNeedingAttention);
     }
     return conversations.filter((c) => !c.archived_at);
-  }, [conversations, chatFilter, convBadgeMap, runStatusByConv, pendingApprovalByConv, pendingChoiceByConv, pendingHandoverByConv]);
+  }, [conversations, chatFilter, convBadgeMap, runStatusByConv, queuedRunsByConv, pendingApprovalByConv, pendingChoiceByConv, pendingHandoverByConv]);
 
   const isHomeEmpty = view === 'chat' && messages.length === 0 && !pendingApproval && !pendingChoice;
   const changedCount = Object.keys(changedFiles).length;
@@ -6757,10 +6833,10 @@ export function App() {
       className={`studio-root${hasWindowTitlebar ? ' has-window-titlebar' : ''}${isAndroidMobile ? ' is-android-mobile' : ''}`}
       data-platform={isAndroidMobile ? 'android' : hasWindowTitlebar ? 'desktop' : 'web'}
       data-privacy-blur={privacyBlur ? 'true' : 'false'}
-      data-winter-theme="true"
+      data-winter-theme={String(winter)}
     >
-      <div className="winter-frost-vignette" aria-hidden="true" />
-      {!isAndroidMobile && <SnowfallOverlay />}
+      {winter && <div className="winter-frost-vignette" aria-hidden="true" />}
+      {winter && !isAndroidMobile && !reducedMotion && <SnowfallOverlay />}
       <WindowTitleBar
         subtitle={
           view === 'chat'
@@ -6848,7 +6924,7 @@ export function App() {
                 closeSidebarOnMobile();
               }}
             >
-              <GeminiBot3D shape="spark" finish="gemini_spark" mood="idle" size={26} />
+              <GeminiBot3D shape="spark" finish="gemini_spark" mood="idle" size={26} animateSmall={selectedBotId === 'direct_model'} />
               {sidebarOpen && (
                 <>
                   <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
@@ -6862,35 +6938,9 @@ export function App() {
           {(botsExpanded || !sidebarOpen ? bots : bots.slice(0, 2)).map((b) => {
             const av = avatarMap[b.id] || getDefaultAvatarForBot(b.id, b.role);
             const isSel = b.id === selectedBotId && view === 'chat';
-            return (
-              <div key={b.id} className="bot-roster-row">
-                <button
-                  type="button"
-                  className={`bot-roster-item ${isSel ? 'active' : ''}`}
-                  style={{ flex: 1, minWidth: 0 }}
-                  title={`${b.name} (${b.role})`}
-                  onClick={() => {
-                    handleSelectBot(b.id);
-                    setView('chat');
-                  }}
-                >
-                  <GeminiBot3D
-                    shape={av.shape}
-                    finish={normalizeBotFinish(av.finish)}
-                    mood={b.id === selectedBotId ? activeBotMood : 'idle'}
-                    size={26}
-                  />
-                  {sidebarOpen && (
-                    <>
-                      <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {b.name}
-                      </span>
-                      {b.id === selectedBotId && <span className="bot-dot" />}
-                    </>
-                  )}
-                </button>
-              </div>
-            );
+                return <RosterRow key={b.id} id={b.id} name={b.name} role={b.role} shape={av.shape}
+                  finish={av.finish} selected={isSel} expanded={sidebarOpen} choose={chooseRoster}
+                  mood={b.id===selectedBotId ? activeBotMood : 'idle'}/>;
           })}
           {sidebarOpen && bots.length > 2 && (
             <button
@@ -6966,7 +7016,7 @@ export function App() {
                   data-testid="chats-filter-attention"
                   onClick={() => setChatFilter('attention')}
                 >
-                  {t('nav.attention')}
+                  <span title="Task Center">{t('nav.attention')}</span>
                   {attentionConvCount > 0 && (
                     <span className="chat-filter-count num-tabular">{attentionConvCount}</span>
                   )}
@@ -6987,7 +7037,8 @@ export function App() {
               </div>
             )}
             {filteredConversations.slice(0, 50).map((c) => {
-              const bgBadge = convBadgeMap[c.id];
+                const bgBadge = convBadgeMap[c.id] ?? (queuedRunsByConv[c.id]?.length ? 'queued' : undefined);
+                const taskState = pendingApprovalByConv[c.id] ? 'Needs approval' : runStatusByConv[c.id]?.state;
               return (
               <div
                 key={c.id}
@@ -7001,7 +7052,8 @@ export function App() {
                   onClick={() => void handleSelectConversation(c)}
                 >
                   <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.title}</span>
-                  {bgBadge && (
+                      {chatFilter === 'attention' && !bgBadge && taskState && <span className="conv-bg-badge">{taskState}</span>}
+                      {bgBadge && (
                     <span
                       className={`conv-bg-badge ${bgBadge}`}
                       data-testid={`conv-badge-${c.id}`}
@@ -8442,18 +8494,23 @@ export function App() {
                         </button>
                       </div>
 
-                      <textarea
-                        ref={composerInputRef}
+                      <ComposerInput key={activeConvId} ref={composerInputRef}
                         data-testid="composer-input"
                         className="composer-textarea"
                         placeholder={goalMode ? t('composer.taskPlaceholder') : t('composer.placeholder')}
                         value={currentDraft}
-                        onChange={(e) => setCurrentDraft(e.target.value)}
+                    onChange={(e) => {
+                      const value = e.target.value;
+                      const old = drafts.current[activeConvId] || '';
+                      drafts.current[activeConvId] = value;
+                      if (!!old.trim() !== !!value.trim() || /(^|\s)[@/]/.test(old) || /(^|\s)[@/]/.test(value)) refreshDraft();
+                    }}
                         onPaste={handleComposerPaste}
                         onCompositionStart={() => setIsComposingIme(true)}
                         onCompositionEnd={() => setIsComposingIme(false)}
                         onKeyDown={(e) => {
-                          if (paletteState.items.length > 0) {
+                      if (isComposingIme || e.nativeEvent.isComposing || e.keyCode === 229) return;
+                      if (paletteState.items.length > 0) {
                             if (e.key === 'ArrowDown') {
                               e.preventDefault();
                               setPaletteIndex((prev) => (prev + 1) % paletteState.items.length);
@@ -8537,6 +8594,7 @@ export function App() {
                             compact
                             placement="up"
                             ariaLabel="Permission Profile"
+                      description={permissionProfile === 'full_access' ? 'Non-destructive actions run without prompting. Destructive OS and secret protections remain enforced.' : undefined}
                             testId="permission-profile-select"
                             value={permissionProfile}
                             onChange={(val) => handleChangePermissionProfile(val as PermissionProfile)}
@@ -8546,15 +8604,12 @@ export function App() {
                               { value: 'full_access', label: t('composer.fullAccess') },
                             ]}
                           />
-                          {permissionProfile === 'full_access' && (
-                            <span
-                              className="full-access-pill"
-                              data-testid="full-access-indicator-pill"
-                              title="Non-destructive actions run without prompting. Destructive OS and secret protections remain enforced."
-                            >
-                              {t('composer.fullAccessIndicator')}
-                            </span>
-                          )}
+                    {policyRequest && policyRequest.run === activeRunId && policyRequest.conv === activeConvId && (
+                      <span role="status">
+                        {policyRequest.failed ? 'Update failed' : 'Applying'} {policyRequest.patch.permission_profile ?? policyRequest.patch.execution_mode}
+                        {policyRequest.failed && <button type="button" onClick={() => requestPolicy(policyRequest.patch)}>Retry</button>}
+                      </span>
+                    )}
 
                           <div ref={modelPopoverRef} style={{ position: 'relative' }}>
                             <button
@@ -8918,7 +8973,9 @@ export function App() {
             workspaceSystemPrompt={workspaceSystemPrompt}
             fontMode={fontMode}
             fontSize={fontSize}
-            reducedMotion={reducedMotion}
+                reducedMotion={reducedMotion}
+                winter={winter}
+                onWinter={enabled => { localStorage.setItem('minis.winter', enabled ? 'on' : 'off'); setWinter(enabled); }}
             googleAuthStatus={googleAuthStatus}
             cloudAccount={cloudAccount}
             initialAdminTab={requestedAdminTab}

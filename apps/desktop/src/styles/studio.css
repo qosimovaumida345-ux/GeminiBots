@@ -3259,19 +3259,7 @@ select {
   white-space: nowrap;
 }
 
-.full-access-pill {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 8px;
-  min-height: 24px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 500;
-  color: #bae6fd;
-  background: rgba(38, 129, 245, 0.16);
-  border: 1px solid rgba(155, 227, 251, 0.34);
-  white-space: nowrap;
-}
+
 
 .live-os-status-main {
   display: flex;
@@ -8361,3 +8349,19 @@ html[data-reduced-motion="true"] .skydive-app-submission-glow {
   border-color: rgba(155, 227, 251, .38);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, .12), 0 8px 24px rgba(0, 0, 0, .32);
 }
+
+[data-winter-theme='false'] .bot-santa-hat { display: none; }
+
+.auto-stage { padding-bottom: 0; }
+.auto-stage .pet-character-wrap { padding: 0; align-self: center; }
+.auto-stage .pet-quick-macros { position:absolute; top: 28px; left: 3px; right: 3px; }
+.auto-stage[data-controls='hidden']:not(:focus-within) .pet-quick-macros { opacity:0; pointer-events:none; }
+.auto-stage .pet-dock-bar { position:absolute; bottom: 4px; opacity:0; pointer-events:none; }
+.auto-stage[data-controls='shown'] .pet-dock-bar, .auto-stage:focus-within .pet-dock-bar { opacity:1; pointer-events:auto; }
+.auto-stage .pet-bubble { z-index: 8; }
+.auto-body { display:flex; line-height:0; }
+
+.auto-stage .pet-bubble { position:absolute; top:4px; left:8px; }
+.auto-stage:has(.pet-bubble) .pet-quick-macros { visibility:hidden; pointer-events:none; }
+.auto-stage .pet-character-wrap { flex-shrink:0; }
+.auto-stage .pet-bubble:hover { z-index:10; }

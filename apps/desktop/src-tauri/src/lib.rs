@@ -587,7 +587,6 @@ fn spawn_global_pet_hotkey_listener(app_handle: tauri::AppHandle) {
                     if id == HOTKEY_ID_PET {
                         if let Some(pet) = app_handle.get_webview_window("pet") {
                             let _ = pet.show();
-                            let _ = pet.set_focus();
                         }
                         let _ = app_handle.emit("pet-handsfree-trigger", build_handsfree_hotkey_payload());
                     } else if id == HOTKEY_ID_SCREEN_GUIDE {
@@ -1358,6 +1357,125 @@ fn open_main_window(app: tauri::AppHandle, conversation_id: Option<String>) -> R
     Ok(())
 }
 
+// The WebView supplies only its own hit mask. Coordinates below are
+// physical desktop pixels including negative monitor origins.
+#[tauri::command]
+fn companion_surface(window: WebviewWindow, placement: String, anchor: i32, walk: i32,
+                     regions: Option<Vec<[i32; 4]>>, hide_full: bool) -> Result<[bool; 3], String> {
+    if window.label() != "pet" { return Err("Pet only".into()); }
+    let visible = window.is_visible().unwrap_or(false);
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        type Handle = *mut c_void;
+        #[derive(Default, Clone, Copy)]
+        #[repr(C)] struct Rect { x:i32, y:i32, right:i32, bottom:i32 }
+        #[repr(C)] struct Monitor { size:u32, bounds:Rect, work:Rect, flags:u32 }
+        #[link(name="user32")]
+        extern "system" {
+            fn MonitorFromWindow(w:Handle, flags:u32)->Handle;
+            fn GetMonitorInfoW(m:Handle, info:*mut Monitor)->i32;
+            fn GetForegroundWindow()->Handle;
+            fn IsIconic(w:Handle)->i32;
+            fn IsWindowVisible(w:Handle)->i32;
+            fn GetShellWindow()->Handle;
+            fn IsZoomed(w:Handle)->i32;
+            fn GetWindowRect(w:Handle,r:*mut Rect)->i32;
+            fn SetWindowRgn(w:Handle,r:Handle,redraw:i32)->i32;
+        }
+        #[link(name="dwmapi")]
+        extern "system" { fn DwmGetWindowAttribute(w:Handle,id:u32,p:*mut Rect,size:u32)->i32; }
+        #[link(name="gdi32")]
+        extern "system" {
+            fn CreateRectRgn(x:i32,y:i32,r:i32,b:i32)->Handle;
+            fn CombineRgn(out:Handle,a:Handle,b:Handle,mode:i32)->i32;
+            fn DeleteObject(obj:Handle)->i32;
+        }
+        let pet = window.hwnd().map_err(|_| "Pet unavailable")?.0 as Handle;
+        let mut bounds = Rect::default();
+        let mut target = Rect::default();
+        let mut mon = Monitor { size: std::mem::size_of::<Monitor>() as u32,
+            bounds:Rect::default(),work:Rect::default(),flags:0 };
+        // No cross-process writes. DWM supplies the visible frame without resize margins.
+        let (valid,maximized) = unsafe {
+            if GetWindowRect(pet,&mut bounds)==0 { return Err("Pet bounds unavailable".into()); }
+            let fg = GetForegroundWindow();
+            let usable = !fg.is_null() && fg!=pet && fg!=GetShellWindow()
+                && IsWindowVisible(fg)!=0 && IsIconic(fg)==0
+                && DwmGetWindowAttribute(fg,9,&mut target,std::mem::size_of::<Rect>() as u32)==0;
+            let m = MonitorFromWindow(if usable && placement=="window" {fg} else {pet},2);
+            if GetMonitorInfoW(m,&mut mon)==0 { return Err("Monitor unavailable".into()); }
+            (usable && MonitorFromWindow(fg,2)==m, usable && IsZoomed(fg)!=0)
+        };
+        let full = valid && !maximized && target.x<=mon.bounds.x && target.y<=mon.bounds.y
+            && target.right>=mon.bounds.right && target.bottom>=mon.bounds.bottom;
+        let w=bounds.right-bounds.x;
+        let h=bounds.bottom-bounds.y;
+        let work=mon.work;
+        let sit=placement=="window" && valid && !maximized && target.y-work.y>=anchor
+            && target.right-target.x>=w && target.y<work.bottom;
+        if visible && !(full && hide_full) && matches!(placement.as_str(),"window"|"taskbar") {
+            let left=if sit {target.x} else {work.x};
+            let right=if sit {target.right} else {work.right};
+            let x=(left + ((right-left-w).max(0) as f64 * (walk.clamp(0,1000) as f64/1000.0)) as i32)
+                .clamp(work.x, (work.right-w).max(work.x));
+            let y=(if sit {target.y-anchor.clamp(0,h)} else {work.bottom-h})
+                .clamp(work.y,(work.bottom-h).max(work.y));
+            if x!=bounds.x || y!=bounds.y {
+                window.set_position(PhysicalPosition::new(x,y)).map_err(|_|"Placement failed")?;
+            }
+        }
+        if let Some(rects)=regions {
+            if rects.len()>160 {return Err("Invalid pet region".into());}
+            unsafe {
+                if rects.is_empty() {
+                    SetWindowRgn(pet,std::ptr::null_mut(),1);
+                } else {
+                    let region=CreateRectRgn(0,0,0,0);
+                    if region.is_null() {return Err("Pet region unavailable".into());}
+                    for [x,y,r,b] in rects {
+                        let part=CreateRectRgn(x.max(0),y.max(0),r.min(w),b.min(h));
+                        if part.is_null() {DeleteObject(region);return Err("Pet region unavailable".into());}
+                        CombineRgn(region,region,part,2);
+                        DeleteObject(part);
+                    }
+                    // Windows owns the region only after successful SetWindowRgn.
+                    if SetWindowRgn(pet,region,1)==0 {DeleteObject(region);return Err("Pet region failed".into());}
+                }
+            }
+        }
+        return Ok([visible,full && hide_full,sit]);
+    }
+    #[cfg(not(windows))]
+    Ok([visible,false,false])
+}
+
+#[tauri::command]
+async fn finish_pet_drag(window: WebviewWindow) -> Result<(), String> {
+    if window.label() != "pet" { return Err("Pet only".into()); }
+    #[cfg(windows)]
+    {
+        #[link(name="user32")]
+        extern "system" { fn GetAsyncKeyState(key: i32) -> i16; }
+        let start = std::time::Instant::now();
+        while unsafe { GetAsyncKeyState(1) } < 0 && start.elapsed().as_secs() < 60 {
+            tokio::time::sleep(std::time::Duration::from_millis(32)).await;
+        }
+        // Keep the entire frameless overlay inside the monitor work area on drop.
+        if let Ok(Some(monitor)) = window.current_monitor() {
+            let work = monitor.work_area();
+            let sz = window.outer_size().map_err(|_| "Pet size unavailable")?;
+            let pos = window.outer_position().map_err(|_| "Pet position unavailable")?;
+            let x = pos.x.clamp(work.position.x, work.position.x + work.size.width.saturating_sub(sz.width) as i32);
+            let y = pos.y.clamp(work.position.y, work.position.y + work.size.height.saturating_sub(sz.height) as i32);
+            if x != pos.x || y != pos.y {
+                window.set_position(PhysicalPosition::new(x,y)).map_err(|_| "Pet placement failed")?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn set_pet_visible(app: tauri::AppHandle, visible: bool) -> Result<bool, String> {
     if let Some(pet) = app.get_webview_window("pet") {
@@ -2097,6 +2215,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_runtime_connection,
             open_main_window,
+            companion_surface,
+            finish_pet_drag,
             set_pet_visible,
             is_pet_visible,
             open_skydive_window,
@@ -2199,6 +2319,7 @@ pub fn run() {
                 WebviewUrl::App("index.html?window=pet".into()),
             )
             .title("Gemini Pet")
+                .focused(false)
             .inner_size(pet_w, pet_h)
             .decorations(false)
             .transparent(true)

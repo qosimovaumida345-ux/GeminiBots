@@ -243,7 +243,7 @@ describe('Vertex AI Express (AQ.) hybrid Gemini adapter', () => {
       });
     });
 
-    const sseRes = await dispatchMultiProviderChat({
+    const limited = await dispatchMultiProviderChat({
       fetchFn: fetchFn as any,
       body: {
         deepdive: true,
@@ -267,6 +267,19 @@ describe('Vertex AI Express (AQ.) hybrid Gemini adapter', () => {
       },
     });
 
+    expect(limited.upstreamResp?.status).toBe(429);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toContain(FAKE_AQ_KEY_1);
+
+    // Independent, single-account success fixture. A failed request must
+    // never implicitly submit the same input to the other account.
+    const sseRes = await dispatchMultiProviderChat({
+      fetchFn: fetchFn as typeof fetch,
+      body: {deepdive:true, stream:true, messages:[{role:'user', content:'Salom'}]},
+      requestedModel:'skydive-auto', effectiveEffort:'off', hasImages:false,
+      breaker: new ProviderCircuitBreaker(),
+      env: { GEMINI_API_KEYS: FAKE_AQ_KEY_2 },
+    });
     expect(sseRes.provider).toBe('gemini_free');
     expect(sseRes.upstreamResp?.ok).toBe(true);
     const sseText = await sseRes.upstreamResp!.text();
@@ -294,7 +307,7 @@ describe('Vertex AI Express (AQ.) hybrid Gemini adapter', () => {
       requestedModel: 'skydive-auto',
       effectiveEffort: 'off',
       hasImages: true,
-      breaker,
+      breaker: new ProviderCircuitBreaker(),
       env: { GEMINI_API_KEYS: FAKE_AQ_KEY_2 },
       routingConfig: {
         mode: 'auto',

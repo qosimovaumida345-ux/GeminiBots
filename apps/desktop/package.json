@@ -1,6 +1,6 @@
 {
   "name": "@gemini-bots/desktop",
-  "version": "1.5.12",
+  "version": "1.6.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -12,6 +12,7 @@
     "tauri:build": "tauri build"
   },
   "dependencies": {
+    "three": "0.187.0",
     "@fontsource/inter": "^5.1.1",
     "@fontsource/jetbrains-mono": "^5.1.1",
     "@fontsource/source-serif-4": "^5.1.1",

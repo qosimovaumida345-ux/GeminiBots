@@ -1,5 +1,9 @@
+import { useCharacter } from './CharacterStudio';
+import { useCompanionSurface } from './companionSurface';
+import { stopActiveAudio } from '../lib/voiceRecorder';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { listen as tauriListen } from '@tauri-apps/api/event';
+import { invoke } from '@tauri-apps/api/core';
 import {
   Camera,
   CheckCircle2,
@@ -28,6 +32,7 @@ import {
   setPetWindowVisible,
 } from '../lib/runtime';
 
+const AutoCharacter = React.lazy(() => import('./AutoCharacter'));
 type ClipboardMode = 'explain' | 'translate' | 'fix';
 
 export const PET_IDLE_SLEEP_MS = 45_000;
@@ -105,6 +110,9 @@ async function startPetWindowDrag() {
   try {
     const { getCurrentWindow } = await import('@tauri-apps/api/window');
     await getCurrentWindow().startDragging();
+    // Windows can return from startDragging at the beginning of the move loop.
+    // The webview loses pointer capture at that point, before the physical drop.
+    await invoke('finish_pet_drag');
   } catch {}
 }
 
@@ -161,8 +169,38 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
 }) => {
   const clientRef = useRef<RuntimeApiClient | null>(null);
   const [pet, setPet] = useState<PetStatusInfo | null>(initialPet);
+  const [config,saveConfig] = useCharacter();
+  useEffect(() => {
+    const sync = () => {
+      document.documentElement.dataset.winterTheme = String(localStorage.getItem('minis.winter') !== 'off');
+      document.documentElement.dataset.reducedMotion = String(localStorage.getItem('minis.reducedMotion') === 'true');
+    };
+    sync();
+    window.addEventListener('storage',sync);
+    return () => window.removeEventListener('storage',sync);
+  }, []);
+  const auto = config.model !== 'Spark' && (!pet?.bot_id || ['direct_model','auto','spark'].includes(pet.bot_id) || pet.bot_name?.toUpperCase() === 'AUTO');
+  const [diveMood,setDiveMood] = useState<BotMood | ''>('');
+  useEffect(() => {
+    if (!isTauriEnvironment() || typeof BroadcastChannel === 'undefined') return;
+    const channel = new BroadcastChannel('minis-pet-state');
+    let expires = 0;
+    channel.onmessage = ({data}) => {
+      if (!['','waiting','thinking','working','happy','listening'].includes(data)) return;
+      window.clearTimeout(expires);
+      setDiveMood(data);
+      if (data === 'happy') expires = window.setTimeout(() => setDiveMood(''),2300);
+    };
+    channel.postMessage('query');
+    return () => { window.clearTimeout(expires); channel.close(); };
+  }, []);
+  const [dragging,setDragging] = useState(false);
+  const [speaking,setSpeaking] = useState(false);
+  const [viseme,setViseme] = useState('');
   const [dismissedStamp, setDismissedStamp] = useState<string>('');
   const [hovering, setHovering] = useState(false);
+  const leaveTimer = useRef(0);
+  useEffect(() => () => clearTimeout(leaveTimer.current), []);
   const [isSleeping, setIsSleeping] = useState(() => mapPetMood(initialPet) === 'sleeping');
   const [celebrating, setCelebrating] = useState(false);
   const [settledHappyRunId, setSettledHappyRunId] = useState<string | null>(() => {
@@ -187,7 +225,48 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
   const [handsfreeText, setHandsfreeText] = useState('');
   const handsfreeInFlightRef = useRef(false);
   const triggerHandsfreeRef = useRef<() => Promise<void>>(async () => {});
-
+  const voiceGeneration = useRef(0);
+  const captureRef = useRef<Awaited<ReturnType<typeof startVoiceCapture>> | null>(null);
+  const endMouth = useRef<number | undefined>(undefined);
+  const stopVoice = useCallback(() => {
+    voiceGeneration.current++;
+    const capture = captureRef.current;
+    captureRef.current = null;
+    if (capture) void capture.stop().catch(() => undefined);
+    stopActiveAudio();
+    window.speechSynthesis?.cancel();
+    window.clearTimeout(endMouth.current);
+    setSpeaking(false);
+    setViseme('');
+    setHandsfreeStage('idle');
+  }, []);
+  useEffect(() => () => stopVoice(), [stopVoice,config.model,config.quiet,auto]);
+  useEffect(() => {
+    if (['waiting','listening','thinking','working'].includes(diveMood)) stopVoice();
+  }, [diveMood,stopVoice]);
+  const speakLocal = (text:string, generation:number) => {
+    const language = /[а-яё]/i.test(text) && !/[ўғқҳ]/i.test(text) ? 'ru' :
+      /[ўғқҳ]|[og]['‘’ʻ]/i.test(text) ? 'uz' : config.language;
+    const voices = window.speechSynthesis?.getVoices().filter(v => v.localService && v.lang.toLowerCase().startsWith(language));
+    const voice = voices?.find(v => v.voiceURI === config.voice) || voices?.[0];
+    if (!voice) { setMacroNotice('Local voice unavailable. Subtitles only.'); return; }
+    const speech = new SpeechSynthesisUtterance(text);
+    speech.voice=voice; speech.lang=voice.lang; speech.rate=config.rate;
+    speech.onstart=()=>{ if (generation===voiceGeneration.current) setSpeaking(true); };
+    speech.onboundary=e=>{
+      if (generation!==voiceGeneration.current) return;
+      // Word timing is supplied by the local voice. Vowels are an approximation.
+      const vowel = text.slice(e.charIndex,e.charIndex+(e.charLength || 8)).toLowerCase().match(/[aiueoаиуеоыэ]/)?.[0] || '';
+      const index='аиуеоыэ'.indexOf(vowel);
+      setViseme(vowel && index>=0 ? 'AIUEOIE'[index] : vowel.toUpperCase());
+      window.clearTimeout(endMouth.current);
+      endMouth.current=window.setTimeout(()=>setViseme(''),165);
+    };
+    speech.onend=speech.onerror=()=>{
+      if (generation===voiceGeneration.current) {setSpeaking(false);setViseme('');}
+    };
+    window.speechSynthesis.speak(speech);
+  };
   const lastActiveAtRef = useRef<number>(Date.now());
   const celebrateTimerRef = useRef<number | null>(null);
   const settleHappyTimerRef = useRef<number | null>(null);
@@ -219,6 +298,10 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
     let timer: number | undefined;
 
     const poll = async () => {
+      if (document.hidden) {
+        if (active) timer = window.setTimeout(poll, 2000);
+        return;
+      }
       try {
         if (!clientRef.current) {
           const conn = await detectRuntimeConnection();
@@ -230,7 +313,7 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
         }
       } catch {}
       if (active) {
-        timer = window.setTimeout(poll, 1600);
+        timer = window.setTimeout(poll, document.hidden ? 6000 : 1600);
       }
     };
 
@@ -341,9 +424,11 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
       ensureDragLoop();
     };
     const endDrag = () => {
+      if (isTauriEnvironment()) return;
       const dp = dragPhysRef.current;
       if (!dp.dragging) return;
       dp.dragging = false;
+      setDragging(false);
       dp.targetTilt = 0;
       ensureDragLoop();
     };
@@ -467,7 +552,13 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
   }, []);
 
   const triggerHandsfreeVoice = useCallback(async () => {
-    if (handsfreeInFlightRef.current) return;
+    if (handsfreeInFlightRef.current || speaking) { stopVoice(); return; }
+    if (auto && (['waiting','working','thinking','listening'].includes(diveMood) || pet?.computer_active || ['running','queued','waiting_approval','retrying'].includes(pet?.run?.status || ''))) {
+      setMacroNotice('An active task is using AUTO. Use DeepDive for a follow-up.');
+      return;
+    }
+    const generation = ++voiceGeneration.current;
+    const stale = () => generation !== voiceGeneration.current;
     handsfreeInFlightRef.current = true;
     markActivity();
     setMacroError('');
@@ -478,12 +569,16 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
 
     try {
       const client = await ensurePetClient();
+      if (stale()) return;
       const capture = await startVoiceCapture();
+      if (stale()) { await capture.stop(); return; }
+      captureRef.current = capture;
       const startedMs = Date.now();
       let heardSpeech = false;
       let lastSpeechMs = startedMs;
       while (true) {
         await new Promise((r) => window.setTimeout(r, 140));
+        if (stale()) return;
         const elapsed = Date.now() - startedMs;
         const lvl = capture.getLevel ? capture.getLevel() : 0;
         if (lvl > 0.008) {
@@ -495,7 +590,9 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
         if (heardSpeech && elapsed >= 1500 && Date.now() - lastSpeechMs >= 1350) break;
         if (!heardSpeech && elapsed >= 5500) break;
       }
+      captureRef.current = null;
       const clip = await capture.stop();
+      if (stale()) return;
       const audioB64 = clip.audioBase64 || clip.wavBase64;
       if (!audioB64) {
         setHandsfreeStage('error');
@@ -506,8 +603,9 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
       const sttRes = await client.transcribeVoice({
         audio_base64: audioB64,
         format: clip.format || 'wav',
-        hint_lang: '',
+        hint_lang: auto ? config.language : '',
       });
+      if (stale()) return;
       const transcript = String(sttRes?.transcript?.text || '').trim();
       if (!transcript) {
         setHandsfreeStage('idle');
@@ -609,11 +707,12 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
         throw new Error('Could not resolve an active conversation for voice run.');
       }
 
+      if (stale()) return;
       const started = await client.startRun({
         conversation_id: convId,
         bot_id: botId,
         execution_mode: 'execute',
-        permission_profile: 'full_access',
+        permission_profile: 'ask_every_time',
         provider_id: providerId,
         model_id: modelId,
         user_prompt: transcript,
@@ -623,6 +722,7 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
       let replyText = '';
       for (let i = 0; i < 60; i++) {
         await new Promise((r) => window.setTimeout(r, 250));
+        if (stale()) return;
         try {
           const runRes = await client.getRun(started.run_id);
           const runObj = (runRes as any)?.run || runRes;
@@ -660,18 +760,21 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
         }
       }
 
+      if (stale()) return;
       if (!replyText) {
-        replyText = 'Done.';
+        setHandsfreeStage('idle');
+        setMacroNotice('No final reply yet. Check the run in Studio.');
+        return;
       }
-
-      const ttsRes = await client.synthesizeVoice({
-        text: replyText,
-        voice: 'noelle',
-      });
-      const dataUrl = ttsRes?.tts?.data_url;
-      if (dataUrl) {
-        await playVoiceDataUrl(dataUrl);
+      if (!config.quiet) {
+        if (auto) speakLocal(replyText,generation);
+        else {
+          const result = await client.synthesizeVoice({ text: replyText, voice: 'noelle' });
+          const dataUrl = result?.tts?.data_url;
+          if (!stale() && dataUrl) await playVoiceDataUrl(dataUrl);
+        }
       }
+      if (stale()) return;
 
       setHandsfreeStage('happy');
       setHandsfreeText(replyText);
@@ -680,12 +783,13 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
         setPet(refreshed);
       } catch {}
     } catch (err: any) {
+      if (stale()) return;
       setHandsfreeStage('error');
       setHandsfreeText(err?.message || 'Hands-free voice failed');
     } finally {
       handsfreeInFlightRef.current = false;
     }
-  }, [ensurePetClient, markActivity, pet?.bot_id, pet?.latest_reply?.conversation_id, pet?.run?.conversation_id]);
+  }, [ensurePetClient, markActivity, pet, config, auto, speaking, stopVoice, diveMood]);
 
   triggerHandsfreeRef.current = triggerHandsfreeVoice;
 
@@ -737,6 +841,7 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
   };
 
   const effectiveMood: BotMood = useMemo(() => {
+    if (auto && diveMood) return diveMood;
     if (handsfreeStage === 'listening') return 'listening';
     if (handsfreeStage === 'working') return 'working';
     if (handsfreeStage === 'error' || Boolean(macroError)) return 'error';
@@ -748,9 +853,11 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
       return 'listening';
     }
     if (celebrating) return 'happy';
-    if (isSleeping && baseMood === 'idle') return 'sleeping';
+    if (auto && config.position === 'taskbar' && config.movement && baseMood === 'sleeping') return 'idle';
+    if (isSleeping && baseMood === 'idle' && !(auto && config.position === 'taskbar' && config.movement)) return 'sleeping';
     return baseMood;
   }, [
+    auto, diveMood, config.position, config.movement,
     handsfreeStage,
     macroError,
     clipBusy,
@@ -766,6 +873,7 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
   // Auto-transition to 'sleeping' after 45s of continuous idle
   useEffect(() => {
     const canSleep =
+      !(auto && config.position === 'taskbar' && config.movement) &&
       baseMood === 'idle' &&
       !hovering &&
       !clipOpen &&
@@ -797,7 +905,7 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
     return () => {
       if (timer) window.clearTimeout(timer);
     };
-  }, [baseMood, hovering, clipOpen, clipBusy, pet?.computer_active, celebrating, isSleeping]);
+  }, [auto, config.position, config.movement, baseMood, hovering, clipOpen, clipBusy, pet?.computer_active, celebrating, isSleeping]);
 
   const avatar = useMemo(
     () => parseBotAvatar(pet?.bot_id || 'direct_model', pet?.avatar),
@@ -832,6 +940,7 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
   };
 
   const handleHidePet = async (e: React.MouseEvent) => {
+    stopVoice();
     e.stopPropagation();
     await setPetWindowVisible(false);
   };
@@ -883,13 +992,19 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
     preventDefault?.();
     markActivity();
     const dp = dragPhysRef.current;
+    if (auto && config.position !== 'free') saveConfig({position:'free'});
+    setDragging(true);
     dp.dragging = true;
     dp.lastX = clientX;
     if (!dp.reducedMotion) {
       dp.targetTilt = -2.4;
       ensureDragLoop();
     }
-    void startPetWindowDrag();
+    void startPetWindowDrag().finally(() => {
+      dp.dragging = false;
+      dp.targetTilt = 0;
+      setDragging(false);
+    });
   };
 
   const handleDragMouseDown = (e: React.MouseEvent) => {
@@ -897,6 +1012,9 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
   };
 
   const handleDragPointerDown = (e: React.PointerEvent) => {
+    if (auto && e.button === 0 && (e.target as HTMLElement)?.closest('.pet-character-wrap')) {
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+    }
     startDragInteraction(e.clientX, e.target, e.button);
   };
 
@@ -908,18 +1026,29 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
       : pet?.run?.status === 'retrying'
         ? 'Retrying current step...'
         : 'Executing current task...';
-
+  const surface = useCompanionSurface(auto,config,dragging,!hovering && effectiveMood==='idle' && !speaking);
+  useEffect(() => { if (surface.hidden) stopVoice(); }, [surface.hidden,stopVoice]);
+  const avatarNode = (
+    <GeminiBot3D shape={avatar.shape} finish={avatar.finish} mood={effectiveMood}
+      size={104} interactive celebrating={celebrating} label={pet?.bot_name || 'Gemini'} />
+  );
   return (
     <div
-      className="pet-stage"
+      className={auto ? 'pet-stage auto-stage' : 'pet-stage'}
+      style={auto && surface.hidden ? { visibility: 'hidden' } : undefined}
       data-testid="pet-companion-stage"
       data-mood={effectiveMood}
+      data-controls={(hovering && !dragging) || macroBusy || speaking || handsfreeStage==='listening' ? 'shown' : 'hidden'}
       data-celebrating={celebrating ? 'true' : 'false'}
       onMouseEnter={() => {
+        clearTimeout(leaveTimer.current);
         setHovering(true);
         markActivity();
       }}
-      onMouseLeave={() => setHovering(false)}
+      onMouseLeave={() => {
+        clearTimeout(leaveTimer.current);
+        leaveTimer.current = window.setTimeout(() => setHovering(false), auto ? 750 : 0);
+      }}
       onPointerDown={handleDragPointerDown}
       onMouseDown={handleDragMouseDown}
     >
@@ -1012,7 +1141,7 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
               className="pet-mini-icon-btn"
               aria-label="Dismiss companion notice"
               onClick={() => {
-                setHandsfreeStage('idle');
+                  stopVoice();
                 setHandsfreeText('');
                 setMacroError('');
                 setMacroNotice('');
@@ -1084,17 +1213,14 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
             <span className="pet-celebrate-spark s4" />
           </div>
         )}
-        <div className={`pet-float-motion ${effectiveMood}`}>
+        <div className={auto ? 'auto-body' : `pet-float-motion ${effectiveMood}`}>
           <div ref={dragTiltWrapRef} className="pet-drag-tilt">
-            <GeminiBot3D
-              shape={avatar.shape}
-              finish={avatar.finish}
-              mood={effectiveMood}
-              size={104}
-              interactive
-              celebrating={celebrating}
-              label={pet?.bot_name || 'Gemini'}
-            />
+            {auto ? <React.Suspense fallback={avatarNode}>
+              {!surface.hidden && <AutoCharacter key={config.model+config.revision} config={config} mood={effectiveMood}
+                celebrating={celebrating} dragging={dragging} speaking={speaking} viseme={viseme}
+                seated={surface.seated} walking={surface.walking} reply={pet?.latest_reply?.preview || ''}
+                fallback={avatarNode}/>}
+            </React.Suspense> : avatarNode}
           </div>
         </div>
       </div>
@@ -1126,7 +1252,7 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
           onClick={() => void triggerHandsfreeVoice()}
           title="Hands-Free Voice (Ctrl+Shift+Space)"
         >
-          <Mic size={11} /> Voice
+          <Mic size={11} /> {speaking || handsfreeStage==='listening' ? 'Mute' : 'Voice'}
         </button>
         <button
           type="button"

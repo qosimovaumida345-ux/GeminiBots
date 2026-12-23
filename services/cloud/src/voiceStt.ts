@@ -250,7 +250,7 @@ export async function transcribeAudioViaGroq(params: {
   let lastStatus: number | undefined;
 
   for (const model of params.deepdive ? models.slice(0, 1) : models) {
-    for (const groqKey of params.deepdive ? candidateKeys.slice(0, Math.min(3, candidateKeys.length)) : candidateKeys) {
+    for (const groqKey of params.deepdive ? candidateKeys.slice(0,1) : candidateKeys) {
       if (Date.now() >= (params.deadline ?? Infinity)) break;
       if (authFailedKeys.has(groqKey)) continue;
 
@@ -609,78 +609,10 @@ export async function transcribeAudioViaGemini(params: {
   };
 
   let attempts = 0;
-  const maxDeepDiveAttempts = Math.min(6, Math.max(4, candidateKeys.length));
-
-  if (params.deepdive && candidateKeys.length > 1) {
-    // Hedged launch: start key 0 immediately; only hedge key 1 if key 0 stalls past 1900ms
-    // (above healthy 1.4-1.8s Gemini Flash Lite latency so normal calls burn only 1 RPM,
-    // while giving a backup key >3.5s inside the 5.5s Gemini window), max 2 in flight.
-    // Fast HTTP errors (429/401/403/500) advance immediately, preserving deterministic failover order.
-    const HEDGE_DELAY_MS = 1900;
-    const MAX_CONCURRENT = 2;
-    const hedgeController = new AbortController();
-    let nextIdx = 0;
-    let inFlight = 0;
-    let settled = false;
-    let hedgeTimer: ReturnType<typeof setTimeout> | null = null;
-    const clearHedge = () => {
-      if (hedgeTimer !== null) {
-        clearTimeout(hedgeTimer);
-        hedgeTimer = null;
-      }
-    };
-    const winner = await new Promise<{ result: CloudflareSttResult | null; error?: string; status?: number }>((resolve) => {
-      const maybeScheduleHedge = () => {
-        clearHedge();
-        if (settled || inFlight >= MAX_CONCURRENT || nextIdx >= candidateKeys.length) return;
-        if (attempts >= maxDeepDiveAttempts || Date.now() >= (params.deadline ?? Infinity)) return;
-        hedgeTimer = setTimeout(() => {
-          hedgeTimer = null;
-          launchNext();
-        }, HEDGE_DELAY_MS);
-      };
-      const finishIfDone = () => {
-        if (!settled && inFlight === 0 && (nextIdx >= candidateKeys.length || attempts >= maxDeepDiveAttempts || Date.now() >= (params.deadline ?? Infinity))) {
-          settled = true;
-          clearHedge();
-          hedgeController.abort();
-          resolve({ result: null, error: lastErr || 'Gemini Audio unavailable', status: lastStatus });
-        }
-      };
-      const launchNext = () => {
-        if (settled || inFlight >= MAX_CONCURRENT || nextIdx >= candidateKeys.length) {
-          finishIfDone();
-          return;
-        }
-        if (attempts >= maxDeepDiveAttempts || Date.now() >= (params.deadline ?? Infinity)) {
-          finishIfDone();
-          return;
-        }
-        const key = candidateKeys[nextIdx++];
-        inFlight++;
-        void tryKey(key, hedgeController.signal).then((out) => {
-          inFlight--;
-          if (settled) return;
-          if (out.result) {
-            settled = true;
-            clearHedge();
-            hedgeController.abort();
-            resolve(out);
-            return;
-          }
-          if (out.error) lastErr = out.error;
-          if (out.status !== undefined) lastStatus = out.status;
-          launchNext();
-        });
-        maybeScheduleHedge();
-      };
-      launchNext();
-    });
-    clearHedge();
-    return winner;
-  }
-
-  for (const geminiKey of candidateKeys) {
+  // No parallel copies of private speech to adjacent accounts. Only an
+  // incompatible model can advance within this request's time budget.
+  const maxDeepDiveAttempts = 2;
+  for (const geminiKey of params.deepdive ? candidateKeys.slice(0,1) : candidateKeys) {
     if (params.deepdive && (attempts >= maxDeepDiveAttempts || Date.now() >= (params.deadline ?? Infinity))) break;
     const out = await tryKey(geminiKey);
     if (out.result) return out;
@@ -738,7 +670,7 @@ export async function transcribeAudioViaCloudflare(params: {
     if (groqFirst.status !== undefined) lastStatus = groqFirst.status;
   }
   if (params.deepdive && !params.cloudflareOnly && getGeminiApiKeys(env).length) {
-    const out = await transcribeAudioViaGemini({ ...params, deadline: Math.min(deadline ?? Infinity, Date.now() + 5500) });
+    const out = await transcribeAudioViaGemini({ ...params, deadline: Math.min((deadline ?? Infinity)-2000, Date.now()+5500) });
     if (out.result) return out;
     lastErr = out.error ?? '';
     lastStatus = out.status;
@@ -750,7 +682,8 @@ export async function transcribeAudioViaCloudflare(params: {
         deepdive: params.deepdive, deadline,
         audioBase64: cleanBase64,
         format: params.format,
-        hintLang: params.hintLang,
+        hintLang: params.deepdive && !normHint && params.spokenLanguages?.length === 1
+          ? params.spokenLanguages[0] : params.hintLang,
         customPrompt: params.customPrompt,
         fetchFn: fetchImpl,
         env,

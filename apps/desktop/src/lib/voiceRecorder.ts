@@ -566,6 +566,8 @@ export interface LiveVadOptions {
   silenceDurationMs?: number;
   minSpeechMs?: number;
   onLevel?: (rms: number) => void;
+  // Never let pre-roll collected during private listening cross into a cloud turn.
+  localOnly?: () => boolean;
   onSpeechStart?: () => void;
   onSpeechCommit?: (capture: RecordedVoiceClip) => void | Promise<void>;
   onError?: (err: Error) => void;
@@ -722,6 +724,68 @@ export async function captureAmbientNoiseFloor(durationMs = 1500): Promise<numbe
   }
 }
 
+// Each input block advances the resampler only as far as the complete
+// right-hand sinc window. Absolute sample indices preserve phase at 44.1 kHz.
+// A full buffer invalidates a turn rather than committing a truncated command.
+export class EndpointPcm {
+  private readonly output: Float32Array;
+  private cursor = 0;
+  private tail = new Float32Array(0);
+  private inputOffset = 0;
+  private overflow = false;
+  peak = 0;
+  constructor(private readonly rate: number, seconds = 21) {
+    this.output = new Float32Array(seconds * 16000);
+  }
+  write(input: Float32Array, final = false) {
+    if (this.overflow) return;
+    this.peak = Math.max(this.peak, computePeakAmplitude(input));
+    const block = new Float32Array(this.tail.length + input.length);
+    block.set(this.tail);
+    block.set(input,this.tail.length);
+    const ratio = this.rate / 16000;
+    const radius = Math.max(6,Math.ceil(4*ratio));
+    const end = this.inputOffset + block.length;
+    const limit = final ? Math.round(end/ratio) : Math.max(0,Math.floor((end-radius)/ratio));
+    if (limit > this.output.length) { this.overflow = true; return; }
+    const cutoff = .9 / ratio;
+    while (this.cursor < limit) {
+      const center = this.cursor * ratio - this.inputOffset;
+      let value = 0, sum = 0;
+      if (ratio <= 1) {
+        const a = Math.floor(center), f = center-a;
+        value = block[a]*(1-f)+(block[a+1] ?? block[a])*f;
+        sum = 1;
+      } else {
+        const first = Math.max(0,Math.ceil(center-radius));
+        const last = Math.min(block.length-1,Math.floor(center+radius));
+        for (let i=first; i<=last; i++) {
+          const d = i-center, x = Math.PI*cutoff*d;
+          const t = Math.PI*(1+d/radius);
+          const weight = (Math.abs(x)<1e-6 ? 1 : Math.sin(x)/x) *
+            (.42-.5*Math.cos(t)+.08*Math.cos(2*t));
+          value += weight*block[i];
+          sum += weight;
+        }
+      }
+      this.output[this.cursor++] = sum>1e-8 ? value/sum : 0;
+    }
+    const used = Math.max(0, Math.floor(this.cursor*ratio)-radius-this.inputOffset);
+    this.tail = block.slice(used);
+    this.inputOffset += used;
+  }
+  finish() {
+    this.write(new Float32Array(0),true);
+    return this.overflow ? null : this.output.slice(0,this.cursor);
+  }
+  reset() {
+    this.tail = new Float32Array(0);
+    this.output.fill(0,0,this.cursor);
+    this.cursor = this.inputOffset = this.peak = 0;
+    this.overflow = false;
+  }
+}
+
 export async function startLiveVadCapture(options: LiveVadOptions): Promise<LiveVadController> {
   if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
     throw new Error('Microphone recording is unavailable in this environment.');
@@ -778,7 +842,10 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
   let lastVoiceAt = 0;
   let lastStrongVoiceAt = 0;
   let steadyNoiseSince = 0;
-  let chunks: Float32Array[] = [];
+  let privateRoll = false;
+  const streamPcm = new EndpointPcm(sampleRate);
+  const evidence: Float32Array[] = [];
+  let discardUntilQuiet = false;
 
   let pauses = 0;
   let voiced = 0;
@@ -792,7 +859,8 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
     lastVoiceAt = 0;
     lastStrongVoiceAt = 0;
     steadyNoiseSince = 0;
-    chunks = [];
+    streamPcm.reset();
+    evidence.length = 0;
     pauses = 0;
     voiced = 0;
     tail = 0;
@@ -822,20 +890,13 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
       resetUtteranceState();
       return;
     }
-    const captured = chunks;
+    const peak = streamPcm.peak;
+    const raw16k = streamPcm.finish();
     resetUtteranceState();
-    if (captured.length === 0) return;
-
-    const totalLen = captured.reduce((acc, c) => acc + c.length, 0);
-    const merged = new Float32Array(totalLen);
-    let offset = 0;
-    for (const c of captured) {
-      merged.set(c, offset);
-      offset += c.length;
+    if (!raw16k || !raw16k.length || peak < .0002) {
+      options.onDiscard?.();
+      return;
     }
-    const peak = computePeakAmplitude(merged);
-    if (peak < 0.0002) return;
-    const raw16k = downsampleTo16kFloat(merged, sampleRate);
     const trimmed16k = trimSpeechSilence(raw16k, 16000);
     const filtered16k = applyHighPass80Hz(trimmed16k);
     const normalized = normalizeSoftVoiceSamples(filtered16k);
@@ -843,7 +904,7 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
     const wavBase64 = encodeWavBase64(pcm16, 16000);
     try {
       if (options.oneTurn) committed = true;
-      void options.onSpeechCommit?.({
+      void Promise.resolve(options.onSpeechCommit?.({
         wavBase64,
         audioBase64: wavBase64,
         format: 'wav',
@@ -851,7 +912,7 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
         peakLevel: peak,
         vadMs,
         pcm16kSamples: filtered16k,
-      });
+      })).catch(() => options.onError?.(new Error('Voice turn failed')));
     } catch (err: any) {
       options.onError?.(err instanceof Error ? err : new Error(String(err)));
     }
@@ -878,15 +939,33 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
       Math.max(activeContinueThreshold, noiseFloor * 1.1),
     );
     const effectiveThreshold = inSpeech ? continueEffective : startEffective;
+    if (!inSpeech) {
+      const local = options.localOnly?.() ?? false;
+      if (local !== privateRoll) preRoll.length = 0;
+      privateRoll = local;
+    }
 
     if (inSpeech && options.oneTurn && now - speechStartedAt >= 18_000) {
       committed = true;
       options.onError?.(new Error('Turn too long'));
       return;
     }
+    if (discardUntilQuiet) {
+      if (rms >= continueEffective) lastVoiceAt = now;
+      else if (now-lastVoiceAt > 700) discardUntilQuiet = false;
+      return;
+    }
     if (inSpeech && !options.oneTurn && now - speechStartedAt >= VAD_CONTINUOUS_MAX_MS) {
-      chunks.push(new Float32Array(input));
-      flushUtterance(now);
+      // Ordinary dictation accepts segments. DeepDive may act only on a complete turn.
+      if (!options.localOnly) {
+        streamPcm.write(input);
+        flushUtterance(now);
+        return;
+      }
+      resetUtteranceState();
+      discardUntilQuiet = true;
+      lastVoiceAt = now;
+      options.onDiscard?.();
       return;
     }
 
@@ -899,7 +978,7 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
         speechStartedAt = now;
         lastStrongVoiceAt = now;
         steadyNoiseSince = 0;
-        chunks = preRoll.splice(0);
+        for (const block of preRoll.splice(0)) streamPcm.write(block);
         stopActiveAudio();
         options.onSpeechStart?.();
       }
@@ -915,23 +994,20 @@ export async function startLiveVadCapture(options: LiveVadOptions): Promise<Live
         }
       }
       lastVoiceAt = now;
-      chunks.push(new Float32Array(input));
-      if (options.onSpeechEvidence && voiced === Math.ceil(sampleRate * VAD_CUT_IN_MS / 1000 / input.length)) {
-        const recent = chunks.slice(-voiced);
+      streamPcm.write(input);
+      const cutIn = Math.ceil(sampleRate * VAD_CUT_IN_MS / 1000 / input.length);
+      if (options.onSpeechEvidence && voiced <= cutIn) evidence.push(new Float32Array(input));
+      if (options.onSpeechEvidence && voiced === cutIn) {
+        const recent = evidence;
         const joined = new Float32Array(recent.length * input.length);
         recent.forEach((part,i)=>joined.set(part,i*input.length));
         options.onSpeechEvidence(applyHighPass80Hz(downsampleTo16kFloat(joined,sampleRate)));
       }
     } else if (inSpeech) {
       steadyNoiseSince = 0;
-      chunks.push(new Float32Array(input));
+      streamPcm.write(input);
       const wait = acousticEnd(lastVoiceAt - speechStartedAt, tail < effectiveThreshold * 1.35, pauses);
-      const maxMs = options.oneTurn ? 18_000 : VAD_CONTINUOUS_MAX_MS;
-      if (now - lastVoiceAt >= wait) {
-        flushUtterance(lastVoiceAt);
-      } else if (now - speechStartedAt >= maxMs) {
-        flushUtterance(now);
-      }
+      if (now - lastVoiceAt >= wait) flushUtterance(lastVoiceAt);
     } else {
       noiseFloor = updateAdaptiveNoiseFloor(noiseFloor, rms);
       preRoll.push(new Float32Array(input));

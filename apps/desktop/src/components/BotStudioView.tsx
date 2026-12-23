@@ -189,6 +189,30 @@ export const BotStudioView: React.FC<Props> = ({
   const [detectingProfiles, setDetectingProfiles] = useState(false);
 
   const focusedBot = bots.find((b) => b.id === focusedId) || bots[0] || null;
+  const epoch = React.useRef(0);
+  const schedulesRequest = React.useRef(0);
+  const permissionsRequest = React.useRef(0);
+  const writing = React.useRef(new Set<string>());
+  const appearance = React.useRef(0);
+  const appearanceDirty = React.useRef(false);
+  const celebrateTimer = React.useRef<number | undefined>(undefined);
+  React.useLayoutEffect(() => {
+    setPreviewCelebrate(false);
+    setMiniSchedules([]);
+    setBrowserProfiles([]);
+    setPermByProfile({});
+    setRoutineBusy(false);
+    setDetectingProfiles(false);
+    writing.current = new Set();
+    return () => {
+      epoch.current++;
+      permissionsRequest.current++;
+      schedulesRequest.current++;
+      appearance.current++;
+      appearanceDirty.current = false;
+      window.clearTimeout(celebrateTimer.current);
+    };
+  }, [creating, focusedBot?.id, client]);
 
   useEffect(() => {
     if (creating) return;
@@ -202,16 +226,25 @@ export const BotStudioView: React.FC<Props> = ({
     setMiniHandleInput(focusedBot.mini_handle || '');
     setStandingInput(focusedBot.standing_responsibilities || '');
     setAllowedPathsInput((focusedBot.allowed_paths || []).join(', '));
+  }, [creating, focusedBot?.id]);
+
+  useEffect(() => {
+    if (creating || !focusedBot) return;
+    if (appearanceDirty.current) return;
     const av = avatarMap[focusedBot.id] || getDefaultAvatarForBot(focusedBot.id, focusedBot.role);
     setShapeInput(av.shape);
     setFinishInput(normalizeBotFinish(av.finish));
-  }, [focusedBot, creating, avatarMap]);
+  }, [focusedBot?.id, creating, avatarMap]);
 
   const loadMiniSchedules = async (botId: string) => {
+    const request = ++schedulesRequest.current;
     try {
       const r = await client.req<{ schedules: any[] }>('/api/schedules');
+      if (request !== schedulesRequest.current) return;
       setMiniSchedules((r.schedules || []).filter((s) => s.bot_id === botId));
     } catch {
+      if (request !== schedulesRequest.current) return;
+      setNotice('Could not load routines.');
       setMiniSchedules([]);
     }
   };
@@ -225,11 +258,13 @@ export const BotStudioView: React.FC<Props> = ({
   }, [creating, focusedBot?.id]);
 
   const loadBrowserPermissions = async (botId: string) => {
+    const request = ++permissionsRequest.current;
     try {
       const [profRes, permRes] = await Promise.all([
         client.listBrowserProfiles(),
         client.listBotBrowserPermissions(botId),
       ]);
+      if (request !== permissionsRequest.current) return;
       setBrowserProfiles(profRes.profiles || []);
       const map: Record<string, BotBrowserPermissionRecord> = {};
       for (const p of permRes.permissions || []) {
@@ -237,7 +272,7 @@ export const BotStudioView: React.FC<Props> = ({
       }
       setPermByProfile(map);
     } catch {
-      // Offline / optional runtime routes
+      if (request === permissionsRequest.current) setNotice('Could not load browser permissions.');
     }
   };
 
@@ -248,31 +283,40 @@ export const BotStudioView: React.FC<Props> = ({
   }, [creating, focusedBot?.id]);
 
   const handleDetectProfilesInBotStudio = async () => {
+    const id = epoch.current;
     setDetectingProfiles(true);
     try {
       const res = await client.discoverBrowserProfiles();
+      if (epoch.current !== id) return;
       const detected = res.profiles || [];
       setBrowserProfiles((prev) => mergeBrowserProfilesById(prev, detected));
       setNotice(`Detected ${detected.length} browser profile(s).`);
     } catch (err: any) {
-      setNotice(`Error detecting profiles: ${err?.message || 'Failed'}`);
+      if (epoch.current === id) setNotice('Could not detect profiles.');
     } finally {
-      setDetectingProfiles(false);
+      if (epoch.current === id) setDetectingProfiles(false);
     }
   };
 
   const handleSetProfilePermission = async (profileId: string, permission: BotBrowserPermissionValue) => {
-    if (!focusedBot) return;
+    if (!focusedBot || creating || writing.current.has(profileId)) return;
+    const id = epoch.current;
+    const pending = writing.current;
+    pending.add(profileId);
+    permissionsRequest.current++;
     try {
       const res = await client.setBotBrowserPermission(focusedBot.id, {
         profile_id: profileId,
         permission,
         granted_by: 'user_bot_studio',
       });
-      setPermByProfile((prev) => ({ ...prev, [profileId]: res.permission }));
+      if (id !== epoch.current) return;
+      setPermByProfile(prev => ({ ...prev, [profileId]: res.permission }));
       setNotice(`Updated browser access for ${focusedBot.name}: ${permission}.`);
     } catch (err: any) {
-      setNotice(`Error updating permission: ${err?.message || 'Failed'}`);
+      if (id === epoch.current) setNotice('Could not update permission. Try again.');
+    } finally {
+      pending.delete(profileId);
     }
   };
 
@@ -295,11 +339,20 @@ export const BotStudioView: React.FC<Props> = ({
   };
 
   const handleSaveAvatarImmediate = async (shape: BotShape, finish: BotFinish) => {
+    appearanceDirty.current = true;
     setShapeInput(shape);
     setFinishInput(finish);
     if (!creating && focusedBot) {
-      await onAvatarChange(focusedBot.id, { shape, finish });
-      setNotice('Mini appearance saved locally.');
+      const request = ++appearance.current;
+      try {
+        await onAvatarChange(focusedBot.id, { shape, finish });
+        if (request === appearance.current) {
+          appearanceDirty.current = false;
+          setNotice('Mini appearance saved locally.');
+        }
+      } catch {
+        if (request === appearance.current) setNotice('Appearance preview only. Save to retry.');
+      }
     }
   };
 
@@ -358,6 +411,7 @@ export const BotStudioView: React.FC<Props> = ({
 
   const handleAddDailyRoutine = async () => {
     if (!focusedBot) return;
+    const id = epoch.current;
     setRoutineBusy(true);
     setNotice('');
     try {
@@ -375,12 +429,14 @@ export const BotStudioView: React.FC<Props> = ({
           misfire_policy: 'skip',
         }),
       });
+      if (epoch.current !== id) return;
       await loadMiniSchedules(focusedBot.id);
+      if (epoch.current !== id) return;
       setNotice(`Scheduled daily 09:00 routine for ${focusedBot.name}.`);
     } catch (err: any) {
-      setNotice(`Error adding routine: ${err?.message || 'Request failed'}`);
+      if (epoch.current === id) setNotice('Could not add routine.');
     } finally {
-      setRoutineBusy(false);
+      if (epoch.current === id) setRoutineBusy(false);
     }
   };
 
@@ -406,6 +462,8 @@ export const BotStudioView: React.FC<Props> = ({
       .split(/[\n,]+/)
       .map((s) => s.trim())
       .filter(Boolean);
+    if (saving) return;
+    const id = epoch.current;
     setSaving(true);
     setNotice('');
     try {
@@ -426,6 +484,7 @@ export const BotStudioView: React.FC<Props> = ({
           }),
         });
         await onAvatarChange(res.bot.id, { shape: shapeInput, finish: finishInput });
+        if (id !== epoch.current) return void await onReload();
         setCreating(false);
         setFocusedId(res.bot.id);
         setNotice(`Created new Mini: ${res.bot.name}`);
@@ -446,11 +505,11 @@ export const BotStudioView: React.FC<Props> = ({
           }),
         });
         await onAvatarChange(focusedBot.id, { shape: shapeInput, finish: finishInput });
-        setNotice('Mini saved.');
+        if (id === epoch.current) setNotice('Mini saved.');
       }
       await onReload();
     } catch (err: any) {
-      setNotice(`Error: ${err.message}`);
+      if (id === epoch.current) setNotice(`Error: ${err.message}`);
     } finally {
       setSaving(false);
     }
@@ -582,7 +641,7 @@ export const BotStudioView: React.FC<Props> = ({
                       setNotice('');
                     }}
                   >
-                    <GeminiBot3D shape={av.shape} finish={normalizeBotFinish(av.finish)} mood="idle" size={40} />
+                    <GeminiBot3D shape={av.shape} finish={normalizeBotFinish(av.finish)} mood="idle" size={40} animateSmall={active} />
                     <div style={{ minWidth: 0, flex: 1, textAlign: 'left' }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                         <strong style={{ fontSize: 13.5 }}>{b.name}</strong>
@@ -645,8 +704,9 @@ export const BotStudioView: React.FC<Props> = ({
                   data-testid="bot-celebrate-preview-btn"
                   className={`mood-pill ${previewCelebrate ? 'active' : ''}`}
                   onClick={() => {
-                    setPreviewCelebrate(true);
-                    window.setTimeout(() => setPreviewCelebrate(false), 2200);
+                      window.clearTimeout(celebrateTimer.current);
+                      setPreviewCelebrate(true);
+                      celebrateTimer.current = window.setTimeout(() => setPreviewCelebrate(false), 2200);
                   }}
                 >
                   Celebrate
@@ -723,16 +783,17 @@ export const BotStudioView: React.FC<Props> = ({
                       className="pill-btn"
                       data-testid="bot-quick-rename-btn"
                       onClick={async () => {
+                        const id = epoch.current;
                         setSaving(true);
                         try {
                           await client.req(`/api/bots/${focusedBot.id}`, {
                             method: 'PATCH',
                             body: JSON.stringify({ name: nameInput.trim() }),
                           });
-                          setNotice(`Renamed bot to ${nameInput.trim()}`);
+                          if (epoch.current === id) setNotice(`Renamed bot to ${nameInput.trim()}`);
                           await onReload();
                         } catch (err: any) {
-                          setNotice(`Error: ${err.message}`);
+                          if (epoch.current === id) setNotice(`Error: ${err.message}`);
                         } finally {
                           setSaving(false);
                         }
@@ -997,7 +1058,7 @@ export const BotStudioView: React.FC<Props> = ({
                     browserProfiles.map((prof) => {
                       const saved = permByProfile[prof.id]?.permission as BotBrowserPermissionValue | undefined;
                       const effectivePerm: BotBrowserPermissionValue =
-                        saved || (prof.is_detected ? 'ask' : 'allow');
+                        saved || 'ask';
                       return (
                         <div
                           key={prof.id}

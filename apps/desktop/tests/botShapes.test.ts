@@ -7,7 +7,7 @@ import {
   BOT_SHAPES,
   GeminiBot3D,
   SPARK_DEFAULT_AVATAR,
-  getBotFaceMetrics,
+  eyeGeometry, getBotFaceMetrics,
   getDefaultAvatarForBot,
   normalizeBotFinish,
 } from '../src/components/GeminiBot3D';
@@ -60,22 +60,25 @@ describe('GeminiBot3D catalog and finishes', () => {
       const m = getBotFaceMetrics(shapeEntry.id);
       const leftEyeX = 60 - m.eyeSpacingHalf;
       const rightEyeX = 60 + m.eyeSpacingHalf;
-      const maxEyeRadiusX = (6.4 * m.eyeScale) / 2;
-
-      expect(m.eyeScale).toBeLessThanOrEqual(0.92);
-      expect(m.eyeScale).toBeGreaterThanOrEqual(0.72);
+      const maxEyeRadiusX = eyeGeometry(m, 26).width / 2;
+      for (const size of [26, 40, 44, 64, 104, 136]) {
+        const {width, height} = eyeGeometry(m, size);
+        expect(width * size / 120).toBeGreaterThan(1.65);
+        expect(height / 2 + 1.5).toBeLessThan(m.mouthOffsetY);
+        expect(width / 2 + 2).toBeLessThanOrEqual(m.eyeSpacingHalf);
+      }
       expect(m.maxGazeX).toBeLessThanOrEqual(2.6);
       expect(m.maxGazeY).toBeLessThanOrEqual(1.8);
 
       if (narrowShapes.has(shapeEntry.id)) {
-        expect(m.eyeScale).toBeLessThanOrEqual(0.86);
+
         expect(m.maxGazeX).toBeLessThanOrEqual(2.4);
         expect(m.maxGazeY).toBeLessThanOrEqual(1.6);
       }
 
-      // Safe horizontal bounds accounting for max eye radius and full gaze excursion
-      expect(leftEyeX - maxEyeRadiusX - m.maxGazeX).toBeGreaterThanOrEqual(42);
-      expect(rightEyeX + maxEyeRadiusX + m.maxGazeX).toBeLessThanOrEqual(78);
+      // Pupil motion is clipped inside each anchored outer eye.
+      expect(leftEyeX - maxEyeRadiusX).toBeGreaterThanOrEqual(42);
+      expect(rightEyeX + maxEyeRadiusX).toBeLessThanOrEqual(78);
 
       for (const size of [26, 44, 64, 104, 136]) {
         const html = renderToStaticMarkup(

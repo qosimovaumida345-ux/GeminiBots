@@ -262,7 +262,24 @@ pub(crate) async fn prepare_if_cached(root: &Path, languages: &[&str]) -> bool {
     if !models_cached(root, languages) {
         return false;
     }
-    prepare(root, languages).await.is_ok()
+    // Listening during a turn must never construct a downloader, even if
+    // files disappear between checking the cache and opening the model.
+    for model in [&UZ, &WHISPER] {
+        let needed = if std::ptr::eq(model, &UZ) {
+            languages.contains(&"uz")
+        } else {
+            languages.iter().any(|l| matches!(*l, "en" | "ru"))
+        };
+        if !needed { continue; }
+        let dir = root.join("models").join("deepdive").join(model.revision);
+        if model.ready.get_or_try_init(|| async move {
+            for asset in model.files {
+                ensure!(valid(&dir.join(asset.name), asset).await?, "stt_unavailable");
+            }
+            tokio::task::spawn_blocking(move || model.load(dir)).await?
+        }).await.is_err() { return false; }
+    }
+    true
 }
 
 // Accept only the fixed PCM header produced by voiceRecorder.encodeWavBase64.

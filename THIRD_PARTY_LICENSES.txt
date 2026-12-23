@@ -51,3 +51,5 @@ Barcha to'liq litsenziya matnlari bog'liq paketlarning npm / Cargo manifestlarid
    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
    SOFTWARE.
+
+AUTO B1 base mesh: generated using Meshy (https://www.meshy.ai/), with Blender rigging, facial shapes and animations added for Gemini Minis. Meshy Free-plan asset attribution reference: CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Three.js: MIT (https://github.com/mrdoob/three.js/blob/dev/LICENSE).

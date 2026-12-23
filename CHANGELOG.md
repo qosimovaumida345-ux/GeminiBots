@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.6.0] - 2026-12-23
+
+### Added
+- **Living Companion:** AUTO B1 3D character, 58-bone rig, facial morphs and 23 animation clips; desktop window-edge seating with leg swing, taskbar walking, dragging, and Character Studio settings.
+- **DeepDive:** local-only busy listening, queued addressed follow-ups, improved cancellation, incremental PCM conversion, UI Automation-first clicks and latency-aware provider routing.
+
+### Fixed
+- Duplicate Full Access indicator and permission acknowledgement; bot eye proportions and bounded pupil tracking; animation/scroll scheduling, reduced motion, composer/minimap performance, Markdown isolation and Bot Studio state handling.
+
+### Validation and limitations
+- Local Windows QA reported 629 passing tests and verified model render, window seating, leg swing, taskbar walking, dragging and installer build.
+- Custom Uzbek voice is a separate reference sample, not integrated in this release. Full streaming live AI, complete facial/IK quality, and multi-monitor behavior are not fully verified. Android artifacts are built and tested by the release workflow; Windows companion behavior is desktop-specific.
+
+
 ## [1.5.12] - 2026-12-22
 
 ### Fixed

@@ -161,7 +161,7 @@ describe('DeepDive routing with controlled HTTP',()=>{
   }});
   expect(lang).toBeNull();expect(prompt).toBeNull();expect(r.result).toBeNull();
  });
- it('fails over DeepDive Gemini STT across >= 3 keys on 429/403',async()=>{
+ it('ends the DeepDive Gemini attempt on quota exhaustion',async()=>{
   geminiKeyPool.reset();
   const k1='AQ.'+'key1'.repeat(8), k2='AIza'+'key2'.repeat(8), k3='AIza'+'key3'.repeat(8);
   const seen:string[]=[];
@@ -176,10 +176,10 @@ describe('DeepDive routing with controlled HTTP',()=>{
       return transcript();
     },
   });
-  expect(seen).toEqual([k1,k2,k3]);
-  expect(out.result).toMatchObject({provider:'gemini-audio',model:'gemini-3.5-flash-lite',text:mixed});
+   expect(seen).toHaveLength(1);
+   expect(out).toMatchObject({result:null,status:429});
  });
- it('fails over DeepDive Gemini STT across 4 keys (3 AQ. + 1 AIza) on 429/403/429',async()=>{
+ it('does not rotate accounts when DeepDive Gemini is forbidden',async()=>{
   geminiKeyPool.reset();
   const k1='AQ.'+'k1'.repeat(16), k2='AQ.'+'k2'.repeat(16), k3='AQ.'+'k3'.repeat(16), k4='AIza'+'k4'.repeat(15);
   const seen:string[]=[];
@@ -189,14 +189,14 @@ describe('DeepDive routing with controlled HTTP',()=>{
     fetchFn:async(_url,init)=>{
       const key=new Headers(init?.headers).get('x-goog-api-key')??'';
       seen.push(key);
-      if(seen.length===1) return new Response('rate limit',{status:429});
+      if(seen.length===1) return new Response('forbidden',{status:403});
       if(seen.length===2) return new Response('forbidden',{status:403});
       if(seen.length===3) return new Response('rate limit',{status:429});
       return transcript();
     },
   });
-  expect(seen).toEqual([k1,k2,k3,k4]);
-  expect(out.result).toMatchObject({provider:'gemini-audio',model:'gemini-3.5-flash-lite',text:mixed});
+   expect(seen).toHaveLength(1);
+   expect(out).toMatchObject({result:null,status:403});
  });
  it('injects spokenLanguages into Gemini prompt and sends primary hintLang to Groq fallback',async()=>{
   geminiKeyPool.reset();groqKeyPool.reset();
@@ -379,7 +379,7 @@ describe('DeepDive routing with controlled HTTP',()=>{
   expect(first.done).toBe(false);
   await expect(reader.read()).rejects.toThrow(/AI stream idle timed out/i);
  });
- it('hedges slow Gemini STT keys so a hanging key does not stall Uzbek transcription',async()=>{
+ it('bounds a slow Gemini request without sending the clip to a second account',async()=>{
    geminiKeyPool.reset();
    const k1='AQ.'+'slow'.repeat(8), k2='AIza'+'fast'.repeat(8);
    const started:string[]=[];
@@ -389,7 +389,7 @@ describe('DeepDive routing with controlled HTTP',()=>{
      ...clip,
      hintLang:'uz',
      spokenLanguages:['uz','en'],
-     deadline:Date.now()+5500,
+    deadline:Date.now()+650,
      env:{GEMINI_API_KEYS:`${k1},${k2}`},
      fetchFn:async(_url,init)=>{
        const key=new Headers(init?.headers).get('x-goog-api-key')??'';
@@ -407,11 +407,11 @@ describe('DeepDive routing with controlled HTTP',()=>{
      },
    });
    const elapsed=Date.now()-t0;
-   expect(started).toEqual([k1,k2]);
+   expect(started).toHaveLength(1);
    expect(abortedSlow).toBe(true);
-   expect(elapsed).toBeGreaterThanOrEqual(1700);
+   expect(elapsed).toBeGreaterThanOrEqual(500);
    expect(elapsed).toBeLessThan(3000);
-   expect(out.result).toMatchObject({provider:'gemini-audio',model:'gemini-3.5-flash-lite',text:'Ey DeepDive, Telegramni ochvor.'});
+   expect(out.result).toBeNull();
  });
  it('rejects wrong-script Groq Whisper output when Uzbek is requested',async()=>{
    geminiKeyPool.reset();groqKeyPool.reset();

@@ -35,6 +35,8 @@ import { DeepDiveFollowUps } from '../lib/deepDiveFollowUps';
 import '../styles/deepDive.css';
 
 const labels: Record<string, string[]> = {
+  gate_local: ['Local speech model required for follow-ups.', 'Band paytda buyruq uchun lokal nutq modeli kerak.', 'Для команд во время работы нужна локальная модель.'],
+  gate_local_brief: ['Local model needed','Lokal model kerak','Нужна локальная модель'],
   stt_loading: ['Preparing speech model…', 'Nutq modeli tayyorlanyapti…', 'Подготовка модели речи…'],
   stt_unavailable: ['Speech model unavailable. Check internet and disk space, then unmute to retry.', 'Nutq modeli yuklanmadi. Internet va disk joyini tekshirib, mikrofonni qayta yoqing.', 'Модель речи недоступна. Проверьте сеть и место на диске, затем снова включите микрофон.'],
   screen_permission: ['Allow screen access in setup.', 'Sozlamada ekran ruxsatini bering.', 'Разрешите доступ к экрану.'],
@@ -631,6 +633,7 @@ export function DeepDiveWindow({
   const audio = useRef<AbortController | null>(null);
   const [followUps] = useState(() => new DeepDiveFollowUps());
   const [queueVersion, setQueueVersion] = useState(0);
+  useEffect(() => { followUps.clear(); }, [followUps,state.id]);
   const lastPointer = useRef<{ point: [number, number]; physical: boolean } | null>(null);
   const down = useRef<[number, number]>([0, 0]);
   const consentRef = useRef(consent);
@@ -659,6 +662,25 @@ export function DeepDiveWindow({
   voiceRef.current = voice;
   busyRef.current = busy;
   fatalRef.current = fatal;
+
+  // Exchange only a bounded presentation state with the pet WebView.
+  // No transcript, window identity, user audio or tool parameters leave this view.
+  const companionMood = !visible || setupOpen ? '' :
+    state.phase === 'approval' ? 'waiting' : state.phase === 'executing' ? 'working' :
+    state.phase === 'thinking' || voice === 'audio' ? 'thinking' :
+    state.phase === 'verified' || state.phase === 'done' ? 'happy' :
+    !micMuted && voice === 'listening' ? 'listening' : '';
+  const petChannel = useRef<BroadcastChannel | null>(null);
+  const currentMood = useRef(companionMood);
+  currentMood.current = companionMood;
+  useEffect(() => {
+    if (!isTauriEnvironment() || typeof BroadcastChannel === 'undefined') return;
+    const ch = new BroadcastChannel('minis-pet-state');
+    petChannel.current = ch;
+    ch.onmessage = e => { if (e.data === 'query') ch.postMessage(currentMood.current); };
+    return () => { ch.postMessage(''); ch.close(); petChannel.current = null; };
+  }, []);
+  useEffect(() => { petChannel.current?.postMessage(companionMood); }, [companionMood]);
 
   const setOrbMicLevel = (rms: number) => {
     const el = orbBtnRef.current;
@@ -726,6 +748,9 @@ export function DeepDiveWindow({
 
   const stopMic = () => {
     followUps.clear();
+    if (stateIdRef.current && (audio.current || voiceRef.current === 'audio')) {
+      void clientRef.current?.deepDive('cancel_audio', { id: stateIdRef.current }).catch(() => setHint('unverified'));
+    }
     micEpoch.current++;
     micStarting.current = false;
     setHint(current => current === 'stt_loading' ? '' : current);
@@ -841,23 +866,27 @@ export function DeepDiveWindow({
     let live = true;
     const tag = epoch.current;
     let poll = 0;
+    const pending = new AbortController();
+    const revisionOf = (value: DiveState) => (value as DiveState & {revision?:number}).revision;
+    let revision = revisionOf(state);
     const read = async () => {
       try {
-        const r = await client.deepDive('status');
-        if (live && tag === epoch.current) {
-          setState(r);
-          poll = window.setTimeout(read, r.phase === "thinking" ? 100 : 80);
-        }
+        const r = await client.deepDive('status', {id:state.id,after_revision:revision},pending.signal);
+        if (!live || tag !== epoch.current || r.id !== state.id) return;
+        const next = revisionOf(r);
+        if (next === undefined || next !== revision || r.phase !== state.phase) setState(r);
+        revision = next;
+        if (r.phase === state.phase) poll = window.setTimeout(read, next === undefined ? 110 : 16);
       } catch {
-        if (live && tag === epoch.current) {
-          setHint('unverified');
-          poll = window.setTimeout(read, 800);
-        }
+        if (!live || tag !== epoch.current) return;
+        setHint('unverified');
+        poll = window.setTimeout(read,800);
       }
     };
-    poll = window.setTimeout(read, 40);
+    void read();
     return () => {
       live = false;
+      pending.abort();
       window.clearTimeout(poll);
     };
   }, [state.phase, state.id, visible, client, sending]);
@@ -1246,7 +1275,8 @@ export function DeepDiveWindow({
     let live = true;
     const tag = epoch.current;
     void client.deepDive('status').catch(() => null).then((fresh) => {
-      if (!live || tag !== epoch.current) return;
+      if (!live || tag !== epoch.current || !fresh || fresh.id !== stateIdRef.current ||
+          micMutedRef.current || !visibleRef.current || activePhase(fresh.phase)) return;
       const curCtx =
         fresh && (typeof fresh.fg_hwnd === 'number' || typeof fresh.fg_title === 'string')
           ? { hwnd: fresh.fg_hwnd ?? 0, title: fresh.fg_title ?? '' }
@@ -1334,6 +1364,8 @@ export function DeepDiveWindow({
     let speechPeak = 0;
     let phrase = 0;
     let beganDuringWork = false;
+    let queueGate: Promise<void> = Promise.resolve();
+    let pendingGates = 0;
     const alive=()=>myMicEpoch===micEpoch.current && !micMutedRef.current && !calibrationOpenRef.current && visibleRef.current && !fatalRef.current;
     const working=()=>busyRef.current || sendingRef.current || voiceRef.current==='audio';
     const threshold = resolveVoiceStartThreshold(activeProfile?.startThreshold);
@@ -1357,6 +1389,7 @@ export function DeepDiveWindow({
       const ctrl = await startLiveVadCapture({
         oneTurn: false,
         silenceThreshold: threshold, continueThreshold:threshold*.52, minSpeechMs:120,
+        localOnly: working,
         onSpeechStart:()=>{
           const seq=++phrase;
           speechPeak = 0;
@@ -1369,6 +1402,7 @@ export function DeepDiveWindow({
         },
         onDiscard:()=>{if(alive())showTransientGateNotice('non_speech')},
         onLevel: (rms) => {
+          if (working()) beganDuringWork = true;
           if (myMicEpoch === micEpoch.current) {
             setOrbMicLevel(rms);
           }
@@ -1394,10 +1428,12 @@ export function DeepDiveWindow({
           // If a job finishes mid-sentence, that sentence still needs the name.
           const background = beganDuringWork || working();
           const myCommit = ++committedSeq;
+          const session = stateIdRef.current;
           setOrbMicLevel(0);
           const turnEpoch = epoch.current;
           const gateStart = performance.now();
           const micEnvelope = clip.pcm16kSamples ? extractEnvelope10ms(clip.pcm16kSamples) : undefined;
+          if (background && pendingGates >= 3) return;
           const gate = evaluatePreUploadSpeakerGate({
             client: activeClient,
             pcm16kSamples: clip.pcm16kSamples,
@@ -1406,8 +1442,15 @@ export function DeepDiveWindow({
             profile: voiceProfileRef.current,
             peakDuringSpeech: speechPeak,
           });
-          const verdict = await gate;
-          if (!alive() || turnEpoch !== epoch.current || phaseRef.current === 'approval') return;
+          // Preserve speech order when concurrent speaker checks resolve out of order.
+          const previous = queueGate;
+          if (background) {
+            pendingGates++;
+            queueGate = previous.then(() => gate).then(() => undefined, () => undefined);
+          }
+          const [verdict] = await Promise.all([gate, background ? previous : Promise.resolve()])
+            .finally(() => { if (background) pendingGates--; });
+          if (!alive() || session !== stateIdRef.current || turnEpoch !== epoch.current || phaseRef.current === 'approval') return;
           if (!verdict.accepted) {
             if (!background || verdict.reason !== 'non_speech') showTransientGateNotice(verdict.reason);
             if (!background && voiceRef.current === 'listening') {
@@ -1432,7 +1475,12 @@ export function DeepDiveWindow({
               mic_envelope: micEnvelope,
             }, () => setQueueVersion(v => v + 1), reason => {
               if (!alive()) return;
-              if (reason === 'stt_unavailable' || isFatalVoiceReason(reason)) {
+              if (reason === 'stt_unavailable') {
+                // No local recognizer. Keep the running job and idle mic intact.
+                window.clearTimeout(gateNoticeTimer.current);
+                setGateNotice('gate_local');
+                gateNoticeTimer.current = window.setTimeout(() => setGateNotice(''), 3000);
+              } else if (isFatalVoiceReason(reason)) {
                 setMicMutedSync(true);
                 stopWithFatal(reason);
                 expand(true);
@@ -1443,7 +1491,7 @@ export function DeepDiveWindow({
             }, followUpContext);
             return;
           }
-          if (myCommit !== committedSeq) return;
+          if (myCommit !== committedSeq || session !== stateIdRef.current) return;
           const gate_ms = Math.round(performance.now() - gateStart);
           voiceRef.current = 'audio';
           setVoice('audio');

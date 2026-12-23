@@ -430,7 +430,7 @@ describe('Skydive UI & Codex Desktop Parity', () => {
     expect(appSrc).toContain('data-testid="chats-filter-attention"');
     expect(appSrc).toContain('data-testid="chats-filter-active"');
     expect(appSrc).toContain('data-testid="chats-filter-archived"');
-    expect(appSrc).toContain('data-testid="full-access-indicator-pill"');
+    expect(appSrc).not.toContain('data-testid="full-access-indicator-pill"');
     expect(appSrc).toContain('if (document.hidden || sseHealthy || inFlightFull) return;');
   });
 

@@ -515,6 +515,40 @@ interface BreakerRecord {
 
 export class ProviderCircuitBreaker {
   private readonly records = new Map<UpstreamProviderId, BreakerRecord>();
+  private readonly rapidSamples = new Map<string,{ ms:number; at:number }>();
+  private readonly limitedUntil = new Map<UpstreamProviderId,number>();
+
+  observeRapid(provider: UpstreamProviderId, vision: boolean, headers: Headers, now: number, ms?: number) {
+    if (ms !== undefined) {
+      const key = provider + (vision ? '/vision' : '/text');
+      const prior = this.rapidLatency(provider,vision,now);
+      this.rapidSamples.set(key,{ms: prior === undefined ? ms : prior*.7 + ms*.3,at:now});
+    }
+    const remaining = headers.get('x-ratelimit-remaining-requests') ?? headers.get('ratelimit-remaining');
+    const retry = parseRetryAfterHeaderMs(headers.get('retry-after'));
+    const reset = headers.get('x-ratelimit-reset-requests') ?? headers.get('ratelimit-reset');
+    const match = reset?.trim().match(/^(\d+(?:\.\d+)?)(ms|s|m)?$/);
+    let delay = retry ?? 0;
+    if (remaining?.trim() === '0' && match) {
+      const value = Number(match[1]);
+      delay = Math.max(delay, match[2] === 'ms' ? value : match[2] === 'm' ? value*60000 :
+        value > 1e9 ? value*1000-now : value*1000);
+    }
+    if (Number.isFinite(delay) && delay>0) this.limitedUntil.set(provider,
+      Math.max(this.limitedUntil.get(provider) ?? 0, now+delay));
+  }
+  blockedStatus(provider: UpstreamProviderId, now:number) {
+    if (this.rapidLimited(provider,now)) return 429;
+    const code = this.records.get(provider)?.lastStatus;
+    return code && [401,402,403,429].includes(code) ? code : 503;
+  }
+  rapidLimited(provider: UpstreamProviderId, now: number) {
+    return (this.limitedUntil.get(provider) ?? 0) > now;
+  }
+  rapidLatency(provider: UpstreamProviderId, vision: boolean, now:number) {
+    const rec = this.rapidSamples.get(provider + (vision ? '/vision' : '/text'));
+    return rec && now >= rec.at && now-rec.at < 300000 ? rec.ms : undefined;
+  }
   readonly rateLimiter: ProviderRateLimiter;
 
   constructor(rateLimiter?: ProviderRateLimiter) {
@@ -1121,7 +1155,9 @@ export async function dispatchMultiProviderChat(params: {
         p === 'nvidia_nim' ||
         p === 'gemini_free' ||
         p === 'cloudflare_ai' ||
-        p === 'groq_free') &&
+        p === 'groq_free' ||
+        (p === 'zai_free' && env.DEEPDIVE_ZAI_VERIFIED === '1' &&
+          !providerBody.tools && !providerBody.tool_choice && !providerBody.response_format)) &&
       Boolean(getProviderApiKey(p, env)),
   );
 
@@ -1141,6 +1177,16 @@ export async function dispatchMultiProviderChat(params: {
   let candidateProviders = isPinned
     ? configured
     : configured.filter((p) => !params.breaker.isOpen(p, nowMs));
+  if (deepdive) {
+    candidateProviders = candidateProviders.filter(p=>!params.breaker.rapidLimited(p,nowMs) && !params.breaker.isOpen(p,nowMs));
+    if (!candidateProviders.length) {
+      const blocked = configured.map(p => params.breaker.blockedStatus(p,nowMs));
+      const status = blocked.includes(429) ? 429 : blocked[0] ?? 503;
+      return { upstreamResp: Response.json({ error: providerFailureMessage(status) },{ status }),
+        lastNetworkErr:null,provider:null,providerTier:'none',upstreamModel:null,
+        failoverCount:0,latencyMs:0,noProvidersConfigured:false };
+    }
+  }
   if (candidateProviders.length === 0) {
     // Half-open probe: prefer nvidia_nim fallback first, otherwise try configured list
     candidateProviders = [...configured]
@@ -1153,7 +1199,7 @@ export async function dispatchMultiProviderChat(params: {
   let rateLimitSpillCount = 0;
   if (!isPinned && candidateProviders.length > 1) {
     const withTokens = candidateProviders.filter((p) => {
-      const keyCount = Math.max(1, getProviderApiKeysAndPool(p, env).keys.length);
+      const keyCount = deepdive ? 1 : Math.max(1, getProviderApiKeysAndPool(p, env).keys.length);
       return rateLimiter.getAvailableTokens(p, nowMs, keyCount) >= 1;
     });
     if (withTokens.length > 0) {
@@ -1183,12 +1229,14 @@ export async function dispatchMultiProviderChat(params: {
   if (rapid && !isPinned && !overrideModel) {
     // Only re-order providers already allowed by account, admin, quota and breaker.
     if (deepdive) {
-      // Measured live on Windows E2E: cloudflare_ai gemma-4 non-thinking (300 RPM, ~484-1450ms)
-      // avoids groq_free qwen/qwen3.8-27b (30 RPM) typing degeneration ("Salom 2222222222222")
-      // and hallucinated element refs, while staying far faster than gemini_free 5.5s 504 timeouts.
-      const ddRank = (p: UpstreamProviderId) =>
-        p === 'cloudflare_ai' ? 3 : p === 'groq_free' ? 2 : p === 'gemini_free' ? 1 : 0;
-      candidateProviders.sort((a, b) => ddRank(b) - ddRank(a));
+      // Preserve the existing initial order. Reorder measured slots only,
+      // so an untried route is never assigned a synthetic latency.
+      const order: UpstreamProviderId[] = ['cloudflare_ai','groq_free','gemini_free','zai_free','nvidia_nim','opencode'];
+      candidateProviders.sort((a,b)=>order.indexOf(a)-order.indexOf(b));
+      const samples = candidateProviders.map((p,i)=>({p,i,ms:params.breaker.rapidLatency(p,!!params.hasImages,nowMs)}))
+        .filter(x=>x.ms!==undefined);
+      const sorted = [...samples].sort((a,b)=>a.ms! - b.ms!);
+      samples.forEach(({i},j)=>{ candidateProviders[i]=sorted[j].p; });
     } else {
       candidateProviders.sort((a, b) => Number(b === 'gemini_free') - Number(a === 'gemini_free'));
     }
@@ -1200,7 +1248,7 @@ export async function dispatchMultiProviderChat(params: {
     const hasMoreProviders = pIdx + 1 < candidateProviders.length;
     const { keys: allKeys, pool } = getProviderApiKeysAndPool(provider, env);
     if (allKeys.length === 0) continue;
-    const keyMultiplier = Math.max(1, allKeys.length);
+    const keyMultiplier = deepdive ? 1 : Math.max(1, allKeys.length);
     const candidateKeys = pool ? pool.getCandidateKeys(allKeys, nowMs) : allKeys;
     if (candidateKeys.length === 0) continue;
     const baseUrl = getProviderBaseUrl(provider, env);
@@ -1264,7 +1312,8 @@ export async function dispatchMultiProviderChat(params: {
       if (params.signal?.aborted) break;
       const remainingAtModel = deadline - Date.now();
       if (remainingAtModel <= 0) break;
-      const usableKeys = candidateKeys.filter((k) => !authFailedKeys.has(k));
+      const allowedKeys = candidateKeys.filter(k => !authFailedKeys.has(k));
+      const usableKeys = deepdive ? allowedKeys.slice(0,1) : allowedKeys;
       if (usableKeys.length === 0) break;
       if (!rateLimiter.tryConsume(provider, params.nowMs ?? Date.now(), 1, keyMultiplier)) {
         rateLimitSpillCount++;
@@ -1451,6 +1500,8 @@ export async function dispatchMultiProviderChat(params: {
             keepAbortWired = checked.response.headers.get('content-type')?.startsWith('text/event-stream') === true;
             pool?.recordSuccess(apiKey);
             params.breaker.recordSuccess(provider, latencyMs);
+            if (deepdive) params.breaker.observeRapid(provider,!!params.hasImages,resp.headers,
+              params.nowMs ?? Date.now(), latencyMs);
             return {
               upstreamResp: checked.response,
               lastNetworkErr: null,
@@ -1487,6 +1538,7 @@ export async function dispatchMultiProviderChat(params: {
             break;
           }
           if (resp.status === 429) {
+            if (deepdive) params.breaker.observeRapid(provider,!!params.hasImages,resp.headers,params.nowMs ?? Date.now());
             pool?.recordFailure(
               apiKey,
               429,

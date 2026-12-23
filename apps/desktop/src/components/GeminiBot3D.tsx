@@ -1,3 +1,4 @@
+import { watchMotion, motionFrame, cancelMotion } from '../lib/motionClock';
 import React, { useEffect, useId, useRef, useState } from 'react';
 
 export type BotShape =
@@ -1139,6 +1140,7 @@ export interface GeminiBot3DProps {
   mood?: BotMood;
   size?: number;
   interactive?: boolean;
+  animateSmall?: boolean;
   turntable?: boolean;
   celebrating?: boolean;
   showFestiveHat?: boolean;
@@ -1147,18 +1149,30 @@ export interface GeminiBot3DProps {
   onClick?: () => void;
 }
 
-export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
+export function eyeGeometry(m: BotFaceMetrics, size: number) {
+  const small = Math.max(0, Math.min(1, (64 - size) / 38));
+  const width = Math.min(2 * (m.eyeSpacingHalf - 2.1), 2 * (17.6 - m.eyeSpacingHalf),
+    (9.45 + 2.8 * small) * m.eyeScale);
+  const height = Math.min((15.1 + 1.9 * small) * m.eyeScale,
+    (m.mouthOffsetY - 1.75) * 2, (m.browOffsetY + .3) * 2);
+  return { width, height };
+}
+
+export const GeminiBot3D: React.FC<GeminiBot3DProps> = React.memo(function GeminiBot3D({
   shape = 'spark',
   finish = 'gemini_spark',
   mood = 'idle',
   size = 128,
-  interactive = false,
+  interactive = false, animateSmall = false,
   celebrating = false,
   showFestiveHat = true,
   className = '',
   label,
   onClick,
-}) => {
+}: GeminiBot3DProps) {
+  const pupils = useRef<Array<SVGGElement | null>>([]);
+  const brows = useRef<SVGGElement>(null);
+  const geometry = eyeGeometry(getBotFaceMetrics(shape), size);
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '');
   const gradId = `botGrad_${uid}`;
   const specId = `botSpec_${uid}`;
@@ -1274,7 +1288,7 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
   const eyeBaseY = metrics.eyeBaseY;
   const leftEyeX = 60 - metrics.eyeSpacingHalf;
   const rightEyeX = 60 + metrics.eyeSpacingHalf;
-  const eyeBaseHalfW = (6.4 * metrics.eyeScale) / 2;
+  const eyeBaseHalfW = geometry.width / 2;
   const visorW = Math.min(
     54,
     Math.max(32, (metrics.eyeSpacingHalf + eyeBaseHalfW + metrics.maxGazeX + 5.6) * 2),
@@ -1300,52 +1314,27 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
               ? 'translate(0, 2.5) rotate(-3 60 22) scale(0.94)'
               : 'translate(0, 0.5) rotate(-4 60 22) scale(0.96)';
 
-  useEffect(() => {
-    const syncMotion = () => {
-      const domReduced =
-        document.documentElement.getAttribute('data-reduced-motion') === 'true';
-      const mqReduced =
-        typeof window.matchMedia === 'function' &&
-        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-      animRef.current.reducedMotion = domReduced || mqReduced;
-    };
-    syncMotion();
-    const obs = new MutationObserver(syncMotion);
-    obs.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ['data-reduced-motion'],
-    });
-    const mq =
-      typeof window.matchMedia === 'function'
-        ? window.matchMedia('(prefers-reduced-motion: reduce)')
-        : null;
-    if (mq) {
-      if (typeof mq.addEventListener === 'function') {
-        mq.addEventListener('change', syncMotion);
-      } else if (typeof mq.addListener === 'function') {
-        mq.addListener(syncMotion);
-      }
-    }
-    return () => {
-      obs.disconnect();
-      if (mq) {
-        if (typeof mq.removeEventListener === 'function') {
-          mq.removeEventListener('change', syncMotion);
-        } else if (typeof mq.removeListener === 'function') {
-          mq.removeListener(syncMotion);
-        }
-      }
-      if (tapTimerRef.current) window.clearTimeout(tapTimerRef.current);
-    };
-  }, []);
+  useEffect(() => () => { if (tapTimerRef.current) window.clearTimeout(tapTimerRef.current); }, []);
 
   useEffect(() => {
     if (!interactive) return;
+    let reset = 0, measured = -Infinity;
+    let rect: DOMRect | undefined;
+    const settle = () => {
+      animRef.current.targetX = animRef.current.targetY = 0;
+      measured = -Infinity;
+    };
     const onMove = (e: PointerEvent) => {
       const svg = svgRef.current;
       if (!svg) return;
       const m = metricsRef.current;
-      const rect = svg.getBoundingClientRect();
+      if (!animRef.current.visible || animRef.current.reducedMotion) return;
+      clearTimeout(reset);
+      reset = window.setTimeout(settle, 1400);
+      if (!rect || performance.now() - measured > 180) {
+        rect = svg.getBoundingClientRect();
+        measured = performance.now();
+      }
       const cx = rect.left + rect.width * 0.5;
       const cy = rect.top + rect.height * 0.5;
       const dx = Math.max(-1, Math.min(1, (e.clientX - cx) / 260));
@@ -1354,7 +1343,14 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
       animRef.current.targetY = clampGaze(dy * m.maxGazeY, m.maxGazeY);
     };
     window.addEventListener('pointermove', onMove, { passive: true });
-    return () => window.removeEventListener('pointermove', onMove);
+    window.addEventListener('blur', settle);
+    document.addEventListener('pointerleave', settle);
+    return () => {
+      clearTimeout(reset);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('blur', settle);
+      document.removeEventListener('pointerleave', settle);
+    };
   }, [interactive]);
 
   useEffect(() => {
@@ -1371,37 +1367,16 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
         return;
       }
       prevMs = performance.now();
-      rafId = requestAnimationFrame(tick);
+      rafId = motionFrame(tick);
     };
     const stopLoop = () => {
       if (rafId) {
-        cancelAnimationFrame(rafId);
+        cancelMotion(rafId);
         rafId = 0;
       }
     };
 
-    const io = new IntersectionObserver(
-      (entries) => {
-        const isVis = entries[0]?.isIntersecting ?? true;
-        animRef.current.visible = isVis;
-        if (isVis) {
-          startLoop();
-        } else {
-          stopLoop();
-        }
-      },
-      { threshold: 0.05 },
-    );
-    io.observe(svg);
 
-    const onVisibility = () => {
-      if (document.hidden) {
-        stopLoop();
-      } else {
-        startLoop();
-      }
-    };
-    document.addEventListener('visibilitychange', onVisibility);
 
     tick = (nowMs: number) => {
       rafId = 0;
@@ -1410,8 +1385,8 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
         return;
       }
       const elapsedMs = nowMs - prevMs;
-      if (!interactive && elapsedMs < 36) {
-        rafId = requestAnimationFrame(tick);
+      if (!st.reducedMotion && !interactive && elapsedMs < 36) {
+        rafId = motionFrame(tick);
         return;
       }
       const dt = Math.min(0.05, Math.max(0.001, elapsedMs / 1000));
@@ -1450,7 +1425,8 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
         gradStop1Ref.current?.setAttribute('stop-color', curPalette.top);
         if (curPalette.mid) gradStop2Ref.current?.setAttribute('stop-color', curPalette.mid);
         gradStop3Ref.current?.setAttribute('stop-color', curPalette.bottom);
-        rafId = requestAnimationFrame(tick);
+        pupils.current.forEach(p => p?.removeAttribute('transform'));
+        brows.current?.removeAttribute('transform');
         return;
       }
 
@@ -1501,8 +1477,8 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
       st.curiosityX = clampGaze(st.curiosityX, gxLim);
       st.curiosityY = clampGaze(st.curiosityY, gyLim);
 
-      let desiredX = Math.abs(st.targetX) > 0.15 ? st.targetX : st.curiosityX;
-      let desiredY = Math.abs(st.targetY) > 0.15 ? st.targetY : st.curiosityY;
+      let desiredX = interactive ? st.targetX : st.curiosityX;
+      let desiredY = interactive ? st.targetY : st.curiosityY;
       if (m === 'sleeping') {
         desiredX = 0;
         desiredY = Math.min(gyLim, 0.9);
@@ -1710,11 +1686,11 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
         shadowRef.current.setAttribute('fill-opacity', sOp);
       }
 
-      const lx = (curLeftEyeX + st.gazeX).toFixed(2);
-      const rx = (curRightEyeX + st.gazeX).toFixed(2);
-      const ly = (curEyeBaseY + st.gazeY).toFixed(2);
-
-      const rightScale = m === 'waiting' ? Math.min(blinkScale, 0.45) : blinkScale;
+      const lx = curLeftEyeX, rx = curRightEyeX, ly = curEyeBaseY;
+      const rightScale = blinkScale;
+      const shift = `translate(${(st.gazeX * .69).toFixed(2)} ${(st.gazeY * .72).toFixed(2)})`;
+      pupils.current.forEach(p => p?.setAttribute('transform', shift));
+      brows.current?.setAttribute('transform', `translate(0 ${((1 - blinkScale) * .75 + st.gazeY * .18).toFixed(2)})`);
       leftEyeGroupRef.current?.setAttribute(
         'transform',
         `translate(${lx}, ${ly}) scale(1, ${blinkScale.toFixed(3)})`,
@@ -1738,17 +1714,46 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
       }
 
       if (!st.reducedMotion && st.visible && !document.hidden) {
-        rafId = requestAnimationFrame(tick);
+        rafId = motionFrame(tick);
       }
     };
 
-    startLoop();
+    let active = false;
+    const tiny = size <= 44 && !animateSmall && !interactive;
+    let hovered = false;
+    const refresh = () => {
+      const st = animRef.current;
+      stopLoop();
+      if (!active || (tiny && !hovered) || st.reducedMotion) {
+        st.targetX = st.targetY = st.gazeX = st.gazeY = 0;
+        const reduced = st.reducedMotion;
+        st.reducedMotion = true;
+        st.visible = true;
+        tick(performance.now());
+        st.visible = active;
+        st.reducedMotion = reduced;
+      } else startLoop();
+    };
+    const enter = () => { hovered = true; refresh(); };
+    const leave = () => { hovered = false; refresh(); };
+    if (tiny) {
+      svg.addEventListener('pointerenter', enter);
+      svg.addEventListener('pointerleave', leave);
+    }
+    const unwatch = watchMotion(svg, (visible, reduced) => {
+      const st = animRef.current;
+      active = visible;
+      st.visible = visible;
+      st.reducedMotion = reduced;
+      if (!tiny || hovered || reduced) refresh();
+    });
     return () => {
       stopLoop();
-      document.removeEventListener('visibilitychange', onVisibility);
-      io.disconnect();
+      unwatch();
+      svg.removeEventListener('pointerenter', enter);
+      svg.removeEventListener('pointerleave', leave);
     };
-  }, [interactive, eyeBaseY, leftEyeX, rightEyeX, visorX, visorW, visorScanW, metrics.maxGazeX, metrics.maxGazeY, metrics.mouthOffsetY]);
+  }, [interactive, animateSmall, size, eyeBaseY, leftEyeX, rightEyeX, visorX, visorW, visorScanW, metrics.maxGazeX, metrics.maxGazeY, metrics.mouthOffsetY]);
 
   const triggerBounce = () => {
     const st = animRef.current;
@@ -1768,14 +1773,14 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
     onClick?.();
   };
 
-  const showDetailedFace = size >= 44;
+  const showDetailedFace = size >= 32;
   const showBlush = size >= 64 && effectiveMood !== 'error';
   const showVisor = size >= 44 && !isGlossyMiniShape && !isPastelMiniFinish && shape !== 'star';
 
   const renderBrows = () => {
     if (!showDetailedFace) return null;
     const browStroke = isLightFinish ? 'rgba(15, 23, 42, 0.52)' : 'rgba(255, 255, 255, 0.72)';
-    const yTop = eyeBaseY - metrics.browOffsetY;
+    const yTop = eyeBaseY - Math.max(metrics.browOffsetY, geometry.height / 2 + 1.9);
     const bw = 4.6 * metrics.eyeScale;
     const lx1 = (leftEyeX - bw).toFixed(2);
     const lx2 = (leftEyeX + bw).toFixed(2);
@@ -1882,47 +1887,21 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
       );
     }
 
-    const baseW = 6.4;
-    const baseH =
-      effectiveMood === 'listening'
-        ? 11.2
-        : effectiveMood === 'working'
-          ? 8.2
-          : effectiveMood === 'thinking'
-            ? 8.8
-            : effectiveMood === 'waiting' && !isLeft
-              ? 7.4
-              : 10.2;
-    const eyeW = baseW * s;
-    const eyeH = baseH * s;
-    const rot = effectiveMood === 'working' ? (isLeft ? -3 : 3) : -2;
-
-    if (!showDetailedFace) {
-      return (
-        <rect
-          x={-eyeW / 2}
-          y={-eyeH / 2}
-          width={eyeW}
-          height={eyeH}
-          rx={eyeW / 2}
-          fill={palette.eyeColor}
-          transform={`rotate(${rot})`}
-        />
-      );
-    }
-
-    const pupilFill = isLightFinish ? '#334155' : '#090E1A';
-    const irisRx = eyeW * 0.5;
-    const irisRy = eyeH * 0.5;
-    const pupilRx = eyeW * 0.24;
-    const pupilRy = Math.max(1.5, eyeH * 0.26);
-
+    const eyeW = geometry.width;
+    const eyeH = geometry.height * (effectiveMood === 'working' ? .81 :
+      effectiveMood === 'thinking' ? .9 : effectiveMood === 'waiting' && !isLeft ? .91 : 1);
+    const clip = uid + side;
     return (
-      <g transform={`rotate(${rot})`}>
-        <ellipse cx={0} cy={0} rx={irisRx} ry={irisRy} fill={palette.eyeColor} />
-        <ellipse cx={eyeW * 0.03} cy={eyeH * 0.03} rx={pupilRx} ry={pupilRy} fill={pupilFill} />
-        <circle cx={-eyeW * 0.16} cy={-eyeH * 0.19} r={eyeW * 0.14} fill={palette.catchlight} />
-        <circle cx={eyeW * 0.15} cy={eyeH * 0.15} r={eyeW * 0.08} fill="#FFFFFF" opacity="0.82" />
+      <g transform={`rotate(${effectiveMood === 'working' ? (isLeft ? -3 : 3) : 0})`}>
+        <clipPath id={clip}><ellipse rx={eyeW / 2} ry={eyeH / 2} /></clipPath>
+        <ellipse rx={eyeW / 2} ry={eyeH / 2} fill={palette.eyeColor} />
+        <g clipPath={`url(#${clip})`}>
+          <g ref={node => { pupils.current[isLeft ? 0 : 1] = node; }}>
+            <ellipse rx={eyeW * .33} ry={eyeH * .345} fill={isLightFinish ? '#243453' : '#080D1B'} />
+            <circle cx={-eyeW * .115} cy={-eyeH * .16} r={eyeW * (size < 44 ? .18 : .14)} fill="#fff" />
+            {size > 55 && <circle cx={eyeW * .15} cy={eyeH * .15} r={eyeW * .08} fill={palette.catchlight} />}
+          </g>
+        </g>
       </g>
     );
   };
@@ -1935,7 +1914,7 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
       <g ref={rightEyeGroupRef} transform={`translate(${rightEyeX}, ${eyeBaseY})`}>
         {renderEyeUnit('right')}
       </g>
-      {renderBrows()}
+      <g ref={brows}>{renderBrows()}</g>
     </>
   );
 
@@ -2441,6 +2420,6 @@ export const GeminiBot3D: React.FC<GeminiBot3DProps> = ({
   }
 
   return svgElement;
-};
+});
 
 export const GeminiBotAvatar = GeminiBot3D;

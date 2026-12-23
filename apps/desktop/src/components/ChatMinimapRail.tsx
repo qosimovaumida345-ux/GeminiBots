@@ -63,36 +63,41 @@ export const ChatMinimapRail: React.FC<Props> = ({
     setActiveGroupIdx((prev) => Math.min(prev, groups.length - 1));
   }, [groups.length]);
 
+  const ids = JSON.stringify(userMessages.map(m => m.id));
   useEffect(() => {
     const container = scrollContainerRef.current;
-    if (!container || userMessages.length === 0) return;
-
-    const computeActive = () => {
-      if (
-        container.scrollTop > 0 &&
-        container.scrollHeight > container.clientHeight + 24 &&
-        container.scrollTop + container.clientHeight >= container.scrollHeight - 28
-      ) {
-        setActiveGroupIdx(Math.max(0, Math.floor((userMessages.length - 1) / 2)));
-        return;
+    if (!container) return;
+    let positions: number[] = [], frame = 0, dirty = true;
+    const update = () => {
+      frame = 0;
+      if (dirty) {
+        const origin = container.getBoundingClientRect().top - container.scrollTop;
+        positions = Array.from(container.querySelectorAll<HTMLElement>('.msg-user[data-msg-id]'),
+          el => el.getBoundingClientRect().top - origin);
+        dirty = false;
       }
-      const cTop = container.getBoundingClientRect().top;
-      const threshold = container.clientHeight * 0.42;
-      let activeUserIdx = 0;
-      const nodes = container.querySelectorAll<HTMLElement>('.msg-user[data-msg-id]');
-      nodes.forEach((el, i) => {
-        const relTop = el.getBoundingClientRect().top - cTop;
-        if (relTop <= threshold) {
-          activeUserIdx = i;
-        }
-      });
-      setActiveGroupIdx(Math.floor(activeUserIdx / 2));
+      const threshold = container.scrollTop + container.clientHeight * .42;
+      let lo = 0, hi = positions.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (positions[mid] <= threshold) lo = mid + 1;
+        else hi = mid;
+      }
+      const end = container.scrollTop > 0 && container.scrollHeight - container.scrollTop - container.clientHeight <= 28;
+      setActiveGroupIdx(Math.max(0, Math.floor(((end ? positions.length : lo) - 1) / 2)));
     };
-
-    computeActive();
-    container.addEventListener('scroll', computeActive, { passive: true });
-    return () => container.removeEventListener('scroll', computeActive);
-  }, [scrollContainerRef, userMessages]);
+    const schedule = () => { if (!frame) frame = requestAnimationFrame(update); };
+    const observer = new ResizeObserver(() => { dirty = true; schedule(); });
+    observer.observe(container);
+    container.querySelectorAll('.msg-user, .msg-assistant, :scope > *').forEach(el => observer.observe(el));
+    schedule();
+    container.addEventListener('scroll', schedule, { passive: true });
+    return () => {
+      cancelAnimationFrame(frame);
+      observer.disconnect();
+      container.removeEventListener('scroll', schedule);
+    };
+  }, [scrollContainerRef, ids, messages.length]);
 
   if (groups.length === 0) return null;
 

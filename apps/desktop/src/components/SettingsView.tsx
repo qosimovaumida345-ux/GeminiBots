@@ -1,3 +1,4 @@
+import { CharacterStudio } from './CharacterStudio';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -135,6 +136,8 @@ interface Props {
   fontMode: 'sans' | 'serif' | 'mono';
   fontSize: string;
   reducedMotion: boolean;
+  winter?: boolean;
+  onWinter?: (enabled: boolean) => void;
   googleAuthStatus: GoogleAuthStatus | null;
   cloudAccount: CloudAccountInfo | null;
   initialAdminTab?: 'plan' | 'users' | 'providers';
@@ -163,7 +166,7 @@ export const SettingsView: React.FC<Props> = ({
   workspaceSystemPrompt,
   fontMode,
   fontSize,
-  reducedMotion,
+  reducedMotion, winter, onWinter,
   googleAuthStatus,
   cloudAccount,
   initialAdminTab,
@@ -2232,6 +2235,10 @@ export const SettingsView: React.FC<Props> = ({
               />
               <span>Reduced motion</span>
             </label>
+            {onWinter && <label style={{ display: 'flex', gap: 6 }}>
+              <input type="checkbox" checked={winter} onChange={e => onWinter(e.target.checked)} />
+              Snow, frost and festive hats
+            </label>}
           </div>
         </div>
 
@@ -2320,6 +2327,7 @@ export const SettingsView: React.FC<Props> = ({
           </div>
           <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
             {t('settings.petCompanionDesc')}
+                  {onTogglePet && <CharacterStudio />}
           </div>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             {onTogglePet && (

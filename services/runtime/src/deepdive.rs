@@ -1,4 +1,4 @@
-//! Single, ephemeral Windows autonomous assistant (DeepDive v1.5.9).
+//! Single, ephemeral Windows autonomous assistant (DeepDive).
 //! Only safe text prefixes stream to the overlay. Actions require complete validated output.
 //! Normal user-requested actions auto-execute via 3-tier independent pointer;
 //! destructive, financial/Robux, and credential/security actions gate on approval.
@@ -214,6 +214,7 @@ fn phase_status_label(phase: &str) -> &'static str {
 
 #[derive(Default)]
 struct Turn {
+    audio_generation: u64,
     timing: Timing,
     id: String,
     action_seq: u64,
@@ -263,6 +264,7 @@ impl Turn {
         let mut status = json!({
             "id": self.id,
             "action_seq": self.action_seq,
+            "revision": *REVISIONS.borrow(),
             "phase": self.phase,
             "orb_state": self.orb_state(),
             "status_label": self.status_label,
@@ -298,9 +300,14 @@ impl Turn {
         }
         self.phase = phase;
         self.status_label = phase_status_label(phase);
+        publish_revision();
     }
 
     fn cancel(&mut self, phase: &'static str, reason: &'static str) {
+        if phase == "stopped" {
+            self.audio_generation = self.audio_generation.wrapping_add(1);
+            AUDIO_CANCEL.send_replace(());
+        }
         if let Some(job) = self.job.take() {
             job.abort()
         }
@@ -334,6 +341,16 @@ impl Turn {
         self.set_phase("executing");
         Ok((p, self.action_seq))
     }
+}
+
+// Only revisions travel through the notifier. Read the matching snapshot
+// under TURN after waking, never hold the mutex across an await.
+static REVISIONS: LazyLock<tokio::sync::watch::Sender<u64>> =
+    LazyLock::new(|| tokio::sync::watch::channel(0).0);
+static AUDIO_CANCEL: LazyLock<tokio::sync::watch::Sender<()>> =
+    LazyLock::new(|| tokio::sync::watch::channel(()).0);
+fn publish_revision() {
+    REVISIONS.send_modify(|n| *n = n.wrapping_add(1));
 }
 
 static TURN: LazyLock<Mutex<Turn>> = LazyLock::new(Default::default);
@@ -2202,7 +2219,7 @@ async fn call_model_step(
                                 if !prefix.is_empty(){
                                     if t.timing.first_answer_ms.is_none(){t.timing.first_answer_ms=t.timing.elapsed();}
                                     t.first_ms.get_or_insert(start.elapsed().as_millis());
-                                    t.answer=prefix;
+                                    if t.answer != prefix { t.answer=prefix; publish_revision(); }
                                 }
                             }
                         }
@@ -2918,7 +2935,11 @@ async fn verify_click_effect(
         }
     };
 
-    abortable_sleep(id, seq, esc, 140).await?;
+    // Check observable state first. A fast focus, title or patch change
+    // can verify the action without waiting for the slow visual fallback.
+    let dispatched = Instant::now();
+    guard(id, seq, esc)?;
+    tokio::task::yield_now().await;
     let (fg1, title1, focus1, patch1, dhash1, _) = probe_once(false).await;
     let first = evaluate_click_probe_diff(
         pre,
@@ -2929,29 +2950,13 @@ async fn verify_click_effect(
         dhash1,
     );
     if first.verified {
-        let captured_frame = if pre.frame_dhash.is_some() {
-            let captured_at = Instant::now();
-            capture_full_screen(target_hwnd).await.map(|frame| {
-                let dhash = desktop::compute_jpeg_dhash(&frame.data_url);
-                (frame, dhash, captured_at)
-            })
-        } else {
-            None
-        };
-        let post_dhash = captured_frame.as_ref().and_then(|(_, d, _)| *d);
-        let post_frame = captured_frame.map(|(f, _, ts)| (fg1, f, ts));
-        return Ok((
-            ClickVerifyOutcome {
-                verified: first.verified,
-                detail: first.detail,
-                post_fg_hwnd: fg1,
-                post_frame_dhash: post_dhash,
-            },
-            post_frame,
-        ));
+        guard(id, seq, esc)?;
+        return Ok((first, None));
     }
 
-    abortable_sleep(id, seq, esc, 280).await?;
+    let remaining = 420_u64.saturating_sub(dispatched.elapsed().as_millis() as u64);
+    abortable_sleep(id, seq, esc, remaining).await?;
+    guard(id, seq, esc)?;
     let (fg2, title2, focus2, patch2, dhash2, post_frame2) = probe_once(true).await;
     let mut second = evaluate_click_probe_diff(
         pre,
@@ -3021,6 +3026,9 @@ impl RecentClickTracker {
             let same_screen = match (cmp_dhash, frame_dhash) {
                 (Some(a), Some(b)) => desktop::hamming_u64(a, b) <= 3,
                 (None, None) => true,
+                // An early semantic confirmation has no fresh screen hash.
+                // Treat it conservatively for a repeated ref or nearby click.
+                (None, Some(_)) if c.verified => true,
                 _ => false,
             };
             if !same_screen {
@@ -3689,6 +3697,8 @@ async fn dispatch_verified_click(
     p: &Proposal,
     esc: u64,
 ) -> Result<StepExecResult> {
+    #[cfg(windows)]
+    let cursor_before = native::physical_cursor();
     let by_coords = parse_norm_xy(p).is_some();
     let loc_label = resolve_click_target_label(p, scope);
 
@@ -3716,6 +3726,7 @@ async fn dispatch_verified_click(
     // Coordinates refer to the captured monitor. Only snap when strictly inside a small
     // matching interactive control so clicks never jump to an unrelated sibling.
     ensure!(scope.profile.is_empty(), "target changed: browser ref required");
+    let mut exact: Option<([i32;4],String)> = None;
     let (px, py) = if let Some((nx, ny)) = parse_norm_xy(p) {
         let (rx, ry) =
             norm1000_to_physical_px(nx, ny, scope.mon_x, scope.mon_y, scope.mon_w, scope.mon_h);
@@ -3734,6 +3745,9 @@ async fn dispatch_verified_click(
                 && original["bounds"] == json!([el.left, el.top, el.right, el.bottom]),
             "element changed"
         );
+        if p.action == "click" {
+            exact = Some(([el.left,el.top,el.right,el.bottom], el.name.clone()));
+        }
         (el.center_x, el.center_y)
     };
 
@@ -3761,7 +3775,7 @@ async fn dispatch_verified_click(
                 desktop::bring_window_to_foreground_for_input(hit)
             }).await?;
             ensure!(activated && native::is_foreground_hwnd(hit), "target changed: focus");
-            abortable_sleep(id, seq, esc, 70).await?;
+            guard(id,seq,esc)?;
         }
     }
 
@@ -3769,6 +3783,7 @@ async fn dispatch_verified_click(
         let mut t = turn();
         ensure!(t.id == id && t.action_seq == seq && t.phase == "executing", "stale");
         t.suppress_overlay_pointer = true;
+        publish_revision();
         t.cursor_px = None;
         t.ai_cursor = None;
         t.click_at_ms = 0;
@@ -3787,10 +3802,37 @@ async fn dispatch_verified_click(
             && current_title == title && native::verify_point_belongs_to_hwnd(hit, px, py),
         "target changed: focus or occlusion changed"
     );
-    // Exactly one physical dispatch. A queued PostMessage is not proof of a click.
-    if shell {
+    #[cfg(windows)]
+    let semantic = if let Some((bounds, name)) = exact.filter(|_| !shell) {
+        let turn_id = id.to_owned();
+        let budget = Duration::from_millis(800);
+        let began = Instant::now();
+        let job = tokio::task::spawn_blocking(move || {
+            guard(&turn_id,seq,esc)?;
+            native::click_exact_ref(hit,bounds,&name,|| {
+                ensure!(began.elapsed() < budget, "stale");
+                guard(&turn_id,seq,esc)
+            })
+        });
+        let joined = tokio::time::timeout(budget, job).await
+            .map_err(|_| anyhow!("unverified"))?;
+        let outcome = joined?;
+        outcome?
+    } else { false };
+    #[cfg(not(windows))]
+    let semantic = false;
+    // Dispatch once. Unsupported patterns alone permit the guarded fallback.
+    if !semantic {
+      guard(id,seq,esc)?;
+      #[cfg(windows)]
+      ensure!(cursor_before.is_some() && cursor_before == native::physical_cursor(),
+          "cancelled: physical cursor moved before dispatch");
+      ensure!(native::verify_point_belongs_to_hwnd(hit, px, py), "target changed");
+      if shell {
         let action = p.action.clone();
+        let turn_id = id.to_owned();
         tokio::task::spawn_blocking(move || {
+            guard(&turn_id,seq,esc)?;
             ensure!(native::verify_point_belongs_to_hwnd(hit, px, py), "target changed");
             desktop::send_mouse_action_atomic_restore(px, py, &action)
         }).await??;
@@ -3804,6 +3846,7 @@ async fn dispatch_verified_click(
             "real_mouse": true, "restore_cursor": true,
             "keep_focus": true, "skip_screenshot": true
         })).await?;
+      }
     }
     let click_ms = native::now_epoch_ms_u64();
     // Do NOT expose cursor_px / click_at_ms before verify_click_effect completes,
@@ -3817,6 +3860,7 @@ async fn dispatch_verified_click(
         t.cursor_px = Some([px, py]);
         t.had_pointer = true;
         t.click_at_ms = click_ms;
+        publish_revision();
     }
     Ok(StepExecResult {
         verified: outcome.verified,
@@ -4677,6 +4721,7 @@ async fn plan_and_run_loop(
             t.subject = subject.clone();
             if suppress_ptr {
                 t.suppress_overlay_pointer = true;
+        publish_revision();
                 t.ai_cursor = None;
                 t.cursor_px = None;
                 t.click_at_ms = 0;
@@ -5336,6 +5381,13 @@ async fn process(state: AppState, b: Value) -> Result<Value> {
     let op = field("op");
     let id = field("id");
     match op.as_str() {
+        "cancel_audio" => {
+            let mut t = turn();
+            ensure!(!id.is_empty() && t.id == id, "stale");
+            t.audio_generation = t.audio_generation.wrapping_add(1);
+            AUDIO_CANCEL.send_replace(());
+            return Ok(json!({"phase": t.phase}));
+        }
         "prepare_stt" => {
             #[cfg(windows)]
             {
@@ -5364,6 +5416,21 @@ async fn process(state: AppState, b: Value) -> Result<Value> {
             return Ok(json!({"phase":"ready"}));
         }
         "status" => {
+            if let Some(after) = b["after_revision"].as_u64() {
+                let mut events = REVISIONS.subscribe();
+                let unchanged = *events.borrow_and_update() == after;
+                let running = {
+                    let t = turn();
+                    t.id == id && matches!(t.phase, "thinking" | "executing")
+                };
+                if unchanged && !id.is_empty() && running {
+                    let _ = tokio::time::timeout(Duration::from_millis(650), events.changed()).await;
+                }
+                let t = turn();
+                if t.id == id && matches!(t.phase, "thinking" | "executing") {
+                    return Ok(t.status());
+                }
+            }
             let mem_count = state.db.count_deepdive_memory().unwrap_or(0);
             let has_vp = state
                 .db
@@ -5595,6 +5662,12 @@ async fn process(state: AppState, b: Value) -> Result<Value> {
         "audio" | "start" | "voice_turn" => {
             let mut timing=Timing { start:Some(Instant::now()), ..Default::default() };
             let listen_only = op == "audio" && b["listen_only"] == true;
+            let mut cancellation = AUDIO_CANCEL.subscribe();
+            let audio_generation = turn().audio_generation;
+            let audio_current = || {
+                let t = turn();
+                t.id == id && t.audio_generation == audio_generation
+            };
             let (input, source, prefetched_frame) = if op == "start" {
                 (field("text"), field("source"), None)
             } else {
@@ -5632,7 +5705,7 @@ async fn process(state: AppState, b: Value) -> Result<Value> {
             timing.encode_ms=ms("encode_ms");
             timing.prepare_ms=b["prepare_ms"].as_u64().map(|ms| ms.min(60000));
             // Cloud STT is primary when online, so upload_bytes accurately reflects the audio sent.
-            timing.upload_bytes = clip.len();
+            timing.upload_bytes = if listen_only { 0 } else { clip.len() };
             let format=match b["format"].as_str(){Some("ogg")=>"ogg",Some("wav")|None=>"wav",_=>bail!("unclear format")};
             if op == "voice_turn" || listen_only {
                 #[cfg(not(test))]
@@ -5665,6 +5738,17 @@ async fn process(state: AppState, b: Value) -> Result<Value> {
                 })
             });
             let transcribe = async {
+                if listen_only {
+                    #[cfg(windows)]
+                    {
+                        ensure!(format == "wav", "stt_unavailable");
+                        let root = state.db.path.parent().ok_or_else(|| anyhow!("stt_unavailable"))?;
+                        ensure!(crate::local_stt::prepare_if_cached(root, &spoken).await, "stt_unavailable");
+                        return crate::local_stt::transcribe(&clip, &spoken).await;
+                    }
+                    #[cfg(not(windows))]
+                    bail!("stt_unavailable");
+                }
                 let cloud_res = tokio::time::timeout(
                     Duration::from_millis(8500),
                     crate::voice::transcribe_with_languages(
@@ -5712,14 +5796,12 @@ async fn process(state: AppState, b: Value) -> Result<Value> {
                 }
             };
             tokio::pin!(transcribe);
-            let response = loop {
-                tokio::select! {
-                    result = &mut transcribe => break result,
-                    _ = sleep(Duration::from_millis(50)) => ensure!(turn().id == id, "stale"),
-                }
-            };
+            let response = tokio::select! {
+                    result = &mut transcribe => result,
+                    _ = cancellation.changed() => bail!("stale"),
+                };
             timing.stt_ms = Some(start.elapsed().as_millis());
-            ensure!(turn().id == id, "stale");
+            ensure!(audio_current(), "stale");
             let r = match response {
                 Ok(result) => result,
                 Err(e) => {
@@ -5736,6 +5818,7 @@ async fn process(state: AppState, b: Value) -> Result<Value> {
                     .collect(),
             );
             if listen_only {
+                ensure!(audio_current(), "stale");
                 // No screen capture, plan, history mutation or interruption.
                 // Unaddressed speech is discarded here, even before WebView IPC.
                 let follow_up = addressed_follow_up(&r.text)
@@ -5774,7 +5857,7 @@ async fn process(state: AppState, b: Value) -> Result<Value> {
                 .is_some();
             let mut t = turn();
             ensure!(
-                id == t.id && !matches!(t.phase, "executing" | "thinking" | "approval"),
+                id == t.id && audio_generation == t.audio_generation && !matches!(t.phase, "executing" | "thinking" | "approval"),
                 "stale"
             );
             ensure!(t.count < MAX_REQUEST_BUDGET, "budget");

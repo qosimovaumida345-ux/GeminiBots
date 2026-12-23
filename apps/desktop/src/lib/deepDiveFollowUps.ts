@@ -68,13 +68,12 @@ export class DeepDiveFollowUps {
     context?: FollowUpContext,
   ) {
     this.commands = this.commands.filter(item => item.expires > Date.now());
-    if (this.pending >= 3 || this.commands.length >= 3) return;
+    if (this.pending + this.commands.length >= 3) return;
     const { signal } = this.controller;
-    const expires = Date.now() + FOLLOW_UP_TTL_MS;
     const capturedContext = context ? { hwnd: context.hwnd, title: context.title } : undefined;
     this.pending++;
     this.tail = this.tail.then(async () => {
-      if (signal.aborted || Date.now() >= expires) return;
+      if (signal.aborted) return;
       const r: DiveState = await client.deepDive('audio', { ...payload, listen_only: true }, signal);
       if (signal.aborted) return;
       if (r.reason && ['login_401', 'limit_429', 'deepdive_limit', 'budget', 'stt_unavailable'].includes(r.reason)) {
@@ -83,8 +82,8 @@ export class DeepDiveFollowUps {
       }
       const text = r.text?.trim();
       this.commands = this.commands.filter(item => item.expires > Date.now());
-      if (!text || this.commands.length >= 3 || Date.now() >= expires) return;
-      this.commands.push({ text, expires, context: capturedContext });
+      if (!text || this.commands.length >= 3) return;
+      this.commands.push({ text, expires: Date.now() + FOLLOW_UP_TTL_MS, context: capturedContext });
       onReady();
     }).catch(() => {
       if (!signal.aborted) onFailure('unverified');
