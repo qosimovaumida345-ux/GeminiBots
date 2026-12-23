@@ -46,7 +46,8 @@ export function useCompanionSurface(active:boolean, config:CharacterSettings, dr
       if (canvas && mask) {
         const r=canvas.getBoundingClientRect();
         anchor=Math.round(d*(r.y+r.height*.735));
-        mask.forEach(row=>add(r,row));
+        if(canvas.dataset.orbiting==='true') add(r);
+        else mask.forEach(row=>add(r,row));
       } else {
         const body=stage.querySelector('.pet-character-wrap');
         if (body) add(body.getBoundingClientRect());

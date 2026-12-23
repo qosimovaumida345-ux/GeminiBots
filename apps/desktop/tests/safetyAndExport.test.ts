@@ -26,6 +26,23 @@ import {
   mapPetMood,
 } from '../src/components/PetCompanion';
 import { normalizeMemoryEntry, normalizePreviewResponse } from '../src/lib/runtime';
+import { characterSize, CHARACTER_CLIPS } from '../src/components/CharacterStudio';
+
+describe('AUTO companion sizing and real clips', () => {
+  it('bounds size, rejects invalid numeric sizes, and rounds zoom', () => {
+    expect(characterSize(-200)).toBe(104);
+    expect(characterSize(900)).toBe(300);
+    expect(characterSize(221.7)).toBe(222);
+    expect(characterSize(Number.NaN)).toBe(224);
+    expect(characterSize(Number.POSITIVE_INFINITY)).toBe(224);
+  });
+  it('exposes only clips in the bundled GLB', () => {
+    const asset=fs.readFileSync(path.resolve(process.cwd(),'public/companions/B1-AUTO.glb'));
+    const doc=JSON.parse(asset.subarray(20,20+asset.readUInt32LE(12)).toString('utf8'));
+    const clips=new Set(doc.animations.map((clip: {name:string})=>clip.name));
+    expect(CHARACTER_CLIPS.every(clip=>clips.has(clip))).toBe(true);
+  });
+});
 
 describe('Safety Guard: secrets, placeholders & unverified relative paths', () => {
   it('flags exposed API keys with redaction and placeholder tokens', () => {

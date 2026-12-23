@@ -1364,6 +1364,9 @@ fn companion_surface(window: WebviewWindow, placement: String, anchor: i32, walk
                      regions: Option<Vec<[i32; 4]>>, hide_full: bool) -> Result<[bool; 3], String> {
     if window.label() != "pet" { return Err("Pet only".into()); }
     let visible = window.is_visible().unwrap_or(false);
+    if PET_DRAG_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+        return Ok([visible, false, false]);
+    }
     #[cfg(windows)]
     {
         use std::ffi::c_void;
@@ -1448,6 +1451,86 @@ fn companion_surface(window: WebviewWindow, placement: String, anchor: i32, walk
     }
     #[cfg(not(windows))]
     Ok([visible,false,false])
+}
+
+// Separate the companion's own-window drag from WebView pointer capture;
+// changing Win32 hit-test regions while moving can otherwise end the drag.
+static PET_DRAG_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[tauri::command]
+fn resize_pet_window(window: WebviewWindow, size: u32, auto: bool) -> Result<(), String> {
+    if window.label() != "pet" { return Err("Pet only".into()); }
+    if PET_DRAG_ACTIVE.load(std::sync::atomic::Ordering::Acquire) { return Ok(()); }
+    let Some(mon) = window.current_monitor().map_err(|_| "Monitor unavailable")? else { return Ok(()) };
+    let scale=mon.scale_factor();
+    let work=mon.work_area();
+    let old=window.outer_size().map_err(|_| "Pet size unavailable")?;
+    let at=window.outer_position().map_err(|_| "Pet position unavailable")?;
+    let height=if auto { size.clamp(104,300)+110 } else {264};
+    let width=if auto { 280u32.max((size.clamp(104,300) as f64*0.83).ceil() as u32+24) } else {260};
+    let w=((width as f64*scale).round() as u32).min(work.size.width);
+    let h=((height as f64*scale).round() as u32).min(work.size.height);
+    if w==old.width && h==old.height { return Ok(()); }
+    let x=(at.x+(old.width as i32-w as i32)/2).clamp(work.position.x,work.position.x+work.size.width.saturating_sub(w) as i32);
+    let y=(at.y+old.height as i32-h as i32).clamp(work.position.y,work.position.y+work.size.height.saturating_sub(h) as i32);
+    window.set_size(tauri::PhysicalSize::new(w,h)).map_err(|_| "Pet resize failed")?;
+    window.set_position(PhysicalPosition::new(x,y)).map_err(|_| "Pet reposition failed")?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn drag_pet_window(window: WebviewWindow) -> Result<(), String> {
+    if window.label() != "pet" { return Err("Pet only".into()); }
+    #[cfg(windows)]
+    {
+        use std::sync::atomic::Ordering;
+        #[derive(Default, Clone, Copy)]
+        #[repr(C)]
+        struct Point { x: i32, y: i32 }
+        #[link(name="user32")]
+        extern "system" {
+            fn GetCursorPos(point: *mut Point) -> i32;
+            fn GetAsyncKeyState(key: i32) -> i16;
+        }
+        if unsafe { GetAsyncKeyState(1) } >= 0 { return Ok(()); }
+        if PET_DRAG_ACTIVE.swap(true, Ordering::AcqRel) { return Ok(()); }
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) { PET_DRAG_ACTIVE.store(false, Ordering::Release); }
+        }
+        let _guard = Reset;
+        let mut start = Point::default();
+        if unsafe { GetCursorPos(&mut start) } == 0 { return Err("Cursor unavailable".into()); }
+        let origin = window.outer_position().map_err(|_| "Pet position unavailable")?;
+        let mut last = origin;
+        let started = std::time::Instant::now();
+        while unsafe { GetAsyncKeyState(1) } < 0
+            && started.elapsed().as_secs() < 60
+            && window.is_visible().unwrap_or(false)
+        {
+            let mut pos = Point::default();
+            if unsafe { GetCursorPos(&mut pos) } == 0 { break; }
+            let next = PhysicalPosition::new(
+                origin.x.saturating_add(pos.x.saturating_sub(start.x)),
+                origin.y.saturating_add(pos.y.saturating_sub(start.y)),
+            );
+            if next != last {
+                // Move only this companion window, never the user's cursor.
+                window.set_position(next).map_err(|_| "Pet drag failed")?;
+                last = next;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+        }
+        if unsafe { GetAsyncKeyState(1) } >= 0 {
+            finish_pet_drag(window).await?;
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        window.start_dragging().map_err(|e| e.to_string())
+    }
 }
 
 #[tauri::command]
@@ -2216,6 +2299,8 @@ pub fn run() {
             get_runtime_connection,
             open_main_window,
             companion_surface,
+            resize_pet_window,
+            drag_pet_window,
             finish_pet_drag,
             set_pet_visible,
             is_pet_visible,

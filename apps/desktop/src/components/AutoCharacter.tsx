@@ -8,7 +8,7 @@ import { watchMotion, motionFrame, cancelMotion } from '../lib/motionClock';
 const gestures = ['Wave','Nod','Shake','Reach','Point','Stretch','Crouch','Jump','Turn','CrossLegs','Celebrate','Run','Laugh','Shy','Confused','Sad','Surprised','Worried','Frustrated','Determined','Delighted','Relaxed'] as const;
 type Props = {
   config: CharacterSettings; mood: string; celebrating: boolean; dragging: boolean;
-  speaking: boolean; viseme: string; seated: boolean; walking: boolean; reply: string;
+  speaking: boolean; viseme: string; mouthLevel: React.MutableRefObject<number | null>; seated: boolean; walking: boolean; reply: string;
   fallback: React.ReactNode;
 };
 let owner: HTMLCanvasElement | null = null;
@@ -40,6 +40,7 @@ export default function AutoCharacter(props: Props) {
   latest.current = props;
   const [failed, fail] = useState(false);
   const { model, size, economy, movement } = props.config;
+  const orbit = useRef({ angle: 0, target: 0, pointer: -1, x: 0 });
   useEffect(() => {
     const canvas = ref.current;
     if (!canvas || owner) return;
@@ -51,12 +52,40 @@ export default function AutoCharacter(props: Props) {
     let impulse = 0;
     let x = 0, y = 0, lookX = 0, lookY = 0, lastMove = 0;
     let unwatch: (() => void) | undefined;
+    let redraw: (()=>void) | undefined, resizeObserver: ResizeObserver | undefined;
+    const dragView = orbit.current;
+    const down = (e: PointerEvent) => {
+      if(e.button !== 2 && e.button !== 1) return;
+      e.preventDefault(); e.stopPropagation();
+      if(e.button===1) {dragView.target=0; redraw?.(); return;}
+      dragView.pointer=e.pointerId; dragView.x=e.clientX;
+      canvas.dataset.orbiting='true';
+      canvas.setPointerCapture(e.pointerId);
+    };
+    const endView = (e: PointerEvent) => {
+      if(dragView.pointer!==e.pointerId) return;
+      dragView.pointer=-1;
+      delete canvas.dataset.orbiting;
+      if(canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
+    };
+    const noMenu = (e: Event) => e.preventDefault();
     const point = (e: PointerEvent) => {
       const rect = canvas.getBoundingClientRect();
       x = Math.max(-1,Math.min(1,(e.clientX-rect.left)/rect.width*2-1));
       y = Math.max(-1,Math.min(1,(e.clientY-rect.top)/rect.height*2-1));
       if (latest.current.dragging) impulse = THREE.MathUtils.clamp(impulse + e.movementX * .014,-1,1);
       lastMove = performance.now();
+      if (dragView.pointer===e.pointerId) {
+        if (!(e.buttons&2)) { endView(e); return; }
+        dragView.target += (e.clientX-dragView.x)*.018;
+        // Normalize both values together to retain the shortest eased rotation.
+        if(Math.abs(dragView.target)>Math.PI*4) {
+          const turns=Math.trunc(dragView.target/(Math.PI*2))*Math.PI*2;
+          dragView.target-=turns; dragView.angle-=turns;
+        }
+        dragView.x=e.clientX;
+        redraw?.();
+      }
     };
     const clear = () => { x = y = 0; };
     const start = async () => {
@@ -79,12 +108,14 @@ export default function AutoCharacter(props: Props) {
       });
       const gltf = await loader.parseAsync(bytes,'');
       if (abort.signal.aborted) { dispose(gltf.scene); return; }
-      scene = gltf.scene;
+      const character = gltf.scene;
+      scene = new THREE.Scene();
+      scene.add(character);
       if (model==='B1') {
         const body=scene.getObjectByProperty('isSkinnedMesh',true);
         if (!body?.material?.map?.image) throw Error('Missing B1 diffuse texture');
       }
-      const box = new THREE.Box3().setFromObject(scene);
+      const box = new THREE.Box3().setFromObject(character);
       const height = box.max.y-box.min.y;
       if (!Number.isFinite(height) || height < .001) throw Error('Invalid model bounds');
       const center = box.getCenter(new THREE.Vector3());
@@ -98,7 +129,8 @@ export default function AutoCharacter(props: Props) {
       scene.add(light);
       renderer = new THREE.WebGLRenderer({canvas,alpha:true,antialias:!economy,powerPreference:'low-power'});
       renderer.setPixelRatio(Math.min(devicePixelRatio,economy ? 1.25 : 2));
-      renderer.setSize(Math.round(size*.83),size,false);
+      let renderedSize = latest.current.config.size;
+      renderer.setSize(Math.round(renderedSize*.83),renderedSize,false);
       mixer = new THREE.AnimationMixer(scene);
       const clips = new Map<string,any>(gltf.animations.map((a:any) => [a.name,a]));
       const faces: any[] = [];
@@ -114,7 +146,7 @@ export default function AutoCharacter(props: Props) {
           side:bone.name.endsWith('L') ? 1 : -1});
       });
       const restore = new THREE.Quaternion();
-      let tracked = false, previous = '';
+      let tracked = false, previous = '', previewNonce = 0;
       const thumb = document.createElement('canvas');
       thumb.width=32; thumb.height=44;
       const mask = thumb.getContext('2d',{willReadFrequently:true});
@@ -131,6 +163,14 @@ export default function AutoCharacter(props: Props) {
         const sleep = p.mood==='sleeping';
         const cmd = lastReply !== p.reply ? gesture(p.reply) : '';
         lastReply = p.reply;
+        if(p.config.previewNonce!==previewNonce) {
+          previewNonce=p.config.previewNonce;
+          const preview=p.config.previewClip;
+          if(Date.now()-previewNonce<3000 && clips.has(preview)) {
+            transition=preview;
+            until=now+Math.min(5500,Math.max(1500,(clips.get(preview)?.duration||2)*1000));
+          }
+        }
         if (wasHeld && !p.dragging || wasSleeping && !sleep || wasSeated && !p.seated || cmd) {
           transition = wasHeld ? 'Land' : wasSleeping ? 'Wake' : wasSeated ? 'Stand' : cmd;
           until = now + 1950;
@@ -188,11 +228,27 @@ export default function AutoCharacter(props: Props) {
           weights[(lookX>0?'LookLeft':'LookRight')+side] = sleep ? 0 : Math.abs(lookX)*(1-lid);
           weights[(lookY>0?'LookDown':'LookUp')+side] = sleep ? 0 : Math.abs(lookY)*(1-lid);
         }
-        if (p.speaking && !freeze && /^[AIUEO]$/.test(p.viseme)) weights[p.viseme] = .82;
+        if (p.speaking && !freeze) {
+          const level=p.mouthLevel.current;
+          if(level!==null) weights.A = Math.max(0,Math.min(1,level))*.90;
+          else if(/^[AIUEO]$/.test(p.viseme)) weights[p.viseme] = .82;
+        }
         for (const f of faces) for (const [key,index] of Object.entries(f.morphTargetDictionary)) {
           const i = Number(index);
           f.morphTargetInfluences[i] += ((weights[key] || 0) - f.morphTargetInfluences[i]) * (key.startsWith('Blink') ? 1 : ease);
         }
+        if(renderedSize!==p.config.size) {
+          renderedSize=p.config.size;
+          renderer.setSize(Math.round(renderedSize*.83),renderedSize,false);
+          nextMask=0;
+        }
+        // Orbit the camera around the model without rotating the rig or its
+        // lights; this keeps desktop/window anchoring intact.
+        dragView.angle += (dragView.target-dragView.angle)*(freeze ? 1 : 1-Math.exp(-13*dt));
+        const radius=height*3;
+        camera.position.x=center.x+radius*Math.sin(dragView.angle);
+        camera.position.z=center.z+radius*Math.cos(dragView.angle);
+        camera.lookAt(center.x,camera.position.y,center.z);
         renderer.render(scene,camera);
         if (mask && (freeze || now >= nextMask)) {
           updateMask(canvas,mask);
@@ -203,12 +259,23 @@ export default function AutoCharacter(props: Props) {
         if (now-last >= (economy || !latest.current.speaking && !latest.current.dragging ? 32 : 15)) render(now);
         frame = motionFrame(tick);
       };
+      let manualOnly=false, active=true;
+      redraw=()=>{if(manualOnly && active) render(performance.now(),true);};
+      resizeObserver=new ResizeObserver(()=>{ redraw?.(); });
+      resizeObserver.observe(canvas);
+      canvas.addEventListener('pointerdown',down);
+      canvas.addEventListener('pointerup',endView);
+      canvas.addEventListener('pointercancel',endView);
+      canvas.addEventListener('lostpointercapture',endView);
+      canvas.addEventListener('contextmenu',noMenu);
       window.addEventListener('pointermove',point,{passive:true});
       document.addEventListener('pointerleave',clear);
-      unwatch = watchMotion(canvas,(active,reduced)=>{
+      unwatch = watchMotion(canvas,(visible,reduced)=>{
         cancelMotion(frame);
+        active=visible;
+        manualOnly=reduced || !movement;
         if (!active) { clear(); return; }
-        if (reduced || !movement) render(performance.now(),true);
+        if (manualOnly) render(performance.now(),true);
         else frame = motionFrame(tick);
       });
     };
@@ -217,6 +284,14 @@ export default function AutoCharacter(props: Props) {
       owner = null;
       abort.abort();
       unwatch?.();
+      resizeObserver?.disconnect();
+      canvas.removeEventListener('pointerdown',down);
+      canvas.removeEventListener('pointerup',endView);
+      canvas.removeEventListener('pointercancel',endView);
+      canvas.removeEventListener('lostpointercapture',endView);
+      canvas.removeEventListener('contextmenu',noMenu);
+      dragView.pointer=-1;
+      delete canvas.dataset.orbiting;
       cancelMotion(frame);
       window.removeEventListener('pointermove',point);
       document.removeEventListener('pointerleave',clear);
@@ -225,10 +300,10 @@ export default function AutoCharacter(props: Props) {
       renderer?.dispose();
 
     };
-  }, [model,size,economy,movement,failed, !movement && props.seated]);
+  }, [model,economy,movement,failed, !movement && props.seated]);
   if (failed) return <div role="alert" style={{textAlign:'center'}}>
     {props.fallback}
     <button type="button" className="pet-macro-btn" onClick={()=>fail(false)}>Retry AUTO 3D</button>
   </div>;
-  return <canvas aria-label="AUTO" ref={ref} style={{height:size,width:Math.round(size*.83),touchAction:'none'}}/>;
+  return <canvas title="Left drag: move · Right drag: rotate · Wheel: resize · Middle click: reset view" aria-label="AUTO" ref={ref} style={{height:size,width:Math.round(size*.83),touchAction:'none'}}/>;
 }

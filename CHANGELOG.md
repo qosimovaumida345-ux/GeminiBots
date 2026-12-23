@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.6.2] - 2026-12-23
+
+### Added
+- AUTO now supports right-drag 3D inspection with damped rotation, middle-click reset, mouse-wheel resizing without reloading the model, and a preview selector for its real animation clips. Audio energy uses adaptive, smoothed lip motion. No new paid provider or asset download.
+
+### Fixed
+- AUTO desktop companion dragging now moves its own native Windows window directly while the left button is held. WebView pointer capture and hit-mask or placement updates no longer interrupt the move. The window remains bounded to the work area after drop.
+
+
 ## [1.6.1] - 2026-12-23
 
 ### Desktop

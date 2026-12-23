@@ -1,9 +1,15 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { StudioSelect } from './StudioSelect';
 
 const storageKey = 'minis.character.1';
+export const CHARACTER_MIN_SIZE = 104;
+export const CHARACTER_MAX_SIZE = 300;
+export function characterSize(value: number) {
+  return Math.round(Math.max(CHARACTER_MIN_SIZE, Math.min(CHARACTER_MAX_SIZE, Number.isFinite(value) ? value : 224)));
+}
+export const CHARACTER_CLIPS = ['Idle','Wave','Nod','Shake','Celebrate','Reach','Point','Stretch','Walk','Run','Sit','Crouch','Jump','Sleep','Think','Listen','Speak','PickedUp','Land','Turn','Wake','Stand','CrossLegs'] as const;
 const defaults = {
-  model: 'B1', revision: 0, size: 156, economy: true, quiet: false, voice: '', language: 'uz',
+  model: 'B1', revision: 0, size: 224, previewClip: 'Wave', previewNonce: 0, economy: true, quiet: false, voice: '', language: 'uz',
   rate: 1, position: 'free', seat: 'swing', movement: true, fullscreen: true, personality: 'calm',
 };
 export type CharacterSettings = typeof defaults;
@@ -16,7 +22,7 @@ export function readCharacter(): CharacterSettings {
     }
     // Older profiles can contain Custom. Leave their IndexedDB data intact.
     if (options.model !== 'Spark') options.model = 'B1';
-    options.size = Math.max(104, Math.min(172, options.size));
+    options.size = characterSize(options.size);
     options.rate = Math.max(.7, Math.min(1.4, options.rate));
     return options;
   } catch { return defaults; }
@@ -28,11 +34,14 @@ export function useCharacter() {
     window.addEventListener('storage', changed);
     return () => window.removeEventListener('storage', changed);
   }, []);
-  return [settings, (patch: Partial<CharacterSettings>) => {
-    const next = { ...settings, ...patch };
+  const patch = useCallback((changes: Partial<CharacterSettings>) => {
+    // Read the latest stored state, including rapid wheel input and other windows.
+    const next = { ...readCharacter(), ...changes };
+    next.size = characterSize(next.size);
     localStorage.setItem(storageKey, JSON.stringify(next));
     set(next);
-  }] as const;
+  }, []);
+  return [settings, patch] as const;
 }
 
 // Only GLB 2 files using the embedded companion clip convention. Never resolve
@@ -70,7 +79,11 @@ export function CharacterStudio() {
       {select('Placement','position',['free','taskbar','window'])}
       {s.position==='window' && select('Seated legs','seat',['swing','crossed'])}
       {select('Gestures','personality',['calm','playful','reserved'])}
-      <label>Height · {s.size}px <input type="range" min={104} max={172} value={s.size} onChange={e=>patch({size:+e.target.value})}/></label>
+      {s.model==='B1' && <div>Preview animation<StudioSelect ariaLabel="Preview animation" value={s.previewClip}
+        onChange={value=>patch({previewClip:value})} options={CHARACTER_CLIPS.map(value=>({value,label:value}))}/>
+        <button type="button" className="pill-btn" onClick={()=>patch({previewNonce:Date.now()})}>Play animation</button>
+      </div>}
+      <label>Height · {s.size}px <input type="range" min={CHARACTER_MIN_SIZE} max={CHARACTER_MAX_SIZE} value={s.size} onChange={e=>patch({size:+e.target.value})}/></label>
       {([['movement','Animate'],['fullscreen','Hide in fullscreen'],['economy','Low power'],['quiet','Silent replies']] as const).map(([k,label]) =>
         <label key={k}><input type="checkbox" checked={s[k]} onChange={e=>patch({[k]:e.target.checked})}/> {label}</label>)}
       {select('Speech language','language',['uz','ru','en'])}
@@ -79,7 +92,7 @@ export function CharacterStudio() {
       </div>
       <label>Speech rate · {s.rate}× <input type="range" min=".7" max="1.4" step=".05" value={s.rate} onChange={e=>patch({rate:+e.target.value})}/></label>
     </div>
-    {s.model==='B1' && <p>Model and Uzbek introduction included. Hover over AUTO and press Hear AUTO to listen. Replies use subtitles unless you choose a local voice.</p>}
+    {s.model==='B1' && <p>Left-drag to move AUTO, right-drag to rotate, wheel to resize, middle-click to reset view. Hover and press Hear AUTO for the included Uzbek introduction. Replies use subtitles unless you choose a local voice.</p>}
     {s.voice && !voices.some(v=>v.voiceURI===s.voice) && <p>Selected voice unavailable. Replies will use subtitles.</p>}
     <small>Holly by agra_aoe · CC BY 4.0 · rigged and animated for Gemini Minis</small>
   </details>;

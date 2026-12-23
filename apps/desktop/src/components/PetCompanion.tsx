@@ -1,4 +1,4 @@
-import { useCharacter } from './CharacterStudio';
+import { useCharacter, characterSize, readCharacter } from './CharacterStudio';
 import { useCompanionSurface } from './companionSurface';
 import { stopActiveAudio } from '../lib/voiceRecorder';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -105,15 +105,15 @@ function getPetStatusLabel(mood: BotMood, celebrating: boolean, computerActive?:
   }
 }
 
-async function startPetWindowDrag() {
+async function startPetWindowDrag(auto: boolean) {
   if (!isTauriEnvironment()) return;
-  try {
-    const { getCurrentWindow } = await import('@tauri-apps/api/window');
-    await getCurrentWindow().startDragging();
-    // Windows can return from startDragging at the beginning of the move loop.
-    // The webview loses pointer capture at that point, before the physical drop.
-    await invoke('finish_pet_drag');
-  } catch {}
+  if (auto) {
+    await invoke('drag_pet_window');
+    return;
+  }
+  const { getCurrentWindow } = await import('@tauri-apps/api/window');
+  await getCurrentWindow().startDragging();
+  await invoke('finish_pet_drag');
 }
 
 function redactClipboardFallback(raw: string): string {
@@ -196,8 +196,14 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
     return () => { window.clearTimeout(expires); channel.close(); };
   }, []);
   const [dragging,setDragging] = useState(false);
+  useEffect(() => {
+    if (!isTauriEnvironment() || dragging) return;
+    const timer=window.setTimeout(()=>void invoke('resize_pet_window',{size:config.size,auto}).catch(()=>undefined),90);
+    return ()=>window.clearTimeout(timer);
+  }, [config.size,auto,dragging]);
   const [speaking,setSpeaking] = useState(false);
   const [viseme,setViseme] = useState('');
+  const mouthLevel = useRef<number | null>(null);
   const [dismissedStamp, setDismissedStamp] = useState<string>('');
   const [hovering, setHovering] = useState(false);
   const leaveTimer = useRef(0);
@@ -247,6 +253,7 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
     window.clearTimeout(endMouth.current);
     setSpeaking(false);
     setViseme('');
+    mouthLevel.current = null;
     setHandsfreeStage('idle');
   }, []);
   useEffect(() => () => stopVoice(), [stopVoice,config.model,config.quiet,auto]);
@@ -299,14 +306,19 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
       meter.fftSize = 1024;
       const samples = new Float32Array(meter.fftSize);
       source.connect(meter).connect(context.destination);
-      // Track recorded speech energy. This is an approximate mouth opening.
+      // Adaptive amplitude, with separate attack/release: quiet clips still
+      // articulate, pauses close the mouth, and no React render is needed per sample.
+      let peak = .05, open = 0;
       const animate = () => {
         if (intro.current !== current) return;
         meter.getFloatTimeDomainData(samples);
         let power = 0;
         for (const v of samples) power += v*v;
-        const level = Math.sqrt(power/samples.length);
-        setViseme(level > .046 ? 'A' : level > .017 ? 'E' : level > .006 ? 'I' : '');
+        const rms = Math.sqrt(power/samples.length);
+        peak = Math.max(.035, peak*.994, rms);
+        const target = Math.min(1, Math.max(0, (rms-.004)/(peak-.004)));
+        open += (target-open)*(target>open ? .48 : .23);
+        mouthLevel.current = open < .025 ? 0 : open;
         current.frame = requestAnimationFrame(animate);
       };
       source.onended = () => { if (intro.current === current) stopVoice(); };
@@ -1036,7 +1048,7 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
   };
 
   const startDragInteraction = (clientX: number, target: EventTarget | null, button: number, preventDefault?: () => void) => {
-    if (button !== 0) return;
+    if (button !== 0 || dragPhysRef.current.dragging) return;
     if ((target as HTMLElement | null)?.closest('button, a')) return;
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
     if (now - lastDownAtRef.current < 32) return;
@@ -1052,7 +1064,7 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
       dp.targetTilt = -2.4;
       ensureDragLoop();
     }
-    void startPetWindowDrag().finally(() => {
+    void startPetWindowDrag(auto).catch(() => setMacroError('Could not move desktop companion.')).finally(() => {
       dp.dragging = false;
       dp.targetTilt = 0;
       setDragging(false);
@@ -1064,9 +1076,7 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
   };
 
   const handleDragPointerDown = (e: React.PointerEvent) => {
-    if (auto && e.button === 0 && (e.target as HTMLElement)?.closest('.pet-character-wrap')) {
-      e.currentTarget.setPointerCapture?.(e.pointerId);
-    }
+    // Do not capture the pointer on the WebView before native window movement.
     startDragInteraction(e.clientX, e.target, e.button);
   };
 
@@ -1253,6 +1263,11 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
 
       <div
         className="pet-character-wrap"
+        onWheel={auto ? e => {
+          e.stopPropagation();
+          const step = e.deltaY < 0 ? 16 : -16;
+          saveConfig({size:characterSize(readCharacter().size+step)});
+        } : undefined}
         onMouseDown={handleDragMouseDown}
         onClick={markActivity}
         title="Drag to move Gemini companion anywhere on your desktop"
@@ -1269,7 +1284,7 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
           <div ref={dragTiltWrapRef} className="pet-drag-tilt">
             {auto ? <React.Suspense fallback={<span role="status">Loading AUTO…</span>}>
               {!surface.hidden && <AutoCharacter key={config.model+config.revision} config={config} mood={effectiveMood}
-                celebrating={celebrating} dragging={dragging} speaking={speaking} viseme={viseme}
+                celebrating={celebrating} dragging={dragging} speaking={speaking} viseme={viseme} mouthLevel={mouthLevel}
                 seated={surface.seated} walking={surface.walking} reply={pet?.latest_reply?.preview || ''}
                 fallback={avatarNode}/>}
             </React.Suspense> : avatarNode}
