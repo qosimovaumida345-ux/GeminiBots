@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { collectWorkspacePaths, scanContentForRisks } from '../src/lib/safetyGuard';
 import { buildSafeResearchExportHtml } from '../src/lib/exportHtml';
 import {
@@ -507,7 +507,20 @@ describe('R3 GeminiBot3D 8-mood SSR & PetCompanion state reactivity', () => {
     expect(new Set(clipIds).size).toBe(clipIds.length);
   });
 
-  it('maps extended backend run statuses and renders PetCompanion at 104px with status pill', () => {
+  it('renders a 104px bot avatar when Spark is explicitly selected', () => {
+    vi.stubGlobal('localStorage', {getItem: (key: string) =>
+      key === 'minis.character.1' ? JSON.stringify({model:'Spark'}) : null});
+    try {
+      const spark = renderToStaticMarkup(React.createElement(PetCompanion));
+      expect(spark).toContain('width="104"');
+      expect(spark).toContain('height="104"');
+      expect(spark).not.toContain('Hear AUTO');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('maps backend statuses and keeps built-in AUTO active after another bot runs', () => {
     expect(PET_IDLE_SLEEP_MS).toBe(45_000);
     expect(PET_CELEBRATE_MS).toBe(2_200);
 
@@ -601,8 +614,9 @@ describe('R3 GeminiBot3D 8-mood SSR & PetCompanion state reactivity', () => {
     );
     expect(petHtml).toContain('data-testid="pet-companion-stage"');
     expect(petHtml).toContain('data-testid="pet-status-pill"');
-    expect(petHtml).toContain('width="104"');
-    expect(petHtml).toContain('height="104"');
+    expect(petHtml).toContain('auto-stage');
+    expect(petHtml).toContain('Hear AUTO');
+    expect(petHtml).toContain('Loading AUTO');
     expect(petHtml).toContain('Ready');
     expect(petHtml.toLowerCase()).not.toContain('<select');
 

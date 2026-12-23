@@ -132,7 +132,7 @@ describe('Cloud API: Auth, Tenant Isolation, Stripe Billing & Durable Scheduler'
   it('distinguishes /healthz and /readyz and enforces entitled models', async () => {
     const h = await app.inject({ method: 'GET', url: '/healthz' });
     expect(h.statusCode).toBe(200);
-    expect(h.json().version).toBe('1.6.0');
+    expect(h.json().version).toBe('1.6.1');
     const r = await app.inject({ method: 'GET', url: '/readyz' });
     expect(r.statusCode).toBe(200);
 

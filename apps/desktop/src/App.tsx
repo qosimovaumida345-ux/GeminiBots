@@ -7284,7 +7284,7 @@ export function App() {
               className={`pill-btn ${petVisible ? 'primary' : ''}`}
               data-testid="topbar-pet-btn"
               onClick={() => void handleTogglePet()}
-              title="Pop out / hide animated Desktop Pet"
+              title="Show or hide AUTO, the built-in desktop companion"
             >
               <Bot size={14} />
               <span>{t('topbar.pet')}</span>

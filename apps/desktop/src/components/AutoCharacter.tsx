@@ -2,7 +2,7 @@ import { updateMask } from './companionSurface';
 import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
-import { characterFile, inspectCharacter, type CharacterSettings } from './CharacterStudio';
+import { inspectCharacter, type CharacterSettings } from './CharacterStudio';
 import { watchMotion, motionFrame, cancelMotion } from '../lib/motionClock';
 
 const gestures = ['Wave','Nod','Shake','Reach','Point','Stretch','Crouch','Jump','Turn','CrossLegs','Celebrate','Run','Laugh','Shy','Confused','Sad','Surprised','Worried','Frustrated','Determined','Delighted','Relaxed'] as const;
@@ -60,8 +60,9 @@ export default function AutoCharacter(props: Props) {
     };
     const clear = () => { x = y = 0; };
     const start = async () => {
-      const bytes = model === 'Custom' ? await characterFile() :
-        await (await fetch('/companions/B1-AUTO.glb',{signal:abort.signal})).arrayBuffer();
+      const asset = await fetch('/companions/B1-AUTO.glb',{signal:abort.signal});
+      if (!asset.ok) throw Error('Built-in AUTO asset unavailable');
+      const bytes = await asset.arrayBuffer();
       if (abort.signal.aborted) return;
       inspectCharacter(bytes);
       const manager = new THREE.LoadingManager();
@@ -225,6 +226,9 @@ export default function AutoCharacter(props: Props) {
 
     };
   }, [model,size,economy,movement,failed, !movement && props.seated]);
-  if (failed) return <span title="3D asset or WebGL unavailable">{props.fallback}</span>;
+  if (failed) return <div role="alert" style={{textAlign:'center'}}>
+    {props.fallback}
+    <button type="button" className="pet-macro-btn" onClick={()=>fail(false)}>Retry AUTO 3D</button>
+  </div>;
   return <canvas aria-label="AUTO" ref={ref} style={{height:size,width:Math.round(size*.83),touchAction:'none'}}/>;
 }

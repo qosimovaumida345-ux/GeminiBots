@@ -52,4 +52,8 @@ Barcha to'liq litsenziya matnlari bog'liq paketlarning npm / Cargo manifestlarid
    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
    SOFTWARE.
 
-AUTO B1 base mesh: generated using Meshy (https://www.meshy.ai/), with Blender rigging, facial shapes and animations added for Gemini Minis. Meshy Free-plan asset attribution reference: CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Three.js: MIT (https://github.com/mrdoob/three.js/blob/dev/LICENSE).
+AUTO B1 is adapted from "Holly - Christmas Anime Girl 3D Model" by agra_aoe.
+Source: https://sketchfab.com/3d-models/holly-christmas-anime-girl-3d-model-5fb506aafffa48eca6af8b8a4604fd8b
+License: CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/).
+Changes: Blender rigging, skin weights, facial shapes, animations and GLB export for Gemini Minis.
+Three.js: MIT (https://github.com/mrdoob/three.js/blob/dev/LICENSE).

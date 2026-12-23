@@ -14,6 +14,8 @@ export function readCharacter(): CharacterSettings {
     for (const k of Object.keys(options) as (keyof CharacterSettings)[]) {
       if (typeof saved[k] === typeof options[k]) Object.assign(options, { [k]: saved[k] });
     }
+    // Older profiles can contain Custom. Leave their IndexedDB data intact.
+    if (options.model !== 'Spark') options.model = 'B1';
     options.size = Math.max(104, Math.min(172, options.size));
     options.rate = Math.max(.7, Math.min(1.4, options.rate));
     return options;
@@ -47,31 +49,9 @@ export function inspectCharacter(bytes: ArrayBuffer) {
       doc.extensionsRequired?.some((x:string) => x !== 'KHR_materials_unlit')) throw Error('Unsupported companion');
 }
 
-export function characterFile(bytes?: ArrayBuffer): Promise<ArrayBuffer> {
-  return new Promise((resolve, reject) => {
-    const req = indexedDB.open('minis-character',1);
-    req.onupgradeneeded = () => req.result.createObjectStore('model');
-    req.onerror = () => reject(req.error);
-    req.onsuccess = () => {
-      const db = req.result;
-      const tx = db.transaction('model',bytes ? 'readwrite' : 'readonly');
-      const table = tx.objectStore('model');
-      const op = bytes ? table.put(bytes,'custom') : table.get('custom');
-      tx.oncomplete = () => {
-        db.close();
-        const data = bytes || op.result;
-        if (data instanceof ArrayBuffer) resolve(data);
-        else reject(Error('No imported character'));
-      };
-      tx.onabort = () => { db.close(); reject(tx.error); };
-    };
-  });
-}
-
 export function CharacterStudio() {
   const [s, patch] = useCharacter();
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
-  const [error, setError] = useState('');
   useEffect(() => {
     const synth = window.speechSynthesis;
     if (!synth) return;
@@ -82,11 +62,11 @@ export function CharacterStudio() {
   }, []);
   const select = (label: string, field: 'model'|'language'|'position'|'personality'|'seat', values: string[]) =>
     <div>{label}<StudioSelect ariaLabel={label} value={s[field]} onChange={value => patch({[field]:value})}
-      options={values.map(value => ({value,label:value}))} /></div>;
+      options={values.map(value => ({value,label:value==='B1' ? 'AUTO · B1' : value}))} /></div>;
   return <details style={{margin:'12px 0'}}>
     <summary>Character Studio · AUTO</summary>
     <div style={{display:'grid',gap:10,gridTemplateColumns:'repeat(auto-fit,minmax(170px,1fr))',paddingTop:12}}>
-      {select('Companion','model',['B1','Spark','Custom'])}
+      {select('Companion','model',['B1','Spark'])}
       {select('Placement','position',['free','taskbar','window'])}
       {s.position==='window' && select('Seated legs','seat',['swing','crossed'])}
       {select('Gestures','personality',['calm','playful','reserved'])}
@@ -94,26 +74,13 @@ export function CharacterStudio() {
       {([['movement','Animate'],['fullscreen','Hide in fullscreen'],['economy','Low power'],['quiet','Silent replies']] as const).map(([k,label]) =>
         <label key={k}><input type="checkbox" checked={s[k]} onChange={e=>patch({[k]:e.target.checked})}/> {label}</label>)}
       {select('Speech language','language',['uz','ru','en'])}
-      <div>Local voice<StudioSelect ariaLabel="Local voice" value={s.voice} onChange={voice=>patch({voice})}
-        options={[{value:'',label:'Match language'}, ...voices.map(v=>({value:v.voiceURI,label:v.name+' · '+v.lang}))]}/>
+      <div>Reply voice<StudioSelect ariaLabel="Reply voice" value={s.voice} onChange={voice=>patch({voice})}
+        options={[{value:'',label:'Subtitles only'}, ...voices.map(v=>({value:v.voiceURI,label:v.name+' · '+v.lang}))]}/>
       </div>
       <label>Speech rate · {s.rate}× <input type="range" min=".7" max="1.4" step=".05" value={s.rate} onChange={e=>patch({rate:+e.target.value})}/></label>
-      <label>Import rigged GLB · embedded textures, Idle clip
-        <input type="file" accept=".glb" onChange={async e => {
-          const file = e.currentTarget.files?.[0];
-          if (!file) return;
-          try {
-            if (file.size > 48000000) throw Error();
-            const data = await file.arrayBuffer();
-            inspectCharacter(data);
-            await characterFile(data);
-            patch({model:'Custom',revision:Date.now()});
-            setError('');
-          } catch { setError('Could not import this GLB. Check its rig, embedded assets and 48 MB size limit.'); }
-        }}/>
-      </label>
     </div>
-    {!voices.some(v=>v.lang.toLowerCase().startsWith(s.language)) && <p>No matching local voice. Replies will use subtitles.</p>}
-    {error && <p role="alert">{error}</p>}
+    {s.model==='B1' && <p>Model and Uzbek introduction included. Hover over AUTO and press Hear AUTO to listen. Replies use subtitles unless you choose a local voice.</p>}
+    {s.voice && !voices.some(v=>v.voiceURI===s.voice) && <p>Selected voice unavailable. Replies will use subtitles.</p>}
+    <small>Holly by agra_aoe · CC BY 4.0 · rigged and animated for Gemini Minis</small>
   </details>;
 }

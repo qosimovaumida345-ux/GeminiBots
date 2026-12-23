@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.6.1] - 2026-12-23
+
+### Desktop
+- Open Pet to see AUTO. The Windows app ships with the complete rigged model, its textures and 23 animations. No model picker, manual import or additional download is required.
+- Changing chats or running a different bot now leaves the chosen companion in place. Character Studio still offers Spark.
+- Listen to AUTO's original Uzbek introduction from the pet. This recording works offline. Free-form replies use subtitles unless you explicitly choose a compatible local voice. The recording does not synthesize arbitrary text.
+- Corrected the base model attribution for Holly by agra_aoe, adapted under CC BY 4.0.
+
 ## [1.6.0] - 2026-12-23
 
 ### Added

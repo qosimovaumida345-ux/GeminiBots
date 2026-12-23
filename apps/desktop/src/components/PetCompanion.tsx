@@ -179,7 +179,8 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
     window.addEventListener('storage',sync);
     return () => window.removeEventListener('storage',sync);
   }, []);
-  const auto = config.model !== 'Spark' && (!pet?.bot_id || ['direct_model','auto','spark'].includes(pet.bot_id) || pet.bot_name?.toUpperCase() === 'AUTO');
+  // The most recent run supplies activity and reply metadata, never the model.
+  const auto = config.model === 'B1';
   const [diveMood,setDiveMood] = useState<BotMood | ''>('');
   useEffect(() => {
     if (!isTauriEnvironment() || typeof BroadcastChannel === 'undefined') return;
@@ -228,8 +229,16 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
   const voiceGeneration = useRef(0);
   const captureRef = useRef<Awaited<ReturnType<typeof startVoiceCapture>> | null>(null);
   const endMouth = useRef<number | undefined>(undefined);
+  const intro = useRef<{abort: AbortController; context: AudioContext; frame: number} | null>(null);
   const stopVoice = useCallback(() => {
     voiceGeneration.current++;
+    const activeIntro = intro.current;
+    intro.current = null;
+    if (activeIntro) {
+      activeIntro.abort.abort();
+      cancelAnimationFrame(activeIntro.frame);
+      void activeIntro.context.close().catch(() => undefined);
+    }
     const capture = captureRef.current;
     captureRef.current = null;
     if (capture) void capture.stop().catch(() => undefined);
@@ -245,10 +254,11 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
     if (['waiting','listening','thinking','working'].includes(diveMood)) stopVoice();
   }, [diveMood,stopVoice]);
   const speakLocal = (text:string, generation:number) => {
+    if (!config.voice) return;
     const language = /[а-яё]/i.test(text) && !/[ўғқҳ]/i.test(text) ? 'ru' :
       /[ўғқҳ]|[og]['‘’ʻ]/i.test(text) ? 'uz' : config.language;
     const voices = window.speechSynthesis?.getVoices().filter(v => v.localService && v.lang.toLowerCase().startsWith(language));
-    const voice = voices?.find(v => v.voiceURI === config.voice) || voices?.[0];
+    const voice = voices?.find(v => v.voiceURI === config.voice);
     if (!voice) { setMacroNotice('Local voice unavailable. Subtitles only.'); return; }
     const speech = new SpeechSynthesisUtterance(text);
     speech.voice=voice; speech.lang=voice.lang; speech.rate=config.rate;
@@ -266,6 +276,48 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
       if (generation===voiceGeneration.current) {setSpeaking(false);setViseme('');}
     };
     window.speechSynthesis.speak(speech);
+  };
+  const playIntroduction = async () => {
+    if (intro.current) { stopVoice(); return; }
+    if (handsfreeInFlightRef.current || speaking || diveMood || pet?.computer_active) return;
+    stopVoice();
+    const generation = voiceGeneration.current;
+    setMacroError('');
+    try {
+      const context = new AudioContext();
+      const current = {context, abort:new AbortController(), frame:0};
+      intro.current = current;
+      setSpeaking(true);
+      await context.resume();
+      const file = await fetch('/companions/AUTO-UZ.wav', {signal:current.abort.signal});
+      if (!file.ok) throw Error('Missing introduction');
+      const buffer = await context.decodeAudioData(await file.arrayBuffer());
+      if (intro.current !== current || generation !== voiceGeneration.current) return;
+      const source = context.createBufferSource();
+      source.buffer = buffer;
+      const meter = context.createAnalyser();
+      meter.fftSize = 1024;
+      const samples = new Float32Array(meter.fftSize);
+      source.connect(meter).connect(context.destination);
+      // Track recorded speech energy. This is an approximate mouth opening.
+      const animate = () => {
+        if (intro.current !== current) return;
+        meter.getFloatTimeDomainData(samples);
+        let power = 0;
+        for (const v of samples) power += v*v;
+        const level = Math.sqrt(power/samples.length);
+        setViseme(level > .046 ? 'A' : level > .017 ? 'E' : level > .006 ? 'I' : '');
+        current.frame = requestAnimationFrame(animate);
+      };
+      source.onended = () => { if (intro.current === current) stopVoice(); };
+      source.start();
+      animate();
+    } catch {
+      if (generation === voiceGeneration.current) {
+        stopVoice();
+        setMacroError('Could not play the built-in introduction.');
+      }
+    }
   };
   const lastActiveAtRef = useRef<number>(Date.now());
   const celebrateTimerRef = useRef<number | null>(null);
@@ -1215,7 +1267,7 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
         )}
         <div className={auto ? 'auto-body' : `pet-float-motion ${effectiveMood}`}>
           <div ref={dragTiltWrapRef} className="pet-drag-tilt">
-            {auto ? <React.Suspense fallback={avatarNode}>
+            {auto ? <React.Suspense fallback={<span role="status">Loading AUTO…</span>}>
               {!surface.hidden && <AutoCharacter key={config.model+config.revision} config={config} mood={effectiveMood}
                 celebrating={celebrating} dragging={dragging} speaking={speaking} viseme={viseme}
                 seated={surface.seated} walking={surface.walking} reply={pet?.latest_reply?.preview || ''}
@@ -1254,6 +1306,9 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
         >
           <Mic size={11} /> {speaking || handsfreeStage==='listening' ? 'Mute' : 'Voice'}
         </button>
+        {auto && <button type="button" className="pet-macro-btn"
+          disabled={!intro.current && (speaking || !!diveMood || !!pet?.computer_active || handsfreeStage==='listening' || handsfreeStage==='working')}
+          onClick={() => void playIntroduction()}>{intro.current ? 'Stop intro' : 'Hear AUTO'}</button>}
         <button
           type="button"
           className="pet-macro-btn"
@@ -1294,7 +1349,7 @@ export const PetCompanion: React.FC<{ initialPet?: PetStatusInfo | null }> = ({
             className={`pet-status-dot ${celebrating ? 'celebrating' : effectiveMood}`}
             aria-hidden="true"
           />
-          <span className="pet-dock-bot-name">{pet?.bot_name || 'Spark'}</span>
+          <span className="pet-dock-bot-name">{auto ? 'AUTO' : pet?.bot_name || 'Spark'}</span>
         </button>
         <button
           type="button"
