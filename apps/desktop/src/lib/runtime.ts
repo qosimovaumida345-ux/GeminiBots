@@ -3166,6 +3166,8 @@ export class RuntimeApiClient {
     };
     remote_debugging?: {
       connected: boolean;
+      available?: boolean;
+      requires_connect?: boolean;
       browser_family?: string | null;
       port?: number | null;
       active_url?: string | null;
@@ -3173,6 +3175,35 @@ export class RuntimeApiClient {
     };
   }> {
     return this.req('/api/chrome-extension/status');
+  }
+
+  async connectChromeRemoteDebugging(): Promise<{
+    ok: boolean;
+    installed: boolean;
+    effective_connected?: boolean;
+    extension_dir: string;
+    runtime_port: number;
+    bridge: {
+      connected: boolean;
+      last_seen_at?: string | null;
+      active_url?: string | null;
+      active_title?: string | null;
+      extension_version?: string | null;
+    };
+    remote_debugging?: {
+      connected: boolean;
+      available?: boolean;
+      requires_connect?: boolean;
+      browser_family?: string | null;
+      port?: number | null;
+      active_url?: string | null;
+      active_title?: string | null;
+    };
+  }> {
+    return this.req('/api/chrome-extension/connect', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
   }
 
   async extractChromeExtension(opts?: {

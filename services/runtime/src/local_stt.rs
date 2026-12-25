@@ -142,7 +142,42 @@ async fn valid(path: &Path, asset: &Asset) -> Result<bool> {
 }
 
 fn cpu_threads() -> i32 {
-    std::thread::available_parallelism().map_or(1, |n| n.get().min(2) as i32)
+    std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 4) as i32)
+}
+
+static SLID: OnceCell<sherpa_onnx::SpokenLanguageIdentification> = OnceCell::const_new();
+
+fn load_slid(dir: PathBuf) -> Result<sherpa_onnx::SpokenLanguageIdentification> {
+    let filename = |name: &str| Some(dir.join(name).to_string_lossy().into_owned());
+    let config = sherpa_onnx::SpokenLanguageIdentificationConfig {
+        whisper: sherpa_onnx::SpokenLanguageIdentificationWhisperConfig {
+            encoder: filename("base-encoder.int8.onnx"),
+            decoder: filename("base-decoder.int8.onnx"),
+            tail_paddings: 0,
+        },
+        num_threads: cpu_threads(),
+        debug: false,
+        provider: Some("cpu".into()),
+    };
+    sherpa_onnx::SpokenLanguageIdentification::create(&config)
+        .ok_or_else(|| anyhow!("stt_unavailable"))
+}
+
+async fn prepare_slid(root: &Path) -> Result<()> {
+    SLID.get_or_try_init(|| async {
+        let dir = root.join("models").join("deepdive").join(WHISPER.revision);
+        tokio::task::spawn_blocking(move || load_slid(dir)).await?
+    })
+    .await?;
+    Ok(())
+}
+
+fn detect_language_fast(samples: &[f32]) -> Option<String> {
+    let slid = SLID.get()?;
+    let stream = slid.create_stream();
+    stream.accept_waveform(16000, samples);
+    let lang = slid.compute(&stream)?.lang.trim().to_ascii_lowercase();
+    (!lang.is_empty()).then_some(lang)
 }
 
 impl Model {
@@ -222,9 +257,9 @@ impl Model {
             m.whisper.encoder = filename("base-encoder.int8.onnx");
             m.whisper.decoder = filename("base-decoder.int8.onnx");
             m.whisper.task = Some("transcribe".into());
-            // Audio is already endpointed, but Whisper Base needs ~1s of tail silence
-            // to emit <|endoftext|> instead of looping short phrases like "Open Roblox Open Roblox...".
-            m.whisper.tail_paddings = 16000;
+            // Audio is already endpointed; tail_paddings is in 10ms mel frames (NOT samples).
+            // 100 frames = ~1s of tail silence so Whisper Base emits <|endoftext|> without padding every clip to 30s.
+            m.whisper.tail_paddings = 100;
             m.tokens = filename("base-tokens.txt");
         }
         OfflineRecognizer::create(&config).ok_or_else(|| anyhow!("stt_unavailable"))
@@ -236,7 +271,10 @@ pub(crate) async fn prepare(root: &Path, languages: &[&str]) -> Result<()> {
     let uz = languages.contains(&"uz");
     let multilingual = languages.iter().any(|l| matches!(*l, "en" | "ru"));
     let result = match (uz, multilingual) {
-        (true, true) => tokio::try_join!(UZ.prepare(root), WHISPER.prepare(root)).map(|_| ()),
+        (true, true) => {
+            tokio::try_join!(UZ.prepare(root), WHISPER.prepare(root)).map(|_| ())?;
+            prepare_slid(root).await
+        }
         (true, false) => UZ.prepare(root).await,
         (false, true) => WHISPER.prepare(root).await,
         _ => return Err(anyhow!("unclear languages")),
@@ -278,6 +316,11 @@ pub(crate) async fn prepare_if_cached(root: &Path, languages: &[&str]) -> bool {
             }
             tokio::task::spawn_blocking(move || model.load(dir)).await?
         }).await.is_err() { return false; }
+    }
+    if languages.contains(&"uz") && languages.iter().any(|l| matches!(*l, "en" | "ru")) {
+        if prepare_slid(root).await.is_err() {
+            return false;
+        }
     }
     true
 }
@@ -380,8 +423,22 @@ fn recognize(samples: &[f32], languages: &[&str]) -> Result<SttTranscriptionResu
     };
     ensure!(!languages.is_empty(), "unclear languages");
     if has_uz && languages.len() > 1 {
-        // Reuse the single loaded Whisper recognizer for language ID + EN/RU transcript,
-        // avoiding a duplicate 160 MB SpokenLanguageIdentification model session.
+        // Fast 1-token spoken language ID avoids running Whisper's full autoregressive
+        // decoder loop on Uzbek clips before routing them to the native UZ CTC model.
+        if let Some(detected) = detect_language_fast(samples) {
+            let det = detected.as_str();
+            if matches!(det, "en" | "ru") && languages.contains(&det) {
+                return Ok(result(
+                    decode(&WHISPER, samples, &[det])?.text,
+                    &format!("whisper-base-int8-{det}"),
+                ));
+            }
+            return Ok(result(
+                decode(&UZ, samples, &["uz"])?.text,
+                "nemo-fastconformer-uz-int8",
+            ));
+        }
+        // Fallback when SLID is unavailable.
         let prediction = decode(&WHISPER, samples, languages)?;
         let detected = prediction.lang.as_str();
         if matches!(detected, "en" | "ru") && languages.contains(&detected) {
@@ -652,6 +709,88 @@ mod tests {
                         "eval {name} {languages:?} ERR {} ms {e}",
                         start.elapsed().as_millis()
                     ),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "evaluates local decoded Kai .m4a WAV fixtures in %TEMP%/deepdive_kai_m4a_eval"]
+    async fn eval_kai_m4a_clips() -> Result<()> {
+        let root = PathBuf::from(
+            std::env::var_os("GEMINI_BOTS_DATA_DIR").expect("set GEMINI_BOTS_DATA_DIR"),
+        );
+        let eval_dir = PathBuf::from(
+            std::env::var_os("TEMP")
+                .or_else(|| std::env::var_os("TMP"))
+                .expect("set TEMP"),
+        )
+        .join("deepdive_kai_m4a_eval");
+        prepare(&root, &["uz", "en", "ru"]).await?;
+
+        let mut clips: Vec<PathBuf> = std::fs::read_dir(&eval_dir)?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("wav"))
+            .collect();
+        clips.sort();
+        ensure!(!clips.is_empty(), "no WAV clips found in {}", eval_dir.display());
+
+        let combos: &[&[&'static str]] = &[
+            &["uz"],
+            &["en"],
+            &["uz", "en"],
+            &["uz", "en", "ru"],
+        ];
+
+        let stats = |mut vals: Vec<u128>| {
+            vals.sort_unstable();
+            let min = vals[0];
+            let max = vals[vals.len() - 1];
+            let p50 = vals[vals.len() / 2];
+            let p95_idx = ((vals.len() as f64) * 0.95).ceil() as usize;
+            let p95 = vals[p95_idx.saturating_sub(1).min(vals.len() - 1)];
+            (min, p50, p95, max)
+        };
+
+        let wake_re = regex::Regex::new(
+            r"(?iu)^\s*(?:(?:(?:ey|hey|eh|e|oi|salom|эй|хэй)[\s,.:!?—-]+)?(?:(?:deep|dip|dep|dib)[\s-]*(?:dive|dayv|daiv|dayf|tayv|tayl|tail)|dyptail|diptayl|diptayv|дип[\s-]*дайв)|(?:ey|hey|eh|e|oi|salom)[\s,.:!?—-]+(?:jipev|dipev|dipday|diptay))[\s,.:!?—-]+",
+        )?;
+        for path in clips {
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            let raw = std::fs::read(&path)?;
+            let wav = STANDARD.encode(recorder_wav(&raw)?);
+            for langs in combos {
+                // Warmup 1 pass (excluded from n=5 stats)
+                let _ = transcribe(&wav, langs).await?;
+                let mut durs = Vec::with_capacity(5);
+                let mut last_model = String::new();
+                let mut last_text = String::new();
+                for _ in 0..5 {
+                    let t0 = std::time::Instant::now();
+                    let tr = transcribe(&wav, langs).await?;
+                    durs.push(t0.elapsed().as_millis());
+                    last_model = tr.model_used;
+                    last_text = tr.text;
+                }
+                let (min, p50, p95, max) = stats(durs.clone());
+                let wake_hit = wake_re
+                    .find(&last_text)
+                    .and_then(|m| last_text.get(m.end()..))
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty() && r.chars().any(char::is_alphabetic));
+                println!(
+                    "[m4a-eval] clip={name} langs={langs:?} model={last_model} min={min}ms p50={p50}ms p95={p95}ms max={max}ms wake={wake_hit:?} text={last_text:?} raw={durs:?}"
+                );
+                if (name.contains("22.10_3_") || name.contains("22.10_4_"))
+                    && langs.contains(&"uz")
+                    && *langs != ["en"]
+                {
+                    assert!(
+                        wake_hit.is_some(),
+                        "expected addressed_follow_up=Some for {name} langs={langs:?}, got text={last_text:?}"
+                    );
                 }
             }
         }

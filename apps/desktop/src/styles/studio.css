@@ -5508,7 +5508,7 @@ html.overlay-window-mode #root {
   object-fit: contain;
 }
 
-/* Global Alt+X Screen Annotate & Interactive Step-by-Step Guide HUD */
+/* Screen Annotate & Interactive Step-by-Step Guide HUD */
 html.screen-guide-highlight-mode,
 html.screen-guide-highlight-mode body,
 html.screen-guide-highlight-mode #root,
@@ -7222,53 +7222,77 @@ html[data-reduced-motion='true'] [data-winter-theme='true'] .modal-card {
   font-size: 11.5px;
 }
 
-/* OpenAI-Skydive visual emblem, HUD, PiP & touch/mobile parity */
+/* DeepDive visual emblem, HUD, PiP & touch/mobile parity */
+.deepdive-emblem,
 .skydive-emblem {
   display: inline-block;
   flex-shrink: 0;
   vertical-align: middle;
 }
 
+.deepdive-emblem.is-animated,
 .skydive-emblem.is-animated {
   animation: skydive-cloud-breathe 3s ease-in-out infinite;
   transform-origin: center;
 }
 
+.deepdive-emblem .deepdive-sonar-rotor,
 .skydive-emblem .skydive-petal-rotor {
   animation: skydive-petal-spin 18s linear infinite;
 }
 
+.deepdive-emblem.state-listening .deepdive-sonar-rotor,
 .skydive-emblem.state-listening .skydive-petal-rotor {
   animation-duration: 9s;
 }
 
+.deepdive-emblem.state-model .deepdive-sonar-rotor,
 .skydive-emblem.state-model .skydive-petal-rotor {
   animation-duration: 4.2s;
 }
 
+.deepdive-emblem.state-action .deepdive-sonar-rotor,
 .skydive-emblem.state-action .skydive-petal-rotor {
   animation-duration: 2.6s;
 }
 
+.deepdive-emblem.is-resting .deepdive-sonar-rotor,
 .skydive-emblem.is-resting .skydive-petal-rotor {
   animation-play-state: paused;
 }
 
+.deepdive-emblem.is-active .deepdive-sonar-rotor,
 .skydive-emblem.is-active .skydive-petal-rotor {
-  filter: drop-shadow(0 0 4px rgba(132, 232, 255, 0.42));
+  filter: drop-shadow(0 0 4.5px rgba(34, 211, 238, 0.56));
 }
 
+.deepdive-emblem.state-listening.is-active .deepdive-sonar-rotor {
+  filter: drop-shadow(0 0 5.5px rgba(45, 212, 191, 0.68));
+}
+
+.deepdive-emblem.state-model.is-active .deepdive-sonar-rotor {
+  filter: drop-shadow(0 0 5.5px rgba(56, 189, 248, 0.64));
+}
+
+.deepdive-emblem.state-action.is-active .deepdive-sonar-rotor {
+  filter: drop-shadow(0 0 6.5px rgba(34, 211, 238, 0.82));
+}
+
+.deepdive-core-sheen,
 .skydive-core-sheen {
   opacity: 0.28;
   transition: opacity 220ms ease;
 }
 
+.deepdive-emblem.state-listening .deepdive-core-sheen,
+.deepdive-emblem.state-model .deepdive-core-sheen,
 .skydive-emblem.state-listening .skydive-core-sheen,
 .skydive-emblem.state-model .skydive-core-sheen {
   opacity: 0.92;
   animation: skydive-core-breathe 1.6s ease-in-out infinite;
 }
 
+.deepdive-emblem.state-action .deepdive-core-glyph,
 .skydive-emblem.state-action .skydive-cursor-glyph {
   animation: skydive-cursor-pulse 0.85s ease-in-out infinite;
 }
@@ -7401,6 +7425,11 @@ html[data-reduced-motion='true'] [data-winter-theme='true'] .modal-card {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .deepdive-emblem.is-animated,
+  .deepdive-emblem.is-animated .deepdive-sonar-rotor,
+  .deepdive-emblem.state-listening .deepdive-core-sheen,
+  .deepdive-emblem.state-model .deepdive-core-sheen,
+  .deepdive-emblem.state-action .deepdive-core-glyph,
   .skydive-emblem.is-animated,
   .skydive-emblem.is-animated .skydive-petal-rotor,
   .skydive-emblem.state-model .skydive-orbit-arc,

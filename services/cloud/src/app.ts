@@ -271,7 +271,7 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     return {
       ok: true,
       service: 'gemini-bots-cloud',
-      version: '1.6.2',
+      version: '1.6.3',
       cloud_runs_enabled: true,
       memory_rss_mb: mem.rss_mb,
       memory_pressure: mem.pressure,
@@ -589,6 +589,14 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     if (!upstreamResp.ok) {
       const errText = await upstreamResp.text().catch(() => '');
       const status = upstreamResp.status;
+      if (dispatch.wafBlocked) {
+        return reply.code(502).send({
+          error: 'Upstream AI provider blocked the request (WAF/HTML response). Retry shortly or try another model.',
+          code: 'upstream_waf_blocked',
+          provider_status: status,
+          failovers: dispatch.failoverCount,
+        });
+      }
       // Provider credentials and Studio client authentication are independent.
       // An upstream 401 must never trigger a user sign-in refresh.
       const clientStatus = [401, 402, 403, 404].includes(status) ? 502 : status;
@@ -608,6 +616,18 @@ export async function buildCloudApp(db: DbAdapter, deps: CloudAppDeps = {}) {
     reply.header('X-Studio-Provider-Tier', dispatch.providerTier);
     reply.header('X-Studio-Failover-Count', String(dispatch.failoverCount));
     reply.header('X-Studio-Upstream-Latency-Ms', String(dispatch.latencyMs));
+    if (typeof dispatch.routeMs === 'number') {
+      reply.header('X-Studio-Route-Ms', String(dispatch.routeMs));
+    }
+    if (dispatch.effortRequested) {
+      reply.header('X-Studio-Effort-Requested', dispatch.effortRequested);
+    }
+    if (dispatch.effortApplied) {
+      reply.header('X-Studio-Effort-Applied', dispatch.effortApplied);
+    }
+    if (dispatch.effortStatus) {
+      reply.header('X-Studio-Effort-Status', dispatch.effortStatus);
+    }
 
     const contentType = (upstreamResp.headers.get('content-type') || '').toLowerCase();
     const shouldStream =

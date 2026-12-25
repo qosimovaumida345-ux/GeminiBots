@@ -39,7 +39,6 @@ import {
   PanelRightClose,
   PanelRightOpen,
   Paperclip,
-  PenTool,
   Plus,
   Puzzle,
   Radar,
@@ -1010,6 +1009,10 @@ export function App() {
         failoverCount?: number | null;
         cachedTokens?: number | null;
         upstreamLatencyMs?: number | null;
+        effortStatus?: 'applied' | 'mapped' | 'unsupported' | string | null;
+        effortApplied?: string | null;
+        contextBuildMs?: number | null;
+        routingMs?: number | null;
         usage?: RunUsageMetrics | null;
         steps: ThinkingStepTelemetry[];
       }
@@ -2092,17 +2095,6 @@ export function App() {
     return () => window.removeEventListener('mousedown', onDown);
   }, [windowSnapOpen]);
 
-  const triggerScreenAnnotate = async () => {
-    if (isTauriEnvironment()) {
-      try {
-        const { invoke } = await import('@tauri-apps/api/core');
-        await invoke('open_screen_annotate');
-        return;
-      } catch {}
-    }
-    setScreenAnnotateOpen(true);
-  };
-
   useEffect(() => {
     const onGlobalKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -2124,9 +2116,6 @@ export function App() {
           }
           return next;
         });
-      } else if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key.toLowerCase() === 'x') {
-        e.preventDefault();
-        void triggerScreenAnnotate();
       }
     };
     window.addEventListener('keydown', onGlobalKey);
@@ -4252,6 +4241,10 @@ export function App() {
                 : typeof p.usage?.upstream_latency_ms === 'number'
                   ? p.usage.upstream_latency_ms
                   : cur.upstreamLatencyMs ?? null,
+            effortStatus: (p.effort_status || cur.effortStatus || null) as string | null,
+            effortApplied: (p.effort_applied || cur.effortApplied || null) as string | null,
+            contextBuildMs: typeof p.context_build_ms === 'number' ? p.context_build_ms : cur.contextBuildMs ?? null,
+            routingMs: typeof p.routing_ms === 'number' ? p.routing_ms : cur.routingMs ?? null,
             usage: p.usage || cur.usage || null,
           };
           return {
@@ -7292,17 +7285,6 @@ export function App() {
 
             <button
               type="button"
-              className={`pill-btn ${screenAnnotateOpen || activeScreenGuide ? 'primary' : ''}`}
-              data-testid="topbar-screen-guide-btn"
-              onClick={() => void triggerScreenAnnotate()}
-              title="Annotate Screen & Start Interactive Step-by-Step Guide (Alt+X)"
-            >
-              <PenTool size={14} />
-              <span>{t('topbar.altX')}</span>
-            </button>
-
-            <button
-              type="button"
               className="pill-btn num-tabular"
               data-testid="context-meter-btn"
               onClick={() => setShowContextModal(true)}
@@ -7761,6 +7743,10 @@ export function App() {
                                     activeStepText={m.streaming ? runStatusText : ''}
                                     modelId={msgTelemetry?.modelId ?? m.model_id ?? null}
                                     reasoningEffort={msgTelemetry?.reasoningEffort ?? m.reasoning_effort ?? null}
+                                    effortStatus={msgTelemetry?.effortStatus ?? null}
+                                    effortApplied={msgTelemetry?.effortApplied ?? null}
+                                    contextBuildMs={msgTelemetry?.contextBuildMs ?? null}
+                                    routingMs={msgTelemetry?.routingMs ?? null}
                                     adaptiveMode={Boolean(msgTelemetry?.adaptiveMode ?? m.adaptive_mode)}
                                     tokensPerSec={msgTelemetry?.tokensPerSec ?? m.tokens_per_sec ?? null}
                                     ttftMs={msgTelemetry?.ttftMs ?? m.ttft_ms ?? null}
@@ -8441,7 +8427,7 @@ export function App() {
                           className={`mode-switch-pill ${boostMode ? 'active' : ''}`}
                           aria-pressed={boostMode}
                           data-testid="mode-switch-boost"
-                          title="Deep multi-pass reasoning & edge-case verification (/boost)"
+                          title="Single-agent deep reasoning (upgrades Low/Medium to High) & edge-case verification (/boost)"
                           onClick={() => {
                             setBoostMode((v) => !v);
                             window.setTimeout(() => composerInputRef.current?.focus(), 20);
@@ -8455,7 +8441,7 @@ export function App() {
                           className={`mode-switch-pill ${teamworkMode ? 'active' : ''}`}
                           aria-pressed={teamworkMode}
                           data-testid="mode-switch-teamwork"
-                          title="Collaborate across specialized Studio bot roles (/teamwork)"
+                          title="Live multi-bot delegation & peer review via agent_team_spawn / delegate_subagents (/teamwork)"
                           onClick={() => {
                             setTeamworkMode((v) => !v);
                             window.setTimeout(() => composerInputRef.current?.focus(), 20);

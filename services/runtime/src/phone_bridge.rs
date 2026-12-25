@@ -436,50 +436,58 @@ pub fn find_adb_binary(data_dir: &Path) -> Option<PathBuf> {
         return Some(managed);
     }
 
-    if let Ok(env_adb) = std::env::var("GEMINI_BOTS_ADB_PATH") {
-        let p = PathBuf::from(env_adb.trim());
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-
-    for key in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
-        if let Ok(sdk) = std::env::var(key) {
-            let candidate = PathBuf::from(sdk.trim()).join("platform-tools").join(exe_name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let candidate = PathBuf::from(local)
-            .join("Android")
-            .join("Sdk")
-            .join("platform-tools")
-            .join(exe_name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join(exe_name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-
-    #[cfg(windows)]
+    #[cfg(test)]
     {
-        let fallback = PathBuf::from(r"C:\Android\Sdk\platform-tools\adb.exe");
-        if fallback.is_file() {
-            return Some(fallback);
-        }
+        return None;
     }
-    None
+
+    #[cfg(not(test))]
+    {
+        if let Ok(env_adb) = std::env::var("GEMINI_BOTS_ADB_PATH") {
+            let p = PathBuf::from(env_adb.trim());
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+
+        for key in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+            if let Ok(sdk) = std::env::var(key) {
+                let candidate = PathBuf::from(sdk.trim()).join("platform-tools").join(exe_name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let candidate = PathBuf::from(local)
+                .join("Android")
+                .join("Sdk")
+                .join("platform-tools")
+                .join(exe_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+
+        if let Ok(path_var) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let candidate = dir.join(exe_name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            let fallback = PathBuf::from(r"C:\Android\Sdk\platform-tools\adb.exe");
+            if fallback.is_file() {
+                return Some(fallback);
+            }
+        }
+        None
+    }
 }
 
 pub fn locate_companion_apk(data_dir: &Path, runtime_dir: &Path) -> Option<PathBuf> {
@@ -615,6 +623,7 @@ impl PhoneBridge {
     async fn run_adb(&self, adb: &Path, args: &[&str], timeout_secs: u64) -> Result<Vec<u8>> {
         let mut cmd = Command::new(adb);
         cmd.args(args)
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         #[cfg(windows)]

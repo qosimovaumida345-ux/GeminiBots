@@ -207,6 +207,7 @@ export function parseReleasePayload(payload: GitHubReleasePayload): ResolvedRele
 }
 
 export const DEFAULT_RELEASE_HIGHLIGHTS: string[] = [
+  'v1.6.3 DeepDive Original Prism Identity, Fast Mixed Uzbek/EN/RU Local STT, Alt+X Removal & Game/UIPI Hardening: Sculpted DeepDive abyssal-glass depth-lens & sonar prism emblem, zero-download SpokenLanguageIdentification + 100-frame Whisper tail padding (3.5-5.1x faster mixed UZ+EN local STT) with phonetic Uzbek wake-phrase matching, complete OS-wide removal of the Alt+X shortcut, fast UIPI elevation detection (Task Manager), hardware scan-code game key holds with RAII release and non-snapping game clicks, implicit Gemini prompt-cache token telemetry, and ADB test pipe-EOF hang fix.',
   'v1.6.2 fixes AUTO desktop dragging and includes an offline Uzbek introduction. Open Pet to get started. The installer includes all character assets.',
   'v1.5.12 Real-Audio Verified DeepDive STT, Stale Shortcut Launch Fix, Accurate Click Verification & Instant Auth Hydration: Hedged 900ms parallel Gemini 3.5 Flash Lite STT failover prevents slow-key fallback to garbled Whisper on Uzbek (adds DeepDive/ochvor/ochib ber/o\'yinga kir lexicon), Cloud STT primary with automatic offline sherpa-onnx fallback (fixes Whisper tail_paddings=16000 looping & exact phrase loop collapse), skips broken Start Menu .lnk shortcuts (e.g. stale Roblox.lnk code 5) across all launch candidates with win_search fallback, prioritizes exact process match in focus_window (so Telegram call titles never shadow RobloxPlayerBeta.exe), allows Ey/Hey greetings in addressed_follow_up, hides overlay pointer during click/type pixel verification, blocks premature finish:true on click/type, enforces 10s {hwnd, title} follow-up expiry & anti-duplicate-paste guard, adds 12s rapid SSE idle timeout, stops stuck Listening orb masking errors, fixes Uzbek->English setup switching & 44.1kHz anti-aliased resampling, and makes startup cloud account hydration non-blocking so signed-in sessions appear immediately',
   'v1.5.11 Real-Time 1s DeepDive Speed, Offline Local Uzbek/EN/RU STT, Non-Interrupting Follow-Ups & Cloud Thinking Fixes: Cuts live DeepDive Q&A and vision latency from 5-21s down to ~1.0-1.4s (and pure scroll commands from 14-31s timeouts to 20-22ms via strict negation-proof local scroll reflex), disables hidden Gemma 4 thinking on Cloudflare Workers AI, promotes groq_free (qwen3.8-27b) -> cloudflare_ai (gemma-4 non-thinking) -> gemini_free (gemini-3.5-flash-lite MINIMAL / gemini-3.8-flash LOW), ignores reasoning-only SSE deltas in rapid/off mode, logs 404 health cleanly, adds single-step finish:true actions, shrinks capture frames to 1024px q=56 with compact UIA/history/POLICY, integrates offline sherpa-onnx 2.0.4 STT (Uzbek FastConformer + Whisper Base INT8), adds non-interrupting DeepDiveFollowUps FIFO queue, and keeps the 0.85x rounded Skydive pointer persistent across turns',
@@ -235,8 +236,8 @@ export const DEFAULT_RELEASE_HIGHLIGHTS: string[] = [
 
 export const INITIAL_RELEASE_INFO: ResolvedReleaseInfo = {
   status: 'loading',
-  tagName: 'v1.6.2',
-  releaseName: 'Gemini Minis v1.6.2',
+  tagName: 'v1.6.3',
+  releaseName: 'Gemini Minis v1.6.3',
   releaseUrl: RELEASES_FALLBACK_URL,
   publishedAt: null,
   installer: null,

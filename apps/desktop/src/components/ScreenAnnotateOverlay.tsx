@@ -112,7 +112,7 @@ export const ScreenAnnotateOverlay: React.FC<Props> = ({ onCloseInApp, onSubmitI
         body: JSON.stringify({}),
       });
       if (!applyCapturedPayload(res)) {
-        setCaptureError('Screen capture returned empty image. Retry Alt+X.');
+        setCaptureError('Screen capture returned empty image. Retry screen capture.');
       }
     } catch (err: any) {
       setCaptureError(err?.message || 'Screen capture unavailable');
@@ -270,7 +270,7 @@ export const ScreenAnnotateOverlay: React.FC<Props> = ({ onCloseInApp, onSubmitI
     e.preventDefault();
     if (submitting) return;
     if (!screenshotUrl) {
-      setCaptureError('No screen capture available — press Alt+X again or check runtime connection.');
+      setCaptureError('No screen capture available — check runtime connection.');
       return;
     }
     setSubmitting(true);

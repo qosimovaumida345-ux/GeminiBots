@@ -7,6 +7,7 @@ import {
   geminiGenerateContentToOpenAiJson,
   isVertexExpressKey,
   openAiChatBodyToGeminiGenerateContent,
+  resolveGeminiThinkingConfig,
 } from './vertexExpress.js';
 import {
   type ApiKeyPool,
@@ -843,11 +844,25 @@ function buildOpenAiCompatiblePayload(
   } else {
     delete payload.max_tokens;
   }
+  // Groq qwen3 models accept reasoning_effort: 'none' | 'default'
+  const isGroqQwen3 = provider === 'groq_free' && upstreamModel.toLowerCase().includes('qwen3');
+  const isGeminiFreeCompat = provider === 'gemini_free';
   const allowReasoningEffort =
     provider === 'opencode' ||
     (provider === 'groq_free' && upstreamModel.startsWith('openai/gpt-oss-')) ||
     !provider;
-  if (allowReasoningEffort && effectiveEffort !== 'off') {
+  if (isGeminiFreeCompat) {
+    if (effectiveEffort === 'off') {
+      payload.reasoning_effort = 'none';
+    } else {
+      payload.reasoning_effort =
+        effectiveEffort === 'xhigh' || effectiveEffort === 'max' || effectiveEffort === 'adaptive'
+          ? 'high'
+          : effectiveEffort;
+    }
+  } else if (isGroqQwen3) {
+    payload.reasoning_effort = effectiveEffort === 'off' ? 'none' : 'default';
+  } else if (allowReasoningEffort && effectiveEffort !== 'off') {
     payload.reasoning_effort =
       effectiveEffort === 'xhigh' || effectiveEffort === 'max' || effectiveEffort === 'adaptive'
         ? 'high'
@@ -866,6 +881,116 @@ function buildOpenAiCompatiblePayload(
   return payload;
 }
 
+export interface EffortApplicationResult {
+  requested: StudioReasoningEffort;
+  applied: string | null;
+  status: 'applied' | 'mapped' | 'unsupported';
+  reason?: string;
+}
+
+export function resolveProviderEffortPlan(
+  provider: UpstreamProviderId,
+  upstreamModel: string,
+  requested: StudioReasoningEffort,
+  opts?: { rapid?: boolean },
+): EffortApplicationResult {
+  const eff = opts?.rapid ? 'off' : requested;
+  const lower = upstreamModel.toLowerCase();
+  if (provider === 'gemini_free') {
+    const mapped = resolveGeminiThinkingConfig(upstreamModel, eff, Boolean(opts?.rapid));
+    return {
+      requested,
+      applied: mapped.applied,
+      status: mapped.status,
+      ...(mapped.status === 'unsupported' ? { reason: 'model_no_thinking_config' } : {}),
+    };
+  }
+  if (provider === 'nvidia_nim') {
+    if (eff === 'off') {
+      return { requested, applied: 'off', status: 'applied' };
+    }
+    if (lower.includes('glm-5.3') || lower.includes('nemotron-3.5') || lower.includes('nemotron-3-nano-omni') || lower.includes('qwen4')) {
+      const clamped = eff === 'xhigh' || eff === 'max' || eff === 'adaptive' ? 'high' : eff;
+      return {
+        requested,
+        applied: clamped,
+        status: clamped === requested ? 'applied' : 'mapped',
+      };
+    }
+    return { requested, applied: null, status: 'unsupported', reason: 'model_effort_unsupported' };
+  }
+  if (provider === 'groq_free') {
+    if (upstreamModel.startsWith('openai/gpt-oss-')) {
+      if (eff === 'off') return { requested, applied: null, status: 'unsupported', reason: 'gpt_oss_no_off' };
+      const clamped = eff === 'xhigh' || eff === 'max' || eff === 'adaptive' ? 'high' : eff;
+      return { requested, applied: clamped, status: clamped === requested ? 'applied' : 'mapped' };
+    }
+    if (lower.includes('qwen3')) {
+      return {
+        requested,
+        applied: eff === 'off' ? 'none' : 'default',
+        status: eff === 'off' ? 'applied' : 'mapped',
+        reason: 'groq_qwen3_binary_effort',
+      };
+    }
+    return { requested, applied: null, status: 'unsupported', reason: 'groq_model_effort_unsupported' };
+  }
+  if (provider === 'cloudflare_ai') {
+    if (eff === 'off' && lower.includes('gemma-4')) {
+      return { requested, applied: 'off', status: 'applied' };
+    }
+    return { requested, applied: null, status: 'unsupported', reason: 'cloudflare_no_effort_levels' };
+  }
+  if (provider === 'zai_free') {
+    return { requested, applied: null, status: 'unsupported', reason: 'zai_no_effort_param' };
+  }
+  if (provider === 'opencode') {
+    const supportsEffort = lower.includes('deepseek-v4') || lower.includes('nemotron-3.5');
+    if (!supportsEffort || eff === 'off') {
+      return { requested, applied: null, status: 'unsupported', reason: 'opencode_model_effort_unsupported' };
+    }
+    const clamped = eff === 'xhigh' || eff === 'max' || eff === 'adaptive' ? 'high' : eff;
+    return { requested, applied: clamped, status: clamped === requested ? 'applied' : 'mapped' };
+  }
+  return { requested, applied: null, status: 'unsupported' };
+}
+
+export function isUpstreamWafOrHtmlBlock(
+  status: number,
+  contentType: string,
+  bodyText: string,
+): boolean {
+  if (![400, 403, 406, 429, 503].includes(status)) return false;
+  const ct = contentType.toLowerCase();
+  const sample = bodyText.slice(0, 2048).toLowerCase();
+  const looksHtml =
+    ct.includes('text/html') ||
+    sample.includes('<!doctype html') ||
+    sample.includes('<html');
+  const looksJson = ct.includes('application/json') || ct.includes('+json');
+  const hasCloudflareSig =
+    sample.includes('attention required') ||
+    sample.includes('cloudflare') ||
+    sample.includes('cf-ray') ||
+    sample.includes('ray id');
+  const hasWafCue =
+    hasCloudflareSig ||
+    sample.includes('access denied') ||
+    sample.includes('request blocked') ||
+    sample.includes('blocked by') ||
+    sample.includes('waf') ||
+    sample.includes('forbidden');
+  return (
+    looksHtml ||
+    (!looksJson && hasCloudflareSig) ||
+    (status === 403 && !looksJson && hasWafCue) ||
+    (status === 400 && !looksJson && hasWafCue && sample.includes('<'))
+  );
+}
+
+const UNSUPPORTED_PARAM_RE =
+  /reasoning_effort|chat_template_kwargs|enable_thinking|clear_thinking|stream_options|extra_body|unrecognized request argument|extra inputs are not permitted|unsupported parameter|unknown field|additional properties|thinking_?config|thinking_?level|thinking_?budget/i;
+
 export interface MultiProviderDispatchResult {
   upstreamResp: Response | null;
   lastNetworkErr: any;
@@ -874,11 +999,16 @@ export interface MultiProviderDispatchResult {
   upstreamModel: string | null;
   failoverCount: number;
   latencyMs: number;
+  routeMs?: number;
+  effortRequested?: StudioReasoningEffort;
+  effortApplied?: string | null;
+  effortStatus?: 'applied' | 'mapped' | 'unsupported';
+  wafBlocked?: boolean;
   noProvidersConfigured: boolean;
 }
 
 const RETRIABLE_ERROR_BODY_RE =
-  /degraded|cannot be invoked|temporarily unavailable|content safety screening|multimodal|model|not found|unsupported|unknown/i;
+  /degraded|cannot be invoked|temporarily unavailable|content safety screening|multimodal|model|not found|unsupported|unknown|unrecognized request argument|extra inputs are not permitted|invalid_request_error|additional properties|reasoning_effort|chat_template_kwargs|enable_thinking|clear_thinking|stream_options/i;
 
 export function parseRetryAfterMs(
   retryAfterHeader: string | null | undefined,
@@ -1241,7 +1371,9 @@ export async function dispatchMultiProviderChat(params: {
       candidateProviders.sort((a, b) => Number(b === 'gemini_free') - Number(a === 'gemini_free'));
     }
   }
-  const deadline = Date.now() + (rapid ? 15_000 : deep ? 65_000 : 30_000);
+  const dispatchStartMs = Date.now();
+  const deadline = dispatchStartMs + (rapid ? 15_000 : deep ? 65_000 : 30_000);
+  let lastWafBlocked = false;
 
   for (let pIdx = 0; pIdx < candidateProviders.length; pIdx++) {
     const provider = candidateProviders[pIdx];
@@ -1375,6 +1507,7 @@ export async function dispatchMultiProviderChat(params: {
             }
             activeModel = available;
           }
+          let effortPlan = resolveProviderEffortPlan(provider, activeModel, params.effectiveEffort, { rapid });
           let resp: Response;
 
           if (useNativeGemini) {
@@ -1386,7 +1519,7 @@ export async function dispatchMultiProviderChat(params: {
               {
                 ...providerBody,
                 ...(deepdive ? { deepdive: true } : {}),
-                ...(rapid ? { reasoning_effort: 'off' } : {}),
+                reasoning_effort: rapid ? 'off' : params.effectiveEffort,
               },
               { model: activeModel },
             );
@@ -1408,6 +1541,7 @@ export async function dispatchMultiProviderChat(params: {
             resp = new Response('Vertex Express model unavailable', { status: 404 });
             for (const vModel of vertexCandidates) {
               activeModel = vModel;
+              effortPlan = resolveProviderEffortPlan(provider, activeModel, params.effectiveEffort, { rapid });
               const vertexUrl = buildGeminiGenerateContentUrl(vModel, apiKey, {
                 stream: wantsStream,
                 env,
@@ -1423,10 +1557,18 @@ export async function dispatchMultiProviderChat(params: {
                   signal: attemptController.signal,
                 });
               resp = await sendNative(vertexBody);
-              if (resp.status === 400 && vertexBody !== getBodyWithoutThinking()) {
+              if ((resp.status === 400 || resp.status === 422) && vertexBody !== getBodyWithoutThinking()) {
                 const errText = await resp.clone().text().catch(() => '');
-                if (/thinking(?:Config|Level|_config|_level)/i.test(errText)) {
+                if (UNSUPPORTED_PARAM_RE.test(errText)) {
                   resp = await sendNative(getBodyWithoutThinking());
+                  if (resp.ok) {
+                    effortPlan = {
+                      requested: params.effectiveEffort,
+                      applied: null,
+                      status: 'unsupported',
+                      reason: 'upstream_rejected_thinking_config',
+                    };
+                  }
                 }
               }
               if (resp.status !== 404) {
@@ -1436,33 +1578,47 @@ export async function dispatchMultiProviderChat(params: {
           } else {
             const compatPayload =
               activeModel === modelId ? payload : { ...payload, model: activeModel };
-            resp = await params.fetchFn(`${baseUrl}/chat/completions`, {
-              method: 'POST',
-              headers: {
-                Authorization: `Bearer ${apiKey}`,
-                'Content-Type': 'application/json',
-                ...(provider === 'opencode' ? { 'X-Title': 'Gemini Bots Studio' } : {}),
-              },
-              body: JSON.stringify(compatPayload),
-              signal: attemptController.signal,
-            });
+            const sendCompat = (bodyObj: Record<string, unknown>) =>
+              params.fetchFn(`${baseUrl}/chat/completions`, {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${apiKey}`,
+                  'Content-Type': 'application/json',
+                  ...(provider === 'opencode' ? { 'X-Title': 'Gemini Bots Studio' } : {}),
+                },
+                body: JSON.stringify(bodyObj),
+                signal: attemptController.signal,
+              });
+            resp = await sendCompat(compatPayload);
+            // Retry once with reasoning/template/stream_options stripped if upstream rejects optional params (e.g. Neon/Medium 400).
             if (
-              resp.status === 400 &&
-              provider === 'cloudflare_ai' &&
-              compatPayload.chat_template_kwargs !== undefined
+              (resp.status === 400 || resp.status === 422) &&
+              (compatPayload.reasoning_effort !== undefined ||
+                compatPayload.chat_template_kwargs !== undefined ||
+                compatPayload.stream_options !== undefined)
             ) {
-              const cfErr = await resp.clone().text().catch(() => '');
-              if (/chat_template_kwargs|enable_thinking/i.test(cfErr)) {
-                const { chat_template_kwargs: _drop, ...fallbackPayload } = compatPayload;
-                resp = await params.fetchFn(`${baseUrl}/chat/completions`, {
-                  method: 'POST',
-                  headers: {
-                    Authorization: `Bearer ${apiKey}`,
-                    'Content-Type': 'application/json',
-                  },
-                  body: JSON.stringify(fallbackPayload),
-                  signal: attemptController.signal,
-                });
+              const errBody = await resp.clone().text().catch(() => '');
+              if (
+                UNSUPPORTED_PARAM_RE.test(errBody) &&
+                !isUpstreamWafOrHtmlBlock(resp.status, resp.headers.get('content-type') || '', errBody)
+              ) {
+                const sanitized: Record<string, unknown> = { ...compatPayload };
+                delete sanitized.reasoning_effort;
+                delete sanitized.chat_template_kwargs;
+                delete sanitized.enable_thinking;
+                delete sanitized.clear_thinking;
+                if (/stream_options|unknown field|additional properties|unrecognized/i.test(errBody)) {
+                  delete sanitized.stream_options;
+                }
+                resp = await sendCompat(sanitized);
+                if (resp.ok) {
+                  effortPlan = {
+                    requested: params.effectiveEffort,
+                    applied: null,
+                    status: 'unsupported',
+                    reason: 'upstream_rejected_effort_params',
+                  };
+                }
               }
             }
           }
@@ -1510,6 +1666,11 @@ export async function dispatchMultiProviderChat(params: {
               upstreamModel: activeModel,
               failoverCount: Math.max(0, attempts + rateLimitSpillCount - 1),
               latencyMs,
+              routeMs: Math.max(0, Date.now() - dispatchStartMs - latencyMs),
+              effortRequested: effortPlan.requested,
+              effortApplied: effortPlan.applied,
+              effortStatus: effortPlan.status,
+              wafBlocked: false,
               noProvidersConfigured: false,
             };
           }
@@ -1518,6 +1679,11 @@ export async function dispatchMultiProviderChat(params: {
             resp = new Response(checked.errorText, { status: checked.status });
           }
           const errPreview = await resp.text().catch(() => '');
+          const errContentType = resp.headers.get('content-type') || '';
+          const wafBlockedHere = isUpstreamWafOrHtmlBlock(resp.status, errContentType, errPreview);
+          if (wafBlockedHere) {
+            lastWafBlocked = true;
+          }
           const bufferedResp = new Response(errPreview, {
             status: resp.status,
             statusText: resp.statusText,
@@ -1586,7 +1752,13 @@ export async function dispatchMultiProviderChat(params: {
             if (hasMoreKeys) continue;
             break;
           }
-          if ([400, 422].includes(resp.status) && /tools?|function.call|stream_options|reasoning_effort|chat_template_kwargs/i.test(errPreview)) {
+          if (wafBlockedHere) {
+            providerErroredStatus = resp.status;
+            providerErrSummary = 'Upstream WAF/HTML block';
+            breakModelLoop = true;
+            break;
+          }
+          if ([400, 422].includes(resp.status) && RETRIABLE_ERROR_BODY_RE.test(errPreview)) {
             break;
           }
           if (shouldFailoverStatus(resp.status, errPreview, params.hasImages, hasMoreProviders)) {
@@ -1601,6 +1773,11 @@ export async function dispatchMultiProviderChat(params: {
             upstreamModel: modelId,
             failoverCount: Math.max(0, attempts + rateLimitSpillCount - 1),
             latencyMs,
+            routeMs: Math.max(0, Date.now() - dispatchStartMs - latencyMs),
+            effortRequested: effortPlan.requested,
+            effortApplied: effortPlan.applied,
+            effortStatus: effortPlan.status,
+            wafBlocked: lastWafBlocked,
             noProvidersConfigured: false,
           };
         } catch (err) {
@@ -1654,6 +1831,8 @@ export async function dispatchMultiProviderChat(params: {
     upstreamModel: lastModel,
     failoverCount: Math.max(0, attempts + rateLimitSpillCount - 1),
     latencyMs: 0,
+    routeMs: Math.max(0, Date.now() - dispatchStartMs),
+    wafBlocked: lastWafBlocked,
     noProvidersConfigured: false,
   };
 }

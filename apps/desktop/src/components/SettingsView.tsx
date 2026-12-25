@@ -1,5 +1,5 @@
 import { CharacterStudio } from './CharacterStudio';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Bot,
@@ -250,7 +250,25 @@ export const SettingsView: React.FC<Props> = ({
   const [chromePermBusy, setChromePermBusy] = useState(false);
   const [chromePermNotice, setChromePermNotice] = useState('');
   const [browserSearchQuery, setBrowserSearchQuery] = useState('');
+  const deferredBrowserSearch = React.useDeferredValue(browserSearchQuery);
   const [showDetectedProfiles, setShowDetectedProfiles] = useState(false);
+  const [adminPageLimit, setAdminPageLimit] = useState(40);
+  const permsLookupMap = useMemo(() => {
+    const map = new Map<string, BotBrowserPermissionValue>();
+    for (const p of allPerms) {
+      map.set(`${p.bot_id}\0${p.profile_id}`, p.permission as BotBrowserPermissionValue);
+    }
+    return map;
+  }, [allPerms]);
+  const filteredBrowserProfiles = useMemo(() => {
+    const q = deferredBrowserSearch.trim().toLowerCase();
+    if (!q) return browserProfiles;
+    return browserProfiles.filter((prof) =>
+      `${prof.name} ${prof.account_email || ''} ${prof.browser_family || ''}`
+        .toLowerCase()
+        .includes(q),
+    );
+  }, [browserProfiles, deferredBrowserSearch]);
 
   useEffect(() => {
     if (!restartPromptLocale) return;
@@ -277,6 +295,8 @@ export const SettingsView: React.FC<Props> = ({
     };
     remote_debugging?: {
       connected: boolean;
+      available?: boolean;
+      requires_connect?: boolean;
       browser_family?: string | null;
       port?: number | null;
       active_url?: string | null;
@@ -1334,45 +1354,57 @@ export const SettingsView: React.FC<Props> = ({
                               : 'No chat audit records yet.'}
                           </div>
                         ) : (
-                          visibleFeedChats.map((chat) => {
-                            const routeLabel = formatStudioRouteLabel(chat.provider_tier) || chat.provider_tier;
-                            return (
-                              <div key={chat.id} className="admin-chat-audit-card" data-testid={`admin-chat-row-${chat.id}`}>
-                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
-                                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                                    <strong className="privacy-sensitive">{chat.user_email}</strong>
-                                    <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                                      {new Date(chat.created_at).toLocaleString()}
-                                    </span>
-                                  </div>
-                                  <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', alignItems: 'center' }}>
-                                    <span className="badge">{chat.model_id}</span>
-                                    <span className="badge ok">{routeLabel}</span>
-                                    <span className="badge num-tabular">{chat.total_tokens.toLocaleString()} tok</span>
-                                    <span className="badge num-tabular">{chat.latency_ms}ms</span>
-                                  </div>
-                                </div>
-                                <div>
-                                  <span style={{ color: 'var(--text-muted)' }}>Prompt: </span>
-                                  <span>{chat.user_message}</span>
-                                </div>
-                                <div>
-                                  <span style={{ color: 'var(--text-muted)' }}>Response: </span>
-                                  <span>{chat.assistant_response}</span>
-                                </div>
-                                {chat.reasoning_summary && (
-                                  <details>
-                                    <summary style={{ cursor: 'pointer', color: 'var(--text-muted)', fontSize: 11.5 }}>
-                                      Reasoning summary
-                                    </summary>
-                                    <div style={{ marginTop: 4, color: 'var(--text-muted)', whiteSpace: 'pre-wrap' }}>
-                                      {chat.reasoning_summary}
+                          <>
+                            {visibleFeedChats.slice(0, adminPageLimit).map((chat) => {
+                              const routeLabel = formatStudioRouteLabel(chat.provider_tier) || chat.provider_tier;
+                              return (
+                                <div key={chat.id} className="admin-chat-audit-card" data-testid={`admin-chat-row-${chat.id}`}>
+                                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                      <strong className="privacy-sensitive">{chat.user_email}</strong>
+                                      <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                                        {new Date(chat.created_at).toLocaleString()}
+                                      </span>
                                     </div>
-                                  </details>
-                                )}
-                              </div>
-                            );
-                          })
+                                    <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', alignItems: 'center' }}>
+                                      <span className="badge">{chat.model_id}</span>
+                                      <span className="badge ok">{routeLabel}</span>
+                                      <span className="badge num-tabular">{chat.total_tokens.toLocaleString()} tok</span>
+                                      <span className="badge num-tabular">{chat.latency_ms}ms</span>
+                                    </div>
+                                  </div>
+                                  <div>
+                                    <span style={{ color: 'var(--text-muted)' }}>Prompt: </span>
+                                    <span>{chat.user_message}</span>
+                                  </div>
+                                  <div>
+                                    <span style={{ color: 'var(--text-muted)' }}>Response: </span>
+                                    <span>{chat.assistant_response}</span>
+                                  </div>
+                                  {chat.reasoning_summary && (
+                                    <details>
+                                      <summary style={{ cursor: 'pointer', color: 'var(--text-muted)', fontSize: 11.5 }}>
+                                        Reasoning summary
+                                      </summary>
+                                      <div style={{ marginTop: 4, color: 'var(--text-muted)', whiteSpace: 'pre-wrap' }}>
+                                        {chat.reasoning_summary}
+                                      </div>
+                                    </details>
+                                  )}
+                                </div>
+                              );
+                            })}
+                            {visibleFeedChats.length > adminPageLimit && (
+                              <button
+                                type="button"
+                                className="pill-btn"
+                                data-testid="admin-chats-show-more-btn"
+                                onClick={() => setAdminPageLimit((n) => n + 40)}
+                              >
+                                Show 40 more ({visibleFeedChats.length - adminPageLimit} remaining)
+                              </button>
+                            )}
+                          </>
                         )}
                       </div>
                     );
@@ -1726,13 +1758,8 @@ export const SettingsView: React.FC<Props> = ({
             </div>
           )}
           {(() => {
-            const q = browserSearchQuery.trim().toLowerCase();
-            const filtered = browserProfiles.filter((prof) => {
-              if (!q) return true;
-              return `${prof.name} ${prof.account_email || ''} ${prof.browser_family || ''}`
-                .toLowerCase()
-                .includes(q);
-            });
+            const q = deferredBrowserSearch.trim().toLowerCase();
+            const filtered = filteredBrowserProfiles;
             const studioProfs = filtered.filter((p) => !p.is_detected);
             const detectedProfs = filtered.filter((p) => Boolean(p.is_detected));
             const matrixActors: { id: string; name: string }[] = [
@@ -1790,9 +1817,8 @@ export const SettingsView: React.FC<Props> = ({
                 {matrixActors.length > 0 && (
                   <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                     {matrixActors.map((b) => {
-                      const entry = allPerms.find((p) => p.bot_id === b.id && p.profile_id === prof.id);
                       const eff: BotBrowserPermissionValue =
-                        (entry?.permission as BotBrowserPermissionValue) || (prof.is_detected ? 'ask' : 'allow');
+                        permsLookupMap.get(`${b.id}\0${prof.id}`) || (prof.is_detected ? 'ask' : 'allow');
                       return (
                         <div
                           key={b.id}
@@ -1894,17 +1920,50 @@ export const SettingsView: React.FC<Props> = ({
                   ? t('settings.chromeExtConnected')
                   : chromeExtStatus?.remote_debugging?.connected
                     ? `Remote Debugging Active (:${chromeExtStatus.remote_debugging.port ?? ''})`
-                    : t('settings.chromeExtWaiting')}
+                    : chromeExtStatus?.remote_debugging?.available
+                      ? `Remote Debugging Ready (:${chromeExtStatus.remote_debugging.port ?? ''})`
+                      : t('settings.chromeExtWaiting')}
               </span>
             </div>
-            <button
-              type="button"
-              className="pill-btn"
-              style={{ minHeight: 28, fontSize: 12 }}
-              onClick={() => void loadChromeExtStatus()}
-            >
-              <RefreshCw size={12} /> Refresh
-            </button>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+              {chromeExtStatus?.remote_debugging?.available &&
+                !chromeExtStatus?.remote_debugging?.connected && (
+                  <button
+                    type="button"
+                    className="pill-btn primary"
+                    style={{ minHeight: 28, fontSize: 12 }}
+                    data-testid="chrome-remote-debug-connect-btn"
+                    disabled={chromeExtBusy}
+                    onClick={async () => {
+                      setChromeExtBusy(true);
+                      setChromeExtNotice('');
+                      try {
+                        const res = await client.connectChromeRemoteDebugging();
+                        setChromeExtStatus(res);
+                        setChromeExtNotice(
+                          res.remote_debugging?.connected
+                            ? `Connected to Chrome Remote Debugging (port ${res.remote_debugging.port ?? ''}).`
+                            : 'Chrome did not accept the connection yet. Approve the prompt in Chrome if shown, then retry.',
+                        );
+                      } catch (err: any) {
+                        setChromeExtNotice(`Error: ${err?.message || 'Chrome connection failed'}`);
+                      } finally {
+                        setChromeExtBusy(false);
+                      }
+                    }}
+                  >
+                    <Globe size={12} /> Connect Chrome
+                  </button>
+                )}
+              <button
+                type="button"
+                className="pill-btn"
+                style={{ minHeight: 28, fontSize: 12 }}
+                onClick={() => void loadChromeExtStatus()}
+              >
+                <RefreshCw size={12} /> Refresh
+              </button>
+            </div>
           </div>
           <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
             {t('settings.chromeExtDesc')}

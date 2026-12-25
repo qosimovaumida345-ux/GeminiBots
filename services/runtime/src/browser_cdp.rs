@@ -1266,7 +1266,7 @@ pub async fn check_tcp_port_alive_async(port: u16) -> bool {
 fn quick_lock_status_sync(user_data_dir: &Path) -> String {
     if let Some((port, _)) = read_devtools_active_port(user_data_dir) {
         if check_tcp_port_alive_sync(port) {
-            return "cdp_attachable".into();
+            return "live_devtools_available".into();
         }
     }
     if is_chromium_profile_locked(user_data_dir) {
@@ -1631,9 +1631,17 @@ pub fn format_chrome_136_cdp_refusal_message(profile_name: &str) -> String {
 }
 
 async fn classify_lock_status_async(user_data_dir: &Path) -> String {
+    // Passive check only: never open a WebSocket to DevToolsActivePort during discovery,
+    // because Chrome 136-144+ pops "Allow remote debugging?" on every uncached WS open.
     if let Some((port, ws_path)) = read_devtools_active_port(user_data_dir) {
-        if probe_cdp_endpoint(port, Some(&ws_path)).await {
-            return "cdp_attachable".into();
+        let base_ws = format_browser_ws_url(port, Some(&ws_path));
+        if let Some(existing) = global_cdp_pool().lock().await.get(&base_ws).cloned() {
+            if !existing.is_dead() {
+                return "live_devtools_connected".into();
+            }
+        }
+        if check_tcp_port_alive_async(port).await {
+            return "live_devtools_available".into();
         }
     }
     if is_chromium_profile_locked(user_data_dir) {
@@ -1641,6 +1649,40 @@ async fn classify_lock_status_async(user_data_dir: &Path) -> String {
     } else {
         "available".into()
     }
+}
+
+/// Passive scan of Chromium `DevToolsActivePort` files on disk without opening any WebSocket.
+/// Used by status endpoints so opening Settings never triggers Chrome's consent dialog.
+pub async fn discover_native_devtools_passive_in_roots(
+    roots: &[(String, PathBuf)],
+) -> Option<(String, PathBuf, u16, String, bool)> {
+    let pool = global_cdp_pool().lock().await;
+    // Prefer an already-connected live pooled session first.
+    for (family, dir) in roots {
+        if !dir.is_dir() {
+            continue;
+        }
+        if let Some((port, ws_path)) = read_devtools_active_port(dir) {
+            let base_ws = format_browser_ws_url(port, Some(&ws_path));
+            if let Some(existing) = pool.get(&base_ws) {
+                if !existing.is_dead() {
+                    return Some((family.clone(), dir.clone(), port, ws_path, true));
+                }
+            }
+        }
+    }
+    drop(pool);
+    for (family, dir) in roots {
+        if !dir.is_dir() {
+            continue;
+        }
+        if let Some((port, ws_path)) = read_devtools_active_port(dir) {
+            if check_tcp_port_alive_async(port).await {
+                return Some((family.clone(), dir.clone(), port, ws_path, false));
+            }
+        }
+    }
+    None
 }
 
 pub async fn discover_active_native_devtools() -> Option<(String, PathBuf, u16, String)> {
@@ -3496,7 +3538,50 @@ pub async fn inspect_dom_via_cdp(
         .ok_or_else(|| anyhow!("Chrome Remote Debugging Runtime.evaluate returned empty inspection"))
 }
 
+/// Passive native Chrome Remote Debugging status check.
+/// NEVER opens a new WebSocket connection — prevents repeated Chrome "Allow remote debugging?" dialogs.
+pub async fn get_native_devtools_status_passive() -> Value {
+    let roots: Vec<(String, PathBuf)> = default_discovery_roots()
+        .into_iter()
+        .map(|r| (r.family, r.user_data_dir))
+        .collect();
+    get_native_devtools_status_passive_in_roots(&roots).await
+}
+
+pub async fn get_native_devtools_status_passive_in_roots(roots: &[(String, PathBuf)]) -> Value {
+    if let Some((family, _ud, port, ws_path, is_connected)) =
+        discover_native_devtools_passive_in_roots(roots).await
+    {
+        return json!({
+            "connected": is_connected,
+            "available": true,
+            "requires_connect": !is_connected,
+            "browser_family": family,
+            "port": port,
+            "ws_path": ws_path,
+            "active_url": null,
+            "active_title": null,
+        });
+    }
+    json!({
+        "connected": false,
+        "available": false,
+        "requires_connect": false,
+        "browser_family": null,
+        "port": null,
+        "active_url": null,
+        "active_title": null,
+    })
+}
+
+/// Default status check is passive so callers (e.g. Settings mount) never spam Chrome consent dialogs.
 pub async fn get_native_devtools_status() -> Value {
+    get_native_devtools_status_passive().await
+}
+
+/// Explicit user-initiated Chrome Remote Debugging handshake.
+/// Opens and caches a pooled WebSocket connection (triggering Chrome's single prompt once).
+pub async fn connect_native_devtools() -> Value {
     if let Some((family, _ud, port, ws_path)) = discover_active_native_devtools().await {
         let mut active_url: Option<String> = None;
         let mut active_title: Option<String> = None;
@@ -3510,6 +3595,8 @@ pub async fn get_native_devtools_status() -> Value {
         }
         return json!({
             "connected": true,
+            "available": true,
+            "requires_connect": false,
             "browser_family": family,
             "port": port,
             "ws_path": ws_path,
@@ -3517,13 +3604,11 @@ pub async fn get_native_devtools_status() -> Value {
             "active_title": active_title,
         });
     }
-    json!({
-        "connected": false,
-        "browser_family": null,
-        "port": null,
-        "active_url": null,
-        "active_title": null,
-    })
+    let mut passive = get_native_devtools_status_passive().await;
+    if let Some(obj) = passive.as_object_mut() {
+        obj.insert("connected".into(), json!(false));
+    }
+    passive
 }
 
 pub async fn inspect_active_browser_via_cdp(
@@ -4542,7 +4627,7 @@ pub async fn cdp_scroll(
         }),
     )
     .await?;
-    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     Ok(())
 }
 
@@ -5044,7 +5129,11 @@ pub async fn cdp_hover_ref(mgr: &BrowserCdpManager, ref_id: &str) -> Result<Valu
     Ok(json!({ "ok": true, "ref_id": cached.ref_id, "x": cx, "y": cy }))
 }
 
-pub async fn cdp_click_ref(mgr: &BrowserCdpManager, ref_id: &str) -> Result<Value> {
+pub async fn cdp_click_ref_with_settle(
+    mgr: &BrowserCdpManager,
+    ref_id: &str,
+    settle_ms: u64,
+) -> Result<Value> {
     let cached = resolve_cached_or_refresh_ref(mgr, ref_id).await?;
     let (cx, cy, _) = prepare_ref_center_and_focus(mgr, &cached, false).await?;
     let (conn, sid) = mgr.active_conn_and_target().await?;
@@ -5066,7 +5155,9 @@ pub async fn cdp_click_ref(mgr: &BrowserCdpManager, ref_id: &str) -> Result<Valu
         json!({ "type": "mouseReleased", "x": cx, "y": cy, "button": "left", "clickCount": 1 }),
     )
     .await?;
-    tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+    if settle_ms > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(settle_ms)).await;
+    }
     let meta = mgr_eval_js(mgr, "({ url: location.href, title: document.title })")
         .await
         .unwrap_or_else(|_| json!({}));
@@ -5078,6 +5169,10 @@ pub async fn cdp_click_ref(mgr: &BrowserCdpManager, ref_id: &str) -> Result<Valu
         "url": meta.get("url").cloned().unwrap_or(Value::Null),
         "title": meta.get("title").cloned().unwrap_or(Value::Null),
     }))
+}
+
+pub async fn cdp_click_ref(mgr: &BrowserCdpManager, ref_id: &str) -> Result<Value> {
+    cdp_click_ref_with_settle(mgr, ref_id, 180).await
 }
 
 pub async fn cdp_type_ref(
@@ -7317,7 +7412,7 @@ mod tests {
         assert!(p_def.id.starts_with("det_"));
         assert_eq!(p_def.id.len(), 16);
         assert_eq!(p_def.account_email.as_deref(), Some("kai@example.com"));
-        assert_eq!(p_def.lock_status.as_deref(), Some("cdp_attachable"));
+        assert_eq!(p_def.lock_status.as_deref(), Some("live_devtools_available"));
         assert!(p_def.avatar_url.is_none(), "Oversized avatar >256KB must be ignored");
 
         let p_work_chrome = found
@@ -7607,7 +7702,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_ne!(quick_lock_status_sync(&stale_dir), "cdp_attachable");
+        assert_ne!(quick_lock_status_sync(&stale_dir), "live_devtools_available");
         assert!(!check_cdp_port_alive(dead_port).await);
         assert!(!probe_cdp_endpoint(dead_port, Some("/devtools/browser/stale-guid")).await);
 
@@ -8046,5 +8141,43 @@ mod tests {
         let picker_guide = build_real_chrome_profile_guidance(Some(matched), &open_picker, None, &profiles);
         assert_eq!(picker_guide["profile_picker_open"], true);
         assert_eq!(picker_guide["mouse_uia_steps"][1]["action"], "uia_click_profile_card");
+    }
+
+    #[tokio::test]
+    async fn passive_native_devtools_status_does_not_dial_websocket() {
+        use std::io::Write;
+        let dir = tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ws_path = "/devtools/browser/test-passive";
+        let mut f = std::fs::File::create(dir.path().join("DevToolsActivePort")).unwrap();
+        writeln!(f, "{port}").unwrap();
+        writeln!(f, "{ws_path}").unwrap();
+        drop(f);
+
+        let roots = vec![("chrome".to_string(), dir.path().to_path_buf())];
+        let status = get_native_devtools_status_passive_in_roots(&roots).await;
+        assert_eq!(status["connected"], false);
+        assert_eq!(status["available"], true);
+        assert_eq!(status["requires_connect"], true);
+        assert_eq!(status["port"], port);
+        assert_eq!(status["browser_family"], "chrome");
+
+        let lock_status = classify_lock_status_async(dir.path()).await;
+        assert_eq!(lock_status, "live_devtools_available");
+
+        // Verify passive scan never sent a WebSocket HTTP Upgrade handshake.
+        if let Ok((mut stream, _)) = listener.accept() {
+            use std::io::Read;
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(80)));
+            let mut buf = [0u8; 256];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                !req.to_ascii_lowercase().contains("upgrade: websocket"),
+                "passive status must never dial a WebSocket upgrade: {req}"
+            );
+        }
     }
 }

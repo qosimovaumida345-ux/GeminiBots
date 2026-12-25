@@ -26,58 +26,42 @@ pub const DUAL_FORM_CMD_LIMIT: usize = 4_500;
 pub const DUAL_FORM_FILE_LIMIT: usize = 18_000;
 const BG_SHELL_RING_LINES: usize = 2_000;
 
-/// Core always-loaded tool subset for Deferred Tool Loading (`ToolSearchRegistry`).
-pub const CORE_TOOL_NAMES: &[&str] = &[
+/// Lean core tool subsets for Deferred Tool Loading (`ToolSearchRegistry`).
+pub const CORE_TOOL_NAMES_NO_WORKSPACE: &[&str] = &[
+    "tool_search",
+    "web_search",
+    "memory_read",
+    "ask_user_choice",
+];
+
+pub const CORE_TOOL_NAMES_WORKSPACE: &[&str] = &[
+    "tool_search",
     "folder_tree",
     "glob_files",
     "grep_text",
     "read_file_range",
-    "read_file",
     "edit_file_block",
-    "edit_file_hashed",
     "edit_file_lines",
-    "write_file",
-    "apply_patch",
+    "write_workspace_file",
     "terminal_exec",
     "update_plan",
-    "update_focus",
-    "update_steps",
-    "create_artifact",
-    "update_artifact",
-    "ask_user_choice",
-    "ask_questions_batch",
-    "knowledge_ops",
+];
+
+/// Retained union alias for legacy callers and tests.
+pub const CORE_TOOL_NAMES: &[&str] = &[
     "tool_search",
-    "progress_ledger",
-    "scratchpad",
-    "repo_map",
-    "workspace_diagnostics",
-    "self_reflect",
-    "agent_team_spawn",
-    "agent_team_wait",
-    "agent_team_send",
-    "agent_team_status",
-    "agent_team_verify",
-    "semantic_code_search",
-    "ast_edit_symbol",
-    "affected_tests",
-    "mcp_resource",
-    "delegate_subagents",
-    "ping_bot",
-    "browser_console_errors",
-    "computer_use",
-    "show_screen_guide",
-    "phone_list_devices",
-    "phone_status",
-    "phone_screen",
-    "phone_action",
-    "phone_contacts",
-    "phone_call",
-    "phone_sms",
-    "phone_notifications",
-    "phone_device_control",
-    "phone_apps",
-    "phone_install_apk",
+    "web_search",
+    "memory_read",
+    "ask_user_choice",
+    "folder_tree",
+    "glob_files",
+    "grep_text",
+    "read_file_range",
+    "edit_file_block",
+    "edit_file_lines",
+    "write_workspace_file",
+    "terminal_exec",
+    "update_plan",
 ];
 
 pub fn normalize_workspace_scope(workspace_root: Option<&str>) -> String {
@@ -267,11 +251,29 @@ pub struct ToolSearchMatch {
 #[derive(Debug, Default)]
 pub struct ToolSearchRegistry {
     unlocked: HashSet<String>,
+    core_names: HashSet<String>,
 }
 
 impl ToolSearchRegistry {
     pub fn new_with_prompt_hints(user_prompt: &str, full_tools: &[ToolDefinition]) -> Self {
-        let mut unlocked: HashSet<String> = CORE_TOOL_NAMES.iter().map(|s| s.to_string()).collect();
+        let has_ws = full_tools.iter().any(|t| t.name == "folder_tree");
+        Self::new_with_context_hints(user_prompt, full_tools, has_ws, false, &[])
+    }
+
+    pub fn new_with_context_hints(
+        user_prompt: &str,
+        full_tools: &[ToolDefinition],
+        has_workspace: bool,
+        has_connected_phone: bool,
+        active_modes: &[&str],
+    ) -> Self {
+        let base_core = if has_workspace {
+            CORE_TOOL_NAMES_WORKSPACE
+        } else {
+            CORE_TOOL_NAMES_NO_WORKSPACE
+        };
+        let core_names: HashSet<String> = base_core.iter().map(|s| (*s).to_string()).collect();
+        let mut unlocked: HashSet<String> = core_names.clone();
         let lower = user_prompt.to_ascii_lowercase();
         let hint_rules: &[(&[&str], &[&str])] = &[
             (
@@ -279,48 +281,8 @@ impl ToolSearchRegistry {
                 &["browser_run", "browser_step", "browser_snapshot_refs", "verify_ui", "local_http_probe", "dev_server_manage"],
             ),
             (
-                &["screen", "screenshot", "desktop", "window", "hotkey", "ekran", "skrinshot", "alt+x", "skydive", "oyna"],
+                &["screen", "screenshot", "desktop", "window", "hotkey", "ekran", "skrinshot", "skydive", "oyna"],
                 &["computer_use", "show_screen_guide", "inspect_media"],
-            ),
-            (
-                &[
-                    "phone",
-                    "telefon",
-                    "телефон",
-                    "sms",
-                    "call",
-                    "qo'ng'iroq",
-                    "qongiroq",
-                    "звонок",
-                    "battery",
-                    "zaryad",
-                    "zaryadka",
-                    "заряд",
-                    "flashlight",
-                    "torch",
-                    "fonar",
-                    "фонарик",
-                    "notification",
-                    "bildirishnoma",
-                    "уведомлени",
-                    "contact",
-                    "kontakt",
-                    "apk",
-                    "android",
-                ],
-                &[
-                    "phone_list_devices",
-                    "phone_status",
-                    "phone_screen",
-                    "phone_action",
-                    "phone_contacts",
-                    "phone_call",
-                    "phone_sms",
-                    "phone_notifications",
-                    "phone_device_control",
-                    "phone_apps",
-                    "phone_install_apk",
-                ],
             ),
             (
                 &["image", "logo", "banner", "draw", "rasm", "illustr", "png", "icon", "video", "mp4", "pdf", "media"],
@@ -387,13 +349,59 @@ impl ToolSearchRegistry {
                 }
             }
         }
+        let phone_keywords = [
+            "phone", "telefon", "телефон", "sms", "call", "qo'ng'iroq", "qongiroq", "звонок",
+            "battery", "zaryad", "zaryadka", "заряд", "flashlight", "torch", "fonar", "фонарик",
+            "notification", "bildirishnoma", "уведомлени", "contact", "kontakt", "apk", "android",
+        ];
+        if has_connected_phone && phone_keywords.iter().any(|k| lower.contains(k)) {
+            for name in [
+                "phone_list_devices", "phone_status", "phone_screen", "phone_action",
+                "phone_contacts", "phone_call", "phone_sms", "phone_notifications",
+                "phone_device_control", "phone_apps", "phone_install_apk",
+            ] {
+                unlocked.insert(name.to_string());
+            }
+        }
+        for mode in active_modes {
+            match *mode {
+                "browser" => {
+                    for n in ["browser_run", "browser_step", "verify_ui", "chrome_extension_inspect"] {
+                        unlocked.insert(n.to_string());
+                    }
+                }
+                "computer" => {
+                    for n in ["computer_use", "show_screen_guide"] {
+                        unlocked.insert(n.to_string());
+                    }
+                }
+                "image" => {
+                    unlocked.insert("generate_image".to_string());
+                }
+                "teamwork" | "swarm" => {
+                    for n in [
+                        "delegate_subagents", "ping_bot", "agent_team_spawn",
+                        "agent_team_wait", "agent_team_send", "agent_team_status",
+                        "agent_team_verify",
+                    ] {
+                        unlocked.insert(n.to_string());
+                    }
+                }
+                "council" => {
+                    for n in ["start_council_debate", "delegate_subagents", "ping_bot"] {
+                        unlocked.insert(n.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
         // Also unlock any tool name literally mentioned in prompt
         for t in full_tools {
             if lower.contains(&t.name.to_ascii_lowercase()) {
                 unlocked.insert(t.name.clone());
             }
         }
-        Self { unlocked }
+        Self { unlocked, core_names }
     }
 
     pub fn unlock_names<I>(&mut self, names: I)
@@ -410,31 +418,36 @@ impl ToolSearchRegistry {
     }
 
     pub fn active_tools(&self, full_tools: &[ToolDefinition], defer_enabled: bool) -> Vec<ToolDefinition> {
-        if !defer_enabled || full_tools.len() <= CORE_TOOL_NAMES.len() {
+        let min_core = if self.core_names.is_empty() { CORE_TOOL_NAMES.len() } else { self.core_names.len() };
+        if !defer_enabled || full_tools.len() <= min_core {
             return full_tools.to_vec();
         }
         full_tools
             .iter()
-            .filter(|t| self.unlocked.contains(&t.name) || CORE_TOOL_NAMES.contains(&t.name.as_str()))
+            .filter(|t| self.unlocked.contains(&t.name) || self.core_names.contains(&t.name))
             .cloned()
             .collect()
     }
 
     pub fn deferred_index_summary(&self, full_tools: &[ToolDefinition]) -> String {
-        let mut lines = Vec::new();
+        let mut names = Vec::new();
         for t in full_tools {
-            if self.unlocked.contains(&t.name) || CORE_TOOL_NAMES.contains(&t.name.as_str()) {
+            if self.unlocked.contains(&t.name) || self.core_names.contains(&t.name) {
                 continue;
             }
-            let short_desc: String = t.description.chars().take(68).collect();
-            lines.push(format!("- {}: {}", t.name, short_desc.trim()));
+            names.push(t.name.as_str());
         }
-        if lines.is_empty() {
+        if names.is_empty() {
             return String::new();
         }
+        let mut joined = names.join(", ");
+        if joined.len() > 1050 {
+            joined.truncate(1050);
+        }
         format!(
-            "<deferred_tools_index>\nThese specialized tools are deferred to save context tokens. Call `tool_search` with a short query to load their full parameter schemas when needed:\n{}\n</deferred_tools_index>",
-            lines.join("\n")
+            "<deferred_tools_index>Deferred ({}): {}. Call tool_search(query) to load full schemas.</deferred_tools_index>",
+            names.len(),
+            joined
         )
     }
 
@@ -476,7 +489,7 @@ impl ToolSearchRegistry {
                     Some(ToolSearchMatch {
                         name: t.name.clone(),
                         description: t.description.clone(),
-                        core: CORE_TOOL_NAMES.contains(&t.name.as_str()),
+                        core: self.core_names.contains(&t.name),
                         score,
                     })
                 } else {
@@ -3454,13 +3467,34 @@ impl HarnessManager {
         }
     }
 
+    pub fn init_run_tool_registry_with_context(
+        &self,
+        run_id: &str,
+        user_prompt: &str,
+        full_tools: &[ToolDefinition],
+        has_workspace: bool,
+        has_connected_phone: bool,
+        active_modes: &[&str],
+    ) {
+        let reg = ToolSearchRegistry::new_with_context_hints(
+            user_prompt,
+            full_tools,
+            has_workspace,
+            has_connected_phone,
+            active_modes,
+        );
+        if let Ok(mut map) = self.run_registries.lock() {
+            map.insert(run_id.to_string(), reg);
+        }
+    }
+
     pub fn active_tools_for_run(
         &self,
         run_id: &str,
         full_tools: &[ToolDefinition],
         defer_enabled: bool,
     ) -> Vec<ToolDefinition> {
-        if !defer_enabled || full_tools.len() <= CORE_TOOL_NAMES.len() {
+        if !defer_enabled {
             return full_tools.to_vec();
         }
         if let Ok(map) = self.run_registries.lock() {
@@ -3477,7 +3511,7 @@ impl HarnessManager {
         full_tools: &[ToolDefinition],
         defer_enabled: bool,
     ) -> String {
-        if !defer_enabled || full_tools.len() <= CORE_TOOL_NAMES.len() {
+        if !defer_enabled {
             return String::new();
         }
         if let Ok(map) = self.run_registries.lock() {

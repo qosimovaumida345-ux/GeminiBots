@@ -122,7 +122,7 @@ function normalizePreviewMark(raw: unknown): DeepDiveAnnotation | null {
 const SKYDIVE_DEMO_MARKS: DeepDiveAnnotation[] = [
   {
     kind: 'answer',
-    text: 'Skydive ko‘p belgili ko‘rsatma tayyor — barcha elementlar belgilandi.',
+    text: 'DeepDive ko‘p belgili ko‘rsatma tayyor — barcha elementlar belgilandi.',
     region: 'top',
   },
   {

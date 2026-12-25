@@ -225,6 +225,34 @@ describe('voiceProfile pure TS DSP anti-spoof & enrollment', () => {
     expect(crossRes.reason).toBe('ok');
   });
 
+  it('enforces relaxed F0 pitch variation thresholds (±55 Hz balanced, ±40 Hz strict) without loosening spoof gates', () => {
+    const base = extractVoiceFeatures(synthVoice({ f0Hz: 130, amplitude: 0.09, tilt: 0.66 }));
+    const profile = buildVoiceProfile(0.0028, [base]);
+    const refF0 = profile.f0MedianHz;
+
+    // +35 Hz prosody shift: accepted in both balanced and strict.
+    const shift35 = { ...base, f0MedianHz: refF0 + 35 };
+    expect(verifySpeakerAgainstProfile(shift35, profile, { strictness: 'balanced' }).accepted).toBe(true);
+    expect(verifySpeakerAgainstProfile(shift35, profile, { strictness: 'strict' }).accepted).toBe(true);
+
+    // +48 Hz prosody shift: accepted in balanced (<= 55 Hz), rejected in strict (> 40 Hz).
+    const shift48 = { ...base, f0MedianHz: refF0 + 48 };
+    expect(verifySpeakerAgainstProfile(shift48, profile, { strictness: 'balanced' }).accepted).toBe(true);
+    const strict48 = verifySpeakerAgainstProfile(shift48, profile, { strictness: 'strict' });
+    expect(strict48.accepted).toBe(false);
+    expect(strict48.reason).toBe('speaker_mismatch');
+
+    // +60 Hz pitch jump: rejected in both balanced (> 55 Hz) and strict (> 40 Hz).
+    const shift60 = { ...base, f0MedianHz: refF0 + 60 };
+    expect(verifySpeakerAgainstProfile(shift60, profile, { strictness: 'balanced' }).accepted).toBe(false);
+    expect(verifySpeakerAgainstProfile(shift60, profile, { strictness: 'strict' }).accepted).toBe(false);
+
+    // Natural ±48 Hz extracted harmonic shift in balanced remains accepted.
+    const shiftedSynth = extractVoiceFeatures(synthVoice({ f0Hz: 178, amplitude: 0.09, tilt: 0.66 }));
+    expect(verifySpeakerAgainstProfile(shiftedSynth, profile, { strictness: 'balanced' }).accepted).toBe(true);
+    expect(verifySpeakerAgainstProfile(shiftedSynth, profile, { strictness: 'strict' }).accepted).toBe(false);
+  });
+
   it('rejects synthetic telephony-band phone speaker audio only when calibrated profile has real low-end', () => {
     // Harmonics strictly inside 300-3400 Hz (450, 900, 1350, 1800, 2250, 2700 Hz).
     const len = Math.round(SAMPLE_RATE * 0.55);

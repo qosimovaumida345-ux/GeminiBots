@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ArrowUp, AudioLines, Check, Eye, EyeOff, GripVertical, Settings2, Mic, MicOff, RotateCcw, Square, X } from 'lucide-react';
+import { ArrowUp, AudioLines, Check, Eye, EyeOff, GripVertical, Settings2, Mic, MicOff, Pause, Play, RotateCcw, Square, X } from 'lucide-react';
 import { closeSkydiveWindow, detectRuntimeConnection, isTauriEnvironment, RuntimeApiClient } from '../lib/runtime';
 import { useI18n } from '../lib/i18n';
 import {
@@ -43,6 +43,9 @@ const labels: Record<string, string[]> = {
   setup: ['Languages and permissions', 'Tillar va ruxsatlar', 'Языки и разрешения'],
   ready: ['Ready', 'Tayyor', 'Готово'],
   idle: ['Ready', 'Tayyor', 'Готово'],
+  paused: ['Paused', 'Pauza', 'Пауза'],
+  pause: ['Pause', 'Pauza', 'Пауза'],
+  resume: ['Resume', 'Davom ettirish', 'Продолжить'],
   thinking: ['Checking…', 'Tekshiryapman…', 'Проверяю…'],
   model: ['Checking…', 'Tekshiryapman…', 'Проверяю…'],
   executing: ['Acting…', 'Bajaryapman…', 'Выполняю…'],
@@ -75,6 +78,11 @@ const labels: Record<string, string[]> = {
   timeout: ['AI response timed out. Try again.', 'AI javobi kechikdi. Qayta urinib ko‘ring.', 'Время ожидания ответа AI истекло. Повторите.'],
   provider_unavailable: ['AI service temporarily unavailable. Try again.', 'AI xizmati vaqtincha ishlamayapti. Qayta urinib ko‘ring.', 'Сервис AI временно недоступен. Повторите.'],
   max_steps: ['Stopped after max steps. Check the screen.', 'Maksimal qadamlar bajarildi. Ekranni tekshiring.', 'Достигнут лимит шагов. Проверьте экран.'],
+  uipi_blocked: [
+    'Blocked by Windows Administrator protection (UIPI). Run as Administrator to control elevated apps like Task Manager.',
+    'Windows Administrator himoyasi (UIPI) blokladi. Task Manager kabi oynalarni boshqarish uchun Administrator sifatida ishga tushiring.',
+    'Заблокировано защитой администратора Windows (UIPI). Запустите от имени администратора для управления такими окнами.',
+  ],
   cancelled: ['Cancelled', 'Bekor qilindi', 'Отменено'],
   review: ['Check the transcript. Send only if you addressed DeepDive.', 'Matnni tekshiring. Faqat DeepDive’ga aytgan bo‘lsangiz yuboring.', 'Проверьте текст. Отправьте только свою команду для DeepDive.'],
   continue: ['Finish the sentence or add detail.', 'Gapni tugating yoki aniqlashtiring.', 'Закончите фразу или уточните.'],
@@ -145,6 +153,7 @@ const SILENT_NOTE_REASONS = new Set([
   'ready',
   'idle',
   'stopped',
+  'paused',
   'cancelled',
   'interrupted',
   'non_speech',
@@ -171,6 +180,7 @@ export function shouldAutoExpandForState(
     'clarify',
     'unverified',
     'max_steps',
+    'uipi_blocked',
     'target_changed',
     'stt_unavailable',
   ]);
@@ -216,6 +226,119 @@ function isValidVoiceProfile(raw: unknown): raw is DeepDiveVoiceProfile {
     Number.isFinite(p.startThreshold) &&
     typeof p.continueThreshold === 'number' &&
     Number.isFinite(p.continueThreshold)
+  );
+}
+
+function readShowcasePreviewParam(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return new URLSearchParams(window.location.search).get('dd_showcase') === '1';
+  } catch {
+    return false;
+  }
+}
+
+function DeepDiveShowcaseBoard() {
+  const sizes = [160, 54, 28, 22] as const;
+  const states = [
+    { key: 'idle', label: 'Idle', detail: 'Calm sapphire-cyan glass glow' },
+    { key: 'listening', label: 'Listening', detail: 'Aqua-emerald acoustic pulse' },
+    { key: 'model', label: 'Thinking', detail: 'Orbital sonar rotation' },
+    { key: 'action', label: 'Action', detail: 'Electric-cyan precision beacon' },
+  ] as const;
+
+  return (
+    <main className="dd-showcase-board" data-testid="deepdive-showcase">
+      <div className="dd-showcase-inner">
+        <header className="dd-showcase-header">
+          <SkydiveEmblem size={44} active animated state="model" />
+          <div>
+            <h1>DeepDive</h1>
+            <p>Original abyssal-glass depth-lens &amp; sonar prism identity</p>
+          </div>
+        </header>
+
+        <section className="dd-showcase-section" aria-label="Scale lockups">
+          <h2>Scale Verification</h2>
+          <div className="dd-showcase-sizes">
+            {sizes.map((sz) => (
+              <div key={sz} className="dd-showcase-size-card">
+                <div className="dd-showcase-stage">
+                  <SkydiveEmblem size={sz} active animated={sz >= 54} state="idle" />
+                </div>
+                <span>{sz}px</span>
+              </div>
+            ))}
+          </div>
+        </section>
+
+        <section className="dd-showcase-section" aria-label="Live states">
+          <h2>Live States</h2>
+          <div className="dd-showcase-states">
+            {states.map((st) => (
+              <div key={st.key} className="dd-showcase-state-card" data-state={st.key}>
+                <SkydiveEmblem size={68} active animated state={st.key} />
+                <strong>{st.label}</strong>
+                <span>{st.detail}</span>
+              </div>
+            ))}
+          </div>
+        </section>
+
+        <section className="dd-showcase-section" aria-label="Control surfaces">
+          <h2>Floating Capsule &amp; Expanded Bar</h2>
+          <div className="dd-showcase-surfaces">
+            <div className="dd-showcase-surface-card">
+              <span className="dd-showcase-label">Collapsed Pill (248×96)</span>
+              <div className="dd-showcase-collapsed-frame">
+                <button type="button" className="dd-orb" data-orb-state="action" aria-label="DeepDive">
+                  <SkydiveEmblem size={52} active animated state="action" />
+                </button>
+                <div className="dd-orb-pill" data-orb-state="action" data-status="Working">
+                  <span className="dd-orb-pill-text">Working</span>
+                  <span className="dd-pill-icon-btn" aria-hidden="true">
+                    <Pause size={10} fill="currentColor" />
+                  </span>
+                  <span className="dd-stop-circle dd-pill-stop" aria-hidden="true">
+                    <Square size={8} fill="currentColor" />
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div className="dd-showcase-surface-card dd-showcase-surface-wide">
+              <span className="dd-showcase-label">Expanded Glass Bar (440×88)</span>
+              <div className="dd-showcase-expanded-frame">
+                <section className="deepdive" aria-label="DeepDive preview">
+                  <header>
+                    <SkydiveEmblem size={28} active animated state="model" />
+                    <GripVertical size={13} />
+                    <strong>DeepDive</strong>
+                    <span role="status" data-orb-state="model">Checking…</span>
+                    <div className="dd-actions">
+                      <Settings2 size={14} />
+                      <Eye size={13} />
+                      <AudioLines size={13} />
+                      <span className="dd-stop-circle" aria-hidden="true">
+                        <Square size={10} fill="currentColor" />
+                      </span>
+                      <X size={15} />
+                    </div>
+                  </header>
+                  <footer>
+                    <input type="text" readOnly value="" placeholder="Ask or give an instruction" aria-label="Preview input" />
+                    <Mic size={15} />
+                    <span className="dd-send" style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 24, height: 24, borderRadius: 9 }}>
+                      <ArrowUp size={15} />
+                    </span>
+                  </footer>
+                </section>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
   );
 }
 
@@ -341,8 +464,9 @@ export async function evaluatePreUploadSpeakerGate(params: {
   profile: DeepDiveVoiceProfile | null;
   peakDuringSpeech?: number;
   unavailablePeak?: number;
+  strictness?: 'off' | 'balanced' | 'strict';
 }): Promise<SpeakerVerificationResult & { systemAudioPeak?: number; echoDetected?: boolean; fgHwnd?: number; fgTitle?: string }> {
-  const { client, pcm16kSamples, durationMs, profile, unavailablePeak = 0 } = params;
+  const { client, pcm16kSamples, durationMs, profile, unavailablePeak = 0, strictness = 'balanced' } = params;
   if (!pcm16kSamples || pcm16kSamples.length === 0) {
     return { accepted: true, score: 1, reason: 'ok' };
   }
@@ -363,6 +487,7 @@ export async function evaluatePreUploadSpeakerGate(params: {
     echoCorr: meter.echoCorr,
     loopbackRms: meter.loopbackRms,
     durationMs,
+    strictness,
   });
   if (meter.echoDetected && verdict.reason === 'ok') {
     return {
@@ -558,7 +683,14 @@ type Props = {
   initialCalibration?: boolean;
 };
 
-export function DeepDiveWindow({
+export function DeepDiveWindow(props: Props) {
+  if (!props.initialState && !props.onClose && readShowcasePreviewParam()) {
+    return <DeepDiveShowcaseBoard />;
+  }
+  return <DeepDiveWindowInner {...props} />;
+}
+
+function DeepDiveWindowInner({
   client: given,
   onClose,
   initialState,
@@ -570,10 +702,9 @@ export function DeepDiveWindow({
   const tr = (key: string) => labels[key]?.[locale === 'uz' ? 1 : locale === 'ru' ? 2 : 0] || '';
   // Never hide an unexpected backend error: known keys are localized, unknown strings are shown readably.
   const trNote = (key: string) => {
-    if (!key) return '';
+    if (!key || SILENT_NOTE_REASONS.has(key)) return '';
     const known = tr(key);
     if (known) return known;
-    if (SILENT_NOTE_REASONS.has(key)) return '';
     const readable = humanizeBackendNote(key);
     return readable ? `${tr('backend_error')}: ${readable}` : '';
   };
@@ -924,7 +1055,7 @@ export function DeepDiveWindow({
     void client
       .deepDive('voice_profile_get')
       .then((res) => {
-        if (!live) return;
+        if (!live || voiceProfileCheckedRef.current) return;
         voiceProfileCheckedRef.current = true;
         const maybeProfile = (res as { profile?: unknown } | null)?.profile ?? null;
         if (isValidVoiceProfile(maybeProfile)) {
@@ -1131,6 +1262,20 @@ export function DeepDiveWindow({
     setCalError('');
   };
 
+  const clearVoiceProfile = async () => {
+    try {
+      if (clientRef.current) {
+        await clientRef.current.deepDive('voice_profile_clear');
+      }
+      voiceProfileRef.current = null;
+      voiceProfileCheckedRef.current = true;
+      setVoiceProfile(null);
+      setState((prev) => ({ ...prev, has_voice_profile: false }));
+    } catch {
+      setHint('unverified');
+    }
+  };
+
   const close = async () => {
     reset();
     if (isTauriEnvironment() && !onClose) {
@@ -1266,8 +1411,8 @@ export function DeepDiveWindow({
 
   useEffect(() => {
     if (!visible || setupOpen || micMuted || !consent?.microphone || fatal ||
-        ['error', 'stopped', 'approval'].includes(state.phase)) {
-      followUps.clear();
+        ['error', 'stopped', 'approval', 'paused'].includes(state.phase)) {
+      if (state.phase !== 'paused') followUps.clear();
       return;
     }
     if (!client || !state.id || sending || busy || voice === 'audio' || calibrationOpen || draft || review) return;
@@ -1276,7 +1421,7 @@ export function DeepDiveWindow({
     const tag = epoch.current;
     void client.deepDive('status').catch(() => null).then((fresh) => {
       if (!live || tag !== epoch.current || !fresh || fresh.id !== stateIdRef.current ||
-          micMutedRef.current || !visibleRef.current || activePhase(fresh.phase)) return;
+          micMutedRef.current || !visibleRef.current || activePhase(fresh.phase) || fresh.phase === 'paused') return;
       const curCtx =
         fresh && (typeof fresh.fg_hwnd === 'number' || typeof fresh.fg_title === 'string')
           ? { hwnd: fresh.fg_hwnd ?? 0, title: fresh.fg_title ?? '' }
@@ -1441,6 +1586,7 @@ export function DeepDiveWindow({
             durationMs: clip.durationMs,
             profile: voiceProfileRef.current,
             peakDuringSpeech: speechPeak,
+            strictness: consentRef.current?.speakerStrictness ?? 'balanced',
           });
           // Preserve speech order when concurrent speaker checks resolve out of order.
           const previous = queueGate;
@@ -1721,8 +1867,8 @@ export function DeepDiveWindow({
       void startWarmMic();
       return;
     }
-    // A pending confirmation is never interrupted by ambient audio.
-    const shouldPause = state.phase==='approval';
+    // A pending confirmation or paused session is never interrupted by ambient audio.
+    const shouldPause = state.phase === 'approval' || state.phase === 'paused';
     if (shouldPause) {
       if (!mic.current.isPaused()) {
         mic.current.setPaused(true);
@@ -1774,7 +1920,7 @@ export function DeepDiveWindow({
   ) : null;
   const suppressPointer = Boolean(state.suppress_overlay_pointer);
   const showConfirmedPulse = !suppressPointer && isFreshClickPulse(state.click_at_ms, pulseClock);
-  const parkOrb = !setupOpen && (state.phase === 'executing' || showConfirmedPulse);
+  const parkOrb = false;
 
   useEffect(() => {
     if (shouldAutoExpandForState(state.phase, state.reason, hint)) {
@@ -1883,7 +2029,12 @@ export function DeepDiveWindow({
 
   if (setupOpen) {
     const setup = (
-      <DeepDiveSetup locale={locale} initial={consent} onClose={() => void close()}
+      <DeepDiveSetup
+        locale={locale}
+        initial={consent}
+        hasVoiceProfile={Boolean(voiceProfile || state.has_voice_profile)}
+        onClearVoiceProfile={clearVoiceProfile}
+        onClose={() => void close()}
         onAccept={choice => {
           consentRef.current = choice;
           setConsent(choice);
@@ -1938,8 +2089,21 @@ export function DeepDiveWindow({
     </button>
   );
 
+  const isPaused = state.phase === 'paused';
+  const canPause = state.phase === 'executing' || state.phase === 'thinking';
+  const showCollapsedStop = Boolean(
+    busy ||
+      voice === 'audio' ||
+      sending ||
+      isPaused ||
+      state.answer ||
+      state.annotation ||
+      (state.annotations?.length ?? 0) > 0,
+  );
+
   if (!expanded && (!onClose || isTauriEnvironment())) {
     const showCollapsedNote = Boolean(note && noteText && !calibrationOpen && note !== 'stt_loading');
+    const pillLabel = statusPill || (isPaused ? tr('paused') : '');
     return (
       <div className="dd-float" data-testid="deepdive-window">
         {orb}
@@ -1953,16 +2117,46 @@ export function DeepDiveWindow({
             {noteText}
           </span>
         ) : (
-          statusPill && (
-            <span
-              className={gateNotice?'dd-orb-pill dd-gate-notice':'dd-orb-pill'}
+          (pillLabel || showCollapsedStop) && (
+            <div
+              className={gateNotice ? 'dd-orb-pill dd-gate-notice' : 'dd-orb-pill'}
               data-testid="deepdive-orb-pill"
-              data-orb-state={orbState}
-              data-status={statusPill}
+              data-orb-state={isPaused ? 'paused' : orbState}
+              data-status={pillLabel || tr('ready')}
             >
               {micWave}
-              {statusPill}
-            </span>
+              <span className="dd-orb-pill-text">{pillLabel || tr('ready')}</span>
+              {(canPause || isPaused) && (
+                <button
+                  type="button"
+                  className="dd-pill-icon-btn"
+                  data-testid="deepdive-pill-pause"
+                  aria-label={isPaused ? tr('resume') : tr('pause')}
+                  title={isPaused ? tr('resume') : tr('pause')}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void command(isPaused ? 'resume' : 'pause');
+                  }}
+                >
+                  {isPaused ? <Play size={10} fill="currentColor" /> : <Pause size={10} fill="currentColor" />}
+                </button>
+              )}
+              {showCollapsedStop && (
+                <button
+                  type="button"
+                  className="dd-stop-circle dd-pill-stop"
+                  data-testid="deepdive-pill-stop"
+                  aria-label={tr('stop')}
+                  title={tr('stop')}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void command('stop');
+                  }}
+                >
+                  <Square size={8} fill="currentColor" />
+                </button>
+              )}
+            </div>
           )
         )}
       </div>
@@ -2033,15 +2227,27 @@ export function DeepDiveWindow({
           >
             <RotateCcw size={13} />
           </button>
+          {(canPause || isPaused) && (
+            <button
+              type="button"
+              aria-label={isPaused ? tr('resume') : tr('pause')}
+              title={isPaused ? tr('resume') : tr('pause')}
+              data-testid="deepdive-pause"
+              onClick={() => void command(isPaused ? 'resume' : 'pause')}
+            >
+              {isPaused ? <Play size={12} fill="currentColor" /> : <Pause size={12} fill="currentColor" />}
+            </button>
+          )}
           <button
             type="button"
+            className="dd-stop-circle"
             aria-label={tr('stop')}
             title={tr('stop')}
             data-testid="deepdive-stop"
-            disabled={!busy && voice !== 'audio' && !sending && !state.answer && !state.annotation && !(state.annotations?.length) && !review && !heardText}
+            disabled={!busy && !isPaused && voice !== 'audio' && !sending && !state.answer && !state.annotation && !(state.annotations?.length) && !review && !heardText}
             onClick={() => void command('stop')}
           >
-            <Square size={12} />
+            <Square size={10} fill="currentColor" />
           </button>
           <button
             type="button"

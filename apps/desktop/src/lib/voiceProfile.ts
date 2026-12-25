@@ -666,8 +666,10 @@ export function verifySpeakerAgainstProfile(
     echoCorr?: number;
     loopbackRms?: number;
     durationMs?: number;
+    strictness?: 'off' | 'balanced' | 'strict';
   },
 ): SpeakerVerificationResult {
+  const strictness = opts?.strictness ?? 'balanced';
   const echoCorr = Number.isFinite(opts?.echoCorr) ? Math.max(0, opts?.echoCorr ?? 0) : 0;
   const systemAudioPeak = Number.isFinite(opts?.systemAudioPeak)
     ? Math.max(0, opts?.systemAudioPeak ?? 0)
@@ -692,27 +694,33 @@ export function verifySpeakerAgainstProfile(
     return { accepted: false, score: 0, reason: 'non_speech' };
   }
 
+  if (strictness === 'off') {
+    return { accepted: true, score: 1, reason: 'ok' };
+  }
+
   // 2. External phone speakerphone forensics (band-limited 300-3400 Hz telephony energy).
   const durationMs = opts?.durationMs ?? features.durationMs ?? 0;
   const telRatio = Number.isFinite(features.telephonyBandRatio) ? features.telephonyBandRatio : 0;
   const lowRatio = Number.isFinite(features.lowBandRatio) ? features.lowBandRatio : 1;
   const highRatio = Number.isFinite(features.highBandRatio) ? features.highBandRatio : 1;
-  // Only a calibrated profile with a strong real low end can prove a band-limited phone speaker;
-  // laptop microphones (weak low end) must never be false-rejected.
-  if (
+  // Detect band-limited telephony playback relative to the calibrated mic's real low end.
+  const classicNarrowband =
     profile?.lowBandRatio &&
     profile.lowBandRatio >= 0.08 &&
     telRatio >= 0.95 &&
     lowRatio < Math.min(0.02, profile.lowBandRatio * 0.25) &&
-    highRatio < 0.02 &&
-    durationMs >= 450
-  ) {
+    highRatio < 0.02;
+  const relativeBandpassSpoof =
+    profile?.lowBandRatio &&
+    profile.lowBandRatio >= 0.12 &&
+    telRatio >= 0.88 &&
+    lowRatio < profile.lowBandRatio * 0.55 &&
+    highRatio < 0.025;
+  if ((classicNarrowband || relativeBandpassSpoof) && durationMs >= 450) {
     return { accepted: false, score: 0.15, reason: 'external_speaker' };
   }
 
   const effectivePeak = Math.max(systemAudioPeak, windowMaxPeak);
-  // Gate bleed rejection on actual WASAPI echo correlation when the meter provided it,
-  // so headphone playback with echoCorr ~= 0 never silently drops the operator's voice.
   const hasEchoEvidence =
     opts?.echoCorr === undefined
       ? true
@@ -727,15 +735,17 @@ export function verifySpeakerAgainstProfile(
     return { accepted: true, score: 1, reason: 'ok' };
   }
 
-  // Support both v1 (12-dim) and v2 (16-dim) profiles by normalizing across shared dimensions.
+  // Use higher MFCC dimensions (skip c1 spectral tilt) with true cosine similarity in [0, 1]
+  // so distinct vocal tracts separate cleanly instead of compressing near 0.95.
   const dims = Math.min(features.cepstralMean.length, profile.cepstralMean.length);
-  const a = l2Normalize(features.cepstralMean.slice(0, dims));
-  const b = l2Normalize(profile.cepstralMean.slice(0, dims));
+  const startDim = dims >= 8 ? 1 : 0;
+  const a = l2Normalize(features.cepstralMean.slice(startDim, dims));
+  const b = l2Normalize(profile.cepstralMean.slice(startDim, dims));
   let dot = 0;
-  for (let i = 0; i < dims; i += 1) {
+  for (let i = 0; i < a.length; i += 1) {
     dot += a[i] * b[i];
   }
-  const cepstralSim = clamp((dot + 1) / 2, 0, 1);
+  const cepstralSim = clamp(dot, 0, 1);
 
   const hasV2Std =
     profile.version === 2 &&
@@ -743,21 +753,42 @@ export function verifySpeakerAgainstProfile(
     profile.cepstralStd.length >= dims;
   let mahalanobisCompat = cepstralSim;
   if (hasV2Std) {
+    const aFull = l2Normalize(features.cepstralMean.slice(0, dims));
+    const bFull = l2Normalize(profile.cepstralMean.slice(0, dims));
     let mahaSq = 0;
-    for (let i = 0; i < dims; i += 1) {
-      const s = clamp(profile.cepstralStd![i], 0.14, 0.8);
-      const diff = (a[i] - b[i]) / s;
+    for (let i = startDim; i < dims; i += 1) {
+      const s = clamp(profile.cepstralStd![i], 0.09, 0.8);
+      const diff = (aFull[i] - bFull[i]) / s;
       mahaSq += diff * diff;
     }
-    const meanSq = dims > 0 ? mahaSq / dims : 0;
-    mahalanobisCompat = clamp(Math.exp(-0.5 * meanSq), 0, 1);
+    const count = Math.max(1, dims - startDim);
+    mahalanobisCompat = clamp(Math.exp(-0.5 * (mahaSq / count)), 0, 1);
   }
 
+  // Delta-cepstral dynamics similarity (v2 profiles).
+  let deltaSim = 0.65;
+  if (
+    profile.version === 2 &&
+    Array.isArray(profile.deltaMean) &&
+    Array.isArray(features.deltaMean) &&
+    profile.deltaMean.length >= 4 &&
+    features.deltaMean.length >= 4
+  ) {
+    const dLen = Math.min(profile.deltaMean.length, features.deltaMean.length);
+    const da = l2Normalize(features.deltaMean.slice(0, dLen));
+    const db = l2Normalize(profile.deltaMean.slice(0, dLen));
+    let dDot = 0;
+    for (let i = 0; i < dLen; i += 1) dDot += da[i] * db[i];
+    deltaSim = clamp(dDot, 0, 1);
+  }
+
+  const hasPitch = features.f0MedianHz > 0 && profile.f0MedianHz > 0;
   let pitchCompat = 0.72;
-  if (features.f0MedianHz > 0 && profile.f0MedianHz > 0) {
-    const tol = Math.max(1, profile.f0ToleranceHz || 45);
-    const diff = Math.abs(features.f0MedianHz - profile.f0MedianHz);
-    pitchCompat = Math.exp(-0.5 * ((diff / tol) ** 2));
+  let f0DiffHz = 0;
+  if (hasPitch) {
+    const effectiveTol = clamp(profile.f0ToleranceHz || 42, 36, 60);
+    f0DiffHz = Math.abs(features.f0MedianHz - profile.f0MedianHz);
+    pitchCompat = Math.exp(-0.5 * ((f0DiffHz / effectiveTol) ** 2));
   }
 
   const hasV2Bands =
@@ -774,21 +805,32 @@ export function verifySpeakerAgainstProfile(
       Math.abs(features.lowBandRatio - profile.lowBandRatio!) +
       Math.abs(features.telephonyBandRatio - profile.telephonyBandRatio!) +
       Math.abs(features.highBandRatio - profile.highBandRatio!);
-    channelCompat = clamp(1 - bandDelta * 1.2, 0, 1);
+    channelCompat = clamp(1 - bandDelta * 1.4, 0, 1);
   }
 
   const score = clamp(
-    0.42 * cepstralSim +
-      0.23 * mahalanobisCompat +
-      0.20 * pitchCompat +
-      0.15 * channelCompat,
+    0.28 * cepstralSim +
+      0.22 * mahalanobisCompat +
+      0.28 * pitchCompat +
+      0.12 * deltaSim +
+      0.10 * channelCompat,
     0,
     1,
   );
 
+  const minScore =
+    strictness === 'strict'
+      ? (speakerActive ? 0.80 : 0.72)
+      : (speakerActive ? 0.70 : 0.60);
+  const maxF0DiffHz = strictness === 'strict' ? 40 : 55;
+  const minCep = strictness === 'strict' ? 0.30 : 0.20;
   const rejected = speakerActive
-    ? score < 0.64 || features.speechRms < profile.startThreshold * 1.15
-    : score < 0.50 || cepstralSim < 0.46;
+    ? score < minScore ||
+      features.speechRms < profile.startThreshold * 1.15 ||
+      (hasPitch && f0DiffHz > maxF0DiffHz)
+    : score < minScore ||
+      cepstralSim < minCep ||
+      (hasPitch && f0DiffHz > maxF0DiffHz);
 
   if (rejected) {
     return {

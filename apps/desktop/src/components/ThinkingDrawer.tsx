@@ -17,12 +17,16 @@ export interface ThinkingStepTelemetry {
   step_index?: number;
   model?: string | null;
   reasoning_effort?: string | null;
+  effort_status?: 'applied' | 'mapped' | 'unsupported' | string | null;
+  effort_applied?: string | null;
   adaptive_mode?: boolean;
   tokens_per_sec?: number | null;
   ttft_ms?: number | null;
   thinking_ms?: number | null;
   llm_ms?: number | null;
   tool_ms?: number | null;
+  context_build_ms?: number | null;
+  routing_ms?: number | null;
   total_ms?: number | null;
   provider_tier?: string | null;
   failover_count?: number | null;
@@ -37,12 +41,16 @@ export interface ThinkingDrawerProps {
   activeStepText?: string;
   modelId?: string | null;
   reasoningEffort?: string | null;
+  effortStatus?: 'applied' | 'mapped' | 'unsupported' | string | null;
+  effortApplied?: string | null;
   adaptiveMode?: boolean;
   tokensPerSec?: number | null;
   ttftMs?: number | null;
   thinkingMs?: number | null;
   llmMs?: number | null;
   toolMs?: number | null;
+  contextBuildMs?: number | null;
+  routingMs?: number | null;
   totalMs?: number | null;
   providerTier?: string | null;
   failoverCount?: number | null;
@@ -80,12 +88,16 @@ export const ThinkingDrawer: React.FC<ThinkingDrawerProps> = ({
   activeStepText = '',
   modelId = null,
   reasoningEffort = null,
+  effortStatus = null,
+  effortApplied = null,
   adaptiveMode = false,
   tokensPerSec = null,
   ttftMs = null,
   thinkingMs = null,
   llmMs = null,
   toolMs = null,
+  contextBuildMs = null,
+  routingMs = null,
   totalMs = null,
   providerTier = null,
   failoverCount = null,
@@ -203,6 +215,10 @@ export const ThinkingDrawer: React.FC<ThinkingDrawerProps> = ({
 
   const effectiveModel = modelId || latestStep?.model || null;
   const effectiveEffort = reasoningEffort || latestStep?.reasoning_effort || null;
+  const effectiveEffortStatus = effortStatus || latestStep?.effort_status || null;
+  const effectiveEffortApplied = effortApplied || latestStep?.effort_applied || null;
+  const effectiveCtxMs = contextBuildMs ?? latestStep?.context_build_ms ?? null;
+  const effectiveRouteMs = routingMs ?? latestStep?.routing_ms ?? null;
   const effectiveAdaptive = Boolean(adaptiveMode || latestStep?.adaptive_mode || effectiveEffort === 'adaptive');
   const effectiveTps =
     typeof tokensPerSec === 'number' && Number.isFinite(tokensPerSec) && tokensPerSec > 0
@@ -245,12 +261,27 @@ export const ThinkingDrawer: React.FC<ThinkingDrawerProps> = ({
             )}
             {(effectiveEffort || effectiveAdaptive) && (
               <span
-                className={`thinking-telemetry-badge ${effectiveAdaptive ? 'is-adaptive' : ''}`}
-                data-testid="thinking-effort-badge"
+                className={`thinking-telemetry-badge ${effectiveAdaptive ? 'is-adaptive' : ''} ${effectiveEffortStatus === 'unsupported' ? 'is-warn' : ''}`}
+                data-testid={
+                  effectiveEffortStatus === 'unsupported'
+                    ? 'thinking-effort-unsupported-badge'
+                    : 'thinking-effort-badge'
+                }
+                title={
+                  effectiveEffortStatus === 'unsupported'
+                    ? 'The upstream provider/model did not support this reasoning effort parameter.'
+                    : effectiveEffortStatus === 'mapped' && effectiveEffortApplied
+                      ? `Requested ${effectiveEffort}; mapped to ${effectiveEffortApplied} for this provider.`
+                      : undefined
+                }
               >
-                {effectiveAdaptive && effectiveEffort && effectiveEffort !== 'adaptive'
-                  ? `adaptive · ${effectiveEffort}`
-                  : effectiveEffort || 'adaptive'}
+                {effectiveEffortStatus === 'unsupported'
+                  ? `${effectiveEffort || 'effort'} (unsupported)`
+                  : effectiveEffortStatus === 'mapped' && effectiveEffortApplied && effectiveEffortApplied !== effectiveEffort
+                    ? `${effectiveEffort} → ${effectiveEffortApplied}`
+                    : effectiveAdaptive && effectiveEffort && effectiveEffort !== 'adaptive'
+                      ? `adaptive · ${effectiveEffort}`
+                      : effectiveEffort || 'adaptive'}
               </span>
             )}
             {effectiveRouteLabel && (
@@ -313,6 +344,16 @@ export const ThinkingDrawer: React.FC<ThinkingDrawerProps> = ({
 
           {(hasTimingBreakdown || hasUsage) && (
             <div className="thinking-telemetry-breakdown num-tabular" data-testid="thinking-latency-breakdown">
+              {formatMs(effectiveCtxMs) && (
+                <span className="thinking-metric-chip">
+                  Ctx {formatMs(effectiveCtxMs)}
+                </span>
+              )}
+              {formatMs(effectiveRouteMs) && (
+                <span className="thinking-metric-chip">
+                  Relay {formatMs(effectiveRouteMs)}
+                </span>
+              )}
               {formatMs(ttftMs) && (
                 <span className="thinking-metric-chip">
                   <Clock size={10} /> TTFT {formatMs(ttftMs)}

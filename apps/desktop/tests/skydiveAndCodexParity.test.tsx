@@ -54,22 +54,38 @@ const BASE_COMPUTER_STATE: BotComputerState = {
 };
 
 describe('Skydive UI & Codex Desktop Parity', () => {
-  it('renders 7-lobe SkydiveEmblem cloud resting soft-blue and active backlit sky-blue states', () => {
+  it('renders original DeepDiveEmblem abyssal-glass depth-lens prism in resting and active states without copied 7-lobe cloud path', () => {
     const restingHtml = renderToStaticMarkup(<SkydiveEmblem size={24} active={false} />);
+    expect(restingHtml).toContain('data-brand="deepdive"');
+    expect(restingHtml).toContain('deepdive-emblem');
+    expect(restingHtml).toContain('skydive-emblem');
+    expect(restingHtml).toContain('deepdive-sonar-rotor');
     expect(restingHtml).toContain('skydive-petal-rotor');
+    expect(restingHtml).toContain('deepdive-core-glyph');
     expect(restingHtml).toContain('is-resting');
-    expect(restingHtml).toContain('#7CB6E6');
-    expect(restingHtml).toContain('#A6DCF7');
-    expect(restingHtml).toContain('#041C5E');
+    expect(restingHtml).toContain('#0B162C');
+    expect(restingHtml).toContain('#1D4E89');
+    expect(restingHtml).toContain('#38BDF8');
+    expect(restingHtml).toContain('#E0F2FE');
+    expect(restingHtml).not.toContain('47.95 22.91');
     expect(restingHtml).not.toContain('skydive-orbit-arc');
 
-    const activeHtml = renderToStaticMarkup(<SkydiveEmblem size={28} active animated />);
+    const activeHtml = renderToStaticMarkup(<SkydiveEmblem size={28} active animated state="listening" />);
+    expect(activeHtml).toContain('data-brand="deepdive"');
     expect(activeHtml).toContain('is-active');
     expect(activeHtml).toContain('is-animated');
-    expect(activeHtml).toContain('#58D6FF');
-    expect(activeHtml).toContain('#244FF2');
-    expect(activeHtml).toContain('#FFFFFF');
+    expect(activeHtml).toContain('state-listening');
+    expect(activeHtml).toContain('#0284C7');
+    expect(activeHtml).toContain('#2DD4BF');
+    expect(activeHtml).toContain('#34D399');
+    expect(activeHtml).not.toContain('47.95 22.91');
     expect(activeHtml).not.toContain('skydive-orbit-arc');
+
+    const idleActiveHtml = renderToStaticMarkup(<SkydiveEmblem size={54} active animated state="idle" />);
+    expect(idleActiveHtml).toContain('#07142E');
+    expect(idleActiveHtml).toContain('#0284C7');
+    expect(idleActiveHtml).toContain('#22D3EE');
+    expect(idleActiveHtml).toContain('#E0F2FE');
   });
 
   it('renders BotDesktopPanel Skydive NoticePill for UIPI, Takeover, Degraded Fallback, Verified, and No Visual Change', () => {

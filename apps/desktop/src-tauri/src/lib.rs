@@ -11,13 +11,12 @@ use tauri_plugin_shell::process::CommandChild;
 use tauri_plugin_shell::ShellExt;
 
 pub const HANDS_FREE_HOTKEY_LABEL: &str = "Ctrl+Shift+Space";
-pub const SCREEN_GUIDE_HOTKEY_LABEL: &str = "Alt+X";
 pub const SKYDIVE_WINDOW_LABEL: &str = "skydive";
 pub const SKYDIVE_WINDOW_URL: &str = "index.html?window=skydive";
 pub const SKYDIVE_WINDOW_W: f64 = 64.0;
 pub const SKYDIVE_WINDOW_H: f64 = 64.0;
-pub const SKYDIVE_COLLAPSED_W: f64 = 124.0;
-pub const SKYDIVE_COLLAPSED_H: f64 = 90.0;
+pub const SKYDIVE_COLLAPSED_W: f64 = 248.0;
+pub const SKYDIVE_COLLAPSED_H: f64 = 96.0;
 
 pub fn compute_skydive_window_position(
     mon_x: i32,
@@ -90,7 +89,7 @@ pub fn compute_deepdive_surface_size(
     let logical_mon_w = (mon_w as f64 / sf).max(1.0);
     let logical_w = 440.0_f64.min((logical_mon_w - 32.0).max(260.0));
     let logical_h = if has_calibration {
-        252.0
+        292.0
     } else if has_approval {
         192.0
     } else {
@@ -477,15 +476,7 @@ async fn capture_screen_before_annotate_overlay(
 async fn open_screen_annotate_window_async(app: tauri::AppHandle) -> Result<(), String> {
     let conn = app.state::<Arc<RuntimeConnection>>().inner().clone();
     let captured = capture_screen_before_annotate_overlay(&app, &conn).await;
-    let open_payload = match captured {
-        Some(mut cap) => {
-            if let Some(obj) = cap.as_object_mut() {
-                obj.insert("hotkey".to_string(), serde_json::json!(SCREEN_GUIDE_HOTKEY_LABEL));
-            }
-            cap
-        }
-        None => serde_json::json!({ "hotkey": SCREEN_GUIDE_HOTKEY_LABEL }),
-    };
+    let open_payload = captured.unwrap_or_else(|| serde_json::json!({}));
 
     let target_mon = resolve_overlay_monitor(&app, None);
     if let Some(existing) = app.get_webview_window("screen-annotate") {
@@ -542,9 +533,6 @@ fn spawn_global_pet_hotkey_listener(app_handle: tauri::AppHandle) {
             use windows_sys::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY};
 
             const HOTKEY_ID_PET: i32 = 1;
-            const HOTKEY_ID_SCREEN_GUIDE: i32 = 2;
-            const MOD_ALT_FLAG: u32 = 0x0001;
-            const VK_X_CODE: u32 = 0x58;
 
             let pet_ok = unsafe {
                 RegisterHotKey(
@@ -559,24 +547,6 @@ fn spawn_global_pet_hotkey_listener(app_handle: tauri::AppHandle) {
                     "[tauri] RegisterHotKey(Ctrl+Shift+Space) failed ({})",
                     std::io::Error::last_os_error()
                 );
-            }
-
-            let guide_ok = unsafe {
-                RegisterHotKey(
-                    std::ptr::null_mut(),
-                    HOTKEY_ID_SCREEN_GUIDE,
-                    MOD_ALT_FLAG | MOD_NOREPEAT,
-                    VK_X_CODE,
-                )
-            } != 0;
-            if !guide_ok {
-                eprintln!(
-                    "[tauri] RegisterHotKey(Alt+X) failed ({})",
-                    std::io::Error::last_os_error()
-                );
-            }
-
-            if !pet_ok && !guide_ok {
                 return;
             }
 
@@ -589,22 +559,12 @@ fn spawn_global_pet_hotkey_listener(app_handle: tauri::AppHandle) {
                             let _ = pet.show();
                         }
                         let _ = app_handle.emit("pet-handsfree-trigger", build_handsfree_hotkey_payload());
-                    } else if id == HOTKEY_ID_SCREEN_GUIDE {
-                        let app_clone = app_handle.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let _ = open_screen_annotate_window_async(app_clone).await;
-                        });
                     }
                 }
             }
 
             unsafe {
-                if pet_ok {
-                    UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID_PET);
-                }
-                if guide_ok {
-                    UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID_SCREEN_GUIDE);
-                }
+                UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID_PET);
             }
         });
 }
@@ -2944,6 +2904,19 @@ mod tests {
     }
 
     #[test]
+    fn alt_x_global_hotkey_is_completely_removed() {
+        let src = include_str!("lib.rs");
+        let forbidden_vk = ["VK_", "X_CODE"].concat();
+        let forbidden_id = ["HOTKEY_ID_", "SCREEN_GUIDE"].concat();
+        let forbidden_const = ["SCREEN_GUIDE_", "HOTKEY_LABEL"].concat();
+        let forbidden_combo = ["Alt", "+X"].concat();
+        assert!(!src.contains(&forbidden_vk));
+        assert!(!src.contains(&forbidden_id));
+        assert!(!src.contains(&forbidden_const));
+        assert!(!src.contains(&forbidden_combo));
+    }
+
+    #[test]
     fn double_escape_detector_triggers_within_window_and_resets() {
         let mut det = DoubleEscapeDetector::new(450);
         assert!(!det.record_press_at(1000));
@@ -3021,13 +2994,13 @@ mod tests {
         assert!(!should_restore_skydive_orb(true, true, false));
         assert!(!should_restore_skydive_orb(true, false, true));
 
-        // Sizing: collapsed 124x90 (fits 52px orb + status pill beneath); expanded compact pill 440x88 (192 approval, 252 calibration).
-        assert_eq!(compute_deepdive_surface_size(false, false, false, 1920, 1080, 1.0), (124, 90));
-        assert_eq!(compute_deepdive_surface_size(false, false, false, 2560, 1440, 1.25), (155, 113));
+        // Sizing: collapsed 248x96 (fits 52px orb + status pill with Pause/Stop beneath); expanded compact pill 440x88 (192 approval, 292 calibration).
+        assert_eq!(compute_deepdive_surface_size(false, false, false, 1920, 1080, 1.0), (248, 96));
+        assert_eq!(compute_deepdive_surface_size(false, false, false, 2560, 1440, 1.25), (310, 120));
         assert_eq!(compute_deepdive_surface_size(true, false, false, 1920, 1080, 1.0), (440, 88));
         assert_eq!(compute_deepdive_surface_size(true, true, false, 1920, 1080, 1.0), (440, 192));
-        assert_eq!(compute_deepdive_surface_size(true, false, true, 1920, 1080, 1.0), (440, 252));
-        assert_eq!(compute_deepdive_surface_size(true, true, true, 1920, 1080, 1.0), (440, 252));
+        assert_eq!(compute_deepdive_surface_size(true, false, true, 1920, 1080, 1.0), (440, 292));
+        assert_eq!(compute_deepdive_surface_size(true, true, true, 1920, 1080, 1.0), (440, 292));
         assert_eq!(compute_deepdive_surface_size(true, false, false, 360, 800, 1.0), (328, 88));
         assert_eq!(compute_deepdive_surface_size(true, false, false, 2560, 1440, 1.25), (550, 110));
 

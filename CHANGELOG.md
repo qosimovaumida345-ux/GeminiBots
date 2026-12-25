@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.6.3] - 2026-12-26
+
+### Added
+- Original **DeepDive** abyssal-glass depth-lens & sonar prism emblem across `idle`, `listening`, `model`, and `action` states (`160px`, `54px`, `28px`, `22px`), compact `248x96` floating capsule pill, `440x88` expanded glass bar, and isolated `?window=skydive&dd_showcase=1` preview board.
+- Zero-download `sherpa-onnx` `SpokenLanguageIdentification` (`SLID`) reusing cached Whisper weights for mixed Uzbek/English/Russian local STT, adaptive `2-4` CPU thread scaling, and phonetic Uzbek wake-phrase matching in `addressed_follow_up`.
+- Fast Windows UIPI elevation detection (`is_hwnd_uipi_blocked_for_input`) with localized EN/UZ/RU `uipi_blocked` messages for elevated windows such as Task Manager, while keeping screen capture and UIA reads allowed.
+- Hardware scan-code game key holds (`KEYEVENTF_SCANCODE` + `KEYEVENTF_EXTENDEDKEY`) with RAII `PressedKeysGuard` (`15 ms` abortable slices) and non-restoring game mouse clicks (`restore_cursor: false`, `34 ms` hold, RAII `MouseReleaseGuard`).
+- Gemini implicit `cachedContentTokenCount` propagation (`cached_tokens` and `prompt_tokens_details.cached_tokens`) across JSON and SSE responses plus `stream_options: { include_usage: true }` and runtime `Timing` token metrics.
+
+### Fixed
+- **Whisper 160-second tail padding bug:** corrected `tail_paddings` from `16000` samples to `100` mel frames (1.0 s), cutting mixed UZ+EN local STT latency by `3.5-5.1x` on public Uzbek speech and `2.7-2.8x` on real Uzbek `.m4a` clips.
+- **Game click self-abort bug:** fixed `check_hold_cancelled` so injected `MOUSEEVENTF_LEFTDOWN` during `!restore_cursor` clicks is no longer mistaken for a user drag and cancelled mid-hold.
+- **Scoped cursor-free CDP guards & persistence:** isolated `guard_session`/`abortable_sleep_session` for browser actions, persisted standalone approval turns to SQLite `deepdive_memory`, fixed `compact_tail` truncation in `done` responses, fixed `reqwest` timeout classification, and eliminated the `adb.exe` piped-stdout EOF hang under `#[cfg(test)]`.
+- **Cloud routing:** stopped classifying JSON `403` errors as WAF HTML blocks and fixed `gemini-2.5-pro` `off` thinking budget (`thinkingBudget: 128`).
+
+### Changed
+- **Complete `Alt+X` removal:** removed the global Win32 `RegisterHotKey(MOD_ALT, VK_X)` registration, window `keydown` listener, topbar button, and shortcut strings so Gemini Minis never intercepts `Alt+X` or interferes with other Windows applications (OS-verified via live `RegisterHotKey` probe).
+
 ## [1.6.2] - 2026-12-23
 
 ### Added

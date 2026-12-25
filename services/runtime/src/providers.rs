@@ -491,6 +491,14 @@ pub struct CompletionResult {
     pub usage: Option<ProviderUsageRecord>,
     pub finish_reason: String,
     pub latency_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_applied: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_latency_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2075,6 +2083,55 @@ fn extract_reasoning_field(obj: &Value) -> Option<String> {
     None
 }
 
+pub fn parse_byok_key_ring(raw: &str) -> Vec<String> {
+    raw.split(|c: char| c == ',' || c == '\n' || c == '\r' || c == ';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+/// Validates NVIDIA prototype Inkling 2 Mini's strict max-4-images-per-request constraint.
+pub fn enforce_inkling_image_limit(model_id: &str, messages: &[ChatMessagePayload]) -> Result<()> {
+    if !model_id.to_ascii_lowercase().contains("inkling-2-mini") {
+        return Ok(());
+    }
+    let image_count: usize = messages
+        .iter()
+        .filter_map(|m| m.content_parts.as_ref())
+        .map(|parts| {
+            parts
+                .iter()
+                .filter(|p| p.get("type").and_then(|v| v.as_str()) == Some("image_url"))
+                .count()
+        })
+        .sum();
+    if image_count > 4 {
+        return Err(anyhow!(
+            "thinkingmachines/inkling-2-mini allows at most 4 image parts per request (received {image_count}). Remove older frames before retrying."
+        ));
+    }
+    Ok(())
+}
+
+/// Resolves Cloudflare Workers AI user credentials stored as `account_id:api_token` into endpoint URL + bearer token.
+pub fn normalize_cloudflare_account_base_url(base_url: &str, raw_key: &str) -> (String, String) {
+    let trimmed_key = raw_key.trim();
+    if base_url.contains("{account_id}") {
+        if let Some((acct, tok)) = trimmed_key.split_once(':') {
+            let acct_clean = acct.trim();
+            let tok_clean = tok.trim();
+            if !acct_clean.is_empty() && !tok_clean.is_empty() {
+                return (
+                    base_url.replace("{account_id}", acct_clean),
+                    tok_clean.to_string(),
+                );
+            }
+        }
+    }
+    (base_url.to_string(), trimmed_key.to_string())
+}
+
 fn apply_studio_reasoning_params(
     body: &mut Value,
     effective_kind: &str,
@@ -2178,6 +2235,7 @@ fn apply_studio_reasoning_params(
         };
         if let Some(explicit) = requested {
             let lower_m = effective_model_id.to_ascii_lowercase();
+            let is_groq_qwen3 = lower_m.contains("qwen3") && (effective_kind == "groq" || body.get("model").and_then(|v| v.as_str()).is_some_and(|m| m.to_ascii_lowercase().contains("qwen/")));
             let (supports_r, _, _) = infer_model_reasoning_capabilities(effective_kind, effective_model_id);
             let is_known_non_reasoning = lower_m.contains("gpt-4o")
                 || lower_m.contains("gpt-4.1")
@@ -2190,7 +2248,9 @@ fn apply_studio_reasoning_params(
                 || lower_m.contains("qwen2")
                 || lower_m.contains("mistral")
                 || lower_m.contains("mixtral");
-            if explicit == "off" {
+            if is_groq_qwen3 {
+                body["reasoning_effort"] = json!(if explicit == "off" { "none" } else { "default" });
+            } else if explicit == "off" {
                 if matches!(effective_kind, "ollama" | "ollama_local") {
                     body["think"] = json!(false);
                     body["chat_template_kwargs"] = json!({ "enable_thinking": false });
@@ -2839,6 +2899,10 @@ where
                     usage,
                     finish_reason: v.get("stop_reason").and_then(|x| x.as_str()).unwrap_or("stop").to_string(),
                     latency_ms: start.elapsed().as_millis() as u64,
+                    effort_status: Some(if thinking_budget.is_some() { "applied" } else { "unsupported" }.into()),
+                    effort_applied: if thinking_budget.is_some() { opts.reasoning_effort.map(str::to_string) } else { None },
+                    route_ms: None,
+                    upstream_latency_ms: None,
                 });
             }
 
@@ -2943,6 +3007,10 @@ where
                 usage,
                 finish_reason: "stop".into(),
                 latency_ms: start.elapsed().as_millis() as u64,
+                effort_status: Some(if thinking_budget.is_some() { "applied" } else { "unsupported" }.into()),
+                effort_applied: if thinking_budget.is_some() { opts.reasoning_effort.map(str::to_string) } else { None },
+                route_ms: None,
+                upstream_latency_ms: None,
             })
         }
         "gemini_native" => {
@@ -3224,23 +3292,44 @@ where
                 usage,
                 finish_reason: "stop".to_string(),
                 latency_ms: start.elapsed().as_millis() as u64,
+                effort_status: Some(if gem_supports_r { "applied" } else { "unsupported" }.into()),
+                effort_applied: if gem_supports_r { opts.reasoning_effort.map(str::to_string) } else { None },
+                route_ms: None,
+                upstream_latency_ms: None,
             })
         }
         _ => {
             // OpenAI-compatible SSE streaming (Gemini Bots Cloud, OpenRouter, OpenAI, Groq, Mistral, Together, Fireworks, DeepSeek, xAI, Ollama, LM Studio, Azure)
+            enforce_inkling_image_limit(&effective_model_id, messages)?;
+            let is_cerebras = effective_base_url.to_ascii_lowercase().contains("api.cerebras.ai");
+            let is_ollama_url = effective_base_url.contains(":11434");
+            let (resolved_base_url, resolved_api_key) = if effective_kind == "cloudflare_workers_ai" {
+                if let Some(ref raw_k) = effective_key {
+                    let first_key = parse_byok_key_ring(raw_k).into_iter().next().unwrap_or_default();
+                    let (u, tok) = normalize_cloudflare_account_base_url(&effective_base_url, &first_key);
+                    (u, Some(tok))
+                } else {
+                    (effective_base_url.clone(), None)
+                }
+            } else {
+                let first_key = effective_key
+                    .as_deref()
+                    .and_then(|rk| parse_byok_key_ring(rk).into_iter().next());
+                (effective_base_url.clone(), first_key)
+            };
             let url = if effective_kind == "gemini_cloud" {
-                format!("{}/v1/ai/chat/completions", effective_base_url.trim_end_matches('/'))
+                format!("{}/v1/ai/chat/completions", resolved_base_url.trim_end_matches('/'))
             } else if effective_kind == "azure_openai" {
                 let dep = effective_azure_dep.as_deref().unwrap_or(&effective_model_id);
                 let ver = effective_azure_ver.as_deref().unwrap_or("2024-10-21");
                 format!(
                     "{}/openai/deployments/{}/chat/completions?api-version={}",
-                    effective_base_url.trim_end_matches('/'),
+                    resolved_base_url.trim_end_matches('/'),
                     dep,
                     ver
                 )
             } else {
-                format!("{}/chat/completions", effective_base_url.trim_end_matches('/'))
+                format!("{}/chat/completions", resolved_base_url.trim_end_matches('/'))
             };
 
             let allowed_prompt_scripts = messages
@@ -3281,23 +3370,35 @@ where
 
             let lower_m = effective_model_id.to_ascii_lowercase();
             let short_m = lower_m.rsplit('/').next().unwrap_or(&lower_m);
-            let use_max_completion_tokens = matches!(effective_kind.as_str(), "openai" | "azure_openai")
-                && (short_m.starts_with("o1")
-                    || short_m.starts_with("o3")
-                    || short_m.starts_with("o4")
-                    || short_m.starts_with("gpt-5"));
-            let effective_max_tokens = effective_min_max_tokens(&effective_model_id, max_tokens);
+            let use_max_completion_tokens = is_cerebras
+                || (matches!(effective_kind.as_str(), "openai" | "azure_openai")
+                    && (short_m.starts_with("o1")
+                        || short_m.starts_with("o3")
+                        || short_m.starts_with("o4")
+                        || short_m.starts_with("gpt-5")));
+            let effective_max_tokens = if is_cerebras {
+                max_tokens.clamp(1, 4_096)
+            } else {
+                effective_min_max_tokens(&effective_model_id, max_tokens)
+            };
             let mut body = json!({
                 "model": effective_model_id,
                 "messages": oai_msgs,
                 "stream": true,
             });
+            if matches!(
+                effective_kind.as_str(),
+                "gemini_cloud" | "openai" | "groq" | "openrouter"
+            ) {
+                body["stream_options"] = json!({ "include_usage": true });
+            }
             if use_max_completion_tokens {
                 body["max_completion_tokens"] = json!(effective_max_tokens);
             } else {
                 body["max_tokens"] = json!(effective_max_tokens);
             }
-            apply_studio_reasoning_params(&mut body, &effective_kind, &effective_model_id, &opts);
+            let eff_kind_for_params = if is_ollama_url { "ollama_local" } else { effective_kind.as_str() };
+            apply_studio_reasoning_params(&mut body, eff_kind_for_params, &effective_model_id, &opts);
             apply_safe_studio_sampling(&mut body, &effective_kind, &effective_model_id, temperature.map(f64::from));
             if !tools.is_empty() {
                 body["tools"] = json!(tools
@@ -3321,10 +3422,10 @@ where
             let mut headers = HeaderMap::new();
             headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
             if effective_kind == "azure_openai" {
-                if let Some(k) = &effective_key {
+                if let Some(k) = &resolved_api_key {
                     headers.insert(HeaderName::from_static("api-key"), HeaderValue::from_str(k)?);
                 }
-            } else if let Some(k) = &effective_key {
+            } else if let Some(k) = &resolved_api_key {
                 headers.insert(AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {k}"))?);
             }
             if effective_kind == "gemini_cloud" {
@@ -3486,6 +3587,21 @@ where
                 .get("x-studio-upstream-latency-ms")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok());
+            let cloud_route_ms = resp
+                .headers()
+                .get("x-studio-route-ms")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok());
+            let cloud_effort_status = resp
+                .headers()
+                .get("x-studio-effort-status")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let cloud_effort_applied = resp
+                .headers()
+                .get("x-studio-effort-applied")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
             let retry_after = resp
                 .headers()
                 .get("retry-after")
@@ -3610,6 +3726,10 @@ where
                     usage,
                     finish_reason: choice.get("finish_reason").and_then(|x| x.as_str()).unwrap_or("stop").to_string(),
                     latency_ms: start.elapsed().as_millis() as u64,
+                    effort_status: cloud_effort_status.clone(),
+                    effort_applied: cloud_effort_applied.clone(),
+                    route_ms: cloud_route_ms,
+                    upstream_latency_ms: cloud_upstream_latency_ms,
                 });
             }
 
@@ -3775,6 +3895,10 @@ where
                 usage,
                 finish_reason,
                 latency_ms: start.elapsed().as_millis() as u64,
+                effort_status: cloud_effort_status,
+                effort_applied: cloud_effort_applied,
+                route_ms: cloud_route_ms,
+                upstream_latency_ms: cloud_upstream_latency_ms,
             })
         }
     }
@@ -4195,5 +4319,62 @@ mod tests {
             err.to_string().contains("AI stream timed out"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn byok_helpers_enforce_inkling_limit_cloudflare_url_and_key_ring() {
+        assert_eq!(
+            parse_byok_key_ring("key1, key2\nkey3; ;key4"),
+            vec!["key1", "key2", "key3", "key4"]
+        );
+
+        let (cf_url, cf_tok) = normalize_cloudflare_account_base_url(
+            "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1",
+            "acct_123:tok_abc",
+        );
+        assert_eq!(
+            cf_url,
+            "https://api.cloudflare.com/client/v4/accounts/acct_123/ai/v1"
+        );
+        assert_eq!(cf_tok, "tok_abc");
+
+        let five_imgs = vec![ChatMessagePayload {
+            role: "user".into(),
+            content: "look".into(),
+            reasoning_content: None,
+            content_parts: Some(
+                (0..5)
+                    .map(|_| json!({"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}))
+                    .collect(),
+            ),
+            tool_call_id: None,
+            tool_calls: None,
+        }];
+        assert!(enforce_inkling_image_limit("thinkingmachines/inkling-2-mini", &five_imgs).is_err());
+        assert!(enforce_inkling_image_limit("gemini-2.5-flash", &five_imgs).is_ok());
+
+        let mut groq_body = json!({"model": "qwen/qwen3.8-27b"});
+        apply_studio_reasoning_params(
+            &mut groq_body,
+            "openai_compat",
+            "qwen/qwen3.8-27b",
+            &CompletionRequestOptions {
+                reasoning_effort: Some("off"),
+                disable_thinking: true,
+            },
+        );
+        assert_eq!(groq_body["reasoning_effort"], "none");
+
+        let mut ollama_body = json!({"model": "qwen3-vl:4b"});
+        apply_studio_reasoning_params(
+            &mut ollama_body,
+            "ollama_local",
+            "qwen3-vl:4b",
+            &CompletionRequestOptions {
+                reasoning_effort: Some("off"),
+                disable_thinking: true,
+            },
+        );
+        assert_eq!(ollama_body["think"], false);
     }
 }

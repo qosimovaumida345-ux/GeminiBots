@@ -457,10 +457,10 @@ export async function callNimWithFallback(params: {
         resp.status === 429 ||
         resp.status >= 500 ||
         (hasImages && candidateModel !== NIM_VISION_FALLBACK_MODEL && (resp.status === 400 || resp.status === 422));
-      if (!retryableStatus && resp.status === 400) {
+      if (!retryableStatus && (resp.status === 400 || resp.status === 422)) {
         const preview = await resp.clone().text().catch(() => '');
         retryableStatus =
-          /degraded|cannot be invoked|temporarily unavailable|content safety screening|multimodal|model|not found|unsupported|unknown/i.test(
+          /degraded|cannot be invoked|temporarily unavailable|content safety screening|multimodal|model|not found|unsupported|unknown|reasoning_effort|chat_template_kwargs|enable_thinking|clear_thinking|unrecognized request argument|extra inputs|additional properties/i.test(
             preview,
           );
       }

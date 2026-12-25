@@ -144,10 +144,78 @@ export function defaultFastThinkingConfig(model?: string): Record<string, unknow
     // gemini-3.8-flash rejects MINIMAL with HTTP 400 and falls back to MEDIUM if stripped.
     return { thinkingLevel: 'LOW' };
   }
+  if (m.includes('2.5-pro')) {
+    // Gemini 2.5 Pro cannot disable thinking completely; 128 is the minimum supported thinkingBudget.
+    return { thinkingBudget: 128 };
+  }
   if (m.includes('2.5-flash')) {
     return { thinkingBudget: 0 };
   }
   return { thinkingLevel: 'MINIMAL' };
+}
+
+export interface GeminiThinkingMapResult {
+  config: Record<string, unknown> | null;
+  applied: string | null;
+  status: 'applied' | 'mapped' | 'unsupported';
+}
+
+export function resolveGeminiThinkingConfig(
+  model: string | undefined,
+  effort: string | undefined,
+  deepdive = false,
+): GeminiThinkingMapResult {
+  const m = (model || '').trim().toLowerCase();
+  const eff = (effort || '').trim().toLowerCase();
+  const isGemini25Pro = m.includes('2.5-pro');
+  const isGemini3Or4 = m.startsWith('gemini-3.') || m.startsWith('gemini-4.');
+  const isGemini25 = m.includes('2.5-flash') || isGemini25Pro;
+  const supportsThinking = isGemini3Or4 || isGemini25 || m.includes('thinking') || !m;
+  if (!supportsThinking) {
+    return { config: null, applied: null, status: 'unsupported' };
+  }
+  if (deepdive || eff === 'off') {
+    return {
+      config: defaultFastThinkingConfig(m),
+      applied: 'off',
+      status: 'applied',
+    };
+  }
+  if (!eff) {
+    return { config: null, applied: null, status: 'unsupported' };
+  }
+  if (isGemini3Or4) {
+    const levelMap: Record<string, { level: string; status: 'applied' | 'mapped' }> = {
+      low: { level: 'LOW', status: 'applied' },
+      medium: { level: 'MEDIUM', status: 'applied' },
+      high: { level: 'HIGH', status: 'applied' },
+      xhigh: { level: 'HIGH', status: 'mapped' },
+      max: { level: 'HIGH', status: 'mapped' },
+      adaptive: { level: 'MEDIUM', status: 'mapped' },
+    };
+    const chosen = levelMap[eff];
+    if (!chosen) return { config: null, applied: null, status: 'unsupported' };
+    return {
+      config: { thinkingLevel: chosen.level },
+      applied: chosen.level.toLowerCase(),
+      status: chosen.status,
+    };
+  }
+  const budgetMap: Record<string, { budget: number; applied: string; status: 'applied' | 'mapped' }> = {
+    low: { budget: 1024, applied: 'low', status: 'applied' },
+    medium: { budget: 8192, applied: 'medium', status: 'applied' },
+    high: { budget: 16384, applied: 'high', status: 'applied' },
+    xhigh: { budget: 24576, applied: 'xhigh', status: 'mapped' },
+    max: { budget: 24576, applied: 'max', status: 'mapped' },
+    adaptive: { budget: 8192, applied: 'medium', status: 'mapped' },
+  };
+  const chosen = budgetMap[eff];
+  if (!chosen) return { config: null, applied: null, status: 'unsupported' };
+  return {
+    config: { thinkingBudget: chosen.budget },
+    applied: chosen.applied,
+    status: chosen.status,
+  };
 }
 
 export function openAiChatBodyToGeminiGenerateContent(
@@ -310,13 +378,15 @@ export function openAiChatBodyToGeminiGenerateContent(
     const stops = body.stop.filter((s): s is string => typeof s === 'string' && s.length > 0);
     if (stops.length > 0) generationConfig.stopSequences = stops;
   }
-  if (
-    (body.reasoning_effort === 'off' || body.deepdive === true) &&
-    generationConfig.thinkingConfig === undefined
-  ) {
-    generationConfig.thinkingConfig = defaultFastThinkingConfig(
+  if (generationConfig.thinkingConfig === undefined) {
+    const resolvedThinking = resolveGeminiThinkingConfig(
       opts?.model ?? (typeof body.model === 'string' ? body.model : undefined),
+      typeof body.reasoning_effort === 'string' ? body.reasoning_effort : undefined,
+      body.deepdive === true,
     );
+    if (resolvedThinking.config) {
+      generationConfig.thinkingConfig = resolvedThinking.config;
+    }
   }
   if (Object.keys(generationConfig).length > 0) {
     out.generationConfig = generationConfig;
@@ -335,16 +405,22 @@ function mapGeminiFinishReason(rawReason: unknown, hasToolCalls: boolean): strin
   return 'stop';
 }
 
-function mapGeminiUsage(usageMetadata: any): Record<string, number> | undefined {
+function mapGeminiUsage(usageMetadata: any): Record<string, unknown> | undefined {
   if (!usageMetadata || typeof usageMetadata !== 'object') return undefined;
   const prompt = Number(usageMetadata.promptTokenCount ?? 0);
   const completion = Number(usageMetadata.candidatesTokenCount ?? 0);
   const total = Number(usageMetadata.totalTokenCount ?? prompt + completion);
-  return {
+  const cached = Number(usageMetadata.cachedContentTokenCount ?? 0);
+  const usage: Record<string, unknown> = {
     prompt_tokens: Number.isFinite(prompt) ? prompt : 0,
     completion_tokens: Number.isFinite(completion) ? completion : 0,
     total_tokens: Number.isFinite(total) ? total : 0,
   };
+  if (Number.isFinite(cached) && cached > 0) {
+    usage.cached_tokens = cached;
+    usage.prompt_tokens_details = { cached_tokens: cached };
+  }
+  return usage;
 }
 
 export function geminiGenerateContentToOpenAiJson(
@@ -422,13 +498,13 @@ export function createVertexSseToOpenAiResponse(vertexResp: Response, model: str
   let toolIndex = 0;
   let sawAnyToolCall = false;
   let lastFinishReason: string | null = null;
-  let lastUsage: Record<string, number> | undefined;
+  let lastUsage: Record<string, unknown> | undefined;
 
   const emitChunk = (
     controller: ReadableStreamDefaultController<Uint8Array>,
     delta: Record<string, unknown>,
     finishReason: string | null = null,
-    usage?: Record<string, number>,
+    usage?: Record<string, unknown>,
   ) => {
     const chunk: Record<string, unknown> = {
       id: completionId,

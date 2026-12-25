@@ -20,13 +20,22 @@ pub(super) struct Timing {
     pub uia_ms: Option<u128>,
     pub uia_timeout: bool,
     pub context_ms: Option<u128>,
+    pub payload_bytes: usize,
     pub llm_ttft_ms: Option<u128>,
     pub llm_total_ms: Option<u128>,
     pub llm_provider: Option<String>,
     pub llm_model: Option<String>,
+    pub route_ms: Option<u64>,
     pub failover_count: Option<u32>,
     pub upstream_latency_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
     pub tool_ms: Option<u128>,
+    pub action_verify_ms: Option<u128>,
     pub first_answer_ms: Option<u128>,
     pub total_ms: Option<u128>,
     pub echo_corr: Option<f32>,

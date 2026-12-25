@@ -125,6 +125,16 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
   const [needsHttpConfirm, setNeedsHttpConfirm] = useState<'open' | 'verify' | null>(null);
 
   const pickerTimerRef = useRef<number | null>(null);
+  const profileOptions = useMemo(
+    () =>
+      profiles.length > 0
+        ? profiles.map((p) => ({
+            value: p.id,
+            label: `${p.name}${p.browser_family ? ` (${p.browser_family})` : ''}${p.account_email ? ` · ${p.account_email}` : ''}${p.kind === 'user_chrome_clone' ? ' [Clone]' : ''}`,
+          }))
+        : [{ value: '', label: t('browser.pickGoogleAccount') }],
+    [profiles, t],
+  );
 
   useEffect(() => {
     if (defaultUrl && !session && !userEditedUrlRef.current) {
@@ -710,14 +720,7 @@ export const BrowserDockBar: React.FC<BrowserDockBarProps> = ({
             ariaLabel={t('browser.selectProfile')}
             value={activeProfileId}
             onChange={selectProfile}
-            options={
-              profiles.length > 0
-                ? profiles.map((p) => ({
-                    value: p.id,
-                    label: `${p.name}${p.browser_family ? ` (${p.browser_family})` : ''}${p.account_email ? ` · ${p.account_email}` : ''}${p.kind === 'user_chrome_clone' ? ' [Clone]' : ''}`,
-                  }))
-                : [{ value: '', label: t('browser.pickGoogleAccount') }]
-            }
+            options={profileOptions}
           />
         </div>
 

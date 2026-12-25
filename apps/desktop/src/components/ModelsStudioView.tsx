@@ -92,6 +92,7 @@ export const ModelsStudioView: React.FC<Props> = ({
   const [busy, setBusy] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [filterMode, setFilterMode] = useState<'all' | 'coding' | 'tools' | 'large'>('all');
+  const [showByokSection, setShowByokSection] = useState(false);
   const [imageHealth, setImageHealth] = useState<ImageGenHealthInfo | null>(null);
 
   useEffect(() => {
@@ -457,6 +458,53 @@ export const ModelsStudioView: React.FC<Props> = ({
                 ? 'Cloud Managed · Ready'
                 : 'Managed'}
           </span>
+        </div>
+
+        <div className="panel-card" data-testid="models-byok-section" style={{ display: 'grid', gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+            <div>
+              <strong>Bring Your Own Key (BYOK) &amp; Local Providers</strong>
+              <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>
+                Optional user-owned keys stored locally via DPAPI (zero bundled secrets, zero credentials pre-configured).
+              </div>
+            </div>
+            <button
+              type="button"
+              className="pill-btn"
+              data-testid="models-byok-toggle-btn"
+              aria-expanded={showByokSection}
+              onClick={() => setShowByokSection((v) => !v)}
+            >
+              {showByokSection ? 'Hide Adapters' : 'Show Adapters'}
+            </button>
+          </div>
+          {showByokSection && (
+            <div style={{ display: 'grid', gap: 8 }} data-testid="models-byok-list">
+              {providers
+                .filter((p) => p.id !== 'gemini_studio')
+                .map((p) => (
+                  <div
+                    key={p.id}
+                    className="model-row"
+                    data-testid={`byok-provider-${p.id}`}
+                    style={{ alignItems: 'flex-start' }}
+                  >
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <strong>{p.name}</strong>
+                        <span className="badge">{p.kind}</span>
+                        <span className={`badge ${p.has_key ? 'ok' : ''}`}>
+                          {!p.requires_key ? 'Local' : p.has_key ? 'Configured' : 'No Key'}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 3 }}>
+                        {p.privacy_note}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+            </div>
+          )}
         </div>
       </div>
     </div>

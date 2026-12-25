@@ -5618,6 +5618,73 @@ pub fn send_vk_tap_global(vk: u16) -> Result<()> {
     }
 }
 
+pub fn send_game_scancode_key_hold(
+    vk: u16,
+    with_shift: bool,
+    hold_ms: u64,
+    cancel_check: impl Fn() -> Result<()>,
+) -> Result<()> {
+    #[cfg(windows)]
+    {
+        return win32_desktop::send_game_scancode_key_hold_impl(
+            vk,
+            with_shift,
+            hold_ms,
+            cancel_check,
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (vk, with_shift, hold_ms, cancel_check);
+        Err(anyhow!("Global scan-code key injection is only supported on Windows"))
+    }
+}
+
+/// Pure helper used by scan-code dispatch and unit tests to verify RAII key-up ordering
+/// even when cancelled or unwinding mid-hold.
+#[cfg(test)]
+pub(crate) fn run_scancode_hold_with_guard(
+    hold_ms: u64,
+    mut send_event: impl FnMut(u16, bool),
+    pressed_vks: &[u16],
+    mut cancel_check: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    struct Guard<'a, F: FnMut(u16, bool)> {
+        vks: &'a [u16],
+        send: F,
+    }
+    impl<'a, F: FnMut(u16, bool)> Drop for Guard<'a, F> {
+        fn drop(&mut self) {
+            for &vk in self.vks.iter().rev() {
+                (self.send)(vk, true);
+            }
+        }
+    }
+    let guard = Guard {
+        vks: pressed_vks,
+        send: &mut send_event,
+    };
+    for &vk in pressed_vks {
+        (guard.send)(vk, false);
+    }
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_millis(hold_ms.clamp(12, 1200));
+    loop {
+        cancel_check()?;
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        std::thread::sleep(
+            deadline
+                .saturating_duration_since(now)
+                .min(std::time::Duration::from_millis(15)),
+        );
+    }
+    drop(guard);
+    Ok(())
+}
+
 pub fn send_unicode_text_global(text: &str) -> Result<()> {
     #[cfg(windows)]
     {
@@ -6339,11 +6406,11 @@ mod win32_desktop {
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE,
-        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-        MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VK_BACK,
-        VK_CONTROL, VK_RETURN, VK_SHIFT, VK_TAB,
+        MapVirtualKeyW, SendInput, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
+        KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE,
+        MAPVK_VK_TO_VSC, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+        MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+        MOUSEEVENTF_WHEEL, MOUSEINPUT, VK_BACK, VK_CONTROL, VK_RETURN, VK_SHIFT, VK_TAB,
     };
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -8107,6 +8174,106 @@ mod win32_desktop {
         Ok(())
     }
 
+    fn make_scancode_input(vk: u16, key_up: bool) -> INPUT {
+        let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16 };
+        let mut flags = KEYEVENTF_SCANCODE;
+        if is_extended_vk(vk) {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        if key_up {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        // Fall back to VK flags if MapVirtualKeyW returns 0 (e.g. non-printable synthetic VK).
+        let (w_vk, w_scan, dw_flags) = if scan == 0 {
+            let mut vf = if is_extended_vk(vk) {
+                KEYEVENTF_EXTENDEDKEY
+            } else {
+                0
+            };
+            if key_up {
+                vf |= KEYEVENTF_KEYUP;
+            }
+            (vk, 0u16, vf)
+        } else {
+            (0u16, scan, flags)
+        };
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: w_vk,
+                    wScan: w_scan,
+                    dwFlags: dw_flags,
+                    time: 0,
+                    dwExtraInfo: crate::skydive_native::SKYDIVE_INPUT_EVENT_TAG,
+                },
+            },
+        }
+    }
+
+    pub(super) fn send_game_scancode_key_hold_impl(
+        vk: u16,
+        with_shift: bool,
+        hold_ms: u64,
+        cancel_check: impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        struct PressedKeysGuard {
+            pressed: Vec<u16>,
+        }
+        impl Drop for PressedKeysGuard {
+            fn drop(&mut self) {
+                if self.pressed.is_empty() {
+                    return;
+                }
+                let ups: Vec<INPUT> = self
+                    .pressed
+                    .iter()
+                    .rev()
+                    .map(|&k| make_scancode_input(k, true))
+                    .collect();
+                unsafe {
+                    let _ = SendInput(
+                        ups.len() as u32,
+                        ups.as_ptr(),
+                        std::mem::size_of::<INPUT>() as i32,
+                    );
+                }
+            }
+        }
+
+        let mut guard = PressedKeysGuard {
+            pressed: Vec::with_capacity(2),
+        };
+        let mut press_one = |key_vk: u16| -> Result<()> {
+            let inp = make_scancode_input(key_vk, false);
+            let sent = unsafe { SendInput(1, &inp, std::mem::size_of::<INPUT>() as i32) };
+            if sent != 1 {
+                return Err(format_win32_input_error("Scancode key down SendInput"));
+            }
+            guard.pressed.push(key_vk);
+            Ok(())
+        };
+
+        cancel_check()?;
+        if with_shift {
+            press_one(VK_SHIFT)?;
+        }
+        press_one(vk)?;
+
+        let deadline = std::time::Instant::now() + Duration::from_millis(hold_ms.clamp(12, 1200));
+        loop {
+            cancel_check()?;
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            std::thread::sleep(deadline.saturating_duration_since(now).min(Duration::from_millis(15)));
+        }
+        // PressedKeysGuard unconditionally emits KEYEVENTF_KEYUP in reverse order on drop.
+        drop(guard);
+        Ok(())
+    }
+
     /// Moves the physical Win32 cursor smoothly via synchronous `SetCursorPos` steps (zero 0..65535 quantization),
     /// checking Stop (`abort_flag`), Escape delta, `steer_pending`, and active user drag (`GetAsyncKeyState`)
     /// on EVERY step, verifying exact final `(screen_x, screen_y)` and foreground/occlusion ownership before clicking.
@@ -8181,8 +8348,44 @@ mod win32_desktop {
                     let _ = allow_uipi_fallback;
                     return Err(format_win32_input_error("Atomic SetCursorPos"));
                 }
+                // Also emit normalized MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE
+                // so Chromium/Electron/Roblox/UWP hit-testing updates hover state reliably.
+                let v_x = windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
+                    windows_sys::Win32::UI::WindowsAndMessaging::SM_XVIRTUALSCREEN,
+                );
+                let v_y = windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
+                    windows_sys::Win32::UI::WindowsAndMessaging::SM_YVIRTUALSCREEN,
+                );
+                let v_w = windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
+                    windows_sys::Win32::UI::WindowsAndMessaging::SM_CXVIRTUALSCREEN,
+                )
+                .max(1);
+                let v_h = windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
+                    windows_sys::Win32::UI::WindowsAndMessaging::SM_CYVIRTUALSCREEN,
+                )
+                .max(1);
+                let abs_x = (((screen_x - v_x) as f64 * 65535.0) / (v_w - 1).max(1) as f64)
+                    .round()
+                    .clamp(0.0, 65535.0) as i32;
+                let abs_y = (((screen_y - v_y) as f64 * 65535.0) / (v_h - 1).max(1) as f64)
+                    .round()
+                    .clamp(0.0, 65535.0) as i32;
+                let move_inp = INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dx: abs_x,
+                            dy: abs_y,
+                            mouseData: 0,
+                            dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                            time: 0,
+                            dwExtraInfo: crate::skydive_native::SKYDIVE_INPUT_EVENT_TAG,
+                        },
+                    },
+                };
+                let _ = SendInput(1, &move_inp, std::mem::size_of::<INPUT>() as i32);
                 // Let Chromium/WinUI settle hover hit-testing before button down.
-                std::thread::sleep(Duration::from_millis(8));
+                std::thread::sleep(Duration::from_millis(22));
                 let make_btn = |flags: u32, data: u32| INPUT {
                     r#type: INPUT_MOUSE,
                     Anonymous: INPUT_0 {
@@ -8198,7 +8401,9 @@ mod win32_desktop {
                 };
                 let still_at_target = || {
                     let mut actual = POINT { x: 0, y: 0 };
-                    GetCursorPos(&mut actual) != 0 && actual.x == screen_x && actual.y == screen_y
+                    GetCursorPos(&mut actual) != 0
+                        && (actual.x - screen_x).abs() <= 3
+                        && (actual.y - screen_y).abs() <= 3
                 };
                 let restore_orig = || {
                     if got_orig && still_at_target() {
@@ -8234,28 +8439,28 @@ mod win32_desktop {
                     let (sent_act, expected_act) = match action {
                         "click" | "type_text" | "set_text" => {
                             let s1 = send_one(MOUSEEVENTF_LEFTDOWN, 0);
-                            std::thread::sleep(Duration::from_millis(14));
+                            std::thread::sleep(Duration::from_millis(26));
                             let s2 = send_one(MOUSEEVENTF_LEFTUP, 0);
                             (s1 + s2, 2u32)
                         }
                         "double_click" => {
                             let s1 = send_one(MOUSEEVENTF_LEFTDOWN, 0);
-                            std::thread::sleep(Duration::from_millis(12));
+                            std::thread::sleep(Duration::from_millis(16));
                             let s2 = send_one(MOUSEEVENTF_LEFTUP, 0);
-                            std::thread::sleep(Duration::from_millis(24));
+                            std::thread::sleep(Duration::from_millis(28));
                             check_cancelled("before second button down")?;
                             check_target_ownership()?;
                             if !still_at_target() {
                                 return Err(anyhow!("Cancelled: cursor moved before second button down"));
                             }
                             let s3 = send_one(MOUSEEVENTF_LEFTDOWN, 0);
-                            std::thread::sleep(Duration::from_millis(12));
+                            std::thread::sleep(Duration::from_millis(16));
                             let s4 = send_one(MOUSEEVENTF_LEFTUP, 0);
                             (s1 + s2 + s3 + s4, 4u32)
                         }
                         "right_click" => {
                             let s1 = send_one(MOUSEEVENTF_RIGHTDOWN, 0);
-                            std::thread::sleep(Duration::from_millis(14));
+                            std::thread::sleep(Duration::from_millis(24));
                             let s2 = send_one(MOUSEEVENTF_RIGHTUP, 0);
                             (s1 + s2, 2u32)
                         }
@@ -8265,7 +8470,7 @@ mod win32_desktop {
                         }
                         _ => (0u32, 0u32),
                     };
-                    std::thread::sleep(Duration::from_millis(10));
+                    std::thread::sleep(Duration::from_millis(28));
                     restore_orig();
                     if sent_act != expected_act {
                         let _ = allow_uipi_fallback;
@@ -8431,14 +8636,127 @@ mod win32_desktop {
                     return Ok(false);
                 }
                 check_target_ownership()?;
-                let sent_act = SendInput(
-                    action_inputs.len() as u32,
-                    action_inputs.as_ptr(),
-                    std::mem::size_of::<INPUT>() as i32,
-                );
-                if sent_act != action_inputs.len() as u32 {
-                    let _ = allow_uipi_fallback;
-                    return Err(format_win32_input_error("Real OS mouse action SendInput"));
+                // For game/non-restore clicks, settle hover >=22ms and hold DOWN->UP >=32ms
+                // with an RAII button-up guard so a cancel or abort never leaves a mouse button stuck.
+                if matches!(action, "click" | "double_click" | "right_click" | "type_text" | "set_text") {
+                    struct MouseReleaseGuard {
+                        release_flag: Option<u32>,
+                    }
+                    impl Drop for MouseReleaseGuard {
+                        fn drop(&mut self) {
+                            if let Some(flag) = self.release_flag.take() {
+                                let inp = INPUT {
+                                    r#type: INPUT_MOUSE,
+                                    Anonymous: INPUT_0 {
+                                        mi: MOUSEINPUT {
+                                            dx: 0,
+                                            dy: 0,
+                                            mouseData: 0,
+                                            dwFlags: flag,
+                                            time: 0,
+                                            dwExtraInfo: crate::skydive_native::SKYDIVE_INPUT_EVENT_TAG,
+                                        },
+                                    },
+                                };
+                                unsafe {
+                                    let _ = SendInput(1, &inp, std::mem::size_of::<INPUT>() as i32);
+                                }
+                            }
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(22));
+                    let send_one = |flags: u32, data: u32| -> u32 {
+                        let inp = make_btn(flags, data);
+                        SendInput(1, &inp, std::mem::size_of::<INPUT>() as i32)
+                    };
+                    let check_hold_cancelled = |phase: &str, self_lbutton_down: bool| -> Result<()> {
+                        if abort_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                            return Err(anyhow!("Cancelled: abort requested ({phase})"));
+                        }
+                        if crate::skydive_native::escape_press_count() != esc_start {
+                            return Err(anyhow!("Cancelled: Escape pressed ({phase})"));
+                        }
+                        // During our own synthetic LEFTDOWN->LEFTUP hold, GetAsyncKeyState(VK_LBUTTON)
+                        // reflects our injected button state, so only treat Escape/abort (or right-drag
+                        // during a left hold) as cancellation until we release.
+                        if !self_lbutton_down && crate::skydive_native::is_user_mouse_button_down() {
+                            return Err(anyhow!("Cancelled: user is dragging ({phase})"));
+                        }
+                        Ok(())
+                    };
+                    let hold_sleep =
+                        |total_ms: u64, phase: &str, self_btn_down: bool| -> Result<()> {
+                            let deadline =
+                                std::time::Instant::now() + Duration::from_millis(total_ms);
+                            loop {
+                                check_hold_cancelled(phase, self_btn_down)?;
+                                let now = std::time::Instant::now();
+                                if now >= deadline {
+                                    return Ok(());
+                                }
+                                std::thread::sleep(
+                                    deadline
+                                        .saturating_duration_since(now)
+                                        .min(Duration::from_millis(10)),
+                                );
+                            }
+                        };
+                    let (sent_act, expected_act) = match action {
+                        "click" | "type_text" | "set_text" => {
+                            let s1 = send_one(MOUSEEVENTF_LEFTDOWN, 0);
+                            let mut rg = MouseReleaseGuard {
+                                release_flag: (s1 == 1).then_some(MOUSEEVENTF_LEFTUP),
+                            };
+                            hold_sleep(34, "during left click hold", s1 == 1)?;
+                            rg.release_flag = None;
+                            let s2 = send_one(MOUSEEVENTF_LEFTUP, 0);
+                            (s1 + s2, 2u32)
+                        }
+                        "double_click" => {
+                            let s1 = send_one(MOUSEEVENTF_LEFTDOWN, 0);
+                            let mut rg = MouseReleaseGuard {
+                                release_flag: (s1 == 1).then_some(MOUSEEVENTF_LEFTUP),
+                            };
+                            hold_sleep(20, "during double click hold 1", s1 == 1)?;
+                            rg.release_flag = None;
+                            let s2 = send_one(MOUSEEVENTF_LEFTUP, 0);
+                            hold_sleep(30, "before second click", false)?;
+                            check_target_ownership()?;
+                            let s3 = send_one(MOUSEEVENTF_LEFTDOWN, 0);
+                            let mut rg2 = MouseReleaseGuard {
+                                release_flag: (s3 == 1).then_some(MOUSEEVENTF_LEFTUP),
+                            };
+                            hold_sleep(20, "during double click hold 2", s3 == 1)?;
+                            rg2.release_flag = None;
+                            let s4 = send_one(MOUSEEVENTF_LEFTUP, 0);
+                            (s1 + s2 + s3 + s4, 4u32)
+                        }
+                        "right_click" => {
+                            let s1 = send_one(MOUSEEVENTF_RIGHTDOWN, 0);
+                            let mut rg = MouseReleaseGuard {
+                                release_flag: (s1 == 1).then_some(MOUSEEVENTF_RIGHTUP),
+                            };
+                            hold_sleep(34, "during right click hold", s1 == 1)?;
+                            rg.release_flag = None;
+                            let s2 = send_one(MOUSEEVENTF_RIGHTUP, 0);
+                            (s1 + s2, 2u32)
+                        }
+                        _ => (0u32, 0u32),
+                    };
+                    if sent_act != expected_act {
+                        let _ = allow_uipi_fallback;
+                        return Err(format_win32_input_error("Real OS mouse action SendInput"));
+                    }
+                } else {
+                    let sent_act = SendInput(
+                        action_inputs.len() as u32,
+                        action_inputs.as_ptr(),
+                        std::mem::size_of::<INPUT>() as i32,
+                    );
+                    if sent_act != action_inputs.len() as u32 {
+                        let _ = allow_uipi_fallback;
+                        return Err(format_win32_input_error("Real OS mouse action SendInput"));
+                    }
                 }
                 if let Some(n) = notifier {
                     if matches!(action, "click" | "double_click" | "right_click") {

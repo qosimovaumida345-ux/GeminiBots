@@ -415,6 +415,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/browser/verify", post(api_browser_verify))
         .route("/api/browser/verify-ui", post(api_browser_verify))
         .route("/api/chrome-extension/status", get(api_chrome_ext_status))
+        .route("/api/chrome-extension/connect", post(api_chrome_ext_connect))
         .route("/api/chrome-extension/extract", post(api_chrome_ext_extract))
         .route("/api/chrome-extension/inspect", post(api_chrome_ext_inspect))
         .route("/api/chrome-extension/poll", post(api_chrome_ext_poll))
@@ -11870,7 +11871,33 @@ async fn api_chrome_ext_status(
     }
     let installed = dir.join("manifest.json").exists();
     let bridge = state.runs.chrome_bridge.status();
-    let remote_debugging = crate::browser_cdp::get_native_devtools_status().await;
+    let remote_debugging = crate::browser_cdp::get_native_devtools_status_passive().await;
+    let rd_connected = remote_debugging
+        .get("connected")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    Ok(Json(json!({
+        "ok": true,
+        "installed": installed,
+        "effective_connected": bridge.connected || rd_connected,
+        "extension_dir": dir.to_string_lossy().to_string(),
+        "runtime_port": port,
+        "bridge": bridge,
+        "remote_debugging": remote_debugging,
+    })))
+}
+
+async fn api_chrome_ext_connect(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_auth(&state, &headers)?;
+    let port = resolve_runtime_port_from_headers(&headers);
+    let data_dir = app_data_dir(&state);
+    let dir = crate::chrome_ext::extension_dir(&data_dir);
+    let installed = dir.join("manifest.json").exists();
+    let bridge = state.runs.chrome_bridge.status();
+    let remote_debugging = crate::browser_cdp::connect_native_devtools().await;
     let rd_connected = remote_debugging
         .get("connected")
         .and_then(|v| v.as_bool())

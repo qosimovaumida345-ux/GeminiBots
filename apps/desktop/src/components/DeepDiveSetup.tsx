@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Check, Mic, Monitor, X } from 'lucide-react';
+import React from 'react';
+import { Check, Mic, Monitor, RotateCcw, X } from 'lucide-react';
 import { SkydiveEmblem } from './SkydiveEmblem';
 
 const languages = { uz: 'O‘zbekcha', ru: 'Русский', en: 'English' } as const;
@@ -18,21 +18,43 @@ export function spokenLanguages(): Language[] {
   return ['uz'];
 }
 
-export type DiveConsent = { languages: Language[]; microphone: boolean };
+export type SpeakerStrictness = 'off' | 'balanced' | 'strict';
+export type DiveConsent = { languages: Language[]; microphone: boolean; speakerStrictness?: SpeakerStrictness };
+const strictnessStorageKey = 'deepdive.speakerStrictness.v1';
+
+export function savedSpeakerStrictness(): SpeakerStrictness {
+  try {
+    const v = window.localStorage.getItem(strictnessStorageKey);
+    if (v === 'off' || v === 'balanced' || v === 'strict') return v;
+  } catch { /* ignore */ }
+  return 'balanced';
+}
 
 export function selectPrimaryLanguage(code: Language): Language[] {
   return [code];
 }
 
-export function DeepDiveSetup({ locale, initial, onAccept, onClose }: {
+export function DeepDiveSetup({
+  locale,
+  initial,
+  hasVoiceProfile = false,
+  onClearVoiceProfile,
+  onAccept,
+  onClose,
+}: {
   locale: string;
   initial: DiveConsent | null;
+  hasVoiceProfile?: boolean;
+  onClearVoiceProfile?: () => Promise<void> | void;
   onAccept: (choice: DiveConsent) => void;
   onClose: () => void;
 }) {
-  const [selected, select] = useState(() => initial?.languages ?? spokenLanguages());
-  const [screen, allowScreen] = useState(Boolean(initial));
-  const [mic, allowMic] = useState(initial?.microphone ?? false);
+  const [selected, select] = React.useState(() => initial?.languages ?? spokenLanguages());
+  const [screen, allowScreen] = React.useState(Boolean(initial));
+  const [mic, allowMic] = React.useState(initial?.microphone ?? false);
+  const [strictness, setStrictness] = React.useState<SpeakerStrictness>(
+    () => initial?.speakerStrictness ?? savedSpeakerStrictness(),
+  );
   const t = (uz: string, en: string, ru: string) => locale === 'ru' ? ru : locale === 'en' ? en : uz;
   const primary = selected[0] ?? 'uz';
   return (
@@ -73,15 +95,50 @@ export function DeepDiveSetup({ locale, initial, onAccept, onClose }: {
             ))}
           </div>
         </div>
+        <div className="dd-language-row">
+          <span>{t('Ovoz filtri (alohida)', 'Speaker filter (separate)', 'Фильтр голоса (отдельно)')}</span>
+          <div className="dd-language-chips" role="radiogroup" aria-label={t('Ovoz filtri', 'Speaker filter', 'Фильтр голоса')}>
+            {(['off', 'balanced', 'strict'] as SpeakerStrictness[]).map(level => (
+              <button
+                key={level}
+                type="button"
+                role="radio"
+                aria-checked={strictness === level}
+                data-testid={`dd-speaker-strictness-${level}`}
+                onClick={() => setStrictness(level)}
+              >
+                {level === 'off' ? t('O‘chiq', 'Off', 'Выкл') : level === 'balanced' ? t('O‘rta', 'Balanced', 'Средний') : t('Qattiq', 'Strict', 'Строгий')}
+              </button>
+            ))}
+            {hasVoiceProfile && (
+              <button
+                type="button"
+                className="dd-reset-voice-profile"
+                data-testid="dd-reset-voice-profile"
+                onClick={() => void onClearVoiceProfile?.()}
+              >
+                <RotateCcw size={12} />
+                {t('Ovoz profilini o‘chirish', 'Reset voice profile', 'Сбросить профиль голоса')}
+              </button>
+            )}
+          </div>
+        </div>
         <label><input type="checkbox" data-testid="dd-consent-screen" checked={screen} onChange={e => allowScreen(e.target.checked)}/>
           <Monitor size={15}/>{t('Ekran kadrlarini AI’ga yuborishga ruxsat', 'Allow screen frames to be sent to AI', 'Разрешить отправку снимков экрана ИИ')}</label>
         <label><input type="checkbox" data-testid="dd-consent-mic" checked={mic} onChange={e => allowMic(e.target.checked)}/>
           <Mic size={15}/>{t('Mikrofon va nutqni AI’ga yuborishga ruxsat', 'Allow microphone and send speech to AI', 'Разрешить микрофон и отправку речи ИИ')}</label>
-        <small>{t('Ruxsat shu sessiya uchun. Mikrofon ixtiyoriy.', 'Session only. Microphone is optional.', 'Только на этот сеанс. Микрофон необязателен.')}</small>
+        <small>{t(
+          'Ovoz filtri lokal evristika (nutqni tanishdan alohida) — xavfsizlik kafolati emas. Ruxsat shu sessiya uchun.',
+          'Speaker filtering is a local acoustic heuristic (separate from speech recognition) — not a security guarantee. Session only.',
+          'Фильтр голоса — локальная эвристика (отдельно от распознавания речи), не гарантия безопасности. Только на этот сеанс.'
+        )}</small>
       </div>
       <button type="button" className="dd-setup-accept" data-testid="dd-setup-accept" disabled={!screen} onClick={() => {
-        try { window.localStorage.setItem(storageKey, JSON.stringify(selected)); } catch { /* Session only. */ }
-        onAccept({ languages: selected, microphone: mic });
+        try {
+          window.localStorage.setItem(storageKey, JSON.stringify(selected));
+          window.localStorage.setItem(strictnessStorageKey, strictness);
+        } catch { /* Session only. */ }
+        onAccept({ languages: selected, microphone: mic, speakerStrictness: strictness });
       }}>{mic ? t('Ovoz bilan boshlash', 'Start with voice', 'Начать с голосом')
         : t('Ovozsiz davom etish', 'Continue without voice', 'Продолжить без голоса')}</button>
     </section>

@@ -3377,7 +3377,7 @@ impl RunManager {
             },
             ToolDefinition {
                 name: "show_screen_guide".into(),
-                description: "Launch an interactive step-by-step on-screen walkthrough HUD with spotlight highlights and Next/Prev controls directly over any application (for example when guiding the user after an Alt+X screen annotation). Provide clear ordered steps with screen pixel coordinates (target_x, target_y, target_width, target_height) when visible on screen.".into(),
+                description: "Launch an interactive step-by-step on-screen walkthrough HUD with spotlight highlights and Next/Prev controls directly over any application (for example when guiding the user after a screen annotation). Provide clear ordered steps with screen pixel coordinates (target_x, target_y, target_width, target_height) when visible on screen.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -11057,12 +11057,24 @@ impl RunManager {
                 (row.0, row.1, combined_prompt, row.3, row.4)
             };
 
+        let boost_upgraded_effort = boost_active
+            && req
+                .reasoning_effort
+                .as_deref()
+                .and_then(crate::models::normalize_reasoning_effort)
+                .is_none_or(|e| matches!(e.as_str(), "low" | "medium"));
         let requested_reasoning_effort: String = match req
             .reasoning_effort
             .as_deref()
             .and_then(crate::models::normalize_reasoning_effort)
         {
-            Some(explicit) => explicit,
+            Some(explicit) => {
+                if boost_active && matches!(explicit.as_str(), "low" | "medium") {
+                    "high".to_string()
+                } else {
+                    explicit
+                }
+            }
             None => {
                 if boost_active {
                     "high".to_string()
@@ -11235,6 +11247,27 @@ impl RunManager {
             };
         }
 
+        let trimmed_lower = req.user_prompt.trim().to_lowercase();
+        let is_trivial_greeting = matches!(
+            trimmed_lower.as_str(),
+            "salom" | "assalomu alaykum" | "rahmat" | "hi" | "hello" | "hey" | "ok" | "thanks"
+        );
+        let explicit_no_tools = trimmed_lower.contains("without tools")
+            || trimmed_lower.contains("no tools")
+            || trimmed_lower.contains("don't use tools")
+            || trimmed_lower.contains("answer directly");
+        let prompt_requests_no_tools = req.workspace_root.is_none()
+            && req.attachments.is_empty()
+            && !computer_active
+            && !browser_active
+            && !image_active
+            && !teamwork_active
+            && !swarm_active
+            && !council_active
+            && !goal_active
+            && !nightshift_active
+            && (is_trivial_greeting || explicit_no_tools);
+
         // Lazy on-demand skill loading + multi-bot collaboration roster
         let mut harness_context_parts = vec![global_sys, ws_sys, bot_prompt];
         if let Some((ref rules_path, ref rules_md)) = ws_rules_opt {
@@ -11278,7 +11311,13 @@ impl RunManager {
                 .iter()
                 .filter(|b| b.id != resolved_bot_id)
                 .collect();
-            if !other_bots.is_empty() {
+            if !other_bots.is_empty()
+                && (!prompt_requests_no_tools
+                    || teamwork_active
+                    || swarm_active
+                    || council_active
+                    || trimmed_prompt_lower.contains('@'))
+            {
                 let roster = other_bots
                     .iter()
                     .map(|b| {
@@ -11371,17 +11410,23 @@ impl RunManager {
                     .into(),
             );
         }
-        harness_context_parts.push(if image_active {
-            "IMAGE GENERATION MODE (/image): The user explicitly requested image creation. Expand their request into a vivid, detailed English visual prompt (preserving any quoted/requested text, typography, style, composition, lighting, colors, and subject details) and IMMEDIATELY call generate_image(prompt=..., n=...). Never output ASCII art or fake links — call generate_image directly (if Ask Every Time is enabled, the Studio approval card will automatically ask the user to confirm before rendering)."
-                .into()
-        } else {
-            "Image generation capability: You have a real generate_image(prompt, n, style) tool powered by Cloudflare Workers AI (FLUX.1 Schnell) and Nano Banana / Gemini Image Generation. Whenever the user asks to generate, draw, create, design, or illustrate an image/photo/logo/artwork/poster (in any language including Uzbek, Russian, or English), craft a vivid English visual prompt and call generate_image directly instead of refusing or drawing ASCII art. Generated images are always saved strictly to local AppData scratch storage (`local_path`), never auto-written into a workspace folder (only copy from `local_path` into a project via terminal command if explicitly requested)."
-                .into()
-        });
-        harness_context_parts.push(
-            "On-screen step-by-step guide capability: When the user submits an annotated screenshot ([Screen Annotate] / Alt+X) or asks how to perform a multi-step action inside an open desktop app (such as CapCut, Figma, Premiere, Windows Settings, or browsers), analyze the markings and call `show_screen_guide(title, app_name, steps)` with concise step instructions and spotlight coordinates so the user sees an interactive Next/Prev HUD directly over the application."
-                .into(),
-        );
+        if image_active {
+            harness_context_parts.push(
+                "IMAGE GENERATION MODE (/image): The user explicitly requested image creation. Expand their request into a vivid, detailed English visual prompt (preserving any quoted/requested text, typography, style, composition, lighting, colors, and subject details) and IMMEDIATELY call generate_image(prompt=..., n=...). Never output ASCII art or fake links — call generate_image directly (if Ask Every Time is enabled, the Studio approval card will automatically ask the user to confirm before rendering)."
+                    .into(),
+            );
+        } else if !prompt_requests_no_tools {
+            harness_context_parts.push(
+                "Image generation available via generate_image(prompt, n, style) (saved to AppData scratch storage)."
+                    .into(),
+            );
+        }
+        if !prompt_requests_no_tools && (computer_active || !req.attachments.is_empty() || trimmed_prompt_lower.contains("guide") || trimmed_prompt_lower.contains("annotate")) {
+            harness_context_parts.push(
+                "On-screen step-by-step guide available via show_screen_guide(title, app_name, steps)."
+                    .into(),
+            );
+        }
         if computer_active {
             harness_context_parts.push(crate::prompts::skydive_system_prompt().into());
         }
@@ -11444,7 +11489,8 @@ impl RunManager {
         if !instincts_block.is_empty() {
             harness_context_parts.push(instincts_block);
         }
-        if let Ok(enabled_mcp) = load_mcp_records(&self.db, true) {
+        if !prompt_requests_no_tools {
+            if let Ok(enabled_mcp) = load_mcp_records(&self.db, true) {
             if !enabled_mcp.is_empty() {
                 let mut mcp_lines = Vec::new();
                 for rec in &enabled_mcp {
@@ -11495,7 +11541,9 @@ impl RunManager {
                 ));
             }
         }
-        if let Ok(conn_records) = connectors::list_connectors(&self.db) {
+        }
+        if !prompt_requests_no_tools {
+            if let Ok(conn_records) = connectors::list_connectors(&self.db) {
             let connected: Vec<_> = conn_records
                 .into_iter()
                 .filter(|c| c.status == "connected")
@@ -11517,6 +11565,7 @@ impl RunManager {
                 ));
             }
         }
+        }
         if let Some(ws) = &req.workspace_root {
             if let Ok(tree) = build_folder_tree_cached(Path::new(ws), 2, 80) {
                 harness_context_parts.push(format!(
@@ -11524,11 +11573,9 @@ impl RunManager {
                     serde_json::to_string(&tree).unwrap_or_default()
                 ));
             }
-        } else {
+        } else if !prompt_requests_no_tools {
             harness_context_parts.push(
-                "Workspace status: You are running inside Gemini Bots Studio on the user's Windows desktop with no project folder attached yet. \
-                 You STILL have full access to web_search, free_api_search (1,151+ keyless REST APIs), free_api_request, browser_run, computer_use (real Windows desktop / visible browser), terminal_exec, skills, and MCP connectors (mcp_list_tools / mcp_call). \
-                 Never claim you are 'just an AI model with no tools' or lack internet/tools — inspect your function declarations and call the appropriate tool directly."
+                "No workspace folder attached; web_search, browser_run, computer_use, terminal_exec, skills, and MCP tools remain available when needed."
                     .into(),
             );
         }
@@ -11925,24 +11972,38 @@ impl RunManager {
             tool_calls: None,
         });
 
-        let trimmed_lower = req.user_prompt.trim().to_lowercase();
-        let is_trivial_greeting = matches!(
-            trimmed_lower.as_str(),
-            "salom" | "assalomu alaykum" | "rahmat" | "hi" | "hello" | "hey" | "ok" | "thanks"
-        );
-        let tools = if is_trivial_greeting && req.workspace_root.is_none() {
+        let tools = if prompt_requests_no_tools {
             Vec::new()
         } else {
             Self::coding_tool_definitions_full(req.workspace_root.is_some())
         };
+        let has_connected_phone = self
+            .phone_bridge
+            .cached_status_snapshot()
+            .get("devices")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty());
+        let mut active_mode_tags: Vec<&str> = Vec::new();
+        if browser_active { active_mode_tags.push("browser"); }
+        if computer_active { active_mode_tags.push("computer"); }
+        if image_active { active_mode_tags.push("image"); }
+        if teamwork_active { active_mode_tags.push("teamwork"); }
+        if swarm_active { active_mode_tags.push("swarm"); }
+        if council_active { active_mode_tags.push("council"); }
         let defer_tools_enabled = !tools.is_empty()
             && crate::harness::is_deferred_tool_search_enabled(
                 &self.db,
                 req.workspace_root.as_deref().map(Path::new),
             );
         if !tools.is_empty() {
-            self.harness
-                .init_run_tool_registry(&run_id, &req.user_prompt, &tools);
+            self.harness.init_run_tool_registry_with_context(
+                &run_id,
+                &req.user_prompt,
+                &tools,
+                req.workspace_root.is_some(),
+                has_connected_phone,
+                &active_mode_tags,
+            );
             let deferred_idx =
                 self.harness
                     .deferred_index_for_run(&run_id, &tools, defer_tools_enabled);
@@ -11953,6 +12014,15 @@ impl RunManager {
                 }
             }
         }
+        let context_build_ms = run_started_instant.elapsed().as_millis() as u64;
+        let prompt_chars_estimate: usize = msgs.iter().map(|m| m.content.len()).sum();
+        let active_tool_count = if tools.is_empty() {
+            0
+        } else {
+            self.harness
+                .active_tools_for_run(&run_id, &tools, defer_tools_enabled)
+                .len()
+        };
         let tools_schema_json = serde_json::to_string(&tools).unwrap_or_default();
 
         let mut final_text = String::new();
@@ -11998,6 +12068,9 @@ impl RunManager {
         let mut total_thinking_ms: u64 = 0;
         let mut first_ttft_ms: Option<u64> = None;
         let mut last_step_effort: String = effective_reasoning_effort.clone();
+        let mut last_effort_status: Option<String> = None;
+        let mut last_effort_applied: Option<String> = None;
+        let mut last_route_ms: Option<u64> = None;
         let mut budget_warned = false;
         let mut budget_governor = crate::harness_v4::RunBudgetGovernor::new(req.max_cost_usd, None);
         let mut budget_hard_stopped = false;
@@ -13104,6 +13177,15 @@ impl RunManager {
             };
             total_llm_ms = total_llm_ms.saturating_add(step_llm_ms);
             total_thinking_ms = total_thinking_ms.saturating_add(step_thinking_ms);
+            if res.effort_status.is_some() {
+                last_effort_status = res.effort_status.clone();
+            }
+            if res.effort_applied.is_some() {
+                last_effort_applied = res.effort_applied.clone();
+            }
+            if res.route_ms.is_some() {
+                last_route_ms = res.route_ms;
+            }
             if let Some(ref u) = res.usage {
                 agg_prompt_tokens = agg_prompt_tokens.saturating_add(u.prompt_tokens);
                 agg_completion_tokens = agg_completion_tokens.saturating_add(u.completion_tokens);
@@ -14495,6 +14577,13 @@ impl RunManager {
                         "provider_id": req.provider_id,
                         "reasoning_effort": last_step_effort,
                         "configured_reasoning_effort": requested_reasoning_effort,
+                        "boost_upgraded_effort": boost_upgraded_effort,
+                        "effort_status": last_effort_status,
+                        "effort_applied": last_effort_applied,
+                        "context_build_ms": context_build_ms,
+                        "routing_ms": last_route_ms,
+                        "active_tool_count": active_tool_count,
+                        "prompt_chars": prompt_chars_estimate,
                         "adaptive_mode": adaptive_mode,
                         "tokens_per_sec": run_tps,
                         "ttft_ms": first_ttft_ms.unwrap_or(0),

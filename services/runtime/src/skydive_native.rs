@@ -1246,13 +1246,18 @@ mod win_impl {
                     let row_pitch = mapped.RowPitch as usize;
                     let row_bytes = (w as usize) * 4;
                     for y in 0..(h as usize) {
-                        let src_row = std::slice::from_raw_parts(src_base.add(y * row_pitch), row_bytes);
-                        let dst_row = &mut self.last_rgba[y * row_bytes..(y + 1) * row_bytes];
-                        for (spx, dpx) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-                            dpx[0] = spx[2];
-                            dpx[1] = spx[1];
-                            dpx[2] = spx[0];
-                            dpx[3] = 255;
+                        let src_row = std::slice::from_raw_parts(src_base.add(y * row_pitch) as *const u32, w as usize);
+                        let dst_row = std::slice::from_raw_parts_mut(
+                            self.last_rgba.as_mut_ptr().add(y * row_bytes) as *mut u32,
+                            w as usize,
+                        );
+                        // BGRA (little-endian: 0xAARRGGBB) -> RGBA (0xFFBBGGRR), preserving identical bytes.
+                        for (s, d) in src_row.iter().zip(dst_row.iter_mut()) {
+                            let bgra = *s;
+                            let r = (bgra >> 16) & 0xFF;
+                            let g = bgra & 0x0000_FF00;
+                            let b = (bgra & 0xFF) << 16;
+                            *d = 0xFF00_0000 | b | g | r;
                         }
                     }
                     self.context.Unmap(&dst_res, 0);
@@ -1856,6 +1861,84 @@ pub fn probe_elevation_uipi_status() -> ElevationUipiStatus {
 }
 
 #[cfg(windows)]
+pub fn is_hwnd_uipi_blocked_for_input(hwnd: isize) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE};
+    use windows_sys::Win32::Security::{
+        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
+        TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+    if hwnd == 0 {
+        return false;
+    }
+    let self_status = probe_elevation_uipi_status();
+    if !self_status.uipi_restricted {
+        return false;
+    }
+    unsafe {
+        let mut pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(hwnd as _, &mut pid);
+        if pid == 0 {
+            return false;
+        }
+        let proc_h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if proc_h.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut token: HANDLE = std::ptr::null_mut();
+        let mut target_rid: Option<u32> = None;
+        if OpenProcessToken(proc_h, TOKEN_QUERY, &mut token) != 0 {
+            let mut il_len = 0u32;
+            let _ = GetTokenInformation(
+                token,
+                TokenIntegrityLevel,
+                std::ptr::null_mut(),
+                0,
+                &mut il_len,
+            );
+            if il_len > 0 {
+                let mut buf = vec![0u8; il_len as usize];
+                if GetTokenInformation(
+                    token,
+                    TokenIntegrityLevel,
+                    buf.as_mut_ptr() as *mut _,
+                    il_len,
+                    &mut il_len,
+                ) != 0
+                {
+                    let label = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
+                    if !label.Label.Sid.is_null() {
+                        let count_ptr = GetSidSubAuthorityCount(label.Label.Sid);
+                        if !count_ptr.is_null() && *count_ptr > 0 {
+                            let last_idx = (*count_ptr - 1) as u32;
+                            let rid_ptr = GetSidSubAuthority(label.Label.Sid, last_idx);
+                            if !rid_ptr.is_null() {
+                                target_rid = Some(*rid_ptr);
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = CloseHandle(token);
+        }
+        let _ = CloseHandle(proc_h);
+        if let Some(rid) = target_rid {
+            return rid >= 0x3000 && self_status.integrity_rid < rid;
+        }
+        false
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_hwnd_uipi_blocked_for_input(_hwnd: isize) -> bool {
+    false
+}
+
+#[cfg(windows)]
 pub fn probe_screen_capture_permissions() -> ScreenCapturePermissions {
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
     use windows::Win32::Graphics::Direct3D11::{
@@ -2065,5 +2148,68 @@ mod tests {
         assert!(!poll_ll_takeover_triggered());
         set_takeover_watch_enabled(false);
         assert!(!poll_ll_takeover_triggered());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "measures real desktop DXGI capture and UIA latency"]
+    fn bench_capture_and_uia_baseline() {
+        let stats = |mut vals: Vec<u128>| {
+            vals.sort_unstable();
+            let min = vals[0];
+            let max = vals[vals.len() - 1];
+            let p50 = vals[vals.len() / 2];
+            let p95_idx = ((vals.len() as f64) * 0.95).ceil() as usize;
+            let p95 = vals[p95_idx.saturating_sub(1).min(vals.len() - 1)];
+            (min, p50, p95, max)
+        };
+
+        let mut cap = PersistentNativeCapture::new();
+        let t_cold = std::time::Instant::now();
+        let (cold_url, ox, oy, cw, ch) = cap
+            .try_fast_screen_grab_jpeg_with_bounds(None, 1280, 70)
+            .expect("cold screen grab");
+        let cold_cap_ms = t_cold.elapsed().as_millis();
+        println!(
+            "[capture-uia-bench] capture_cold: ms={cold_cap_ms} bounds=({ox},{oy},{cw}x{ch}) url_bytes={}",
+            cold_url.len()
+        );
+
+        let mut cap_warm = Vec::with_capacity(15);
+        let mut last_bytes = 0usize;
+        for _ in 0..15 {
+            let t = std::time::Instant::now();
+            let (u, _ox, _oy, _w, _h) = cap
+                .try_fast_screen_grab_jpeg_with_bounds(None, 1280, 70)
+                .expect("warm screen grab");
+            cap_warm.push(t.elapsed().as_millis());
+            last_bytes = u.len();
+        }
+        let (cmin, cp50, cp95, cmax) = stats(cap_warm.clone());
+        println!(
+            "[capture-uia-bench] capture_warm: n=15 min={cmin}ms p50={cp50}ms p95={cp95}ms max={cmax}ms last_url_bytes={last_bytes} raw={cap_warm:?}"
+        );
+
+        let fg = get_foreground_window_meta().0;
+        let t_u_cold = std::time::Instant::now();
+        let u_cold = snapshot_uia_tree_fast(fg, 70);
+        let u_cold_ms = t_u_cold.elapsed().as_millis();
+        println!(
+            "[capture-uia-bench] uia_cold: hwnd={fg} ms={u_cold_ms} nodes={}",
+            u_cold.as_ref().map(|s| s.elements.len()).unwrap_or(0)
+        );
+
+        let mut uia_warm = Vec::with_capacity(15);
+        let mut nodes = 0usize;
+        for _ in 0..15 {
+            let t = std::time::Instant::now();
+            let snap = snapshot_uia_tree_fast(fg, 70);
+            uia_warm.push(t.elapsed().as_millis());
+            nodes = snap.as_ref().map(|s| s.elements.len()).unwrap_or(0);
+        }
+        let (umin, up50, up95, umax) = stats(uia_warm.clone());
+        println!(
+            "[capture-uia-bench] uia_warm: n=15 min={umin}ms p50={up50}ms p95={up95}ms max={umax}ms nodes={nodes} raw={uia_warm:?}"
+        );
     }
 }
