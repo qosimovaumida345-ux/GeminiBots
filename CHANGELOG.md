@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.7.1] - 2026-12-29
+
+### Fixed
+- **Safe `close_window` action & protected `hotkey` (`computer_use.rs`, `deepdive.rs`):** Added `close_window_by_hwnd` (`PostMessageW(WM_CLOSE)` refusing self PID and shell/desktop classes), `is_window_open_and_visible`, `is_window_minimized`, and `find_owned_popup_title_for_pid`. Guarded `hotkey` against window-closing combos (`Alt+F4`, `Ctrl+W`, `Ctrl+F4`, `Ctrl+Q`, `Alt+Space`) on Gemini Minis/DeepDive/desktop windows, verified post-hotkey UI change, and removed `hotkey`/`win_search` from `can_single_step_finish`.
+- **Unified `0..1000` coordinates & Z-order topmost context (`deepdive.rs`):** When OS foreground is Gemini Minis/DeepDive/Taskbar, automatically snapshots the topmost allowed non-minimized window in Z-order and marks `is_foreground`/`foreground_is_self`. Normalized native UIA `controls` (`cx`, `cy`, `box`) and `visible_windows[].box` to `0..1000` inside `Scope::public()` while keeping raw physical pixel bounds internal.
+- **Reliable `launch`, `focus_window`, `navigate`, and `scroll` (`computer_use.rs`, `deepdive.rs`):** Ranked installed app matching (preferring `Roblox Player` over `Roblox Studio` and `Telegram` over `Uninstall Telegram`, accepting `.exe` suffix and `text` fallback), stopped `explorer.exe` folder titles from shadowing known apps, redirected websites (`youtube`, `google`, `github`, `gmail`, `translate`, `wikipedia`) to `open_external_url_and_wait`, chunked mouse wheel scroll into `120`-notch increments with `55 ms` settle centered on the active window's DWM bounds, and accepted descriptive scroll targets (`down`/`up`/`page`).
+- **Autonomous multi-step policy, Calculator/Notepad typing & anti-loop guards (`deepdive.rs`):** Allowed reversible local account switching only when explicitly requested (keeping prompt injection, sign-out, destructive, financial, security, and external message send gates active); added process-aware `is_comm_scope` so custom-title Telegram windows remain guarded while Notepad/Calculator skip false `message_send` gates; enabled direct paced keyboard math on Calculator with display readback verification; tightened `RecentClickTracker` to allow re-clicking digits after intervening clicks; added repeat-action guards for `focus_window`/`launch`/`close_window`/`hotkey`; reduced `conversation_history` bleed (`6 -> 3`); and exposed redacted `steps_history` in `Turn::status()`.
+
 ## [1.7.0] - 2026-12-29
 
 ### Added

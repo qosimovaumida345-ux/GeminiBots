@@ -6349,6 +6349,65 @@ pub fn send_wheel_delta_cross_platform(screen_x: i32, screen_y: i32, delta_y: i3
     }
 }
 
+pub(crate) fn split_wheel_delta_notches(delta_y: i32) -> Vec<i32> {
+    if delta_y == 0 {
+        return Vec::new();
+    }
+    let notches = (delta_y.saturating_abs().saturating_add(60) / 120).clamp(1, 8) as usize;
+    let step_delta = if delta_y > 0 { -120 } else { 120 };
+    vec![step_delta; notches]
+}
+
+pub fn close_window_by_hwnd(hwnd: isize) -> Result<()> {
+    #[cfg(windows)]
+    {
+        return win32_desktop::close_window_by_hwnd_impl(hwnd);
+    }
+    #[cfg(not(windows))]
+    {
+        if hwnd == 0 {
+            return Err(anyhow!("Cannot close invalid window handle (hwnd=0)"));
+        }
+        Err(anyhow!("Window close by HWND requires Windows"))
+    }
+}
+
+pub fn is_window_open_and_visible(hwnd: isize) -> bool {
+    #[cfg(windows)]
+    {
+        return win32_desktop::is_window_open_and_visible_impl(hwnd);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        false
+    }
+}
+
+pub fn is_window_minimized(hwnd: isize) -> bool {
+    #[cfg(windows)]
+    {
+        return win32_desktop::is_window_minimized_impl(hwnd);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        false
+    }
+}
+
+pub fn find_owned_popup_title_for_pid(pid: u32, exclude_hwnd: isize) -> Option<String> {
+    #[cfg(windows)]
+    {
+        return win32_desktop::find_owned_popup_title_for_pid_impl(pid, exclude_hwnd);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pid, exclude_hwnd);
+        None
+    }
+}
+
 #[cfg(windows)]
 mod win32_desktop {
     use super::*;
@@ -6420,7 +6479,7 @@ mod win32_desktop {
         PeekMessageW, PostMessageW, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos,
         ShowWindow, MSG, PM_NOREMOVE, SMTO_ABORTIFHUNG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
         SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
-        SW_RESTORE, SW_SHOWNORMAL, WINDOWINFO, WM_GETTEXT, WM_GETTEXTLENGTH, WM_KEYDOWN,
+        SW_RESTORE, SW_SHOWNORMAL, WINDOWINFO, WM_CLOSE, WM_GETTEXT, WM_GETTEXTLENGTH, WM_KEYDOWN,
         WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN,
         WM_RBUTTONUP, WM_SETTEXT,
     };
@@ -7512,6 +7571,122 @@ mod win32_desktop {
         String::from_utf16_lossy(&buf[..len.max(0) as usize]).trim().to_string()
     }
 
+    fn is_protected_shell_class(class_name: &str) -> bool {
+        matches!(
+            class_name,
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "Windows.UI.Core.CoreWindow"
+                | "Shell_InputSwitchTopLevelWindow"
+        )
+    }
+
+    pub(super) fn close_window_by_hwnd_impl(hwnd: isize) -> Result<()> {
+        if hwnd == 0 {
+            return Err(anyhow!("Cannot close invalid window handle (hwnd=0)"));
+        }
+        unsafe {
+            let h = hwnd as HWND;
+            if IsWindow(h) == 0 {
+                return Err(anyhow!("Window handle 0x{hwnd:x} is not a valid window"));
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, &mut pid);
+            if pid != 0 && pid == std::process::id() {
+                return Err(anyhow!(
+                    "Refusing to close current process window (hwnd=0x{hwnd:x}, pid={pid})"
+                ));
+            }
+            let class_name = window_class_name(h);
+            if is_protected_shell_class(&class_name) {
+                return Err(anyhow!(
+                    "Refusing to close protected shell/desktop window class '{class_name}' (hwnd=0x{hwnd:x})"
+                ));
+            }
+            if PostMessageW(h, WM_CLOSE, 0, 0) == 0 {
+                return Err(anyhow!(
+                    "PostMessageW(WM_CLOSE) failed for hwnd=0x{hwnd:x}: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    pub(super) fn is_window_open_and_visible_impl(hwnd: isize) -> bool {
+        if hwnd == 0 {
+            return false;
+        }
+        unsafe {
+            let h = hwnd as HWND;
+            IsWindow(h) != 0 && IsWindowVisible(h) != 0 && IsIconic(h) == 0
+        }
+    }
+
+    pub(super) fn is_window_minimized_impl(hwnd: isize) -> bool {
+        if hwnd == 0 {
+            return false;
+        }
+        unsafe {
+            let h = hwnd as HWND;
+            IsWindow(h) != 0 && IsIconic(h) != 0
+        }
+    }
+
+    struct PopupSearchCtx {
+        pid: u32,
+        exclude_hwnd: isize,
+        found_title: Option<String>,
+    }
+
+    unsafe extern "system" fn enum_owned_popup_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam as *mut PopupSearchCtx);
+        if (hwnd as isize) == ctx.exclude_hwnd {
+            return 1;
+        }
+        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            return 1;
+        }
+        let mut win_pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut win_pid);
+        if win_pid != ctx.pid {
+            return 1;
+        }
+        let class_name = window_class_name(hwnd);
+        if is_protected_shell_class(&class_name) {
+            return 1;
+        }
+        let title = window_title_text(hwnd);
+        if !title.is_empty() {
+            ctx.found_title = Some(title);
+            return 0;
+        }
+        1
+    }
+
+    pub(super) fn find_owned_popup_title_for_pid_impl(
+        pid: u32,
+        exclude_hwnd: isize,
+    ) -> Option<String> {
+        if pid == 0 {
+            return None;
+        }
+        let mut ctx = PopupSearchCtx {
+            pid,
+            exclude_hwnd,
+            found_title: None,
+        };
+        unsafe {
+            EnumWindows(
+                Some(enum_owned_popup_cb),
+                &mut ctx as *mut PopupSearchCtx as LPARAM,
+            );
+        }
+        ctx.found_title
+    }
+
     unsafe extern "system" fn enum_top_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let vec = &mut *(lparam as *mut Vec<WinInfo>);
         if IsWindowVisible(hwnd) != 0 {
@@ -8497,12 +8672,20 @@ mod win32_desktop {
                             (s1 + s2, 2u32)
                         }
                         "scroll" => {
-                            let wheel = (-delta_y).clamp(-2400, 2400) as i32 as u32;
-                            (send_one(MOUSEEVENTF_WHEEL, wheel), 1u32)
+                            let notches = split_wheel_delta_notches(delta_y);
+                            let mut sent = 0u32;
+                            for (idx, notch) in notches.iter().enumerate() {
+                                if idx > 0 {
+                                    std::thread::sleep(Duration::from_millis(14));
+                                }
+                                sent += send_one(MOUSEEVENTF_WHEEL, *notch as u32);
+                            }
+                            (sent, notches.len() as u32)
                         }
                         _ => (0u32, 0u32),
                     };
-                    std::thread::sleep(Duration::from_millis(28));
+                    let settle_ms = if action == "scroll" { 55 } else { 28 };
+                    std::thread::sleep(Duration::from_millis(settle_ms));
                     // Keep the pointer on right-click / menu targets so hover submenus do not collapse immediately.
                     if action != "right_click" && !keep_cursor_on_target {
                         restore_orig();
@@ -13793,5 +13976,25 @@ mod tests {
         assert!(hamming_u64(ha, hb) > 20);
         assert_eq!(compute_jpeg_dhash("not-an-image"), None);
         assert_eq!(compute_jpeg_dhash("data:image/jpeg;base64,!!!"), None);
+    }
+
+    #[test]
+    fn split_wheel_delta_notches_quantizes_and_clamps() {
+        assert_eq!(split_wheel_delta_notches(500), vec![-120, -120, -120, -120]);
+        assert_eq!(split_wheel_delta_notches(-240), vec![120, 120]);
+        assert_eq!(split_wheel_delta_notches(60), vec![-120]);
+        assert_eq!(split_wheel_delta_notches(-60), vec![120]);
+        assert_eq!(split_wheel_delta_notches(0), Vec::<i32>::new());
+        assert_eq!(split_wheel_delta_notches(5000), vec![-120; 8]);
+        assert_eq!(split_wheel_delta_notches(i32::MIN), vec![120; 8]);
+        assert_eq!(split_wheel_delta_notches(i32::MAX), vec![-120; 8]);
+    }
+
+    #[test]
+    fn close_window_by_hwnd_rejects_zero_handle() {
+        assert!(close_window_by_hwnd(0).is_err());
+        assert!(!is_window_open_and_visible(0));
+        assert!(!is_window_minimized(0));
+        assert_eq!(find_owned_popup_title_for_pid(0, 0), None);
     }
 }

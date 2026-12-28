@@ -207,6 +207,7 @@ export function parseReleasePayload(payload: GitHubReleasePayload): ResolvedRele
 }
 
 export const DEFAULT_RELEASE_HIGHLIGHTS: string[] = [
+  'v1.7.1 DeepDive Autonomous Windows Control: Adds safe WM_CLOSE close_window action with dialog detection and self-kill protection on hotkeys, Z-order topmost allowed window fallback, unified 0..1000 normalized UIA/window coordinates, Explorer-shadowing immunity + website navigate redirect, 120-notch wheel scroll centered on the active window, Notepad/Calculator direct typing fixes, repeat-action anti-loop guards, and explicit-request reversible account-switch policy.',
   'v1.7.0 Opal UI Overhaul, DeepDive Live Freeze/Reply Fixes, Local-First Uzbek STT, Borderless AUTO B1 Pet, Chrome Permissions & End-to-End Observability: Full Light/Dark/System Opal design system with pastel three-Mini app icons and approved mint/seafoam DeepDive cloud HUD, Trace Explorer & redacted rolling diagnostics logs, Cloud retry nonce-replay and latency fixes, DeepDive rotated-ID polling/optimistic-thinking freeze fix plus empty-done plain-text fallback and object tool-arguments parsing, local-first Uzbek ONNX STT, borderless AUTO B1 desktop pet tracking, zero-touch Chrome listener checks, and dynamic package.json APP_VERSION.',
   'v1.6.3 DeepDive Original Prism Identity, Fast Mixed Uzbek/EN/RU Local STT, Alt+X Removal & Game/UIPI Hardening: Sculpted DeepDive abyssal-glass depth-lens & sonar prism emblem, zero-download SpokenLanguageIdentification + 100-frame Whisper tail padding (3.5-5.1x faster mixed UZ+EN local STT) with phonetic Uzbek wake-phrase matching, complete OS-wide removal of the Alt+X shortcut, fast UIPI elevation detection (Task Manager), hardware scan-code game key holds with RAII release and non-snapping game clicks, implicit Gemini prompt-cache token telemetry, and ADB test pipe-EOF hang fix.',
   'v1.6.2 fixes AUTO desktop dragging and includes an offline Uzbek introduction. Open Pet to get started. The installer includes all character assets.',
@@ -237,8 +238,8 @@ export const DEFAULT_RELEASE_HIGHLIGHTS: string[] = [
 
 export const INITIAL_RELEASE_INFO: ResolvedReleaseInfo = {
   status: 'loading',
-  tagName: 'v1.7.0',
-  releaseName: 'Gemini Minis v1.7.0',
+  tagName: 'v1.7.1',
+  releaseName: 'Gemini Minis v1.7.1',
   releaseUrl: RELEASES_FALLBACK_URL,
   publishedAt: null,
   installer: null,
